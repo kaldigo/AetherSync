@@ -1145,12 +1145,12 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
             _uiShared.DrawHelpText("This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
 
-            if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
-            {
-                _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
+            //if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
+            //{
+            //    _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
+            //    _configService.Save();
+            //    Mediator.Publish(new RefreshUiMessage());
+            //}
             _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
 
             if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
