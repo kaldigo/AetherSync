@@ -56,7 +56,7 @@ public sealed class FileCacheManager : IHostedService
     private FileCacheEntity? CreateFileEntity(string directory, string prefix, FileInfo fi)
     {
         var fullName = fi.FullName.ToLowerInvariant();
-        if (!fullName.Contains(_configService.Current.CacheFolder.ToLowerInvariant(), StringComparison.Ordinal)) return null;
+        if (!fullName.Contains(directory, StringComparison.Ordinal)) return null;
         string prefixedPath = fullName.Replace(directory, prefix + "\\", StringComparison.Ordinal).Replace("\\\\", "\\", StringComparison.Ordinal);
         return CreateFileCacheEntity(fi, prefixedPath);
     }
