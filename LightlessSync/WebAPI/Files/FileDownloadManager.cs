@@ -555,5 +555,3 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 }
-
-
