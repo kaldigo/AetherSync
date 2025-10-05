@@ -202,8 +202,6 @@ public unsafe class NameplateHandler : IMediatorSubscriber
                     continue;
                 }
 
-
-
                 var nameplateObject = mpNameplateAddon->NamePlateObjectArray[nameplateIndex];
                 nameplateObject.RootComponentNode->Component->UldManager.UpdateDrawNodeList();
 
