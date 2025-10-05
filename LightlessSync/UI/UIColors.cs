@@ -9,10 +9,23 @@ namespace LightlessSync.UI
         private static readonly Dictionary<string, string> DefaultHexColors = new(StringComparer.OrdinalIgnoreCase)
         {
             { "LightlessPurple", "#ad8af5" },
+            { "LightlessPurpleActive", "#be9eff" },
+            { "LightlessPurpleDefault", "#9375d1" },
+
+            { "ButtonDefault", "#323232" },
+            { "FullBlack", "#000000" },
+
             { "LightlessBlue", "#a6c2ff" },
             { "LightlessYellow", "#ffe97a" },
+            { "LightlessYellow2", "#cfbd63" },
+            { "LightlessGreen", "#7cd68a" },
             { "PairBlue", "#88a2db" },
             { "DimRed", "#d44444" },
+
+            { "LightlessAdminText", "#ffd663" },
+            { "LightlessAdminGlow", "#b09343" },
+            { "LightlessModeratorText", "#94ffda" },
+            { "LightlessModeratorGlow", "#599c84" },
         };
 
         private static LightlessConfigService? _configService;

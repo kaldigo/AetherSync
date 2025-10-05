@@ -105,6 +105,21 @@ public partial class ApiController
         return Task.CompletedTask;
     }
 
+    public Task Client_ReceiveBroadcastPairRequest(UserPairNotificationDto dto)
+    {
+        if (dto == null)
+            return Task.CompletedTask;
+
+        var request = _pairRequestService.RegisterIncomingRequest(dto.myHashedCid, dto.message ?? string.Empty);
+
+        Mediator.Publish(new NotificationMessage(
+            "Pair request received",
+            request.Message,
+            NotificationType.Info,
+            TimeSpan.FromSeconds(5)));
+
+        return Task.CompletedTask;
+    }
     public Task Client_UpdateSystemInfo(SystemInfoDto systemInfo)
     {
         SystemInfoDto = systemInfo;
@@ -277,10 +292,23 @@ public partial class ApiController
         _lightlessHub!.On(nameof(Client_GroupSendInfo), act);
     }
 
+
+    public void OnGroupUpdateProfile(Action<GroupProfileDto> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_GroupSendProfile), act);
+    }
+
     public void OnReceiveServerMessage(Action<MessageSeverity, string> act)
     {
         if (_initialized) return;
         _lightlessHub!.On(nameof(Client_ReceiveServerMessage), act);
+    }
+
+    public void OnReceiveBroadcastPairRequest(Action<UserPairNotificationDto> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_ReceiveBroadcastPairRequest), act);
     }
 
     public void OnUpdateSystemInfo(Action<SystemInfoDto> act)

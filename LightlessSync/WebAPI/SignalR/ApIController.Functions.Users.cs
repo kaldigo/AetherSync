@@ -1,5 +1,6 @@
 ﻿using LightlessSync.API.Data;
 using LightlessSync.API.Dto;
+using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
@@ -32,6 +33,36 @@ public partial class ApiController
     {
         if (!IsConnected) return;
         await _lightlessHub!.SendAsync(nameof(UserAddPair), user).ConfigureAwait(false);
+    }
+
+    public async Task TryPairWithContentId(string otherCid, string myCid)
+    {
+        if (!IsConnected) return;
+        await _lightlessHub!.SendAsync(nameof(TryPairWithContentId), otherCid, myCid).ConfigureAwait(false);
+    }
+
+    public async Task SetBroadcastStatus(string hashedCid, bool enabled, GroupBroadcastRequestDto? groupDto = null)
+    {
+        CheckConnection();
+        await _lightlessHub!.InvokeAsync(nameof(SetBroadcastStatus), hashedCid, enabled, groupDto).ConfigureAwait(false);
+    }
+
+    public async Task<BroadcastStatusInfoDto?> IsUserBroadcasting(string hashedCid)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<BroadcastStatusInfoDto?>(nameof(IsUserBroadcasting), hashedCid).ConfigureAwait(false);
+    }
+
+    public async Task<BroadcastStatusBatchDto> AreUsersBroadcasting(List<string> hashedCids)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<BroadcastStatusBatchDto>(nameof(AreUsersBroadcasting), hashedCids).ConfigureAwait(false);
+    }
+
+    public async Task<TimeSpan?> GetBroadcastTtl(string hashedCid)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<TimeSpan?>(nameof(GetBroadcastTtl), hashedCid).ConfigureAwait(false);
     }
 
     public async Task UserDelete()
@@ -101,6 +132,12 @@ public partial class ApiController
     {
         if (!IsConnected) return;
         await _lightlessHub!.InvokeAsync(nameof(UserSetProfile), userDescription).ConfigureAwait(false);
+    }
+
+    public async Task UserUpdateVanityColors(UserVanityColorsDto dto)
+    {
+        if (!IsConnected) return;
+        await _lightlessHub!.InvokeAsync(nameof(UserUpdateVanityColors), dto).ConfigureAwait(false);
     }
 
     public async Task UserUpdateDefaultPermissions(DefaultPermissionsDto defaultPermissionsDto)

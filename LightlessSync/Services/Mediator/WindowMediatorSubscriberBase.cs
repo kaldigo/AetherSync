@@ -1,4 +1,5 @@
 ﻿using Dalamud.Interface.Windowing;
+using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.Mediator;
@@ -31,6 +32,18 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     {
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
+    }
+
+    public override void PreDraw()
+    {
+        base.PreDraw();
+        MainStyle.PushStyle(); // internally checks ShouldUseTheme
+    }
+
+    public override void PostDraw()
+    {
+        MainStyle.PopStyle(); // always attempts to pop if pushed
+        base.PostDraw();
     }
 
     public override void Draw()

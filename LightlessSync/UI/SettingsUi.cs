@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
@@ -921,6 +921,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         var showUidInDtrTooltip = _configService.Current.ShowUidInDtrTooltip;
         var preferNoteInDtrTooltip = _configService.Current.PreferNoteInDtrTooltip;
         var useColorsInDtr = _configService.Current.UseColorsInDtr;
+        var useLightlessRedesign = _configService.Current.UseLightlessRedesign;
         var dtrColorsDefault = _configService.Current.DtrColorsDefault;
         var dtrColorsNotConnected = _configService.Current.DtrColorsNotConnected;
         var dtrColorsPairsInRange = _configService.Current.DtrColorsPairsInRange;
@@ -977,37 +978,68 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             var colorNames = new[]
             {
-                ("LightlessPurple", "Lightless Purple", "Primary colors"),
-                ("LightlessBlue", "Lightless Blue", "Secondary colors"),
-                ("LightlessYellow", "Lightless Yellow", "Warning colors"),
-                ("PairBlue", "Pair Blue", "Pair UI elements"),
-                ("DimRed", "Dim Red", "Error and offline")
+                ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
+                ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
+                ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
+                ("LightlessBlue", "Secondary Blue", "Secondary title colors, visable pairs"),
+
+                ("LightlessGreen", "Success Green", "Join buttons and success messages"),
+
+                ("LightlessYellow", "Warning Yellow", "Warning colors"),
+                ("LightlessYellow2", "Warning Yellow (Alt)", "Warning colors"),
+
+                ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
+
+                ("DimRed", "Error Red", "Error and offline colors")
             };
-
-            foreach (var (colorKey, displayName, description) in colorNames)
+            if (ImGui.BeginTable("##ColorTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
             {
-                var currentColor = UIColors.Get(colorKey);
-                var colorToEdit = currentColor;
+                ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
+                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40);
+                ImGui.TableHeadersRow();
 
-                ImGui.AlignTextToFramePadding();
-
-                if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
+                foreach (var (colorKey, displayName, description) in colorNames)
                 {
-                    UIColors.Set(colorKey, colorToEdit);
-                }
-
-                ImGui.SameLine();
-                ImGui.TextUnformatted($"{displayName} - {description}");
-
-                if (UIColors.IsCustom(colorKey))
-                {
-                    ImGui.SameLine();
-                    if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, $"Reset {colorKey}"))
+                    ImGui.TableNextRow();
+                    
+                    // color column
+                    ImGui.TableSetColumnIndex(0);
+                    var currentColor = UIColors.Get(colorKey);
+                    var colorToEdit = currentColor;
+                    if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
                     {
-                        UIColors.Reset(colorKey);
+                        UIColors.Set(colorKey, colorToEdit);
                     }
-                    UiSharedService.AttachToolTip("Reset this color to default");
+                    ImGui.SameLine();
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted(displayName);
+                    
+                    // description column
+                    ImGui.TableSetColumnIndex(1);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted(description);
+                    
+                    // actions column
+                    ImGui.TableSetColumnIndex(2);
+                    using var resetId = ImRaii.PushId($"Reset_{colorKey}");
+                    var availableWidth = ImGui.GetContentRegionAvail().X;
+                    var isCustom = UIColors.IsCustom(colorKey);
+                    
+                    using (ImRaii.Disabled(!isCustom))
+                    {
+                        using (ImRaii.PushFont(UiBuilder.IconFont))
+                        {
+                            if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                            {
+                                UIColors.Reset(colorKey);
+                            }
+                        }
+                    }
+                    UiSharedService.AttachToolTip(isCustom ? "Reset this color to default" : "Color is already at default value");
                 }
+                
+                ImGui.EndTable();
             }
 
             ImGui.Spacing();
@@ -1018,6 +1050,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
             _uiShared.DrawHelpText("This will reset all theme colors to their default values");
 
             ImGui.Spacing();
+
+            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Server Info Bar Colors");
 
@@ -1053,12 +1087,16 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
 
             ImGui.Spacing();
+
+            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
             ImGui.TextUnformatted("Nameplate Colors");
 
             var nameColorsEnabled = _configService.Current.IsNameplateColorsEnabled;
             var nameColors = _configService.Current.NameplateColors;
             var isFriendOverride = _configService.Current.overrideFriendColor;
             var isPartyOverride = _configService.Current.overridePartyColor;
+            var isFcTagOverride = _configService.Current.overrideFcTagColor;
 
             if (ImGui.Checkbox("Override name color of visible paired players", ref nameColorsEnabled))
             {
@@ -1089,7 +1127,34 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     _configService.Save();
                     _nameplateService.RequestRedraw();
                 }
+                if (ImGui.Checkbox("Override FC tag color", ref isFcTagOverride))
+                {
+                    _configService.Current.overrideFcTagColor = isFcTagOverride;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
             }
+
+            ImGui.Spacing();
+
+            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+            ImGui.TextUnformatted("UI Theme");
+
+            if (ImGui.Checkbox("Use the redesign of the UI for Lightless client", ref useLightlessRedesign))
+            {
+                _configService.Current.UseLightlessRedesign = useLightlessRedesign;
+                _configService.Save();
+            }
+
+            var usePairColoredUIDs = _configService.Current.useColoredUIDs;
+
+            if (ImGui.Checkbox("Toggle the colored UID's in pair list", ref usePairColoredUIDs))
+            {
+                _configService.Current.useColoredUIDs = usePairColoredUIDs;
+                _configService.Save();
+            }
+            _uiShared.DrawHelpText("This changes the vanity colored UID's in pair list.");
 
             _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
             ImGui.TreePop();
@@ -1145,12 +1210,12 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
             _uiShared.DrawHelpText("This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
 
-            //if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
-            //{
-            //    _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
-            //    _configService.Save();
-            //    Mediator.Publish(new RefreshUiMessage());
-            //}
+            if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
+            {
+                _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
+                _configService.Save();
+                Mediator.Publish(new RefreshUiMessage());
+            }
             _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
 
             if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
