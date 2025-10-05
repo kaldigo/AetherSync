@@ -194,8 +194,6 @@ public unsafe class NameplateHandler : IMediatorSubscriber
 
                 var cid = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)objectInfo->GameObject);
 
-                //_logger.LogInformation($"checking cid: {cid}", cid);
-
                 if (cid == null || !_activeBroadcastingCids.Contains(cid))
                 {
                     pNode->AtkResNode.ToggleVisibility(false);
