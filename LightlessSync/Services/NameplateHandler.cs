@@ -176,12 +176,11 @@ public unsafe class NameplateHandler : IMediatorSubscriber
 
         for (int i = 0; i < ui3DModule->NamePlateObjectInfoCount; ++i)
         {
-            var pObjectInfo = ui3DModule->NamePlateObjectInfoPointers[i].Value;
-            if (pObjectInfo != null &&
-                pObjectInfo->GameObject != null &&
-                pObjectInfo->NamePlateIndex >= 0)
+            var objectInfo = ui3DModule->NamePlateObjectInfoPointers[i].Value;
+            if (objectInfo != null &&
+                objectInfo->GameObject != null &&
+                objectInfo->NamePlateIndex >= 0)
             {
-                var objectInfo = ui3DModule->NamePlateObjectInfoPointers[i].Value;
                 if (objectInfo == null || objectInfo->GameObject == null)
                     continue;
 
