@@ -152,9 +152,17 @@ jobs:
         )
         release_id=$(echo "$response" | jq -r .id)
         echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
-
+        
+    - name: Check asset exists
+      run: |
+        if [ ! -f output/LightlessClient.zip ]; then
+          echo "output/LightlessClient.zip does not exist!"
+          exit 1
+        fi
+        
     - name: Upload Assets to release
       run: |
+          echo "Release ID: ${{ steps.create_release.outputs.release_id }}"
           curl --fail-with-body -s -X POST \
             -H "Authorization: token ${{ secrets.GITEA_TOKEN }}" \
             -F "attachment=@output/LightlessClient.zip" \
