@@ -1,4 +1,4 @@
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Text;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -350,6 +350,14 @@ public class SettingsUi : WindowMediatorSubscriberBase
         ImGui.Separator();
         _uiShared.UnderlinedBigText("Transfer UI", UIColors.Get("LightlessBlue"));
         ImGuiHelpers.ScaledDummy(5);
+
+        bool useNotificationsForDownloads = _configService.Current.UseNotificationsForDownloads;
+        if (ImGui.Checkbox("Use notifications for download progress", ref useNotificationsForDownloads))
+        {
+            _configService.Current.UseNotificationsForDownloads = useNotificationsForDownloads;
+            _configService.Save();
+        }
+        _uiShared.DrawHelpText("Show download progress as clean notifications instead of overlay text. Notifications update in real-time.");
 
         bool showTransferWindow = _configService.Current.ShowTransferWindow;
         if (ImGui.Checkbox("Show separate transfer window", ref showTransferWindow))
