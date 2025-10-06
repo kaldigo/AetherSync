@@ -1,4 +1,4 @@
-﻿using Dalamud.Interface;
+using Dalamud.Interface;
 using LightlessSync.LightlessConfiguration.Models;
 using System.Numerics;
 namespace LightlessSync.UI.Models;
@@ -21,6 +21,9 @@ public class LightlessNotification
     public float AnimationProgress { get; set; } = 0f;
     public bool IsAnimatingIn { get; set; } = true;
     public bool IsAnimatingOut { get; set; } = false;
+
+    // Sound properties
+    public uint? SoundEffectId { get; set; } = null;
 }
 public class LightlessNotificationAction
 {

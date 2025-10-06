@@ -11,12 +11,8 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
-using Serilog;
-using System;
-using System.Collections.Generic;
 using System.Numerics;
-using System.Reflection.Emit;
-using System.Threading.Tasks;
+
 
 namespace LightlessSync.UI;
 
@@ -269,7 +265,6 @@ public class TopTabMenu
             
             _lightlessNotificationService.ShowPairDownloadNotification(downloadStatus);
         }
-        
         ImGui.SameLine();
         if (ImGui.Button("Dismiss Download"))
         {
