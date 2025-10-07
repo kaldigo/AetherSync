@@ -1071,6 +1071,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetX = (short)offsetX;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1081,6 +1082,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetY = (short)offsetY;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1091,6 +1093,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelScale = labelScale;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1101,6 +1104,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderAutoAlign = autoAlign;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1149,6 +1153,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelShowOwn = showOwn;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1159,6 +1164,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelShowPaired = showPaired;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
@@ -1169,6 +1175,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelUseIcon = useIcon;
                 _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
 
