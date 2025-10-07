@@ -43,7 +43,7 @@ public unsafe class NameplateHandler : IMediatorSubscriber
 
     internal const uint mNameplateNodeIDBase = 0x7D99D500;
     private const string DefaultLabelText = "LightFinder";
-    private const SeIconChar DefaultIcon = SeIconChar.LinkMarker;
+    private const SeIconChar DefaultIcon = SeIconChar.Hyadelyn;
     private const int ContainerOffsetX = 50;
     private static readonly string DefaultIconGlyph = SeIconCharExtensions.ToIconString(DefaultIcon);
 
