@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -204,19 +204,19 @@ public class TopTabMenu
                 "debug-user-id",
                 onAccept: () =>
                 {
-                    _lightlessNotificationService.ShowNotification(
+                    _lightlessMediator.Publish(new NotificationMessage(
                         "Pair Accepted",
                         "Debug pair request was accepted!",
                         NotificationType.Info,
-                        TimeSpan.FromSeconds(3));
+                        TimeSpan.FromSeconds(3)));
                 },
                 onDecline: () =>
                 {
-                    _lightlessNotificationService.ShowNotification(
+                    _lightlessMediator.Publish(new NotificationMessage(
                         "Pair Declined",
                         "Debug pair request was declined.",
                         NotificationType.Warning,
-                        TimeSpan.FromSeconds(3));
+                        TimeSpan.FromSeconds(3)));
                 }
             );
         }
@@ -224,31 +224,31 @@ public class TopTabMenu
         ImGui.SameLine();
         if (ImGui.Button("Test Info"))
         {
-            _lightlessNotificationService.ShowNotification(
+            _lightlessMediator.Publish(new NotificationMessage(
                 "Information",
                 "This is a test ifno notification with some longer text to see how it wraps. This is a test ifno notification with some longer text to see how it wraps. This is a test ifno notification with some longer text to see how it wraps. This is a test ifno notification with some longer text to see how it wraps.",
                 NotificationType.Info,
-                TimeSpan.FromSeconds(5));
+                TimeSpan.FromSeconds(5)));
         }
         
         ImGui.SameLine();
         if (ImGui.Button("Test Warning"))
         {
-            _lightlessNotificationService.ShowNotification(
+            _lightlessMediator.Publish(new NotificationMessage(
                 "Warning",
                 "This is a test warning notification.",
                 NotificationType.Warning,
-                TimeSpan.FromSeconds(7));
+                TimeSpan.FromSeconds(7)));
         }
         
         ImGui.SameLine();
         if (ImGui.Button("Test Error"))
         {
-            _lightlessNotificationService.ShowNotification(
+            _lightlessMediator.Publish(new NotificationMessage(
                 "Error",
                 "This is a test error notification erp police",
                 NotificationType.Error,
-                TimeSpan.FromSeconds(10));
+                TimeSpan.FromSeconds(10)));
         }
         
         if (ImGui.Button("Test Download Progress"))

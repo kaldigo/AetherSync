@@ -179,6 +179,8 @@ public sealed class Plugin : IDalamudPlugin
                 s.GetRequiredService<ILogger<LightlessNotificationService>>(),
                 s.GetRequiredService<LightlessConfigService>(),
                 s.GetRequiredService<DalamudUtilService>(),
+                notificationManager,
+                chatGui,
                 s.GetRequiredService<LightlessMediator>()));
             collection.AddSingleton((s) =>
             {
@@ -244,7 +246,8 @@ public sealed class Plugin : IDalamudPlugin
                 new LightlessNotificationUI(
                     s.GetRequiredService<ILogger<LightlessNotificationUI>>(), 
                     s.GetRequiredService<LightlessMediator>(), 
-                    s.GetRequiredService<PerformanceCollectorService>()));
+                    s.GetRequiredService<PerformanceCollectorService>(),
+                    s.GetRequiredService<LightlessConfigService>()));
             collection.AddScoped<IPopupHandler, CensusPopupHandler>();
             collection.AddScoped<CacheCreationService>();
             collection.AddScoped<PlayerDataFactory>();
