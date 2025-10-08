@@ -209,7 +209,7 @@ namespace LightlessSync.UI
                         else
                         {
                             ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
-                            ImGui.Text("The Lightfinder’s light wanes, but not in vain."); // cringe..
+                            ImGui.Text("The Lightfinderâ€™s light wanes, but not in vain."); // cringe..
                             ImGui.PopStyleColor();
                         }
                     }
