@@ -3232,6 +3232,27 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     _uiShared.DrawHelpText("Maximum number of notifications that can be shown at once.");
 
+                    ImGui.Spacing();
+                    ImGui.TextUnformatted("Position");
+                    
+                    int offsetY = _configService.Current.NotificationOffsetY;
+                    if (ImGui.SliderInt("Vertical Offset", ref offsetY, 0, 500))
+                    {
+                        _configService.Current.NotificationOffsetY = offsetY;
+                        _configService.Save();
+                    }
+
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        _configService.Current.NotificationOffsetY = 50;
+                        _configService.Save();
+                    }
+
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Right click to reset to default (50).");
+
+                    _uiShared.DrawHelpText("Move notifications down from the top-right corner. 0 aligns to the very top.");
+
                     _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                     ImGui.TreePop();
                 }
