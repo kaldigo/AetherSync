@@ -1210,6 +1210,17 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
             _uiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
 
+            var showHidden = _configService.Current.LightfinderLabelShowHidden;
+            if (ImGui.Checkbox("Show Lightfinder label when no nameplate(s) is visible", ref showHidden))
+            {
+                _configService.Current.LightfinderLabelShowHidden = showHidden;
+                _configService.Save();
+                _nameplateHandler.ClearNameplateCaches();
+                _nameplateHandler.FlagRefresh();
+                _nameplateService.RequestRedraw();
+            }
+            _uiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
+
             _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Label");
