@@ -25,7 +25,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configurationService;
     private readonly IContextMenu _dalamudContextMenu;
     private readonly PairFactory _pairFactory;
-    private readonly LightlessNotificationService _lightlessNotificationService;
+    private readonly NotificationService _lightlessNotificationService;
     private Lazy<List<Pair>> _directPairsInternal;
     private Lazy<Dictionary<GroupFullInfoDto, List<Pair>>> _groupPairsInternal;
     private Lazy<Dictionary<Pair, List<GroupFullInfoDto>>> _pairsWithGroupsInternal;
@@ -37,7 +37,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     public PairManager(ILogger<PairManager> logger, PairFactory pairFactory,
                 LightlessConfigService configurationService, LightlessMediator mediator,
                 IContextMenu dalamudContextMenu, PairProcessingLimiter pairProcessingLimiter,
-                LightlessNotificationService lightlessNotificationService) : base(logger, mediator)
+                NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _pairFactory = pairFactory;
         _configurationService = configurationService;
