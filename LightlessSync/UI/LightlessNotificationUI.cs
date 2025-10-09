@@ -527,6 +527,8 @@ public class LightlessNotificationUI : WindowMediatorSubscriberBase
             NotificationType.Info => UIColors.Get("LightlessPurple"),
             NotificationType.Warning => UIColors.Get("LightlessYellow"),
             NotificationType.Error => UIColors.Get("DimRed"),
+            NotificationType.PairRequest => UIColors.Get("LightlessBlue"),
+            NotificationType.Download => UIColors.Get("LightlessGreen"),
             _ => UIColors.Get("LightlessPurple")
         };
     }

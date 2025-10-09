@@ -6,13 +6,16 @@ public enum NotificationLocation
     Chat,
     Toast,
     Both,
-    LightlessUI,
-    ChatAndLightlessUI,
+    LightlessUi,
+    ChatAndLightlessUi,
+    TextOverlay,
 }
 
 public enum NotificationType
 {
     Info,
     Warning,
-    Error
+    Error,
+    PairRequest,
+    Download
 }
