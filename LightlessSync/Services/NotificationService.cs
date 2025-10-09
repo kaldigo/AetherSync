@@ -20,23 +20,19 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly INotificationManager _notificationManager;
     private readonly IChatGui _chatGui;
-    private readonly LightlessNotificationUI? _notificationUI;
-    
     public NotificationService(
         ILogger<NotificationService> logger,
         LightlessConfigService configService,
         DalamudUtilService dalamudUtilService,
         INotificationManager notificationManager,
         IChatGui chatGui,
-        LightlessMediator mediator,
-        IEnumerable<WindowMediatorSubscriberBase> windows) : base(logger, mediator)
+        LightlessMediator mediator) : base(logger, mediator)
     {
         _logger = logger;
         _configService = configService;
         _dalamudUtilService = dalamudUtilService;
         _notificationManager = notificationManager;
         _chatGui = chatGui;
-        _notificationUI = windows.OfType<LightlessNotificationUI>().FirstOrDefault();
     }
     public Task StartAsync(CancellationToken cancellationToken)
     {

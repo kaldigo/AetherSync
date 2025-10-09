@@ -178,8 +178,7 @@ public sealed class Plugin : IDalamudPlugin
                 s.GetRequiredService<DalamudUtilService>(),
                 notificationManager,
                 chatGui,
-                s.GetRequiredService<LightlessMediator>(),
-                s.GetServices<WindowMediatorSubscriberBase>()));
+                s.GetRequiredService<LightlessMediator>()));
             collection.AddSingleton((s) =>
             {
                 var httpClient = new HttpClient();
