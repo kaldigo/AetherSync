@@ -1219,7 +1219,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
-            _uiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
+            _uiShared.DrawHelpText("Toggles Lightfinder label when no nameplate(s) is visible.");
 
             _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
