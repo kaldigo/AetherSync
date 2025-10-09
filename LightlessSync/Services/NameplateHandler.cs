@@ -247,7 +247,7 @@ public unsafe class NameplateHandler : IMediatorSubscriber
             var pNameplateIconNode = nameplateObject.MarkerIcon;
             var pNameplateResNode = nameplateObject.NameContainer;
             var pNameplateTextNode = nameplateObject.NameText;
-            bool IsVisible = pNameplateIconNode->AtkResNode.IsVisible() || (pNameplateResNode->IsVisible() && pNameplateTextNode->AtkResNode.IsVisible());
+            bool IsVisible = pNameplateIconNode->AtkResNode.IsVisible() || (pNameplateResNode->IsVisible() && pNameplateTextNode->AtkResNode.IsVisible()) || _configService.Current.LightfinderLabelShowHidden;
             pNode->AtkResNode.ToggleVisibility(IsVisible);
 
             var nameContainer = nameplateObject.NameContainer;
