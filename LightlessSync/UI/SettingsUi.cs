@@ -2629,7 +2629,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         ImGui.SameLine();
         if (ImGui.Button("Lightless Sync Discord"))
         {
-            Util.OpenLink("https://discord.gg/mpNdkrTRjW");
+            Util.OpenLink("https://discord.gg/Lightless");
         }
         ImGui.Separator();
         if (ImGui.BeginTabBar("mainTabBar"))
