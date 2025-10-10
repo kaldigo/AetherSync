@@ -51,7 +51,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             Title = title,
             Message = message,
             Type = type,
-            Duration = duration ?? TimeSpan.FromSeconds(_configService.Current.DefaultNotificationDurationSeconds),
+            Duration = duration ?? GetDefaultDurationForType(type),
             Actions = actions ?? new List<LightlessNotificationAction>(),
             SoundEffectId = GetSoundEffectId(type, soundEffectId),
             ShowProgress = _configService.Current.ShowNotificationProgress,
@@ -87,9 +87,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         var notification = new LightlessNotification
         {
             Title = "Pair Request Received",
-            Message = $"{senderName} wants to pair with you.",
+            Message = $"{senderName} wants to directly pair with you.",
             Type = NotificationType.PairRequest,
-            Duration = TimeSpan.FromSeconds(180),
+            Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
             SoundEffectId = !_configService.Current.DisablePairRequestSound ? _configService.Current.PairRequestSoundId : null,
             Actions = new List<LightlessNotificationAction>
             {
@@ -268,7 +268,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             Title = "Downloading Pair Data",
             Message = message,
             Type = NotificationType.Download,
-            Duration = TimeSpan.FromMinutes(5),
+            Duration = TimeSpan.FromSeconds(_configService.Current.DownloadNotificationDurationSeconds),
             ShowProgress = true,
             Progress = totalProgress
         };
@@ -284,6 +284,19 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         Mediator.Publish(new LightlessNotificationDismissMessage("pair_download_progress"));
     }
 
+    private TimeSpan GetDefaultDurationForType(NotificationType type)
+    {
+        return type switch
+        {
+            NotificationType.Info => TimeSpan.FromSeconds(_configService.Current.InfoNotificationDurationSeconds),
+            NotificationType.Warning => TimeSpan.FromSeconds(_configService.Current.WarningNotificationDurationSeconds),
+            NotificationType.Error => TimeSpan.FromSeconds(_configService.Current.ErrorNotificationDurationSeconds),
+            NotificationType.PairRequest => TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
+            NotificationType.Download => TimeSpan.FromSeconds(_configService.Current.DownloadNotificationDurationSeconds),
+            _ => TimeSpan.FromSeconds(10) // Fallback for any unknown types
+        };
+    }
+
     private uint? GetSoundEffectId(NotificationType type, uint? overrideSoundId)
     {
         if (overrideSoundId.HasValue)
@@ -295,6 +308,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             NotificationType.Info => _configService.Current.DisableInfoSound,
             NotificationType.Warning => _configService.Current.DisableWarningSound,
             NotificationType.Error => _configService.Current.DisableErrorSound,
+            NotificationType.Download => _configService.Current.DisableDownloadSound,
             _ => false
         };
         
@@ -307,6 +321,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             NotificationType.Info => _configService.Current.CustomInfoSoundId,
             NotificationType.Warning => _configService.Current.CustomWarningSoundId,
             NotificationType.Error => _configService.Current.CustomErrorSoundId,
+            NotificationType.Download => _configService.Current.DownloadSoundId,
             _ => NotificationSounds.GetDefaultSound(type)
         };
     }
@@ -387,7 +402,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void ShowLightlessNotification(NotificationMessage msg)
     {
-        var duration = msg.TimeShownOnScreen ?? TimeSpan.FromSeconds(_configService.Current.DefaultNotificationDurationSeconds);
+        var duration = msg.TimeShownOnScreen ?? GetDefaultDurationForType(msg.Type);
         // GetSoundEffectId will handle checking if the sound is disabled
         ShowNotification(msg.Title ?? "Lightless Sync", msg.Message ?? string.Empty, msg.Type, duration, null, null);
     }

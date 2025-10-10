@@ -72,9 +72,7 @@ public class LightlessConfig : ILightlessConfiguration
     public NotificationLocation WarningNotification { get; set; } = NotificationLocation.Both;
     
     // Lightless Notification Configuration
-    // TODO: clean these
     public bool UseLightlessNotifications { get; set; } = true;
-    public int DefaultNotificationDurationSeconds { get; set; } = 10;
     public bool ShowNotificationProgress { get; set; } = true;
     public NotificationLocation LightlessInfoNotification { get; set; } = NotificationLocation.LightlessUi;
     public NotificationLocation LightlessWarningNotification { get; set; } = NotificationLocation.LightlessUi;
@@ -82,23 +80,45 @@ public class LightlessConfig : ILightlessConfiguration
     public NotificationLocation LightlessPairRequestNotification { get; set; } = NotificationLocation.LightlessUi;
     public NotificationLocation LightlessDownloadNotification { get; set; } = NotificationLocation.TextOverlay;
     
+    // Basic Settings
     public float NotificationOpacity { get; set; } = 0.95f;
-    public bool EnableNotificationAnimations { get; set; } = true;
     public int MaxSimultaneousNotifications { get; set; } = 5;
     public bool AutoDismissOnAction { get; set; } = true;
     public bool DismissNotificationOnClick { get; set; } = false;
     public bool ShowNotificationTimestamp { get; set; } = false;
-    public int NotificationOffsetY { get; set; } = 50;
     
+    // Position & Layout
+    public int NotificationOffsetY { get; set; } = 50;
+    public int NotificationOffsetX { get; set; } = 0;
+    public float NotificationWidth { get; set; } = 350f;
+    public float NotificationSpacing { get; set; } = 8f;
+    public bool NotificationStackUpwards { get; set; } = false;
+    
+    // Animation & Effects
+    public float NotificationAnimationSpeed { get; set; } = 10f;
+    public float NotificationAccentBarWidth { get; set; } = 3f;
+    
+    // Typography
+    public float NotificationFontScale { get; set; } = 1.0f;
+    
+    // Duration per Type
+    public int InfoNotificationDurationSeconds { get; set; } = 10;
+    public int WarningNotificationDurationSeconds { get; set; } = 15;
+    public int ErrorNotificationDurationSeconds { get; set; } = 20;
+    public int PairRequestDurationSeconds { get; set; } = 180;
+    public int DownloadNotificationDurationSeconds { get; set; } = 300;
+    
+    // Sound Settings
     public uint CustomInfoSoundId { get; set; } = 2;  // Se2
-    public uint CustomWarningSoundId { get; set; } = 15; // Se15
-    public uint CustomErrorSoundId { get; set; } = 16; // Se16
+    public uint CustomWarningSoundId { get; set; } = 16; // Se15
+    public uint CustomErrorSoundId { get; set; } = 16; // Se15
     public uint PairRequestSoundId { get; set; } = 5; // Se5
+    public uint DownloadSoundId { get; set; } = 15; // Se14
     public bool DisableInfoSound { get; set; } = false;
     public bool DisableWarningSound { get; set; } = false;
     public bool DisableErrorSound { get; set; } = false;
     public bool DisablePairRequestSound { get; set; } = false;
-    // till here c:
+    public bool DisableDownloadSound { get; set; } = true; // Disabled by default
     public bool UseFocusTarget { get; set; } = false;
     public bool overrideFriendColor { get; set; } = false;
     public bool overridePartyColor { get; set; } = false;
