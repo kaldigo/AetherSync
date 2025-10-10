@@ -1254,7 +1254,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         var selected = i == _lightfinderIconPresetIndex;
                         if (ImGui.Selectable(preview, selected))
                         {
-                            ApplyLightfinderIcon(optionGlyph, i);
+                            _lightfinderIconInput = NameplateHandler.ToIconEditorString(optionGlyph);
+                            _lightfinderIconPresetIndex = i;
                         }
                     }
 
@@ -2594,6 +2595,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _lightfinderIconInput = NameplateHandler.ToIconEditorString(normalizedGlyph);
         _lightfinderIconPresetIndex = presetIndex;
         _lightfinderIconInputInitialized = true;
+        ImGui.SetKeyboardFocusHere(-1);
     }
 
     private void DrawSettingsContent()
