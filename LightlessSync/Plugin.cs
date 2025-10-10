@@ -148,9 +148,12 @@ public sealed class Plugin : IDalamudPlugin
                 s.GetRequiredService<LightlessConfigService>(),
                 s.GetRequiredService<LightlessMediator>(),
                 s.GetRequiredService<PairManager>(),
+                s.GetRequiredService<PairRequestService>(),
                 s.GetRequiredService<ApiController>(),
                 s.GetRequiredService<ServerConfigurationManager>(),
-                s.GetRequiredService<BroadcastService>()));
+                s.GetRequiredService<BroadcastService>(),
+                s.GetRequiredService<BroadcastScannerService>(),
+                s.GetRequiredService<DalamudUtilService>()));
             collection.AddSingleton(s => new PairManager(s.GetRequiredService<ILogger<PairManager>>(), s.GetRequiredService<PairFactory>(),
                 s.GetRequiredService<LightlessConfigService>(), s.GetRequiredService<LightlessMediator>(), contextMenu, s.GetRequiredService<PairProcessingLimiter>()));
             collection.AddSingleton<RedrawManager>();
