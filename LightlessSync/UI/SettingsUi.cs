@@ -2595,7 +2595,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _lightfinderIconInput = NameplateHandler.ToIconEditorString(normalizedGlyph);
         _lightfinderIconPresetIndex = presetIndex;
         _lightfinderIconInputInitialized = true;
-        ImGui.SetKeyboardFocusHere(-1);
     }
 
     private void DrawSettingsContent()
