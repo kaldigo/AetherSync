@@ -221,6 +221,9 @@ public unsafe class NameplateHandler : IMediatorSubscriber
             if (pNode == null)
                 continue;
 
+            if (mpNameplateAddon == null)
+                continue;
+                     
             var cid = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)objectInfo->GameObject);
 
             if (cid == null || !_activeBroadcastingCids.Contains(cid))
@@ -249,6 +252,14 @@ public unsafe class NameplateHandler : IMediatorSubscriber
             var pNameplateTextNode = nameplateObject.NameText;
             bool IsVisible = pNameplateIconNode->AtkResNode.IsVisible() || (pNameplateResNode->IsVisible() && pNameplateTextNode->AtkResNode.IsVisible()) || _configService.Current.LightfinderLabelShowHidden;
             pNode->AtkResNode.ToggleVisibility(IsVisible);
+
+            if (nameplateObject.RootComponentNode == null ||
+            nameplateObject.NameContainer == null ||
+            nameplateObject.NameText == null)
+            {
+                pNode->AtkResNode.ToggleVisibility(false);
+                continue;
+            }
 
             var nameContainer = nameplateObject.NameContainer;
             var nameText = nameplateObject.NameText;
