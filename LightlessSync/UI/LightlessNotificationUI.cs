@@ -28,7 +28,7 @@ public class LightlessNotificationUI : WindowMediatorSubscriberBase
         : base(logger, mediator, "Lightless Notifications##LightlessNotifications", performanceCollector)
     {
         _configService = configService;
-        Flags = ImGuiWindowFlags.NoDecoration | 
+        Flags = ImGuiWindowFlags.NoDecoration |
                 ImGuiWindowFlags.NoMove | 
                 ImGuiWindowFlags.NoResize | 
                 ImGuiWindowFlags.NoSavedSettings |
@@ -117,7 +117,7 @@ public class LightlessNotificationUI : WindowMediatorSubscriberBase
             var viewport = ImGui.GetMainViewport();
             
             // Always position at top (choco doesnt know how to handle top positions how fitting)
-            var baseX = viewport.WorkPos.X + viewport.WorkSize.X - _configService.Current.NotificationWidth - _configService.Current.NotificationOffsetX;
+            var baseX = viewport.WorkPos.X + viewport.WorkSize.X - _configService.Current.NotificationWidth - _configService.Current.NotificationOffsetX - 6f ;
             var baseY = viewport.WorkPos.Y;
             
             // Apply Y offset
