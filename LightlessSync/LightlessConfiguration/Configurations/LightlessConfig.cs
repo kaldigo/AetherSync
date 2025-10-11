@@ -115,11 +115,11 @@ public class LightlessConfig : ILightlessConfiguration
     public uint CustomErrorSoundId { get; set; } = 16; // Se15
     public uint PairRequestSoundId { get; set; } = 5; // Se5
     public uint DownloadSoundId { get; set; } = 15; // Se14
-    public bool DisableInfoSound { get; set; } = false;
-    public bool DisableWarningSound { get; set; } = false;
-    public bool DisableErrorSound { get; set; } = false;
-    public bool DisablePairRequestSound { get; set; } = false;
-    public bool DisableDownloadSound { get; set; } = true; // Disabled by default (annoying)
+    public bool DisableInfoSound { get; set; } = true;
+    public bool DisableWarningSound { get; set; } = true;
+    public bool DisableErrorSound { get; set; } = true;
+    public bool DisablePairRequestSound { get; set; } = true;
+    public bool DisableDownloadSound { get; set; } = true; 
     public bool UseFocusTarget { get; set; } = false;
     public bool overrideFriendColor { get; set; } = false;
     public bool overridePartyColor { get; set; } = false;

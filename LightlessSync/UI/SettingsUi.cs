@@ -2331,21 +2331,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
             ImGui.TreePop();
         }
-
-        ImGui.Separator();
-        ImGui.Dummy(new Vector2(10));
-        _uiShared.BigText("Notifications");
-
-
-        if (_uiShared.MediumTreeNode("Display", UIColors.Get("LightlessPurple")))
-        {
-            _uiShared.DrawHelpText(
-                "Notification settings have been moved to the 'Enhanced Notifications' tab for better organization. You can configure where all notifications appear from there.");
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
-        }
-
+        
         ImGui.Separator();
 
     }
@@ -3993,18 +3979,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 ImGui.Unindent();
 
                 _uiShared.ColoredSeparator(UIColors.Get("LightlessGreen"), 1.5f);
-                ImGui.TreePop();
-            }
-
-            // Pairing Request Notifications Section
-            if (_uiShared.MediumTreeNode("Pairing Request Notifications", UIColors.Get("LightlessBlue")))
-            {
-                UiSharedService.ColorTextWrapped(
-                    "Pairing requests always show as interactive notifications with Accept/Decline buttons. Configure the sound in the Sound Settings table above.",
-                    ImGuiColors.DalamudGrey);
-                ImGuiHelpers.ScaledDummy(3);
-
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessBlue"), 1.5f);
                 ImGui.TreePop();
             }
 
