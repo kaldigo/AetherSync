@@ -20,45 +20,54 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly INotificationManager _notificationManager;
     private readonly IChatGui _chatGui;
+    private readonly PairRequestService _pairRequestService;
+    private readonly HashSet<string> _shownPairRequestNotifications = new();
+
     public NotificationService(
         ILogger<NotificationService> logger,
         LightlessConfigService configService,
         DalamudUtilService dalamudUtilService,
         INotificationManager notificationManager,
         IChatGui chatGui,
-        LightlessMediator mediator) : base(logger, mediator)
+        LightlessMediator mediator,
+        PairRequestService pairRequestService) : base(logger, mediator)
     {
         _logger = logger;
         _configService = configService;
         _dalamudUtilService = dalamudUtilService;
         _notificationManager = notificationManager;
         _chatGui = chatGui;
+        _pairRequestService = pairRequestService;
     }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         Mediator.Subscribe<NotificationMessage>(this, HandleNotificationMessage);
+        Mediator.Subscribe<PairRequestsUpdatedMessage>(this, HandlePairRequestsUpdated);
         return Task.CompletedTask;
     }
+
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-    public void ShowNotification(string title, string message, NotificationType type = NotificationType.Info, 
+
+    public void ShowNotification(string title, string message, NotificationType type = NotificationType.Info,
         TimeSpan? duration = null, List<LightlessNotificationAction>? actions = null, uint? soundEffectId = null)
     {
         var notification = CreateNotification(title, message, type, duration, actions, soundEffectId);
-        
+
         if (_configService.Current.AutoDismissOnAction && notification.Actions.Any())
         {
             WrapActionsWithAutoDismiss(notification);
         }
-        
+
         if (notification.SoundEffectId.HasValue)
         {
             PlayNotificationSound(notification.SoundEffectId.Value);
         }
-        
+
         Mediator.Publish(new LightlessNotificationMessage(notification));
     }
-    
-    private LightlessNotification CreateNotification(string title, string message, NotificationType type, 
+
+    private LightlessNotification CreateNotification(string title, string message, NotificationType type,
         TimeSpan? duration, List<LightlessNotificationAction>? actions, uint? soundEffectId)
     {
         return new LightlessNotification
@@ -73,7 +82,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             CreatedAt = DateTime.UtcNow
         };
     }
-    
+
     private void WrapActionsWithAutoDismiss(LightlessNotification notification)
     {
         foreach (var action in notification.Actions)
@@ -89,16 +98,18 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             };
         }
     }
-    
+
     private void DismissNotification(LightlessNotification notification)
     {
         notification.IsDismissed = true;
         notification.IsAnimatingOut = true;
     }
+
     public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline)
     {
         var notification = new LightlessNotification
         {
+            Id = $"pair_request_{senderId}",
             Title = "Pair Request Received",
             Message = $"{senderName} wants to directly pair with you.",
             Type = NotificationType.PairRequest,
@@ -114,10 +125,10 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         Mediator.Publish(new LightlessNotificationMessage(notification));
     }
-    
+
     private uint? GetPairRequestSoundId() =>
         !_configService.Current.DisablePairRequestSound ? _configService.Current.PairRequestSoundId : null;
-    
+
     private List<LightlessNotificationAction> CreatePairRequestActions(Action onAccept, Action onDecline)
     {
         return new List<LightlessNotificationAction>
@@ -152,6 +163,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             }
         };
     }
+
     public void ShowDownloadCompleteNotification(string fileName, int fileCount, Action? onOpenFolder = null)
     {
         var notification = new LightlessNotification
@@ -171,12 +183,12 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         Mediator.Publish(new LightlessNotificationMessage(notification));
     }
-    
+
     private string FormatDownloadCompleteMessage(string fileName, int fileCount) =>
-        fileCount > 1 
-            ? $"Downloaded {fileCount} files successfully." 
+        fileCount > 1
+            ? $"Downloaded {fileCount} files successfully."
             : $"Downloaded {fileName} successfully.";
-    
+
     private List<LightlessNotificationAction> CreateDownloadCompleteActions(Action? onOpenFolder)
     {
         var actions = new List<LightlessNotificationAction>();
@@ -196,10 +208,12 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 }
             });
         }
-        
+
         return actions;
     }
-    public void ShowErrorNotification(string title, string message, Exception? exception = null, Action? onRetry = null, Action? onViewLog = null)
+
+    public void ShowErrorNotification(string title, string message, Exception? exception = null, Action? onRetry = null,
+        Action? onViewLog = null)
     {
         var notification = new LightlessNotification
         {
@@ -218,14 +232,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         Mediator.Publish(new LightlessNotificationMessage(notification));
     }
-    
+
     private string FormatErrorMessage(string message, Exception? exception) =>
         exception != null ? $"{message}\n\nError: {exception.Message}" : message;
-    
+
     private List<LightlessNotificationAction> CreateErrorActions(Action? onRetry, Action? onViewLog)
     {
         var actions = new List<LightlessNotificationAction>();
-        
+
         if (onRetry != null)
         {
             actions.Add(new LightlessNotificationAction
@@ -241,7 +255,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 }
             });
         }
-        
+
         if (onViewLog != null)
         {
             actions.Add(new LightlessNotificationAction
@@ -253,10 +267,12 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 OnClick = (n) => onViewLog()
             });
         }
-        
+
         return actions;
     }
-    public void ShowPairDownloadNotification(List<(string playerName, float progress, string status)> downloadStatus, int queueWaiting = 0)
+
+    public void ShowPairDownloadNotification(List<(string playerName, float progress, string status)> downloadStatus,
+        int queueWaiting = 0)
     {
         var userDownloads = downloadStatus.Where(x => x.playerName != "Pair Queue").ToList();
         var totalProgress = userDownloads.Count > 0 ? userDownloads.Average(x => x.progress) : 0f;
@@ -272,63 +288,65 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             ShowProgress = true,
             Progress = totalProgress
         };
-        
+
         Mediator.Publish(new LightlessNotificationMessage(notification));
-        
+
         if (AreAllDownloadsCompleted(userDownloads))
         {
             DismissPairDownloadNotification();
         }
     }
-    
-    private string BuildPairDownloadMessage(List<(string playerName, float progress, string status)> userDownloads, int queueWaiting)
+
+    private string BuildPairDownloadMessage(List<(string playerName, float progress, string status)> userDownloads,
+        int queueWaiting)
     {
         var messageParts = new List<string>();
-        
+
         if (queueWaiting > 0)
         {
             messageParts.Add($"Queue: {queueWaiting} waiting");
         }
-        
+
         if (userDownloads.Count > 0)
         {
             var completedCount = userDownloads.Count(x => x.progress >= 1.0f);
             messageParts.Add($"Progress: {completedCount}/{userDownloads.Count} completed");
         }
-        
+
         var activeDownloadLines = BuildActiveDownloadLines(userDownloads);
         if (!string.IsNullOrEmpty(activeDownloadLines))
         {
             messageParts.Add(activeDownloadLines);
         }
-        
+
         return string.Join("\n", messageParts);
     }
-    
+
     private string BuildActiveDownloadLines(List<(string playerName, float progress, string status)> userDownloads)
     {
         var activeDownloads = userDownloads
             .Where(x => x.progress < 1.0f)
             .Take(_configService.Current.MaxConcurrentPairApplications);
-        
+
         if (!activeDownloads.Any()) return string.Empty;
-        
+
         return string.Join("\n", activeDownloads.Select(x => $"• {x.playerName}: {FormatDownloadStatus(x)}"));
     }
-    
-    private string FormatDownloadStatus((string playerName, float progress, string status) download) => download.status switch
-    {
-        "downloading" => $"{download.progress:P0}",
-        "decompressing" => "decompressing",
-        "queued" => "queued",
-        "waiting" => "waiting for slot",
-        _ => download.status
-    };
-    
+
+    private string FormatDownloadStatus((string playerName, float progress, string status) download) =>
+        download.status switch
+        {
+            "downloading" => $"{download.progress:P0}",
+            "decompressing" => "decompressing",
+            "queued" => "queued",
+            "waiting" => "waiting for slot",
+            _ => download.status
+        };
+
     private bool AreAllDownloadsCompleted(List<(string playerName, float progress, string status)> userDownloads) =>
         userDownloads.Any() && userDownloads.All(x => x.progress >= 1.0f);
 
-    public void DismissPairDownloadNotification() => 
+    public void DismissPairDownloadNotification() =>
         Mediator.Publish(new LightlessNotificationDismissMessage("pair_download_progress"));
 
     private TimeSpan GetDefaultDurationForType(NotificationType type) => type switch
@@ -347,7 +365,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         if (IsSoundDisabledForType(type)) return null;
         return GetConfiguredSoundForType(type);
     }
-    
+
     private bool IsSoundDisabledForType(NotificationType type) => type switch
     {
         NotificationType.Info => _configService.Current.DisableInfoSound,
@@ -356,7 +374,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         NotificationType.Download => _configService.Current.DisableDownloadSound,
         _ => false
     };
-    
+
     private uint GetConfiguredSoundForType(NotificationType type) => type switch
     {
         NotificationType.Info => _configService.Current.CustomInfoSoundId,
@@ -387,12 +405,12 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         var location = GetNotificationLocation(msg.Type);
         ShowNotificationLocationBased(msg, location);
     }
-    
+
     private NotificationLocation GetNotificationLocation(NotificationType type) =>
         _configService.Current.UseLightlessNotifications
             ? GetLightlessNotificationLocation(type)
             : GetClassicNotificationLocation(type);
-    
+
     private NotificationLocation GetLightlessNotificationLocation(NotificationType type) => type switch
     {
         NotificationType.Info => _configService.Current.LightlessInfoNotification,
@@ -402,7 +420,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         NotificationType.Download => _configService.Current.LightlessDownloadNotification,
         _ => NotificationLocation.LightlessUi
     };
-    
+
     private NotificationLocation GetClassicNotificationLocation(NotificationType type) => type switch
     {
         NotificationType.Info => _configService.Current.InfoNotification,
@@ -463,8 +481,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             InitialDuration = msg.TimeShownOnScreen ?? TimeSpan.FromSeconds(3)
         });
     }
-    
-    private Dalamud.Interface.ImGuiNotification.NotificationType ConvertToDalamudNotificationType(NotificationType type) => type switch
+
+    private Dalamud.Interface.ImGuiNotification.NotificationType
+        ConvertToDalamudNotificationType(NotificationType type) => type switch
     {
         NotificationType.Error => Dalamud.Interface.ImGuiNotification.NotificationType.Error,
         NotificationType.Warning => Dalamud.Interface.ImGuiNotification.NotificationType.Warning,
@@ -497,14 +516,46 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void PrintInfoChat(string? message)
     {
-        SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] Info: ").AddItalics(message ?? string.Empty);
+        SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] Info: ")
+            .AddItalics(message ?? string.Empty);
         _chatGui.Print(se.BuiltString);
     }
 
     private void PrintWarnChat(string? message)
     {
-        SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] ").AddUiForeground("Warning: " + (message ?? string.Empty), 31).AddUiForegroundOff();
+        SeStringBuilder se = new SeStringBuilder().AddText("[Lightless Sync] ")
+            .AddUiForeground("Warning: " + (message ?? string.Empty), 31).AddUiForegroundOff();
         _chatGui.Print(se.BuiltString);
     }
 
+    private void HandlePairRequestsUpdated(PairRequestsUpdatedMessage _)
+    {
+        var activeRequests = _pairRequestService.GetActiveRequests();
+        var activeRequestIds = activeRequests.Select(r => r.HashedCid).ToHashSet();
+
+        // Dismiss notifications for requests that are no longer active
+        var notificationsToRemove = _shownPairRequestNotifications
+            .Where(hashedCid => !activeRequestIds.Contains(hashedCid))
+            .ToList();
+
+        foreach (var hashedCid in notificationsToRemove)
+        {
+            var notificationId = $"pair_request_{hashedCid}";
+            Mediator.Publish(new LightlessNotificationDismissMessage(notificationId));
+            _shownPairRequestNotifications.Remove(hashedCid);
+        }
+
+        // Show/update notifications for all active requests
+        foreach (var request in activeRequests)
+        {
+            _shownPairRequestNotifications.Add(request.HashedCid);
+            ShowPairRequestNotification(
+                request.DisplayName,
+                request.HashedCid,
+                () => _pairRequestService.AcceptPairRequest(request.HashedCid, request.DisplayName),
+                () => _pairRequestService.DeclinePairRequest(request.HashedCid)
+            );
+        }
+    }
 }
+    

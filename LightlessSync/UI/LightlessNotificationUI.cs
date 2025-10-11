@@ -42,8 +42,6 @@ public class LightlessNotificationUI : WindowMediatorSubscriberBase
                 ImGuiWindowFlags.AlwaysAutoResize;  
                 
         PositionCondition = ImGuiCond.Always;
-        
-        Size = new Vector2(_configService.Current.NotificationWidth, 100);
         SizeCondition = ImGuiCond.FirstUseEver;
         IsOpen = false;
         RespectCloseHotkey = false;
