@@ -116,7 +116,7 @@ public partial class ApiController
         _lightlessNotificationService.ShowPairRequestNotification(
             senderName,
             request.HashedCid,
-            onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid),
+            onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid, senderName),
             onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid));
 
         return Task.CompletedTask;
