@@ -187,7 +187,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         return _requests.RemoveAll(r => now - r.ReceivedAt > Expiration) > 0;
     }
 
-    public void AcceptPairRequest(string hashedCid)
+    public void AcceptPairRequest(string hashedCid, string displayName)
     {
         _ = Task.Run(async () =>
         {
@@ -196,8 +196,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
                 await _apiController.Value.TryPairWithContentId(hashedCid).ConfigureAwait(false);
                 RemoveRequest(hashedCid);
 
-                var display = ResolveDisplayName(hashedCid);
-                var displayText = string.IsNullOrEmpty(display) ? hashedCid : display;
+                var displayText = string.IsNullOrEmpty(displayName) ? hashedCid : displayName;
                 Mediator.Publish(new NotificationMessage(
                     "Pair request accepted",
                     $"Sent a pair request back to {displayText}.",
