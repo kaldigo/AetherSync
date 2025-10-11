@@ -92,14 +92,10 @@ public class LightlessConfig : ILightlessConfiguration
     public int NotificationOffsetX { get; set; } = 0;
     public float NotificationWidth { get; set; } = 350f;
     public float NotificationSpacing { get; set; } = 8f;
-    public bool NotificationStackUpwards { get; set; } = false;
     
     // Animation & Effects
     public float NotificationAnimationSpeed { get; set; } = 10f;
     public float NotificationAccentBarWidth { get; set; } = 3f;
-    
-    // Typography
-    public float NotificationFontScale { get; set; } = 1.0f;
     
     // Duration per Type
     public int InfoNotificationDurationSeconds { get; set; } = 10;
@@ -107,8 +103,6 @@ public class LightlessConfig : ILightlessConfiguration
     public int ErrorNotificationDurationSeconds { get; set; } = 20;
     public int PairRequestDurationSeconds { get; set; } = 180;
     public int DownloadNotificationDurationSeconds { get; set; } = 300;
-    
-    // Sound Settings
     public uint CustomInfoSoundId { get; set; } = 2;  // Se2
     public uint CustomWarningSoundId { get; set; } = 16; // Se15
     public uint CustomErrorSoundId { get; set; } = 16; // Se15
@@ -118,7 +112,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool DisableWarningSound { get; set; } = false;
     public bool DisableErrorSound { get; set; } = false;
     public bool DisablePairRequestSound { get; set; } = false;
-    public bool DisableDownloadSound { get; set; } = true; // Disabled by default
+    public bool DisableDownloadSound { get; set; } = true; // Disabled by default (annoying)
     public bool UseFocusTarget { get; set; } = false;
     public bool overrideFriendColor { get; set; } = false;
     public bool overridePartyColor { get; set; } = false;

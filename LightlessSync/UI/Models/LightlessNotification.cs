@@ -15,12 +15,9 @@ public class LightlessNotification
     public List<LightlessNotificationAction> Actions { get; set; } = new();
     public bool ShowProgress { get; set; } = false;
     public float Progress { get; set; } = 0f;
-    public bool IsMinimized { get; set; } = false;
     public float AnimationProgress { get; set; } = 0f;
     public bool IsAnimatingIn { get; set; } = true;
     public bool IsAnimatingOut { get; set; } = false;
-
-    // Sound properties
     public uint? SoundEffectId { get; set; } = null;
 }
 public class LightlessNotificationAction
