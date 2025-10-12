@@ -44,7 +44,21 @@ public class LightlessProfileManager : MediatorSubscriberBase
             else
                 _lightlessUserProfiles.Clear();
         });
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) => _lightlessUserProfiles.Clear());
+
+        Mediator.Subscribe<ClearProfileGroupDataMessage>(this, (msg) =>
+        {
+            if (msg.GroupData != null)
+                _lightlessGroupProfiles.Remove(msg.GroupData, out _);
+            else
+                _lightlessGroupProfiles.Clear();
+        });
+
+        Mediator.Subscribe<DisconnectedMessage>(this, (_) =>
+        {
+            _lightlessUserProfiles.Clear();
+            _lightlessGroupProfiles.Clear();
+        }
+        );
     }
 
     public LightlessUserProfileData GetLightlessUserProfile(UserData data)
