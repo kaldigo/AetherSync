@@ -19,3 +19,9 @@ public enum NotificationType
     PairRequest,
     Download
 }
+
+public enum NotificationCorner
+{
+    Right,
+    Left
+}
