@@ -3500,7 +3500,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 {
                     ImGui.TableSetupColumn("Notification Type", ImGuiTableColumnFlags.WidthFixed, 200f * ImGuiHelpers.GlobalScale);
                     ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch);
-                    ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 40f * ImGuiHelpers.GlobalScale);
+                    ImGui.TableSetupColumn("Test", ImGuiTableColumnFlags.WidthFixed, 40f * ImGuiHelpers.GlobalScale);
                     ImGui.TableHeadersRow();
 
                     ImGui.TableNextRow();
