@@ -32,8 +32,9 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly FileDialogManager _fileDialogManager;
     private readonly UiSharedService _uiSharedService;
-    private LightlessGroupProfileData _profileData = null;
     private List<BannedGroupUserDto> _bannedUsers = [];
+    private LightlessGroupProfileData? _profileData = null;
+    private GroupData? _lastProfileGroup = null;
     private bool _adjustedForScollBarsLocalProfile = false;
     private bool _adjustedForScollBarsOnlineProfile = false;
     private string _descriptionText = string.Empty;
@@ -86,9 +87,15 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     protected override void DrawInternal()
     {
         if (!_isModerator && !_isOwner) return;
-
+        //_logger.LogInformation("Drawing Syncshell Admin UI for {group}", GroupFullInfo.GroupAliasOrGID);
         GroupFullInfo = _pairManager.Groups[GroupFullInfo.Group];
-        _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group);
+
+        
+        if (_lastProfileGroup == null || !_lastProfileGroup.Equals(GroupFullInfo.Group) || _profileData == null || ReferenceEquals(_profileData, _lightlessProfileManager.LoadingProfileGroupData))
+        {
+            _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group);
+            _lastProfileGroup = GroupFullInfo.Group;
+        }
 
         using var id = ImRaii.PushId("syncshell_admin_" + GroupFullInfo.GID);
         using (_uiSharedService.UidFont.Push())
