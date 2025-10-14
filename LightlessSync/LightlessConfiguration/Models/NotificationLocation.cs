@@ -17,7 +17,8 @@ public enum NotificationType
     Warning,
     Error,
     PairRequest,
-    Download
+    Download,
+    Performance
 }
 
 public enum NotificationCorner
