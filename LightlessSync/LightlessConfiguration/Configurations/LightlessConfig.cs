@@ -125,6 +125,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool DisablePairRequestSound { get; set; } = true;
     public bool DisablePerformanceSound { get; set; } = true;
     public bool ShowPerformanceNotificationActions { get; set; } = true;
+    public bool ShowPairRequestNotificationActions { get; set; } = true;
     public bool UseFocusTarget { get; set; } = false;
     public bool overrideFriendColor { get; set; } = false;
     public bool overridePartyColor { get; set; } = false;
