@@ -172,9 +172,3 @@ changelog:
           - "Removed Pin/Remove/Ban buttons on Owners when viewing as moderator."
           - "Fixed nameplate bug in PvP."
           - "Added 1 or 3 day options for inactive check."
-
-  - name: "Template"
-    tagline: ""
-    date: "October 15th 2025"
-    is_current: false
-    message: "Thank you for using Lightless Sync!\n\nThis update brings quality of life improvements and polish to the user experience.\nWe're committed to helping you share your character with others seamlessly.\n\nIf you have any suggestions or encounter any issues, please let us know on Discord or GitHub!\n\n- The Lightless Team"

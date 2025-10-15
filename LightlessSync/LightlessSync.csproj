@@ -66,9 +66,6 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <EmbeddedResource Include="UI\Changelog\changelog.yaml" />
-    <EmbeddedResource Include="UI\Changelog\supporters.txt" />
-    <EmbeddedResource Include="UI\Changelog\contributors.txt" />
-    <EmbeddedResource Include="UI\Changelog\credits.txt" />
     <EmbeddedResource Include="Localization\de.json" />
     <EmbeddedResource Include="Localization\fr.json" />
   </ItemGroup>
