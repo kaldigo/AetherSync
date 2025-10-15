@@ -1,0 +1,2 @@
+UI design inspired by Brio's update window (Etheirys/Brio). Thanks to their team for the great UX ideas.
+Special thanks to the Dalamud team and the XIV modding ecosystem for tooling & APIs.
