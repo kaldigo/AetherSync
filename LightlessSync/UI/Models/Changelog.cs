@@ -5,6 +5,7 @@ namespace LightlessSync.UI.Models
         public string Tagline { get; init; } = string.Empty;
         public string Subline { get; init; } = string.Empty;
         public List<ChangelogEntry> Changelog { get; init; } = new();
+        public List<CreditCategory>? Credits { get; init; }
     }
 
     public class ChangelogEntry
@@ -21,5 +22,17 @@ namespace LightlessSync.UI.Models
     {
         public string Number { get; init; } = string.Empty;
         public List<string> Items { get; init; } = new();
+    }
+
+    public class CreditCategory
+    {
+        public string Category { get; init; } = string.Empty;
+        public List<CreditItem> Items { get; init; } = new();
+    }
+
+    public class CreditItem
+    {
+        public string Name { get; init; } = string.Empty;
+        public string Role { get; init; } = string.Empty;
     }
 }
