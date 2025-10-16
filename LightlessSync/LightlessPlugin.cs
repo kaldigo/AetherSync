@@ -132,15 +132,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
             _lightlessConfigService.Current.HasValidSetup() && 
             _serverConfigurationManager.HasValidConfig())
         {
-            // Update the last seen version to current version
-            _lightlessConfigService.Current.LastSeenVersion = currentVersion;
-            _lightlessConfigService.Save();
-            
-            // Only show update notes if this isn't the first run
-            if (!string.IsNullOrEmpty(lastSeen))
-            {
-                Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi)));
-            }
+            Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi)));
         }
     }
 
