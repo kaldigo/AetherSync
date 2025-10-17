@@ -4,7 +4,8 @@ changelog:
   - name: "v1.12.3"
     tagline: "FILLER"
     date: "October 15th 2025"
-    is_current: true
+    # be sure to set this every new version
+    isCurrent: true
     versions:
       - number: "New Features"
         icon: ""
@@ -22,7 +23,6 @@ changelog:
   - name: "v1.12.2"
     tagline: "LightFinder fixes, Notifications overhaul"
     date: "October 12th 2025"
-    is_current: false
     versions:
       - number: "LightFinder"
         icon: ""
@@ -50,7 +50,6 @@ changelog:
   - name: "v1.12.1"
     tagline: "LightFinder customization and download limiter"
     date: "October 8th 2025"
-    is_current: false
     versions:
       - number: "New Features"
         icon: ""
@@ -69,7 +68,6 @@ changelog:
   - name: "v1.12.0"
     tagline: "LightFinder - Major feature release"
     date: "October 5th 2025"
-    is_current: false
     versions:
       - number: "Major Features"
         icon: ""
@@ -96,7 +94,6 @@ changelog:
   - name: "v1.11.12"
     tagline: "Syncshell grouping and performance options"
     date: "September 16th 2025"
-    is_current: false
     versions:
       - number: "New Features"
         icon: ""
@@ -118,7 +115,6 @@ changelog:
   - name: "v1.11.9"
     tagline: "File cache improvements"
     date: "September 13th 2025"
-    is_current: false
     versions:
       - number: "Bug Fixes"
         icon: ""
@@ -129,7 +125,6 @@ changelog:
   - name: "v1.11.8"
     tagline: "Hotfix - UI and exception handling"
     date: "September 12th 2025"
-    is_current: false
     versions:
       - number: "Bug Fixes"
         icon: ""
@@ -141,7 +136,6 @@ changelog:
   - name: "v1.11.7"
     tagline: "Hotfix - UI loading and warnings"
     date: "September 12th 2025"
-    is_current: false
     versions:
       - number: "Bug Fixes"
         icon: ""
@@ -152,7 +146,6 @@ changelog:
   - name: "v1.11.6"
     tagline: "Admin panel rework and new features"
     date: "September 11th 2025"
-    is_current: false
     versions:
       - number: "New Features"
         icon: ""
