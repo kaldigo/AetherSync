@@ -359,6 +359,10 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                     {
                         UiSharedService.TextWrapped(_descriptionText);
                     }
+                    var nsfw = profile.IsNSFW;
+                    ImGui.BeginDisabled();
+                    ImGui.Checkbox("Is NSFW", ref nsfw);
+                    ImGui.EndDisabled();
                     ImGui.EndChildFrame();
                 }
 
