@@ -589,6 +589,11 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
                 
                 IsOpen = false;
             }
+            
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("You can view this window again in the settings (title menu)");
+            }
         }
     }
 
