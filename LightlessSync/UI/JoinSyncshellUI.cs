@@ -110,7 +110,6 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
                 ? Convert.FromBase64String(_lightlessLogo)
                 : Convert.FromBase64String(_groupProfile.PictureBase64);
             string? profileDescription = string.IsNullOrEmpty(_groupProfile.Description) ? _defaultDescription : _groupProfile.Description;
-            string? profileTags = string.IsNullOrEmpty(_groupProfile.Description) ? _defaultTags : _groupProfile.Tags;
 
             _pfpTextureWrap?.Dispose();
             _pfpTextureWrap = _uiSharedService.LoadImage(profilePicture);
