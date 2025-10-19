@@ -117,13 +117,14 @@ public partial class ApiController
     }
     public async Task<GroupProfileDto> GroupGetProfile(GroupDto dto)
     {
+        CheckConnection();
         if (!IsConnected) return new GroupProfileDto(Group: dto.Group, Description: null, Tags: null, PictureBase64: null, IsNsfw: false, IsDisabled: false);
         return await _lightlessHub!.InvokeAsync<GroupProfileDto>(nameof(GroupGetProfile), dto).ConfigureAwait(false);
     }
 
     public async Task GroupSetProfile(GroupProfileDto dto)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(GroupSetProfile), dto).ConfigureAwait(false);
     }
 
@@ -149,7 +150,6 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<List<GroupJoinDto>>(nameof(GetBroadcastedGroups), broadcastEntries)
             .ConfigureAwait(false);
     }
-
 
     private void CheckConnection()
     {
