@@ -607,5 +607,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         ServerState = state;
     }
+
+    public Task<UserProfileDto?> UserGetLightfinderProfile(string hashedCid)
+    {
+        throw new NotImplementedException();
+    }
 }
 #pragma warning restore MA0040
