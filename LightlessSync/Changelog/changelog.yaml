@@ -1,25 +1,36 @@
 tagline: "Lightless Sync v1.12.3"
-subline: "FILLER"
+subline: "LightSpeed, Welcome Screen, and More!"
 changelog:
   - name: "v1.12.3"
-    tagline: "FILLER"
+    tagline: "LightSpeed, Welcome Screen, and More!"
     date: "October 15th 2025"
     # be sure to set this every new version
     isCurrent: true
     versions:
-      - number: "New Features"
+      - number: "LightSpeed"
+        icon: ""
+        items:
+          - "New way to download that will download mods directly from the file server"
+          - "LightSpeed is in BETA and should be faster than the batch downloading"
+      - number: "Welcome Screen + Additional Features"
         icon: ""
         items:
           - "New in-game Patch Notes window."
           - "Credits section to thank contributors and supporters."
           - "Patch notes only show after updates, not during first-time setup."
+          - "Syncshell Rework stared: Profiles have been added (more features using this will come later)."
       - number: "Notifications"
         icon: ""
         items:
           - "More customizable notification options."
           - "Perfomance limiter shows as notifications."
           - "All notifications can be configured or disabled in Settings → Notifications."
-
+      - number: "Bugfixes"
+        icon: ""
+        items:
+          - "Added more safety checks to nameplates"
+          - "Removed a line in SyncshellUI potentially causing NullPointers"
+          - "Additional safety checks in PlayerData.Factory"
   - name: "v1.12.2"
     tagline: "LightFinder fixes, Notifications overhaul"
     date: "October 12th 2025"
