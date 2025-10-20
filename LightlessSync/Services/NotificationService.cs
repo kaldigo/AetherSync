@@ -568,7 +568,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             senderName,
             request.HashedCid,
             onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid, senderName),
-            onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid));
+            onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid, senderName));
     }
 
     private void HandlePairRequestsUpdated(PairRequestsUpdatedMessage _)
