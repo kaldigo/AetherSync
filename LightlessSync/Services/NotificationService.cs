@@ -608,7 +608,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         Mediator.Publish(new LightlessNotificationMessage(notification));
 
-        if (AreAllDownloadsCompleted(userDownloads))
+        if (userDownloads.Count == 0 || AreAllDownloadsCompleted(userDownloads))
         {
             Mediator.Publish(new LightlessNotificationDismissMessage("pair_download_progress"));
         }
