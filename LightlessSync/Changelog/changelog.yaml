@@ -25,6 +25,7 @@ changelog:
           - "More customizable notification options."
           - "Perfomance limiter shows as notifications."
           - "All notifications can be configured or disabled in Settings → Notifications."
+          - "Cleaning up notifications implementation"
       - number: "Bugfixes"
         icon: ""
         items:
