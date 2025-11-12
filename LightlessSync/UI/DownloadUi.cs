@@ -58,13 +58,21 @@ public class DownloadUi : WindowMediatorSubscriberBase
 
         IsOpen = true;
 
-        Mediator.Subscribe<DownloadStartedMessage>(this, (msg) => _currentDownloads[msg.DownloadId] = msg.DownloadStatus);
+        Mediator.Subscribe<DownloadStartedMessage>(this, (msg) => 
+        {
+            _currentDownloads[msg.DownloadId] = msg.DownloadStatus;
+            _notificationDismissed = false;
+        });
         Mediator.Subscribe<DownloadFinishedMessage>(this, (msg) => 
         {
             _currentDownloads.TryRemove(msg.DownloadId, out _);
-            if (!_currentDownloads.Any())
+            
+            // Dismiss notification if all downloads are complete
+            if (!_currentDownloads.Any() && !_notificationDismissed)
             {
                 Mediator.Publish(new LightlessNotificationDismissMessage("pair_download_progress"));
+                _notificationDismissed = true;
+                _lastDownloadStateHash = 0;
             }
         });
         Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen = false);
@@ -361,5 +369,4 @@ public class DownloadUi : WindowMediatorSubscriberBase
             }
         }
     }
-
 }

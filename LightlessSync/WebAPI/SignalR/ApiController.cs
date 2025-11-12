@@ -2,6 +2,7 @@ using Dalamud.Utility;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
+using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.SignalR;
@@ -607,6 +608,41 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     }
 
     public Task<UserProfileDto?> UserGetLightfinderProfile(string hashedCid)
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task UpdateChatPresence(ChatPresenceUpdateDto presence)
+    {   
+        throw new NotImplementedException(); 
+    }
+
+    public Task Client_ChatReceive(ChatMessageDto message)
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task<IReadOnlyList<ZoneChatChannelInfoDto>> GetZoneChatChannels()
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task<IReadOnlyList<GroupChatChannelInfoDto>> GetGroupChatChannels()
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task SendChatMessage(ChatSendRequestDto request)
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task ReportChatMessage(ChatReportSubmitDto request)
+    {
+        throw new NotImplementedException();
+    }
+
+    public Task<ChatParticipantResolveResultDto?> ResolveChatParticipant(ChatParticipantResolveRequestDto request)
     {
         throw new NotImplementedException();
     }
