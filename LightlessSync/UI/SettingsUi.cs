@@ -1915,7 +1915,10 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                         UiSharedService.TextWrapped(
                             $"Storage validation is running: {_currentProgress.Item1}/{_currentProgress.Item2}");
-                        UiSharedService.TextWrapped($"Current item: {_currentProgress.Item3.ResolvedFilepath}");
+                        if (_currentProgress.Item3 != null)
+                        {
+                            UiSharedService.TextWrapped($"Current item: {_currentProgress.Item3.ResolvedFilepath}");
+                        }
                     }
                 }
             }
