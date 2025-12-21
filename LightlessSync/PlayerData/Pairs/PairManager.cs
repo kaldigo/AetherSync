@@ -1,497 +1,577 @@
-using Dalamud.Plugin.Services;
+using System.Diagnostics.CodeAnalysis;
 using LightlessSync.API.Data;
-using LightlessSync.API.Data.Comparer;
-using LightlessSync.API.Data.Extensions;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
-using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.PlayerData.Factories;
-using LightlessSync.Services;
-
-using LightlessSync.Services.Events;
-using LightlessSync.Services.Mediator;
-using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-public sealed class PairManager : DisposableMediatorSubscriberBase
+/// <summary>
+///     in memory state for pairs, groups, and syncshells
+/// </summary>
+public sealed class PairManager
 {
-    private readonly ConcurrentDictionary<UserData, Pair> _allClientPairs = new(UserDataComparer.Instance);
-    private readonly ConcurrentDictionary<GroupData, GroupFullInfoDto> _allGroups = new(GroupDataComparer.Instance);
-    private readonly LightlessConfigService _configurationService;
-    private readonly IContextMenu _dalamudContextMenu;
-    private readonly PairFactory _pairFactory;
-    private Lazy<List<Pair>> _directPairsInternal;
-    private Lazy<Dictionary<GroupFullInfoDto, List<Pair>>> _groupPairsInternal;
-    private Lazy<Dictionary<Pair, List<GroupFullInfoDto>>> _pairsWithGroupsInternal;
-    private readonly PairProcessingLimiter _pairProcessingLimiter;
-    private readonly ConcurrentQueue<(Pair Pair, OnlineUserIdentDto? Ident)> _pairCreationQueue = new();
-    private CancellationTokenSource _pairCreationCts = new();
-    private int _pairCreationProcessorRunning;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, PairConnection> _pairs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Syncshell> _groups = new(StringComparer.Ordinal);
 
-    public PairManager(ILogger<PairManager> logger, PairFactory pairFactory,
-                LightlessConfigService configurationService, LightlessMediator mediator,
-                IContextMenu dalamudContextMenu, PairProcessingLimiter pairProcessingLimiter) : base(logger, mediator)
+    public PairConnection? LastAddedUser { get; private set; }
+
+    public IReadOnlyDictionary<string, PairConnection> GetAllPairs()
     {
-        _pairFactory = pairFactory;
-        _configurationService = configurationService;
-        _dalamudContextMenu = dalamudContextMenu;
-        _pairProcessingLimiter = pairProcessingLimiter;
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) => ClearPairs());
-        Mediator.Subscribe<CutsceneEndMessage>(this, (_) => ReapplyPairData());
-        _directPairsInternal = DirectPairsLazy();
-        _groupPairsInternal = GroupPairsLazy();
-        _pairsWithGroupsInternal = PairsWithGroupsLazy();
-
-        _dalamudContextMenu.OnMenuOpened += DalamudContextMenuOnOnOpenGameObjectContextMenu;
-    }
-
-    public List<Pair> DirectPairs => _directPairsInternal.Value;
-
-    public Dictionary<GroupFullInfoDto, List<Pair>> GroupPairs => _groupPairsInternal.Value;
-    public Dictionary<GroupData, GroupFullInfoDto> Groups => _allGroups.ToDictionary(k => k.Key, k => k.Value);
-    public Pair? LastAddedUser { get; internal set; }
-    public Dictionary<Pair, List<GroupFullInfoDto>> PairsWithGroups => _pairsWithGroupsInternal.Value;
-
-    public void AddGroup(GroupFullInfoDto dto)
-    {
-        _allGroups[dto.Group] = dto;
-        RecreateLazy();
-    }
-
-    public void AddGroupPair(GroupPairFullInfoDto dto)
-    {
-        if (!_allClientPairs.ContainsKey(dto.User))
-            _allClientPairs[dto.User] = _pairFactory.Create(new UserFullPairDto(dto.User, API.Data.Enum.IndividualPairStatus.None,
-                [dto.Group.GID], dto.SelfToOtherPermissions, dto.OtherToSelfPermissions));
-        else _allClientPairs[dto.User].UserPair.Groups.Add(dto.GID);
-        RecreateLazy();
-    }
-
-    public Pair? GetPairByUID(string uid)
-    {
-        var existingPair = _allClientPairs.FirstOrDefault(f => f.Key.UID == uid);
-        if (!Equals(existingPair, default(KeyValuePair<UserData, Pair>)))
+        lock (_gate)
         {
-            return existingPair.Value;
+            return new Dictionary<string, PairConnection>(_pairs);
         }
-
-        return null;
     }
 
-    public void AddUserPair(UserFullPairDto dto)
+    public IReadOnlyDictionary<string, Syncshell> GetAllGroups()
     {
-        if (!_allClientPairs.ContainsKey(dto.User))
+        lock (_gate)
         {
-            _allClientPairs[dto.User] = _pairFactory.Create(dto);
+            return new Dictionary<string, Syncshell>(_groups);
         }
-        else
-        {
-            _allClientPairs[dto.User].UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-            _allClientPairs[dto.User].ApplyLastReceivedData();
-        }
-
-        RecreateLazy();
     }
 
-    public void AddUserPair(UserPairDto dto, bool addToLastAddedUser = true)
+    public PairConnection? GetLastAddedUser()
     {
-        if (!_allClientPairs.ContainsKey(dto.User))
+        lock (_gate)
         {
-            _allClientPairs[dto.User] = _pairFactory.Create(dto);
+            return LastAddedUser;
         }
-        else
-        {
-            addToLastAddedUser = false;
-        }
-
-        _allClientPairs[dto.User].UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-        _allClientPairs[dto.User].UserPair.OwnPermissions = dto.OwnPermissions;
-        _allClientPairs[dto.User].UserPair.OtherPermissions = dto.OtherPermissions;
-        if (addToLastAddedUser)
-            LastAddedUser = _allClientPairs[dto.User];
-        _allClientPairs[dto.User].ApplyLastReceivedData();
-        RecreateLazy();
     }
 
-    public void ClearPairs()
+    public void ClearLastAddedUser()
     {
-        Logger.LogDebug("Clearing all Pairs");
-        ResetPairCreationQueue();
-        DisposePairs();
-        _allClientPairs.Clear();
-        _allGroups.Clear();
-        RecreateLazy();
-    }
-
-    public List<Pair> GetOnlineUserPairs() => _allClientPairs.Where(p => !string.IsNullOrEmpty(p.Value.GetPlayerNameHash())).Select(p => p.Value).ToList();
-
-    public int GetVisibleUserCount() => _allClientPairs.Count(p => p.Value.IsVisible);
-
-    public List<UserData> GetVisibleUsers() => [.. _allClientPairs.Where(p => p.Value.IsVisible).Select(p => p.Key)];
-
-    public void MarkPairOffline(UserData user)
-    {
-        if (_allClientPairs.TryGetValue(user, out var pair))
+        lock (_gate)
         {
-            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
-            pair.MarkOffline();
+            LastAddedUser = null;
         }
-
-        RecreateLazy();
     }
 
-    public void MarkPairOnline(OnlineUserIdentDto dto, bool sendNotif = true)
+    public void ClearAll()
     {
-        if (!_allClientPairs.ContainsKey(dto.User)) throw new InvalidOperationException("No user found for " + dto);
-
-        Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
-
-        var pair = _allClientPairs[dto.User];
-        if (pair.HasCachedPlayer)
+        lock (_gate)
         {
-            RecreateLazy();
-            return;
+            _pairs.Clear();
+            _groups.Clear();
+            LastAddedUser = null;
         }
-
-        if (sendNotif && _configurationService.Current.ShowOnlineNotifications
-            && (_configurationService.Current.ShowOnlineNotificationsOnlyForIndividualPairs && pair.IsDirectlyPaired && !pair.IsOneSidedPair
-            || !_configurationService.Current.ShowOnlineNotificationsOnlyForIndividualPairs)
-            && (_configurationService.Current.ShowOnlineNotificationsOnlyForNamedPairs && !string.IsNullOrEmpty(pair.GetNote())
-            || !_configurationService.Current.ShowOnlineNotificationsOnlyForNamedPairs))
-        {
-            string? note = pair.GetNote();
-            var msg = !string.IsNullOrEmpty(note)
-                ? $"{note} ({pair.UserData.AliasOrUID}) is now online"
-                : $"{pair.UserData.AliasOrUID} is now online";
-            Mediator.Publish(new NotificationMessage("User online", msg, NotificationType.Info, TimeSpan.FromSeconds(5)));
-        }
-
-        QueuePairCreation(pair, dto);
-
-        RecreateLazy();
     }
 
-    public void ReceiveCharaData(OnlineUserCharaDataDto dto)
+    public PairOperationResult<PairConnection> GetPair(string userId)
     {
-        if (!_allClientPairs.TryGetValue(dto.User, out var pair)) throw new InvalidOperationException("No user found for " + dto.User);
-
-        Mediator.Publish(new EventMessage(new Event(pair.UserData, nameof(PairManager), EventSeverity.Informational, "Received Character Data")));
-        _allClientPairs[dto.User].ApplyData(dto);
-    }
-
-    public void RemoveGroup(GroupData data)
-    {
-        _allGroups.TryRemove(data, out _);
-
-        foreach (var item in _allClientPairs.ToList())
+        lock (_gate)
         {
-            item.Value.UserPair.Groups.Remove(data.GID);
-
-            if (!item.Value.HasAnyConnection())
+            if (_pairs.TryGetValue(userId, out var connection))
             {
-                item.Value.MarkOffline();
-                _allClientPairs.TryRemove(item.Key, out _);
-            }
-        }
-
-        RecreateLazy();
-    }
-
-    public void RemoveGroupPair(GroupPairDto dto)
-    {
-        if (_allClientPairs.TryGetValue(dto.User, out var pair))
-        {
-            pair.UserPair.Groups.Remove(dto.Group.GID);
-
-            if (!pair.HasAnyConnection())
-            {
-                pair.MarkOffline();
-                _allClientPairs.TryRemove(dto.User, out _);
-            }
-        }
-
-        RecreateLazy();
-    }
-
-    public void RemoveUserPair(UserDto dto)
-    {
-        if (_allClientPairs.TryGetValue(dto.User, out var pair))
-        {
-            pair.UserPair.IndividualPairStatus = API.Data.Enum.IndividualPairStatus.None;
-
-            if (!pair.HasAnyConnection())
-            {
-                pair.MarkOffline();
-                _allClientPairs.TryRemove(dto.User, out _);
-            }
-        }
-
-        RecreateLazy();
-    }
-
-    public void SetGroupInfo(GroupInfoDto dto)
-    {
-        _allGroups[dto.Group].Group = dto.Group;
-        _allGroups[dto.Group].Owner = dto.Owner;
-        _allGroups[dto.Group].GroupPermissions = dto.GroupPermissions;
-
-        RecreateLazy();
-    }
-
-    public void UpdatePairPermissions(UserPermissionsDto dto)
-    {
-        if (!_allClientPairs.TryGetValue(dto.User, out var pair))
-        {
-            throw new InvalidOperationException("No such pair for " + dto);
-        }
-
-        if (pair.UserPair == null) throw new InvalidOperationException("No direct pair for " + dto);
-
-        if (pair.UserPair.OtherPermissions.IsPaused() != dto.Permissions.IsPaused())
-        {
-            Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
-        }
-
-        pair.UserPair.OtherPermissions = dto.Permissions;
-
-        Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
-            pair.UserPair.OtherPermissions.IsPaused(),
-            pair.UserPair.OtherPermissions.IsDisableAnimations(),
-            pair.UserPair.OtherPermissions.IsDisableSounds(),
-            pair.UserPair.OtherPermissions.IsDisableVFX());
-
-        if (!pair.IsPaused)
-            pair.ApplyLastReceivedData();
-
-        RecreateLazy();
-    }
-
-    public void UpdateSelfPairPermissions(UserPermissionsDto dto)
-    {
-        if (!_allClientPairs.TryGetValue(dto.User, out var pair))
-        {
-            throw new InvalidOperationException("No such pair for " + dto);
-        }
-
-        if (pair.UserPair.OwnPermissions.IsPaused() != dto.Permissions.IsPaused())
-        {
-            Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
-        }
-
-        pair.UserPair.OwnPermissions = dto.Permissions;
-
-        Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
-            pair.UserPair.OwnPermissions.IsPaused(),
-            pair.UserPair.OwnPermissions.IsDisableAnimations(),
-            pair.UserPair.OwnPermissions.IsDisableSounds(),
-            pair.UserPair.OwnPermissions.IsDisableVFX());
-
-        if (!pair.IsPaused)
-            pair.ApplyLastReceivedData();
-
-        RecreateLazy();
-    }
-
-    internal void ReceiveUploadStatus(UserDto dto)
-    {
-        if (_allClientPairs.TryGetValue(dto.User, out var existingPair) && existingPair.IsVisible)
-        {
-            existingPair.SetIsUploading();
-        }
-    }
-
-    internal void SetGroupPairStatusInfo(GroupPairUserInfoDto dto)
-    {
-        _allGroups[dto.Group].GroupPairUserInfos[dto.UID] = dto.GroupUserInfo;
-        RecreateLazy();
-    }
-
-    internal void SetGroupPermissions(GroupPermissionDto dto)
-    {
-        _allGroups[dto.Group].GroupPermissions = dto.Permissions;
-        RecreateLazy();
-    }
-
-    internal void SetGroupStatusInfo(GroupPairUserInfoDto dto)
-    {
-        _allGroups[dto.Group].GroupUserInfo = dto.GroupUserInfo;
-        RecreateLazy();
-    }
-
-    internal void UpdateGroupPairPermissions(GroupPairUserPermissionDto dto)
-    {
-        _allGroups[dto.Group].GroupUserPermissions = dto.GroupPairPermissions;
-        RecreateLazy();
-    }
-
-    internal void UpdateIndividualPairStatus(UserIndividualPairStatusDto dto)
-    {
-        if (_allClientPairs.TryGetValue(dto.User, out var pair))
-        {
-            pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-            RecreateLazy();
-        }
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-
-        ResetPairCreationQueue();
-        _dalamudContextMenu.OnMenuOpened -= DalamudContextMenuOnOnOpenGameObjectContextMenu;
-
-        DisposePairs();
-    }
-
-    private void DalamudContextMenuOnOnOpenGameObjectContextMenu(Dalamud.Game.Gui.ContextMenu.IMenuOpenedArgs args)
-    {
-        if (args.MenuType == Dalamud.Game.Gui.ContextMenu.ContextMenuType.Inventory) return;
-        if (!_configurationService.Current.EnableRightClickMenus) return;
-
-        foreach (var pair in _allClientPairs.Where((p => p.Value.IsVisible)))
-        {
-            pair.Value.AddContextMenu(args);
-        }
-    }
-
-    private Lazy<List<Pair>> DirectPairsLazy() => new(() => _allClientPairs.Select(k => k.Value)
-        .Where(k => k.IndividualPairStatus != API.Data.Enum.IndividualPairStatus.None).ToList());
-
-    private void DisposePairs()
-    {
-        Logger.LogDebug("Disposing all Pairs");
-        Parallel.ForEach(_allClientPairs, item =>
-        {
-            item.Value.MarkOffline(wait: false);
-        });
-
-        RecreateLazy();
-    }
-
-    private Lazy<Dictionary<GroupFullInfoDto, List<Pair>>> GroupPairsLazy()
-    {
-        return new Lazy<Dictionary<GroupFullInfoDto, List<Pair>>>(() =>
-        {
-            Dictionary<GroupFullInfoDto, List<Pair>> outDict = [];
-            foreach (var group in _allGroups)
-            {
-                outDict[group.Value] = _allClientPairs.Select(p => p.Value).Where(p => p.UserPair.Groups.Exists(g => GroupDataComparer.Instance.Equals(group.Key, new(g)))).ToList();
-            }
-            return outDict;
-        });
-    }
-
-    private Lazy<Dictionary<Pair, List<GroupFullInfoDto>>> PairsWithGroupsLazy()
-    {
-        return new Lazy<Dictionary<Pair, List<GroupFullInfoDto>>>(() =>
-        {
-            Dictionary<Pair, List<GroupFullInfoDto>> outDict = [];
-
-            foreach (var pair in _allClientPairs.Select(k => k.Value))
-            {
-                outDict[pair] = _allGroups.Where(k => pair.UserPair.Groups.Contains(k.Key.GID, StringComparer.Ordinal)).Select(k => k.Value).ToList();
+                return PairOperationResult<PairConnection>.Ok(connection);
             }
 
-            return outDict;
-        });
-    }
-
-    private void QueuePairCreation(Pair pair, OnlineUserIdentDto? dto)
-    {
-        if (pair.HasCachedPlayer)
-        {
-            RecreateLazy();
-            return;
-        }
-
-        _pairCreationQueue.Enqueue((pair, dto));
-        StartPairCreationProcessor();
-    }
-
-    private void StartPairCreationProcessor()
-    {
-        if (_pairCreationCts.IsCancellationRequested)
-        {
-            return;
-        }
-
-        if (Interlocked.CompareExchange(ref _pairCreationProcessorRunning, 1, 0) == 0)
-        {
-            _ = Task.Run(ProcessPairCreationQueueAsync);
+            return PairOperationResult<PairConnection>.Fail($"Pair {userId} not found.");
         }
     }
 
-    private async Task ProcessPairCreationQueueAsync()
+    public bool TryGetPair(string userId, [NotNullWhen(true)] out PairConnection? connection)
     {
-        try
+        lock (_gate)
         {
-            while (!_pairCreationCts.IsCancellationRequested)
+            return _pairs.TryGetValue(userId, out connection);
+        }
+    }
+
+    public PairOperationResult<Syncshell> GetGroup(string groupId)
+    {
+        lock (_gate)
+        {
+            if (_groups.TryGetValue(groupId, out var shell))
             {
-                if (!_pairCreationQueue.TryDequeue(out var work))
+                return PairOperationResult<Syncshell>.Ok(shell);
+            }
+
+            return PairOperationResult<Syncshell>.Fail($"Group {groupId} not found.");
+        }
+    }
+
+    public IReadOnlyList<PairConnection> GetDirectPairs()
+    {
+        lock (_gate)
+        {
+            return _pairs.Values.Where(p => p.IsDirectlyPaired).ToList();
+        }
+    }
+
+    public IReadOnlyList<PairConnection> GetPairsByIdent(string ident)
+    {
+        lock (_gate)
+        {
+            return _pairs.Values
+                .Where(p => p.Ident is not null && string.Equals(p.Ident, ident, StringComparison.Ordinal))
+                .ToList();
+        }
+    }
+
+    public IReadOnlyList<Syncshell> GetOwnedOrModeratedShells(string currentUserUid)
+    {
+        lock (_gate)
+        {
+            return _groups.Values
+                .Where(s =>
+                    string.Equals(s.GroupFullInfo.Owner.UID, currentUserUid, StringComparison.OrdinalIgnoreCase)
+                    || s.GroupFullInfo.GroupUserInfo.HasFlag(GroupPairUserInfo.IsModerator))
+                .ToList();
+        }
+    }
+
+    public PairOperationResult<UserPermissions> GetPairCombinedPermissions(string userId)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(userId, out var connection))
+            {
+                return PairOperationResult<UserPermissions>.Fail($"Pair {userId} not found.");
+            }
+
+            var combined = connection.SelfToOtherPermissions | connection.OtherToSelfPermissions;
+            return PairOperationResult<UserPermissions>.Ok(combined);
+        }
+    }
+
+    public PairOperationResult<PairRegistration> MarkOnline(OnlineUserIdentDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                connection = GetOrCreatePair(dto.User);
+            }
+
+            connection.SetOnline(dto.Ident);
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), dto.Ident));
+        }
+    }
+
+    public PairOperationResult<PairRegistration> MarkOffline(UserData user)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(user.UID, out var connection))
+            {
+                return PairOperationResult<PairRegistration>.Fail($"Pair {user.UID} not found.");
+            }
+
+            connection.SetOffline();
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(user.UID), connection.Ident));
+        }
+    }
+
+    public PairOperationResult<PairRegistration> AddOrUpdateIndividual(UserPairDto dto, bool markAsLastAddedUser = true)
+    {
+        lock (_gate)
+        {
+            var connection = GetOrCreatePair(dto.User, out var created);
+            connection.UpdatePermissions(dto.OwnPermissions, dto.OtherPermissions);
+            connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
+
+            if (connection.Ident is null)
+            {
+                return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), null));
+            }
+
+            if (created && markAsLastAddedUser)
+            {
+                LastAddedUser = connection;
+            }
+
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), connection.Ident));
+        }
+    }
+
+    public PairOperationResult<PairRegistration> AddOrUpdateIndividual(UserFullPairDto dto)
+    {
+        lock (_gate)
+        {
+            var connection = GetOrCreatePair(dto.User, out _);
+            connection.UpdatePermissions(dto.OwnPermissions, dto.OtherPermissions);
+            connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
+
+            var removedGroups = connection.Groups.Keys.Where(k => !dto.Groups.Contains(k, StringComparer.Ordinal)).ToList();
+            foreach (var groupId in removedGroups)
+            {
+                connection.RemoveGroupRelationship(groupId);
+                if (_groups.TryGetValue(groupId, out var shell))
                 {
-                    break;
+                    shell.Users.Remove(dto.User.UID);
                 }
-
-                try
-                {
-                    await using var lease = await _pairProcessingLimiter.AcquireAsync(_pairCreationCts.Token).ConfigureAwait(false);
-                    if (!work.Pair.HasCachedPlayer)
-                    {
-                        work.Pair.CreateCachedPlayer(work.Ident);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogError(ex, "Error creating cached player for {uid}", work.Pair.UserData.UID);
-                }
-
-                RecreateLazy();
-                await Task.Yield();
             }
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _pairCreationProcessorRunning, 0);
-            if (!_pairCreationQueue.IsEmpty && !_pairCreationCts.IsCancellationRequested)
+
+            foreach (var groupId in dto.Groups)
             {
-                StartPairCreationProcessor();
+                connection.EnsureGroupRelationship(groupId, null);
+                if (_groups.TryGetValue(groupId, out var shell))
+                {
+                    shell.Users[dto.User.UID] = connection;
+                }
             }
+
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), connection.Ident));
         }
     }
 
-    private void ResetPairCreationQueue()
+    public PairOperationResult<PairRegistration?> RemoveIndividual(UserDto dto)
     {
-        _pairCreationCts.Cancel();
-        while (_pairCreationQueue.TryDequeue(out _))
+        lock (_gate)
         {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult<PairRegistration?>.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdateStatus(null);
+            var registration = TryRemovePairIfNoConnection(connection);
+            return PairOperationResult<PairRegistration?>.Ok(registration);
         }
-        _pairCreationCts.Dispose();
-        _pairCreationCts = new CancellationTokenSource();
-        Interlocked.Exchange(ref _pairCreationProcessorRunning, 0);
     }
 
-    private void ReapplyPairData()
+    public PairOperationResult<PairRegistration> SetPairOtherToSelfPermissions(UserPermissionsDto dto)
     {
-        foreach (var pair in _allClientPairs.Select(k => k.Value))
+        lock (_gate)
         {
-            pair.ApplyLastReceivedData(forced: true);
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult<PairRegistration>.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdatePermissions(connection.SelfToOtherPermissions, dto.Permissions);
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), connection.Ident));
         }
     }
 
-    private void RecreateLazy()
+    public PairOperationResult<PairRegistration> SetPairSelfToOtherPermissions(UserPermissionsDto dto)
     {
-        _directPairsInternal = DirectPairsLazy();
-        _groupPairsInternal = GroupPairsLazy();
-        _pairsWithGroupsInternal = PairsWithGroupsLazy();
-        Mediator.Publish(new RefreshUiMessage());
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult<PairRegistration>.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdatePermissions(dto.Permissions, connection.OtherToSelfPermissions);
+            return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), connection.Ident));
+        }
+    }
+
+    public PairOperationResult SetIndividualStatus(UserIndividualPairStatusDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
+            _ = TryRemovePairIfNoConnection(connection);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult AddOrUpdateGroupPair(GroupPairFullInfoDto dto)
+    {
+        lock (_gate)
+        {
+            var shell = GetOrCreateShell(dto.Group);
+            var connection = GetOrCreatePair(dto.User);
+
+            var groupInfo = shell.GroupFullInfo.GroupPairUserInfos.GetValueOrDefault(dto.User.UID, GroupPairUserInfo.None);
+            connection.EnsureGroupRelationship(dto.Group.GID, groupInfo == GroupPairUserInfo.None ? null : groupInfo);
+            connection.UpdatePermissions(dto.SelfToOtherPermissions, dto.OtherToSelfPermissions);
+
+            shell.Users[dto.User.UID] = connection;
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult<PairRegistration?> RemoveGroupPair(GroupPairDto dto)
+    {
+        lock (_gate)
+        {
+            if (_groups.TryGetValue(dto.GID, out var shell))
+            {
+                shell.Users.Remove(dto.User.UID);
+            }
+
+            PairRegistration? registration = null;
+            if (_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                connection.RemoveGroupRelationship(dto.GID);
+                registration = TryRemovePairIfNoConnection(connection);
+            }
+
+            return PairOperationResult<PairRegistration?>.Ok(registration);
+        }
+    }
+
+    public PairOperationResult<IReadOnlyList<PairRegistration>> RemoveGroup(string groupId)
+    {
+        lock (_gate)
+        {
+            if (!_groups.Remove(groupId, out var shell))
+            {
+                return PairOperationResult<IReadOnlyList<PairRegistration>>.Fail($"Group {groupId} not found.");
+            }
+
+            var removed = new List<PairRegistration>();
+            foreach (var connection in shell.Users.Values.ToList())
+            {
+                connection.RemoveGroupRelationship(groupId);
+                var registration = TryRemovePairIfNoConnection(connection);
+                if (registration is not null)
+                {
+                    removed.Add(registration);
+                }
+            }
+
+            return PairOperationResult<IReadOnlyList<PairRegistration>>.Ok(removed);
+        }
+    }
+
+    public PairOperationResult AddGroup(GroupFullInfoDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_groups.TryGetValue(dto.Group.GID, out var shell))
+            {
+                shell = new Syncshell(dto);
+                _groups[dto.Group.GID] = shell;
+            }
+            else
+            {
+                shell.Update(dto);
+                shell.Users.Clear();
+            }
+
+            foreach (var (userId, info) in dto.GroupPairUserInfos)
+            {
+                if (_pairs.TryGetValue(userId, out var connection))
+                {
+                    connection.EnsureGroupRelationship(dto.Group.GID, info == GroupPairUserInfo.None ? null : info);
+                    shell.Users[userId] = connection;
+                }
+            }
+
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateGroupInfo(GroupInfoDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_groups.TryGetValue(dto.Group.GID, out var shell))
+            {
+                return PairOperationResult.Fail($"Group {dto.Group.GID} not found.");
+            }
+
+            var updated = new GroupFullInfoDto(
+                dto.Group,
+                dto.Owner,
+                dto.GroupPermissions,
+                shell.GroupFullInfo.GroupUserPermissions,
+                shell.GroupFullInfo.GroupUserInfo,
+                new Dictionary<string, GroupPairUserInfo>(shell.GroupFullInfo.GroupPairUserInfos, StringComparer.Ordinal),
+                0);
+
+            shell.Update(updated);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateGroupPairPermissions(GroupPairUserPermissionDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_groups.TryGetValue(dto.Group.GID, out var shell))
+            {
+                return PairOperationResult.Fail($"Group {dto.Group.GID} not found.");
+            }
+
+            var updated = shell.GroupFullInfo with { GroupUserPermissions = dto.GroupPairPermissions };
+            shell.Update(updated);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateGroupPermissions(GroupPermissionDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_groups.TryGetValue(dto.Group.GID, out var shell))
+            {
+                return PairOperationResult.Fail($"Group {dto.Group.GID} not found.");
+            }
+
+            var updated = shell.GroupFullInfo with { GroupPermissions = dto.Permissions };
+            shell.Update(updated);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateGroupPairStatus(GroupPairUserInfoDto dto)
+    {
+        lock (_gate)
+        {
+            if (_pairs.TryGetValue(dto.UID, out var connection))
+            {
+                connection.EnsureGroupRelationship(dto.GID, dto.GroupUserInfo == GroupPairUserInfo.None ? null : dto.GroupUserInfo);
+            }
+
+            if (_groups.TryGetValue(dto.GID, out var shell))
+            {
+                var infos = new Dictionary<string, GroupPairUserInfo>(shell.GroupFullInfo.GroupPairUserInfos, StringComparer.Ordinal)
+                {
+                    [dto.UID] = dto.GroupUserInfo
+                };
+                var updated = shell.GroupFullInfo with { GroupPairUserInfos = infos };
+                shell.Update(updated);
+            }
+
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateGroupStatus(GroupPairUserInfoDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_groups.TryGetValue(dto.GID, out var shell))
+            {
+                return PairOperationResult.Fail($"Group {dto.GID} not found.");
+            }
+
+            var updated = shell.GroupFullInfo with { GroupUserInfo = dto.GroupUserInfo };
+            shell.Update(updated);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateOtherPermissions(UserPermissionsDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdatePermissions(connection.SelfToOtherPermissions, dto.Permissions);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    public PairOperationResult UpdateSelfPermissions(UserPermissionsDto dto)
+    {
+        lock (_gate)
+        {
+            if (!_pairs.TryGetValue(dto.User.UID, out var connection))
+            {
+                return PairOperationResult.Fail($"Pair {dto.User.UID} not found.");
+            }
+
+            connection.UpdatePermissions(dto.Permissions, connection.OtherToSelfPermissions);
+            return PairOperationResult.Ok();
+        }
+    }
+
+    private PairConnection GetOrCreatePair(UserData user)
+    {
+        return GetOrCreatePair(user, out _);
+    }
+
+    private PairConnection GetOrCreatePair(UserData user, out bool created)
+    {
+        if (_pairs.TryGetValue(user.UID, out var connection))
+        {
+            created = false;
+            return connection;
+        }
+
+        connection = new PairConnection(user);
+        _pairs[user.UID] = connection;
+        created = true;
+        return connection;
+    }
+
+    private Syncshell GetOrCreateShell(GroupData group)
+    {
+        if (_groups.TryGetValue(group.GID, out var shell))
+        {
+            return shell;
+        }
+
+        var placeholder = new GroupFullInfoDto(
+            group,
+            new UserData(string.Empty),
+            GroupPermissions.NoneSet,
+            GroupUserPreferredPermissions.NoneSet,
+            GroupPairUserInfo.None,
+            new Dictionary<string, GroupPairUserInfo>(StringComparer.Ordinal),
+            0);
+
+        shell = new Syncshell(placeholder);
+        _groups[group.GID] = shell;
+        return shell;
+    }
+
+    private PairRegistration? TryRemovePairIfNoConnection(PairConnection connection)
+    {
+        if (connection.HasAnyConnection)
+        {
+            return null;
+        }
+
+        if (connection.IsOnline)
+        {
+            connection.SetOffline();
+        }
+
+        var userId = connection.User.UID;
+        _pairs.Remove(userId);
+        foreach (var shell in _groups.Values)
+        {
+            shell.Users.Remove(userId);
+        }
+
+        return new PairRegistration(new PairUniqueIdentifier(userId), connection.Ident);
+    }
+
+    public static PairConnection CreateFromFullData(UserFullPairDto dto)
+    {
+        var connection = new PairConnection(dto.User);
+        connection.UpdatePermissions(dto.OwnPermissions, dto.OtherPermissions);
+        connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
+
+        foreach (var groupId in dto.Groups)
+        {
+            connection.EnsureGroupRelationship(groupId, null);
+        }
+
+        return connection;
+    }
+
+    public static PairConnection CreateFromPartialData(UserPairDto dto)
+    {
+        var connection = new PairConnection(dto.User);
+        connection.UpdatePermissions(dto.OwnPermissions, dto.OtherPermissions);
+        connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
+        return connection;
+    }
+
+    public static GroupPairRelationship CreateGroupPairRelationshipFromFullInfo(string userUid, GroupFullInfoDto fullInfo)
+    {
+        return new GroupPairRelationship(fullInfo.Group.GID,
+            fullInfo.GroupPairUserInfos.TryGetValue(userUid, out var info) && info != GroupPairUserInfo.None
+                ? info
+                : null);
     }
 }

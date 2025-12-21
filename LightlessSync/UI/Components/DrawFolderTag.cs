@@ -1,11 +1,18 @@
-﻿using Dalamud.Bindings.ImGui;
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
-using LightlessSync.PlayerData.Pairs;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Handlers;
+using LightlessSync.UI.Models;
 using LightlessSync.WebAPI;
-using System.Collections.Immutable;
 
 namespace LightlessSync.UI.Components;
 
@@ -14,14 +21,30 @@ public class DrawFolderTag : DrawFolderBase
     private readonly ApiController _apiController;
     private readonly SelectPairForTagUi _selectPairForTagUi;
     private readonly RenamePairTagUi _renameTagUi;
+    private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly LightlessConfigService _configService;
+    private readonly LightlessMediator _mediator;
 
-    public DrawFolderTag(string id, IImmutableList<DrawUserPair> drawPairs, IImmutableList<Pair> allPairs,
-        TagHandler tagHandler, ApiController apiController, SelectPairForTagUi selectPairForTagUi, RenamePairTagUi renameTagUi, UiSharedService uiSharedService)
+    public DrawFolderTag(
+        string id,
+        IImmutableList<DrawUserPair> drawPairs,
+        IImmutableList<PairUiEntry> allPairs,
+        TagHandler tagHandler,
+        ApiController apiController,
+        SelectPairForTagUi selectPairForTagUi,
+        RenamePairTagUi renameTagUi,
+        UiSharedService uiSharedService,
+        ServerConfigurationManager serverConfigurationManager,
+        LightlessConfigService configService,
+        LightlessMediator mediator)
         : base(id, drawPairs, allPairs, tagHandler, uiSharedService)
     {
         _apiController = apiController;
         _selectPairForTagUi = selectPairForTagUi;
         _renameTagUi = renameTagUi;
+        _serverConfigurationManager = serverConfigurationManager;
+        _configService = configService;
+        _mediator = mediator;
     }
 
     protected override bool RenderIfEmpty => _id switch
@@ -86,15 +109,18 @@ public class DrawFolderTag : DrawFolderBase
 
         if (RenderCount)
         {
-            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, ImGui.GetStyle().ItemSpacing with { X = ImGui.GetStyle().ItemSpacing.X / 2f }))
+            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing,
+                       ImGui.GetStyle().ItemSpacing with { X = ImGui.GetStyle().ItemSpacing.X / 2f }))
             {
                 ImGui.SameLine();
                 ImGui.AlignTextToFramePadding();
 
-                ImGui.TextUnformatted("[" + OnlinePairs.ToString() + "]");
+                ImGui.TextUnformatted($"[{OnlinePairs}]");
             }
-            UiSharedService.AttachToolTip(OnlinePairs + " online" + Environment.NewLine + TotalPairs + " total");
+
+            UiSharedService.AttachToolTip($"{OnlinePairs} online{Environment.NewLine}{TotalPairs} total");
         }
+
         ImGui.SameLine();
         return ImGui.GetCursorPosX();
     }
@@ -102,19 +128,24 @@ public class DrawFolderTag : DrawFolderBase
     protected override void DrawMenu(float menuWidth)
     {
         ImGui.TextUnformatted("Group Menu");
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Pairs", menuWidth, isInPopup: true))
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Pairs", menuWidth, true))
         {
             _selectPairForTagUi.Open(_id);
         }
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Rename Pair Group", menuWidth, isInPopup: true))
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Rename Pair Group", menuWidth, true))
         {
             _renameTagUi.Open(_id);
         }
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Pair Group", menuWidth, isInPopup: true) && UiSharedService.CtrlPressed())
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Pair Group", menuWidth, true) &&
+            UiSharedService.CtrlPressed())
         {
             _tagHandler.RemovePairTag(_id);
         }
-        UiSharedService.AttachToolTip("Hold CTRL to remove this Group permanently." + Environment.NewLine +
+
+        UiSharedService.AttachToolTip(
+            "Hold CTRL to remove this Group permanently." + Environment.NewLine +
             "Note: this will not unpair with users in this Group.");
     }
 
@@ -122,7 +153,7 @@ public class DrawFolderTag : DrawFolderBase
     {
         ImGui.AlignTextToFramePadding();
 
-        string name = _id switch
+        var name = _id switch
         {
             TagHandler.CustomUnpairedTag => "One-sided Individual Pairs",
             TagHandler.CustomOnlineTag => "Online / Paused by you",
@@ -138,16 +169,30 @@ public class DrawFolderTag : DrawFolderBase
 
     protected override float DrawRightSide(float currentRightSideX)
     {
-        if (!RenderPause) return currentRightSideX;
-
-        var allArePaused = _allPairs.All(pair => pair.UserPair!.OwnPermissions.IsPaused());
-        var pauseButton = allArePaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
-        var pauseButtonX = _uiSharedService.GetIconButtonSize(pauseButton).X;
-
-        var buttonPauseOffset = currentRightSideX - pauseButtonX;
-        ImGui.SameLine(buttonPauseOffset);
-        if (_uiSharedService.IconButton(pauseButton))
+        if (string.Equals(_id, TagHandler.CustomVisibleTag, StringComparison.Ordinal))
         {
+            return DrawVisibleFilter(currentRightSideX);
+        }
+
+        if (string.Equals(_id, TagHandler.CustomOnlineTag, StringComparison.Ordinal))
+        {
+            return DrawOnlineFilter(currentRightSideX);
+        }
+
+        if (!RenderPause)
+        {
+            return currentRightSideX;
+        }
+
+        var allArePaused = _allPairs.All(entry => entry.SelfPermissions.IsPaused());
+        var pauseIcon = allArePaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
+        var pauseButtonSize = _uiSharedService.GetIconButtonSize(pauseIcon);
+
+        var buttonPauseOffset = currentRightSideX - pauseButtonSize.X;
+        ImGui.SameLine(buttonPauseOffset);
+        if (_uiSharedService.IconButton(pauseIcon))
+        {
+            SuppressNextRowToggle();
             if (allArePaused)
             {
                 ResumeAllPairs(_allPairs);
@@ -157,39 +202,138 @@ public class DrawFolderTag : DrawFolderBase
                 PauseRemainingPairs(_allPairs);
             }
         }
-        if (allArePaused)
-        {
-            UiSharedService.AttachToolTip($"Resume pairing with all pairs in {_id}");
-        }
-        else
-        {
-            UiSharedService.AttachToolTip($"Pause pairing with all pairs in {_id}");
-        }
+
+        UiSharedService.AttachToolTip(allArePaused
+            ? $"Resume pairing with all pairs in {_id}"
+            : $"Pause pairing with all pairs in {_id}");
 
         return currentRightSideX;
     }
 
-    private void PauseRemainingPairs(IEnumerable<Pair> availablePairs)
+    private void PauseRemainingPairs(IEnumerable<PairUiEntry> entries)
     {
-        _ = _apiController.SetBulkPermissions(new(availablePairs
-            .ToDictionary(g => g.UserData.UID, g =>
-        {
-            var perm = g.UserPair.OwnPermissions;
-            perm.SetPaused(paused: true);
-            return perm;
-        }, StringComparer.Ordinal), new(StringComparer.Ordinal)))
+        _ = _apiController.SetBulkPermissions(new(
+                entries.ToDictionary(entry => entry.DisplayEntry.User.UID, entry =>
+                {
+                    var permissions = entry.SelfPermissions;
+                    permissions.SetPaused(true);
+                    return permissions;
+                }, StringComparer.Ordinal),
+                new(StringComparer.Ordinal)))
             .ConfigureAwait(false);
     }
 
-    private void ResumeAllPairs(IEnumerable<Pair> availablePairs)
+    private void ResumeAllPairs(IEnumerable<PairUiEntry> entries)
     {
-        _ = _apiController.SetBulkPermissions(new(availablePairs
-            .ToDictionary(g => g.UserData.UID, g =>
-            {
-                var perm = g.UserPair.OwnPermissions;
-                perm.SetPaused(paused: false);
-                return perm;
-            }, StringComparer.Ordinal), new(StringComparer.Ordinal)))
+        _ = _apiController.SetBulkPermissions(new(
+                entries.ToDictionary(entry => entry.DisplayEntry.User.UID, entry =>
+                {
+                    var permissions = entry.SelfPermissions;
+                    permissions.SetPaused(false);
+                    return permissions;
+                }, StringComparer.Ordinal),
+                new(StringComparer.Ordinal)))
             .ConfigureAwait(false);
     }
+
+    private float DrawVisibleFilter(float currentRightSideX)
+    {
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var buttonStart = currentRightSideX - buttonSize.X;
+
+        ImGui.SameLine(buttonStart);
+        if (_uiSharedService.IconButton(FontAwesomeIcon.Filter))
+        {
+            SuppressNextRowToggle();
+            ImGui.OpenPopup($"visible-filter-{_id}");
+        }
+
+        UiSharedService.AttachToolTip("Adjust how visible pairs are ordered.");
+
+        if (ImGui.BeginPopup($"visible-filter-{_id}"))
+        {
+            ImGui.TextUnformatted("Visible Pair Ordering");
+            ImGui.Separator();
+
+            foreach (VisiblePairSortMode mode in Enum.GetValues<VisiblePairSortMode>())
+            {
+                var selected = _configService.Current.VisiblePairSortMode == mode;
+                if (ImGui.MenuItem(GetSortVisibleLabel(mode), string.Empty, selected))
+                {
+                    if (!selected)
+                    {
+                        _configService.Current.VisiblePairSortMode = mode;
+                        _configService.Save();
+                        _mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    ImGui.CloseCurrentPopup();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        return buttonStart - spacingX;
+    }
+
+    private float DrawOnlineFilter(float currentRightSideX)
+    {
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var buttonStart = currentRightSideX - buttonSize.X;
+
+        ImGui.SameLine(buttonStart);
+        if (_uiSharedService.IconButton(FontAwesomeIcon.Filter))
+        {
+            SuppressNextRowToggle();
+            ImGui.OpenPopup($"online-filter-{_id}");
+        }
+
+        UiSharedService.AttachToolTip("Adjust how online pairs are ordered.");
+
+        if (ImGui.BeginPopup($"online-filter-{_id}"))
+        {
+            ImGui.TextUnformatted("Online Pair Ordering");
+            ImGui.Separator();
+
+            foreach (OnlinePairSortMode mode in Enum.GetValues<OnlinePairSortMode>())
+            {
+                var selected = _configService.Current.OnlinePairSortMode == mode;
+                if (ImGui.MenuItem(GetSortOnlineLabel(mode), string.Empty, selected))
+                {
+                    if (!selected)
+                    {
+                        _configService.Current.OnlinePairSortMode = mode;
+                        _configService.Save();
+                        _mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    ImGui.CloseCurrentPopup();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        return buttonStart - spacingX;
+    }
+
+    private static string GetSortVisibleLabel(VisiblePairSortMode mode) => mode switch
+    {
+        VisiblePairSortMode.Alphabetical => "Alphabetical",
+        VisiblePairSortMode.VramUsage => "VRAM usage (descending)",
+        VisiblePairSortMode.EffectiveVramUsage => "Effective VRAM usage (descending)",
+        VisiblePairSortMode.TriangleCount => "Triangle count (descending)",
+        VisiblePairSortMode.PreferredDirectPairs => "Preferred permissions & Direct pairs",
+        _ => "Default",
+    };
+
+    private static string GetSortOnlineLabel(OnlinePairSortMode mode) => mode switch
+    {
+        OnlinePairSortMode.Alphabetical => "Alphabetical",
+        OnlinePairSortMode.PreferredDirectPairs => "Preferred permissions & Direct pairs",
+        _ => "Default",
+    };
 }

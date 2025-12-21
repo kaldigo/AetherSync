@@ -10,6 +10,7 @@ using LightlessSync.Localization;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 using System.Text.RegularExpressions;
@@ -46,11 +47,9 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         ShowCloseButton = false;
         RespectCloseHotkey = false;
 
-        SizeConstraints = new WindowSizeConstraints()
-        {
-            MinimumSize = new Vector2(600, 400),
-            MaximumSize = new Vector2(600, 2000),
-        };
+        WindowBuilder.For(this)
+            .SetSizeConstraints(new Vector2(600, 400), new Vector2(600, 2000))
+            .Apply();
 
         GetToSLocalization();
 
@@ -267,7 +266,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
                 {
                     UiSharedService.ColorTextWrapped("Your secret key must be exactly 64 characters long. Don't enter your Lodestone auth here.", ImGuiColors.DalamudRed);
                 }
-                else if (_secretKey.Length == 64 && !HexRegex().IsMatch(_secretKey))
+                else if (_secretKey.Length == 64 && !SecretRegex().IsMatch(_secretKey))
                 {
                     UiSharedService.ColorTextWrapped("Your secret key can only contain ABCDEF and the numbers 0-9.", ImGuiColors.DalamudRed);
                 }
@@ -360,6 +359,6 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         _tosParagraphs = [Strings.ToS.Paragraph1, Strings.ToS.Paragraph2, Strings.ToS.Paragraph3, Strings.ToS.Paragraph4, Strings.ToS.Paragraph5, Strings.ToS.Paragraph6];
     }
 
-    [GeneratedRegex("^([A-F0-9]{2})+")]
-    private static partial Regex HexRegex();
+    [GeneratedRegex("^[A-F0-9]{64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
+    private static partial Regex SecretRegex();
 }

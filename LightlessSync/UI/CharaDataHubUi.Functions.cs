@@ -13,13 +13,15 @@ internal sealed partial class CharaDataHubUi
         AccessTypeDto.AllPairs => "All Pairs",
         AccessTypeDto.ClosePairs => "Direct Pairs",
         AccessTypeDto.Individuals => "Specified",
-        AccessTypeDto.Public => "Everyone"
+        AccessTypeDto.Public => "Everyone",
+        _ => throw new NotSupportedException()
     };
 
     private static string GetShareTypeString(ShareTypeDto dto) => dto switch
     {
         ShareTypeDto.Private => "Code Only",
-        ShareTypeDto.Shared => "Shared"
+        ShareTypeDto.Shared => "Shared",
+        _ => throw new NotSupportedException()
     };
 
     private static string GetWorldDataTooltipText(PoseEntryExtended poseEntry)
@@ -31,7 +33,7 @@ internal sealed partial class CharaDataHubUi
 
     private void GposeMetaInfoAction(Action<CharaDataMetaInfoExtendedDto?> gposeActionDraw, string actionDescription, CharaDataMetaInfoExtendedDto? dto, bool hasValidGposeTarget, bool isSpawning)
     {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new();
 
         sb.AppendLine(actionDescription);
         bool isDisabled = false;

@@ -21,7 +21,7 @@ public class SelectSyncshellForTagUi
         _tagHandler = tagHandler;
     }
 
-    public void Draw(List<GroupFullInfoDto> groups)
+    public void Draw(IReadOnlyCollection<GroupFullInfoDto> groups)
     {
         var workHeight = ImGui.GetMainViewport().WorkSize.Y / ImGuiHelpers.GlobalScale;
         var minSize = new Vector2(300, workHeight < 400 ? workHeight : 400) * ImGuiHelpers.GlobalScale;

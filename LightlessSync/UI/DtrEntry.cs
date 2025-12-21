@@ -2,10 +2,8 @@ using Dalamud.Game.Gui.Dtr;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
 using Dalamud.Plugin.Services;
-using Dalamud.Utility;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
@@ -14,10 +12,11 @@ using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Primitives;
 using System.Runtime.InteropServices;
 using System.Text;
+using LightlessSync.UI.Services;
 using static LightlessSync.Services.PairRequestService;
+using LightlessSync.Services.LightFinder;
 
 namespace LightlessSync.UI;
 
@@ -34,10 +33,10 @@ public sealed class DtrEntry : IDisposable, IHostedService
     private readonly Lazy<IDtrBarEntry> _statusEntry;
     private readonly Lazy<IDtrBarEntry> _lightfinderEntry;
     private readonly ILogger<DtrEntry> _logger;
-    private readonly BroadcastService _broadcastService;
-    private readonly BroadcastScannerService _broadcastScannerService;
+    private readonly LightFinderService _broadcastService;
+    private readonly LightFinderScannerService _broadcastScannerService;
     private readonly LightlessMediator _lightlessMediator;
-    private readonly PairManager _pairManager;
+    private readonly PairUiService _pairUiService;
     private readonly PairRequestService _pairRequestService;
     private readonly DalamudUtilService _dalamudUtilService;
     private Task? _runTask;
@@ -57,12 +56,12 @@ public sealed class DtrEntry : IDisposable, IHostedService
         IDtrBar dtrBar,
         ConfigurationServiceBase<LightlessConfig> configService,
         LightlessMediator lightlessMediator,
-        PairManager pairManager,
+        PairUiService pairUiService,
         PairRequestService pairRequestService,
         ApiController apiController,
         ServerConfigurationManager serverManager,
-        BroadcastService broadcastService,
-        BroadcastScannerService broadcastScannerService,
+        LightFinderService broadcastService,
+        LightFinderScannerService broadcastScannerService,
         DalamudUtilService dalamudUtilService)
     {
         _logger = logger;
@@ -71,7 +70,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         _lightfinderEntry = new(CreateLightfinderEntry);
         _configService = configService;
         _lightlessMediator = lightlessMediator;
-        _pairManager = pairManager;
+        _pairUiService = pairUiService;
         _pairRequestService = pairRequestService;
         _apiController = apiController;
         _serverManager = serverManager;
@@ -165,7 +164,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         entry.OnClick = interactionEvent => OnLightfinderEntryClick(interactionEvent);
         return entry;
     }
-    
+
     private void OnStatusEntryClick(DtrInteractionEvent interactionEvent)
     {
         if (interactionEvent.ClickType.Equals(MouseClickType.Left))
@@ -254,15 +253,14 @@ public sealed class DtrEntry : IDisposable, IHostedService
 
         if (_apiController.IsConnected)
         {
-            var pairCount = _pairManager.GetVisibleUserCount();
+            var snapshot = _pairUiService.GetSnapshot();
+            var visiblePairsQuery = snapshot.PairsByUid.Values.Where(x => x.IsVisible && !x.IsPaused);
+            var pairCount = visiblePairsQuery.Count();
             text = $"\uE044 {pairCount}";
             if (pairCount > 0)
             {
                 var preferNote = config.PreferNoteInDtrTooltip;
                 var showUid = config.ShowUidInDtrTooltip;
-
-                var visiblePairsQuery = _pairManager.GetOnlineUserPairs()
-                    .Where(x => x.IsVisible);
 
                 IEnumerable<string> visiblePairs = showUid
                     ? visiblePairsQuery.Select(x => string.Format("{0} ({1})", preferNote ? x.GetNote() ?? x.PlayerName : x.PlayerName, x.UserData.AliasOrUID))
@@ -445,7 +443,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
         return ($"{icon} OFF", colors, tooltip.ToString());
     }
 
-    private (string, Colors, string) FormatTooltip(string title, IEnumerable<string> names, string icon, Colors color)
+    private static (string, Colors, string) FormatTooltip(string title, IEnumerable<string> names, string icon, Colors color)
     {
         var list = names.Where(x => !string.IsNullOrEmpty(x)).ToList();
         var tooltip = new StringBuilder()
@@ -490,7 +488,7 @@ public sealed class DtrEntry : IDisposable, IHostedService
     private const byte _colorTypeForeground = 0x13;
     private const byte _colorTypeGlow = 0x14;
 
-    private static Colors SwapColorChannels(Colors colors)
+    internal static Colors SwapColorChannels(Colors colors)
         => new(SwapColorComponent(colors.Foreground), SwapColorComponent(colors.Glow));
 
     private static uint SwapColorComponent(uint color)

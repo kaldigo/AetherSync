@@ -7,6 +7,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Utility;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Comparer;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Routes;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
@@ -16,8 +17,13 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Models;
+using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
@@ -27,11 +33,9 @@ using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
-using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
-using System.Linq;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Numerics;
@@ -54,15 +58,16 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly FileUploadManager _fileTransferManager;
     private readonly FileTransferOrchestrator _fileTransferOrchestrator;
     private readonly IpcManager _ipcManager;
-    private readonly PairManager _pairManager;
+    private readonly ActorObjectService _actorObjectService;
+    private readonly PairUiService _pairUiService;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PairProcessingLimiter _pairProcessingLimiter;
+    private readonly EventAggregator _eventAggregator;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly UiSharedService _uiShared;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
     private readonly NameplateService _nameplateService;
-    private readonly NameplateHandler _nameplateHandler;
     private (int, int, FileCacheEntity) _currentProgress;
     private bool _deleteAccountPopupModalShown = false;
     private bool _deleteFilesPopupModalShown = false;
@@ -72,21 +77,75 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private bool _readClearCache = false;
     private int _selectedEntry = -1;
     private string _uidToAddForIgnore = string.Empty;
-    private string _lightfinderIconInput = string.Empty;
-    private bool _lightfinderIconInputInitialized = false;
-    private int _lightfinderIconPresetIndex = -1;
     private bool _selectGeneralTabOnNextDraw = false;
-    private bool _openLightfinderSectionOnNextDraw = false;
+    private string _pairDebugFilter = string.Empty;
+    private bool _pairDebugVisibleOnly = true;
+    private bool _pairDiagnosticsEnabled;
+    private string? _selectedPairDebugUid = null;
     private static readonly LightlessConfig DefaultConfig = new();
-
-    private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets = new[]
+    private static readonly JsonSerializerOptions DebugJsonOptions = new() { WriteIndented = true };
+    private MainSettingsTab _selectedMainTab = MainSettingsTab.General;
+    private TransferSettingsTab _selectedTransferTab = TransferSettingsTab.Transfers;
+    private ServerSettingsTab _selectedServerTab = ServerSettingsTab.CharacterManagement;
+    private static readonly UiSharedService.TabOption<MainSettingsTab>[] MainTabOptions = new[]
     {
-        ("Link Marker", SeIconChar.LinkMarker), ("Hyadelyn", SeIconChar.Hyadelyn), ("Gil", SeIconChar.Gil),
-        ("Quest Sync", SeIconChar.QuestSync), ("Glamoured", SeIconChar.Glamoured),
-        ("Glamoured (Dyed)", SeIconChar.GlamouredDyed), ("Auto-Translate Open", SeIconChar.AutoTranslateOpen),
-        ("Auto-Translate Close", SeIconChar.AutoTranslateClose), ("Boxed Star", SeIconChar.BoxedStar),
-        ("Boxed Plus", SeIconChar.BoxedPlus)
+        new UiSharedService.TabOption<MainSettingsTab>("General", MainSettingsTab.General),
+        new UiSharedService.TabOption<MainSettingsTab>("Performance", MainSettingsTab.Performance),
+        new UiSharedService.TabOption<MainSettingsTab>("Storage", MainSettingsTab.Storage),
+        new UiSharedService.TabOption<MainSettingsTab>("Transfers", MainSettingsTab.Transfers),
+        new UiSharedService.TabOption<MainSettingsTab>("Service Settings", MainSettingsTab.ServiceSettings),
+        new UiSharedService.TabOption<MainSettingsTab>("Notifications", MainSettingsTab.Notifications),
+        new UiSharedService.TabOption<MainSettingsTab>("Debug", MainSettingsTab.Debug),
     };
+    private readonly UiSharedService.TabOption<TransferSettingsTab>[] _transferTabOptions = new UiSharedService.TabOption<TransferSettingsTab>[2];
+    private readonly List<UiSharedService.TabOption<ServerSettingsTab>> _serverTabOptions = new(4);
+    private readonly string[] _generalTreeNavOrder = new[]
+    {
+        "Import & Export",
+        "Popup & Auto Fill",
+        "Behavior",
+        "Lightfinder",
+        "Pair List",
+        "Profiles",
+        "Colors",
+        "Server Info Bar",
+        "Nameplate",
+    };
+    private static readonly HashSet<string> _generalNavSeparatorAfter = new(StringComparer.Ordinal)
+    {
+        "Popup & Auto Fill",
+        "Profiles",
+    };
+    private string? _generalScrollTarget = null;
+    private string? _generalOpenTreeTarget = null;
+    private readonly Dictionary<string, double> _generalTreeHighlights = new(StringComparer.Ordinal);
+    private const float GeneralTreeHighlightDuration = 1.5f;
+    private readonly SeluneBrush _generalSeluneBrush = new();
+
+    private enum MainSettingsTab
+    {
+        General,
+        Performance,
+        Storage,
+        Transfers,
+        ServiceSettings,
+        Notifications,
+        Debug,
+    }
+
+    private enum TransferSettingsTab
+    {
+        Transfers,
+        BlockedTransfers,
+    }
+
+    private enum ServerSettingsTab
+    {
+        CharacterManagement,
+        SecretKeyManagement,
+        ServiceConfiguration,
+        PermissionSettings,
+    }
 
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheEntity>>? _validationTask;
@@ -94,10 +153,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
     public SettingsUi(ILogger<SettingsUi> logger,
         UiSharedService uiShared, LightlessConfigService configService, UiThemeConfigService themeConfigService,
-        PairManager pairManager,
+        PairUiService pairUiService,
         ServerConfigurationManager serverConfigurationManager,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PairProcessingLimiter pairProcessingLimiter,
+        EventAggregator eventAggregator,
         LightlessMediator mediator, PerformanceCollectorService performanceCollector,
         FileUploadManager fileTransferManager,
         FileTransferOrchestrator fileTransferOrchestrator,
@@ -106,15 +166,16 @@ public class SettingsUi : WindowMediatorSubscriberBase
         IpcManager ipcManager, CacheMonitor cacheMonitor,
         DalamudUtilService dalamudUtilService, HttpClient httpClient,
         NameplateService nameplateService,
-        NameplateHandler nameplateHandler) : base(logger, mediator, "Lightless Sync Settings",
+        ActorObjectService actorObjectService) : base(logger, mediator, "Lightless Sync Settings",
         performanceCollector)
     {
         _configService = configService;
         _themeConfigService = themeConfigService;
-        _pairManager = pairManager;
+        _pairUiService = pairUiService;
         _serverConfigurationManager = serverConfigurationManager;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _pairProcessingLimiter = pairProcessingLimiter;
+        _eventAggregator = eventAggregator;
         _performanceCollector = performanceCollector;
         _fileTransferManager = fileTransferManager;
         _fileTransferOrchestrator = fileTransferOrchestrator;
@@ -127,41 +188,22 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _fileCompactor = fileCompactor;
         _uiShared = uiShared;
         _nameplateService = nameplateService;
-        _nameplateHandler = nameplateHandler;
-        AllowClickthrough = false;
-        AllowPinning = true;
+        _actorObjectService = actorObjectService;
         _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
 
-        SizeConstraints = new WindowSizeConstraints()
-        {
-            MinimumSize = new Vector2(800, 400), MaximumSize = new Vector2(800, 2000),
-        };
-
-        TitleBarButtons = new()
-        {
-            new TitleBarButton()
-            {
-                Icon = FontAwesomeIcon.FileAlt,
-                Click = (msg) =>
-                {
-                    Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi)));
-                },
-                IconOffset = new(2, 1),
-                ShowTooltip = () =>
-                {
-                    ImGui.BeginTooltip();
-                    ImGui.Text("View Update Notes");
-                    ImGui.EndTooltip();
-                }
-            }
-        };
+        WindowBuilder.For(this)
+            .AllowPinning(true)
+            .AllowClickthrough(false)
+            .SetSizeConstraints(new Vector2(900f, 400f), new Vector2(900f, 2000f))
+            .AddTitleBarButton(FontAwesomeIcon.FileAlt, "View Update Notes", () => Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi))))
+            .Apply();
 
         Mediator.Subscribe<OpenSettingsUiMessage>(this, (_) => Toggle());
         Mediator.Subscribe<OpenLightfinderSettingsMessage>(this, (_) =>
         {
             IsOpen = true;
             _selectGeneralTabOnNextDraw = true;
-            _openLightfinderSectionOnNextDraw = true;
+            FocusGeneralTree("Lightfinder");
         });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
@@ -449,6 +491,74 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
     }
 
+    private void DrawTextureDownscaleCounters()
+    {
+        HashSet<Pair> trackedPairs = new();
+
+        var snapshot = _pairUiService.GetSnapshot();
+
+        foreach (var pair in snapshot.DirectPairs)
+        {
+            trackedPairs.Add(pair);
+        }
+
+        foreach (var group in snapshot.GroupPairs.Values)
+        {
+            foreach (var pair in group)
+            {
+                trackedPairs.Add(pair);
+            }
+        }
+
+        long totalOriginalBytes = 0;
+        long totalEffectiveBytes = 0;
+        var hasData = false;
+
+        foreach (var pair in trackedPairs)
+        {
+            if (!pair.IsVisible)
+                continue;
+
+            var original = pair.LastAppliedApproximateVRAMBytes;
+            var effective = pair.LastAppliedApproximateEffectiveVRAMBytes;
+
+            if (original >= 0)
+            {
+                hasData = true;
+                totalOriginalBytes += original;
+            }
+
+            if (effective >= 0)
+            {
+                hasData = true;
+                totalEffectiveBytes += effective;
+            }
+        }
+
+        if (!hasData)
+        {
+            ImGui.TextDisabled("VRAM usage has not been calculated yet.");
+            return;
+        }
+
+        var savedBytes = Math.Max(0L, totalOriginalBytes - totalEffectiveBytes);
+        var originalText = UiSharedService.ByteToString(totalOriginalBytes, addSuffix: true);
+        var effectiveText = UiSharedService.ByteToString(totalEffectiveBytes, addSuffix: true);
+        var savedText = UiSharedService.ByteToString(savedBytes, addSuffix: true);
+
+        ImGui.TextUnformatted($"Total VRAM usage (original): {originalText}");
+        ImGui.TextUnformatted($"Total VRAM usage (effective): {effectiveText}");
+
+        if (savedBytes > 0)
+        {
+            UiSharedService.ColorText($"VRAM saved by downscaling: {savedText}", UIColors.Get("LightlessGreen"));
+        }
+        else
+        {
+            ImGui.TextUnformatted($"VRAM saved by downscaling: {savedText}");
+        }
+    }
+
     private void DrawThemeVectorRow(MainStyle.StyleVector2Option option)
     {
         ImGui.TableNextRow();
@@ -539,7 +649,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
     }
 
-    private bool DrawStyleResetButton(string key, bool hasOverride, string? tooltipOverride = null)
+    private static bool DrawStyleResetButton(string key, bool hasOverride, string? tooltipOverride = null)
     {
         using var id = ImRaii.PushId($"reset-{key}");
         using var disabled = ImRaii.Disabled(!hasOverride);
@@ -663,7 +773,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         _uiShared.DrawHelpText("Controls how many uploads can run at once.");
 
-        _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
         if (ImGui.Checkbox("Enable Pair Download Limiter", ref limitPairApplications))
         {
@@ -710,7 +820,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             ImGui.TextColored(ImGuiColors.DalamudGrey, "Pair apply limiter is disabled.");
         }
 
-        _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
         if (ImGui.Checkbox("Use Alternative Upload Method", ref useAlternativeUpload))
         {
@@ -744,10 +854,36 @@ public class SettingsUi : WindowMediatorSubscriberBase
             $"D = Decompressing download");
         if (!_configService.Current.ShowTransferWindow) ImGui.BeginDisabled();
         ImGui.Indent();
+
         bool editTransferWindowPosition = _uiShared.EditTrackerPosition;
         if (ImGui.Checkbox("Edit Transfer Window position", ref editTransferWindowPosition))
         {
             _uiShared.EditTrackerPosition = editTransferWindowPosition;
+        }
+        bool showPlayerLinesTransferWindow = _configService.Current.ShowPlayerLinesTransferWindow;
+
+        if (ImGui.Checkbox("Toggle the player lines in the Transfer Window", ref showPlayerLinesTransferWindow))
+        {
+            _configService.Current.ShowPlayerLinesTransferWindow = showPlayerLinesTransferWindow;
+            _configService.Save();
+        }
+        
+        if (!showPlayerLinesTransferWindow)
+        {
+            _configService.Current.ShowPlayerSpeedBarsTransferWindow = false;
+            ImGui.BeginDisabled();
+        }
+
+        bool showPlayerSpeedBarsTransferWindow = _configService.Current.ShowPlayerSpeedBarsTransferWindow;
+        if (ImGui.Checkbox("Toggle the download bars in player lines in the Transfer Window", ref showPlayerSpeedBarsTransferWindow))
+        {
+            _configService.Current.ShowPlayerSpeedBarsTransferWindow = showPlayerSpeedBarsTransferWindow;
+            _configService.Save();
+        }
+
+        if (!showPlayerLinesTransferWindow)
+        {
+            ImGui.EndDisabled();
         }
 
         ImGui.Unindent();
@@ -826,13 +962,10 @@ public class SettingsUi : WindowMediatorSubscriberBase
             using var tree = ImRaii.TreeNode("Speed Test to Servers");
             if (tree)
             {
-                if (_downloadServersTask == null || ((_downloadServersTask?.IsCompleted ?? false) &&
-                                                     (!_downloadServersTask?.IsCompletedSuccessfully ?? false)))
+                if ((_downloadServersTask == null || ((_downloadServersTask?.IsCompleted ?? false) &&
+                                                     (!_downloadServersTask?.IsCompletedSuccessfully ?? false))) && _uiShared.IconTextButton(FontAwesomeIcon.GroupArrowsRotate, "Update Download Server List"))
                 {
-                    if (_uiShared.IconTextButton(FontAwesomeIcon.GroupArrowsRotate, "Update Download Server List"))
-                    {
-                        _downloadServersTask = GetDownloadServerList();
-                    }
+                    _downloadServersTask = GetDownloadServerList();
                 }
 
                 if (_downloadServersTask != null && _downloadServersTask.IsCompleted &&
@@ -894,89 +1027,96 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _uiShared.UnderlinedBigText("Current Transfers", UIColors.Get("LightlessBlue"));
         ImGuiHelpers.ScaledDummy(5);
 
-        if (ImGui.BeginTabBar("TransfersTabBar"))
+        _transferTabOptions[0] = new UiSharedService.TabOption<TransferSettingsTab>(
+            "Transfers",
+            TransferSettingsTab.Transfers,
+            _apiController.ServerState is ServerState.Connected);
+        _transferTabOptions[1] = new UiSharedService.TabOption<TransferSettingsTab>(
+            "Blocked Transfers",
+            TransferSettingsTab.BlockedTransfers);
+
+        UiSharedService.Tab("TransferSettingsTabs", _transferTabOptions, ref _selectedTransferTab);
+        ImGuiHelpers.ScaledDummy(5);
+
+        switch (_selectedTransferTab)
         {
-            if (ApiController.ServerState is ServerState.Connected && ImGui.BeginTabItem("Transfers"))
-            {
-                var uploadsSnapshot = _fileTransferManager.GetCurrentUploadsSnapshot();
-                var activeUploads = uploadsSnapshot.Count(c => !c.IsTransferred);
-                var uploadSlotLimit = Math.Clamp(_configService.Current.ParallelUploads, 1, 8);
-                ImGui.TextUnformatted($"Uploads (slots {activeUploads}/{uploadSlotLimit})");
-                if (ImGui.BeginTable("UploadsTable", 3))
+            case TransferSettingsTab.Transfers when _apiController.ServerState is ServerState.Connected:
                 {
-                    ImGui.TableSetupColumn("File");
-                    ImGui.TableSetupColumn("Uploaded");
-                    ImGui.TableSetupColumn("Size");
-                    ImGui.TableHeadersRow();
-                    foreach (var transfer in uploadsSnapshot)
+                    var uploadsSnapshot = _fileTransferManager.GetCurrentUploadsSnapshot();
+                    var activeUploads = uploadsSnapshot.Count(c => !c.IsTransferred);
+                    var uploadSlotLimit = Math.Clamp(_configService.Current.ParallelUploads, 1, 8);
+                    ImGui.TextUnformatted($"Uploads (slots {activeUploads}/{uploadSlotLimit})");
+                    if (ImGui.BeginTable("UploadsTable", 3))
                     {
-                        var color = UiSharedService.UploadColor((transfer.Transferred, transfer.Total));
-                        using var col = ImRaii.PushColor(ImGuiCol.Text, color);
-                        ImGui.TableNextColumn();
-                        if (transfer is UploadFileTransfer uploadTransfer)
+                        ImGui.TableSetupColumn("File");
+                        ImGui.TableSetupColumn("Uploaded");
+                        ImGui.TableSetupColumn("Size");
+                        ImGui.TableHeadersRow();
+                        foreach (var transfer in uploadsSnapshot)
                         {
-                            ImGui.TextUnformatted(uploadTransfer.LocalFile);
-                        }
-                        else
-                        {
-                            ImGui.TextUnformatted(transfer.Hash);
+                            var color = UiSharedService.UploadColor((transfer.Transferred, transfer.Total));
+                            using var col = ImRaii.PushColor(ImGuiCol.Text, color);
+                            ImGui.TableNextColumn();
+                            if (transfer is UploadFileTransfer uploadTransfer)
+                            {
+                                ImGui.TextUnformatted(uploadTransfer.LocalFile);
+                            }
+                            else
+                            {
+                                ImGui.TextUnformatted(transfer.Hash);
+                            }
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Transferred));
+                            ImGui.TableNextColumn();
+                            ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Total));
                         }
 
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Transferred));
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Total));
+                        ImGui.EndTable();
                     }
 
-                    ImGui.EndTable();
-                }
-
-                ImGui.Separator();
-                ImGui.TextUnformatted("Downloads");
-                if (ImGui.BeginTable("DownloadsTable", 4))
-                {
-                    ImGui.TableSetupColumn("User");
-                    ImGui.TableSetupColumn("Server");
-                    ImGui.TableSetupColumn("Files");
-                    ImGui.TableSetupColumn("Download");
-                    ImGui.TableHeadersRow();
-
-                    foreach (var transfer in _currentDownloads.ToArray())
+                    ImGui.Separator();
+                    ImGui.TextUnformatted("Downloads");
+                    if (ImGui.BeginTable("DownloadsTable", 4))
                     {
-                        var userName = transfer.Key.Name;
-                        foreach (var entry in transfer.Value)
+                        ImGui.TableSetupColumn("User");
+                        ImGui.TableSetupColumn("Server");
+                        ImGui.TableSetupColumn("Files");
+                        ImGui.TableSetupColumn("Download");
+                        ImGui.TableHeadersRow();
+
+                        foreach (var transfer in _currentDownloads.ToArray())
                         {
-                            var color = UiSharedService.UploadColor((entry.Value.TransferredBytes,
-                                entry.Value.TotalBytes));
-                            ImGui.TableNextColumn();
-                            ImGui.TextUnformatted(userName);
-                            ImGui.TableNextColumn();
-                            ImGui.TextUnformatted(entry.Key);
-                            var col = ImRaii.PushColor(ImGuiCol.Text, color);
-                            ImGui.TableNextColumn();
-                            ImGui.TextUnformatted(entry.Value.TransferredFiles + "/" + entry.Value.TotalFiles);
-                            ImGui.TableNextColumn();
-                            ImGui.TextUnformatted(UiSharedService.ByteToString(entry.Value.TransferredBytes) + "/" +
-                                                  UiSharedService.ByteToString(entry.Value.TotalBytes));
-                            ImGui.TableNextColumn();
-                            col.Dispose();
-                            ImGui.TableNextRow();
+                            var userName = transfer.Key.Name;
+                            foreach (var entry in transfer.Value)
+                            {
+                                var color = UiSharedService.UploadColor((entry.Value.TransferredBytes,
+                                    entry.Value.TotalBytes));
+                                ImGui.TableNextColumn();
+                                ImGui.TextUnformatted(userName);
+                                ImGui.TableNextColumn();
+                                ImGui.TextUnformatted(entry.Key);
+                                var col = ImRaii.PushColor(ImGuiCol.Text, color);
+                                ImGui.TableNextColumn();
+                                ImGui.TextUnformatted(entry.Value.TransferredFiles + "/" + entry.Value.TotalFiles);
+                                ImGui.TableNextColumn();
+                                ImGui.TextUnformatted(
+                                    UiSharedService.ByteToString(entry.Value.TransferredBytes) + "/" +
+                                    UiSharedService.ByteToString(entry.Value.TotalBytes));
+                                ImGui.TableNextColumn();
+                                col.Dispose();
+                                ImGui.TableNextRow();
+                            }
                         }
+
+                        ImGui.EndTable();
                     }
 
-                    ImGui.EndTable();
+                    break;
                 }
-
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Blocked Transfers"))
-            {
+            case TransferSettingsTab.BlockedTransfers:
                 DrawBlockedTransfers();
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+                break;
         }
     }
 
@@ -1063,9 +1203,9 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync().ConfigureAwait(false))
                 .ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _logger.LogWarning(ex, "Failed to get download server list");
+            _logger.LogWarning("Failed to get download server list");
             throw;
         }
     }
@@ -1146,8 +1286,440 @@ public class SettingsUi : WindowMediatorSubscriberBase
             UiSharedService.TooltipSeparator
             + "Keeping LOD enabled can lead to more crashes. Use at your own risk.");
 
-        _uiShared.ColoredSeparator(UIColors.Get("LightlessYellow"), 2f);
+        ImGuiHelpers.ScaledDummy(10f);
+        DrawPairDebugPanel();
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 2f);
     }
+
+    private void DrawPairDebugPanel()
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+        ImGui.TextUnformatted("Pair Diagnostics");
+        ImGui.PopStyleColor();
+        ImGuiHelpers.ScaledDummy(3f);
+
+        ImGui.Checkbox("Enable Pair Diagnostics", ref _pairDiagnosticsEnabled);
+        UiSharedService.AttachToolTip("When disabled the UI stops querying pair handlers and no diagnostics are processed.");
+
+        if (!_pairDiagnosticsEnabled)
+        {
+            UiSharedService.ColorTextWrapped("Diagnostics are disabled. Enable the toggle above to inspect active pairs.", UIColors.Get("LightlessYellow"));
+            return;
+        }
+
+        var snapshot = _pairUiService.GetSnapshot();
+        if (snapshot.PairsByUid.Count == 0)
+        {
+            UiSharedService.ColorTextWrapped("No pairs are currently tracked. Connect to the service and re-open this panel.", UIColors.Get("LightlessYellow"));
+            return;
+        }
+
+        ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
+        ImGui.InputTextWithHint("##pairDebugFilter", "Search by UID, alias, or player name...", ref _pairDebugFilter, 96);
+        UiSharedService.AttachToolTip("Filters the list by UID, aliases, or currently cached player name.");
+        ImGui.SameLine();
+        ImGui.Checkbox("Visible pairs only", ref _pairDebugVisibleOnly);
+        UiSharedService.AttachToolTip("When enabled only currently visible pairs remain in the list.");
+
+        var pairs = snapshot.PairsByUid.Values;
+        var filteredPairs = pairs
+            .Where(p => !_pairDebugVisibleOnly || p.IsVisible)
+            .Where(p => PairMatchesFilter(p, _pairDebugFilter))
+            .OrderByDescending(p => p.IsVisible)
+            .ThenByDescending(p => p.IsOnline)
+            .ThenBy(p => p.UserData.AliasOrUID, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (filteredPairs.Count == 0)
+        {
+            UiSharedService.ColorTextWrapped("No pairs match the current filters.", UIColors.Get("LightlessYellow"));
+            _selectedPairDebugUid = null;
+            return;
+        }
+
+        if (_selectedPairDebugUid is null || !filteredPairs.Any(p => string.Equals(p.UserData.UID, _selectedPairDebugUid, StringComparison.Ordinal)))
+        {
+            _selectedPairDebugUid = filteredPairs[0].UserData.UID;
+        }
+
+        if (_selectedPairDebugUid is null || !snapshot.PairsByUid.TryGetValue(_selectedPairDebugUid, out var selectedPair))
+        {
+            selectedPair = filteredPairs[0];
+        }
+
+        var visibleCount = pairs.Count(p => p.IsVisible);
+        var onlineCount = pairs.Count(p => p.IsOnline);
+        var totalPairs = snapshot.PairsByUid.Count;
+        ImGui.TextUnformatted($"Visible: {visibleCount} / {totalPairs}; Online: {onlineCount}");
+
+        var mainChildHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * 12f, ImGui.GetContentRegionAvail().Y * 0.95f);
+        if (ImGui.BeginChild("##pairDebugPanel", new Vector2(-1, mainChildHeight), true, ImGuiWindowFlags.HorizontalScrollbar))
+        {
+            var childAvail = ImGui.GetContentRegionAvail();
+            var leftWidth = MathF.Max(220f * ImGuiHelpers.GlobalScale, childAvail.X * 0.35f);
+            leftWidth = MathF.Min(leftWidth, childAvail.X * 0.6f);
+            if (ImGui.BeginChild("##pairDebugList", new Vector2(leftWidth, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
+            {
+                if (ImGui.BeginTable("##pairDebugTable", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY | ImGuiTableFlags.ScrollX))
+                {
+                    ImGui.TableSetupScrollFreeze(0, 1);
+                    ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 20f * ImGuiHelpers.GlobalScale);
+                    ImGui.TableSetupColumn("Pair");
+                    ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
+                    ImGui.TableHeadersRow();
+
+                    foreach (var entry in filteredPairs)
+                    {
+                        var isSelected = string.Equals(entry.UserData.UID, _selectedPairDebugUid, StringComparison.Ordinal);
+                        ImGui.TableNextRow();
+                        ImGui.TableNextColumn();
+                        DrawPairStateIndicator(entry);
+
+                        ImGui.TableNextColumn();
+                        if (ImGui.Selectable($"{entry.UserData.AliasOrUID}##pairDebugSelect_{entry.UserData.UID}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+                        {
+                            _selectedPairDebugUid = entry.UserData.UID;
+                        }
+
+                        if (ImGui.IsItemHovered())
+                        {
+                            ImGui.SetTooltip($"UID: {entry.UserData.UID}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
+                        }
+
+                        ImGui.TableNextColumn();
+                        ImGui.TextUnformatted(entry.IsVisible ? "Visible" : entry.IsOnline ? "Online" : "Offline");
+                    }
+
+                    ImGui.EndTable();
+                }
+            }
+            ImGui.EndChild();
+
+            ImGui.SameLine();
+
+            if (ImGui.BeginChild("##pairDebugDetails", new Vector2(0, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
+            {
+                DrawPairDebugDetails(selectedPair, snapshot);
+            }
+            ImGui.EndChild();
+        }
+        ImGui.EndChild();
+    }
+
+    private static bool PairMatchesFilter(Pair pair, string filter)
+    {
+        if (string.IsNullOrWhiteSpace(filter))
+        {
+            return true;
+        }
+
+        return pair.UserData.UID.Contains(filter, StringComparison.OrdinalIgnoreCase)
+               || pair.UserData.AliasOrUID.Contains(filter, StringComparison.OrdinalIgnoreCase)
+               || (!string.IsNullOrEmpty(pair.PlayerName) && pair.PlayerName.Contains(filter, StringComparison.OrdinalIgnoreCase))
+               || (!string.IsNullOrEmpty(pair.Ident) && pair.Ident.Contains(filter, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void DrawPairStateIndicator(Pair pair)
+    {
+        var color = pair.IsVisible
+            ? UIColors.Get("LightlessGreen")
+            : pair.IsOnline ? UIColors.Get("LightlessYellow")
+            : UIColors.Get("DimRed");
+
+        var drawList = ImGui.GetWindowDrawList();
+        var cursor = ImGui.GetCursorScreenPos();
+        var radius = ImGui.GetTextLineHeight() * 0.35f;
+        var center = cursor + new Vector2(radius, radius);
+        drawList.AddCircleFilled(center, radius, ImGui.ColorConvertFloat4ToU32(color));
+        ImGui.Dummy(new Vector2(radius * 2f, radius * 2f));
+    }
+
+    private void DrawPairDebugDetails(Pair pair, PairUiSnapshot snapshot)
+    {
+        var debugInfo = pair.GetDebugInfo();
+        var statusColor = pair.IsVisible
+            ? UIColors.Get("LightlessGreen")
+            : pair.IsOnline ? UIColors.Get("LightlessYellow")
+            : UIColors.Get("DimRed");
+
+        ImGui.TextColored(statusColor, pair.UserData.AliasOrUID);
+        ImGui.SameLine();
+        ImGui.TextColored(statusColor, $"[{(pair.IsVisible ? "Visible" : pair.IsOnline ? "Online" : "Offline")}]");
+
+        if (ImGui.BeginTable("##pairDebugProperties", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            DrawPairPropertyRow("UID", pair.UserData.UID);
+            DrawPairPropertyRow("Alias", string.IsNullOrEmpty(pair.UserData.Alias) ? "(none)" : pair.UserData.Alias!);
+            DrawPairPropertyRow("Player Name", pair.PlayerName ?? "(not cached)");
+            DrawPairPropertyRow("Handler Ident", string.IsNullOrEmpty(pair.Ident) ? "(not bound)" : pair.Ident);
+            DrawPairPropertyRow("Character Id", FormatCharacterId(pair.PlayerCharacterId));
+            DrawPairPropertyRow("Direct Pair", FormatBool(pair.IsDirectlyPaired));
+            DrawPairPropertyRow("Individual Status", pair.IndividualPairStatus.ToString());
+            DrawPairPropertyRow("Any Connection", FormatBool(pair.HasAnyConnection()));
+            DrawPairPropertyRow("Paused", FormatBool(pair.IsPaused));
+            DrawPairPropertyRow("Visible", FormatBool(pair.IsVisible), statusColor);
+            DrawPairPropertyRow("Online", FormatBool(pair.IsOnline));
+            DrawPairPropertyRow("Has Handler", FormatBool(debugInfo.HasHandler));
+            DrawPairPropertyRow("Handler Initialized", FormatBool(debugInfo.HandlerInitialized));
+            DrawPairPropertyRow("Handler Visible", FormatBool(debugInfo.HandlerVisible));
+            DrawPairPropertyRow("Last Time person rendered in", FormatTimestamp(debugInfo.InvisibleSinceUtc));
+            DrawPairPropertyRow("Handler Timer Temp Collection removal", FormatCountdown(debugInfo.VisibilityEvictionRemainingSeconds));
+            DrawPairPropertyRow("Handler Scheduled For Deletion", FormatBool(debugInfo.HandlerScheduledForDeletion));
+
+            DrawPairPropertyRow("Note", pair.GetNote() ?? "(none)");
+            ImGui.EndTable();
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("Applied Data");
+        if (ImGui.BeginTable("##pairDebugDataStats", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            DrawPairPropertyRow("Last Data Size", FormatBytes(pair.LastAppliedDataBytes));
+            DrawPairPropertyRow("Approx. VRAM", FormatBytes(pair.LastAppliedApproximateVRAMBytes));
+            DrawPairPropertyRow("Effective VRAM", FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes));
+            DrawPairPropertyRow("Last Triangles", pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture));
+            ImGui.EndTable();
+        }
+
+        var lastData = pair.LastReceivedCharacterData;
+        if (lastData is null)
+        {
+            ImGui.TextDisabled("No character data has been received for this pair.");
+        }
+        else
+        {
+            var fileReplacementCount = lastData.FileReplacements.Values.Sum(list => list?.Count ?? 0);
+            var totalGamePaths = lastData.FileReplacements.Values.Sum(list => list?.Sum(replacement => replacement.GamePaths.Length) ?? 0);
+            ImGui.BulletText($"File replacements: {fileReplacementCount} entries across {totalGamePaths} game paths.");
+            ImGui.BulletText($"Customize+: {lastData.CustomizePlusData.Count}, Glamourer entries: {lastData.GlamourerData.Count}");
+            ImGui.BulletText($"Manipulation length: {lastData.ManipulationData.Length}, Heels set: {FormatBool(!string.IsNullOrEmpty(lastData.HeelsData))}");
+
+            if (ImGui.TreeNode("Last Received Character Data (JSON)"))
+            {
+                DrawJsonBlob(lastData);
+                ImGui.TreePop();
+            }
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("Application Timeline");
+        if (ImGui.BeginTable("##pairDebugTimeline", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            DrawPairPropertyRow("Last Data Received", FormatTimestamp(debugInfo.LastDataReceivedAt));
+            DrawPairPropertyRow("Last Apply Attempt", FormatTimestamp(debugInfo.LastApplyAttemptAt));
+            DrawPairPropertyRow("Last Successful Apply", FormatTimestamp(debugInfo.LastSuccessfulApplyAt));
+            ImGui.EndTable();
+        }
+
+        if (!string.IsNullOrEmpty(debugInfo.LastFailureReason))
+        {
+            UiSharedService.ColorTextWrapped($"Last failure: {debugInfo.LastFailureReason}", UIColors.Get("DimRed"));
+            if (debugInfo.BlockingConditions.Count > 0)
+            {
+                ImGui.TextUnformatted("Blocking conditions:");
+                foreach (var condition in debugInfo.BlockingConditions)
+                {
+                    ImGui.BulletText(condition);
+                }
+            }
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("Application & Download State");
+        if (ImGui.BeginTable("##pairDebugProcessing", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            DrawPairPropertyRow("Applying Data", FormatBool(debugInfo.IsApplying));
+            DrawPairPropertyRow("Downloading", FormatBool(debugInfo.IsDownloading));
+            DrawPairPropertyRow("Pending Downloads", debugInfo.PendingDownloadCount.ToString(CultureInfo.InvariantCulture));
+            DrawPairPropertyRow("Forbidden Downloads", debugInfo.ForbiddenDownloadCount.ToString(CultureInfo.InvariantCulture));
+            ImGui.EndTable();
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("Syncshell Memberships");
+        if (snapshot.PairsWithGroups.TryGetValue(pair, out var groups) && groups.Count > 0)
+        {
+            foreach (var group in groups.OrderBy(g => g.Group.AliasOrGID, StringComparer.OrdinalIgnoreCase))
+            {
+                var flags = group.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var info) ? info : GroupPairUserInfo.None;
+                var flagLabel = flags switch
+                {
+                    GroupPairUserInfo.None => string.Empty,
+                    _ => $" ({string.Join(", ", GetGroupInfoFlags(flags))})"
+                };
+                ImGui.BulletText($"{group.Group.AliasOrGID} [{group.Group.GID}]{flagLabel}");
+            }
+        }
+        else
+        {
+            ImGui.TextDisabled("Not a member of any syncshells.");
+        }
+
+        if (pair.UserPair is null)
+        {
+            ImGui.TextDisabled("Pair DTO snapshot unavailable.");
+        }
+        else if (ImGui.TreeNode("Pair DTO Snapshot"))
+        {
+            DrawJsonBlob(pair.UserPair);
+            ImGui.TreePop();
+        }
+
+        ImGui.Separator();
+        DrawPairEventLog(pair);
+    }
+
+    private static IEnumerable<string> GetGroupInfoFlags(GroupPairUserInfo info)
+    {
+        if (info.HasFlag(GroupPairUserInfo.IsModerator))
+        {
+            yield return "Moderator";
+        }
+
+        if (info.HasFlag(GroupPairUserInfo.IsPinned))
+        {
+            yield return "Pinned";
+        }
+    }
+
+    private void DrawPairEventLog(Pair pair)
+    {
+        ImGui.TextUnformatted("Recent Events");
+        var events = _eventAggregator.EventList.Value;
+        var alias = pair.UserData.Alias;
+        var aliasOrUid = pair.UserData.AliasOrUID;
+        var rawUid = pair.UserData.UID;
+        var playerName = pair.PlayerName;
+
+        var relevantEvents = events.Where(e =>
+                EventMatchesIdentifier(e, rawUid)
+                || EventMatchesIdentifier(e, aliasOrUid)
+                || EventMatchesIdentifier(e, alias)
+                || (!string.IsNullOrEmpty(playerName) && string.Equals(e.Character, playerName, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(e => e.EventTime)
+            .Take(40)
+            .ToList();
+
+        if (relevantEvents.Count == 0)
+        {
+            ImGui.TextDisabled("No recent events were logged for this pair.");
+            return;
+        }
+
+        var baseTableHeight = 300f * ImGuiHelpers.GlobalScale;
+        var tableHeight = MathF.Max(baseTableHeight, ImGui.GetContentRegionAvail().Y);
+        if (ImGui.BeginTable("##pairDebugEvents", 3,
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+                new Vector2(0f, tableHeight)))
+        {
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 110f * ImGuiHelpers.GlobalScale);
+            ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 60f * ImGuiHelpers.GlobalScale);
+            ImGui.TableSetupColumn("Details");
+            ImGui.TableHeadersRow();
+
+            foreach (var ev in relevantEvents)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(ev.EventTime.ToString("T", CultureInfo.CurrentCulture));
+
+                ImGui.TableNextColumn();
+                var (icon, color) = ev.EventSeverity switch
+                {
+                    EventSeverity.Informational => (FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen")),
+                    EventSeverity.Warning => (FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow")),
+                    EventSeverity.Error => (FontAwesomeIcon.ExclamationCircle, UIColors.Get("DimRed")),
+                    _ => (FontAwesomeIcon.QuestionCircle, UIColors.Get("LightlessGrey"))
+                };
+                _uiShared.IconText(icon, color);
+                UiSharedService.AttachToolTip(ev.EventSeverity.ToString());
+
+                ImGui.TableNextColumn();
+                ImGui.TextWrapped($"[{ev.EventSource}] {ev.Message}");
+            }
+
+            ImGui.EndTable();
+        }
+    }
+
+    private static bool EventMatchesIdentifier(Event evt, string? identifier)
+    {
+        if (string.IsNullOrWhiteSpace(identifier))
+        {
+            return false;
+        }
+
+        return (!string.IsNullOrEmpty(evt.UserId) && string.Equals(evt.UserId, identifier, StringComparison.OrdinalIgnoreCase))
+               || (!string.IsNullOrEmpty(evt.AliasOrUid) && string.Equals(evt.AliasOrUid, identifier, StringComparison.OrdinalIgnoreCase))
+               || (!string.IsNullOrEmpty(evt.UID) && string.Equals(evt.UID, identifier, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void DrawJsonBlob(object? value)
+    {
+        if (value is null)
+        {
+            ImGui.TextDisabled("(null)");
+            return;
+        }
+
+        try
+        {
+            var json = JsonSerializer.Serialize(value, DebugJsonOptions);
+            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessGrey"));
+            foreach (var line in json.Split('\n'))
+            {
+                ImGui.TextUnformatted(line);
+            }
+            ImGui.PopStyleColor();
+        }
+        catch (Exception ex)
+        {
+            UiSharedService.ColorTextWrapped($"Failed to serialize data: {ex.Message}", UIColors.Get("DimRed"));
+        }
+    }
+
+    private static void DrawPairPropertyRow(string label, string value, Vector4? colorOverride = null)
+    {
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(label);
+        ImGui.TableNextColumn();
+        if (colorOverride is { } color)
+        {
+            ImGui.TextColored(color, value);
+        }
+        else
+        {
+            ImGui.TextUnformatted(value);
+        }
+    }
+
+    private static string FormatTimestamp(DateTime? value)
+    {
+        return value is null ? "n/a" : value.Value.ToLocalTime().ToString("G", CultureInfo.CurrentCulture);
+    }
+
+    private static string? FormatCountdown(double? remainingSeconds)
+    {
+        if (!remainingSeconds.HasValue)
+            return "No";
+
+        var secs = Math.Max(0, remainingSeconds.Value);
+        var t = TimeSpan.FromSeconds(secs);
+
+        return t.TotalHours >= 1
+            ? $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}"
+            : $"{(int)t.TotalMinutes:00}:{t.Seconds:00}";
+    }
+
+    private static string FormatBytes(long value) => value < 0 ? "n/a" : UiSharedService.ByteToString(value);
+
+    private static string FormatCharacterId(uint id) => id == uint.MaxValue ? "n/a" : $"{id} (0x{id:X8})";
+
+    private static string FormatBool(bool value) => value ? "Yes" : "No";
+
 
     private void DrawFileStorageSettings()
     {
@@ -1348,7 +1920,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 }
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
             ImGui.TreePop();
         }
 
@@ -1380,7 +1952,23 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         }
                         catch (IOException ex)
                         {
-                            _logger.LogWarning(ex, $"Could not delete file {file} because it is in use.");
+                            _logger.LogWarning(ex, "Could not delete file {file} because it is in use.", file);
+                        }
+                    }
+
+                    foreach (var directory in Directory.GetDirectories(_configService.Current.CacheFolder))
+                    {
+                        try
+                        {
+                            Directory.Delete(directory, recursive: true);
+                        }
+                        catch (IOException ex)
+                        {
+                            _logger.LogWarning(ex, "Could not delete directory {Directory} because it is in use.", directory);
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            _logger.LogWarning(ex, "Could not delete directory {Directory} due to access restrictions.", directory);
                         }
                     }
                 });
@@ -1398,7 +1986,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 ImGui.EndDisabled();
             ImGui.Unindent();
 
-            _uiShared.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
             ImGui.TreePop();
         }
     }
@@ -1411,74 +1999,101 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
 
         _lastTab = "General";
-        //UiSharedService.FontText("Experimental", _uiShared.UidFont);
-        //ImGui.Separator();
+
+        using var generalSelune = Selune.Begin(_generalSeluneBrush, ImGui.GetWindowDrawList(), ImGui.GetWindowPos(), ImGui.GetWindowSize());
+
+        var navAvailableWidth = ImGui.GetContentRegionAvail().X;
+        var minNavWidth = 80f * ImGuiHelpers.GlobalScale;
+        var maxNavWidth = 150f * ImGuiHelpers.GlobalScale;
+        var navWidth = Math.Max(minNavWidth, Math.Min(maxNavWidth, navAvailableWidth * 0.24f));
+        var navHeight = MathF.Max(ImGui.GetContentRegionAvail().Y, 400f * ImGuiHelpers.GlobalScale);
+        var style = ImGui.GetStyle();
+
+        ImGui.BeginGroup();
+        ImGui.BeginChild("GeneralNavigation", new Vector2(navWidth, navHeight), true);
+        DrawGeneralNavigation();
+        ImGui.EndChild();
+        ImGui.EndGroup();
+
+        ImGui.SameLine(0, style.ItemSpacing.X * 1.75f);
+
+        ImGui.BeginGroup();
+        ImGui.BeginChild("GeneralSettingsContent", new Vector2(0, navHeight), false);
 
         _uiShared.UnderlinedBigText("General Settings", UIColors.Get("LightlessBlue"));
         ImGui.Dummy(new Vector2(10));
         _uiShared.BigText("Notes");
 
-        if (_uiShared.MediumTreeNode("Import & Export", UIColors.Get("LightlessPurple")))
+        using (var importExportTree = BeginGeneralTree("Import & Export", UIColors.Get("LightlessPurple")))
         {
-            if (_uiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Export all your user notes to clipboard"))
+            if (importExportTree.Visible)
             {
-                ImGui.SetClipboardText(UiSharedService.GetNotes(_pairManager.DirectPairs
-                    .UnionBy(_pairManager.GroupPairs.SelectMany(p => p.Value), p => p.UserData,
-                        UserDataComparer.Instance).ToList()));
-            }
+                if (_uiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Export all your user notes to clipboard"))
+                {
+                    var snapshot = _pairUiService.GetSnapshot();
+                    ImGui.SetClipboardText(UiSharedService.GetNotes(snapshot.DirectPairs
+                        .UnionBy(snapshot.GroupPairs.SelectMany(p => p.Value), p => p.UserData,
+                            UserDataComparer.Instance).ToList()));
+                }
 
-            if (_uiShared.IconTextButton(FontAwesomeIcon.FileImport, "Import notes from clipboard"))
-            {
-                _notesSuccessfullyApplied = null;
-                var notes = ImGui.GetClipboardText();
-                _notesSuccessfullyApplied = _uiShared.ApplyNotesFromClipboard(notes, _overwriteExistingLabels);
-            }
+                if (_uiShared.IconTextButton(FontAwesomeIcon.FileImport, "Import notes from clipboard"))
+                {
+                    _notesSuccessfullyApplied = null;
+                    var notes = ImGui.GetClipboardText();
+                    _notesSuccessfullyApplied = _uiShared.ApplyNotesFromClipboard(notes, _overwriteExistingLabels);
+                }
 
-            ImGui.SameLine();
-            ImGui.Checkbox("Overwrite existing notes", ref _overwriteExistingLabels);
-            _uiShared.DrawHelpText(
-                "If this option is selected all already existing notes for UIDs will be overwritten by the imported notes.");
-            if (_notesSuccessfullyApplied.HasValue && _notesSuccessfullyApplied.Value)
-            {
-                UiSharedService.ColorTextWrapped("User Notes successfully imported", UIColors.Get("LightlessBlue"));
-            }
-            else if (_notesSuccessfullyApplied.HasValue && !_notesSuccessfullyApplied.Value)
-            {
-                UiSharedService.ColorTextWrapped(
-                    "Attempt to import notes from clipboard failed. Check formatting and try again",
-                    ImGuiColors.DalamudRed);
-            }
+                ImGui.SameLine();
+                ImGui.Checkbox("Overwrite existing notes", ref _overwriteExistingLabels);
+                _uiShared.DrawHelpText(
+                    "If this option is selected all already existing notes for UIDs will be overwritten by the imported notes.");
+                if (_notesSuccessfullyApplied.HasValue && _notesSuccessfullyApplied.Value)
+                {
+                    UiSharedService.ColorTextWrapped("User Notes successfully imported", UIColors.Get("LightlessBlue"));
+                }
+                else if (_notesSuccessfullyApplied.HasValue && !_notesSuccessfullyApplied.Value)
+                {
+                    UiSharedService.ColorTextWrapped(
+                        "Attempt to import notes from clipboard failed. Check formatting and try again",
+                        ImGuiColors.DalamudRed);
+                }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                importExportTree.MarkContentEnd();
+            }
         }
 
         ImGui.Separator();
         var openPopupOnAddition = _configService.Current.OpenPopupOnAdd;
 
-        if (_uiShared.MediumTreeNode("Popup & Auto Fill", UIColors.Get("LightlessPurple")))
+        using (var popupTree = BeginGeneralTree("Popup & Auto Fill", UIColors.Get("LightlessPurple")))
         {
-            if (ImGui.Checkbox("Open Notes Popup on user addition", ref openPopupOnAddition))
+            if (popupTree.Visible)
             {
-                _configService.Current.OpenPopupOnAdd = openPopupOnAddition;
-                _configService.Save();
+                if (ImGui.Checkbox("Open Notes Popup on user addition", ref openPopupOnAddition))
+                {
+                    _configService.Current.OpenPopupOnAdd = openPopupOnAddition;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText(
+                    "This will open a popup that allows you to set the notes for a user after successfully adding them to your individual pairs.");
+
+                var autoPopulateNotes = _configService.Current.AutoPopulateEmptyNotesFromCharaName;
+                if (ImGui.Checkbox("Automatically populate notes using player names", ref autoPopulateNotes))
+                {
+                    _configService.Current.AutoPopulateEmptyNotesFromCharaName = autoPopulateNotes;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText(
+                    "This will automatically populate user notes using the first encountered player name if the note was not set prior");
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                popupTree.MarkContentEnd();
             }
-
-            _uiShared.DrawHelpText(
-                "This will open a popup that allows you to set the notes for a user after successfully adding them to your individual pairs.");
-
-            var autoPopulateNotes = _configService.Current.AutoPopulateEmptyNotesFromCharaName;
-            if (ImGui.Checkbox("Automatically populate notes using player names", ref autoPopulateNotes))
-            {
-                _configService.Current.AutoPopulateEmptyNotesFromCharaName = autoPopulateNotes;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText(
-                "This will automatically populate user notes using the first encountered player name if the note was not set prior");
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
         }
 
         ImGui.Separator();
@@ -1507,68 +2122,61 @@ public class SettingsUi : WindowMediatorSubscriberBase
         var groupedSyncshells = _configService.Current.ShowGroupedSyncshellsInAll;
         var groupInVisible = _configService.Current.ShowSyncshellUsersInVisible;
         var syncshellOfflineSeparate = _configService.Current.ShowSyncshellOfflineUsersSeparately;
+        var greenVisiblePair = _configService.Current.ShowVisiblePairsGreenEye;
 
-
-        if (_uiShared.MediumTreeNode("Behavior", UIColors.Get("LightlessPurple")))
+        using (var behaviorTree = BeginGeneralTree("Behavior", UIColors.Get("LightlessPurple")))
         {
-            if (ImGui.Checkbox("Enable Game Right Click Menu Entries", ref enableRightClickMenu))
+            if (behaviorTree.Visible)
             {
-                _configService.Current.EnableRightClickMenus = enableRightClickMenu;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText("This will add all Lightless related right click menu entries in the game UI.");
-
-            if (ImGui.Checkbox("Display status and visible pair count in Server Info Bar", ref enableDtrEntry))
-            {
-                _configService.Current.EnableDtrEntry = enableDtrEntry;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText(
-                "This will add Lightless connection status and visible pair count in the Server Info Bar.\nYou can further configure this through your Dalamud Settings.");
-
-            using (ImRaii.Disabled(!enableDtrEntry))
-            {
-                using var indent = ImRaii.PushIndent();
-                if (ImGui.Checkbox("Show visible character's UID in tooltip", ref showUidInDtrTooltip))
+                if (ImGui.Checkbox("Enable Game Right Click Menu Entries", ref enableRightClickMenu))
                 {
-                    _configService.Current.ShowUidInDtrTooltip = showUidInDtrTooltip;
+                    _configService.Current.EnableRightClickMenus = enableRightClickMenu;
                     _configService.Save();
                 }
 
-                if (ImGui.Checkbox("Prefer notes over player names in tooltip", ref preferNoteInDtrTooltip))
+                _uiShared.DrawHelpText("This will add all Lightless related right click menu entries in the game UI.");
+
+                if (ImGui.Checkbox("Display status and visible pair count in Server Info Bar", ref enableDtrEntry))
                 {
-                    _configService.Current.PreferNoteInDtrTooltip = preferNoteInDtrTooltip;
+                    _configService.Current.EnableDtrEntry = enableDtrEntry;
                     _configService.Save();
                 }
 
-            }
+                _uiShared.DrawHelpText(
+                    "This will add Lightless connection status and visible pair count in the Server Info Bar.\nYou can further configure this through your Dalamud Settings.");
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
+                using (ImRaii.Disabled(!enableDtrEntry))
+                {
+                    using var indent = ImRaii.PushIndent();
+                    if (ImGui.Checkbox("Show visible character's UID in tooltip", ref showUidInDtrTooltip))
+                    {
+                        _configService.Current.ShowUidInDtrTooltip = showUidInDtrTooltip;
+                        _configService.Save();
+                    }
+
+                    if (ImGui.Checkbox("Prefer notes over player names in tooltip", ref preferNoteInDtrTooltip))
+                    {
+                        _configService.Current.PreferNoteInDtrTooltip = preferNoteInDtrTooltip;
+                        _configService.Save();
+                    }
+
+                }
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                behaviorTree.MarkContentEnd();
+            }
         }
 
         ImGui.Separator();
 
-        var forceOpenLightfinder = _openLightfinderSectionOnNextDraw;
-        if (_openLightfinderSectionOnNextDraw)
+        using (var lightfinderTree = BeginGeneralTree("Lightfinder", UIColors.Get("LightlessPurple")))
         {
-            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
-        }
-
-        if (_uiShared.MediumTreeNode("Lightfinder", UIColors.Get("LightlessPurple")))
-        {
-            if (forceOpenLightfinder)
+            if (lightfinderTree.Visible)
             {
-                ImGui.SetScrollHereY();
-            }
-
-            _openLightfinderSectionOnNextDraw = false;
-
-            bool autoEnable = _configService.Current.LightfinderAutoEnableOnConnect;
-            var autoAlign = _configService.Current.LightfinderAutoAlign;
-            var offsetX = (int)_configService.Current.LightfinderLabelOffsetX;
+                bool autoEnable = _configService.Current.LightfinderAutoEnableOnConnect;
+                var autoAlign = _configService.Current.LightfinderAutoAlign;
+                var offsetX = (int)_configService.Current.LightfinderLabelOffsetX;
             var offsetY = (int)_configService.Current.LightfinderLabelOffsetY;
             var labelScale = _configService.Current.LightfinderLabelScale;
             bool showLightfinderInDtr = _configService.Current.ShowLightfinderInDtr;
@@ -1585,7 +2193,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
             _uiShared.DrawHelpText("When enabled, Lightfinder will automatically turn on after reconnecting to the Lightless server.");
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Lightfinder Nameplate Colors");
             if (ImGui.BeginTable("##LightfinderColorTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
@@ -1641,7 +2249,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             ImGui.Spacing();
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Lightfinder Info Bar");
             if (ImGui.Checkbox("Show Lightfinder status in Server info bar", ref showLightfinderInDtr))
@@ -1737,7 +2345,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
             ImGui.EndDisabled();
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Alignment");
             ImGui.BeginDisabled(autoAlign);
@@ -1745,8 +2353,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetX = (short)offsetX;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1754,8 +2360,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetX = 0;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1770,8 +2374,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetY = (short)offsetY;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1779,8 +2381,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelOffsetY = 0;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1792,8 +2392,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelScale = labelScale;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1801,8 +2399,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelScale = 1.0f;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1816,8 +2412,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderAutoAlign = autoAlign;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1849,7 +2443,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         {
                             _configService.Current.LabelAlignment = option;
                             _configService.Save();
-                            _nameplateHandler.FlagRefresh();
                             _nameplateService.RequestRedraw();
                         }
 
@@ -1862,7 +2455,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Visibility");
             var showOwn = _configService.Current.LightfinderLabelShowOwn;
@@ -1870,8 +2463,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelShowOwn = showOwn;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1882,8 +2473,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelShowPaired = showPaired;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
 
@@ -1894,13 +2483,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelShowHidden = showHidden;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
             }
             _uiShared.DrawHelpText("Toggles Lightfinder label when no nameplate(s) is visible.");
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             ImGui.TextUnformatted("Label");
             var useIcon = _configService.Current.LightfinderLabelUseIcon;
@@ -1908,18 +2495,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _configService.Current.LightfinderLabelUseIcon = useIcon;
                 _configService.Save();
-                _nameplateHandler.ClearNameplateCaches();
-                _nameplateHandler.FlagRefresh();
                 _nameplateService.RequestRedraw();
 
                 if (useIcon)
                 {
-                    RefreshLightfinderIconState();
-                }
-                else
-                {
-                    _lightfinderIconInputInitialized = false;
-                    _lightfinderIconPresetIndex = -1;
+                    //  redo
                 }
             }
 
@@ -1927,445 +2507,553 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             if (useIcon)
             {
-                if (!_lightfinderIconInputInitialized)
-                {
-                    RefreshLightfinderIconState();
-                }
-
-                var currentPresetLabel = _lightfinderIconPresetIndex >= 0
-                    ? $"{GetLightfinderPresetGlyph(_lightfinderIconPresetIndex)} {LightfinderIconPresets[_lightfinderIconPresetIndex].Label}"
-                    : "Custom";
-
-                if (ImGui.BeginCombo("Preset Icon", currentPresetLabel))
-                {
-                    for (int i = 0; i < LightfinderIconPresets.Length; i++)
-                    {
-                        var optionGlyph = GetLightfinderPresetGlyph(i);
-                        var preview = $"{optionGlyph} {LightfinderIconPresets[i].Label}";
-                        var selected = i == _lightfinderIconPresetIndex;
-                        if (ImGui.Selectable(preview, selected))
-                        {
-                            _lightfinderIconInput = NameplateHandler.ToIconEditorString(optionGlyph);
-                            _lightfinderIconPresetIndex = i;
-                        }
-                    }
-
-                    if (ImGui.Selectable("Custom", _lightfinderIconPresetIndex == -1))
-                    {
-                        _lightfinderIconPresetIndex = -1;
-                    }
-
-                    ImGui.EndCombo();
-                }
-
-                var editorBuffer = _lightfinderIconInput;
-                if (ImGui.InputText("Icon Glyph", ref editorBuffer, 16))
-                {
-                    _lightfinderIconInput = editorBuffer;
-                    _lightfinderIconPresetIndex = -1;
-                }
-
-                if (ImGui.Button("Apply Icon"))
-                {
-                    var normalized = NameplateHandler.NormalizeIconGlyph(_lightfinderIconInput);
-                    ApplyLightfinderIcon(normalized, _lightfinderIconPresetIndex);
-                }
-
-                ImGui.SameLine();
-                if (ImGui.Button("Reset Icon"))
-                {
-                    var defaultGlyph = NameplateHandler.NormalizeIconGlyph(null);
-                    var defaultIndex = -1;
-                    for (int i = 0; i < LightfinderIconPresets.Length; i++)
-                    {
-                        if (string.Equals(GetLightfinderPresetGlyph(i), defaultGlyph, StringComparison.Ordinal))
-                        {
-                            defaultIndex = i;
-                            break;
-                        }
-                    }
-
-                    if (defaultIndex < 0)
-                    {
-                        defaultIndex = 0;
-                    }
-
-                    ApplyLightfinderIcon(GetLightfinderPresetGlyph(defaultIndex), defaultIndex);
-                }
-
-                var previewGlyph = NameplateHandler.NormalizeIconGlyph(_lightfinderIconInput);
-                ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                ImGui.Text($"Preview: {previewGlyph}");
-                _uiShared.DrawHelpText(
-                    "Enter a hex code (e.g. E0BB), pick a preset, or paste an icon character directly.");
-            }
-            else
-            {
-                _lightfinderIconInputInitialized = false;
-                _lightfinderIconPresetIndex = -1;
+                    //redo
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
             ImGui.TreePop();
+            lightfinderTree.MarkContentEnd();
+            }
         }
 
         ImGui.Separator();
 
-        if (_uiShared.MediumTreeNode("Colors", UIColors.Get("LightlessPurple")))
+        using (var pairListTree = BeginGeneralTree("Pair List", UIColors.Get("LightlessPurple")))
         {
-            ImGui.TextUnformatted("UI Theme Colors");
-
-            var colorNames = new[]
+            if (pairListTree.Visible)
             {
-                ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
-                ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
-                ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
-                ("LightlessBlue", "Secondary Blue", "Secondary title colors, visable pairs"),
-                ("LightlessGreen", "Success Green", "Join buttons and success messages"),
-                ("LightlessYellow", "Warning Yellow", "Warning colors"),
-                ("LightlessOrange", "Performance Orange", "Performance notifications and warnings"),
-                ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
-                ("DimRed", "Error Red", "Error and offline colors")
-            };
-            if (ImGui.BeginTable("##ColorTable", 3,
-                    ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
-            {
-                ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40);
-                ImGui.TableHeadersRow();
-
-                foreach (var (colorKey, displayName, description) in colorNames)
+                if (ImGui.Checkbox("Show separate Visible group", ref showVisibleSeparate))
                 {
-                    ImGui.TableNextRow();
+                    _configService.Current.ShowVisibleUsersSeparately = showVisibleSeparate;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
 
-                    // color column
-                    ImGui.TableSetColumnIndex(0);
-                    var currentColor = UIColors.Get(colorKey);
-                    var colorToEdit = currentColor;
-                    if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit,
-                            ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
+                _uiShared.DrawHelpText(
+                    "This will show all currently visible users in a special 'Visible' group in the main UI.");
+
+                using (ImRaii.Disabled(!showVisibleSeparate))
+                {
+                    using var indent = ImRaii.PushIndent();
+                    if (ImGui.Checkbox("Show Syncshell Users in Visible Group", ref groupInVisible))
                     {
-                        UIColors.Set(colorKey, colorToEdit);
+                        _configService.Current.ShowSyncshellUsersInVisible = groupInVisible;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
                     }
+                }
 
-                    ImGui.SameLine();
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(displayName);
+                if (ImGui.Checkbox("Show separate Offline group", ref showOfflineSeparate))
+                {
+                    _configService.Current.ShowOfflineUsersSeparately = showOfflineSeparate;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
 
-                    // description column
-                    ImGui.TableSetColumnIndex(1);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(description);
+                _uiShared.DrawHelpText(
+                    "This will show all currently offline users in a special 'Offline' group in the main UI.");
 
-                    // actions column
-                    ImGui.TableSetColumnIndex(2);
-                    using var resetId = ImRaii.PushId($"Reset_{colorKey}");
-                    var availableWidth = ImGui.GetContentRegionAvail().X;
-                    var isCustom = UIColors.IsCustom(colorKey);
-
-                    using (ImRaii.Disabled(!isCustom))
+                using (ImRaii.Disabled(!showOfflineSeparate))
+                {
+                    using var indent = ImRaii.PushIndent();
+                    if (ImGui.Checkbox("Show separate Offline group for Syncshell users", ref syncshellOfflineSeparate))
                     {
-                        using (ImRaii.PushFont(UiBuilder.IconFont))
+                        _configService.Current.ShowSyncshellOfflineUsersSeparately = syncshellOfflineSeparate;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+                }
+
+                if (ImGui.Checkbox("Group up all syncshells in one folder", ref groupUpSyncshells))
+                {
+                    _configService.Current.GroupUpSyncshells = groupUpSyncshells;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
+
+                _uiShared.DrawHelpText(
+                    "This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
+
+                if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
+                {
+                    _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
+
+                _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
+
+                if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
+                {
+                    _configService.Current.ShowCharacterNameInsteadOfNotesForVisible = showNameInsteadOfNotes;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
+
+                _uiShared.DrawHelpText(
+                    "This will show the character name instead of custom set note when a character is visible");
+
+                ImGui.Indent();
+                if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.BeginDisabled();
+                if (ImGui.Checkbox("Prefer notes over player names for visible players", ref preferNotesInsteadOfName))
+                {
+                    _configService.Current.PreferNotesOverNamesForVisible = preferNotesInsteadOfName;
+                    _configService.Save();
+                    Mediator.Publish(new RefreshUiMessage());
+                }
+
+                _uiShared.DrawHelpText("If you set a note for a player it will be shown instead of the player name");
+                if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.EndDisabled();
+                ImGui.Unindent();
+                
+                if (ImGui.Checkbox("Set visible pairs as focus targets when clicking the eye", ref useFocusTarget))
+                {
+                    _configService.Current.UseFocusTarget = useFocusTarget;
+                    _configService.Save();
+                }
+
+                if (ImGui.Checkbox("Set visible pair icon to an green color", ref greenVisiblePair))
+                {
+                    _configService.Current.ShowVisiblePairsGreenEye = greenVisiblePair;
+                    _configService.Save();
+                }
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                pairListTree.MarkContentEnd();
+            }
+        }
+
+        ImGui.Separator();
+
+        using (var profilesTree = BeginGeneralTree("Profiles", UIColors.Get("LightlessPurple")))
+        {
+            if (profilesTree.Visible)
+            {
+                if (ImGui.Checkbox("Show Lightless Profiles on Hover", ref showProfiles))
+                {
+                    Mediator.Publish(new ClearProfileUserDataMessage());
+                    _configService.Current.ProfilesShow = showProfiles;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText("This will show the configured user profile after a set delay");
+                ImGui.Indent();
+                if (!showProfiles) ImGui.BeginDisabled();
+                if (ImGui.Checkbox("Popout profiles on the right", ref profileOnRight))
+                {
+                    _configService.Current.ProfilePopoutRight = profileOnRight;
+                    _configService.Save();
+                    Mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
+                }
+
+                _uiShared.DrawHelpText("Will show profiles on the right side of the main UI");
+                if (ImGui.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
+                {
+                    _configService.Current.ProfileDelay = profileDelay;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText("Delay until the profile should be displayed");
+                if (!showProfiles) ImGui.EndDisabled();
+                ImGui.Unindent();
+                if (ImGui.Checkbox("Show profiles marked as NSFW", ref showNsfwProfiles))
+                {
+                    Mediator.Publish(new ClearProfileUserDataMessage());
+                    _configService.Current.ProfilesAllowNsfw = showNsfwProfiles;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText("Will show profiles that have the NSFW tag enabled");
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                profilesTree.MarkContentEnd();
+            }
+        }
+
+        ImGui.Separator();
+
+        ImGui.Dummy(new Vector2(10));
+        _uiShared.BigText("UI Theme");
+
+        using (var colorsTree = BeginGeneralTree("Colors", UIColors.Get("LightlessPurple")))
+        {
+            if (colorsTree.Visible)
+            {
+                ImGui.TextUnformatted("UI Theme Colors");
+
+                var colorNames = new[]
+                {
+                    ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
+                    ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
+                    ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
+                    ("LightlessBlue", "Secondary Blue", "Secondary title colors, visable pairs"),
+                    ("LightlessGreen", "Success Green", "Join buttons and success messages"),
+                    ("LightlessYellow", "Warning Yellow", "Warning colors"),
+                    ("LightlessOrange", "Performance Orange", "Performance notifications and warnings"),
+                    ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
+                    ("DimRed", "Error Red", "Error and offline colors")
+                };
+                if (ImGui.BeginTable("##ColorTable", 3,
+                        ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
+                {
+                    ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
+                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40);
+                    ImGui.TableHeadersRow();
+
+                    foreach (var (colorKey, displayName, description) in colorNames)
+                    {
+                        ImGui.TableNextRow();
+
+                        ImGui.TableSetColumnIndex(0);
+                        var currentColor = UIColors.Get(colorKey);
+                        var colorToEdit = currentColor;
+                        if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit,
+                                ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
                         {
-                            if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                            UIColors.Set(colorKey, colorToEdit);
+                        }
+
+                        ImGui.SameLine();
+                        ImGui.AlignTextToFramePadding();
+                        ImGui.TextUnformatted(displayName);
+
+                        ImGui.TableSetColumnIndex(1);
+                        ImGui.AlignTextToFramePadding();
+                        ImGui.TextUnformatted(description);
+
+                        ImGui.TableSetColumnIndex(2);
+                        using var resetId = ImRaii.PushId($"Reset_{colorKey}");
+                        var availableWidth = ImGui.GetContentRegionAvail().X;
+                        var isCustom = UIColors.IsCustom(colorKey);
+
+                        using (ImRaii.Disabled(!isCustom))
+                        {
+                            using (ImRaii.PushFont(UiBuilder.IconFont))
                             {
-                                UIColors.Reset(colorKey);
+                                if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                                {
+                                    UIColors.Reset(colorKey);
+                                }
                             }
                         }
+
+                        UiSharedService.AttachToolTip(isCustom
+                            ? "Reset this color to default"
+                            : "Color is already at default value");
                     }
 
-                    UiSharedService.AttachToolTip(isCustom
-                        ? "Reset this color to default"
-                        : "Color is already at default value");
+                    ImGui.EndTable();
                 }
 
-                ImGui.EndTable();
-            }
-
-            ImGui.Spacing();
-            if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, "Reset All Theme Colors"))
-            {
-                UIColors.ResetAll();
-            }
-
-            _uiShared.DrawHelpText("This will reset all theme colors to their default values");
-
-            ImGui.Spacing();
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("Server Info Bar Colors");
-
-            if (ImGui.Checkbox("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
-            {
-                _configService.Current.UseColorsInDtr = useColorsInDtr;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText(
-                "This will color the Server Info Bar entry based on connection status and visible pairs.");
-
-            ImGui.BeginDisabled(!useColorsInDtr);
-            const ImGuiTableFlags serverInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
-            if (ImGui.BeginTable("##ServerInfoBarColorTable", 3, serverInfoTableFlags))
-            {
-                ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
-                ImGui.TableHeadersRow();
-
-                DrawDtrColorRow(
-                    "server-default",
-                    "Default",
-                    "Displayed when connected without any special status.",
-                    ref dtrColorsDefault,
-                    DefaultConfig.DtrColorsDefault,
-                    value => _configService.Current.DtrColorsDefault = value);
-
-                DrawDtrColorRow(
-                    "server-not-connected",
-                    "Not Connected",
-                    "Shown while disconnected from the Lightless server.",
-                    ref dtrColorsNotConnected,
-                    DefaultConfig.DtrColorsNotConnected,
-                    value => _configService.Current.DtrColorsNotConnected = value);
-
-                DrawDtrColorRow(
-                    "server-pairs",
-                    "Pairs in Range",
-                    "Used when nearby paired players are detected.",
-                    ref dtrColorsPairsInRange,
-                    DefaultConfig.DtrColorsPairsInRange,
-                    value => _configService.Current.DtrColorsPairsInRange = value);
-
-                ImGui.EndTable();
-            }
-            ImGui.EndDisabled();
-
-            ImGui.Spacing();
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("Nameplate Colors");
-
-            var nameColorsEnabled = _configService.Current.IsNameplateColorsEnabled;
-            var nameColors = _configService.Current.NameplateColors;
-            var isFriendOverride = _configService.Current.overrideFriendColor;
-            var isPartyOverride = _configService.Current.overridePartyColor;
-            var isFcTagOverride = _configService.Current.overrideFcTagColor;
-
-            if (ImGui.Checkbox("Override name color of visible paired players", ref nameColorsEnabled))
-            {
-                _configService.Current.IsNameplateColorsEnabled = nameColorsEnabled;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            _uiShared.DrawHelpText("This will override the nameplate colors for visible paired players in-game.");
-
-            using (ImRaii.Disabled(!nameColorsEnabled))
-            {
-                using var indent = ImRaii.PushIndent();
-                if (InputDtrColors("Name color", ref nameColors))
+                ImGui.Spacing();
+                if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, "Reset All Theme Colors"))
                 {
-                    _configService.Current.NameplateColors = nameColors;
-                    _configService.Save();
-                    _nameplateService.RequestRedraw();
+                    UIColors.ResetAll();
                 }
 
-                if (ImGui.Checkbox("Override friend color", ref isFriendOverride))
+                _uiShared.DrawHelpText("This will reset all theme colors to their default values");
+
+                ImGui.Spacing();
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+                ImGui.TextUnformatted("UI Theme");
+
+                if (ImGui.Checkbox("Use the redesign of the UI for Lightless client", ref useLightlessRedesign))
                 {
-                    _configService.Current.overrideFriendColor = isFriendOverride;
+                    _configService.Current.UseLightlessRedesign = useLightlessRedesign;
                     _configService.Save();
-                    _nameplateService.RequestRedraw();
                 }
 
-                if (ImGui.Checkbox("Override party color", ref isPartyOverride))
+                var usePairColoredUIDs = _configService.Current.useColoredUIDs;
+
+                if (ImGui.Checkbox("Toggle the colored UID's in pair list", ref usePairColoredUIDs))
                 {
-                    _configService.Current.overridePartyColor = isPartyOverride;
+                    _configService.Current.useColoredUIDs = usePairColoredUIDs;
                     _configService.Save();
-                    _nameplateService.RequestRedraw();
                 }
 
-                if (ImGui.Checkbox("Override FC tag color", ref isFcTagOverride))
-                {
-                    _configService.Current.overrideFcTagColor = isFcTagOverride;
-                    _configService.Save();
-                    _nameplateService.RequestRedraw();
-                }
+                _uiShared.DrawHelpText("This changes the vanity colored UID's in pair list.");
+
+                DrawThemeOverridesSection();
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                colorsTree.MarkContentEnd();
             }
-
-            ImGui.Spacing();
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("UI Theme");
-
-            if (ImGui.Checkbox("Use the redesign of the UI for Lightless client", ref useLightlessRedesign))
-            {
-                _configService.Current.UseLightlessRedesign = useLightlessRedesign;
-                _configService.Save();
-            }
-
-            var usePairColoredUIDs = _configService.Current.useColoredUIDs;
-
-            if (ImGui.Checkbox("Toggle the colored UID's in pair list", ref usePairColoredUIDs))
-            {
-                _configService.Current.useColoredUIDs = usePairColoredUIDs;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText("This changes the vanity colored UID's in pair list.");
-
-            DrawThemeOverridesSection();
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
         }
 
         ImGui.Separator();
 
-        if (_uiShared.MediumTreeNode("Pair List", UIColors.Get("LightlessPurple")))
+        using (var serverInfoTree = BeginGeneralTree("Server Info Bar", UIColors.Get("LightlessPurple")))
         {
-            if (ImGui.Checkbox("Show separate Visible group", ref showVisibleSeparate))
+            if (serverInfoTree.Visible)
             {
-                _configService.Current.ShowVisibleUsersSeparately = showVisibleSeparate;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
+                ImGui.TextUnformatted("Server Info Bar Colors");
 
-            _uiShared.DrawHelpText(
-                "This will show all currently visible users in a special 'Visible' group in the main UI.");
-
-            using (ImRaii.Disabled(!showVisibleSeparate))
-            {
-                using var indent = ImRaii.PushIndent();
-                if (ImGui.Checkbox("Show Syncshell Users in Visible Group", ref groupInVisible))
+                if (ImGui.Checkbox("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
                 {
-                    _configService.Current.ShowSyncshellUsersInVisible = groupInVisible;
+                    _configService.Current.UseColorsInDtr = useColorsInDtr;
                     _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
                 }
-            }
 
-            if (ImGui.Checkbox("Show separate Offline group", ref showOfflineSeparate))
-            {
-                _configService.Current.ShowOfflineUsersSeparately = showOfflineSeparate;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
+                _uiShared.DrawHelpText(
+                    "This will color the Server Info Bar entry based on connection status and visible pairs.");
 
-            _uiShared.DrawHelpText(
-                "This will show all currently offline users in a special 'Offline' group in the main UI.");
-
-            using (ImRaii.Disabled(!showOfflineSeparate))
-            {
-                using var indent = ImRaii.PushIndent();
-                if (ImGui.Checkbox("Show separate Offline group for Syncshell users", ref syncshellOfflineSeparate))
+                ImGui.BeginDisabled(!useColorsInDtr);
+                const ImGuiTableFlags serverInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
+                if (ImGui.BeginTable("##ServerInfoBarColorTable", 3, serverInfoTableFlags))
                 {
-                    _configService.Current.ShowSyncshellOfflineUsersSeparately = syncshellOfflineSeparate;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
+                    ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
+                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
+                    ImGui.TableHeadersRow();
+
+                    DrawDtrColorRow(
+                        "server-default",
+                        "Default",
+                        "Displayed when connected without any special status.",
+                        ref dtrColorsDefault,
+                        DefaultConfig.DtrColorsDefault,
+                        value => _configService.Current.DtrColorsDefault = value);
+
+                    DrawDtrColorRow(
+                        "server-not-connected",
+                        "Not Connected",
+                        "Shown while disconnected from the Lightless server.",
+                        ref dtrColorsNotConnected,
+                        DefaultConfig.DtrColorsNotConnected,
+                        value => _configService.Current.DtrColorsNotConnected = value);
+
+                    DrawDtrColorRow(
+                        "server-pairs",
+                        "Pairs in Range",
+                        "Used when nearby paired players are detected.",
+                        ref dtrColorsPairsInRange,
+                        DefaultConfig.DtrColorsPairsInRange,
+                        value => _configService.Current.DtrColorsPairsInRange = value);
+
+                    ImGui.EndTable();
                 }
+                ImGui.EndDisabled();
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                serverInfoTree.MarkContentEnd();
             }
-
-            if (ImGui.Checkbox("Group up all syncshells in one folder", ref groupUpSyncshells))
-            {
-                _configService.Current.GroupUpSyncshells = groupUpSyncshells;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
-
-            _uiShared.DrawHelpText(
-                "This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
-
-            if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
-            {
-                _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
-
-            _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
-
-            if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
-            {
-                _configService.Current.ShowCharacterNameInsteadOfNotesForVisible = showNameInsteadOfNotes;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
-
-            _uiShared.DrawHelpText(
-                "This will show the character name instead of custom set note when a character is visible");
-
-            ImGui.Indent();
-            if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.BeginDisabled();
-            if (ImGui.Checkbox("Prefer notes over player names for visible players", ref preferNotesInsteadOfName))
-            {
-                _configService.Current.PreferNotesOverNamesForVisible = preferNotesInsteadOfName;
-                _configService.Save();
-                Mediator.Publish(new RefreshUiMessage());
-            }
-
-            _uiShared.DrawHelpText("If you set a note for a player it will be shown instead of the player name");
-            if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.EndDisabled();
-            ImGui.Unindent();
-
-            if (ImGui.Checkbox("Set visible pairs as focus targets when clicking the eye", ref useFocusTarget))
-            {
-                _configService.Current.UseFocusTarget = useFocusTarget;
-                _configService.Save();
-            }
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
         }
 
         ImGui.Separator();
-        if (_uiShared.MediumTreeNode("Profiles", UIColors.Get("LightlessPurple")))
+
+        using (var nameplateTree = BeginGeneralTree("Nameplate", UIColors.Get("LightlessPurple")))
         {
-            if (ImGui.Checkbox("Show Lightless Profiles on Hover", ref showProfiles))
+            if (nameplateTree.Visible)
             {
-                Mediator.Publish(new ClearProfileUserDataMessage());
-                _configService.Current.ProfilesShow = showProfiles;
-                _configService.Save();
+                ImGui.TextUnformatted("Nameplate Colors");
+
+                var nameColorsEnabled = _configService.Current.IsNameplateColorsEnabled;
+                var nameColors = _configService.Current.NameplateColors;
+                var isFriendOverride = _configService.Current.overrideFriendColor;
+                var isPartyOverride = _configService.Current.overridePartyColor;
+
+                if (ImGui.Checkbox("Override name color of visible paired players", ref nameColorsEnabled))
+                {
+                    _configService.Current.IsNameplateColorsEnabled = nameColorsEnabled;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                _uiShared.DrawHelpText("This will override the nameplate colors for visible paired players in-game.");
+
+                using (ImRaii.Disabled(!nameColorsEnabled))
+                {
+                    using var indent = ImRaii.PushIndent();
+                    if (InputDtrColors("Name color", ref nameColors))
+                    {
+                        _configService.Current.NameplateColors = nameColors;
+                        _configService.Save();
+                        _nameplateService.RequestRedraw();
+                    }
+
+                    if (ImGui.Checkbox("Override friend color", ref isFriendOverride))
+                    {
+                        _configService.Current.overrideFriendColor = isFriendOverride;
+                        _configService.Save();
+                        _nameplateService.RequestRedraw();
+                    }
+
+                    if (ImGui.Checkbox("Override party color", ref isPartyOverride))
+                    {
+                        _configService.Current.overridePartyColor = isPartyOverride;
+                        _configService.Save();
+                        _nameplateService.RequestRedraw();
+                    }
+                }
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                ImGui.TreePop();
+                nameplateTree.MarkContentEnd();
             }
-
-            _uiShared.DrawHelpText("This will show the configured user profile after a set delay");
-            ImGui.Indent();
-            if (!showProfiles) ImGui.BeginDisabled();
-            if (ImGui.Checkbox("Popout profiles on the right", ref profileOnRight))
-            {
-                _configService.Current.ProfilePopoutRight = profileOnRight;
-                _configService.Save();
-                Mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
-            }
-
-            _uiShared.DrawHelpText("Will show profiles on the right side of the main UI");
-            if (ImGui.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
-            {
-                _configService.Current.ProfileDelay = profileDelay;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText("Delay until the profile should be displayed");
-            if (!showProfiles) ImGui.EndDisabled();
-            ImGui.Unindent();
-            if (ImGui.Checkbox("Show profiles marked as NSFW", ref showNsfwProfiles))
-            {
-                Mediator.Publish(new ClearProfileUserDataMessage());
-                _configService.Current.ProfilesAllowNsfw = showNsfwProfiles;
-                _configService.Save();
-            }
-
-            _uiShared.DrawHelpText("Will show profiles that have the NSFW tag enabled");
-
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
         }
+
         ImGui.Separator();
+
+        ImGui.EndChild();
+        ImGui.EndGroup();
+
+        generalSelune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
+    }
+
+    private void DrawGeneralNavigation()
+    {
+        var buttonWidth = Math.Max(1f, ImGui.GetContentRegionAvail().X);
+        var buttonHeight = Math.Max(ImGui.GetFrameHeight(), 36f * ImGuiHelpers.GlobalScale);
+        for (var i = 0; i < _generalTreeNavOrder.Length; i++)
+        {
+            var label = _generalTreeNavOrder[i];
+            using var id = ImRaii.PushId(label);
+            var isTarget = string.Equals(_generalOpenTreeTarget, label, StringComparison.Ordinal) ||
+                           string.Equals(_generalScrollTarget, label, StringComparison.Ordinal);
+            using var activeColor = isTarget
+                ? ImRaii.PushColor(ImGuiCol.Button, ImGui.GetStyle().Colors[(int)ImGuiCol.TabActive])
+                : null;
+            using var activeHover = isTarget
+                ? ImRaii.PushColor(ImGuiCol.ButtonHovered, ImGui.GetStyle().Colors[(int)ImGuiCol.TabHovered])
+                : null;
+            using var activeActive = isTarget
+                ? ImRaii.PushColor(ImGuiCol.ButtonActive, ImGui.GetStyle().Colors[(int)ImGuiCol.TabActive])
+                : null;
+
+            if (ImGui.Button(label, new Vector2(buttonWidth, buttonHeight)))
+            {
+                FocusGeneralTree(label);
+            }
+
+            if (_generalNavSeparatorAfter.Contains(label) && i < _generalTreeNavOrder.Length - 1)
+            {
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+            }
+        }
+    }
+
+    private GeneralTreeScope BeginGeneralTree(string label, Vector4 color)
+    {
+        var shouldForceOpen = string.Equals(_generalOpenTreeTarget, label, StringComparison.Ordinal);
+        if (shouldForceOpen)
+        {
+            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+        }
+
+        var open = _uiShared.MediumTreeNode(label, color);
+        if (shouldForceOpen)
+        {
+            _generalOpenTreeTarget = null;
+        }
+
+        var headerMin = ImGui.GetItemRectMin();
+        var headerMax = ImGui.GetItemRectMax();
+        var windowPos = ImGui.GetWindowPos();
+        var contentRegionMin = windowPos + ImGui.GetWindowContentRegionMin();
+        var contentRegionMax = windowPos + ImGui.GetWindowContentRegionMax();
+
+        if (open && string.Equals(_generalScrollTarget, label, StringComparison.Ordinal))
+        {
+            ImGui.SetScrollHereY(0f);
+            _generalScrollTarget = null;
+        }
+
+        return new GeneralTreeScope(open, color, GetGeneralTreeHighlightAlpha(label), headerMin, headerMax, contentRegionMin, contentRegionMax);
+    }
+
+    private void FocusGeneralTree(string label)
+    {
+        _generalOpenTreeTarget = label;
+        _generalScrollTarget = label;
+        _generalTreeHighlights[label] = ImGui.GetTime();
+    }
+
+    private float GetGeneralTreeHighlightAlpha(string label)
+    {
+        if (!_generalTreeHighlights.TryGetValue(label, out var startTime))
+            return 0f;
+
+        var elapsed = (float)(ImGui.GetTime() - startTime);
+        if (elapsed >= GeneralTreeHighlightDuration)
+        {
+            _generalTreeHighlights.Remove(label);
+            return 0f;
+        }
+
+        return 1f - (elapsed / GeneralTreeHighlightDuration);
+    }
+
+    private struct GeneralTreeScope : IDisposable
+    {
+        private readonly bool _visible;
+        private readonly Vector4 _color;
+        private readonly float _highlightAlpha;
+        private readonly Vector2 _headerMin;
+        private readonly Vector2 _headerMax;
+        private readonly Vector2 _contentRegionMin;
+        private readonly Vector2 _contentRegionMax;
+        private Vector2 _contentEnd;
+        private bool _hasContentEnd;
+
+        public bool Visible => _visible;
+
+        public GeneralTreeScope(bool visible, Vector4 color, float highlightAlpha, Vector2 headerMin, Vector2 headerMax, Vector2 contentRegionMin, Vector2 contentRegionMax)
+        {
+            _visible = visible;
+            _color = color;
+            _highlightAlpha = highlightAlpha;
+            _headerMin = headerMin;
+            _headerMax = headerMax;
+            _contentRegionMin = contentRegionMin;
+            _contentRegionMax = contentRegionMax;
+            _contentEnd = Vector2.Zero;
+            _hasContentEnd = false;
+        }
+
+        public void MarkContentEnd()
+        {
+            if (!_visible)
+                return;
+
+            _contentEnd = ImGui.GetCursorScreenPos();
+            _hasContentEnd = true;
+        }
+
+        public void Dispose()
+        {
+            if (_highlightAlpha <= 0f)
+                return;
+
+            var style = ImGui.GetStyle();
+            var rectMin = new Vector2(_contentRegionMin.X, _headerMin.Y) - new Vector2(0f, 2f);
+            var rectMax = new Vector2(_contentRegionMax.X, _headerMax.Y) + new Vector2(0f, 2f);
+
+            if (_visible)
+            {
+                var contentEnd = _hasContentEnd ? _contentEnd : ImGui.GetCursorScreenPos();
+                rectMax.Y = Math.Max(rectMax.Y, contentEnd.Y + style.ItemSpacing.Y + 2f);
+            }
+
+            Selune.RegisterHighlight(
+                rectMin,
+                rectMax,
+                SeluneHighlightMode.Both,
+                borderOnly: false,
+                exactSize: true,
+                clipToElement: true,
+                clipPadding: new Vector2(0f, 4f),
+                highlightColorOverride: new Vector4(_color.X, _color.Y, _color.Z, 0.4f),
+                highlightAlphaOverride: _highlightAlpha);
+        }
     }
 
     private void DrawPerformance()
@@ -2388,6 +3076,22 @@ public class SettingsUi : WindowMediatorSubscriberBase
             _uiShared.DrawHelpText(
                 "Will show a performance indicator when players exceed defined thresholds in Lightless UI." +
                 Environment.NewLine + "Will use warning thresholds.");
+
+            using (ImRaii.Disabled(!showPerformanceIndicator))
+            {
+                using var indent = ImRaii.PushIndent();
+                bool showCompactStats = _playerPerformanceConfigService.Current.ShowPerformanceUsageNextToName;
+                if (ImGui.Checkbox("Show performance stats next to alias", ref showCompactStats))
+                {
+                    _playerPerformanceConfigService.Current.ShowPerformanceUsageNextToName = showCompactStats;
+                    _playerPerformanceConfigService.Save();
+                }
+
+                _uiShared.DrawHelpText(
+                    "Adds a text with approx. VRAM usage and triangle count to the right of pairs alias." +
+                    Environment.NewLine + "Requires performance indicator to be enabled.");
+            }
+
             bool warnOnExceedingThresholds = _playerPerformanceConfigService.Current.WarnOnExceedingThresholds;
             if (ImGui.Checkbox("Warn on loading in players exceeding performance thresholds",
                     ref warnOnExceedingThresholds))
@@ -2444,7 +3148,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     + "Default: 165 thousand");
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
             ImGui.TreePop();
         }
 
@@ -2548,7 +3252,103 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     + "Default: 250 thousand");
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            ImGui.TreePop();
+        }
+
+        ImGui.Separator();
+
+        if (_uiShared.MediumTreeNode("Texture Optimization", UIColors.Get("LightlessYellow")))
+        {
+            _uiShared.MediumText("Warning", UIColors.Get("DimRed"));
+            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
+                new SeStringUtils.RichTextEntry("Texture compression and downscaling is potentially a "),
+                new SeStringUtils.RichTextEntry("destructive", UIColors.Get("DimRed"), true),
+                new SeStringUtils.RichTextEntry(" process and may cause broken or incorrect character appearances."));
+
+            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
+                new SeStringUtils.RichTextEntry("This feature is encouraged to help "),
+                new SeStringUtils.RichTextEntry("lower-end systems with limited VRAM", UIColors.Get("LightlessYellow"), true),
+                new SeStringUtils.RichTextEntry(" and for use in "),
+                new SeStringUtils.RichTextEntry("performance-critical scenarios", UIColors.Get("LightlessYellow"), true),
+                new SeStringUtils.RichTextEntry("."));
+
+            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
+                new SeStringUtils.RichTextEntry("Runtime downscaling "),
+                new SeStringUtils.RichTextEntry("MAY", UIColors.Get("DimRed"), true),
+                new SeStringUtils.RichTextEntry(" cause higher load on the system when processing downloads."));
+
+            _uiShared.DrawNoteLine("!!! ", UIColors.Get("DimRed"),
+                new SeStringUtils.RichTextEntry("When enabled, we cannot provide support for appearance issues caused by this setting!", UIColors.Get("DimRed"), true));
+
+            var textureConfig = _playerPerformanceConfigService.Current;
+            var trimNonIndex = textureConfig.EnableNonIndexTextureMipTrim;
+            if (ImGui.Checkbox("Trim mip levels for textures", ref trimNonIndex))
+            {
+                textureConfig.EnableNonIndexTextureMipTrim = trimNonIndex;
+                _playerPerformanceConfigService.Save();
+            }
+            _uiShared.DrawHelpText("When enabled, Lightless will remove high-resolution mip levels from textures (not index) that exceed the size limit and are not compressed with any kind compression.");
+
+            var downscaleIndex = textureConfig.EnableIndexTextureDownscale;
+            if (ImGui.Checkbox("Downscale index textures above limit", ref downscaleIndex))
+            {
+                textureConfig.EnableIndexTextureDownscale = downscaleIndex;
+                _playerPerformanceConfigService.Save();
+            }
+            _uiShared.DrawHelpText("Controls whether Lightless reduces index textures that exceed the size limit.");
+
+            var dimensionOptions = new[] { 512, 1024, 2048, 4096 };
+            var optionLabels = dimensionOptions.Select(static value => value.ToString()).ToArray();
+            var currentDimension = textureConfig.TextureDownscaleMaxDimension;
+            var selectedIndex = Array.IndexOf(dimensionOptions, currentDimension);
+            if (selectedIndex < 0)
+            {
+                selectedIndex = Array.IndexOf(dimensionOptions, 2048);
+            }
+
+            ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
+            if (ImGui.Combo("Maximum texture dimension", ref selectedIndex, optionLabels, optionLabels.Length))
+            {
+                textureConfig.TextureDownscaleMaxDimension = dimensionOptions[selectedIndex];
+                _playerPerformanceConfigService.Save();
+            }
+            _uiShared.DrawHelpText($"Textures above this size will be reduced until their largest dimension is at or below the limit. Block-compressed textures are skipped when \"Only downscale uncompressed\" is enabled.{UiSharedService.TooltipSeparator}Default: 2048");
+
+            var keepOriginalTextures = textureConfig.KeepOriginalTextureFiles;
+            if (ImGui.Checkbox("Keep original texture files", ref keepOriginalTextures))
+            {
+                textureConfig.KeepOriginalTextureFiles = keepOriginalTextures;
+                _playerPerformanceConfigService.Save();
+            }
+            _uiShared.DrawHelpText("When disabled, Lightless removes the original texture after a downscaled copy is created.");
+            ImGui.SameLine();
+            _uiShared.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), new SeStringUtils.RichTextEntry("If disabled, saved + effective VRAM usage information will not work.", UIColors.Get("LightlessYellow")));
+
+            if (!textureConfig.EnableNonIndexTextureMipTrim && !textureConfig.EnableIndexTextureDownscale)
+            {
+                UiSharedService.ColorTextWrapped("Both trimming and downscale are disabled. Lightless will keep original textures regardless of size.", UIColors.Get("DimRed"));
+            }
+
+            ImGui.Dummy(new Vector2(5));
+
+            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 3f);
+            var onlyUncompressed = textureConfig.OnlyDownscaleUncompressedTextures;
+            if (ImGui.Checkbox("Only downscale uncompressed textures", ref onlyUncompressed))
+            {
+                textureConfig.OnlyDownscaleUncompressedTextures = onlyUncompressed;
+                _playerPerformanceConfigService.Save();
+            }
+            _uiShared.DrawHelpText("If disabled, compressed textures will be targeted for downscaling too.");
+            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 3f);
+
+            ImGui.Dummy(new Vector2(5));
+
+            DrawTextureDownscaleCounters();
+
+            ImGui.Dummy(new Vector2(5));
+
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
             ImGui.TreePop();
         }
 
@@ -2696,7 +3496,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     ImGui.EndPopup();
                 }
 
-                _uiShared.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -2748,541 +3548,564 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         bool useOauth = selectedServer.UseOAuth2;
 
-        if (ImGui.BeginTabBar("serverTabBar"))
+        _serverTabOptions.Clear();
+        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
+            "Character Management",
+            ServerSettingsTab.CharacterManagement));
+
+        if (!useOauth)
         {
-            if (ImGui.BeginTabItem("Character Management"))
-            {
-                if (selectedServer.SecretKeys.Any() || useOauth)
-                {
-                    UiSharedService.ColorTextWrapped(
-                        "Characters listed here will automatically connect to the selected Lightless service with the settings as provided below." +
-                        " Make sure to enter the character names correctly or use the 'Add current character' button at the bottom.",
-                        UIColors.Get("LightlessYellow"));
-                    int i = 0;
-                    _uiShared.DrawUpdateOAuthUIDsButton(selectedServer);
+            _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
+                "Secret Key Management",
+                ServerSettingsTab.SecretKeyManagement));
+        }
 
-                    if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken))
-                    {
-                        bool hasSetSecretKeysButNoUid =
-                            selectedServer.Authentications.Exists(u =>
-                                u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID));
-                        if (hasSetSecretKeysButNoUid)
-                        {
-                            ImGui.Dummy(new(5f, 5f));
-                            UiSharedService.TextWrapped(
-                                "Some entries have been detected that have previously been assigned secret keys but not UIDs. " +
-                                "Press this button below to attempt to convert those entries.");
-                            using (ImRaii.Disabled(_secretKeysConversionTask != null &&
-                                                   !_secretKeysConversionTask.IsCompleted))
-                            {
-                                if (_uiShared.IconTextButton(FontAwesomeIcon.ArrowsLeftRight,
-                                        "Try to Convert Secret Keys to UIDs"))
-                                {
-                                    _secretKeysConversionTask =
-                                        ConvertSecretKeysToUIDs(selectedServer, _secretKeysConversionCts.Token);
-                                }
-                            }
+        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
+            "Service Configuration",
+            ServerSettingsTab.ServiceConfiguration));
+        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
+            "Permission Settings",
+            ServerSettingsTab.PermissionSettings));
 
-                            if (_secretKeysConversionTask != null && !_secretKeysConversionTask.IsCompleted)
-                            {
-                                UiSharedService.ColorTextWrapped("Converting Secret Keys to UIDs",
-                                    UIColors.Get("LightlessYellow"));
-                            }
+        UiSharedService.Tab("ServerSettingsTabs", _serverTabOptions, ref _selectedServerTab);
+        ImGuiHelpers.ScaledDummy(5);
 
-                            if (_secretKeysConversionTask != null && _secretKeysConversionTask.IsCompletedSuccessfully)
-                            {
-                                Vector4? textColor = null;
-                                if (_secretKeysConversionTask.Result.PartialSuccess)
-                                {
-                                    textColor = UIColors.Get("LightlessYellow");
-                                }
-
-                                if (!_secretKeysConversionTask.Result.Success)
-                                {
-                                    textColor = ImGuiColors.DalamudRed;
-                                }
-
-                                string text = $"Conversion has completed: {_secretKeysConversionTask.Result.Result}";
-                                if (textColor == null)
-                                {
-                                    UiSharedService.TextWrapped(text);
-                                }
-                                else
-                                {
-                                    UiSharedService.ColorTextWrapped(text, textColor!.Value);
-                                }
-
-                                if (!_secretKeysConversionTask.Result.Success ||
-                                    _secretKeysConversionTask.Result.PartialSuccess)
-                                {
-                                    UiSharedService.TextWrapped(
-                                        "In case of conversion failures, please set the UIDs for the failed conversions manually.");
-                                }
-                            }
-                        }
-                    }
-
-                    ImGui.Separator();
-                    string youName = _dalamudUtilService.GetPlayerName();
-                    uint youWorld = _dalamudUtilService.GetHomeWorldId();
-                    ulong youCid = _dalamudUtilService.GetCID();
-                    if (!selectedServer.Authentications.Exists(a =>
-                            string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld))
-                    {
-                        _uiShared.BigText("Your Character is not Configured", ImGuiColors.DalamudRed);
-                        UiSharedService.ColorTextWrapped(
-                            "You have currently no character configured that corresponds to your current name and world.",
-                            ImGuiColors.DalamudRed);
-                        var authWithCid = selectedServer.Authentications.Find(f => f.LastSeenCID == youCid);
-                        if (authWithCid != null)
-                        {
-                            ImGuiHelpers.ScaledDummy(5);
-                            UiSharedService.ColorText(
-                                "A potential rename/world change from this character was detected:",
-                                UIColors.Get("LightlessYellow"));
-                            using (ImRaii.PushIndent(10f))
-                                UiSharedService.ColorText(
-                                    "Entry: " + authWithCid.CharacterName + " - " +
-                                    _dalamudUtilService.WorldData.Value[(ushort)authWithCid.WorldId],
-                                    UIColors.Get("LightlessBlue"));
-                            UiSharedService.ColorText(
-                                "Press the button below to adjust that entry to your current character:",
-                                UIColors.Get("LightlessYellow"));
-                            using (ImRaii.PushIndent(10f))
-                                UiSharedService.ColorText(
-                                    "Current: " + youName + " - " +
-                                    _dalamudUtilService.WorldData.Value[(ushort)youWorld],
-                                    UIColors.Get("LightlessBlue"));
-                            ImGuiHelpers.ScaledDummy(5);
-                            if (_uiShared.IconTextButton(FontAwesomeIcon.ArrowRight,
-                                    "Update Entry to Current Character"))
-                            {
-                                authWithCid.CharacterName = youName;
-                                authWithCid.WorldId = youWorld;
-                                _serverConfigurationManager.Save();
-                            }
-                        }
-
-                        ImGuiHelpers.ScaledDummy(5);
-                        ImGui.Separator();
-                        ImGuiHelpers.ScaledDummy(5);
-                    }
-
-                    foreach (var item in selectedServer.Authentications.ToList())
-                    {
-                        using var charaId = ImRaii.PushId("selectedChara" + i);
-
-                        var worldIdx = (ushort)item.WorldId;
-                        var data = _uiShared.WorldData.OrderBy(u => u.Value, StringComparer.Ordinal)
-                            .ToDictionary(k => k.Key, k => k.Value);
-                        if (!data.TryGetValue(worldIdx, out string? worldPreview))
-                        {
-                            worldPreview = data.First().Value;
-                        }
-
-                        Dictionary<int, SecretKey> keys = [];
-
-                        if (!useOauth)
-                        {
-                            var secretKeyIdx = item.SecretKeyIdx;
-                            keys = selectedServer.SecretKeys;
-                            if (!keys.TryGetValue(secretKeyIdx, out var secretKey))
-                            {
-                                secretKey = new();
-                            }
-                        }
-
-                        bool thisIsYou = false;
-                        if (string.Equals(youName, item.CharacterName, StringComparison.OrdinalIgnoreCase)
-                            && youWorld == worldIdx)
-                        {
-                            thisIsYou = true;
-                        }
-
-                        bool misManaged = false;
-                        if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken) &&
-                            string.IsNullOrEmpty(item.UID))
-                        {
-                            misManaged = true;
-                        }
-
-                        if (!selectedServer.UseOAuth2 && item.SecretKeyIdx == -1)
-                        {
-                            misManaged = true;
-                        }
-
-                        Vector4 color = UIColors.Get("LightlessBlue");
-                        string text = thisIsYou ? "Your Current Character" : string.Empty;
-                        if (misManaged)
-                        {
-                            text += " [MISMANAGED (" + (selectedServer.UseOAuth2 ? "No UID Set" : "No Secret Key Set") +
-                                    ")]";
-                            color = ImGuiColors.DalamudRed;
-                        }
-
-                        if (selectedServer.Authentications.Where(e => e != item).Any(e =>
-                                string.Equals(e.CharacterName, item.CharacterName, StringComparison.Ordinal)
-                                && e.WorldId == item.WorldId))
-                        {
-                            text += " [DUPLICATE]";
-                            color = ImGuiColors.DalamudRed;
-                        }
-
-                        if (!string.IsNullOrEmpty(text))
-                        {
-                            text = text.Trim();
-                            _uiShared.BigText(text, color);
-                        }
-
-                        var charaName = item.CharacterName;
-                        if (ImGui.InputText("Character Name", ref charaName, 64))
-                        {
-                            item.CharacterName = charaName;
-                            _serverConfigurationManager.Save();
-                        }
-
-                        _uiShared.DrawCombo("World##" + item.CharacterName + i, data, (w) => w.Value,
-                            (w) =>
-                            {
-                                if (item.WorldId != w.Key)
-                                {
-                                    item.WorldId = w.Key;
-                                    _serverConfigurationManager.Save();
-                                }
-                            },
-                            EqualityComparer<KeyValuePair<ushort, string>>.Default.Equals(
-                                data.FirstOrDefault(f => f.Key == worldIdx), default)
-                                ? data.First()
-                                : data.First(f => f.Key == worldIdx));
-
-                        if (!useOauth)
-                        {
-                            _uiShared.DrawCombo("Secret Key###" + item.CharacterName + i, keys,
-                                (w) => w.Value.FriendlyName,
-                                (w) =>
-                                {
-                                    if (w.Key != item.SecretKeyIdx)
-                                    {
-                                        item.SecretKeyIdx = w.Key;
-                                        _serverConfigurationManager.Save();
-                                    }
-                                },
-                                EqualityComparer<KeyValuePair<int, SecretKey>>.Default.Equals(
-                                    keys.FirstOrDefault(f => f.Key == item.SecretKeyIdx), default)
-                                    ? keys.First()
-                                    : keys.First(f => f.Key == item.SecretKeyIdx));
-                        }
-                        else
-                        {
-                            _uiShared.DrawUIDComboForAuthentication(i, item, selectedServer.ServerUri, _logger);
-                        }
-
-                        bool isAutoLogin = item.AutoLogin;
-                        if (ImGui.Checkbox("Automatically login to Lightless", ref isAutoLogin))
-                        {
-                            item.AutoLogin = isAutoLogin;
-                            _serverConfigurationManager.Save();
-                        }
-
-                        _uiShared.DrawHelpText(
-                            "When enabled and logging into this character in XIV, Lightless will automatically connect to the current service.");
-                        if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Character") &&
-                            UiSharedService.CtrlPressed())
-                            _serverConfigurationManager.RemoveCharacterFromServer(idx, item);
-                        UiSharedService.AttachToolTip("Hold CTRL to delete this entry.");
-
-                        i++;
-                        if (item != selectedServer.Authentications.ToList()[^1])
-                        {
-                            ImGuiHelpers.ScaledDummy(5);
-                            ImGui.Separator();
-                            ImGuiHelpers.ScaledDummy(5);
-                        }
-                    }
-
-                    if (selectedServer.Authentications.Any())
-                        ImGui.Separator();
-
-                    if (!selectedServer.Authentications.Exists(c =>
-                            string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
-                            && c.WorldId == youWorld))
-                    {
-                        if (_uiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
-                        {
-                            _serverConfigurationManager.AddCurrentCharacterToServer(idx);
-                        }
-
-                        ImGui.SameLine();
-                    }
-
-                    if (_uiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new character"))
-                    {
-                        _serverConfigurationManager.AddEmptyCharacterToServer(idx);
-                    }
-                }
-                else
-                {
-                    UiSharedService.ColorTextWrapped("You need to add a Secret Key first before adding Characters.",
-                        UIColors.Get("LightlessYellow"));
-                }
-
-                ImGui.EndTabItem();
-            }
-
-            if (!useOauth && ImGui.BeginTabItem("Secret Key Management"))
-            {
-                foreach (var item in selectedServer.SecretKeys.ToList())
-                {
-                    using var id = ImRaii.PushId("key" + item.Key);
-                    var friendlyName = item.Value.FriendlyName;
-                    if (ImGui.InputText("Secret Key Display Name", ref friendlyName, 255))
-                    {
-                        item.Value.FriendlyName = friendlyName;
-                        _serverConfigurationManager.Save();
-                    }
-
-                    var key = item.Value.Key;
-                    if (ImGui.InputText("Secret Key", ref key, 64))
-                    {
-                        item.Value.Key = key;
-                        _serverConfigurationManager.Save();
-                    }
-
-                    if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
-                    {
-                        if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") &&
-                            UiSharedService.CtrlPressed())
-                        {
-                            selectedServer.SecretKeys.Remove(item.Key);
-                            _serverConfigurationManager.Save();
-                        }
-
-                        UiSharedService.AttachToolTip("Hold CTRL to delete this secret key entry");
-                    }
-                    else
-                    {
-                        UiSharedService.ColorTextWrapped("This key is in use and cannot be deleted",
-                            UIColors.Get("LightlessYellow"));
-                    }
-
-                    if (item.Key != selectedServer.SecretKeys.Keys.LastOrDefault())
-                        ImGui.Separator();
-                }
-
-                ImGui.Separator();
-                if (_uiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
-                {
-                    selectedServer.SecretKeys.Add(
-                        selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
-                        new SecretKey() { FriendlyName = "New Secret Key", });
-                    _serverConfigurationManager.Save();
-                }
-
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Service Configuration"))
-            {
-                var serverName = selectedServer.ServerName;
-                var serverUri = selectedServer.ServerUri;
-                var isMain = string.Equals(serverName, ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
-                var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
-
-                if (ImGui.InputText("Service URI", ref serverUri, 255, flags))
-                {
-                    selectedServer.ServerUri = serverUri;
-                }
-
-                if (isMain)
-                {
-                    _uiShared.DrawHelpText("You cannot edit the URI of the main service.");
-                }
-
-                if (ImGui.InputText("Service Name", ref serverName, 255, flags))
-                {
-                    selectedServer.ServerName = serverName;
-                    _serverConfigurationManager.Save();
-                }
-
-                if (isMain)
-                {
-                    _uiShared.DrawHelpText("You cannot edit the name of the main service.");
-                }
-
-                ImGui.SetNextItemWidth(200);
-                var serverTransport = _serverConfigurationManager.GetTransport();
-                _uiShared.DrawCombo("Server Transport Type",
-                    Enum.GetValues<HttpTransportType>().Where(t => t != HttpTransportType.None),
-                    (v) => v.ToString(),
-                    onSelected: (t) => _serverConfigurationManager.SetTransportType(t),
-                    serverTransport);
-                _uiShared.DrawHelpText(
-                    "You normally do not need to change this, if you don't know what this is or what it's for, keep it to WebSockets." +
-                    Environment.NewLine
-                    + "If you run into connection issues with e.g. VPNs, try ServerSentEvents first before trying out LongPolling." +
-                    UiSharedService.TooltipSeparator
-                    + "Note: if the server does not support a specific Transport Type it will fall through to the next automatically: WebSockets > ServerSentEvents > LongPolling");
-
-                ImGuiHelpers.ScaledDummy(5);
-
-                if (ImGui.Checkbox("Use Discord OAuth2 Authentication", ref useOauth))
-                {
-                    selectedServer.UseOAuth2 = useOauth;
-                    _serverConfigurationManager.Save();
-                }
-
-                _uiShared.DrawHelpText(
-                    "Use Discord OAuth2 Authentication to identify with this server instead of secret keys");
-                if (useOauth)
-                {
-                    _uiShared.DrawOAuth(selectedServer);
-                    if (string.IsNullOrEmpty(_serverConfigurationManager.GetDiscordUserFromToken(selectedServer)))
-                    {
-                        ImGuiHelpers.ScaledDummy(10f);
-                        UiSharedService.ColorTextWrapped(
-                            "You have enabled OAuth2 but it is not linked. Press the buttons Check, then Authenticate to link properly.",
-                            ImGuiColors.DalamudRed);
-                    }
-
-                    if (!string.IsNullOrEmpty(_serverConfigurationManager.GetDiscordUserFromToken(selectedServer))
-                        && selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
-                    {
-                        ImGuiHelpers.ScaledDummy(10f);
-                        UiSharedService.ColorTextWrapped(
-                            "You have enabled OAuth2 but no characters configured. Set the correct UIDs for your characters in \"Character Management\".",
-                            ImGuiColors.DalamudRed);
-                    }
-                }
-
-                if (!isMain && selectedServer != _serverConfigurationManager.CurrentServer)
-                {
-                    ImGui.Separator();
-                    if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Service") &&
-                        UiSharedService.CtrlPressed())
-                    {
-                        _serverConfigurationManager.DeleteServer(selectedServer);
-                    }
-
-                    _uiShared.DrawHelpText("Hold CTRL to delete this service");
-                }
-
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Permission Settings"))
-            {
-                _uiShared.BigText("Default Permission Settings");
-                if (selectedServer == _serverConfigurationManager.CurrentServer && _apiController.IsConnected)
-                {
-                    UiSharedService.TextWrapped(
-                        "Note: The default permissions settings here are not applied retroactively to existing pairs or joined Syncshells.");
-                    UiSharedService.TextWrapped(
-                        "Note: The default permissions settings here are sent and stored on the connected service.");
-                    ImGuiHelpers.ScaledDummy(5f);
-                    var perms = _apiController.DefaultPermissions!;
-                    bool individualIsSticky = perms.IndividualIsSticky;
-                    bool disableIndividualSounds = perms.DisableIndividualSounds;
-                    bool disableIndividualAnimations = perms.DisableIndividualAnimations;
-                    bool disableIndividualVFX = perms.DisableIndividualVFX;
-                    if (ImGui.Checkbox("Individually set permissions become preferred permissions",
-                            ref individualIsSticky))
-                    {
-                        perms.IndividualIsSticky = individualIsSticky;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText(
-                        "The preferred attribute means that the permissions to that user will never change through any of your permission changes to Syncshells " +
-                        "(i.e. if you have paused one specific user in a Syncshell and they become preferred permissions, then pause and unpause the same Syncshell, the user will remain paused - " +
-                        "if a user does not have preferred permissions, it will follow the permissions of the Syncshell and be unpaused)." +
-                        Environment.NewLine + Environment.NewLine +
-                        "This setting means:" + Environment.NewLine +
-                        "  - All new individual pairs get their permissions defaulted to preferred permissions." +
-                        Environment.NewLine +
-                        "  - All individually set permissions for any pair will also automatically become preferred permissions. This includes pairs in Syncshells." +
-                        Environment.NewLine + Environment.NewLine +
-                        "It is possible to remove or set the preferred permission state for any pair at any time." +
-                        Environment.NewLine + Environment.NewLine +
-                        "If unsure, leave this setting off.");
-                    ImGuiHelpers.ScaledDummy(3f);
-
-                    if (ImGui.Checkbox("Disable individual pair sounds", ref disableIndividualSounds))
-                    {
-                        perms.DisableIndividualSounds = disableIndividualSounds;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText("This setting will disable sound sync for all new individual pairs.");
-                    if (ImGui.Checkbox("Disable individual pair animations", ref disableIndividualAnimations))
-                    {
-                        perms.DisableIndividualAnimations = disableIndividualAnimations;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText("This setting will disable animation sync for all new individual pairs.");
-                    if (ImGui.Checkbox("Disable individual pair VFX", ref disableIndividualVFX))
-                    {
-                        perms.DisableIndividualVFX = disableIndividualVFX;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText("This setting will disable VFX sync for all new individual pairs.");
-                    ImGuiHelpers.ScaledDummy(5f);
-                    bool disableGroundSounds = perms.DisableGroupSounds;
-                    bool disableGroupAnimations = perms.DisableGroupAnimations;
-                    bool disableGroupVFX = perms.DisableGroupVFX;
-                    if (ImGui.Checkbox("Disable Syncshell pair sounds", ref disableGroundSounds))
-                    {
-                        perms.DisableGroupSounds = disableGroundSounds;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText(
-                        "This setting will disable sound sync for all non-sticky pairs in newly joined syncshells.");
-                    if (ImGui.Checkbox("Disable Syncshell pair animations", ref disableGroupAnimations))
-                    {
-                        perms.DisableGroupAnimations = disableGroupAnimations;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText(
-                        "This setting will disable animation sync for all non-sticky pairs in newly joined syncshells.");
-                    if (ImGui.Checkbox("Disable Syncshell pair VFX", ref disableGroupVFX))
-                    {
-                        perms.DisableGroupVFX = disableGroupVFX;
-                        _ = _apiController.UserUpdateDefaultPermissions(perms);
-                    }
-
-                    _uiShared.DrawHelpText(
-                        "This setting will disable VFX sync for all non-sticky pairs in newly joined syncshells.");
-                }
-                else
-                {
-                    UiSharedService.ColorTextWrapped("Default Permission Settings unavailable for this service. " +
-                                                     "You need to connect to this service to change the default permissions since they are stored on the service.",
-                        UIColors.Get("LightlessYellow"));
-                }
-
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+        switch (_selectedServerTab)
+        {
+            case ServerSettingsTab.CharacterManagement:
+                DrawServerCharacterManagement(selectedServer, idx, useOauth);
+                break;
+            case ServerSettingsTab.SecretKeyManagement when !useOauth:
+                DrawServerSecretKeyManagement(selectedServer);
+                break;
+            case ServerSettingsTab.ServiceConfiguration:
+                DrawServerServiceConfiguration(selectedServer, ref useOauth);
+                break;
+            case ServerSettingsTab.PermissionSettings:
+                DrawServerPermissionSettings(selectedServer);
+                break;
         }
 
         ImGui.Dummy(new Vector2(10));
     }
 
+    private void DrawServerCharacterManagement(ServerStorage selectedServer, int idx, bool useOauth)
+    {
+        if (selectedServer.SecretKeys.Any() || useOauth)
+        {
+            UiSharedService.ColorTextWrapped(
+                "Characters listed here will automatically connect to the selected Lightless service with the settings as provided below." +
+                " Make sure to enter the character names correctly or use the 'Add current character' button at the bottom.",
+                UIColors.Get("LightlessYellow"));
+            int i = 0;
+            _uiShared.DrawUpdateOAuthUIDsButton(selectedServer);
+
+            if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken))
+            {
+                bool hasSetSecretKeysButNoUid =
+                    selectedServer.Authentications.Exists(u =>
+                        u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID));
+                if (hasSetSecretKeysButNoUid)
+                {
+                    ImGui.Dummy(new(5f, 5f));
+                    UiSharedService.TextWrapped(
+                        "Some entries have been detected that have previously been assigned secret keys but not UIDs. " +
+                        "Press this button below to attempt to convert those entries.");
+                    using (ImRaii.Disabled(_secretKeysConversionTask != null &&
+                                           !_secretKeysConversionTask.IsCompleted))
+                    {
+                        if (_uiShared.IconTextButton(FontAwesomeIcon.ArrowsLeftRight,
+                                "Try to Convert Secret Keys to UIDs"))
+                        {
+                            _secretKeysConversionTask =
+                                ConvertSecretKeysToUIDs(selectedServer, _secretKeysConversionCts.Token);
+                        }
+                    }
+
+                    if (_secretKeysConversionTask != null && !_secretKeysConversionTask.IsCompleted)
+                    {
+                        UiSharedService.ColorTextWrapped("Converting Secret Keys to UIDs",
+                            UIColors.Get("LightlessYellow"));
+                    }
+
+                    if (_secretKeysConversionTask != null && _secretKeysConversionTask.IsCompletedSuccessfully)
+                    {
+                        Vector4? textColor = null;
+                        if (_secretKeysConversionTask.Result.PartialSuccess)
+                        {
+                            textColor = UIColors.Get("LightlessYellow");
+                        }
+
+                        if (!_secretKeysConversionTask.Result.Success)
+                        {
+                            textColor = ImGuiColors.DalamudRed;
+                        }
+
+                        string text = $"Conversion has completed: {_secretKeysConversionTask.Result.Result}";
+                        if (textColor == null)
+                        {
+                            UiSharedService.TextWrapped(text);
+                        }
+                        else
+                        {
+                            UiSharedService.ColorTextWrapped(text, textColor!.Value);
+                        }
+
+                        if (!_secretKeysConversionTask.Result.Success ||
+                            _secretKeysConversionTask.Result.PartialSuccess)
+                        {
+                            UiSharedService.TextWrapped(
+                                "In case of conversion failures, please set the UIDs for the failed conversions manually.");
+                        }
+                    }
+                }
+            }
+
+            ImGui.Separator();
+            string youName = _dalamudUtilService.GetPlayerName();
+            uint youWorld = _dalamudUtilService.GetHomeWorldId();
+            ulong youCid = _dalamudUtilService.GetCID();
+            if (!selectedServer.Authentications.Exists(a =>
+                    string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld))
+            {
+                _uiShared.BigText("Your Character is not Configured", ImGuiColors.DalamudRed);
+                UiSharedService.ColorTextWrapped(
+                    "You have currently no character configured that corresponds to your current name and world.",
+                    ImGuiColors.DalamudRed);
+                var authWithCid = selectedServer.Authentications.Find(f => f.LastSeenCID == youCid);
+                if (authWithCid != null)
+                {
+                    ImGuiHelpers.ScaledDummy(5);
+                    UiSharedService.ColorTextWrapped(
+                        "A potential rename/world change from this character was detected:",
+                        UIColors.Get("LightlessYellow"));
+                    using (ImRaii.PushIndent(10f))
+                        UiSharedService.ColorText(
+                            "Entry: " + authWithCid.CharacterName + " - " +
+                            _dalamudUtilService.WorldData.Value[(ushort)authWithCid.WorldId],
+                            UIColors.Get("LightlessBlue"));
+                    UiSharedService.ColorText(
+                        "Press the button below to adjust that entry to your current character:",
+                        UIColors.Get("LightlessYellow"));
+                    using (ImRaii.PushIndent(10f))
+                        UiSharedService.ColorText(
+                            "Current: " + youName + " - " +
+                            _dalamudUtilService.WorldData.Value[(ushort)youWorld],
+                            UIColors.Get("LightlessBlue"));
+                    ImGuiHelpers.ScaledDummy(5);
+                    if (_uiShared.IconTextButton(FontAwesomeIcon.ArrowRight,
+                            "Update Entry to Current Character"))
+                    {
+                        authWithCid.CharacterName = youName;
+                        authWithCid.WorldId = youWorld;
+                        _serverConfigurationManager.Save();
+                    }
+                }
+
+                ImGuiHelpers.ScaledDummy(5);
+                ImGui.Separator();
+                ImGuiHelpers.ScaledDummy(5);
+            }
+
+            foreach (var item in selectedServer.Authentications.ToList())
+            {
+                using var charaId = ImRaii.PushId("selectedChara" + i);
+
+                var worldIdx = (ushort)item.WorldId;
+                var data = _uiShared.WorldData.OrderBy(u => u.Value, StringComparer.Ordinal)
+                    .ToDictionary(k => k.Key, k => k.Value);
+                if (!data.TryGetValue(worldIdx, out string? worldPreview))
+                {
+                    worldPreview = data.First().Value;
+                }
+
+                Dictionary<int, SecretKey> keys = [];
+
+                if (!useOauth)
+                {
+                    var secretKeyIdx = item.SecretKeyIdx;
+                    keys = selectedServer.SecretKeys;
+                    if (!keys.TryGetValue(secretKeyIdx, out var secretKey))
+                    {
+                        secretKey = new();
+                    }
+                }
+
+                bool thisIsYou = false;
+                if (string.Equals(youName, item.CharacterName, StringComparison.OrdinalIgnoreCase)
+                    && youWorld == worldIdx)
+                {
+                    thisIsYou = true;
+                }
+
+                bool misManaged = false;
+                if (selectedServer.UseOAuth2 && !string.IsNullOrEmpty(selectedServer.OAuthToken) &&
+                    string.IsNullOrEmpty(item.UID))
+                {
+                    misManaged = true;
+                }
+
+                if (!selectedServer.UseOAuth2 && item.SecretKeyIdx == -1)
+                {
+                    misManaged = true;
+                }
+
+                Vector4 color = UIColors.Get("LightlessBlue");
+                string text = thisIsYou ? "Your Current Character" : string.Empty;
+                if (misManaged)
+                {
+                    text += " [MISMANAGED (" + (selectedServer.UseOAuth2 ? "No UID Set" : "No Secret Key Set") +
+                            ")]";
+                    color = ImGuiColors.DalamudRed;
+                }
+
+                if (selectedServer.Authentications.Where(e => e != item).Any(e =>
+                        string.Equals(e.CharacterName, item.CharacterName, StringComparison.Ordinal)
+                        && e.WorldId == item.WorldId))
+                {
+                    text += " [DUPLICATE]";
+                    color = ImGuiColors.DalamudRed;
+                }
+
+                if (!string.IsNullOrEmpty(text))
+                {
+                    text = text.Trim();
+                    _uiShared.BigText(text, color);
+                }
+
+                var charaName = item.CharacterName;
+                if (ImGui.InputText("Character Name", ref charaName, 64))
+                {
+                    item.CharacterName = charaName;
+                    _serverConfigurationManager.Save();
+                }
+
+                _uiShared.DrawCombo("World##" + item.CharacterName + i, data, (w) => w.Value,
+                    (w) =>
+                    {
+                        if (item.WorldId != w.Key)
+                        {
+                            item.WorldId = w.Key;
+                            _serverConfigurationManager.Save();
+                        }
+                    },
+                    EqualityComparer<KeyValuePair<ushort, string>>.Default.Equals(
+                        data.FirstOrDefault(f => f.Key == worldIdx), default)
+                        ? data.First()
+                        : data.First(f => f.Key == worldIdx));
+
+                if (!useOauth)
+                {
+                    _uiShared.DrawCombo("Secret Key###" + item.CharacterName + i, keys,
+                        (w) => w.Value.FriendlyName,
+                        (w) =>
+                        {
+                            if (w.Key != item.SecretKeyIdx)
+                            {
+                                item.SecretKeyIdx = w.Key;
+                                _serverConfigurationManager.Save();
+                            }
+                        },
+                        EqualityComparer<KeyValuePair<int, SecretKey>>.Default.Equals(
+                            keys.FirstOrDefault(f => f.Key == item.SecretKeyIdx), default)
+                            ? keys.First()
+                            : keys.First(f => f.Key == item.SecretKeyIdx));
+                }
+                else
+                {
+                    _uiShared.DrawUIDComboForAuthentication(i, item, selectedServer.ServerUri, _logger);
+                }
+
+                bool isAutoLogin = item.AutoLogin;
+                if (ImGui.Checkbox("Automatically login to Lightless", ref isAutoLogin))
+                {
+                    item.AutoLogin = isAutoLogin;
+                    _serverConfigurationManager.Save();
+                }
+
+                _uiShared.DrawHelpText(
+                    "When enabled and logging into this character in XIV, Lightless will automatically connect to the current service.");
+                if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Character") &&
+                    UiSharedService.CtrlPressed())
+                    _serverConfigurationManager.RemoveCharacterFromServer(idx, item);
+                UiSharedService.AttachToolTip("Hold CTRL to delete this entry.");
+
+                i++;
+                if (item != selectedServer.Authentications.ToList()[^1])
+                {
+                    ImGuiHelpers.ScaledDummy(5);
+                    ImGui.Separator();
+                    ImGuiHelpers.ScaledDummy(5);
+                }
+            }
+
+            if (selectedServer.Authentications.Any())
+                ImGui.Separator();
+
+            if (!selectedServer.Authentications.Exists(c =>
+                    string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
+                    && c.WorldId == youWorld))
+            {
+                if (_uiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
+                {
+                    _serverConfigurationManager.AddCurrentCharacterToServer(idx);
+                }
+
+                ImGui.SameLine();
+            }
+
+            if (_uiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new character"))
+            {
+                _serverConfigurationManager.AddEmptyCharacterToServer(idx);
+            }
+        }
+        else
+        {
+            UiSharedService.ColorTextWrapped("You need to add a Secret Key first before adding Characters.",
+                UIColors.Get("LightlessYellow"));
+        }
+    }
+
+    private void DrawServerSecretKeyManagement(ServerStorage selectedServer)
+    {
+        foreach (var item in selectedServer.SecretKeys.ToList())
+        {
+            using var id = ImRaii.PushId("key" + item.Key);
+            var friendlyName = item.Value.FriendlyName;
+            if (ImGui.InputText("Secret Key Display Name", ref friendlyName, 255))
+            {
+                item.Value.FriendlyName = friendlyName;
+                _serverConfigurationManager.Save();
+            }
+
+            var key = item.Value.Key;
+            if (ImGui.InputText("Secret Key", ref key, 64))
+            {
+                item.Value.Key = key;
+                _serverConfigurationManager.Save();
+            }
+
+            if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
+            {
+                if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") &&
+                    UiSharedService.CtrlPressed())
+                {
+                    selectedServer.SecretKeys.Remove(item.Key);
+                    _serverConfigurationManager.Save();
+                }
+
+                UiSharedService.AttachToolTip("Hold CTRL to delete this secret key entry");
+            }
+            else
+            {
+                UiSharedService.ColorTextWrapped("This key is in use and cannot be deleted",
+                    UIColors.Get("LightlessYellow"));
+            }
+
+            if (item.Key != selectedServer.SecretKeys.Keys.LastOrDefault())
+                ImGui.Separator();
+        }
+
+        ImGui.Separator();
+        if (_uiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
+        {
+            selectedServer.SecretKeys.Add(
+                selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
+                new SecretKey() { FriendlyName = "New Secret Key", });
+            _serverConfigurationManager.Save();
+        }
+    }
+
+    private void DrawServerServiceConfiguration(ServerStorage selectedServer, ref bool useOauth)
+    {
+        var serverName = selectedServer.ServerName;
+        var serverUri = selectedServer.ServerUri;
+        var isMain = string.Equals(serverName, ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
+        var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
+
+        if (ImGui.InputText("Service URI", ref serverUri, 255, flags))
+        {
+            selectedServer.ServerUri = serverUri;
+        }
+
+        if (isMain)
+        {
+            _uiShared.DrawHelpText("You cannot edit the URI of the main service.");
+        }
+
+        if (ImGui.InputText("Service Name", ref serverName, 255, flags))
+        {
+            selectedServer.ServerName = serverName;
+            _serverConfigurationManager.Save();
+        }
+
+        if (isMain)
+        {
+            _uiShared.DrawHelpText("You cannot edit the name of the main service.");
+        }
+
+        ImGui.SetNextItemWidth(200);
+        var serverTransport = _serverConfigurationManager.GetTransport();
+        _uiShared.DrawCombo("Server Transport Type",
+            Enum.GetValues<HttpTransportType>().Where(t => t != HttpTransportType.None),
+            (v) => v.ToString(),
+            onSelected: (t) => _serverConfigurationManager.SetTransportType(t),
+            serverTransport);
+        _uiShared.DrawHelpText(
+            "You normally do not need to change this, if you don't know what this is or what it's for, keep it to WebSockets." +
+            Environment.NewLine
+            + "If you run into connection issues with e.g. VPNs, try ServerSentEvents first before trying out LongPolling." +
+            UiSharedService.TooltipSeparator
+            + "Note: if the server does not support a specific Transport Type it will fall through to the next automatically: WebSockets > ServerSentEvents > LongPolling");
+
+        ImGuiHelpers.ScaledDummy(5);
+
+        if (ImGui.Checkbox("Use Discord OAuth2 Authentication", ref useOauth))
+        {
+            selectedServer.UseOAuth2 = useOauth;
+            _serverConfigurationManager.Save();
+        }
+
+        _uiShared.DrawHelpText(
+            "Use Discord OAuth2 Authentication to identify with this server instead of secret keys");
+        if (useOauth)
+        {
+            _uiShared.DrawOAuth(selectedServer);
+            if (string.IsNullOrEmpty(_serverConfigurationManager.GetDiscordUserFromToken(selectedServer)))
+            {
+                ImGuiHelpers.ScaledDummy(10f);
+                UiSharedService.ColorTextWrapped(
+                    "You have enabled OAuth2 but it is not linked. Press the buttons Check, then Authenticate to link properly.",
+                    ImGuiColors.DalamudRed);
+            }
+
+            if (!string.IsNullOrEmpty(_serverConfigurationManager.GetDiscordUserFromToken(selectedServer))
+                && selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
+            {
+                ImGuiHelpers.ScaledDummy(10f);
+                UiSharedService.ColorTextWrapped(
+                    "You have enabled OAuth2 but no characters configured. Set the correct UIDs for your characters in \"Character Management\".",
+                    ImGuiColors.DalamudRed);
+            }
+        }
+
+        if (!isMain && selectedServer != _serverConfigurationManager.CurrentServer)
+        {
+            ImGui.Separator();
+            if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Service") &&
+                UiSharedService.CtrlPressed())
+            {
+                _serverConfigurationManager.DeleteServer(selectedServer);
+            }
+
+            _uiShared.DrawHelpText("Hold CTRL to delete this service");
+        }
+    }
+
+    private void DrawServerPermissionSettings(ServerStorage selectedServer)
+    {
+        _uiShared.BigText("Default Permission Settings");
+        if (selectedServer == _serverConfigurationManager.CurrentServer && _apiController.IsConnected)
+        {
+            UiSharedService.TextWrapped(
+                "Note: The default permissions settings here are not applied retroactively to existing pairs or joined Syncshells.");
+            UiSharedService.TextWrapped(
+                "Note: The default permissions settings here are sent and stored on the connected service.");
+            ImGuiHelpers.ScaledDummy(5f);
+            var perms = _apiController.DefaultPermissions!;
+            bool individualIsSticky = perms.IndividualIsSticky;
+            bool disableIndividualSounds = perms.DisableIndividualSounds;
+            bool disableIndividualAnimations = perms.DisableIndividualAnimations;
+            bool disableIndividualVFX = perms.DisableIndividualVFX;
+            if (ImGui.Checkbox("Individually set permissions become preferred permissions",
+                    ref individualIsSticky))
+            {
+                perms.IndividualIsSticky = individualIsSticky;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText(
+                "The preferred attribute means that the permissions to that user will never change through any of your permission changes to Syncshells " +
+                "(i.e. if you have paused one specific user in a Syncshell and they become preferred permissions, then pause and unpause the same Syncshell, the user will remain paused - " +
+                "if a user does not have preferred permissions, it will follow the permissions of the Syncshell and be unpaused)." +
+                Environment.NewLine + Environment.NewLine +
+                "This setting means:" + Environment.NewLine +
+                "  - All new individual pairs get their permissions defaulted to preferred permissions." +
+                Environment.NewLine +
+                "  - All individually set permissions for any pair will also automatically become preferred permissions. This includes pairs in Syncshells." +
+                Environment.NewLine + Environment.NewLine +
+                "It is possible to remove or set the preferred permission state for any pair at any time." +
+                Environment.NewLine + Environment.NewLine +
+                "If unsure, leave this setting off.");
+            ImGuiHelpers.ScaledDummy(3f);
+
+            if (ImGui.Checkbox("Disable individual pair sounds", ref disableIndividualSounds))
+            {
+                perms.DisableIndividualSounds = disableIndividualSounds;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText("This setting will disable sound sync for all new individual pairs.");
+            if (ImGui.Checkbox("Disable individual pair animations", ref disableIndividualAnimations))
+            {
+                perms.DisableIndividualAnimations = disableIndividualAnimations;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText("This setting will disable animation sync for all new individual pairs.");
+            if (ImGui.Checkbox("Disable individual pair VFX", ref disableIndividualVFX))
+            {
+                perms.DisableIndividualVFX = disableIndividualVFX;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText("This setting will disable VFX sync for all new individual pairs.");
+            ImGuiHelpers.ScaledDummy(5f);
+            bool disableGroundSounds = perms.DisableGroupSounds;
+            bool disableGroupAnimations = perms.DisableGroupAnimations;
+            bool disableGroupVFX = perms.DisableGroupVFX;
+            if (ImGui.Checkbox("Disable Syncshell pair sounds", ref disableGroundSounds))
+            {
+                perms.DisableGroupSounds = disableGroundSounds;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText(
+                "This setting will disable sound sync for all non-sticky pairs in newly joined syncshells.");
+            if (ImGui.Checkbox("Disable Syncshell pair animations", ref disableGroupAnimations))
+            {
+                perms.DisableGroupAnimations = disableGroupAnimations;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText(
+                "This setting will disable animation sync for all non-sticky pairs in newly joined syncshells.");
+            if (ImGui.Checkbox("Disable Syncshell pair VFX", ref disableGroupVFX))
+            {
+                perms.DisableGroupVFX = disableGroupVFX;
+                _ = _apiController.UserUpdateDefaultPermissions(perms);
+            }
+
+            _uiShared.DrawHelpText(
+                "This setting will disable VFX sync for all non-sticky pairs in newly joined syncshells.");
+        }
+        else
+        {
+            UiSharedService.ColorTextWrapped("Default Permission Settings unavailable for this service. " +
+                                             "You need to connect to this service to change the default permissions since they are stored on the service.",
+                UIColors.Get("LightlessYellow"));
+        }
+    }
+
     private int _lastSelectedServerIndex = -1;
     private Task<(bool Success, bool PartialSuccess, string Result)>? _secretKeysConversionTask = null;
-    private CancellationTokenSource _secretKeysConversionCts = new CancellationTokenSource();
+    private CancellationTokenSource _secretKeysConversionCts = new();
 
     private async Task<(bool Success, bool partialSuccess, string Result)> ConvertSecretKeysToUIDs(
         ServerStorage serverStorage, CancellationToken token)
     {
-        List<Authentication> failedConversions = serverStorage.Authentications
-            .Where(u => u.SecretKeyIdx == -1 && string.IsNullOrEmpty(u.UID)).ToList();
-        List<Authentication> conversionsToAttempt = serverStorage.Authentications
-            .Where(u => u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID)).ToList();
+        List<Authentication> failedConversions = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx == -1 && string.IsNullOrEmpty(u.UID))];
+        List<Authentication> conversionsToAttempt = [.. serverStorage.Authentications.Where(u => u.SecretKeyIdx != -1 && string.IsNullOrEmpty(u.UID))];
         List<Authentication> successfulConversions = [];
         Dictionary<string, List<Authentication>> secretKeyMapping = new(StringComparer.Ordinal);
         foreach (var authEntry in conversionsToAttempt)
@@ -3352,41 +4175,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
             sb.Append(string.Join(", ", failedConversions.Select(k => k.CharacterName)));
         }
 
+        _secretKeysConversionCts.Dispose();
         return (true, failedConversions.Count != 0, sb.ToString());
-    }
-
-    private static string GetLightfinderPresetGlyph(int index)
-    {
-        return NameplateHandler.NormalizeIconGlyph(
-            SeIconCharExtensions.ToIconString(LightfinderIconPresets[index].Icon));
-    }
-
-    private void RefreshLightfinderIconState()
-    {
-        var normalized = NameplateHandler.NormalizeIconGlyph(_configService.Current.LightfinderLabelIconGlyph);
-        _lightfinderIconInput = NameplateHandler.ToIconEditorString(normalized);
-        _lightfinderIconInputInitialized = true;
-
-        _lightfinderIconPresetIndex = -1;
-        for (int i = 0; i < LightfinderIconPresets.Length; i++)
-        {
-            if (string.Equals(GetLightfinderPresetGlyph(i), normalized, StringComparison.Ordinal))
-            {
-                _lightfinderIconPresetIndex = i;
-                break;
-            }
-        }
-    }
-
-    private void ApplyLightfinderIcon(string normalizedGlyph, int presetIndex)
-    {
-        _configService.Current.LightfinderLabelIconGlyph = normalizedGlyph;
-        _configService.Save();
-        _nameplateHandler.FlagRefresh();
-        _nameplateService.RequestRedraw();
-        _lightfinderIconInput = NameplateHandler.ToIconEditorString(normalizedGlyph);
-        _lightfinderIconPresetIndex = presetIndex;
-        _lightfinderIconInputInitialized = true;
     }
 
     private void DrawSettingsContent()
@@ -3416,58 +4206,39 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
 
         ImGui.Separator();
-        if (ImGui.BeginTabBar("mainTabBar"))
+
+        if (_selectGeneralTabOnNextDraw)
         {
-            var generalTabFlags = ImGuiTabItemFlags.None;
-            if (_selectGeneralTabOnNextDraw)
-            {
-                generalTabFlags |= ImGuiTabItemFlags.SetSelected;
-            }
+            _selectedMainTab = MainSettingsTab.General;
+            _selectGeneralTabOnNextDraw = false;
+        }
 
-            if (ImGui.BeginTabItem("General", generalTabFlags))
-            {
-                _selectGeneralTabOnNextDraw = false;
+        UiSharedService.Tab("MainSettingsTabs", MainTabOptions, ref _selectedMainTab);
+        ImGuiHelpers.ScaledDummy(5);
+
+        switch (_selectedMainTab)
+        {
+            case MainSettingsTab.General:
                 DrawGeneral();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Performance"))
-            {
+                break;
+            case MainSettingsTab.Performance:
                 DrawPerformance();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Storage"))
-            {
+                break;
+            case MainSettingsTab.Storage:
                 DrawFileStorageSettings();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Transfers"))
-            {
+                break;
+            case MainSettingsTab.Transfers:
                 DrawCurrentTransfers();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Service Settings"))
-            {
+                break;
+            case MainSettingsTab.ServiceSettings:
                 DrawServerConfiguration();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Notifications"))
-            {
+                break;
+            case MainSettingsTab.Notifications:
                 DrawNotificationSettings();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Debug"))
-            {
+                break;
+            case MainSettingsTab.Debug:
                 DrawDebug();
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+                break;
         }
     }
 
@@ -3511,7 +4282,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 // Lightless notification locations
                 var lightlessLocations = GetLightlessNotificationLocations();
                 var downloadLocations = GetDownloadNotificationLocations();
-                
+
                 if (ImGui.BeginTable("##NotificationLocationTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
                 {
                     ImGui.TableSetupColumn("Notification Type", ImGuiTableColumnFlags.WidthFixed, 200f * ImGuiHelpers.GlobalScale);
@@ -3674,7 +4445,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     ImGui.EndTable();
                 }
-                
+
                 ImGuiHelpers.ScaledDummy(5);
                 if (_uiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear All Notifications"))
                 {
@@ -3720,7 +4491,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 ImGui.Unindent();
             }
 
-            _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
             ImGui.TreePop();
         }
 
@@ -3762,7 +4533,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                 _uiShared.DrawHelpText("Click anywhere on a notification to dismiss it. Notifications with action buttons (like pair requests) are excluded.");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -3792,7 +4563,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     ImGui.Spacing();
                     ImGui.TextUnformatted("Size & Layout");
-                    
+
                     float notifWidth = _configService.Current.NotificationWidth;
                     if (ImGui.SliderFloat("Notification Width", ref notifWidth, 250f, 600f, "%.0f"))
                     {
@@ -3825,7 +4596,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     ImGui.Spacing();
                     ImGui.TextUnformatted("Position");
-                    
+
                     var currentCorner = _configService.Current.NotificationCorner;
                     if (ImGui.BeginCombo("Notification Position", GetNotificationCornerLabel(currentCorner)))
                     {
@@ -3843,7 +4614,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         ImGui.EndCombo();
                     }
                     _uiShared.DrawHelpText("Choose which corner of the screen notifications appear in.");
-                    
+
                     int offsetY = _configService.Current.NotificationOffsetY;
                     if (ImGui.SliderInt("Vertical Offset", ref offsetY, -2500, 2500))
                     {
@@ -3925,7 +4696,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         ImGui.SetTooltip("Right click to reset to default (3).");
                     _uiShared.DrawHelpText("Width of the colored accent bar on the left side.");
 
-                    _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                     ImGui.TreePop();
                 }
             }
@@ -4020,7 +4791,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Right click to reset to default (20).");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -4035,7 +4806,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 _uiShared.DrawHelpText(
                     "Configure which sounds play for each notification type. Use the play button to preview sounds.");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -4083,7 +4854,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     "Only show online notifications for pairs where you have set an individual note.");
                 ImGui.Unindent();
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessGreen"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessGreen"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -4099,7 +4870,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 _uiShared.DrawHelpText(
                     "When you receive a pair request, show Accept/Decline buttons in the notification.");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -4115,7 +4886,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 _uiShared.DrawHelpText(
                     "When a player exceeds performance thresholds or is auto-paused, show Pause/Unpause buttons in the notification.");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessOrange"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessOrange"), 1.5f);
                 ImGui.TreePop();
             }
 
@@ -4130,42 +4901,42 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                 _uiShared.DrawHelpText("Disable warning notifications for missing optional plugins.");
 
-                _uiShared.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
                 ImGui.TreePop();
             }
 
             ImGui.Separator();
             // Location descriptions removed - information is now inline with each setting
-            
+
         }
     }
 
-    private NotificationLocation[] GetLightlessNotificationLocations()
+    private static NotificationLocation[] GetLightlessNotificationLocations()
     {
-        return new[]
-        {
+        return
+        [
             NotificationLocation.LightlessUi, NotificationLocation.Chat, NotificationLocation.ChatAndLightlessUi, NotificationLocation.Nowhere
-        };
+        ];
     }
 
-    private NotificationLocation[] GetDownloadNotificationLocations()
+    private static NotificationLocation[] GetDownloadNotificationLocations()
     {
-        return new[]
-        {
+        return
+        [
             NotificationLocation.LightlessUi, NotificationLocation.TextOverlay, NotificationLocation.Nowhere
-        };
+        ];
     }
 
-    private NotificationLocation[] GetClassicNotificationLocations()
+    private static NotificationLocation[] GetClassicNotificationLocations()
     {
-        return new[]
-        {
+        return
+        [
             NotificationLocation.Toast, NotificationLocation.Chat, NotificationLocation.Both,
             NotificationLocation.Nowhere
-        };
+        ];
     }
 
-    private string GetNotificationLocationLabel(NotificationLocation location)
+    private static string GetNotificationLocationLabel(NotificationLocation location)
     {
         return location switch
         {
@@ -4180,7 +4951,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         };
     }
 
-    private string GetNotificationCornerLabel(NotificationCorner corner)
+    private static string GetNotificationCornerLabel(NotificationCorner corner)
     {
         return corner switch
         {
@@ -4256,7 +5027,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 ImGui.TableSetColumnIndex(2);
                 var availableWidth = ImGui.GetContentRegionAvail().X;
                 var buttonWidth = (availableWidth - ImGui.GetStyle().ItemSpacing.X * 2) / 3;
-                
+
                 // Play button
                 using var playId = ImRaii.PushId($"Play_{typeIndex}");
                 using (ImRaii.Disabled(isDisabled))
@@ -4277,7 +5048,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     }
                 }
                 UiSharedService.AttachToolTip("Test this sound");
-                
+
                 // Disable toggle button
                 ImGui.SameLine();
                 using var disableId = ImRaii.PushId($"Disable_{typeIndex}");
@@ -4285,11 +5056,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 {
                     var icon = isDisabled ? FontAwesomeIcon.VolumeOff : FontAwesomeIcon.VolumeUp;
                     var color = isDisabled ? UIColors.Get("DimRed") : UIColors.Get("LightlessGreen");
-                    
+
                     ImGui.PushStyleColor(ImGuiCol.Button, color);
                     ImGui.PushStyleColor(ImGuiCol.ButtonHovered, color * new Vector4(1.2f, 1.2f, 1.2f, 1f));
                     ImGui.PushStyleColor(ImGuiCol.ButtonActive, color * new Vector4(0.8f, 0.8f, 0.8f, 1f));
-                    
+
                     if (ImGui.Button(icon.ToIconString(), new Vector2(buttonWidth, 0)))
                     {
                         bool newDisabled = !isDisabled;
@@ -4303,16 +5074,16 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         }
                         _configService.Save();
                     }
-                    
+
                     ImGui.PopStyleColor(3);
                 }
                 UiSharedService.AttachToolTip(isDisabled ? "Sound is disabled - click to enable" : "Sound is enabled - click to disable");
-                
+
                 // Reset button
                 ImGui.SameLine();
                 using var resetId = ImRaii.PushId($"Reset_{typeIndex}");
                 bool isDefault = currentSoundId == defaultSoundId;
-                
+
                 using (ImRaii.Disabled(isDefault))
                 {
                     using (ImRaii.PushFont(UiBuilder.IconFont))
@@ -4338,5 +5109,3 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
     }
 }
-
-

@@ -1,9 +1,11 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.UI.Handlers;
+using LightlessSync.UI.Models;
 using System.Collections.Immutable;
+using LightlessSync.UI.Style;
+using OtterGui.Text;
 
 namespace LightlessSync.UI.Components;
 
@@ -11,16 +13,18 @@ public abstract class DrawFolderBase : IDrawFolder
 {
     public IImmutableList<DrawUserPair> DrawPairs { get; init; }
     protected readonly string _id;
-    protected readonly IImmutableList<Pair> _allPairs;
+    protected readonly IImmutableList<PairUiEntry> _allPairs;
     protected readonly TagHandler _tagHandler;
     protected readonly UiSharedService _uiSharedService;
     private float _menuWidth = -1;
-    public int OnlinePairs => DrawPairs.Count(u => u.Pair.IsOnline);
+    public int OnlinePairs => DrawPairs.Count(u => u.DisplayEntry.Connection.IsOnline);
     public int TotalPairs => _allPairs.Count;
     private bool _wasHovered = false;
+    private bool _suppressNextRowToggle;
+    private bool _rowClickArmed;
 
     protected DrawFolderBase(string id, IImmutableList<DrawUserPair> drawPairs,
-        IImmutableList<Pair> allPairs, TagHandler tagHandler, UiSharedService uiSharedService)
+        IImmutableList<PairUiEntry> allPairs, TagHandler tagHandler, UiSharedService uiSharedService)
     {
         _id = id;
         DrawPairs = drawPairs;
@@ -31,10 +35,13 @@ public abstract class DrawFolderBase : IDrawFolder
 
     protected abstract bool RenderIfEmpty { get; }
     protected abstract bool RenderMenu { get; }
+    protected virtual bool EnableRowClick => true;
 
     public void Draw()
     {
         if (!RenderIfEmpty && !DrawPairs.Any()) return;
+
+        _suppressNextRowToggle = false;
 
         using var id = ImRaii.PushId("folder_" + _id);
         var color = ImRaii.PushColor(ImGuiCol.ChildBg, ImGui.GetColorU32(ImGuiCol.FrameBgHovered), _wasHovered);
@@ -48,7 +55,8 @@ public abstract class DrawFolderBase : IDrawFolder
             _uiSharedService.IconText(icon);
             if (ImGui.IsItemClicked())
             {
-                _tagHandler.SetTagOpen(_id, !_tagHandler.IsTagOpen(_id));
+                ToggleFolderOpen();
+                SuppressNextRowToggle();
             }
 
             ImGui.SameLine();
@@ -62,9 +70,40 @@ public abstract class DrawFolderBase : IDrawFolder
             DrawName(rightSideStart - leftSideEnd);
         }
 
-        _wasHovered = ImGui.IsItemHovered();
+        var rowHovered = ImGui.IsItemHovered();
+        _wasHovered = rowHovered;
+
+        if (EnableRowClick)
+        {
+            if (rowHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && !_suppressNextRowToggle)
+            {
+                _rowClickArmed = true;
+            }
+
+            if (_rowClickArmed && rowHovered && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+            {
+                ToggleFolderOpen();
+                _rowClickArmed = false;
+            }
+
+            if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                _rowClickArmed = false;
+            }
+        }
+        else
+        {
+            _rowClickArmed = false;
+        }
+
+        if (_wasHovered)
+        {
+            Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), spanFullWidth: true);
+        }
 
         color.Dispose();
+
+        _suppressNextRowToggle = false;
 
         ImGui.Separator();
 
@@ -74,9 +113,13 @@ public abstract class DrawFolderBase : IDrawFolder
             using var indent = ImRaii.PushIndent(_uiSharedService.GetIconSize(FontAwesomeIcon.EllipsisV).X + ImGui.GetStyle().ItemSpacing.X, false);
             if (DrawPairs.Any())
             {
-                foreach (var item in DrawPairs)
+                using var clipper = ImUtf8.ListClipper(DrawPairs.Count, ImGui.GetFrameHeightWithSpacing());
+                while (clipper.Step())
                 {
-                    item.DrawPairedClient();
+                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                    {
+                        DrawPairs[i].DrawPairedClient();
+                    }
                 }
             }
             else
@@ -110,6 +153,7 @@ public abstract class DrawFolderBase : IDrawFolder
             ImGui.SameLine(windowEndX - barButtonSize.X);
             if (_uiSharedService.IconButton(FontAwesomeIcon.EllipsisV))
             {
+                SuppressNextRowToggle();
                 ImGui.OpenPopup("User Flyout Menu");
             }
             if (ImGui.BeginPopup("User Flyout Menu"))
@@ -123,7 +167,16 @@ public abstract class DrawFolderBase : IDrawFolder
                 _menuWidth = 0;
             }
         }
-
         return DrawRightSide(rightSideStart);
+    }
+
+    protected void SuppressNextRowToggle()
+    {
+        _suppressNextRowToggle = true;
+    }
+
+    private void ToggleFolderOpen()
+    {
+        _tagHandler.SetTagOpen(_id, !_tagHandler.IsTagOpen(_id));
     }
 }

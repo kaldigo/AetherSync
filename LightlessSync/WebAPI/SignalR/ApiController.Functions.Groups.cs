@@ -151,6 +151,20 @@ public partial class ApiController
             .ConfigureAwait(false);
     }
 
+    public async Task<GroupPruneSettingsDto> GroupGetPruneSettings(GroupDto dto)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<GroupPruneSettingsDto>(nameof(GroupGetPruneSettings), dto)
+            .ConfigureAwait(false);
+    }
+
+    public async Task GroupSetPruneSettings(GroupPruneSettingsDto dto)
+    {
+        CheckConnection();
+        await _lightlessHub!.SendAsync(nameof(GroupSetPruneSettings), dto)
+            .ConfigureAwait(false);
+    }
+
     private void CheckConnection()
     {
         if (ServerState is not (ServerState.Connected or ServerState.Connecting or ServerState.Reconnecting)) throw new InvalidDataException("Not connected");

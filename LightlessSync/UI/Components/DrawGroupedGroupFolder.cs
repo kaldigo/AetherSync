@@ -1,9 +1,11 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.UI;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.UI.Handlers;
+using LightlessSync.UI.Style;
 using LightlessSync.UI.Models;
 using LightlessSync.WebAPI;
 using System.Collections.Immutable;
@@ -22,6 +24,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
     private readonly RenameSyncshellTagUi _renameSyncshellTagUi;
     private bool _wasHovered = false;
     private float _menuWidth;
+    private bool _rowClickArmed;
 
     public IImmutableList<DrawUserPair> DrawPairs => _groups.SelectMany(g => g.GroupDrawFolder.DrawPairs).ToImmutableList();
     public int OnlinePairs => _groups.SelectMany(g => g.GroupDrawFolder.DrawPairs).Where(g => g.Pair.IsOnline).DistinctBy(g => g.Pair.UserData.UID).Count();
@@ -48,7 +51,9 @@ public class DrawGroupedGroupFolder : IDrawFolder
 
         using var id = ImRaii.PushId(_id);
         var color = ImRaii.PushColor(ImGuiCol.ChildBg, ImGui.GetColorU32(ImGuiCol.FrameBgHovered), _wasHovered);
-        using (ImRaii.Child("folder__" + _id, new Vector2(UiSharedService.GetWindowContentRegionWidth() - ImGui.GetCursorPosX(), ImGui.GetFrameHeight())))
+        var allowRowClick = string.IsNullOrEmpty(_tag);
+        var suppressRowToggle = false;
+        using (ImRaii.Child("folder__" + _id, new System.Numerics.Vector2(UiSharedService.GetWindowContentRegionWidth() - ImGui.GetCursorPosX(), ImGui.GetFrameHeight())))
         {
             ImGui.Dummy(new Vector2(0f, ImGui.GetFrameHeight()));
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0f, 0f)))
@@ -61,6 +66,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
             if (ImGui.IsItemClicked())
             {
                 _tagHandler.SetTagOpen(_id, !_tagHandler.IsTagOpen(_id));
+                suppressRowToggle = true;
             }
 
             ImGui.SameLine();
@@ -92,7 +98,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
                 ImGui.SameLine();
                 DrawPauseButton();
                 ImGui.SameLine();
-                DrawMenu();
+                DrawMenu(ref suppressRowToggle);
             } else
             {
                 ImGui.TextUnformatted("All Syncshells");
@@ -102,7 +108,36 @@ public class DrawGroupedGroupFolder : IDrawFolder
             }
         }
         color.Dispose();
-        _wasHovered = ImGui.IsItemHovered();
+        var rowHovered = ImGui.IsItemHovered();
+        _wasHovered = rowHovered;
+
+        if (allowRowClick)
+        {
+            if (rowHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && !suppressRowToggle)
+            {
+                _rowClickArmed = true;
+            }
+
+            if (_rowClickArmed && rowHovered && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+            {
+                _tagHandler.SetTagOpen(_id, !_tagHandler.IsTagOpen(_id));
+                _rowClickArmed = false;
+            }
+
+            if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                _rowClickArmed = false;
+            }
+        }
+        else
+        {
+            _rowClickArmed = false;
+        }
+
+        if (_wasHovered)
+        {
+            Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), spanFullWidth: true);
+        }
 
         ImGui.Separator();
 
@@ -154,7 +189,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
         }
     }
 
-    protected void DrawMenu()
+    protected void DrawMenu(ref bool suppressRowToggle)
     {
         var barButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.EllipsisV);
         var windowEndX = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
@@ -162,6 +197,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
         ImGui.SameLine(windowEndX - barButtonSize.X);
         if (_uiSharedService.IconButton(FontAwesomeIcon.EllipsisV))
         {
+            suppressRowToggle = true;
             ImGui.OpenPopup("User Flyout Menu");
         }
         if (ImGui.BeginPopup("User Flyout Menu"))

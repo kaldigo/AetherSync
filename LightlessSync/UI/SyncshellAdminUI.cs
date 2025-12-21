@@ -1,25 +1,22 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
-using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
-using LightlessSync.UI.Handlers;
+using LightlessSync.Services.Profiles;
+using LightlessSync.UI.Services;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
+using SharpDX.DirectWrite;
 using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using System.Globalization;
-using System.Linq;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -30,38 +27,35 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private readonly bool _isModerator = false;
     private readonly bool _isOwner = false;
     private readonly List<string> _oneTimeInvites = [];
-    private readonly PairManager _pairManager;
     private readonly LightlessProfileManager _lightlessProfileManager;
-    private readonly FileDialogManager _fileDialogManager;
     private readonly UiSharedService _uiSharedService;
+    private readonly PairUiService _pairUiService;
     private List<BannedGroupUserDto> _bannedUsers = [];
     private LightlessGroupProfileData? _profileData = null;
-    private bool _adjustedForScollBarsLocalProfile = false;
-    private bool _adjustedForScollBarsOnlineProfile = false;
-    private string _descriptionText = string.Empty;
+    private string _userSearchFilter = string.Empty;
     private IDalamudTextureWrap? _pfpTextureWrap;
     private string _profileDescription = string.Empty;
-    private byte[] _profileImage = [];
-    private bool _showFileDialogError = false;  
     private int _multiInvites;
     private string _newPassword;
     private bool _pwChangeSuccess;
     private Task<int>? _pruneTestTask;
     private Task<int>? _pruneTask;
     private int _pruneDays = 14;
-    private List<int> _selectedTags = [];
+
+    private Task<GroupPruneSettingsDto>? _pruneSettingsTask;
+    private bool _pruneSettingsLoaded;
+    private bool _autoPruneEnabled;
+    private int _autoPruneDays = 14;
 
     public SyncshellAdminUI(ILogger<SyncshellAdminUI> logger, LightlessMediator mediator, ApiController apiController,
-        UiSharedService uiSharedService, PairManager pairManager, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager, FileDialogManager fileDialogManager)
+        UiSharedService uiSharedService, PairUiService pairUiService, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager)
         : base(logger, mediator, "Syncshell Admin Panel (" + groupFullInfo.GroupAliasOrGID + ")", performanceCollectorService)
     {
         GroupFullInfo = groupFullInfo;
         _apiController = apiController;
         _uiSharedService = uiSharedService;
-        _pairManager = pairManager;
         _lightlessProfileManager = lightlessProfileManager;
-        _fileDialogManager = fileDialogManager;
-
+        _pairUiService = pairUiService;
         _isOwner = string.Equals(GroupFullInfo.OwnerUID, _apiController.UID, StringComparison.Ordinal);
         _isModerator = GroupFullInfo.GroupUserInfo.IsModerator();
         _newPassword = string.Empty;
@@ -81,6 +75,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             MinimumSize = new(700, 500),
             MaximumSize = new(700, 2000),
         };
+        _pairUiService = pairUiService;
     }
 
     public GroupFullInfoDto GroupFullInfo { get; private set; }
@@ -90,30 +85,156 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         if (!_isModerator && !_isOwner) return;
 
         _logger.LogTrace("Drawing Syncshell Admin UI for {group}", GroupFullInfo.GroupAliasOrGID);
-        GroupFullInfo = _pairManager.Groups[GroupFullInfo.Group];
+        var snapshot = _pairUiService.GetSnapshot();
+        if (snapshot.GroupsByGid.TryGetValue(GroupFullInfo.Group.GID, out var updatedInfo))
+        {
+            GroupFullInfo = updatedInfo;
+        }
 
         _profileData = _lightlessProfileManager.GetLightlessGroupProfile(GroupFullInfo.Group);
-        GetTagsFromProfile();
-
         using var id = ImRaii.PushId("syncshell_admin_" + GroupFullInfo.GID);
-        using (_uiSharedService.UidFont.Push())
-            _uiSharedService.UnderlinedBigText(GroupFullInfo.GroupAliasOrGID + " Administrative Panel", UIColors.Get("LightlessBlue"));
+
+        DrawAdminHeader();
 
         ImGui.Separator();
         var perm = GroupFullInfo.GroupPermissions;
 
-        using var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID);
-        
-        if (tabbar)
+        DrawAdminTopBar(perm);
+    }
+
+    private void DrawAdminHeader()
+    {
+        float scale = ImGuiHelpers.GlobalScale;
+        var style = ImGui.GetStyle();
+
+        var cursorLocal = ImGui.GetCursorPos();
+        var pMin = ImGui.GetCursorScreenPos();
+        float width = ImGui.GetContentRegionAvail().X;
+        float height = 64f * scale;
+
+        var pMax = new Vector2(pMin.X + width, pMin.Y + height);
+        var drawList = ImGui.GetWindowDrawList();
+
+        var purple = UIColors.Get("LightlessPurple");
+        var gradLeft = purple.WithAlpha(0.0f); 
+        var gradRight = purple.WithAlpha(0.85f);
+
+        uint colTopLeft = ImGui.ColorConvertFloat4ToU32(gradLeft);
+        uint colTopRight = ImGui.ColorConvertFloat4ToU32(gradRight);
+        uint colBottomRight = ImGui.ColorConvertFloat4ToU32(gradRight);
+        uint colBottomLeft = ImGui.ColorConvertFloat4ToU32(gradLeft);
+
+        drawList.AddRectFilledMultiColor(
+            pMin,
+            pMax,
+            colTopLeft,
+            colTopRight,
+            colBottomRight,
+            colBottomLeft);
+
+        float accentHeight = 3f * scale;
+        var accentMin = new Vector2(pMin.X, pMax.Y - accentHeight);
+        var accentMax = new Vector2(pMax.X, pMax.Y);
+        var accentColor = UIColors.Get("LightlessBlue");
+        uint accentU32 = ImGui.ColorConvertFloat4ToU32(accentColor);
+        drawList.AddRectFilled(accentMin, accentMax, accentU32);
+
+        ImGui.InvisibleButton("##adminHeaderHitbox", new Vector2(width, height));
+
+        if (ImGui.IsItemHovered())
         {
-            DrawInvites(perm);
-
-            DrawManagement();
-
-            DrawPermission(perm);
-            
-            DrawProfile();
+            ImGui.BeginTooltip();
+            ImGui.Text($"{GroupFullInfo.GroupAliasOrGID} is created at:");
+            ImGui.Separator();
+            ImGui.Text(GroupFullInfo.Group.CreatedAt?.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") ?? "Unknown");
+            ImGui.EndTooltip();
         }
+
+        var titlePos = new Vector2(pMin.X + 12f * scale, pMin.Y + 8f * scale);
+        ImGui.SetCursorScreenPos(titlePos);
+
+        float titleHeight;
+        using (_uiSharedService.UidFont.Push())
+        {
+            ImGui.TextColored(UIColors.Get("LightlessBlue"), GroupFullInfo.GroupAliasOrGID);
+            titleHeight = ImGui.GetTextLineHeightWithSpacing();
+        }
+
+        var subtitlePos = new Vector2(
+            pMin.X + 12f * scale,
+            titlePos.Y + titleHeight - 2f * scale); 
+
+        ImGui.SetCursorScreenPos(subtitlePos);
+        ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudGrey);
+        ImGui.TextUnformatted("Administrative Panel");
+        ImGui.PopStyleColor();
+
+        string roleLabel = _isOwner ? "Owner" : (_isModerator ? "Moderator" : string.Empty);
+        if (!string.IsNullOrEmpty(roleLabel))
+        {
+            float roleTextW = ImGui.CalcTextSize(roleLabel).X;
+            float pillPaddingX = 8f * scale;
+            float pillPaddingY = -1f * scale;
+
+            float pillWidth = roleTextW + pillPaddingX * 2f;
+            float pillHeight = ImGui.GetTextLineHeight() + pillPaddingY * 2f;
+
+            var pillMin = new Vector2(
+                pMax.X - pillWidth - style.WindowPadding.X,
+                subtitlePos.Y - pillPaddingY);
+            var pillMax = new Vector2(pillMin.X + pillWidth, pillMin.Y + pillHeight);
+
+            var pillBg = _isOwner ? UIColors.Get("LightlessYellow") : UIColors.Get("LightlessOrange");
+            uint pillBgU = ImGui.ColorConvertFloat4ToU32(pillBg.WithAlpha(0.9f));
+
+            drawList.AddRectFilled(pillMin, pillMax, pillBgU, 8f * scale);
+
+            ImGui.SetCursorScreenPos(new Vector2(pillMin.X + pillPaddingX, pillMin.Y + pillPaddingY));
+            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("FullBlack"));
+            ImGui.TextUnformatted(roleLabel);
+            ImGui.PopStyleColor();
+        }
+
+        ImGui.SetCursorPos(new Vector2(cursorLocal.X, cursorLocal.Y + height + 6f * scale));
+    }
+
+    private void DrawAdminTopBar(GroupPermissions perm)
+    {
+        var style = ImGui.GetStyle();
+
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(12f, 6f) * ImGuiHelpers.GlobalScale);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(10f, style.ItemSpacing.Y));
+        ImGui.PushStyleVar(ImGuiStyleVar.TabRounding, 6f * ImGuiHelpers.GlobalScale);
+
+        var baseTab = UIColors.Get("FullBlack").WithAlpha(0.0f);
+        var baseTabDim = UIColors.Get("FullBlack").WithAlpha(0.1f);
+        var accent = UIColors.Get("LightlessPurple");
+        var accentHover = accent.WithAlpha(0.90f);
+        var accentActive = accent;
+
+        using (ImRaii.PushColor(ImGuiCol.Tab, baseTab))
+        using (ImRaii.PushColor(ImGuiCol.TabHovered, accentHover))
+        using (ImRaii.PushColor(ImGuiCol.TabActive, accentActive))
+        using (ImRaii.PushColor(ImGuiCol.TabUnfocused, baseTabDim))
+        using (ImRaii.PushColor(ImGuiCol.TabUnfocusedActive, accentActive.WithAlpha(0.80f)))
+        {
+            using (var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID))
+            {
+                if (tabbar)
+                {
+                    DrawInvites(perm);
+                    DrawManagement();
+                    DrawPermission(perm);
+                    DrawProfile();
+                }
+            }
+        }
+
+        ImGui.PopStyleVar(3);
+
+        ImGuiHelpers.ScaledDummy(2f);
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+        ImGuiHelpers.ScaledDummy(2f);
     }
 
     private void DrawPermission(GroupPermissions perm)
@@ -212,482 +333,332 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             ownerTab.Dispose();
         }
     }
+
+    private void DrawAutoPruneSettings()
+    {
+        ImGuiHelpers.ScaledDummy(2f);
+        UiSharedService.TextWrapped("Automatic prune (server-side scheduled cleanup of inactive users).");
+
+        _pruneSettingsTask ??= _apiController.GroupGetPruneSettings(new GroupDto(GroupFullInfo.Group));
+
+        if (!_pruneSettingsLoaded)
+        {
+            if (!_pruneSettingsTask!.IsCompleted)
+            {
+                UiSharedService.ColorTextWrapped("Loading prune settings from server...", ImGuiColors.DalamudGrey);
+                return;
+            }
+
+            if (_pruneSettingsTask.IsFaulted || _pruneSettingsTask.IsCanceled)
+            {
+                UiSharedService.ColorTextWrapped("Failed to load auto-prune settings.", ImGuiColors.DalamudRed);
+                _pruneSettingsTask = null;
+                _pruneSettingsLoaded = false;
+                return;
+            }
+
+            var dto = _pruneSettingsTask.GetAwaiter().GetResult();
+
+            _autoPruneEnabled = dto.AutoPruneEnabled && dto.AutoPruneDays > 0;
+            _autoPruneDays = dto.AutoPruneDays > 0 ? dto.AutoPruneDays : 14;
+
+            _pruneSettingsLoaded = true;
+        }
+
+        bool enabled = _autoPruneEnabled;
+        if (ImGui.Checkbox("Enable automatic pruning", ref enabled))
+        {
+            _autoPruneEnabled = enabled;
+            SavePruneSettings();
+        }
+        UiSharedService.AttachToolTip("When enabled, inactive non-pinned, non-moderator users will be pruned automatically on the server.");
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(150);
+
+        using (ImRaii.Disabled(!_autoPruneEnabled))
+        {
+            _uiSharedService.DrawCombo(
+                "Day(s) of inactivity",
+                [1, 3, 7, 14, 30, 90],
+                days => $"{days} day(s)",
+                selected =>
+                {
+                    _autoPruneDays = selected;
+                    SavePruneSettings();
+                },
+                _autoPruneDays);
+        }
+
+        if (!_autoPruneEnabled)
+        {
+            UiSharedService.ColorTextWrapped(
+                "Automatic prune is currently disabled. Enable it and choose an inactivity threshold to let the server clean up inactive users automatically.",
+                ImGuiColors.DalamudGrey);
+        }
+    }
+
     private void DrawProfile()
     {
         var profileTab = ImRaii.TabItem("Profile");
+        if (!profileTab)
+            return;
 
-        if (profileTab)
+        if (_profileData != null)
         {
-            if (_uiSharedService.MediumTreeNode("Current Profile", UIColors.Get("LightlessPurple")))
+            if (!string.Equals(_profileDescription, _profileData.Description, StringComparison.Ordinal))
             {
-                ImGui.Dummy(new Vector2(5));
-
-                if (!_profileImage.SequenceEqual(_profileData.ImageData.Value))
-                {
-                    _profileImage = _profileData.ImageData.Value;
-                    _pfpTextureWrap?.Dispose();
-                    _pfpTextureWrap = _uiSharedService.LoadImage(_profileImage);
-                }
-
-                if (!string.Equals(_profileDescription, _profileData.Description, StringComparison.OrdinalIgnoreCase))
-                {
-                    _profileDescription = _profileData.Description;
-                    _descriptionText = _profileDescription;
-                }
-
-                if (_pfpTextureWrap != null)
-                {
-                    ImGui.Image(_pfpTextureWrap.Handle, ImGuiHelpers.ScaledVector2(_pfpTextureWrap.Width, _pfpTextureWrap.Height));
-                }
-
-                var spacing = ImGui.GetStyle().ItemSpacing.X;
-                ImGuiHelpers.ScaledRelativeSameLine(256, spacing);
-                using (_uiSharedService.GameFont.Push())
-                {
-                    var descriptionTextSize = ImGui.CalcTextSize(_profileData.Description, wrapWidth: 256f);
-                    var childFrame = ImGuiHelpers.ScaledVector2(256 + ImGui.GetStyle().WindowPadding.X + ImGui.GetStyle().WindowBorderSize, 256);
-                    if (descriptionTextSize.Y > childFrame.Y)
-                    {
-                        _adjustedForScollBarsOnlineProfile = true;
-                    }
-                    else
-                    {
-                        _adjustedForScollBarsOnlineProfile = false;
-                    }
-                    childFrame = childFrame with
-                    {
-                        X = childFrame.X + (_adjustedForScollBarsOnlineProfile ? ImGui.GetStyle().ScrollbarSize : 0),
-                    };
-                    if (ImGui.BeginChildFrame(101, childFrame))
-                    {
-                        UiSharedService.TextWrapped(_profileData.Description);
-                    }
-                    ImGui.EndChildFrame();
-                    ImGui.TreePop();
-                }
-                var nsfw = _profileData.IsNsfw;
-                ImGui.BeginDisabled();
-                ImGui.Checkbox("Is NSFW", ref nsfw);
-                ImGui.EndDisabled();
+                _profileDescription = _profileData.Description;
             }
 
-            ImGui.Separator();
+            UiSharedService.TextWrapped("Preview the Syncshell profile in a standalone window.");
 
-            if (_uiSharedService.MediumTreeNode("Profile Settings", UIColors.Get("LightlessPurple")))
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.AddressCard, "Open Syncshell Profile"))
             {
-                ImGui.Dummy(new Vector2(5));
-                ImGui.TextUnformatted($"Profile Picture:");
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileUpload, "Upload new profile picture"))
-                {
-                    _fileDialogManager.OpenFileDialog("Select new Profile picture", ".png", (success, file) =>
-                    {
-                        if (!success) return;
-                        _ = Task.Run(async () =>
-                        {
-                            var fileContent = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
-                            MemoryStream ms = new(fileContent);
-                            await using (ms.ConfigureAwait(false))
-                            {
-                                var format = await Image.DetectFormatAsync(ms).ConfigureAwait(false);
-                                if (!format.FileExtensions.Contains("png", StringComparer.OrdinalIgnoreCase))
-                                {
-                                    _showFileDialogError = true;
-                                    return;
-                                }
-                                using var image = Image.Load<Rgba32>(fileContent);
-
-                                if (image.Width > 512 || image.Height > 512 || (fileContent.Length > 2000 * 1024))
-                                {
-                                    _showFileDialogError = true;
-                                    return;
-                                }
-
-                                _showFileDialogError = false;
-                                await _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: null, Convert.ToBase64String(fileContent), BannerBase64: null, IsNsfw: null, IsDisabled: null))
-                                    .ConfigureAwait(false);
-                            }
-                        });
-                    });
-                }
-                UiSharedService.AttachToolTip("Select and upload a new profile picture");
-                ImGui.SameLine();
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear uploaded profile picture"))
-                {
-                    _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: null, PictureBase64: null, BannerBase64: null, IsNsfw: null, IsDisabled: null));
-                }
-                UiSharedService.AttachToolTip("Clear your currently uploaded profile picture");
-                if (_showFileDialogError)
-                {
-                    UiSharedService.ColorTextWrapped("The profile picture must be a PNG file with a maximum height and width of 256px and 250KiB size", ImGuiColors.DalamudRed);
-                }
-                ImGui.Separator();
-                ImGui.TextUnformatted($"Tags:");
-                var childFrameLocal = ImGuiHelpers.ScaledVector2(256 + ImGui.GetStyle().WindowPadding.X + ImGui.GetStyle().WindowBorderSize, 200);
-
-                var allCategoryIndexes = Enum.GetValues<ProfileTags>()
-                             .Cast<int>()
-                             .ToList();
-
-                foreach(int tag in allCategoryIndexes)
-                {
-                    using (ImRaii.PushId($"tag-{tag}")) DrawTag(tag);
-                }
-                ImGui.Separator();
-                var widthTextBox = 400;
-                var posX = ImGui.GetCursorPosX();
-                ImGui.TextUnformatted($"Description {_descriptionText.Length}/1500");
-                ImGui.SetCursorPosX(posX);
-                ImGuiHelpers.ScaledRelativeSameLine(widthTextBox, ImGui.GetStyle().ItemSpacing.X);
-                ImGui.TextUnformatted("Preview (approximate)");
-                using (_uiSharedService.GameFont.Push())
-                    ImGui.InputTextMultiline("##description", ref _descriptionText, 1500, ImGuiHelpers.ScaledVector2(widthTextBox, 200));
-
-                ImGui.SameLine();
-
-                using (_uiSharedService.GameFont.Push())
-                {
-                    var descriptionTextSizeLocal = ImGui.CalcTextSize(_descriptionText, wrapWidth: 256f);
-                    if (descriptionTextSizeLocal.Y > childFrameLocal.Y)
-                    {
-                        _adjustedForScollBarsLocalProfile = true;
-                    }
-                    else
-                    {
-                        _adjustedForScollBarsLocalProfile = false;
-                    }
-                    childFrameLocal = childFrameLocal with
-                    {
-                        X = childFrameLocal.X + (_adjustedForScollBarsLocalProfile ? ImGui.GetStyle().ScrollbarSize : 0),
-                    };
-                    if (ImGui.BeginChildFrame(102, childFrameLocal))
-                    {
-                        UiSharedService.TextWrapped(_descriptionText);
-                    }
-                    ImGui.EndChildFrame();
-                }
-
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save Description"))
-                {
-                    _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: _descriptionText, Tags: null, PictureBase64: null, BannerBase64: null, IsNsfw: null, IsDisabled: null));
-                }
-                UiSharedService.AttachToolTip("Sets your profile description text");
-                ImGui.SameLine();
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear Description"))
-                {
-                    _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: null, PictureBase64: null, BannerBase64: null, IsNsfw: null, IsDisabled: null));
-                }
-                UiSharedService.AttachToolTip("Clears your profile description text");
-                ImGui.Separator();
-                ImGui.TextUnformatted($"Profile Options:");
-                var isNsfw = _profileData.IsNsfw;
-                if (ImGui.Checkbox("Profile is NSFW", ref isNsfw))
-                {
-                    _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: null, PictureBase64: null, BannerBase64: null, IsNsfw: isNsfw, IsDisabled: null));
-                }
-                _uiSharedService.DrawHelpText("If your profile description or image can be considered NSFW, toggle this to ON");
-                ImGui.TreePop();
+                Mediator.Publish(new GroupProfileOpenStandaloneMessage(GroupFullInfo.Group));
             }
+            UiSharedService.AttachToolTip("Opens the standalone Syncshell profile window for this group.");
+
+            ImGuiHelpers.ScaledDummy(2f);
+            ImGui.TextDisabled("Profile Flags");
+            ImGui.BulletText(_profileData.IsNsfw ? "Marked as NSFW" : "Marked as SFW");
+            ImGui.BulletText(_profileData.IsDisabled ? "Profile disabled for viewers" : "Profile active");
+
+            ImGuiHelpers.ScaledDummy(2f);
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+            ImGuiHelpers.ScaledDummy(2f);
+
+            UiSharedService.TextWrapped("Open the syncshell profile editor to update images, description, tags, and visibility settings.");
+            ImGuiHelpers.ScaledDummy(2f);
+
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserEdit, "Open Syncshell Profile Editor"))
+            {
+                Mediator.Publish(new OpenGroupProfileEditorMessage(GroupFullInfo));
+            }
+            UiSharedService.AttachToolTip("Launches the editor window and associated live preview for this syncshell.");
         }
+        else
+        {
+            UiSharedService.TextWrapped("Profile information is loading...");
+        }
+
         profileTab.Dispose();
     }
 
     private void DrawManagement()
     {
         var mgmtTab = ImRaii.TabItem("User Management");
-        if (mgmtTab)
+        if (!mgmtTab)
+            return;
+
+        ImGuiHelpers.ScaledDummy(3f);
+
+        var style = ImGui.GetStyle();
+
+        var baseTab = UIColors.Get("FullBlack").WithAlpha(0.0f);
+        var baseTabDim = UIColors.Get("FullBlack").WithAlpha(0.1f);
+        var accent = UIColors.Get("LightlessPurple");
+        var accentHover = accent.WithAlpha(0.90f);
+        var accentActive = accent;
+
+        //Pushing style vars for inner tab bar
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(10f, 5f) * ImGuiHelpers.GlobalScale);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8f, style.ItemSpacing.Y));
+        ImGui.PushStyleVar(ImGuiStyleVar.TabRounding, 5f * ImGuiHelpers.GlobalScale);
+
+        try
         {
-            if (_uiSharedService.MediumTreeNode("User List & Administration", UIColors.Get("LightlessPurple")))
+            //Pushing color stack for inner tab bar
+            using (ImRaii.PushColor(ImGuiCol.Tab, baseTab))
+            using (ImRaii.PushColor(ImGuiCol.TabHovered, accentHover))
+            using (ImRaii.PushColor(ImGuiCol.TabActive, accentActive))
+            using (ImRaii.PushColor(ImGuiCol.TabUnfocused, baseTabDim))
+            using (ImRaii.PushColor(ImGuiCol.TabUnfocusedActive, accentActive.WithAlpha(0.80f)))
             {
-                if (!_pairManager.GroupPairs.TryGetValue(GroupFullInfo, out var pairs))
+                using (var innerTabBar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID))
                 {
-                    UiSharedService.ColorTextWrapped("No users found in this Syncshell", ImGuiColors.DalamudYellow);
-                }
-                else
-                {
-                    var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp;
-                    if (pairs.Count > 10) tableFlags |= ImGuiTableFlags.ScrollY;
-                    using var table = ImRaii.Table("userList#" + GroupFullInfo.Group.AliasOrGID, 3, tableFlags);
-                    if (table)
+                    if (innerTabBar)
                     {
-                        ImGui.TableSetupColumn("Alias/UID/Note", ImGuiTableColumnFlags.None, 4);
-                        ImGui.TableSetupColumn("Flags", ImGuiTableColumnFlags.None, 1);
-                        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.None, 3);
-                        ImGui.TableHeadersRow();
-
-                        var groupedPairs = new Dictionary<Pair, GroupPairUserInfo?>(pairs.Select(p => new KeyValuePair<Pair, GroupPairUserInfo?>(p,
-                            GroupFullInfo.GroupPairUserInfos.TryGetValue(p.UserData.UID, out GroupPairUserInfo value) ? value : null)));
-
-                        foreach (var pair in groupedPairs.OrderBy(p =>
+                        // Users tab
+                        var usersTab = ImRaii.TabItem("Users");
+                        if (usersTab)
                         {
-                            if (p.Value == null) return 10;
-                            if (string.Equals(p.Key.UserData.UID, GroupFullInfo.OwnerUID, StringComparison.Ordinal)) return 0;
-                            if (p.Value.Value.IsModerator()) return 1;
-                            if (p.Value.Value.IsPinned()) return 2;
-                            return 10;
-                        }).ThenBy(p => p.Key.GetNote() ?? p.Key.UserData.AliasOrUID, StringComparer.OrdinalIgnoreCase))
-                        {
-                            using var tableId = ImRaii.PushId("userTable_" + pair.Key.UserData.UID);
-                            var isUserOwner = string.Equals(pair.Key.UserData.UID, GroupFullInfo.OwnerUID, StringComparison.Ordinal);
-
-                            ImGui.TableNextColumn(); // alias/uid/note
-                            var note = pair.Key.GetNote();
-                            var text = note == null ? pair.Key.UserData.AliasOrUID : note + " (" + pair.Key.UserData.AliasOrUID + ")";
-                            ImGui.AlignTextToFramePadding();
-                            var boolcolor = UiSharedService.GetBoolColor(pair.Key.IsOnline);
-                            UiSharedService.ColorText(text, boolcolor);
-                            if (!string.IsNullOrEmpty(pair.Key.PlayerName))
-                            {
-                                UiSharedService.AttachToolTip(pair.Key.PlayerName);
-                                ImGui.SameLine();
-                            }
-
-                            ImGui.TableNextColumn(); // special flags
-                            if (pair.Value != null && (pair.Value.Value.IsModerator() || pair.Value.Value.IsPinned() || isUserOwner))
-                            {
-                                if (pair.Value.Value.IsModerator())
-                                {
-                                    _uiSharedService.IconText(FontAwesomeIcon.UserShield, UIColors.Get("LightlessPurple"));
-                                    UiSharedService.AttachToolTip("Moderator");
-                                }
-                                if (pair.Value.Value.IsPinned() && !isUserOwner)
-                                {
-                                    _uiSharedService.IconText(FontAwesomeIcon.Thumbtack);
-                                    UiSharedService.AttachToolTip("Pinned");
-                                }
-                                if (isUserOwner)
-                                {
-                                    _uiSharedService.IconText(FontAwesomeIcon.Crown, UIColors.Get("LightlessYellow"));
-                                    UiSharedService.AttachToolTip("Owner");
-                                }
-                            }
-                            else
-                            {
-                                _uiSharedService.IconText(FontAwesomeIcon.None);
-                            }
-
-                            ImGui.TableNextColumn(); // actions
-                            if (_isOwner)
-                            {
-                                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
-                                {
-                                    using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
-                                    {
-                                        if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
-                                        {
-                                            _ = _apiController.GroupChangeOwnership(new(GroupFullInfo.Group, pair.Key.UserData));
-                                            IsOpen = false;
-                                        }
-                                    }
-
-                                }
-                                UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
-                                    + (pair.Key.UserData.AliasOrUID) + Environment.NewLine + "WARNING: This action is irreversible and will close screen.");
-                                ImGui.SameLine();
-
-                                using (ImRaii.PushColor(ImGuiCol.Text, pair.Value != null && pair.Value.Value.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
-                                {
-                                    if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
-                                    {
-                                        GroupPairUserInfo userInfo = pair.Value ?? GroupPairUserInfo.None;
-
-                                        userInfo.SetModerator(!userInfo.IsModerator());
-
-                                        _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(GroupFullInfo.Group, pair.Key.UserData, userInfo));
-                                    }
-                                }
-                                UiSharedService.AttachToolTip(pair.Value != null && pair.Value.Value.IsModerator() ? "Demod user" : "Mod user");
-                                ImGui.SameLine();
-                            }
-
-                            if (pair.Value == null || pair.Value != null && !pair.Value.Value.IsModerator() && !isUserOwner)
-                            {
-                                using (ImRaii.PushColor(ImGuiCol.Text, pair.Value != null && pair.Value.Value.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
-                                {
-                                    if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
-                                    {
-                                        GroupPairUserInfo userInfo = pair.Value ?? GroupPairUserInfo.None;
-
-                                        userInfo.SetPinned(!userInfo.IsPinned());
-
-                                        _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(GroupFullInfo.Group, pair.Key.UserData, userInfo));
-                                    }
-                                }
-                                UiSharedService.AttachToolTip(pair.Value != null && pair.Value.Value.IsPinned() ? "Unpin user" : "Pin user");
-                                ImGui.SameLine();
-
-                                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-                                {
-                                    using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-                                    {
-                                        if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
-                                        {
-                                            _ = _apiController.GroupRemoveUser(new GroupPairDto(GroupFullInfo.Group, pair.Key.UserData));
-                                        }
-                                    }
-                                }
-                                UiSharedService.AttachToolTip("Remove user from Syncshell"
-                                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-                                ImGui.SameLine();
-
-                                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-                                {
-                                    using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-                                    {
-                                        if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
-                                        {
-                                            Mediator.Publish(new OpenBanUserPopupMessage(pair.Key, GroupFullInfo));
-                                        }
-                                    }
-                                }
-                                UiSharedService.AttachToolTip("Ban user from Syncshell"
-                                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-                            }
+                            DrawUserListSection();
                         }
-                    }
-                }
-                _uiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-                ImGui.TreePop();
-            }
-            ImGui.Separator();
+                        usersTab.Dispose();
 
-            if (_uiSharedService.MediumTreeNode("Mass Cleanup", UIColors.Get("DimRed")))
-            {
-                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Clear Syncshell"))
-                    {
-                        _ = _apiController.GroupClear(new(GroupFullInfo.Group));
-                    }
-                }
-                UiSharedService.AttachToolTip("This will remove all non-pinned, non-moderator users from the Syncshell."
-                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-
-                ImGui.SameLine();
-
-                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Brush, "Clear Lightfinder Users"))
-                    {
-                        _ = _apiController.GroupClearFinder(new(GroupFullInfo.Group));
-                    }
-                }
-                UiSharedService.AttachToolTip("This will remove all users that joined through Lightfinder from the Syncshell."
-                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-
-                ImGuiHelpers.ScaledDummy(2f);
-                ImGui.Separator();
-                ImGuiHelpers.ScaledDummy(2f);
-
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
-                {
-                    _pruneTestTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: false);
-                    _pruneTask = null;
-                }
-                UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
-                    + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
-                    + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
-                ImGui.SameLine();
-                ImGui.SetNextItemWidth(150);
-                _uiSharedService.DrawCombo("Day(s) of inactivity", [1, 3, 7, 14, 30, 90], (count) =>
-                {
-                    return count + " day(s)";
-                },
-                (selected) =>
-                {
-                    _pruneDays = selected;
-                    _pruneTestTask = null;
-                    _pruneTask = null;
-                },
-                _pruneDays);
-
-                if (_pruneTestTask != null)
-                {
-                    if (!_pruneTestTask.IsCompleted)
-                    {
-                        UiSharedService.ColorTextWrapped("Calculating inactive users...", ImGuiColors.DalamudYellow);
-                    }
-                    else
-                    {
-                        ImGui.AlignTextToFramePadding();
-                        UiSharedService.TextWrapped($"Found {_pruneTestTask.Result} user(s) that have not logged into Lightless in the past {_pruneDays} day(s).");
-                        if (_pruneTestTask.Result > 0)
+                        // Cleanup tab
+                        var cleanupTab = ImRaii.TabItem("Cleanup");
+                        if (cleanupTab)
                         {
-                            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-                            {
-                                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Prune Inactive Users"))
-                                {
-                                    _pruneTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: true);
-                                    _pruneTestTask = null;
-                                }
-                            }
-                            UiSharedService.AttachToolTip($"Pruning will remove {_pruneTestTask?.Result ?? 0} inactive user(s)."
-                                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+                            DrawMassCleanupSection();
                         }
-                    }
-                }
-                if (_pruneTask != null)
-                {
-                    if (!_pruneTask.IsCompleted)
-                    {
-                        UiSharedService.ColorTextWrapped("Pruning Syncshell...", ImGuiColors.DalamudYellow);
-                    }
-                    else
-                    {
-                        UiSharedService.TextWrapped($"Syncshell was pruned and {_pruneTask.Result} inactive user(s) have been removed.");
-                    }
-                }
-                _uiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
-                ImGui.TreePop();
-            }
-            ImGui.Separator();
+                        cleanupTab.Dispose();
 
-            if (_uiSharedService.MediumTreeNode("User Bans", UIColors.Get("LightlessYellow")))
-            {
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Refresh Banlist from Server"))
-                {
-                    _bannedUsers = _apiController.GroupGetBannedUsers(new GroupDto(GroupFullInfo.Group)).Result;
-                }
-                var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp;
-                if (_bannedUsers.Count > 10) tableFlags |= ImGuiTableFlags.ScrollY;
-                if (ImGui.BeginTable("bannedusertable" + GroupFullInfo.GID, 6, tableFlags))
-                {
-                    ImGui.TableSetupColumn("UID", ImGuiTableColumnFlags.None, 1);
-                    ImGui.TableSetupColumn("Alias", ImGuiTableColumnFlags.None, 1);
-                    ImGui.TableSetupColumn("By", ImGuiTableColumnFlags.None, 1);
-                    ImGui.TableSetupColumn("Date", ImGuiTableColumnFlags.None, 2);
-                    ImGui.TableSetupColumn("Reason", ImGuiTableColumnFlags.None, 3);
-                    ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.None, 1);
-
-                    ImGui.TableHeadersRow();
-
-                    foreach (var bannedUser in _bannedUsers.ToList())
-                    {
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(bannedUser.UID);
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(bannedUser.UserAlias ?? string.Empty);
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(bannedUser.BannedBy);
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(bannedUser.BannedOn.ToLocalTime().ToString(CultureInfo.CurrentCulture));
-                        ImGui.TableNextColumn();
-                        UiSharedService.TextWrapped(bannedUser.Reason);
-                        ImGui.TableNextColumn();
-                        using var _ = ImRaii.PushId(bannedUser.UID);
-                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Unban"))
+                        // Bans tab
+                        var bansTab = ImRaii.TabItem("Bans");
+                        if (bansTab)
                         {
-                            _apiController.GroupUnbanUser(bannedUser);
-                            _bannedUsers.RemoveAll(b => string.Equals(b.UID, bannedUser.UID, StringComparison.Ordinal));
+                            DrawUserBansSection();
                         }
+                        bansTab.Dispose();
                     }
-                    ImGui.EndTable();
                 }
-                _uiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
-                ImGui.TreePop();
             }
-            ImGui.Separator();
+            mgmtTab.Dispose();
         }
-        mgmtTab.Dispose();
+        finally
+        {
+            // Popping style vars (3) for inner tab bar
+            ImGui.PopStyleVar(3);
+        }
+    }
+
+    private void DrawUserListSection()
+    {
+        var snapshot = _pairUiService.GetSnapshot();
+        if (!snapshot.GroupPairs.TryGetValue(GroupFullInfo, out var pairs))
+        {
+            UiSharedService.ColorTextWrapped("No users found in this Syncshell", ImGuiColors.DalamudYellow);
+            return;
+        }
+
+        _uiSharedService.MediumText("User List & Administration", UIColors.Get("LightlessPurple"));
+        ImGuiHelpers.ScaledDummy(2f);
+        DrawUserListCustom(pairs, GroupFullInfo);
+    }
+
+    private void DrawMassCleanupSection()
+    {
+        _uiSharedService.MediumText("Mass Cleanup", UIColors.Get("DimRed"));
+        UiSharedService.TextWrapped("Tools to bulk-clean inactive or unwanted users from this Syncshell.");
+        ImGuiHelpers.ScaledDummy(3f);
+
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Clear Syncshell"))
+            {
+                _ = _apiController.GroupClear(new(GroupFullInfo.Group));
+            }
+        }
+        UiSharedService.AttachToolTip("This will remove all non-pinned, non-moderator users from the Syncshell."
+            + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+
+        ImGui.SameLine();
+
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Brush, "Clear Lightfinder Users"))
+            {
+                _ = _apiController.GroupClearFinder(new(GroupFullInfo.Group));
+            }
+        }
+        UiSharedService.AttachToolTip("This will remove all users that joined through Lightfinder from the Syncshell."
+            + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+
+        ImGuiHelpers.ScaledDummy(2f);
+        UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.0f);
+        ImGuiHelpers.ScaledDummy(2f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
+        {
+            _pruneTestTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: false);
+            _pruneTask = null;
+        }
+        UiSharedService.AttachToolTip($"This will start the prune process for this Syncshell of inactive Lightless users that have not logged in in the past {_pruneDays} day(s)."
+            + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
+            + UiSharedService.TooltipSeparator + "Note: this check excludes pinned users and moderators of this Syncshell.");
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(150);
+        _uiSharedService.DrawCombo(
+            "Day(s) of inactivity",
+            [0, 1, 3, 7, 14, 30, 90],
+            (count) => count == 0 ? "15 minute(s)" : count + " day(s)",
+            (selected) =>
+            {
+                _pruneDays = selected;
+                _pruneTestTask = null;
+                _pruneTask = null;
+            },
+            _pruneDays);
+
+        if (_pruneTestTask != null)
+        {
+            if (!_pruneTestTask.IsCompleted)
+            {
+                UiSharedService.ColorTextWrapped("Calculating inactive users...", ImGuiColors.DalamudYellow);
+            }
+            else
+            {
+                ImGui.AlignTextToFramePadding();
+                UiSharedService.TextWrapped($"Found {_pruneTestTask.Result} user(s) that have not logged into Lightless in the past {_pruneDays} day(s).");
+                if (_pruneTestTask.Result > 0)
+                {
+                    using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+                    {
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Prune Inactive Users"))
+                        {
+                            _pruneTask = _apiController.GroupPrune(new(GroupFullInfo.Group), _pruneDays, execute: true);
+                            _pruneTestTask = null;
+                        }
+                    }
+                    UiSharedService.AttachToolTip($"Pruning will remove {_pruneTestTask?.Result ?? 0} inactive user(s)."
+                        + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+                }
+            }
+        }
+
+        if (_pruneTask != null)
+        {
+            if (!_pruneTask.IsCompleted)
+            {
+                UiSharedService.ColorTextWrapped("Pruning Syncshell...", ImGuiColors.DalamudYellow);
+            }
+            else
+            {
+                UiSharedService.TextWrapped($"Syncshell was pruned and {_pruneTask.Result} inactive user(s) have been removed.");
+            }
+        }
+
+        ImGuiHelpers.ScaledDummy(4f);
+        UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.0f);
+        ImGuiHelpers.ScaledDummy(2f);
+
+        DrawAutoPruneSettings();
+    }
+
+    private void DrawUserBansSection()
+    {
+        _uiSharedService.MediumText("User Bans", UIColors.Get("LightlessYellow"));
+        ImGuiHelpers.ScaledDummy(3f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Refresh Banlist from Server"))
+        {
+            _bannedUsers = _apiController.GroupGetBannedUsers(new GroupDto(GroupFullInfo.Group)).Result;
+        }
+        ImGuiHelpers.ScaledDummy(2f);
+
+        ImGui.BeginChild("bannedListScroll#" + GroupFullInfo.GID, new Vector2(0, 0), true);
+
+        var style = ImGui.GetStyle();
+        float fullW = ImGui.GetContentRegionAvail().X;
+
+        float colIdentity = fullW * 0.45f; 
+        float colMeta = fullW * 0.35f; 
+        float colActions = fullW - colIdentity - colMeta - style.ItemSpacing.X * 2.0f;
+
+        // Header
+        DrawBannedListHeader(colIdentity, colMeta);
+
+        int rowIndex = 0;
+        foreach (var bannedUser in _bannedUsers.ToList())
+        {
+            // Each row
+            DrawBannedRow(bannedUser, rowIndex++, colIdentity, colMeta, colActions);
+        }
+
+        ImGui.EndChild();
     }
 
     private void DrawInvites(GroupPermissions perm)
@@ -734,32 +705,405 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         }
         inviteTab.Dispose();
     }
-    private void DrawTag(int tag)
-    {
-        var HasTag = _selectedTags.Contains(tag);
-        var tagName = (ProfileTags)tag;
 
-        if (ImGui.Checkbox(tagName.ToString(), ref HasTag))
+    private void DrawUserListCustom(IReadOnlyList<Pair> pairs, GroupFullInfoDto GroupFullInfo)
+    {
+        // Search bar
+        ImGui.PushItemWidth(0);
+        _uiSharedService.IconText(FontAwesomeIcon.Search, UIColors.Get("LightlessPurple"));
+        ImGui.SameLine();
+
+        ImGui.InputTextWithHint(
+            "##UserSearchFilter",
+            "Search UID/alias or note...",
+            ref _userSearchFilter,
+            64);
+
+        ImGui.PopItemWidth();
+        ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
+
+        var groupedPairs = new Dictionary<Pair, GroupPairUserInfo?>(
+            pairs.Select(p => new KeyValuePair<Pair, GroupPairUserInfo?>(
+                p,
+                GroupFullInfo.GroupPairUserInfos.TryGetValue(p.UserData.UID, out var value) ? value : null
+            ))
+        );
+
+        var filter = _userSearchFilter?.Trim();
+        bool hasFilter = !string.IsNullOrEmpty(filter);
+        if (hasFilter)
+            filter = filter!.ToLowerInvariant();
+
+        var orderedPairs = groupedPairs
+            .Where(p => !hasFilter || MatchesUserFilter(p.Key, filter!))
+            .OrderBy(p =>
+            {
+                if (p.Value == null) return 10;
+                if (string.Equals(p.Key.UserData.UID, GroupFullInfo.OwnerUID, StringComparison.Ordinal)) return 0;
+                if (p.Value.Value.IsModerator()) return 1;
+                if (p.Value.Value.IsPinned()) return 2;
+                return 10;
+            })
+            .ThenBy(p => p.Key.GetNote() ?? p.Key.UserData.AliasOrUID, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        DrawUserListHeader();
+
+        ImGui.BeginChild("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, 0), true);
+
+        int rowIndex = 0;
+        foreach (var kv in orderedPairs)
         {
-            if (HasTag)
+            var pair = kv.Key;
+            var userInfoOpt = kv.Value;
+            DrawUserRowCustom(pair, userInfoOpt, GroupFullInfo, rowIndex++);
+        }
+
+        ImGui.EndChild();
+    }
+
+    private static void DrawUserListHeader()
+    {
+        var style = ImGui.GetStyle();
+        float x0 = ImGui.GetCursorPosX();
+        float fullW = ImGui.GetContentRegionAvail().X;
+
+        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessPurple"));
+
+        ImGui.SetCursorPosX(x0);
+        ImGui.TextUnformatted("User");
+
+        const string actionsLabel = "Actions";
+        float labelWidth = ImGui.CalcTextSize(actionsLabel).X;
+
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x0 + fullW - labelWidth);
+        ImGui.TextUnformatted(actionsLabel);
+
+        ImGui.PopStyleColor();
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.0f);
+    }
+
+    private void DrawUserRowCustom(Pair pair, GroupPairUserInfo? userInfoOpt, GroupFullInfoDto GroupFullInfo, int rowIndex)
+    {
+        using var id = ImRaii.PushId("userRow_" + pair.UserData.UID);
+
+        var style = ImGui.GetStyle();
+        Vector2 rowStart = ImGui.GetCursorPos();
+        Vector2 rowStartScr = ImGui.GetCursorScreenPos();
+        float fullW = ImGui.GetContentRegionAvail().X;
+
+        float frameH = ImGui.GetFrameHeight();
+        float textH = ImGui.GetTextLineHeight();
+        float rowHeight = frameH;
+
+        if (rowIndex % 2 == 0)
+        {
+            var drawList = ImGui.GetWindowDrawList();
+            var pMin = rowStartScr;
+            var pMax = new Vector2(pMin.X + fullW, pMin.Y + rowHeight);
+
+            var bgColor = UIColors.Get("FullBlack").WithAlpha(0.05f);
+            drawList.AddRectFilled(pMin, pMax, ImGui.ColorConvertFloat4ToU32(bgColor));
+        }
+
+        var isUserOwner = string.Equals(pair.UserData.UID, GroupFullInfo.OwnerUID, StringComparison.Ordinal);
+        var userInfo = userInfoOpt ?? GroupPairUserInfo.None;
+
+        float baselineY = rowStart.Y + (rowHeight - textH) / 2f;
+
+        ImGui.SetCursorPos(new Vector2(rowStart.X, baselineY));
+
+        bool hasFlag = false;
+        if (userInfoOpt != null && (userInfo.IsModerator() || userInfo.IsPinned() || isUserOwner))
+        {
+            if (userInfo.IsModerator())
             {
-                _selectedTags.Add(tag);
-                _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: _selectedTags.ToArray(), PictureBase64: null, BannerBase64: null, IsNsfw: null, IsDisabled: null));
+                _uiSharedService.IconText(FontAwesomeIcon.UserShield, UIColors.Get("LightlessPurple"));
+                UiSharedService.AttachToolTip("Moderator");
+                hasFlag = true;
             }
-            else
+
+            if (userInfo.IsPinned() && !isUserOwner)
             {
-                _selectedTags.Remove(tag);
-                _ = _apiController.GroupSetProfile(new GroupProfileDto(new GroupData(GroupFullInfo.Group.AliasOrGID), Description: null, Tags: _selectedTags.ToArray(), PictureBase64: null, BannerBase64: null, IsNsfw: null, IsDisabled: null));
+                if (hasFlag) ImGui.SameLine(0f, style.ItemSpacing.X);
+                _uiSharedService.IconText(FontAwesomeIcon.Thumbtack);
+                UiSharedService.AttachToolTip("Pinned");
+                hasFlag = true;
             }
+
+            if (isUserOwner)
+            {
+                if (hasFlag) ImGui.SameLine(0f, style.ItemSpacing.X);
+                _uiSharedService.IconText(FontAwesomeIcon.Crown, UIColors.Get("LightlessYellow"));
+                UiSharedService.AttachToolTip("Owner");
+                hasFlag = true;
+            }
+        }
+
+        if (hasFlag)
+            ImGui.SameLine(0f, style.ItemSpacing.X);
+
+        ImGui.SetCursorPosY(baselineY);
+
+        var note = pair.GetNote();
+        var text = note == null
+            ? pair.UserData.AliasOrUID
+            : $"{note} ({pair.UserData.AliasOrUID})";
+
+        var boolcolor = UiSharedService.GetBoolColor(pair.IsOnline);
+        UiSharedService.ColorText(text, boolcolor);
+        
+        if (ImGui.IsItemClicked())
+            ImGui.SetClipboardText(pair.UserData.AliasOrUID);
+
+        if (!string.IsNullOrEmpty(pair.PlayerName))
+            UiSharedService.AttachToolTip(pair.PlayerName + $"{Environment.NewLine}Click to copy UID or Alias");
+
+        DrawUserActions(pair, GroupFullInfo, userInfo, isUserOwner, baselineY);
+
+        // Move cursor to next row
+        ImGui.SetCursorPos(new Vector2(rowStart.X, rowStart.Y + rowHeight + style.ItemSpacing.Y));
+    }
+
+    private void DrawUserActions(Pair pair, GroupFullInfoDto GroupFullInfo, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY)
+    {
+        var style = ImGui.GetStyle();
+        float frameH = ImGui.GetFrameHeight();
+
+        int buttonCount = 0;
+        if (_isOwner)
+            buttonCount += 2; // Crown + Mod
+        if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
+            buttonCount += 3; // Pin + Trash + Ban
+
+        if (buttonCount == 0)
+            return;
+
+        float totalWidth = buttonCount * frameH + (buttonCount - 1) * style.ItemSpacing.X;
+
+        float curX = ImGui.GetCursorPosX();
+        float avail = ImGui.GetContentRegionAvail().X;
+
+        float startX = curX + MathF.Max(0, avail - (totalWidth + 30f));
+
+        ImGui.SetCursorPos(new Vector2(startX, baselineY));
+
+        bool first = true;
+
+        if (_isOwner)
+        {
+            // Transfer ownership
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
+            {
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
+                {
+                    _ = _apiController.GroupChangeOwnership(new(GroupFullInfo.Group, pair.UserData));
+                    IsOpen = false;
+                }
+            }
+
+            UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
+                + pair.UserData.AliasOrUID + Environment.NewLine
+                + "WARNING: This action is irreversible and will close screen.");
+
+            first = false;
+
+            // Mod / Demod
+            using (ImRaii.PushColor(ImGuiCol.Text,
+                       userInfo.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+            {
+                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
+                {
+                    userInfo.SetModerator(!userInfo.IsModerator());
+                    _ = _apiController.GroupSetUserInfo(
+                        new GroupPairUserInfoDto(GroupFullInfo.Group, pair.UserData, userInfo));
+                }
+            }
+
+            UiSharedService.AttachToolTip(
+                userInfo.IsModerator() ? $"Demod {pair.UserData.AliasOrUID}" : $"Mod {pair.UserData.AliasOrUID}");
+            first = false;
+        }
+
+        if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
+        {
+            // Pin
+            using (ImRaii.PushColor(ImGuiCol.Text,
+                       userInfo.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+            {
+                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
+                {
+                    userInfo.SetPinned(!userInfo.IsPinned());
+
+                    _ = _apiController.GroupSetUserInfo(
+                        new GroupPairUserInfoDto(GroupFullInfo.Group, pair.UserData, userInfo));
+                }
+            }
+
+            UiSharedService.AttachToolTip(
+                userInfo.IsPinned() ? $"Unpin {pair.UserData.AliasOrUID}" : $"Pin {pair.UserData.AliasOrUID}");
+            first = false;
+
+            // Trash
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+            {
+                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
+                {
+                    _ = _apiController.GroupRemoveUser(new GroupPairDto(GroupFullInfo.Group, pair.UserData));
+                }
+            }
+
+            UiSharedService.AttachToolTip($"Remove {pair.UserData.AliasOrUID} from Syncshell"
+                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+            first = false;
+
+            // Ban
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+            {
+                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
+                {
+                    Mediator.Publish(new OpenBanUserPopupMessage(pair, GroupFullInfo));
+                }
+            }
+
+            UiSharedService.AttachToolTip($"Ban {pair.UserData.AliasOrUID} from Syncshell"
+                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
         }
     }
 
-    private void GetTagsFromProfile()
+    private static void DrawBannedListHeader(float colIdentity, float colMeta)
     {
-        if (_profileData != null)
+        var style = ImGui.GetStyle();
+        float x0 = ImGui.GetCursorPosX();
+
+        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+
+        // User and reason
+        ImGui.SetCursorPosX(x0);
+        ImGui.TextUnformatted("User / Reason");
+
+        // Moderator and Date
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x0 + colIdentity + style.ItemSpacing.X);
+        ImGui.TextUnformatted("Moderator / Date");
+
+        // Actions
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x0 + colIdentity + colMeta + style.ItemSpacing.X * 2.0f);
+        ImGui.TextUnformatted("Actions");
+
+        ImGui.PopStyleColor();
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.0f);
+    }
+
+    private void DrawBannedRow(BannedGroupUserDto bannedUser, int rowIndex, float colIdentity, float colMeta, float colActions)
+    {
+        using var id = ImRaii.PushId("banRow_" + bannedUser.UID);
+
+        var style = ImGui.GetStyle();
+        float x0 = ImGui.GetCursorPosX();
+
+        if (rowIndex % 2 == 0)
         {
-            _selectedTags = [.. _profileData.Tags];
+            var drawList = ImGui.GetWindowDrawList();
+            var pMin = ImGui.GetCursorScreenPos();
+            var rowHeight = ImGui.GetTextLineHeightWithSpacing() * 2.6f;
+            var pMax = new Vector2(
+                pMin.X + colIdentity + colMeta + colActions + style.ItemSpacing.X * 2.0f,
+                pMin.Y + rowHeight);
+
+            var bgColor = UIColors.Get("FullBlack").WithAlpha(0.10f);
+            drawList.AddRectFilled(pMin, pMax, ImGui.ColorConvertFloat4ToU32(bgColor));
         }
+
+        ImGui.SetCursorPosX(x0);
+        ImGui.AlignTextToFramePadding();
+
+        string alias = bannedUser.UserAlias ?? string.Empty;
+        string line1 = string.IsNullOrEmpty(alias)
+            ? bannedUser.UID
+            : $"{alias} ({bannedUser.UID})";
+
+        ImGui.TextUnformatted(line1);
+
+        var reason = bannedUser.Reason ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            var reasonPos = new Vector2(x0, ImGui.GetCursorPosY());
+            ImGui.SetCursorPos(reasonPos);
+            ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudGrey);
+            UiSharedService.TextWrapped(reason);
+            ImGui.PopStyleColor();
+        }
+
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x0 + colIdentity + style.ItemSpacing.X);
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted($"By: {bannedUser.BannedBy}");
+
+        var dateText = bannedUser.BannedOn.ToLocalTime().ToString(CultureInfo.CurrentCulture);
+        ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudGrey);
+        ImGui.TextUnformatted(dateText);
+        ImGui.PopStyleColor();
+
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(x0 + colIdentity + colMeta + style.ItemSpacing.X * 2.0f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Unban"))
+        {
+            _apiController.GroupUnbanUser(bannedUser);
+            _bannedUsers.RemoveAll(b => string.Equals(b.UID, bannedUser.UID, StringComparison.Ordinal));
+        }
+
+        UiSharedService.AttachToolTip($"Unban {alias} ({bannedUser.UID}) from this Syncshell");
+
+        ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
+    }
+    private void SavePruneSettings()
+    {
+        if (_autoPruneDays <= 0)
+        {
+            _autoPruneEnabled = false;
+        }
+
+        var enabled = _autoPruneEnabled && _autoPruneDays > 0;
+        var dto = new GroupPruneSettingsDto(Group: GroupFullInfo.Group, AutoPruneEnabled: enabled, AutoPruneDays: enabled ? _autoPruneDays : 0);
+
+        try
+        {
+            _apiController.GroupSetPruneSettings(dto).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to save auto prune settings for group {GID}", GroupFullInfo.Group.GID);
+            UiSharedService.ColorTextWrapped("Failed to save auto-prune settings.", ImGuiColors.DalamudRed);
+        }
+    }
+
+    private static bool MatchesUserFilter(Pair pair, string filterLower)
+    {
+        var note = pair.GetNote() ?? string.Empty;
+        var uid = pair.UserData.UID ?? string.Empty;
+        var alias = pair.UserData.AliasOrUID ?? string.Empty;
+
+        return note.Contains(filterLower, StringComparison.OrdinalIgnoreCase)
+               || uid.Contains(filterLower, StringComparison.OrdinalIgnoreCase)
+               || alias.Contains(filterLower, StringComparison.OrdinalIgnoreCase);
     }
 
     public override void OnClose()

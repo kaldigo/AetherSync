@@ -23,7 +23,7 @@ public class SelectPairForTagUi
         _uidDisplayHandler = uidDisplayHandler;
     }
 
-    public void Draw(List<Pair> pairs)
+    public void Draw(IReadOnlyList<Pair> pairs)
     {
         var workHeight = ImGui.GetMainViewport().WorkSize.Y / ImGuiHelpers.GlobalScale;
         var minSize = new Vector2(300, workHeight < 400 ? workHeight : 400) * ImGuiHelpers.GlobalScale;

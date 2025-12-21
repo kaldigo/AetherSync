@@ -15,8 +15,11 @@ namespace LightlessSync.UI
             { "FullBlack", "#000000" },
             { "LightlessBlue", "#a6c2ff" },
             { "LightlessYellow", "#ffe97a" },
+            { "LightlessYellow2", "#cfbd63" },
             { "LightlessGreen", "#7cd68a" },
+            { "LightlessGreenDefault", "#468a50" },
             { "LightlessOrange", "#ffb366" },
+            { "LightlessGrey", "#8f8f8f" },
             { "PairBlue", "#88a2db" },
             { "DimRed", "#d44444" },
             { "LightlessAdminText", "#ffd663" },
@@ -25,6 +28,9 @@ namespace LightlessSync.UI
 
             { "Lightfinder", "#ad8af5" },
             { "LightfinderEdge", "#000000" },
+
+            { "ProfileBodyGradientTop", "#2f283fff" },
+            { "ProfileBodyGradientBottom", "#372d4d00" },
         };
 
         private static LightlessConfigService? _configService;
@@ -40,7 +46,7 @@ namespace LightlessSync.UI
                 return HexToRgba(customColorHex);
 
             if (!DefaultHexColors.TryGetValue(name, out var hex))
-                throw new ArgumentException($"Color '{name}' not found in UIColors.");
+                throw new ArgumentException($"Color '{name}' not found in UIColors.", nameof(name));
 
             return HexToRgba(hex);
         }
@@ -48,7 +54,7 @@ namespace LightlessSync.UI
         public static void Set(string name, Vector4 color)
         {
             if (!DefaultHexColors.ContainsKey(name))
-                throw new ArgumentException($"Color '{name}' not found in UIColors.");
+                throw new ArgumentException($"Color '{name}' not found in UIColors.", nameof(name));
 
             if (_configService != null)
             {
@@ -78,7 +84,7 @@ namespace LightlessSync.UI
         public static Vector4 GetDefault(string name)
         {
             if (!DefaultHexColors.TryGetValue(name, out var hex))
-                throw new ArgumentException($"Color '{name}' not found in UIColors.");
+                throw new ArgumentException($"Color '{name}' not found in UIColors.", nameof(name));
 
             return HexToRgba(hex);
         }
@@ -96,10 +102,10 @@ namespace LightlessSync.UI
         public static Vector4 HexToRgba(string hexColor)
         {
             hexColor = hexColor.TrimStart('#');
-            int r = int.Parse(hexColor.Substring(0, 2), NumberStyles.HexNumber);
-            int g = int.Parse(hexColor.Substring(2, 2), NumberStyles.HexNumber);
-            int b = int.Parse(hexColor.Substring(4, 2), NumberStyles.HexNumber);
-            int a = hexColor.Length == 8 ? int.Parse(hexColor.Substring(6, 2), NumberStyles.HexNumber) : 255;
+            int r = int.Parse(hexColor[..2], NumberStyles.HexNumber);
+            int g = int.Parse(hexColor[2..4], NumberStyles.HexNumber);
+            int b = int.Parse(hexColor[4..6], NumberStyles.HexNumber);
+            int a = hexColor.Length == 8 ? int.Parse(hexColor[6..8], NumberStyles.HexNumber) : 255;
             return new Vector4(r / 255f, g / 255f, b / 255f, a / 255f);
         }
 

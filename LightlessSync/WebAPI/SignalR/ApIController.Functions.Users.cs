@@ -1,5 +1,6 @@
-﻿using LightlessSync.API.Data;
+using LightlessSync.API.Data;
 using LightlessSync.API.Dto;
+using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -41,6 +42,29 @@ public partial class ApiController
         await _lightlessHub!.SendAsync(nameof(TryPairWithContentId), otherCid).ConfigureAwait(false);
     }
 
+    public async Task UpdateChatPresence(ChatPresenceUpdateDto presence)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub.InvokeAsync(nameof(UpdateChatPresence), presence).ConfigureAwait(false);
+    }
+
+    public async Task SendChatMessage(ChatSendRequestDto request)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub.InvokeAsync(nameof(SendChatMessage), request).ConfigureAwait(false);
+    }
+
+    public async Task ReportChatMessage(ChatReportSubmitDto request)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub.InvokeAsync(nameof(ReportChatMessage), request).ConfigureAwait(false);
+    }
+
+    public async Task SetChatParticipantMute(ChatParticipantMuteRequestDto request)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub.InvokeAsync(nameof(SetChatParticipantMute), request).ConfigureAwait(false);
+    }
     public async Task SetBroadcastStatus(bool enabled, GroupBroadcastRequestDto? groupDto = null)
     {
         CheckConnection();
@@ -86,6 +110,12 @@ public partial class ApiController
     {
         if (!IsConnected) return new UserProfileDto(dto.User, Disabled: false, IsNSFW: null, ProfilePictureBase64: null, Description: null, BannerPictureBase64: null, Tags: null);
         return await _lightlessHub!.InvokeAsync<UserProfileDto>(nameof(UserGetProfile), dto).ConfigureAwait(false);
+    }
+
+    public async Task<UserProfileDto?> UserGetLightfinderProfile(string hashedCid)
+    {
+        if (!IsConnected) return null;
+        return await _lightlessHub!.InvokeAsync<UserProfileDto?>(nameof(UserGetLightfinderProfile), hashedCid).ConfigureAwait(false);
     }
 
     public async Task UserPushData(UserCharaDataMessageDto dto)

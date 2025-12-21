@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Services;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Globalization;
@@ -43,11 +44,9 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
     {
         _eventAggregator = eventAggregator;
         _uiSharedService = uiSharedService;
-        SizeConstraints = new()
-        {
-            MinimumSize = new(600, 500),
-            MaximumSize = new(1000, 2000)
-        };
+        WindowBuilder.For(this)
+            .SetSizeConstraints(new Vector2(600, 500), new Vector2(1000, 2000))
+            .Apply();
         _filteredEvents = RecreateFilter();
     }
 
@@ -205,17 +204,37 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
                 var posX = ImGui.GetCursorPosX();
                 var maxTextLength = ImGui.GetWindowContentRegionMax().X - posX;
                 var textSize = ImGui.CalcTextSize(ev.Message).X;
-                var msg = ev.Message;
-                while (textSize > maxTextLength)
+                var msg = ev.Message ?? string.Empty;
+
+                var maxEventTextLength = ImGui.GetContentRegionAvail().X;
+
+                if (maxEventTextLength <= 0f)
                 {
-                    msg = msg[..^5] + "...";
-                    textSize = ImGui.CalcTextSize(msg).X;
+                    ImGui.TextUnformatted(string.Empty);
+                    return;
                 }
+
+                var eventTextSize = ImGui.CalcTextSize(msg).X;
+
+                if (eventTextSize > maxEventTextLength)
+                {
+                    const string ellipsis = "...";
+
+                    while (eventTextSize > maxTextLength && msg.Length > ellipsis.Length)
+                    {
+                        var cut = Math.Min(5, msg.Length - ellipsis.Length);
+                        msg = msg[..^cut] + ellipsis;
+                        eventTextSize = ImGui.CalcTextSize(msg).X;
+                    }
+
+                    if (textSize > maxEventTextLength)
+                        msg = ellipsis;
+                }
+
                 ImGui.TextUnformatted(msg);
+
                 if (!string.Equals(msg, ev.Message, StringComparison.Ordinal))
-                {
                     UiSharedService.AttachToolTip(ev.Message);
-                }
             }
         }
     }

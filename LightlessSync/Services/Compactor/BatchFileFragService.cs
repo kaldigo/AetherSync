@@ -92,13 +92,13 @@ namespace LightlessSync.Services.Compactor
                         }
 
                         if ((flushAt - DateTime.UtcNow) <= TimeSpan.Zero) break;
-                        try 
-                        { 
-                            await Task.Delay(TimeSpan.FromMilliseconds(5), _cts.Token).ConfigureAwait(false); 
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromMilliseconds(5), _cts.Token).ConfigureAwait(false);
                         }
-                        catch 
-                        { 
-                            break; 
+                        catch
+                        {
+                            break;
                         }
                     }
 
@@ -124,8 +124,8 @@ namespace LightlessSync.Services.Compactor
                     }
                 }
             }
-            catch (OperationCanceledException) 
-            { 
+            catch (OperationCanceledException)
+            {
                 //Shutting down worker, exception called
             }
         }
@@ -145,17 +145,13 @@ namespace LightlessSync.Services.Compactor
 
             if (_useShell)
             {
-                var inner = "filefrag -v " + string.Join(' ', list.Select(QuoteSingle));
+                var inner = "filefrag -v -- " + string.Join(' ', list.Select(QuoteSingle));
                 res = _runShell(inner, timeoutMs: 15000, workingDir: "/");
             }
             else
             {
-                var args = new List<string> { "-v" };
-                foreach (var path in list)
-                {
-                    args.Add(' ' + path);
-                }
-
+                var args = new List<string> { "-v", "--" };
+                args.AddRange(list);
                 res = _runDirect("filefrag", args, workingDir: "/", timeoutMs: 15000);
             }
 
@@ -200,7 +196,7 @@ namespace LightlessSync.Services.Compactor
         /// Regex of the File Size return on the Linux/Wine systems, giving back the amount
         /// </summary>
         /// <returns>Regex of the File Size</returns>
-        [GeneratedRegex(@"^File size of (/.+?) is ", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant,matchTimeoutMilliseconds: 500)]
+        [GeneratedRegex(@"^File size of (/.+?) is ", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 500)]
         private static partial Regex SizeRegex();
 
         /// <summary>

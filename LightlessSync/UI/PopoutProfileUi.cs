@@ -4,10 +4,11 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Services;
+using LightlessSync.PlayerData.Pairs;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -16,7 +17,7 @@ namespace LightlessSync.UI;
 public class PopoutProfileUi : WindowMediatorSubscriberBase
 {
     private readonly LightlessProfileManager _lightlessProfileManager;
-    private readonly PairManager _pairManager;
+    private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly UiSharedService _uiSharedService;
     private Vector2 _lastMainPos = Vector2.Zero;
@@ -29,12 +30,12 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
 
     public PopoutProfileUi(ILogger<PopoutProfileUi> logger, LightlessMediator mediator, UiSharedService uiBuilder,
         ServerConfigurationManager serverManager, LightlessConfigService lightlessConfigService,
-        LightlessProfileManager lightlessProfileManager, PairManager pairManager, PerformanceCollectorService performanceCollectorService) : base(logger, mediator, "###LightlessSyncPopoutProfileUI", performanceCollectorService)
+        LightlessProfileManager lightlessProfileManager, PairUiService pairUiService, PerformanceCollectorService performanceCollectorService) : base(logger, mediator, "###LightlessSyncPopoutProfileUI", performanceCollectorService)
     {
         _uiSharedService = uiBuilder;
         _serverManager = serverManager;
         _lightlessProfileManager = lightlessProfileManager;
-        _pairManager = pairManager;
+        _pairUiService = pairUiService;
         Flags = ImGuiWindowFlags.NoDecoration;
 
         Mediator.Subscribe<ProfilePopoutToggle>(this, (msg) =>
@@ -143,13 +144,17 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
                     UiSharedService.ColorText("They: paused", UIColors.Get("LightlessYellow"));
                 }
             }
+            var snapshot = _pairUiService.GetSnapshot();
+
             if (_pair.UserPair.Groups.Any())
             {
                 ImGui.TextUnformatted("Paired through Syncshells:");
                 foreach (var group in _pair.UserPair.Groups)
                 {
                     var groupNote = _serverManager.GetNoteForGid(group);
-                    var groupName = _pairManager.GroupPairs.First(f => string.Equals(f.Key.GID, group, StringComparison.Ordinal)).Key.GroupAliasOrGID;
+                    var groupName = snapshot.GroupsByGid.TryGetValue(group, out var groupInfo)
+                        ? groupInfo.GroupAliasOrGID
+                        : group;
                     var groupString = string.IsNullOrEmpty(groupNote) ? groupName : $"{groupNote} ({groupName})";
                     ImGui.TextUnformatted("- " + groupString);
                 }

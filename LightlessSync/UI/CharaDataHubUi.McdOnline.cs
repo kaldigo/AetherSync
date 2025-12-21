@@ -406,7 +406,7 @@ internal sealed partial class CharaDataHubUi
     {
         _uiSharedService.BigText("Poses");
         var poseCount = updateDto.PoseList.Count();
-        using (ImRaii.Disabled(poseCount >= maxPoses))
+        using (ImRaii.Disabled(poseCount >= _maxPoses))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Add new Pose"))
             {
@@ -414,8 +414,8 @@ internal sealed partial class CharaDataHubUi
             }
         }
         ImGui.SameLine();
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), poseCount == maxPoses))
-            ImGui.TextUnformatted($"{poseCount}/{maxPoses} poses attached");
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), poseCount == _maxPoses))
+            ImGui.TextUnformatted($"{poseCount}/{_maxPoses} poses attached");
         ImGuiHelpers.ScaledDummy(5);
 
         using var indent = ImRaii.PushIndent(10f);
@@ -463,12 +463,16 @@ internal sealed partial class CharaDataHubUi
             else
             {
                 var desc = pose.Description;
-                if (ImGui.InputTextWithHint("##description", "Description", ref desc, 100))
+                if (desc != null)
                 {
-                    pose.Description = desc;
-                    updateDto.UpdatePoseList();
+                    if (ImGui.InputTextWithHint("##description", "Description", ref desc, 100))
+                    {
+                        pose.Description = desc;
+                        updateDto.UpdatePoseList();
+                    }
+                    ImGui.SameLine();
                 }
-                ImGui.SameLine();
+
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete"))
                 {
                     updateDto.RemovePose(pose);
@@ -795,11 +799,12 @@ internal sealed partial class CharaDataHubUi
     {
         UiSharedService.DrawTree("Access for Specific Individuals / Syncshells", () =>
         {
+            var snapshot = _pairUiService.GetSnapshot();
             using (ImRaii.PushId("user"))
             {
                 using (ImRaii.Group())
                 {
-                    InputComboHybrid("##AliasToAdd", "##AliasToAddPicker", ref _specificIndividualAdd, _pairManager.PairsWithGroups.Keys,
+                    InputComboHybrid("##AliasToAdd", "##AliasToAddPicker", ref _specificIndividualAdd, snapshot.PairsWithGroups.Keys,
                         static pair => (pair.UserData.UID, pair.UserData.Alias, pair.UserData.AliasOrUID, pair.GetNote()));
                     ImGui.SameLine();
                     using (ImRaii.Disabled(string.IsNullOrEmpty(_specificIndividualAdd)
@@ -868,8 +873,8 @@ internal sealed partial class CharaDataHubUi
             {
                 using (ImRaii.Group())
                 {
-                    InputComboHybrid("##GroupAliasToAdd", "##GroupAliasToAddPicker", ref _specificGroupAdd, _pairManager.Groups.Keys,
-                        group => (group.GID, group.Alias, group.AliasOrGID, _serverConfigurationManager.GetNoteForGid(group.GID)));
+                    InputComboHybrid("##GroupAliasToAdd", "##GroupAliasToAddPicker", ref _specificGroupAdd, snapshot.Groups,
+                        group => (group.GID, group.GroupAliasOrGID, group.GroupAliasOrGID, _serverConfigurationManager.GetNoteForGid(group.GID)));
                     ImGui.SameLine();
                     using (ImRaii.Disabled(string.IsNullOrEmpty(_specificGroupAdd)
                         || updateDto.GroupList.Any(f => string.Equals(f.GID, _specificGroupAdd, StringComparison.Ordinal) || string.Equals(f.Alias, _specificGroupAdd, StringComparison.Ordinal))))
