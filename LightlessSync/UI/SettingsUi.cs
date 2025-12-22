@@ -19,6 +19,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
@@ -82,6 +83,9 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private bool _pairDebugVisibleOnly = true;
     private bool _pairDiagnosticsEnabled;
     private string? _selectedPairDebugUid = null;
+    private string _lightfinderIconInput = string.Empty;
+    private bool _lightfinderIconInputInitialized = false;
+    private int _lightfinderIconPresetIndex = -1;
     private static readonly LightlessConfig DefaultConfig = new();
     private static readonly JsonSerializerOptions DebugJsonOptions = new() { WriteIndented = true };
     private MainSettingsTab _selectedMainTab = MainSettingsTab.General;
@@ -121,6 +125,15 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly Dictionary<string, double> _generalTreeHighlights = new(StringComparer.Ordinal);
     private const float GeneralTreeHighlightDuration = 1.5f;
     private readonly SeluneBrush _generalSeluneBrush = new();
+
+    private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets = new[]
+    {
+        ("Link Marker", SeIconChar.LinkMarker), ("Hyadelyn", SeIconChar.Hyadelyn), ("Gil", SeIconChar.Gil),
+        ("Quest Sync", SeIconChar.QuestSync), ("Glamoured", SeIconChar.Glamoured),
+        ("Glamoured (Dyed)", SeIconChar.GlamouredDyed), ("Auto-Translate Open", SeIconChar.AutoTranslateOpen),
+        ("Auto-Translate Close", SeIconChar.AutoTranslateClose), ("Boxed Star", SeIconChar.BoxedStar),
+        ("Boxed Plus", SeIconChar.BoxedPlus)
+    };
 
     private enum MainSettingsTab
     {
@@ -2180,273 +2193,111 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 bool autoEnable = _configService.Current.LightfinderAutoEnableOnConnect;
                 var autoAlign = _configService.Current.LightfinderAutoAlign;
                 var offsetX = (int)_configService.Current.LightfinderLabelOffsetX;
-            var offsetY = (int)_configService.Current.LightfinderLabelOffsetY;
-            var labelScale = _configService.Current.LightfinderLabelScale;
-            bool showLightfinderInDtr = _configService.Current.ShowLightfinderInDtr;
-            var dtrLightfinderEnabled = SwapColorChannels(_configService.Current.DtrColorsLightfinderEnabled);
-            var dtrLightfinderDisabled = SwapColorChannels(_configService.Current.DtrColorsLightfinderDisabled);
-            var dtrLightfinderCooldown = SwapColorChannels(_configService.Current.DtrColorsLightfinderCooldown);
-            var dtrLightfinderUnavailable = SwapColorChannels(_configService.Current.DtrColorsLightfinderUnavailable);
+                var offsetY = (int)_configService.Current.LightfinderLabelOffsetY;
+                var labelScale = _configService.Current.LightfinderLabelScale;
+                bool showLightfinderInDtr = _configService.Current.ShowLightfinderInDtr;
+                var dtrLightfinderEnabled = SwapColorChannels(_configService.Current.DtrColorsLightfinderEnabled);
+                var dtrLightfinderDisabled = SwapColorChannels(_configService.Current.DtrColorsLightfinderDisabled);
+                var dtrLightfinderCooldown = SwapColorChannels(_configService.Current.DtrColorsLightfinderCooldown);
+                var dtrLightfinderUnavailable = SwapColorChannels(_configService.Current.DtrColorsLightfinderUnavailable);
 
-            ImGui.TextUnformatted("Connection");
-            if (ImGui.Checkbox("Auto-enable Lightfinder on server connection", ref autoEnable))
-            {
-                _configService.Current.LightfinderAutoEnableOnConnect = autoEnable;
-                _configService.Save();
-            }
-            _uiShared.DrawHelpText("When enabled, Lightfinder will automatically turn on after reconnecting to the Lightless server.");
-
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("Lightfinder Nameplate Colors");
-            if (ImGui.BeginTable("##LightfinderColorTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
-            {
-                ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
-                ImGui.TableHeadersRow();
-
-                var lightfinderColors = new (string Key, string Label, string Description)[]
+                ImGui.TextUnformatted("Connection");
+                if (ImGui.Checkbox("Auto-enable Lightfinder on server connection", ref autoEnable))
                 {
+                    _configService.Current.LightfinderAutoEnableOnConnect = autoEnable;
+                    _configService.Save();
+                }
+                _uiShared.DrawHelpText("When enabled, Lightfinder will automatically turn on after reconnecting to the Lightless server.");
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+                ImGui.TextUnformatted("Lightfinder Nameplate Colors");
+                if (ImGui.BeginTable("##LightfinderColorTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
+                {
+                    ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
+                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
+                    ImGui.TableHeadersRow();
+
+                    var lightfinderColors = new (string Key, string Label, string Description)[]
+                    {
                     ("Lightfinder", "Nameplate Text", "Color used for Lightfinder nameplate text."),
                     ("LightfinderEdge", "Nameplate Outline", "Outline color applied around Lightfinder nameplate text.")
-                };
-
-                foreach (var (key, label, description) in lightfinderColors)
-                {
-                    ImGui.TableNextRow();
-
-                    ImGui.TableSetColumnIndex(0);
-                    var colorValue = UIColors.Get(key);
-                    if (ImGui.ColorEdit4($"##color_{key}", ref colorValue, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
-                    {
-                        UIColors.Set(key, colorValue);
-                    }
-                    ImGui.SameLine();
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(label);
-
-                    ImGui.TableSetColumnIndex(1);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(description);
-
-                    ImGui.TableSetColumnIndex(2);
-                    using var resetId = ImRaii.PushId($"Reset_{key}");
-                    var availableWidth = ImGui.GetContentRegionAvail().X;
-                    var isCustom = UIColors.IsCustom(key);
-                    using (ImRaii.Disabled(!isCustom))
-                    {
-                        using (ImRaii.PushFont(UiBuilder.IconFont))
-                        {
-                            if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
-                            {
-                                UIColors.Reset(key);
-                            }
-                        }
-                    }
-                    UiSharedService.AttachToolTip(isCustom ? "Reset this color to default" : "Color is already at default value");
-                }
-
-                ImGui.EndTable();
-            }
-
-            ImGui.Spacing();
-
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("Lightfinder Info Bar");
-            if (ImGui.Checkbox("Show Lightfinder status in Server info bar", ref showLightfinderInDtr))
-            {
-                _configService.Current.ShowLightfinderInDtr = showLightfinderInDtr;
-                _configService.Save();
-            }
-            _uiShared.DrawHelpText("Adds a Lightfinder status to the Server info bar. Left click toggles Lightfinder when visible.");
-
-            var lightfinderDisplayMode = _configService.Current.LightfinderDtrDisplayMode;
-            var lightfinderDisplayLabel = lightfinderDisplayMode switch
-            {
-                LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
-                _ => "Nearby Lightfinder users",
-            };
-
-            ImGui.BeginDisabled(!showLightfinderInDtr);
-            if (ImGui.BeginCombo("Info display", lightfinderDisplayLabel))
-            {
-                foreach (var option in Enum.GetValues<LightfinderDtrDisplayMode>())
-                {
-                    var optionLabel = option switch
-                    {
-                        LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
-                        _ => "Nearby Lightfinder users",
                     };
 
-                    var selected = option == lightfinderDisplayMode;
-                    if (ImGui.Selectable(optionLabel, selected))
+                    foreach (var (key, label, description) in lightfinderColors)
                     {
-                        _configService.Current.LightfinderDtrDisplayMode = option;
-                        _configService.Save();
+                        ImGui.TableNextRow();
+
+                        ImGui.TableSetColumnIndex(0);
+                        var colorValue = UIColors.Get(key);
+                        if (ImGui.ColorEdit4($"##color_{key}", ref colorValue, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
+                        {
+                            UIColors.Set(key, colorValue);
+                        }
+                        ImGui.SameLine();
+                        ImGui.AlignTextToFramePadding();
+                        ImGui.TextUnformatted(label);
+
+                        ImGui.TableSetColumnIndex(1);
+                        ImGui.AlignTextToFramePadding();
+                        ImGui.TextUnformatted(description);
+
+                        ImGui.TableSetColumnIndex(2);
+                        using var resetId = ImRaii.PushId($"Reset_{key}");
+                        var availableWidth = ImGui.GetContentRegionAvail().X;
+                        var isCustom = UIColors.IsCustom(key);
+                        using (ImRaii.Disabled(!isCustom))
+                        {
+                            using (ImRaii.PushFont(UiBuilder.IconFont))
+                            {
+                                if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                                {
+                                    UIColors.Reset(key);
+                                }
+                            }
+                        }
+                        UiSharedService.AttachToolTip(isCustom ? "Reset this color to default" : "Color is already at default value");
                     }
 
-                    if (selected)
-                        ImGui.SetItemDefaultFocus();
+                    ImGui.EndTable();
                 }
 
-                ImGui.EndCombo();
-            }
-            ImGui.EndDisabled();
-            _uiShared.DrawHelpText("Choose what the Lightfinder info bar displays while Lightfinder is active.");
+                ImGui.Spacing();
 
-            bool useLightfinderColors = _configService.Current.UseLightfinderColorsInDtr;
-            if (ImGui.Checkbox("Color-code the Lightfinder info bar according to status", ref useLightfinderColors))
-            {
-                _configService.Current.UseLightfinderColorsInDtr = useLightfinderColors;
-                _configService.Save();
-            }
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
-            ImGui.BeginDisabled(!showLightfinderInDtr || !useLightfinderColors);
-            const ImGuiTableFlags lightfinderInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
-            if (ImGui.BeginTable("##LightfinderInfoBarColorTable", 3, lightfinderInfoTableFlags))
-            {
-                ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
-                ImGui.TableHeadersRow();
-
-                DrawDtrColorRow(
-                    "enabled",
-                    "Enabled",
-                    "Displayed when Lightfinder is active.",
-                    ref dtrLightfinderEnabled,
-                    SwapColorChannels(DefaultConfig.DtrColorsLightfinderEnabled),
-                    value => _configService.Current.DtrColorsLightfinderEnabled = SwapColorChannels(value));
-
-                DrawDtrColorRow(
-                    "disabled",
-                    "Disabled",
-                    "Shown when Lightfinder is turned off.",
-                    ref dtrLightfinderDisabled,
-                    SwapColorChannels(DefaultConfig.DtrColorsLightfinderDisabled),
-                    value => _configService.Current.DtrColorsLightfinderDisabled = SwapColorChannels(value));
-
-                DrawDtrColorRow(
-                    "cooldown",
-                    "Cooldown",
-                    "Displayed while Lightfinder is on cooldown.",
-                    ref dtrLightfinderCooldown,
-                    SwapColorChannels(DefaultConfig.DtrColorsLightfinderCooldown),
-                    value => _configService.Current.DtrColorsLightfinderCooldown = SwapColorChannels(value));
-
-                DrawDtrColorRow(
-                    "unavailable",
-                    "Unavailable",
-                    "Used when Lightfinder is not available on the current server.",
-                    ref dtrLightfinderUnavailable,
-                    SwapColorChannels(DefaultConfig.DtrColorsLightfinderUnavailable),
-                    value => _configService.Current.DtrColorsLightfinderUnavailable = SwapColorChannels(value));
-
-                ImGui.EndTable();
-            }
-            ImGui.EndDisabled();
-
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-            ImGui.TextUnformatted("Alignment");
-            ImGui.BeginDisabled(autoAlign);
-            if (ImGui.SliderInt("Label Offset X", ref offsetX, -200, 200))
-            {
-                _configService.Current.LightfinderLabelOffsetX = (short)offsetX;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-            {
-                _configService.Current.LightfinderLabelOffsetX = 0;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
-            ImGui.EndDisabled();
-            _uiShared.DrawHelpText(
-                "Moves the Lightfinder label horizontally on player nameplates.\nUnavailable when automatic alignment is enabled.");
-
-
-            if (ImGui.SliderInt("Label Offset Y", ref offsetY, -200, 200))
-            {
-                _configService.Current.LightfinderLabelOffsetY = (short)offsetY;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-            {
-                _configService.Current.LightfinderLabelOffsetY = 0;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
-            _uiShared.DrawHelpText("Moves the Lightfinder label vertically on player nameplates.");
-
-            if (ImGui.SliderFloat("Label Size", ref labelScale, 0.5f, 2.0f, "%.2fx"))
-            {
-                _configService.Current.LightfinderLabelScale = labelScale;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-            {
-                _configService.Current.LightfinderLabelScale = 1.0f;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Right click to reset to default.");
-            _uiShared.DrawHelpText("Adjusts the Lightfinder label size for both text and icon modes.");
-
-            ImGui.Dummy(new Vector2(8));
-
-            if (ImGui.Checkbox("Automatically align with nameplate", ref autoAlign))
-            {
-                _configService.Current.LightfinderAutoAlign = autoAlign;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-
-            _uiShared.DrawHelpText(
-                "Automatically position the label relative to the in-game nameplate. Turn off to rely entirely on manual offsets.");
-
-            if (autoAlign)
-            {
-                var alignmentOption = _configService.Current.LabelAlignment;
-                var alignmentLabel = alignmentOption switch
+                ImGui.TextUnformatted("Lightfinder Info Bar");
+                if (ImGui.Checkbox("Show Lightfinder status in Server info bar", ref showLightfinderInDtr))
                 {
-                    LabelAlignment.Left => "Left",
-                    LabelAlignment.Right => "Right",
-                    _ => "Center",
+                    _configService.Current.ShowLightfinderInDtr = showLightfinderInDtr;
+                    _configService.Save();
+                }
+                _uiShared.DrawHelpText("Adds a Lightfinder status to the Server info bar. Left click toggles Lightfinder when visible.");
+
+                var lightfinderDisplayMode = _configService.Current.LightfinderDtrDisplayMode;
+                var lightfinderDisplayLabel = lightfinderDisplayMode switch
+                {
+                    LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
+                    _ => "Nearby Lightfinder users",
                 };
 
-                if (ImGui.BeginCombo("Horizontal Alignment", alignmentLabel))
+                ImGui.BeginDisabled(!showLightfinderInDtr);
+                if (ImGui.BeginCombo("Info display", lightfinderDisplayLabel))
                 {
-                    foreach (LabelAlignment option in Enum.GetValues<LabelAlignment>())
+                    foreach (var option in Enum.GetValues<LightfinderDtrDisplayMode>())
                     {
                         var optionLabel = option switch
                         {
-                            LabelAlignment.Left => "Left",
-                            LabelAlignment.Right => "Right",
-                            _ => "Center",
+                            LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
+                            _ => "Nearby Lightfinder users",
                         };
-                        var selected = option == alignmentOption;
+
+                        var selected = option == lightfinderDisplayMode;
                         if (ImGui.Selectable(optionLabel, selected))
                         {
-                            _configService.Current.LabelAlignment = option;
+                            _configService.Current.LightfinderDtrDisplayMode = option;
                             _configService.Save();
-                            _nameplateService.RequestRedraw();
                         }
 
                         if (selected)
@@ -2455,239 +2306,480 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     ImGui.EndCombo();
                 }
+                ImGui.EndDisabled();
+                _uiShared.DrawHelpText("Choose what the Lightfinder info bar displays while Lightfinder is active.");
 
-            }
+                bool useLightfinderColors = _configService.Current.UseLightfinderColorsInDtr;
+                if (ImGui.Checkbox("Color-code the Lightfinder info bar according to status", ref useLightfinderColors))
+                {
+                    _configService.Current.UseLightfinderColorsInDtr = useLightfinderColors;
+                    _configService.Save();
+                }
 
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+                ImGui.BeginDisabled(!showLightfinderInDtr || !useLightfinderColors);
+                const ImGuiTableFlags lightfinderInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
+                if (ImGui.BeginTable("##LightfinderInfoBarColorTable", 3, lightfinderInfoTableFlags))
+                {
+                    ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
+                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
+                    ImGui.TableHeadersRow();
 
-            ImGui.TextUnformatted("Visibility");
-            var showOwn = _configService.Current.LightfinderLabelShowOwn;
-            if (ImGui.Checkbox("Show your own Lightfinder label", ref showOwn))
-            {
-                _configService.Current.LightfinderLabelShowOwn = showOwn;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
+                    DrawDtrColorRow(
+                        "enabled",
+                        "Enabled",
+                        "Displayed when Lightfinder is active.",
+                        ref dtrLightfinderEnabled,
+                        SwapColorChannels(DefaultConfig.DtrColorsLightfinderEnabled),
+                        value => _configService.Current.DtrColorsLightfinderEnabled = SwapColorChannels(value));
 
-            _uiShared.DrawHelpText("Toggles your own Lightfinder label.");
+                    DrawDtrColorRow(
+                        "disabled",
+                        "Disabled",
+                        "Shown when Lightfinder is turned off.",
+                        ref dtrLightfinderDisabled,
+                        SwapColorChannels(DefaultConfig.DtrColorsLightfinderDisabled),
+                        value => _configService.Current.DtrColorsLightfinderDisabled = SwapColorChannels(value));
 
-            var showPaired = _configService.Current.LightfinderLabelShowPaired;
-            if (ImGui.Checkbox("Show paired player(s) Lightfinder label", ref showPaired))
-            {
-                _configService.Current.LightfinderLabelShowPaired = showPaired;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
+                    DrawDtrColorRow(
+                        "cooldown",
+                        "Cooldown",
+                        "Displayed while Lightfinder is on cooldown.",
+                        ref dtrLightfinderCooldown,
+                        SwapColorChannels(DefaultConfig.DtrColorsLightfinderCooldown),
+                        value => _configService.Current.DtrColorsLightfinderCooldown = SwapColorChannels(value));
 
-            _uiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
+                    DrawDtrColorRow(
+                        "unavailable",
+                        "Unavailable",
+                        "Used when Lightfinder is not available on the current server.",
+                        ref dtrLightfinderUnavailable,
+                        SwapColorChannels(DefaultConfig.DtrColorsLightfinderUnavailable),
+                        value => _configService.Current.DtrColorsLightfinderUnavailable = SwapColorChannels(value));
 
-            var showHidden = _configService.Current.LightfinderLabelShowHidden;
-            if (ImGui.Checkbox("Show Lightfinder label when no nameplate(s) is visible", ref showHidden))
-            {
-                _configService.Current.LightfinderLabelShowHidden = showHidden;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
-            }
-            _uiShared.DrawHelpText("Toggles Lightfinder label when no nameplate(s) is visible.");
+                    ImGui.EndTable();
+                }
+                ImGui.EndDisabled();
 
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
-            ImGui.TextUnformatted("Label");
-            var useIcon = _configService.Current.LightfinderLabelUseIcon;
-            if (ImGui.Checkbox("Show icon instead of text", ref useIcon))
-            {
-                _configService.Current.LightfinderLabelUseIcon = useIcon;
-                _configService.Save();
-                _nameplateService.RequestRedraw();
+                ImGui.TextUnformatted("Alignment");
+                ImGui.BeginDisabled(autoAlign);
+                if (ImGui.SliderInt("Label Offset X", ref offsetX, -200, 200))
+                {
+                    _configService.Current.LightfinderLabelOffsetX = (short)offsetX;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                {
+                    _configService.Current.LightfinderLabelOffsetX = 0;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Right click to reset to default.");
+                ImGui.EndDisabled();
+                _uiShared.DrawHelpText(
+                    "Moves the Lightfinder label horizontally on player nameplates.\nUnavailable when automatic alignment is enabled.");
+
+
+                if (ImGui.SliderInt("Label Offset Y", ref offsetY, -200, 200))
+                {
+                    _configService.Current.LightfinderLabelOffsetY = (short)offsetY;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                {
+                    _configService.Current.LightfinderLabelOffsetY = 0;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Right click to reset to default.");
+                _uiShared.DrawHelpText("Moves the Lightfinder label vertically on player nameplates.");
+
+                if (ImGui.SliderFloat("Label Size", ref labelScale, 0.5f, 2.0f, "%.2fx"))
+                {
+                    _configService.Current.LightfinderLabelScale = labelScale;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                {
+                    _configService.Current.LightfinderLabelScale = 1.0f;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Right click to reset to default.");
+                _uiShared.DrawHelpText("Adjusts the Lightfinder label size for both text and icon modes.");
+
+                ImGui.Dummy(new Vector2(8));
+
+                if (ImGui.Checkbox("Automatically align with nameplate", ref autoAlign))
+                {
+                    _configService.Current.LightfinderAutoAlign = autoAlign;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                _uiShared.DrawHelpText(
+                    "Automatically position the label relative to the in-game nameplate. Turn off to rely entirely on manual offsets.");
+
+                if (autoAlign)
+                {
+                    var alignmentOption = _configService.Current.LabelAlignment;
+                    var alignmentLabel = alignmentOption switch
+                    {
+                        LabelAlignment.Left => "Left",
+                        LabelAlignment.Right => "Right",
+                        _ => "Center",
+                    };
+
+                    if (ImGui.BeginCombo("Horizontal Alignment", alignmentLabel))
+                    {
+                        foreach (LabelAlignment option in Enum.GetValues<LabelAlignment>())
+                        {
+                            var optionLabel = option switch
+                            {
+                                LabelAlignment.Left => "Left",
+                                LabelAlignment.Right => "Right",
+                                _ => "Center",
+                            };
+                            var selected = option == alignmentOption;
+                            if (ImGui.Selectable(optionLabel, selected))
+                            {
+                                _configService.Current.LabelAlignment = option;
+                                _configService.Save();
+                                _nameplateService.RequestRedraw();
+                            }
+
+                            if (selected)
+                                ImGui.SetItemDefaultFocus();
+                        }
+
+                        ImGui.EndCombo();
+                    }
+
+                }
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+                ImGui.TextUnformatted("Visibility");
+                var showOwn = _configService.Current.LightfinderLabelShowOwn;
+                if (ImGui.Checkbox("Show your own Lightfinder label", ref showOwn))
+                {
+                    _configService.Current.LightfinderLabelShowOwn = showOwn;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                _uiShared.DrawHelpText("Toggles your own Lightfinder label.");
+
+                var showPaired = _configService.Current.LightfinderLabelShowPaired;
+                if (ImGui.Checkbox("Show paired player(s) Lightfinder label", ref showPaired))
+                {
+                    _configService.Current.LightfinderLabelShowPaired = showPaired;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+
+                _uiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
+
+                var showHidden = _configService.Current.LightfinderLabelShowHidden;
+                if (ImGui.Checkbox("Show Lightfinder label when no nameplate(s) is visible", ref showHidden))
+                {
+                    _configService.Current.LightfinderLabelShowHidden = showHidden;
+                    _configService.Save();
+                    _nameplateService.RequestRedraw();
+                }
+                _uiShared.DrawHelpText("Toggles Lightfinder label when no nameplate(s) is visible.");
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+                ImGui.TextUnformatted("Label");
+                var useIcon = _configService.Current.LightfinderLabelUseIcon;
+                if (ImGui.Checkbox("Show icon instead of text", ref useIcon))
+                {
+                    _configService.Current.LightfinderLabelUseIcon = useIcon;
+                    _configService.Save();
+
+                    if (useIcon)
+                    {
+                        RefreshLightfinderIconState();
+                    }
+                    else
+                    {
+                        _lightfinderIconInputInitialized = false;
+                        _lightfinderIconPresetIndex = -1;
+                    }
+                }
+
+                _uiShared.DrawHelpText("Switch between the Lightfinder text label and an icon on nameplates.");
 
                 if (useIcon)
                 {
-                    //  redo
-                }
-            }
-
-            _uiShared.DrawHelpText("Switch between the Lightfinder text label and an icon on nameplates.");
-
-            if (useIcon)
-            {
-                    //redo
-            }
-
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
-            lightfinderTree.MarkContentEnd();
-            }
-        }
-
-        ImGui.Separator();
-
-        using (var pairListTree = BeginGeneralTree("Pair List", UIColors.Get("LightlessPurple")))
-        {
-            if (pairListTree.Visible)
-            {
-                if (ImGui.Checkbox("Show separate Visible group", ref showVisibleSeparate))
-                {
-                    _configService.Current.ShowVisibleUsersSeparately = showVisibleSeparate;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
-
-                _uiShared.DrawHelpText(
-                    "This will show all currently visible users in a special 'Visible' group in the main UI.");
-
-                using (ImRaii.Disabled(!showVisibleSeparate))
-                {
-                    using var indent = ImRaii.PushIndent();
-                    if (ImGui.Checkbox("Show Syncshell Users in Visible Group", ref groupInVisible))
+                    if (!_lightfinderIconInputInitialized)
                     {
-                        _configService.Current.ShowSyncshellUsersInVisible = groupInVisible;
-                        _configService.Save();
-                        Mediator.Publish(new RefreshUiMessage());
+                        RefreshLightfinderIconState();
                     }
-                }
 
-                if (ImGui.Checkbox("Show separate Offline group", ref showOfflineSeparate))
-                {
-                    _configService.Current.ShowOfflineUsersSeparately = showOfflineSeparate;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
+                    var currentPresetLabel = _lightfinderIconPresetIndex >= 0
+                        ? $"{GetLightfinderPresetGlyph(_lightfinderIconPresetIndex)} {LightfinderIconPresets[_lightfinderIconPresetIndex].Label}"
+                        : "Custom";
 
-                _uiShared.DrawHelpText(
-                    "This will show all currently offline users in a special 'Offline' group in the main UI.");
-
-                using (ImRaii.Disabled(!showOfflineSeparate))
-                {
-                    using var indent = ImRaii.PushIndent();
-                    if (ImGui.Checkbox("Show separate Offline group for Syncshell users", ref syncshellOfflineSeparate))
+                    if (ImGui.BeginCombo("Preset Icon", currentPresetLabel))
                     {
-                        _configService.Current.ShowSyncshellOfflineUsersSeparately = syncshellOfflineSeparate;
-                        _configService.Save();
-                        Mediator.Publish(new RefreshUiMessage());
+                        for (int i = 0; i < LightfinderIconPresets.Length; i++)
+                        {
+                            var optionGlyph = GetLightfinderPresetGlyph(i);
+                            var preview = $"{optionGlyph} {LightfinderIconPresets[i].Label}";
+                            var selected = i == _lightfinderIconPresetIndex;
+                            if (ImGui.Selectable(preview, selected))
+                            {
+                                _lightfinderIconInput = LightFinderPlateHandler.ToIconEditorString(optionGlyph);
+                                _lightfinderIconPresetIndex = i;
+                            }
+                        }
+
+                        if (ImGui.Selectable("Custom", _lightfinderIconPresetIndex == -1))
+                        {
+                            _lightfinderIconPresetIndex = -1;
+                        }
+
+                        ImGui.EndCombo();
                     }
+
+                    var editorBuffer = _lightfinderIconInput;
+                    if (ImGui.InputText("Icon Glyph", ref editorBuffer, 16))
+                    {
+                        _lightfinderIconInput = editorBuffer;
+                        _lightfinderIconPresetIndex = -1;
+                    }
+
+                    if (ImGui.Button("Apply Icon"))
+                    {
+                        var normalized = LightFinderPlateHandler.NormalizeIconGlyph(_lightfinderIconInput);
+                        ApplyLightfinderIcon(normalized, _lightfinderIconPresetIndex);
+                    }
+
+                    ImGui.SameLine();
+                    if (ImGui.Button("Reset Icon"))
+                    {
+                        var defaultGlyph = LightFinderPlateHandler.NormalizeIconGlyph(null);
+                        var defaultIndex = -1;
+                        for (int i = 0; i < LightfinderIconPresets.Length; i++)
+                        {
+                            if (string.Equals(GetLightfinderPresetGlyph(i), defaultGlyph, StringComparison.Ordinal))
+                            {
+                                defaultIndex = i;
+                                break;
+                            }
+                        }
+
+                        if (defaultIndex < 0)
+                        {
+                            defaultIndex = 0;
+                        }
+
+                        ApplyLightfinderIcon(GetLightfinderPresetGlyph(defaultIndex), defaultIndex);
+                    }
+
+                    var previewGlyph = LightFinderPlateHandler.NormalizeIconGlyph(_lightfinderIconInput);
+                    ImGui.SameLine();
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.Text($"Preview: {previewGlyph}");
+                    _uiShared.DrawHelpText(
+                        "Enter a hex code (e.g. E0BB), pick a preset, or paste an icon character directly.");
                 }
-
-                if (ImGui.Checkbox("Group up all syncshells in one folder", ref groupUpSyncshells))
+                else
                 {
-                    _configService.Current.GroupUpSyncshells = groupUpSyncshells;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
-
-                _uiShared.DrawHelpText(
-                    "This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
-
-                if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
-                {
-                    _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
-
-                _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
-
-                if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
-                {
-                    _configService.Current.ShowCharacterNameInsteadOfNotesForVisible = showNameInsteadOfNotes;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
-
-                _uiShared.DrawHelpText(
-                    "This will show the character name instead of custom set note when a character is visible");
-
-                ImGui.Indent();
-                if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.BeginDisabled();
-                if (ImGui.Checkbox("Prefer notes over player names for visible players", ref preferNotesInsteadOfName))
-                {
-                    _configService.Current.PreferNotesOverNamesForVisible = preferNotesInsteadOfName;
-                    _configService.Save();
-                    Mediator.Publish(new RefreshUiMessage());
-                }
-
-                _uiShared.DrawHelpText("If you set a note for a player it will be shown instead of the player name");
-                if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.EndDisabled();
-                ImGui.Unindent();
-                
-                if (ImGui.Checkbox("Set visible pairs as focus targets when clicking the eye", ref useFocusTarget))
-                {
-                    _configService.Current.UseFocusTarget = useFocusTarget;
-                    _configService.Save();
-                }
-
-                if (ImGui.Checkbox("Set visible pair icon to an green color", ref greenVisiblePair))
-                {
-                    _configService.Current.ShowVisiblePairsGreenEye = greenVisiblePair;
-                    _configService.Save();
+                    _lightfinderIconInputInitialized = false;
+                    _lightfinderIconPresetIndex = -1;
                 }
 
                 UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
                 ImGui.TreePop();
-                pairListTree.MarkContentEnd();
+                lightfinderTree.MarkContentEnd();
             }
-        }
 
-        ImGui.Separator();
+            ImGui.Separator();
 
-        using (var profilesTree = BeginGeneralTree("Profiles", UIColors.Get("LightlessPurple")))
-        {
-            if (profilesTree.Visible)
+            using (var pairListTree = BeginGeneralTree("Pair List", UIColors.Get("LightlessPurple")))
             {
-                if (ImGui.Checkbox("Show Lightless Profiles on Hover", ref showProfiles))
+                if (pairListTree.Visible)
                 {
-                    Mediator.Publish(new ClearProfileUserDataMessage());
-                    _configService.Current.ProfilesShow = showProfiles;
-                    _configService.Save();
+                    if (ImGui.Checkbox("Show separate Visible group", ref showVisibleSeparate))
+                    {
+                        _configService.Current.ShowVisibleUsersSeparately = showVisibleSeparate;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "This will show all currently visible users in a special 'Visible' group in the main UI.");
+
+                    using (ImRaii.Disabled(!showVisibleSeparate))
+                    {
+                        using var indent = ImRaii.PushIndent();
+                        if (ImGui.Checkbox("Show Syncshell Users in Visible Group", ref groupInVisible))
+                        {
+                            _configService.Current.ShowSyncshellUsersInVisible = groupInVisible;
+                            _configService.Save();
+                            Mediator.Publish(new RefreshUiMessage());
+                        }
+                    }
+
+                    if (ImGui.Checkbox("Show separate Offline group", ref showOfflineSeparate))
+                    {
+                        _configService.Current.ShowOfflineUsersSeparately = showOfflineSeparate;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "This will show all currently offline users in a special 'Offline' group in the main UI.");
+
+                    using (ImRaii.Disabled(!showOfflineSeparate))
+                    {
+                        using var indent = ImRaii.PushIndent();
+                        if (ImGui.Checkbox("Show separate Offline group for Syncshell users", ref syncshellOfflineSeparate))
+                        {
+                            _configService.Current.ShowSyncshellOfflineUsersSeparately = syncshellOfflineSeparate;
+                            _configService.Save();
+                            Mediator.Publish(new RefreshUiMessage());
+                        }
+                    }
+
+                    if (ImGui.Checkbox("Group up all syncshells in one folder", ref groupUpSyncshells))
+                    {
+                        _configService.Current.GroupUpSyncshells = groupUpSyncshells;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "This will group up all Syncshells in a special 'All Syncshells' folder in the main UI.");
+
+                    if (ImGui.Checkbox("Show grouped syncshells in main screen/all syncshells", ref groupedSyncshells))
+                    {
+                        _configService.Current.ShowGroupedSyncshellsInAll = groupedSyncshells;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText("This will show grouped syncshells in main screen or group 'All Syncshells'.");
+
+                    if (ImGui.Checkbox("Show player name for visible players", ref showNameInsteadOfNotes))
+                    {
+                        _configService.Current.ShowCharacterNameInsteadOfNotesForVisible = showNameInsteadOfNotes;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "This will show the character name instead of custom set note when a character is visible");
+
+                    ImGui.Indent();
+                    if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.BeginDisabled();
+                    if (ImGui.Checkbox("Prefer notes over player names for visible players", ref preferNotesInsteadOfName))
+                    {
+                        _configService.Current.PreferNotesOverNamesForVisible = preferNotesInsteadOfName;
+                        _configService.Save();
+                        Mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    _uiShared.DrawHelpText("If you set a note for a player it will be shown instead of the player name");
+                    if (!_configService.Current.ShowCharacterNameInsteadOfNotesForVisible) ImGui.EndDisabled();
+                    ImGui.Unindent();
+
+                    if (ImGui.Checkbox("Set visible pairs as focus targets when clicking the eye", ref useFocusTarget))
+                    {
+                        _configService.Current.UseFocusTarget = useFocusTarget;
+                        _configService.Save();
+                    }
+
+                    if (ImGui.Checkbox("Set visible pair icon to an green color", ref greenVisiblePair))
+                    {
+                        _configService.Current.ShowVisiblePairsGreenEye = greenVisiblePair;
+                        _configService.Save();
+                    }
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    pairListTree.MarkContentEnd();
                 }
-
-                _uiShared.DrawHelpText("This will show the configured user profile after a set delay");
-                ImGui.Indent();
-                if (!showProfiles) ImGui.BeginDisabled();
-                if (ImGui.Checkbox("Popout profiles on the right", ref profileOnRight))
-                {
-                    _configService.Current.ProfilePopoutRight = profileOnRight;
-                    _configService.Save();
-                    Mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
-                }
-
-                _uiShared.DrawHelpText("Will show profiles on the right side of the main UI");
-                if (ImGui.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
-                {
-                    _configService.Current.ProfileDelay = profileDelay;
-                    _configService.Save();
-                }
-
-                _uiShared.DrawHelpText("Delay until the profile should be displayed");
-                if (!showProfiles) ImGui.EndDisabled();
-                ImGui.Unindent();
-                if (ImGui.Checkbox("Show profiles marked as NSFW", ref showNsfwProfiles))
-                {
-                    Mediator.Publish(new ClearProfileUserDataMessage());
-                    _configService.Current.ProfilesAllowNsfw = showNsfwProfiles;
-                    _configService.Save();
-                }
-
-                _uiShared.DrawHelpText("Will show profiles that have the NSFW tag enabled");
-
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-                ImGui.TreePop();
-                profilesTree.MarkContentEnd();
             }
-        }
 
-        ImGui.Separator();
+            ImGui.Separator();
 
-        ImGui.Dummy(new Vector2(10));
-        _uiShared.BigText("UI Theme");
-
-        using (var colorsTree = BeginGeneralTree("Colors", UIColors.Get("LightlessPurple")))
-        {
-            if (colorsTree.Visible)
+            using (var profilesTree = BeginGeneralTree("Profiles", UIColors.Get("LightlessPurple")))
             {
-                ImGui.TextUnformatted("UI Theme Colors");
-
-                var colorNames = new[]
+                if (profilesTree.Visible)
                 {
+                    if (ImGui.Checkbox("Show Lightless Profiles on Hover", ref showProfiles))
+                    {
+                        Mediator.Publish(new ClearProfileUserDataMessage());
+                        _configService.Current.ProfilesShow = showProfiles;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText("This will show the configured user profile after a set delay");
+                    ImGui.Indent();
+                    if (!showProfiles) ImGui.BeginDisabled();
+                    if (ImGui.Checkbox("Popout profiles on the right", ref profileOnRight))
+                    {
+                        _configService.Current.ProfilePopoutRight = profileOnRight;
+                        _configService.Save();
+                        Mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
+                    }
+
+                    _uiShared.DrawHelpText("Will show profiles on the right side of the main UI");
+                    if (ImGui.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
+                    {
+                        _configService.Current.ProfileDelay = profileDelay;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText("Delay until the profile should be displayed");
+                    if (!showProfiles) ImGui.EndDisabled();
+                    ImGui.Unindent();
+                    if (ImGui.Checkbox("Show profiles marked as NSFW", ref showNsfwProfiles))
+                    {
+                        Mediator.Publish(new ClearProfileUserDataMessage());
+                        _configService.Current.ProfilesAllowNsfw = showNsfwProfiles;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText("Will show profiles that have the NSFW tag enabled");
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    profilesTree.MarkContentEnd();
+                }
+            }
+
+            ImGui.Separator();
+
+            ImGui.Dummy(new Vector2(10));
+            _uiShared.BigText("UI Theme");
+
+            using (var colorsTree = BeginGeneralTree("Colors", UIColors.Get("LightlessPurple")))
+            {
+                if (colorsTree.Visible)
+                {
+                    ImGui.TextUnformatted("UI Theme Colors");
+
+                    var colorNames = new[]
+                    {
                     ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
                     ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
                     ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
@@ -2698,216 +2790,217 @@ public class SettingsUi : WindowMediatorSubscriberBase
                     ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
                     ("DimRed", "Error Red", "Error and offline colors")
                 };
-                if (ImGui.BeginTable("##ColorTable", 3,
-                        ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
-                {
-                    ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
-                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40);
-                    ImGui.TableHeadersRow();
-
-                    foreach (var (colorKey, displayName, description) in colorNames)
+                    if (ImGui.BeginTable("##ColorTable", 3,
+                            ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
                     {
-                        ImGui.TableNextRow();
+                        ImGui.TableSetupColumn("Color", ImGuiTableColumnFlags.WidthFixed);
+                        ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40);
+                        ImGui.TableHeadersRow();
 
-                        ImGui.TableSetColumnIndex(0);
-                        var currentColor = UIColors.Get(colorKey);
-                        var colorToEdit = currentColor;
-                        if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit,
-                                ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
+                        foreach (var (colorKey, displayName, description) in colorNames)
                         {
-                            UIColors.Set(colorKey, colorToEdit);
-                        }
+                            ImGui.TableNextRow();
 
-                        ImGui.SameLine();
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted(displayName);
-
-                        ImGui.TableSetColumnIndex(1);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted(description);
-
-                        ImGui.TableSetColumnIndex(2);
-                        using var resetId = ImRaii.PushId($"Reset_{colorKey}");
-                        var availableWidth = ImGui.GetContentRegionAvail().X;
-                        var isCustom = UIColors.IsCustom(colorKey);
-
-                        using (ImRaii.Disabled(!isCustom))
-                        {
-                            using (ImRaii.PushFont(UiBuilder.IconFont))
+                            ImGui.TableSetColumnIndex(0);
+                            var currentColor = UIColors.Get(colorKey);
+                            var colorToEdit = currentColor;
+                            if (ImGui.ColorEdit4($"##color_{colorKey}", ref colorToEdit,
+                                    ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
                             {
-                                if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                                UIColors.Set(colorKey, colorToEdit);
+                            }
+
+                            ImGui.SameLine();
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted(displayName);
+
+                            ImGui.TableSetColumnIndex(1);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted(description);
+
+                            ImGui.TableSetColumnIndex(2);
+                            using var resetId = ImRaii.PushId($"Reset_{colorKey}");
+                            var availableWidth = ImGui.GetContentRegionAvail().X;
+                            var isCustom = UIColors.IsCustom(colorKey);
+
+                            using (ImRaii.Disabled(!isCustom))
+                            {
+                                using (ImRaii.PushFont(UiBuilder.IconFont))
                                 {
-                                    UIColors.Reset(colorKey);
+                                    if (ImGui.Button(FontAwesomeIcon.Undo.ToIconString(), new Vector2(availableWidth, 0)))
+                                    {
+                                        UIColors.Reset(colorKey);
+                                    }
                                 }
                             }
+
+                            UiSharedService.AttachToolTip(isCustom
+                                ? "Reset this color to default"
+                                : "Color is already at default value");
                         }
 
-                        UiSharedService.AttachToolTip(isCustom
-                            ? "Reset this color to default"
-                            : "Color is already at default value");
+                        ImGui.EndTable();
                     }
 
-                    ImGui.EndTable();
+                    ImGui.Spacing();
+                    if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, "Reset All Theme Colors"))
+                    {
+                        UIColors.ResetAll();
+                    }
+
+                    _uiShared.DrawHelpText("This will reset all theme colors to their default values");
+
+                    ImGui.Spacing();
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
+                    ImGui.TextUnformatted("UI Theme");
+
+                    if (ImGui.Checkbox("Use the redesign of the UI for Lightless client", ref useLightlessRedesign))
+                    {
+                        _configService.Current.UseLightlessRedesign = useLightlessRedesign;
+                        _configService.Save();
+                    }
+
+                    var usePairColoredUIDs = _configService.Current.useColoredUIDs;
+
+                    if (ImGui.Checkbox("Toggle the colored UID's in pair list", ref usePairColoredUIDs))
+                    {
+                        _configService.Current.useColoredUIDs = usePairColoredUIDs;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText("This changes the vanity colored UID's in pair list.");
+
+                    DrawThemeOverridesSection();
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    colorsTree.MarkContentEnd();
                 }
-
-                ImGui.Spacing();
-                if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, "Reset All Theme Colors"))
-                {
-                    UIColors.ResetAll();
-                }
-
-                _uiShared.DrawHelpText("This will reset all theme colors to their default values");
-
-                ImGui.Spacing();
-
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
-
-                ImGui.TextUnformatted("UI Theme");
-
-                if (ImGui.Checkbox("Use the redesign of the UI for Lightless client", ref useLightlessRedesign))
-                {
-                    _configService.Current.UseLightlessRedesign = useLightlessRedesign;
-                    _configService.Save();
-                }
-
-                var usePairColoredUIDs = _configService.Current.useColoredUIDs;
-
-                if (ImGui.Checkbox("Toggle the colored UID's in pair list", ref usePairColoredUIDs))
-                {
-                    _configService.Current.useColoredUIDs = usePairColoredUIDs;
-                    _configService.Save();
-                }
-
-                _uiShared.DrawHelpText("This changes the vanity colored UID's in pair list.");
-
-                DrawThemeOverridesSection();
-
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-                ImGui.TreePop();
-                colorsTree.MarkContentEnd();
             }
-        }
 
-        ImGui.Separator();
+            ImGui.Separator();
 
-        using (var serverInfoTree = BeginGeneralTree("Server Info Bar", UIColors.Get("LightlessPurple")))
-        {
-            if (serverInfoTree.Visible)
+            using (var serverInfoTree = BeginGeneralTree("Server Info Bar", UIColors.Get("LightlessPurple")))
             {
-                ImGui.TextUnformatted("Server Info Bar Colors");
-
-                if (ImGui.Checkbox("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
+                if (serverInfoTree.Visible)
                 {
-                    _configService.Current.UseColorsInDtr = useColorsInDtr;
-                    _configService.Save();
+                    ImGui.TextUnformatted("Server Info Bar Colors");
+
+                    if (ImGui.Checkbox("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
+                    {
+                        _configService.Current.UseColorsInDtr = useColorsInDtr;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "This will color the Server Info Bar entry based on connection status and visible pairs.");
+
+                    ImGui.BeginDisabled(!useColorsInDtr);
+                    const ImGuiTableFlags serverInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
+                    if (ImGui.BeginTable("##ServerInfoBarColorTable", 3, serverInfoTableFlags))
+                    {
+                        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
+                        ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
+                        ImGui.TableHeadersRow();
+
+                        DrawDtrColorRow(
+                            "server-default",
+                            "Default",
+                            "Displayed when connected without any special status.",
+                            ref dtrColorsDefault,
+                            DefaultConfig.DtrColorsDefault,
+                            value => _configService.Current.DtrColorsDefault = value);
+
+                        DrawDtrColorRow(
+                            "server-not-connected",
+                            "Not Connected",
+                            "Shown while disconnected from the Lightless server.",
+                            ref dtrColorsNotConnected,
+                            DefaultConfig.DtrColorsNotConnected,
+                            value => _configService.Current.DtrColorsNotConnected = value);
+
+                        DrawDtrColorRow(
+                            "server-pairs",
+                            "Pairs in Range",
+                            "Used when nearby paired players are detected.",
+                            ref dtrColorsPairsInRange,
+                            DefaultConfig.DtrColorsPairsInRange,
+                            value => _configService.Current.DtrColorsPairsInRange = value);
+
+                        ImGui.EndTable();
+                    }
+                    ImGui.EndDisabled();
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    serverInfoTree.MarkContentEnd();
                 }
-
-                _uiShared.DrawHelpText(
-                    "This will color the Server Info Bar entry based on connection status and visible pairs.");
-
-                ImGui.BeginDisabled(!useColorsInDtr);
-                const ImGuiTableFlags serverInfoTableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit;
-                if (ImGui.BeginTable("##ServerInfoBarColorTable", 3, serverInfoTableFlags))
-                {
-                    ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 220f);
-                    ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                    ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 40f);
-                    ImGui.TableHeadersRow();
-
-                    DrawDtrColorRow(
-                        "server-default",
-                        "Default",
-                        "Displayed when connected without any special status.",
-                        ref dtrColorsDefault,
-                        DefaultConfig.DtrColorsDefault,
-                        value => _configService.Current.DtrColorsDefault = value);
-
-                    DrawDtrColorRow(
-                        "server-not-connected",
-                        "Not Connected",
-                        "Shown while disconnected from the Lightless server.",
-                        ref dtrColorsNotConnected,
-                        DefaultConfig.DtrColorsNotConnected,
-                        value => _configService.Current.DtrColorsNotConnected = value);
-
-                    DrawDtrColorRow(
-                        "server-pairs",
-                        "Pairs in Range",
-                        "Used when nearby paired players are detected.",
-                        ref dtrColorsPairsInRange,
-                        DefaultConfig.DtrColorsPairsInRange,
-                        value => _configService.Current.DtrColorsPairsInRange = value);
-
-                    ImGui.EndTable();
-                }
-                ImGui.EndDisabled();
-
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-                ImGui.TreePop();
-                serverInfoTree.MarkContentEnd();
             }
-        }
 
-        ImGui.Separator();
+            ImGui.Separator();
 
-        using (var nameplateTree = BeginGeneralTree("Nameplate", UIColors.Get("LightlessPurple")))
-        {
-            if (nameplateTree.Visible)
+            using (var nameplateTree = BeginGeneralTree("Nameplate", UIColors.Get("LightlessPurple")))
             {
-                ImGui.TextUnformatted("Nameplate Colors");
-
-                var nameColorsEnabled = _configService.Current.IsNameplateColorsEnabled;
-                var nameColors = _configService.Current.NameplateColors;
-                var isFriendOverride = _configService.Current.overrideFriendColor;
-                var isPartyOverride = _configService.Current.overridePartyColor;
-
-                if (ImGui.Checkbox("Override name color of visible paired players", ref nameColorsEnabled))
+                if (nameplateTree.Visible)
                 {
-                    _configService.Current.IsNameplateColorsEnabled = nameColorsEnabled;
-                    _configService.Save();
-                    _nameplateService.RequestRedraw();
+                    ImGui.TextUnformatted("Nameplate Colors");
+
+                    var nameColorsEnabled = _configService.Current.IsNameplateColorsEnabled;
+                    var nameColors = _configService.Current.NameplateColors;
+                    var isFriendOverride = _configService.Current.overrideFriendColor;
+                    var isPartyOverride = _configService.Current.overridePartyColor;
+
+                    if (ImGui.Checkbox("Override name color of visible paired players", ref nameColorsEnabled))
+                    {
+                        _configService.Current.IsNameplateColorsEnabled = nameColorsEnabled;
+                        _configService.Save();
+                        _nameplateService.RequestRedraw();
+                    }
+
+                    _uiShared.DrawHelpText("This will override the nameplate colors for visible paired players in-game.");
+
+                    using (ImRaii.Disabled(!nameColorsEnabled))
+                    {
+                        using var indent = ImRaii.PushIndent();
+                        if (InputDtrColors("Name color", ref nameColors))
+                        {
+                            _configService.Current.NameplateColors = nameColors;
+                            _configService.Save();
+                            _nameplateService.RequestRedraw();
+                        }
+
+                        if (ImGui.Checkbox("Override friend color", ref isFriendOverride))
+                        {
+                            _configService.Current.overrideFriendColor = isFriendOverride;
+                            _configService.Save();
+                            _nameplateService.RequestRedraw();
+                        }
+
+                        if (ImGui.Checkbox("Override party color", ref isPartyOverride))
+                        {
+                            _configService.Current.overridePartyColor = isPartyOverride;
+                            _configService.Save();
+                            _nameplateService.RequestRedraw();
+                        }
+                    }
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    nameplateTree.MarkContentEnd();
                 }
-
-                _uiShared.DrawHelpText("This will override the nameplate colors for visible paired players in-game.");
-
-                using (ImRaii.Disabled(!nameColorsEnabled))
-                {
-                    using var indent = ImRaii.PushIndent();
-                    if (InputDtrColors("Name color", ref nameColors))
-                    {
-                        _configService.Current.NameplateColors = nameColors;
-                        _configService.Save();
-                        _nameplateService.RequestRedraw();
-                    }
-
-                    if (ImGui.Checkbox("Override friend color", ref isFriendOverride))
-                    {
-                        _configService.Current.overrideFriendColor = isFriendOverride;
-                        _configService.Save();
-                        _nameplateService.RequestRedraw();
-                    }
-
-                    if (ImGui.Checkbox("Override party color", ref isPartyOverride))
-                    {
-                        _configService.Current.overridePartyColor = isPartyOverride;
-                        _configService.Save();
-                        _nameplateService.RequestRedraw();
-                    }
-                }
-
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-                ImGui.TreePop();
-                nameplateTree.MarkContentEnd();
             }
+
+            ImGui.Separator();
+
+            ImGui.EndChild();
+            ImGui.EndGroup();
+
+            generalSelune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
         }
-
-        ImGui.Separator();
-
-        ImGui.EndChild();
-        ImGui.EndGroup();
-
-        generalSelune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
     }
 
     private void DrawGeneralNavigation()
@@ -3918,6 +4011,39 @@ public class SettingsUi : WindowMediatorSubscriberBase
             _serverConfigurationManager.Save();
         }
     }
+
+    private static string GetLightfinderPresetGlyph(int index)
+    {
+        return LightFinderPlateHandler.NormalizeIconGlyph(
+            SeIconCharExtensions.ToIconString(LightfinderIconPresets[index].Icon));
+    }
+
+    private void RefreshLightfinderIconState()
+    {
+        var normalized = LightFinderPlateHandler.NormalizeIconGlyph(_configService.Current.LightfinderLabelIconGlyph);
+        _lightfinderIconInput = LightFinderPlateHandler.ToIconEditorString(normalized);
+        _lightfinderIconInputInitialized = true;
+
+        _lightfinderIconPresetIndex = -1;
+        for (int i = 0; i < LightfinderIconPresets.Length; i++)
+        {
+            if (string.Equals(GetLightfinderPresetGlyph(i), normalized, StringComparison.Ordinal))
+            {
+                _lightfinderIconPresetIndex = i;
+                break;
+            }
+        }
+    }
+
+    private void ApplyLightfinderIcon(string normalizedGlyph, int presetIndex)
+    {
+        _configService.Current.LightfinderLabelIconGlyph = normalizedGlyph;
+        _configService.Save();
+        _lightfinderIconInput = LightFinderPlateHandler.ToIconEditorString(normalizedGlyph);
+        _lightfinderIconPresetIndex = presetIndex;
+        _lightfinderIconInputInitialized = true;
+    }
+
 
     private void DrawServerServiceConfiguration(ServerStorage selectedServer, ref bool useOauth)
     {
