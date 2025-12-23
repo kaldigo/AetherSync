@@ -800,22 +800,9 @@ public class TopTabMenu
         if (!_lightFinderService.IsBroadcasting)
             return "Syncshell Finder";
 
-        string? myHashedCid = null;
-        try
-        {
-            var cid = _dalamudUtilService.GetCID();
-            myHashedCid = cid.ToString().GetHash256();
-        }
-        catch (Exception)
-        {
-            // Couldnt get own CID, log and return default table
-        }
-
         var nearbyCount = _lightFinderScannerService
-            .GetActiveSyncshellBroadcasts()
-            .Where(b =>
-                !string.IsNullOrEmpty(b.GID) &&
-                !string.Equals(b.HashedCID, myHashedCid, StringComparison.Ordinal))
+            .GetActiveSyncshellBroadcasts(excludeLocal: true)
+            .Where(b => !string.IsNullOrEmpty(b.GID))
             .Select(b => b.GID!)
             .Distinct(StringComparer.Ordinal)
             .Count();

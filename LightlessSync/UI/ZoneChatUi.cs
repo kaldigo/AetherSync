@@ -17,6 +17,7 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
+using OtterGui.Text;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
@@ -211,12 +212,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        if (_titleBarStylePopCount > 0)
-        {
-            ImGui.PopStyleColor(_titleBarStylePopCount);
-            _titleBarStylePopCount = 0;
-        }
-
         var config = _chatConfigService.Current;
         var isFocused = ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows);
         var isHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows);
@@ -400,52 +395,57 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         else
         {
-            for (var i = 0; i < channel.Messages.Count; i++)
+            var itemHeight = ImGui.GetTextLineHeightWithSpacing();
+            using var clipper = ImUtf8.ListClipper(channel.Messages.Count, itemHeight);
+            while (clipper.Step())
             {
-                var message = channel.Messages[i];
-                ImGui.PushID(i);
-
-                if (message.IsSystem)
+                for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
                 {
-                    DrawSystemEntry(message);
-                    ImGui.PopID();
-                    continue;
-                }
+                    var message = channel.Messages[i];
+                    ImGui.PushID(i);
 
-                if (message.Payload is not { } payload)
-                {
-                    ImGui.PopID();
-                    continue;
-                }
-
-                var timestampText = string.Empty;
-                if (showTimestamps)
-                {
-                    timestampText = $"[{message.ReceivedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)}] ";
-                }
-                var color = message.FromSelf ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudWhite;
-
-                ImGui.PushStyleColor(ImGuiCol.Text, color);
-                ImGui.TextWrapped($"{timestampText}{message.DisplayName}: {payload.Message}");
-                ImGui.PopStyleColor();
-
-                if (ImGui.BeginPopupContextItem($"chat_msg_ctx##{channel.Key}_{i}"))
-                {
-                    var contextLocalTimestamp = payload.SentAtUtc.ToLocalTime();
-                    var contextTimestampText = contextLocalTimestamp.ToString("yyyy-MM-dd HH:mm:ss 'UTC'z", CultureInfo.InvariantCulture);
-                    ImGui.TextDisabled(contextTimestampText);
-                    ImGui.Separator();
-
-                    var actionIndex = 0;
-                    foreach (var action in GetContextMenuActions(channel, message))
+                    if (message.IsSystem)
                     {
-                        DrawContextMenuAction(action, actionIndex++);
+                        DrawSystemEntry(message);
+                        ImGui.PopID();
+                        continue;
                     }
 
-                    ImGui.EndPopup();
-                }
+                    if (message.Payload is not { } payload)
+                    {
+                        ImGui.PopID();
+                        continue;
+                    }
 
-                ImGui.PopID();
+                    var timestampText = string.Empty;
+                    if (showTimestamps)
+                    {
+                        timestampText = $"[{message.ReceivedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)}] ";
+                    }
+                    var color = message.FromSelf ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudWhite;
+
+                    ImGui.PushStyleColor(ImGuiCol.Text, color);
+                    ImGui.TextWrapped($"{timestampText}{message.DisplayName}: {payload.Message}");
+                    ImGui.PopStyleColor();
+
+                    if (ImGui.BeginPopupContextItem($"chat_msg_ctx##{channel.Key}_{i}"))
+                    {
+                        var contextLocalTimestamp = payload.SentAtUtc.ToLocalTime();
+                        var contextTimestampText = contextLocalTimestamp.ToString("yyyy-MM-dd HH:mm:ss 'UTC'z", CultureInfo.InvariantCulture);
+                        ImGui.TextDisabled(contextTimestampText);
+                        ImGui.Separator();
+
+                        var actionIndex = 0;
+                        foreach (var action in GetContextMenuActions(channel, message))
+                        {
+                            DrawContextMenuAction(action, actionIndex++);
+                        }
+
+                        ImGui.EndPopup();
+                    }
+
+                    ImGui.PopID();
+                }
             }
         }
 
@@ -832,6 +832,11 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         {
             ImGui.PopStyleVar(1);
             _pushedStyle = false;
+        }
+        if (_titleBarStylePopCount > 0)
+        {
+            ImGui.PopStyleColor(_titleBarStylePopCount);
+            _titleBarStylePopCount = 0;
         }
         base.PostDraw();
     }
