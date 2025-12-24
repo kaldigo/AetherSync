@@ -222,7 +222,9 @@ public class AnimatedHeader
 
                     if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(button.Tooltip))
                     {
+                        ImGui.PushFont(UiBuilder.DefaultFont);
                         ImGui.SetTooltip(button.Tooltip);
+                        ImGui.PopFont();
                     }
 
                     currentX -= buttonSize.X + spacing;

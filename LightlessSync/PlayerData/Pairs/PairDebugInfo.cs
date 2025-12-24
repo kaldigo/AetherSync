@@ -16,7 +16,12 @@ public sealed record PairDebugInfo(
     bool IsApplying,
     bool IsDownloading,
     int PendingDownloadCount,
-    int ForbiddenDownloadCount)
+    int ForbiddenDownloadCount,
+    bool PendingModReapply,
+    bool ModApplyDeferred,
+    int MissingCriticalMods,
+    int MissingNonCriticalMods,
+    int MissingForbiddenMods)
 {
     public static PairDebugInfo Empty { get; } = new(
         false,
@@ -33,6 +38,11 @@ public sealed record PairDebugInfo(
         Array.Empty<string>(),
         false,
         false,
+        0,
+        0,
+        false,
+        false,
+        0,
         0,
         0);
 }

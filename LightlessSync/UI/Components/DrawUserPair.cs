@@ -133,6 +133,26 @@ public class DrawUserPair
             UiSharedService.AttachToolTip("This reapplies the last received character data to this character");
         }
 
+        var isPaused = _pair.UserPair!.OwnPermissions.IsPaused();
+        if (!isPaused)
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Pause, "Toggle Pause State", _menuWidth, true))
+            {
+                _ = _apiController.PauseAsync(_pair.UserData);
+                ImGui.CloseCurrentPopup();
+            }
+            UiSharedService.AttachToolTip("Pauses syncing with this user.");
+        }
+        else
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Play, "Toggle Unpause State", _menuWidth, true))
+            {
+                _ = _apiController.UnpauseAsync(_pair.UserData);
+                ImGui.CloseCurrentPopup();
+            }
+            UiSharedService.AttachToolTip("Resumes syncing with this user.");
+        }
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Cycle pause state", _menuWidth, true))
         {
             _ = _apiController.CyclePauseAsync(_pair);
