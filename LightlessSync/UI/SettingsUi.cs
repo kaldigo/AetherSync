@@ -2368,6 +2368,43 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                 UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
+                ImGui.TextUnformatted("Nameplate Label Rendering");
+                var labelRenderer = _configService.Current.LightfinderLabelRenderer;
+                var labelRendererLabel = labelRenderer switch
+                {
+                    LightfinderLabelRenderer.SignatureHook => "Native nameplate (sig hook)",
+                    _ => "ImGui Overlay",
+                };
+
+                if (ImGui.BeginCombo("Render mode", labelRendererLabel))
+                {
+                    foreach (var option in Enum.GetValues<LightfinderLabelRenderer>())
+                    {
+                        var optionLabel = option switch
+                        {
+                            LightfinderLabelRenderer.SignatureHook => "Native Nameplate (sig hook)",
+                            _ => "ImGui Overlay",
+                        };
+
+                        var selected = option == labelRenderer;
+                        if (ImGui.Selectable(optionLabel, selected))
+                        {
+                            _configService.Current.LightfinderLabelRenderer = option;
+                            _configService.Save();
+                            _nameplateService.RequestRedraw();
+                        }
+
+                        if (selected)
+                            ImGui.SetItemDefaultFocus();
+                    }
+
+                    ImGui.EndCombo();
+                }
+
+                _uiShared.DrawHelpText("Choose how Lightfinder labels render: the default ImGui overlay or native nameplate nodes via signature hook.");
+
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
+
                 ImGui.TextUnformatted("Alignment");
                 ImGui.BeginDisabled(autoAlign);
                 if (ImGui.SliderInt("Label Offset X", ref offsetX, -200, 200))
