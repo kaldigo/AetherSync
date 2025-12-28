@@ -368,8 +368,8 @@ public sealed class DtrEntry : IDisposable, IHostedService
         {
             try
             {
-                var cid = await _dalamudUtilService.GetCIDAsync().ConfigureAwait(false);
-                var hashedCid = cid.ToString().GetHash256();
+                var cid = _dalamudUtilService.GetCID();
+				var hashedCid = cid.ToString().GetHash256();
                 lock (_localHashedCidLock)
                 {
                     _localHashedCid = hashedCid;
