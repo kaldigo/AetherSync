@@ -968,20 +968,25 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>> source)
     {
         var clone = new Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>>(source.Count);
+
         foreach (var (objectKind, entries) in source)
         {
             var entryClone = new Dictionary<string, CharacterAnalyzer.FileDataEntry>(entries.Count, entries.Comparer);
+
             foreach (var (hash, entry) in entries)
             {
                 entryClone[hash] = new CharacterAnalyzer.FileDataEntry(
-                    hash,
-                    entry.FileType,
-                    entry.GamePaths.ToList(),
-                    entry.FilePaths.ToList(),
-                    entry.OriginalSize,
-                    entry.CompressedSize,
-                    entry.Triangles);
+                    hash: hash,
+                    fileType: entry.FileType,
+                    gamePaths: entry.GamePaths?.ToList() ?? [],
+                    filePaths: entry.FilePaths?.ToList() ?? [],
+                    originalSize: entry.OriginalSize,
+                    compressedSize: entry.CompressedSize,
+                    triangles: entry.Triangles,
+                    cacheEntries: entry.CacheEntries
+                );
             }
+
             clone[objectKind] = entryClone;
         }
 
