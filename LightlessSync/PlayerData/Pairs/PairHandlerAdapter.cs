@@ -1583,7 +1583,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             {
                 Logger.LogDebug("[BASE-{appBase}] Cancelling current data application (Id: {id}) for player ({handler})", applicationBase, _applicationId, PlayerName);
 
-                var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(downloadToken, timeoutCts.Token);
 
                 try
