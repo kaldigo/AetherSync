@@ -5,6 +5,7 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Utility;
+using Lifestream.Enums;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Comparer;
 using LightlessSync.API.Data.Enum;
@@ -14,6 +15,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
@@ -23,6 +25,7 @@ using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -40,6 +43,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -51,7 +55,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly CacheMonitor _cacheMonitor;
     private readonly LightlessConfigService _configService;
     private readonly UiThemeConfigService _themeConfigService;
-    private readonly ConcurrentDictionary<GameObjectHandler, Dictionary<string, FileDownloadStatus>> _currentDownloads = new();
+    private readonly ConcurrentDictionary<GameObjectHandler, IReadOnlyDictionary<string, FileDownloadStatus>> _currentDownloads = new();
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly HttpClient _httpClient;
     private readonly FileCacheManager _fileCacheManager;
@@ -63,12 +67,15 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly PairUiService _pairUiService;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
+    private readonly OptimizationSettingsPanel _optimizationSettingsPanel;
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly EventAggregator _eventAggregator;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly UiSharedService _uiShared;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
     private readonly NameplateService _nameplateService;
+    private readonly AnimatedHeader _animatedHeader = new();
+
     private (int, int, FileCacheEntity) _currentProgress;
     private bool _deleteAccountPopupModalShown = false;
     private bool _deleteFilesPopupModalShown = false;
@@ -105,8 +112,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
     };
     private readonly UiSharedService.TabOption<TransferSettingsTab>[] _transferTabOptions = new UiSharedService.TabOption<TransferSettingsTab>[2];
     private readonly List<UiSharedService.TabOption<ServerSettingsTab>> _serverTabOptions = new(4);
-    private readonly string[] _generalTreeNavOrder = new[]
-    {
+    private readonly string[] _generalTreeNavOrder =
+    [
         "Import & Export",
         "Popup & Auto Fill",
         "Behavior",
@@ -116,7 +123,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
         "Colors",
         "Server Info Bar",
         "Nameplate",
-    };
+        "Animation & Bones"
+    ];
     private static readonly HashSet<string> _generalNavSeparatorAfter = new(StringComparer.Ordinal)
     {
         "Popup & Auto Fill",
@@ -127,6 +135,12 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly Dictionary<string, double> _generalTreeHighlights = new(StringComparer.Ordinal);
     private const float GeneralTreeHighlightDuration = 1.5f;
     private readonly SeluneBrush _generalSeluneBrush = new();
+    private string? _performanceScrollTarget = null;
+    private string? _performanceOpenTreeTarget = null;
+    private const string PerformanceWarningsLabel = "Warnings";
+    private const string PerformanceAutoPauseLabel = "Auto Pause";
+    private const string PerformanceTextureOptimizationLabel = "Texture Optimization";
+    private const string PerformanceModelOptimizationLabel = "Model Optimization";
 
     private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets = new[]
     {
@@ -202,10 +216,14 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _httpClient = httpClient;
         _fileCompactor = fileCompactor;
         _uiShared = uiShared;
+        _optimizationSettingsPanel = new OptimizationSettingsPanel(_uiShared, _playerPerformanceConfigService, _pairUiService);
         _nameplateService = nameplateService;
         _actorObjectService = actorObjectService;
         _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
-
+        _animatedHeader.Height = 120f;
+        _animatedHeader.EnableBottomGradient = true;
+        _animatedHeader.GradientHeight = 250f;
+        _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
         WindowBuilder.For(this)
             .AllowPinning(true)
             .AllowClickthrough(false)
@@ -219,6 +237,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
             IsOpen = true;
             _selectGeneralTabOnNextDraw = true;
             FocusGeneralTree("Lightfinder");
+        });
+        Mediator.Subscribe<OpenPerformanceSettingsMessage>(this, msg =>
+        {
+            IsOpen = true;
+            FocusPerformanceSection(msg.Section);
         });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
@@ -241,6 +264,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
     public override void OnClose()
     {
+        _animatedHeader.ClearParticles();
         _uiShared.EditTrackerPosition = false;
         _uidToAddForIgnore = string.Empty;
         _secretKeysConversionCts = _secretKeysConversionCts.CancelRecreate();
@@ -255,8 +279,8 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        _animatedHeader.Draw(ImGui.GetContentRegionAvail().X, (_, _) => { });
         _ = _uiShared.DrawOtherPluginState();
-
         DrawSettingsContent();
     }
     private static Vector3 PackedColorToVector3(uint color)
@@ -503,74 +527,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 entry.Float = null;
                 entry.Vector2 = null;
             });
-        }
-    }
-
-    private void DrawTextureDownscaleCounters()
-    {
-        HashSet<Pair> trackedPairs = new();
-
-        var snapshot = _pairUiService.GetSnapshot();
-
-        foreach (var pair in snapshot.DirectPairs)
-        {
-            trackedPairs.Add(pair);
-        }
-
-        foreach (var group in snapshot.GroupPairs.Values)
-        {
-            foreach (var pair in group)
-            {
-                trackedPairs.Add(pair);
-            }
-        }
-
-        long totalOriginalBytes = 0;
-        long totalEffectiveBytes = 0;
-        var hasData = false;
-
-        foreach (var pair in trackedPairs)
-        {
-            if (!pair.IsVisible)
-                continue;
-
-            var original = pair.LastAppliedApproximateVRAMBytes;
-            var effective = pair.LastAppliedApproximateEffectiveVRAMBytes;
-
-            if (original >= 0)
-            {
-                hasData = true;
-                totalOriginalBytes += original;
-            }
-
-            if (effective >= 0)
-            {
-                hasData = true;
-                totalEffectiveBytes += effective;
-            }
-        }
-
-        if (!hasData)
-        {
-            ImGui.TextDisabled("VRAM usage has not been calculated yet.");
-            return;
-        }
-
-        var savedBytes = Math.Max(0L, totalOriginalBytes - totalEffectiveBytes);
-        var originalText = UiSharedService.ByteToString(totalOriginalBytes, addSuffix: true);
-        var effectiveText = UiSharedService.ByteToString(totalEffectiveBytes, addSuffix: true);
-        var savedText = UiSharedService.ByteToString(savedBytes, addSuffix: true);
-
-        ImGui.TextUnformatted($"Total VRAM usage (original): {originalText}");
-        ImGui.TextUnformatted($"Total VRAM usage (effective): {effectiveText}");
-
-        if (savedBytes > 0)
-        {
-            UiSharedService.ColorText($"VRAM saved by downscaling: {savedText}", UIColors.Get("LightlessGreen"));
-        }
-        else
-        {
-            ImGui.TextUnformatted($"VRAM saved by downscaling: {savedText}");
         }
     }
 
@@ -863,10 +819,11 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         _uiShared.DrawHelpText(
             $"The download window will show the current progress of outstanding downloads.{Environment.NewLine}{Environment.NewLine}" +
-            $"What do W/Q/P/D stand for?{Environment.NewLine}W = Waiting for Slot (see Maximum Parallel Downloads){Environment.NewLine}" +
+            $"What do W/Q/P/D/C stand for?{Environment.NewLine}W = Waiting for Slot (see Maximum Parallel Downloads){Environment.NewLine}" +
             $"Q = Queued on Server, waiting for queue ready signal{Environment.NewLine}" +
             $"P = Processing download (aka downloading){Environment.NewLine}" +
-            $"D = Decompressing download");
+            $"D = Decompressing download{Environment.NewLine}" +
+            $"C = Completed download");
         if (!_configService.Current.ShowTransferWindow) ImGui.BeginDisabled();
         ImGui.Indent();
 
@@ -1141,7 +1098,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
     private async Task<List<string>?> RunSpeedTest(List<string> servers, CancellationToken token)
     {
-        List<string> speedTestResults = new();
+        List<string> speedTestResults = [];
         foreach (var server in servers)
         {
             HttpResponseMessage? result = null;
@@ -1243,7 +1200,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             ImGui.TreePop();
         }
-#endif
         if (_uiShared.IconTextButton(FontAwesomeIcon.Copy, "[DEBUG] Copy Last created Character Data to clipboard"))
         {
             if (LastCreatedCharacterData != null)
@@ -1258,6 +1214,39 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
 
         UiSharedService.AttachToolTip("Use this when reporting mods being rejected from the server.");
+
+        if (_uiShared.IconTextButton(FontAwesomeIcon.Home, "Teleport to Limsa [LIFESTREAM TEST]") && _ipcManager.Lifestream.APIAvailable)
+        {
+            _ipcManager.Lifestream.ExecuteLifestreamCommand("limsa");
+        }
+
+        if (_uiShared.IconTextButton(FontAwesomeIcon.Home, "Teleport to JoyHouse [LIFESTREAM TEST]") && _ipcManager.Lifestream.APIAvailable)
+        {
+            var twintania = _dalamudUtilService.WorldData.Value
+               .FirstOrDefault(kvp => kvp.Value.Equals("Twintania", StringComparison.OrdinalIgnoreCase));
+
+            int ward = 29;
+            int plot = 7;
+
+            AddressBookEntryTuple addressEntry = (
+                Name: "",
+                World: (int)twintania.Key,
+                City: (int)ResidentialAetheryteKind.Kugane,
+                Ward: ward,
+                PropertyType: 0,
+                Plot: plot,
+                Apartment: 1,
+                ApartmentSubdivision: false,
+                AliasEnabled: false,
+                Alias: ""
+            );
+
+            _logger.LogInformation("going to: {address}", addressEntry);
+
+            _ipcManager.Lifestream.GoToHousingAddress(addressEntry);
+        }
+#endif
+
 
         _uiShared.DrawCombo("Log Level", Enum.GetValues<LogLevel>(), (l) => l.ToString(), (l) =>
         {
@@ -1462,6 +1451,24 @@ public class SettingsUi : WindowMediatorSubscriberBase
         ImGui.SameLine();
         ImGui.TextColored(statusColor, $"[{(pair.IsVisible ? "Visible" : pair.IsOnline ? "Online" : "Offline")}]");
 
+        if (_uiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Pair Diagnostics##pairDebugCopy"))
+        {
+            ImGui.SetClipboardText(BuildPairDiagnosticsClipboard(pair, snapshot));
+        }
+
+        UiSharedService.AttachToolTip("Copies the current pair diagnostics to the clipboard.");
+
+        ImGui.SameLine();
+        if (_uiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Last Data JSON##pairDebugCopyLastData"))
+        {
+            var lastDataForClipboard = pair.LastReceivedCharacterData;
+            ImGui.SetClipboardText(lastDataForClipboard is null
+                ? "ERROR: No character data has been received for this pair."
+                : JsonSerializer.Serialize(lastDataForClipboard, DebugJsonOptions));
+        }
+
+        UiSharedService.AttachToolTip("Copies the last received character data JSON to the clipboard.");
+
         if (ImGui.BeginTable("##pairDebugProperties", 2, ImGuiTableFlags.SizingStretchProp))
         {
             DrawPairPropertyRow("UID", pair.UserData.UID);
@@ -1478,8 +1485,6 @@ public class SettingsUi : WindowMediatorSubscriberBase
             DrawPairPropertyRow("Has Handler", FormatBool(debugInfo.HasHandler));
             DrawPairPropertyRow("Handler Initialized", FormatBool(debugInfo.HandlerInitialized));
             DrawPairPropertyRow("Handler Visible", FormatBool(debugInfo.HandlerVisible));
-            DrawPairPropertyRow("Last Time person rendered in", FormatTimestamp(debugInfo.InvisibleSinceUtc));
-            DrawPairPropertyRow("Handler Timer Temp Collection removal", FormatCountdown(debugInfo.VisibilityEvictionRemainingSeconds));
             DrawPairPropertyRow("Handler Scheduled For Deletion", FormatBool(debugInfo.HandlerScheduledForDeletion));
 
             DrawPairPropertyRow("Note", pair.GetNote() ?? "(none)");
@@ -1494,6 +1499,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             DrawPairPropertyRow("Approx. VRAM", FormatBytes(pair.LastAppliedApproximateVRAMBytes));
             DrawPairPropertyRow("Effective VRAM", FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes));
             DrawPairPropertyRow("Last Triangles", pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture));
+            DrawPairPropertyRow("Effective Triangles", pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture));
             ImGui.EndTable();
         }
 
@@ -1590,6 +1596,139 @@ public class SettingsUi : WindowMediatorSubscriberBase
         DrawPairEventLog(pair);
     }
 
+    private string BuildPairDiagnosticsClipboard(Pair pair, PairUiSnapshot snapshot)
+    {
+        var debugInfo = pair.GetDebugInfo();
+        StringBuilder sb = new();
+        sb.AppendLine("Lightless Pair Diagnostics");
+        sb.AppendLine($"Generated: {DateTime.Now.ToString("G", CultureInfo.CurrentCulture)}");
+        sb.AppendLine();
+
+        sb.AppendLine("Pair");
+        sb.AppendLine($"Alias/UID: {pair.UserData.AliasOrUID}");
+        sb.AppendLine($"UID: {pair.UserData.UID}");
+        sb.AppendLine($"Alias: {(string.IsNullOrEmpty(pair.UserData.Alias) ? "(none)" : pair.UserData.Alias)}");
+        sb.AppendLine($"Player Name: {pair.PlayerName ?? "(not cached)"}");
+        sb.AppendLine($"Handler Ident: {(string.IsNullOrEmpty(pair.Ident) ? "(not bound)" : pair.Ident)}");
+        sb.AppendLine($"Character Id: {FormatCharacterId(pair.PlayerCharacterId)}");
+        sb.AppendLine($"Direct Pair: {FormatBool(pair.IsDirectlyPaired)}");
+        sb.AppendLine($"Individual Status: {pair.IndividualPairStatus}");
+        sb.AppendLine($"Any Connection: {FormatBool(pair.HasAnyConnection())}");
+        sb.AppendLine($"Paused: {FormatBool(pair.IsPaused)}");
+        sb.AppendLine($"Visible: {FormatBool(pair.IsVisible)}");
+        sb.AppendLine($"Online: {FormatBool(pair.IsOnline)}");
+        sb.AppendLine($"Has Handler: {FormatBool(debugInfo.HasHandler)}");
+        sb.AppendLine($"Handler Initialized: {FormatBool(debugInfo.HandlerInitialized)}");
+        sb.AppendLine($"Handler Visible: {FormatBool(debugInfo.HandlerVisible)}");
+        sb.AppendLine($"Handler Scheduled For Deletion: {FormatBool(debugInfo.HandlerScheduledForDeletion)}");
+        sb.AppendLine($"Note: {pair.GetNote() ?? "(none)"}");
+
+        sb.AppendLine();
+        sb.AppendLine("Applied Data");
+        sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
+        sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");
+        sb.AppendLine($"Effective VRAM: {FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes)}");
+        sb.AppendLine($"Last Triangles: {(pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture))}");
+        sb.AppendLine($"Effective Triangles: {(pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture))}");
+
+        sb.AppendLine();
+        sb.AppendLine("Last Received Character Data");
+        var lastData = pair.LastReceivedCharacterData;
+        if (lastData is null)
+        {
+            sb.AppendLine("None");
+        }
+        else
+        {
+            var fileReplacementCount = lastData.FileReplacements.Values.Sum(list => list?.Count ?? 0);
+            var totalGamePaths = lastData.FileReplacements.Values.Sum(list => list?.Sum(replacement => replacement.GamePaths.Length) ?? 0);
+            sb.AppendLine($"File replacements: {fileReplacementCount} entries across {totalGamePaths} game paths.");
+            sb.AppendLine($"Customize+: {lastData.CustomizePlusData.Count}, Glamourer entries: {lastData.GlamourerData.Count}");
+            sb.AppendLine($"Manipulation length: {lastData.ManipulationData.Length}, Heels set: {FormatBool(!string.IsNullOrEmpty(lastData.HeelsData))}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Application Timeline");
+        sb.AppendLine($"Last Data Received: {FormatTimestamp(debugInfo.LastDataReceivedAt)}");
+        sb.AppendLine($"Last Apply Attempt: {FormatTimestamp(debugInfo.LastApplyAttemptAt)}");
+        sb.AppendLine($"Last Successful Apply: {FormatTimestamp(debugInfo.LastSuccessfulApplyAt)}");
+
+        if (!string.IsNullOrEmpty(debugInfo.LastFailureReason))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"Last failure: {debugInfo.LastFailureReason}");
+            if (debugInfo.BlockingConditions.Count > 0)
+            {
+                sb.AppendLine("Blocking conditions:");
+                foreach (var condition in debugInfo.BlockingConditions)
+                {
+                    sb.AppendLine($"- {condition}");
+                }
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Application & Download State");
+        sb.AppendLine($"Applying Data: {FormatBool(debugInfo.IsApplying)}");
+        sb.AppendLine($"Downloading: {FormatBool(debugInfo.IsDownloading)}");
+        sb.AppendLine($"Pending Downloads: {debugInfo.PendingDownloadCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Forbidden Downloads: {debugInfo.ForbiddenDownloadCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Pending Mod Reapply: {FormatBool(debugInfo.PendingModReapply)}");
+        sb.AppendLine($"Mod Apply Deferred: {FormatBool(debugInfo.ModApplyDeferred)}");
+        sb.AppendLine($"Missing Critical Mods: {debugInfo.MissingCriticalMods.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Non-Critical Mods: {debugInfo.MissingNonCriticalMods.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Forbidden Mods: {debugInfo.MissingForbiddenMods.ToString(CultureInfo.InvariantCulture)}");
+
+        sb.AppendLine();
+        sb.AppendLine("Syncshell Memberships");
+        if (snapshot.PairsWithGroups.TryGetValue(pair, out var groups) && groups.Count > 0)
+        {
+            foreach (var group in groups.OrderBy(g => g.Group.AliasOrGID, StringComparer.OrdinalIgnoreCase))
+            {
+                var flags = group.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var info) ? info : GroupPairUserInfo.None;
+                var flagLabel = flags switch
+                {
+                    GroupPairUserInfo.None => string.Empty,
+                    _ => $" ({string.Join(", ", GetGroupInfoFlags(flags))})"
+                };
+                sb.AppendLine($"{group.Group.AliasOrGID} [{group.Group.GID}]{flagLabel}");
+            }
+        }
+        else
+        {
+            sb.AppendLine("Not a member of any syncshells.");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Pair DTO Snapshot");
+        if (pair.UserPair is null)
+        {
+            sb.AppendLine("(unavailable)");
+        }
+        else
+        {
+            sb.AppendLine(JsonSerializer.Serialize(pair.UserPair, DebugJsonOptions));
+        }
+
+        var relevantEvents = GetRelevantPairEvents(pair, 40);
+        sb.AppendLine();
+        sb.AppendLine("Recent Events");
+        if (relevantEvents.Count == 0)
+        {
+            sb.AppendLine("No recent events were logged for this pair.");
+        }
+        else
+        {
+            foreach (var ev in relevantEvents)
+            {
+                var timestamp = ev.EventTime.ToString("T", CultureInfo.CurrentCulture);
+                sb.AppendLine($"{timestamp} [{ev.EventSource}] {ev.EventSeverity}: {ev.Message}");
+            }
+        }
+
+        return sb.ToString();
+    }
+
     private static IEnumerable<string> GetGroupInfoFlags(GroupPairUserInfo info)
     {
         if (info.HasFlag(GroupPairUserInfo.IsModerator))
@@ -1603,23 +1742,28 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawPairEventLog(Pair pair)
+    private List<Event> GetRelevantPairEvents(Pair pair, int maxEvents)
     {
-        ImGui.TextUnformatted("Recent Events");
         var events = _eventAggregator.EventList.Value;
         var alias = pair.UserData.Alias;
         var aliasOrUid = pair.UserData.AliasOrUID;
         var rawUid = pair.UserData.UID;
         var playerName = pair.PlayerName;
 
-        var relevantEvents = events.Where(e =>
+        return events.Where(e =>
                 EventMatchesIdentifier(e, rawUid)
                 || EventMatchesIdentifier(e, aliasOrUid)
                 || EventMatchesIdentifier(e, alias)
                 || (!string.IsNullOrEmpty(playerName) && string.Equals(e.Character, playerName, StringComparison.OrdinalIgnoreCase)))
             .OrderByDescending(e => e.EventTime)
-            .Take(40)
+            .Take(maxEvents)
             .ToList();
+    }
+
+    private void DrawPairEventLog(Pair pair)
+    {
+        ImGui.TextUnformatted("Recent Events");
+        var relevantEvents = GetRelevantPairEvents(pair, 40);
 
         if (relevantEvents.Count == 0)
         {
@@ -1925,14 +2069,25 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 using (ImRaii.PushIndent(20f))
                 {
-                    if (_validationTask.IsCompleted)
+                    if (_validationTask.IsCompletedSuccessfully)
                     {
                         UiSharedService.TextWrapped(
                             $"The storage validation has completed and removed {_validationTask.Result.Count} invalid files from storage.");
                     }
+                    else if (_validationTask.IsCanceled)
+                    {
+                        UiSharedService.ColorTextWrapped(
+                            "Storage validation was cancelled.",
+                            UIColors.Get("LightlessYellow"));
+                    }
+                    else if (_validationTask.IsFaulted)
+                    {
+                        UiSharedService.ColorTextWrapped(
+                            "Storage validation failed with an error.",
+                            UIColors.Get("DimRed"));
+                    }
                     else
                     {
-
                         UiSharedService.TextWrapped(
                             $"Storage validation is running: {_currentProgress.Item1}/{_currentProgress.Item2}");
                         if (_currentProgress.Item3 != null)
@@ -2089,7 +2244,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         ImGui.Separator();
         var openPopupOnAddition = _configService.Current.OpenPopupOnAdd;
-
+        
         using (var popupTree = BeginGeneralTree("Popup & Auto Fill", UIColors.Get("LightlessPurple")))
         {
             if (popupTree.Visible)
@@ -2146,11 +2301,38 @@ public class SettingsUi : WindowMediatorSubscriberBase
         var groupInVisible = _configService.Current.ShowSyncshellUsersInVisible;
         var syncshellOfflineSeparate = _configService.Current.ShowSyncshellOfflineUsersSeparately;
         var greenVisiblePair = _configService.Current.ShowVisiblePairsGreenEye;
+        var enableParticleEffects = _configService.Current.EnableParticleEffects;
+        var showUiWhenUiHidden = _configService.Current.ShowUiWhenUiHidden;
+        var showUiInGpose = _configService.Current.ShowUiInGpose;
 
         using (var behaviorTree = BeginGeneralTree("Behavior", UIColors.Get("LightlessPurple")))
         {
             if (behaviorTree.Visible)
             {
+                if (ImGui.Checkbox("Show Lightless windows when game UI is hidden", ref showUiWhenUiHidden))
+                {
+                    _configService.Current.ShowUiWhenUiHidden = showUiWhenUiHidden;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText("When disabled, Lightless windows (except chat) are hidden when the game UI is hidden.");
+
+                if (ImGui.Checkbox("Show Lightless windows in group pose", ref showUiInGpose))
+                {
+                    _configService.Current.ShowUiInGpose = showUiInGpose;
+                    _configService.Save();
+                }
+
+                _uiShared.DrawHelpText("When disabled, Lightless windows (except chat) are hidden while in group pose.");
+
+                if (ImGui.Checkbox("Enable Particle Effects", ref enableParticleEffects))
+                {
+                    _configService.Current.EnableParticleEffects = enableParticleEffects; 
+                    _configService.Save();
+                }
+                
+                _uiShared.DrawHelpText("This will enable particle effects in the UI.");
+                
                 if (ImGui.Checkbox("Enable Game Right Click Menu Entries", ref enableRightClickMenu))
                 {
                     _configService.Current.EnableRightClickMenus = enableRightClickMenu;
@@ -2859,16 +3041,21 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                     var colorNames = new[]
                     {
-                    ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
-                    ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
-                    ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
-                    ("LightlessBlue", "Secondary Blue", "Secondary title colors, visable pairs"),
-                    ("LightlessGreen", "Success Green", "Join buttons and success messages"),
-                    ("LightlessYellow", "Warning Yellow", "Warning colors"),
-                    ("LightlessOrange", "Performance Orange", "Performance notifications and warnings"),
-                    ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
-                    ("DimRed", "Error Red", "Error and offline colors")
-                };
+                        ("LightlessPurple", "Primary Purple", "Section titles and dividers"),
+                        ("LightlessPurpleActive", "Primary Purple (Active)", "Active tabs and hover highlights"),
+                        ("LightlessPurpleDefault", "Primary Purple (Inactive)", "Inactive tabs and default dividers"),
+                        ("LightlessBlue", "Secondary Blue", "Secondary title colors, visable pairs"),
+                        ("LightlessGreen", "Success Green", "Join buttons and success messages"),
+                        ("LightlessYellow", "Warning Yellow", "Warning colors"),
+                        ("LightlessOrange", "Performance Orange", "Performance notifications and warnings"),
+                        ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
+                        ("DimRed", "Error Red", "Error and offline colors"),    
+                        ("HeaderGradientTop", "Header Gradient (Top)", "Top color of the animated header background"),
+                        ("HeaderGradientBottom", "Header Gradient (Bottom)", "Bottom color of the animated header background"),
+                        ("HeaderStaticStar", "Header Stars", "Tint color for the static background stars in the header"),
+                        ("HeaderShootingStar", "Header Shooting Star", "Tint color for the shooting star effect"),
+                    };
+
                     if (ImGui.BeginTable("##ColorTable", 3,
                             ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
                     {
@@ -3074,10 +3261,102 @@ public class SettingsUi : WindowMediatorSubscriberBase
             }
 
             ImGui.Separator();
+            ImGui.Dummy(new Vector2(10));
+            _uiShared.BigText("Animation");
+
+            using (var animationTree = BeginGeneralTree("Animation & Bones", UIColors.Get("LightlessPurple")))
+            {
+                if (animationTree.Visible)
+                {
+                    ImGui.TextUnformatted("Animation Options");
+
+                    var modes = new[]
+                    {
+                        AnimationValidationMode.Unsafe,
+                        AnimationValidationMode.Safe,
+                        AnimationValidationMode.Safest,
+                    };
+
+                    var labels = new[]
+                    {
+                        "Unsafe (Off)",
+                        "Safe (Race Check)",
+                        "Safest (Race + Bones Check)",
+                    };
+
+                    var tooltips = new[]
+                    {
+                        "No validation. Fastest, but may allow incompatible animations.",
+                        "Validates skeleton race + modded skeleton check. Will be safer to use but will block some animations",
+                        "Requires matching skeleton race + bone compatibility. Will block alot, not recommended.",
+                    };
+
+
+                    var currentMode = _configService.Current.AnimationValidationMode;
+                    int selectedIndex = Array.IndexOf(modes, currentMode);
+                    if (selectedIndex < 0) selectedIndex = 1;
+
+                    ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
+
+                    bool open = ImGui.BeginCombo("Animation validation", labels[selectedIndex]);
+
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(tooltips[selectedIndex]);
+
+                    if (open)
+                    {
+                        for (int i = 0; i < modes.Length; i++)
+                        {
+                            bool isSelected = (i == selectedIndex);
+
+                            if (ImGui.Selectable(labels[i], isSelected))
+                            {
+                                selectedIndex = i;
+                                _configService.Current.AnimationValidationMode = modes[i];
+                                _configService.Save();
+                            }
+
+                            if (ImGui.IsItemHovered())
+                                ImGui.SetTooltip(tooltips[i]);
+
+                            if (isSelected)
+                                ImGui.SetItemDefaultFocus();
+                        }
+
+                        ImGui.EndCombo();
+                    }
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+
+                    var cfg = _configService.Current;
+
+                    bool oneBased = cfg.AnimationAllowOneBasedShift;
+                    if (ImGui.Checkbox("Treat 1-based PAP indices as compatible", ref oneBased))
+                    {
+                        cfg.AnimationAllowOneBasedShift = oneBased;
+                        _configService.Save();
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Fixes off-by-one PAPs (one bone differance in bones and PAP). Can also increase crashing, toggle off if alot of crashing is happening");
+
+                    bool neighbor = cfg.AnimationAllowNeighborIndexTolerance;
+                    if (ImGui.Checkbox("Allow 1+- bone index tolerance", ref neighbor))
+                    {
+                        cfg.AnimationAllowNeighborIndexTolerance = neighbor;
+                        _configService.Save();
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Looser matching on bone matching. Can reduce false blocks happening but also reduces safety and more prone to crashing.");
+
+                    ImGui.TreePop();
+                    animationTree.MarkContentEnd();
+                }
+            }
 
             ImGui.EndChild();
             ImGui.EndGroup();
 
+            ImGui.Separator();
             generalSelune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
         }
     }
@@ -3152,6 +3431,43 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _generalTreeHighlights[label] = ImGui.GetTime();
     }
 
+    private void FocusPerformanceSection(PerformanceSettingsSection section)
+    {
+        _selectGeneralTabOnNextDraw = false;
+        _selectedMainTab = MainSettingsTab.Performance;
+        var label = section switch
+        {
+            PerformanceSettingsSection.TextureOptimization => PerformanceTextureOptimizationLabel,
+            PerformanceSettingsSection.ModelOptimization => PerformanceModelOptimizationLabel,
+            _ => PerformanceTextureOptimizationLabel,
+        };
+        _performanceOpenTreeTarget = label;
+        _performanceScrollTarget = label;
+    }
+
+    private bool BeginPerformanceTree(string label, Vector4 color)
+    {
+        var shouldForceOpen = string.Equals(_performanceOpenTreeTarget, label, StringComparison.Ordinal);
+        if (shouldForceOpen)
+        {
+            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+        }
+
+        var open = _uiShared.MediumTreeNode(label, color);
+        if (shouldForceOpen)
+        {
+            _performanceOpenTreeTarget = null;
+        }
+
+        if (open && string.Equals(_performanceScrollTarget, label, StringComparison.Ordinal))
+        {
+            ImGui.SetScrollHereY(0f);
+            _performanceScrollTarget = null;
+        }
+
+        return open;
+    }
+
     private float GetGeneralTreeHighlightAlpha(string label)
     {
         if (!_generalTreeHighlights.TryGetValue(label, out var startTime))
@@ -3167,6 +3483,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         return 1f - (elapsed / GeneralTreeHighlightDuration);
     }
 
+    [StructLayout(LayoutKind.Auto)]
     private struct GeneralTreeScope : IDisposable
     {
         private readonly bool _visible;
@@ -3240,7 +3557,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         bool showPerformanceIndicator = _playerPerformanceConfigService.Current.ShowPerformanceIndicator;
 
-        if (_uiShared.MediumTreeNode("Warnings", UIColors.Get("LightlessPurple")))
+        if (BeginPerformanceTree(PerformanceWarningsLabel, UIColors.Get("LightlessPurple")))
         {
             if (ImGui.Checkbox("Show performance indicator", ref showPerformanceIndicator))
             {
@@ -3336,7 +3653,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         bool autoPauseInCombat = _playerPerformanceConfigService.Current.PauseInCombat;
         bool autoPauseWhilePerforming = _playerPerformanceConfigService.Current.PauseWhilePerforming;
 
-        if (_uiShared.MediumTreeNode("Auto Pause", UIColors.Get("LightlessPurple")))
+        if (BeginPerformanceTree(PerformanceAutoPauseLabel, UIColors.Get("LightlessPurple")))
         {
             if (ImGui.Checkbox("Auto pause sync while combat", ref autoPauseInCombat))
             {
@@ -3433,99 +3750,12 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         ImGui.Separator();
 
-        if (_uiShared.MediumTreeNode("Texture Optimization", UIColors.Get("LightlessYellow")))
-        {
-            _uiShared.MediumText("Warning", UIColors.Get("DimRed"));
-            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
-                new SeStringUtils.RichTextEntry("Texture compression and downscaling is potentially a "),
-                new SeStringUtils.RichTextEntry("destructive", UIColors.Get("DimRed"), true),
-                new SeStringUtils.RichTextEntry(" process and may cause broken or incorrect character appearances."));
-
-            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
-                new SeStringUtils.RichTextEntry("This feature is encouraged to help "),
-                new SeStringUtils.RichTextEntry("lower-end systems with limited VRAM", UIColors.Get("LightlessYellow"), true),
-                new SeStringUtils.RichTextEntry(" and for use in "),
-                new SeStringUtils.RichTextEntry("performance-critical scenarios", UIColors.Get("LightlessYellow"), true),
-                new SeStringUtils.RichTextEntry("."));
-
-            _uiShared.DrawNoteLine("! ", UIColors.Get("DimRed"),
-                new SeStringUtils.RichTextEntry("Runtime downscaling "),
-                new SeStringUtils.RichTextEntry("MAY", UIColors.Get("DimRed"), true),
-                new SeStringUtils.RichTextEntry(" cause higher load on the system when processing downloads."));
-
-            _uiShared.DrawNoteLine("!!! ", UIColors.Get("DimRed"),
-                new SeStringUtils.RichTextEntry("When enabled, we cannot provide support for appearance issues caused by this setting!", UIColors.Get("DimRed"), true));
-
-            var textureConfig = _playerPerformanceConfigService.Current;
-            var trimNonIndex = textureConfig.EnableNonIndexTextureMipTrim;
-            if (ImGui.Checkbox("Trim mip levels for textures", ref trimNonIndex))
-            {
-                textureConfig.EnableNonIndexTextureMipTrim = trimNonIndex;
-                _playerPerformanceConfigService.Save();
-            }
-            _uiShared.DrawHelpText("When enabled, Lightless will remove high-resolution mip levels from textures (not index) that exceed the size limit and are not compressed with any kind compression.");
-
-            var downscaleIndex = textureConfig.EnableIndexTextureDownscale;
-            if (ImGui.Checkbox("Downscale index textures above limit", ref downscaleIndex))
-            {
-                textureConfig.EnableIndexTextureDownscale = downscaleIndex;
-                _playerPerformanceConfigService.Save();
-            }
-            _uiShared.DrawHelpText("Controls whether Lightless reduces index textures that exceed the size limit.");
-
-            var dimensionOptions = new[] { 512, 1024, 2048, 4096 };
-            var optionLabels = dimensionOptions.Select(static value => value.ToString()).ToArray();
-            var currentDimension = textureConfig.TextureDownscaleMaxDimension;
-            var selectedIndex = Array.IndexOf(dimensionOptions, currentDimension);
-            if (selectedIndex < 0)
-            {
-                selectedIndex = Array.IndexOf(dimensionOptions, 2048);
-            }
-
-            ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
-            if (ImGui.Combo("Maximum texture dimension", ref selectedIndex, optionLabels, optionLabels.Length))
-            {
-                textureConfig.TextureDownscaleMaxDimension = dimensionOptions[selectedIndex];
-                _playerPerformanceConfigService.Save();
-            }
-            _uiShared.DrawHelpText($"Textures above this size will be reduced until their largest dimension is at or below the limit. Block-compressed textures are skipped when \"Only downscale uncompressed\" is enabled.{UiSharedService.TooltipSeparator}Default: 2048");
-
-            var keepOriginalTextures = textureConfig.KeepOriginalTextureFiles;
-            if (ImGui.Checkbox("Keep original texture files", ref keepOriginalTextures))
-            {
-                textureConfig.KeepOriginalTextureFiles = keepOriginalTextures;
-                _playerPerformanceConfigService.Save();
-            }
-            _uiShared.DrawHelpText("When disabled, Lightless removes the original texture after a downscaled copy is created.");
-            ImGui.SameLine();
-            _uiShared.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), new SeStringUtils.RichTextEntry("If disabled, saved + effective VRAM usage information will not work.", UIColors.Get("LightlessYellow")));
-
-            if (!textureConfig.EnableNonIndexTextureMipTrim && !textureConfig.EnableIndexTextureDownscale)
-            {
-                UiSharedService.ColorTextWrapped("Both trimming and downscale are disabled. Lightless will keep original textures regardless of size.", UIColors.Get("DimRed"));
-            }
-
-            ImGui.Dummy(new Vector2(5));
-
-            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 3f);
-            var onlyUncompressed = textureConfig.OnlyDownscaleUncompressedTextures;
-            if (ImGui.Checkbox("Only downscale uncompressed textures", ref onlyUncompressed))
-            {
-                textureConfig.OnlyDownscaleUncompressedTextures = onlyUncompressed;
-                _playerPerformanceConfigService.Save();
-            }
-            _uiShared.DrawHelpText("If disabled, compressed textures will be targeted for downscaling too.");
-            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 3f);
-
-            ImGui.Dummy(new Vector2(5));
-
-            DrawTextureDownscaleCounters();
-
-            ImGui.Dummy(new Vector2(5));
-
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
-            ImGui.TreePop();
-        }
+        _optimizationSettingsPanel.DrawSettingsTrees(
+            PerformanceTextureOptimizationLabel,
+            UIColors.Get("LightlessYellow"),
+            PerformanceModelOptimizationLabel,
+            UIColors.Get("LightlessOrange"),
+            BeginPerformanceTree);
 
         ImGui.Separator();
         ImGui.Dummy(new Vector2(10));
@@ -4400,7 +4630,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             ImGui.TextColored(UIColors.Get("LightlessBlue"),
                 _apiController.OnlineUsers.ToString(CultureInfo.InvariantCulture));
             ImGui.SameLine();
-            ImGui.TextUnformatted("Users Online");
+            ImGui.TextUnformatted(Resources.Resources.Users_Online);
             ImGui.SameLine();
             ImGui.TextUnformatted(")");
         }

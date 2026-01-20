@@ -8,12 +8,16 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
+using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
+using Penumbra.Api.Enums;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
@@ -33,22 +37,31 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private const float TextureFilterSplitterWidth = 8f;
     private const float TextureDetailSplitterWidth = 12f;
     private const float TextureDetailSplitterCollapsedWidth = 18f;
+    private const float ModelBatchSplitterHeight = 8f;
     private const float SelectedFilePanelLogicalHeight = 90f;
+    private const float TextureHoverPreviewDelaySeconds = 1.75f;
+    private const float TextureHoverPreviewSize = 350f;
+    private const float MinModelDetailPaneWidth = 520f;
+    private const float MaxModelDetailPaneWidth = 860f;
     private static readonly Vector4 SelectedTextureRowTextColor = new(0f, 0f, 0f, 1f);
 
     private readonly CharacterAnalyzer _characterAnalyzer;
     private readonly Progress<TextureConversionProgress> _conversionProgress = new();
     private readonly IpcManager _ipcManager;
     private readonly UiSharedService _uiSharedService;
+    private readonly LightlessConfigService _configService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly TransientResourceManager _transientResourceManager;
     private readonly TransientConfigService _transientConfigService;
+    private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureCompressionService _textureCompressionService;
     private readonly TextureMetadataHelper _textureMetadataHelper;
+    private readonly TextureProcessingQueue _processingQueue;
 
     private readonly List<TextureRow> _textureRows = new();
     private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _selectedTextureKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _selectedModelKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TexturePreviewState> _texturePreviews = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TextureResolutionInfo?> _textureResolutionCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<ObjectKind, TextureWorkspaceTab> _textureWorkspaceTabs = new();
@@ -57,29 +70,37 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>>? _cachedAnalysis;
     private CancellationTokenSource _conversionCancellationTokenSource = new();
+    private CancellationTokenSource _modelDecimationCts = new();
     private CancellationTokenSource _transientRecordCts = new();
 
     private Task? _conversionTask;
+    private Task? _modelDecimationTask;
     private TextureConversionProgress? _lastConversionProgress;
 
     private float _textureFilterPaneWidth = 320f;
     private float _textureDetailPaneWidth = 360f;
     private float _textureDetailHeight = 360f;
     private float _texturePreviewSize = 360f;
+    private float _modelDetailPaneWidth = 720f;
+    private float _modelBatchPanelHeight = 0f;
 
     private string _conversionCurrentFileName = string.Empty;
     private string _selectedFileTypeTab = string.Empty;
     private string _selectedHash = string.Empty;
     private string _textureSearch = string.Empty;
+    private string _modelSearch = string.Empty;
     private string _textureSlotFilter = "All";
     private string _selectedTextureKey = string.Empty;
     private string _selectedStoredCharacter = string.Empty;
     private string _selectedJobEntry = string.Empty;
     private string _filterGamePath = string.Empty;
     private string _filterFilePath = string.Empty;
+    private string _textureHoverKey = string.Empty;
 
     private int _conversionCurrentFileProgress = 0;
     private int _conversionTotalJobs;
+    private int _modelDecimationCurrentProgress = 0;
+    private int _modelDecimationTotalJobs = 0;
 
     private bool _hasUpdate = false;
     private bool _modalOpen = false;
@@ -87,6 +108,17 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private bool _textureRowsDirty = true;
     private bool _textureDetailCollapsed = false;
     private bool _conversionFailed;
+    private bool _modelDecimationFailed;
+    private bool _showModelBatchAdvancedSettings;
+    private bool _dismissedModelBatchWarning;
+    private bool _modelBatchWarningNeverShowPending;
+    private bool _modelBatchWarningPendingInitialized;
+    private string _modelDecimationCurrentHash = string.Empty;
+    private double _textureHoverStartTime = 0;
+#if DEBUG
+    private bool _debugCompressionModalOpen = false;
+    private TextureConversionProgress? _debugConversionProgress;
+#endif
     private bool _showAlreadyAddedTransients = false;
     private bool _acknowledgeReview = false;
 
@@ -98,23 +130,29 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private TextureUsageCategory? _textureCategoryFilter = null;
     private TextureMapKind? _textureMapFilter = null;
     private TextureCompressionTarget? _textureTargetFilter = null;
+    private TextureFormatSortMode _textureFormatSortMode = TextureFormatSortMode.None;
 
     public DataAnalysisUi(ILogger<DataAnalysisUi> logger, LightlessMediator mediator,
         CharacterAnalyzer characterAnalyzer, IpcManager ipcManager,
         PerformanceCollectorService performanceCollectorService, UiSharedService uiSharedService,
+        LightlessConfigService configService,
         PlayerPerformanceConfigService playerPerformanceConfig, TransientResourceManager transientResourceManager,
-        TransientConfigService transientConfigService, TextureCompressionService textureCompressionService,
-        TextureMetadataHelper textureMetadataHelper)
+        TransientConfigService transientConfigService, ModelDecimationService modelDecimationService,
+        TextureCompressionService textureCompressionService, TextureMetadataHelper textureMetadataHelper,
+        TextureProcessingQueue processingQueue)
         : base(logger, mediator, "Lightless Character Data Analysis", performanceCollectorService)
     {
         _characterAnalyzer = characterAnalyzer;
         _ipcManager = ipcManager;
         _uiSharedService = uiSharedService;
+        _configService = configService;
         _playerPerformanceConfig = playerPerformanceConfig;
         _transientResourceManager = transientResourceManager;
         _transientConfigService = transientConfigService;
+        _modelDecimationService = modelDecimationService;
         _textureCompressionService = textureCompressionService;
         _textureMetadataHelper = textureMetadataHelper;
+        _processingQueue = processingQueue;
         Mediator.Subscribe<CharacterDataAnalyzedMessage>(this, (_) =>
         {
             _hasUpdate = true;
@@ -135,21 +173,30 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void HandleConversionModal()
     {
-        if (_conversionTask == null)
+        bool hasConversion = _conversionTask != null;
+#if DEBUG
+        bool showDebug = _debugCompressionModalOpen && !hasConversion;
+#else
+        const bool showDebug = false;
+#endif
+        if (!hasConversion && !showDebug)
         {
             return;
         }
 
-        if (_conversionTask.IsCompleted)
+        if (hasConversion && _conversionTask!.IsCompleted)
         {
             ResetConversionModalState();
-            return;
+            if (!showDebug)
+            {
+                return;
+            }
         }
 
         _showModal = true;
-        if (ImGui.BeginPopupModal("Texture Compression in Progress", ImGuiWindowFlags.AlwaysAutoResize))
+        if (ImGui.BeginPopupModal("Texture Compression in Progress", UiSharedService.PopupWindowFlags))
         {
-            DrawConversionModalContent();
+            DrawConversionModalContent(showDebug);
             ImGui.EndPopup();
         }
         else
@@ -164,31 +211,190 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawConversionModalContent()
+    private void DrawConversionModalContent(bool isDebugPreview)
     {
-        var progress = _lastConversionProgress;
+        var scale = ImGuiHelpers.GlobalScale;
+        TextureConversionProgress? progress;
+#if DEBUG
+        progress = isDebugPreview ? _debugConversionProgress : _lastConversionProgress;
+#else
+        progress = _lastConversionProgress;
+#endif
         var total = progress?.Total ?? Math.Max(_conversionTotalJobs, 1);
         var completed = progress != null
-            ? Math.Min(progress.Completed + 1, total)
-            : _conversionCurrentFileProgress;
-        var currentLabel = !string.IsNullOrEmpty(_conversionCurrentFileName)
-            ? _conversionCurrentFileName
-            : "Preparing...";
+            ? Math.Clamp(progress.Completed + 1, 0, total)
+            : Math.Clamp(_conversionCurrentFileProgress, 0, total);
+        var percent = total > 0 ? Math.Clamp(completed / (float)total, 0f, 1f) : 0f;
 
-        ImGui.TextUnformatted($"Compressing textures ({completed}/{total})");
-        UiSharedService.TextWrapped("Current file: " + currentLabel);
+        var job = progress?.CurrentJob;
+        var inputPath = job?.InputFile ?? string.Empty;
+        var targetLabel = job != null ? job.TargetType.ToString() : "Unknown";
+        var currentLabel = !string.IsNullOrEmpty(inputPath)
+            ? Path.GetFileName(inputPath)
+            : !string.IsNullOrEmpty(_conversionCurrentFileName) ? _conversionCurrentFileName : "Preparing...";
+        var mapKind = !string.IsNullOrEmpty(inputPath)
+            ? _textureMetadataHelper.DetermineMapKind(inputPath)
+            : TextureMapKind.Unknown;
 
-        if (_conversionFailed)
+        var accent = UIColors.Get("LightlessPurple");
+        var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.18f);
+        var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.4f);
+        var headerHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * 2.6f, 46f * scale);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * scale, 6f * scale)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(12f * scale, 2f * scale)))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(accentBg)))
+        using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(accentBorder)))
+        using (var header = ImRaii.Child("compressionHeader", new Vector2(-1f, headerHeight), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
         {
-            UiSharedService.ColorText("Conversion encountered errors. Please review the log for details.", ImGuiColors.DalamudRed);
+            if (header)
+            {
+                if (ImGui.BeginTable("compressionHeaderTable", 2,
+                    ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoHostExtendX))
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    DrawCompressionTitle(accent, scale);
+
+                    var statusText = isDebugPreview ? "Preview mode" : "Working...";
+                    var statusColor = isDebugPreview ? UIColors.Get("LightlessYellow") : ImGuiColors.DalamudGrey;
+                    UiSharedService.ColorText(statusText, statusColor);
+
+                    ImGui.TableNextColumn();
+                    var progressText = $"{completed}/{total}";
+                    var percentText = $"{percent * 100f:0}%";
+                    var summaryText = $"{progressText} ({percentText})";
+                    var summaryWidth = ImGui.CalcTextSize(summaryText).X;
+                    ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, ImGui.GetColumnWidth() - summaryWidth));
+                    UiSharedService.ColorText(summaryText, ImGuiColors.DalamudGrey);
+
+                    ImGui.EndTable();
+                }
+            }
         }
 
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.StopCircle, "Cancel conversion"))
+        ImGuiHelpers.ScaledDummy(6);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 4f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(0f, 4f * scale)))
+        using (ImRaii.PushColor(ImGuiCol.FrameBg, UiSharedService.Color(new Vector4(0.15f, 0.15f, 0.18f, 1f))))
+        using (ImRaii.PushColor(ImGuiCol.PlotHistogram, UiSharedService.Color(accent)))
         {
-            _conversionCancellationTokenSource.Cancel();
+            ImGui.ProgressBar(percent, new Vector2(-1f, 0f), $"{percent * 100f:0}%");
         }
 
-        UiSharedService.SetScaledWindowSize(520);
+        ImGuiHelpers.ScaledDummy(6);
+
+        var infoAccent = UIColors.Get("LightlessBlue");
+        var infoBg = new Vector4(infoAccent.X, infoAccent.Y, infoAccent.Z, 0.12f);
+        var infoBorder = new Vector4(infoAccent.X, infoAccent.Y, infoAccent.Z, 0.32f);
+        const int detailRows = 3;
+        var detailHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * (detailRows + 1.2f), 72f * scale);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 5f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * scale, 6f * scale)))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(infoBg)))
+        using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(infoBorder)))
+        using (var details = ImRaii.Child("compressionDetail", new Vector2(-1f, detailHeight), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        {
+            if (details)
+            {
+                if (ImGui.BeginTable("compressionDetailTable", 2,
+                    ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.PadOuterX))
+                {
+                    DrawDetailRow("Current file", currentLabel, inputPath);
+                    DrawDetailRow("Target format", targetLabel, null);
+                    DrawDetailRow("Map type", mapKind.ToString(), null);
+                    ImGui.EndTable();
+                }
+            }
+        }
+
+        if (_conversionFailed && !isDebugPreview)
+        {
+            ImGuiHelpers.ScaledDummy(4);
+            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, ImGuiColors.DalamudRed);
+            ImGui.SameLine(0f, 6f * scale);
+            UiSharedService.TextWrapped("Conversion encountered errors. Please review the log for details.", color: ImGuiColors.DalamudRed);
+        }
+
+        ImGuiHelpers.ScaledDummy(6);
+        if (!isDebugPreview)
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.StopCircle, "Cancel conversion"))
+            {
+                _conversionCancellationTokenSource.Cancel();
+            }
+        }
+        else
+        {
+#if DEBUG
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Close preview"))
+            {
+                CloseDebugCompressionModal();
+            }
+#endif
+        }
+
+        UiSharedService.SetScaledWindowSize(600);
+
+        void DrawDetailRow(string label, string value, string? tooltip)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
+            {
+                ImGui.TextUnformatted(label);
+            }
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(value);
+            if (!string.IsNullOrEmpty(tooltip))
+            {
+                UiSharedService.AttachToolTip(tooltip);
+            }
+        }
+
+        void DrawCompressionTitle(Vector4 iconColor, float localScale)
+        {
+            const string title = "Texture Compression";
+            var spacing = 6f * localScale;
+
+            var iconText = FontAwesomeIcon.CompressArrowsAlt.ToIconString();
+            Vector2 iconSize;
+            using (_uiSharedService.IconFont.Push())
+            {
+                iconSize = ImGui.CalcTextSize(iconText);
+            }
+
+            Vector2 titleSize;
+            using (_uiSharedService.MediumFont.Push())
+            {
+                titleSize = ImGui.CalcTextSize(title);
+            }
+
+            var lineHeight = MathF.Max(iconSize.Y, titleSize.Y);
+            var iconOffsetY = (lineHeight - iconSize.Y) / 2f;
+            var textOffsetY = (lineHeight - titleSize.Y) / 2f;
+
+            var start = ImGui.GetCursorScreenPos();
+            var drawList = ImGui.GetWindowDrawList();
+
+            using (_uiSharedService.IconFont.Push())
+            {
+                drawList.AddText(new Vector2(start.X, start.Y + iconOffsetY), UiSharedService.Color(iconColor), iconText);
+            }
+
+            using (_uiSharedService.MediumFont.Push())
+            {
+                var textPos = new Vector2(start.X + iconSize.X + spacing, start.Y + textOffsetY);
+                drawList.AddText(textPos, ImGui.GetColorU32(ImGuiCol.Text), title);
+            }
+
+            ImGui.Dummy(new Vector2(iconSize.X + spacing + titleSize.X, lineHeight));
+        }
     }
 
     private void ResetConversionModalState()
@@ -202,6 +408,41 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _conversionTotalJobs = 0;
     }
 
+#if DEBUG
+    private void OpenCompressionDebugModal()
+    {
+        if (_conversionTask != null && !_conversionTask.IsCompleted)
+        {
+            return;
+        }
+
+        _debugCompressionModalOpen = true;
+        _debugConversionProgress = new TextureConversionProgress(
+            Completed: 3,
+            Total: 10,
+            CurrentJob: new TextureConversionJob(
+                @"C:\Lightless\Mods\Textures\example_diffuse.tex",
+                @"C:\Lightless\Mods\Textures\example_diffuse_bc7.tex",
+                Penumbra.Api.Enums.TextureType.Bc7Tex));
+        _showModal = true;
+        _modalOpen = false;
+    }
+
+    private void ResetDebugCompressionModalState()
+    {
+        _debugCompressionModalOpen = false;
+        _debugConversionProgress = null;
+    }
+
+    private void CloseDebugCompressionModal()
+    {
+        ResetDebugCompressionModalState();
+        _showModal = false;
+        _modalOpen = false;
+        ImGui.CloseCurrentPopup();
+    }
+#endif
+
     private void RefreshAnalysisCache()
     {
         if (!_hasUpdate)
@@ -212,6 +453,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _cachedAnalysis = CloneAnalysis(_characterAnalyzer.LastAnalysis);
         _hasUpdate = false;
         InvalidateTextureRows();
+        PruneModelSelections();
     }
 
     private void DrawContentTabs()
@@ -727,8 +969,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     _selectedFileTypeTab = string.Empty;
                 }
 
+                var modelGroup = groupedfiles.FirstOrDefault(g => string.Equals(g.Key, "mdl", StringComparison.OrdinalIgnoreCase));
                 var otherFileGroups = groupedfiles
-                    .Where(g => !string.Equals(g.Key, "tex", StringComparison.Ordinal))
+                    .Where(g => !string.Equals(g.Key, "tex", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(g.Key, "mdl", StringComparison.OrdinalIgnoreCase))
                     .ToList();
 
                 if (!string.IsNullOrEmpty(_selectedFileTypeTab) &&
@@ -742,7 +986,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     _selectedFileTypeTab = otherFileGroups[0].Key;
                 }
 
-                DrawTextureWorkspace(kvp.Key, otherFileGroups);
+                DrawTextureWorkspace(kvp.Key, modelGroup, otherFileGroups);
             }
         }
     }
@@ -754,9 +998,21 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _selectedTextureKey = string.Empty;
         _selectedTextureKeys.Clear();
         _textureSelections.Clear();
+        _selectedModelKeys.Clear();
         ResetTextureFilters();
         InvalidateTextureRows();
         _conversionFailed = false;
+        _modelDecimationFailed = false;
+#if DEBUG
+        ResetDebugCompressionModalState();
+#endif
+        var savedFormatSort = _configService.Current.TextureFormatSortMode;
+        if (!Enum.IsDefined(typeof(TextureFormatSortMode), savedFormatSort))
+        {
+            savedFormatSort = TextureFormatSortMode.None;
+        }
+
+        SetTextureFormatSortMode(savedFormatSort, persist: false);
     }
 
     protected override void Dispose(bool disposing)
@@ -770,6 +1026,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _textureRowsBuildCts?.Cancel();
         _textureRowsBuildCts?.Dispose();
         _conversionProgress.ProgressChanged -= ConversionProgress_ProgressChanged;
+        _modelDecimationCts.CancelDispose();
     }
 
     private void ConversionProgress_ProgressChanged(object? sender, TextureConversionProgress e)
@@ -869,6 +1126,22 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             _selectedTextureKey = string.Empty;
         }
+    }
+
+    private void PruneModelSelections()
+    {
+        if (_cachedAnalysis == null || _selectedModelKeys.Count == 0)
+        {
+            return;
+        }
+
+        var validKeys = _cachedAnalysis.Values
+            .SelectMany(entries => entries.Values)
+            .Where(entry => string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
+            .Select(entry => entry.Hash)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        _selectedModelKeys.RemoveWhere(key => !validKeys.Contains(key));
     }
 
     private TextureRowBuildResult BuildTextureRows(
@@ -1164,6 +1437,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private enum TextureWorkspaceTab
     {
         Textures,
+        Models,
         OtherFiles
     }
 
@@ -1219,14 +1493,19 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         public ushort MipLevels { get; }
     }
 
-    private void DrawTextureWorkspace(ObjectKind objectKind, IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> otherFileGroups)
+    private void DrawTextureWorkspace(
+        ObjectKind objectKind,
+        IGrouping<string, CharacterAnalyzer.FileDataEntry>? modelGroup,
+        IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> otherFileGroups)
     {
         if (!_textureWorkspaceTabs.ContainsKey(objectKind))
         {
             _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Textures;
         }
 
-        if (otherFileGroups.Count == 0)
+        var hasModels = modelGroup != null;
+        var hasOther = otherFileGroups.Count > 0;
+        if (!hasModels && !hasOther)
         {
             _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Textures;
             DrawTextureTabContent(objectKind);
@@ -1247,8 +1526,22 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
 
-        using (var otherFilesTab = ImRaii.TabItem($"Other file types###other_{objectKind}"))
+        if (hasModels && modelGroup != null)
         {
+            using var modelsTab = ImRaii.TabItem($"Models###models_{objectKind}");
+            if (modelsTab)
+            {
+                if (_textureWorkspaceTabs[objectKind] != TextureWorkspaceTab.Models)
+                {
+                    _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Models;
+                }
+                DrawModelWorkspace(modelGroup);
+            }
+        }
+
+        if (hasOther)
+        {
+            using var otherFilesTab = ImRaii.TabItem($"Other file types###other_{objectKind}");
             if (otherFilesTab)
             {
                 if (_textureWorkspaceTabs[objectKind] != TextureWorkspaceTab.OtherFiles)
@@ -1672,6 +1965,249 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
+    private static void DrawPanelBox(string id, Vector4 background, Vector4 border, float rounding, Vector2 padding, Action content)
+    {
+        using (ImRaii.PushId(id))
+        {
+            var startPos = ImGui.GetCursorScreenPos();
+            var availableWidth = ImGui.GetContentRegionAvail().X;
+            var drawList = ImGui.GetWindowDrawList();
+
+            drawList.ChannelsSplit(2);
+            drawList.ChannelsSetCurrent(1);
+
+            using (ImRaii.Group())
+            {
+                ImGui.Dummy(new Vector2(0f, padding.Y));
+                ImGui.Indent(padding.X);
+                content();
+                ImGui.Unindent(padding.X);
+                ImGui.Dummy(new Vector2(0f, padding.Y));
+            }
+
+            var rectMin = startPos;
+            var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
+            var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+
+            drawList.ChannelsSetCurrent(0);
+            drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);
+            drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
+            drawList.ChannelsMerge();
+        }
+    }
+
+    private void DrawModelWorkspace(IGrouping<string, CharacterAnalyzer.FileDataEntry> modelGroup)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        ImGuiHelpers.ScaledDummy(0);
+        var accent = UIColors.Get("LightlessBlue");
+        var baseItemSpacing = ImGui.GetStyle().ItemSpacing;
+        var warningAccent = UIColors.Get("LightlessOrange");
+        var config = _playerPerformanceConfig.Current;
+        var showWarning = !_dismissedModelBatchWarning && config.ShowBatchModelDecimationWarning;
+        var sectionAvail = ImGui.GetContentRegionAvail().Y;
+        var childHeight = MathF.Max(0f, sectionAvail - 2f * scale);
+        var warningRectValid = false;
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(4f * scale, 2f * scale)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(12f * scale, 4f * scale)))
+        using (var child = ImRaii.Child("modelFiles", new Vector2(-1f, childHeight), false))
+        {
+            if (child)
+            {
+                warningRectValid = true;
+                using (ImRaii.Disabled(showWarning))
+                {
+                    var originalTotal = modelGroup.Sum(c => c.OriginalSize);
+                    var compressedTotal = modelGroup.Sum(c => c.CompressedSize);
+                    var triangleTotal = modelGroup.Sum(c => c.Triangles);
+
+                    var availableWidth = ImGui.GetContentRegionAvail().X;
+                    var splitSpacingX = 4f * scale;
+                    var spacingX = splitSpacingX;
+                    var minDetailWidth = MinModelDetailPaneWidth * scale;
+                    var maxDetailWidth = Math.Min(MaxModelDetailPaneWidth * scale, Math.Max(minDetailWidth, availableWidth - (360f * scale) - spacingX));
+                    var minTableWidth = 360f * scale;
+
+                    var detailWidth = Math.Clamp(_modelDetailPaneWidth, minDetailWidth, maxDetailWidth);
+                    var tableWidth = availableWidth - detailWidth - spacingX;
+                    if (tableWidth < minTableWidth)
+                    {
+                        detailWidth = Math.Max(0f, availableWidth - minTableWidth - spacingX);
+                        tableWidth = availableWidth - detailWidth - spacingX;
+                        if (tableWidth <= 0f)
+                        {
+                            tableWidth = availableWidth;
+                            detailWidth = 0f;
+                        }
+                    }
+                    if (detailWidth > 0f)
+                    {
+                        _modelDetailPaneWidth = detailWidth;
+                    }
+
+                    ImGui.BeginGroup();
+                    using (var leftChild = ImRaii.Child("modelMainPane", new Vector2(detailWidth > 0f ? tableWidth : -1f, 0f), false))
+                    {
+                        if (leftChild)
+                        {
+                            var badgeBg = new Vector4(accent.X, accent.Y, accent.Z, 0.18f);
+                            var badgeBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
+                            var summaryHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * 2.6f, 36f * scale);
+                            var summaryWidth = MathF.Min(520f * scale, ImGui.GetContentRegionAvail().X);
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+                            using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(badgeBg)))
+                            using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(badgeBorder)))
+                            using (var summaryChild = ImRaii.Child("modelSummary", new Vector2(summaryWidth, summaryHeight), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+                            {
+                                if (summaryChild)
+                                {
+                                    var infoColor = ImGuiColors.DalamudGrey;
+                                    var countColor = UIColors.Get("LightlessBlue");
+                                    var actualColor = ImGuiColors.DalamudGrey;
+                                    var compressedColor = UIColors.Get("LightlessYellow2");
+                                    var triColor = UIColors.Get("LightlessPurple");
+
+                                    using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * scale, 4f * scale)))
+                                    using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(12f * scale, 2f * scale)))
+                                    using (var summaryTable = ImRaii.Table("modelSummaryTable", 4,
+                                               ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoHostExtendX,
+                                               new Vector2(-1f, -1f)))
+                                    {
+                                        if (summaryTable)
+                                        {
+                                            ImGui.TableNextRow();
+                                            DrawSummaryCell(FontAwesomeIcon.LayerGroup, countColor,
+                                                modelGroup.Count().ToString("N0", CultureInfo.InvariantCulture),
+                                                "Model files", infoColor, scale);
+                                            DrawSummaryCell(FontAwesomeIcon.FileArchive, actualColor,
+                                                UiSharedService.ByteToString(originalTotal),
+                                                "Actual size", infoColor, scale);
+                                            DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, compressedColor,
+                                                UiSharedService.ByteToString(compressedTotal),
+                                                "Compressed size", infoColor, scale);
+                                            DrawSummaryCell(FontAwesomeIcon.ProjectDiagram, triColor,
+                                                triangleTotal.ToString("N0", CultureInfo.InvariantCulture),
+                                                "Triangles", infoColor, scale);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (_showModelBatchAdvancedSettings)
+                            {
+                                var splitterHeight = ModelBatchSplitterHeight * scale;
+                                var minBatchHeight = 140f * scale;
+                                var minTableHeight = 180f * scale;
+                                var availableHeight = ImGui.GetContentRegionAvail().Y;
+                                var decimationRunning = _modelDecimationTask != null && !_modelDecimationTask.IsCompleted;
+                                var actionsHeight = ImGui.GetFrameHeightWithSpacing();
+                                if (decimationRunning)
+                                {
+                                    actionsHeight += ImGui.GetFrameHeightWithSpacing();
+                                }
+
+                                var maxBatchHeight = Math.Max(minBatchHeight, availableHeight - minTableHeight - splitterHeight - actionsHeight);
+                                if (_modelBatchPanelHeight <= 0f || _modelBatchPanelHeight > maxBatchHeight)
+                                {
+                                    _modelBatchPanelHeight = Math.Min(
+                                        maxBatchHeight,
+                                        Math.Max(minBatchHeight, (availableHeight - actionsHeight) * 0.35f));
+                                }
+
+                                using (var batchChild = ImRaii.Child("modelBatchArea", new Vector2(-1f, _modelBatchPanelHeight), false))
+                                {
+                                    if (batchChild)
+                                    {
+                                        DrawModelBatchPanel();
+                                    }
+                                }
+
+                                DrawHorizontalResizeHandle("##modelBatchSplitter", ref _modelBatchPanelHeight, minBatchHeight, maxBatchHeight, out _);
+
+                                using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, baseItemSpacing))
+                                {
+                                    DrawModelBatchActions();
+                                }
+                            }
+                            else
+                            {
+                                using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, baseItemSpacing))
+                                {
+                                    DrawModelBatchPanel();
+                                    DrawModelBatchActions();
+                                }
+                            }
+
+                            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(4f * scale, 4f * scale)))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(18f * scale, 4f * scale)))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(4f * scale, 3f * scale)))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 3f * scale)))
+                            {
+                                DrawTable(modelGroup);
+                            }
+                        }
+                    }
+                    ImGui.EndGroup();
+
+                    if (detailWidth > 0f)
+                    {
+                        var leftMin = ImGui.GetItemRectMin();
+                        var leftMax = ImGui.GetItemRectMax();
+                        var leftHeight = leftMax.Y - leftMin.Y;
+                        var leftTopLocal = leftMin - ImGui.GetWindowPos();
+                        var maxDetailResize = Math.Min(MaxModelDetailPaneWidth * scale, Math.Max(minDetailWidth, availableWidth - minTableWidth - spacingX));
+                        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(splitSpacingX, ImGui.GetStyle().ItemSpacing.Y)))
+                        {
+                        DrawVerticalResizeHandle(
+                            "##modelDetailSplitter",
+                            leftTopLocal.Y,
+                            leftHeight,
+                            ref _modelDetailPaneWidth,
+                            minDetailWidth,
+                            maxDetailResize,
+                            out _,
+                            invert: true,
+                            splitterWidthOverride: TextureDetailSplitterWidth);
+                        }
+
+                        ImGui.BeginGroup();
+                        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 5f * scale))
+                        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+                        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(4f * scale, 4f * scale)))
+                        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(12f * scale, 4f * scale)))
+                        using (var detailChild = ImRaii.Child("modelDetailPane", new Vector2(detailWidth, 0f), true))
+                        {
+                            if (detailChild)
+                            {
+                                DrawModelDetailPane(modelGroup);
+                            }
+                        }
+                        ImGui.EndGroup();
+                    }
+                }
+            }
+        }
+
+        if (showWarning && warningRectValid)
+        {
+            if (!_modelBatchWarningPendingInitialized)
+            {
+                _modelBatchWarningNeverShowPending = !config.ShowBatchModelDecimationWarning;
+                _modelBatchWarningPendingInitialized = true;
+            }
+
+            DrawModelBatchWarningOverlay(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), config, warningAccent);
+        }
+        else
+        {
+            _modelBatchWarningPendingInitialized = false;
+        }
+    }
+
     private void DrawOtherFileWorkspace(IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> otherFileGroups)
     {
         if (otherFileGroups.Count == 0)
@@ -1791,6 +2327,1008 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
 
         DrawSelectedFileDetails(activeGroup);
+    }
+
+    private void DrawModelBatchPanel()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var config = _playerPerformanceConfig.Current;
+        var accent = UIColors.Get("LightlessOrange");
+        var panelBg = new Vector4(accent.X, accent.Y, accent.Z, 0.12f);
+        var panelBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
+
+        DrawPanelBox("model-batch-panel", panelBg, panelBorder, 6f * scale, new Vector2(10f * scale, 6f * scale), () =>
+        {
+            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(12f * scale, 4f * scale)))
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.ProjectDiagram, accent);
+                ImGui.SameLine(0f, 6f * scale);
+                UiSharedService.ColorText("Batch decimation", accent);
+            }
+
+            UiSharedService.TextWrapped("Mark models in the table to add them to the decimation queue. Settings here apply only to batch decimation.");
+
+            if (_modelDecimationFailed)
+            {
+                UiSharedService.ColorTextWrapped("Model decimation failed. Check logs for details.", UIColors.Get("DimRed"));
+            }
+
+            ImGuiHelpers.ScaledDummy(4);
+
+            using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 2f * scale)))
+            using (var settingsTable = ImRaii.Table("modelBatchSettings", 2,
+                       ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoBordersInBody))
+            {
+                if (settingsTable)
+                {
+                    ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, 220f * scale);
+                    ImGui.TableSetupColumn("Control", ImGuiTableColumnFlags.WidthStretch);
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("Target triangle ratio");
+                    var defaultTargetPercent = (float)(ModelDecimationDefaults.BatchTargetRatio * 100.0);
+                    UiSharedService.AttachToolTip($"Percentage of triangles to keep after decimation. Default: {defaultTargetPercent:0}%.\nRight-click to reset.");
+
+                    ImGui.TableSetColumnIndex(1);
+                    var targetPercent = (float)(config.BatchModelDecimationTargetRatio * 100.0);
+                    var clampedPercent = Math.Clamp(targetPercent, 1f, 99f);
+                    if (Math.Abs(clampedPercent - targetPercent) > float.Epsilon)
+                    {
+                        config.BatchModelDecimationTargetRatio = clampedPercent / 100.0;
+                        _playerPerformanceConfig.Save();
+                        targetPercent = clampedPercent;
+                    }
+
+                    ImGui.SetNextItemWidth(220f * scale);
+                    if (ImGui.SliderFloat("##batch-decimation-target", ref targetPercent, 1f, 99f, "%.0f%%"))
+                    {
+                        config.BatchModelDecimationTargetRatio = Math.Clamp(targetPercent / 100f, 0.01f, 0.99f);
+                        _playerPerformanceConfig.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        config.BatchModelDecimationTargetRatio = ModelDecimationDefaults.BatchTargetRatio;
+                        _playerPerformanceConfig.Save();
+                    }
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("Normalize tangents");
+                    UiSharedService.AttachToolTip($"Normalize tangent vectors after decimation. Default: {(ModelDecimationDefaults.BatchNormalizeTangents ? "On" : "Off")}.\nRight-click to reset.");
+
+                    ImGui.TableSetColumnIndex(1);
+                    var normalizeTangents = config.BatchModelDecimationNormalizeTangents;
+                    if (UiSharedService.CheckboxWithBorder("##batch-decimation-normalize", ref normalizeTangents, accent, 1.5f))
+                    {
+                        config.BatchModelDecimationNormalizeTangents = normalizeTangents;
+                        _playerPerformanceConfig.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        config.BatchModelDecimationNormalizeTangents = ModelDecimationDefaults.BatchNormalizeTangents;
+                        _playerPerformanceConfig.Save();
+                    }
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("Avoid body intersection");
+                    UiSharedService.AttachToolTip($"Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation. Default: {(ModelDecimationDefaults.BatchAvoidBodyIntersection ? "On" : "Off")}.\nRight-click to reset.");
+
+                    ImGui.TableSetColumnIndex(1);
+                    var avoidBodyIntersection = config.BatchModelDecimationAvoidBodyIntersection;
+                    if (UiSharedService.CheckboxWithBorder("##batch-decimation-body-collision", ref avoidBodyIntersection, accent, 1.5f))
+                    {
+                        config.BatchModelDecimationAvoidBodyIntersection = avoidBodyIntersection;
+                        _playerPerformanceConfig.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        config.BatchModelDecimationAvoidBodyIntersection = ModelDecimationDefaults.BatchAvoidBodyIntersection;
+                        _playerPerformanceConfig.Save();
+                    }
+                }
+            }
+
+            ImGuiHelpers.ScaledDummy(4);
+            var showAdvanced = _showModelBatchAdvancedSettings;
+            if (UiSharedService.CheckboxWithBorder("##batch-decimation-advanced-toggle", ref showAdvanced, accent, 1.5f))
+            {
+                _showModelBatchAdvancedSettings = showAdvanced;
+            }
+
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.TextUnformatted("Advanced settings");
+            ImGuiHelpers.ScaledDummy(2);
+            UiSharedService.ColorTextWrapped("Applies to automatic and batch decimation.", UIColors.Get("LightlessGrey"));
+
+            if (_showModelBatchAdvancedSettings)
+            {
+                ImGuiHelpers.ScaledDummy(4);
+                DrawModelBatchAdvancedSettings(config, accent);
+            }
+
+            ImGuiHelpers.ScaledDummy(4);
+        });
+    }
+
+    private void DrawModelBatchWarningOverlay(Vector2 panelMin, Vector2 panelMax, PlayerPerformanceConfig config, Vector4 accent)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var overlaySize = panelMax - panelMin;
+
+        if (overlaySize.X <= 0f || overlaySize.Y <= 0f)
+        {
+            return;
+        }
+
+        var previousCursor = ImGui.GetCursorPos();
+        var windowPos = ImGui.GetWindowPos();
+        ImGui.SetCursorPos(panelMin - windowPos);
+
+        var bgColor = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
+        bgColor.W = 0.9f;
+
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f * scale);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
+        ImGui.PushStyleColor(ImGuiCol.Border, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, bgColor);
+
+        var overlayFlags = ImGuiWindowFlags.NoScrollbar
+                           | ImGuiWindowFlags.NoScrollWithMouse
+                           | ImGuiWindowFlags.NoSavedSettings;
+
+        if (ImGui.BeginChild("##model_decimation_warning_overlay", overlaySize, false, overlayFlags))
+        {
+            var contentMin = ImGui.GetWindowContentRegionMin();
+            var contentMax = ImGui.GetWindowContentRegionMax();
+            var contentSize = contentMax - contentMin;
+            var text = "Model decimation is a destructive process but the algorithm was built with multiple safety features to avoid damage to the mesh and prevent clipping.\nIt is advised to back up your important mods or models/meshes before running decimation as it's not recoverable.";
+            var cardWidth = MathF.Min(520f * scale, contentSize.X - (32f * scale));
+            cardWidth = MathF.Max(cardWidth, 320f * scale);
+            var cardPadding = new Vector2(12f * scale, 10f * scale);
+            var wrapWidth = cardWidth - (cardPadding.X * 2f);
+            var textSize = ImGui.CalcTextSize(text, false, wrapWidth);
+            var headerHeight = ImGui.GetTextLineHeightWithSpacing();
+            var rowHeight = MathF.Max(ImGui.GetFrameHeight(), headerHeight);
+            var buttonHeight = ImGui.GetFrameHeight();
+            var mediumGap = 6f * scale;
+            var headerGap = 4f * scale;
+            var cardHeight = (cardPadding.Y * 2f)
+                + headerHeight
+                + headerGap
+                + textSize.Y
+                + mediumGap
+                + rowHeight
+                + mediumGap
+                + buttonHeight;
+
+            var cardMin = new Vector2(
+                contentMin.X + Math.Max(0f, (contentSize.X - cardWidth) * 0.5f),
+                contentMin.Y + Math.Max(0f, (contentSize.Y - cardHeight) * 0.5f));
+            var cardMax = cardMin + new Vector2(cardWidth, cardHeight);
+            var cardMinScreen = ImGui.GetWindowPos() + cardMin;
+            var cardMaxScreen = ImGui.GetWindowPos() + cardMax;
+
+            var drawList = ImGui.GetWindowDrawList();
+            var cardBg = new Vector4(accent.X, accent.Y, accent.Z, 0.24f);
+            var cardBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.6f);
+            drawList.AddRectFilled(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBg), 6f * scale);
+            drawList.AddRect(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBorder), 6f * scale);
+
+            var baseX = cardMin.X + cardPadding.X;
+            var currentY = cardMin.Y + cardPadding.Y;
+
+            ImGui.SetCursorPos(new Vector2(baseX, currentY));
+            var warningColor = UIColors.Get("LightlessYellow");
+            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, warningColor);
+            ImGui.SameLine(0f, 6f * scale);
+            UiSharedService.ColorText("Model Decimation", warningColor);
+
+            currentY += headerHeight + headerGap;
+            ImGui.SetCursorPos(new Vector2(baseX, currentY));
+            ImGui.PushTextWrapPos(baseX + wrapWidth);
+            ImGui.TextUnformatted(text);
+            ImGui.PopTextWrapPos();
+
+            currentY += textSize.Y + mediumGap;
+            ImGui.SetCursorPos(new Vector2(baseX, currentY));
+
+            var neverShowAgain = _modelBatchWarningNeverShowPending;
+            if (UiSharedService.CheckboxWithBorder("##batch-decimation-warning-never", ref neverShowAgain, accent, 1.5f))
+            {
+                _modelBatchWarningNeverShowPending = neverShowAgain;
+            }
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Never show again");
+
+            currentY += rowHeight + mediumGap;
+            var buttonWidth = 200f * scale;
+            var buttonX = cardMin.X + Math.Max(0f, (cardWidth - buttonWidth) * 0.5f);
+            ImGui.SetCursorPos(new Vector2(buttonX, currentY));
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "I understand", buttonWidth, center: true))
+            {
+                config.ShowBatchModelDecimationWarning = !_modelBatchWarningNeverShowPending;
+                _playerPerformanceConfig.Save();
+                _dismissedModelBatchWarning = true;
+            }
+        }
+
+        ImGui.EndChild();
+        ImGui.PopStyleColor(2);
+        ImGui.PopStyleVar(2);
+        ImGui.SetCursorPos(previousCursor);
+    }
+
+    private void DrawModelBatchAdvancedSettings(PlayerPerformanceConfig config, Vector4 accent)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var advanced = config.ModelDecimationAdvanced;
+        var labelWidth = 190f * scale;
+        var itemWidth = -1f;
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 2f * scale)))
+        using (var table = ImRaii.Table("modelBatchAdvancedSettings", 4, ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.NoBordersInBody))
+        {
+            if (!table)
+            {
+                return;
+            }
+
+            ImGui.TableSetupColumn("LabelLeft", ImGuiTableColumnFlags.WidthFixed, labelWidth);
+            ImGui.TableSetupColumn("ControlLeft", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("LabelRight", ImGuiTableColumnFlags.WidthFixed, labelWidth);
+            ImGui.TableSetupColumn("ControlRight", ImGuiTableColumnFlags.WidthStretch);
+
+            var triangleThreshold = config.BatchModelDecimationTriangleThreshold;
+            DrawBatchAdvancedCategoryRow(
+                "Component limits",
+                "Limits that decide which meshes or components are eligible for batch decimation.",
+                scale);
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedIntCell(
+                    "Triangle threshold",
+                    "batch-adv-triangle-threshold",
+                    triangleThreshold,
+                    0,
+                    100_000,
+                    ModelDecimationDefaults.BatchTriangleThreshold,
+                    "Skip meshes below this triangle count during batch decimation (0 disables).",
+                    itemWidth,
+                    out var triangleThresholdValue))
+            {
+                config.BatchModelDecimationTriangleThreshold = triangleThresholdValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var minComponentTriangles = advanced.MinComponentTriangles;
+            if (DrawBatchAdvancedIntCell(
+                    "Min component triangles",
+                    "batch-adv-min-component",
+                    minComponentTriangles,
+                    0,
+                    200,
+                    ModelDecimationAdvancedSettings.DefaultMinComponentTriangles,
+                    "Components at or below this triangle count are left untouched.",
+                    itemWidth,
+                    out var minComponentTrianglesValue))
+            {
+                advanced.MinComponentTriangles = minComponentTrianglesValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var maxEdgeFactor = advanced.MaxCollapseEdgeLengthFactor;
+            DrawBatchAdvancedCategoryRow(
+                "Collapse guards",
+                "Quality and topology guards that block unsafe edge collapses.",
+                scale);
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Max edge length factor",
+                    "batch-adv-max-edge",
+                    maxEdgeFactor,
+                    0.1f,
+                    5f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultMaxCollapseEdgeLengthFactor,
+                    "Caps collapses to (average edge length * factor).",
+                    itemWidth,
+                    out var maxEdgeFactorValue))
+            {
+                advanced.MaxCollapseEdgeLengthFactor = maxEdgeFactorValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var normalSimilarity = advanced.NormalSimilarityThresholdDegrees;
+            if (DrawBatchAdvancedFloatCell(
+                    "Normal similarity (deg)",
+                    "batch-adv-normal-sim",
+                    normalSimilarity,
+                    0f,
+                    180f,
+                    1f,
+                    "%.0f",
+                    ModelDecimationAdvancedSettings.DefaultNormalSimilarityThresholdDegrees,
+                    "Block collapses that bend normals beyond this angle.",
+                    itemWidth,
+                    out var normalSimilarityValue))
+            {
+                advanced.NormalSimilarityThresholdDegrees = normalSimilarityValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var boneWeightSimilarity = advanced.BoneWeightSimilarityThreshold;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Bone weight similarity",
+                    "batch-adv-bone-sim",
+                    boneWeightSimilarity,
+                    0f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBoneWeightSimilarityThreshold,
+                    "Requires this bone-weight overlap to allow a collapse.",
+                    itemWidth,
+                    out var boneWeightSimilarityValue))
+            {
+                advanced.BoneWeightSimilarityThreshold = boneWeightSimilarityValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var uvSimilarity = advanced.UvSimilarityThreshold;
+            if (DrawBatchAdvancedFloatCell(
+                    "UV similarity threshold",
+                    "batch-adv-uv-sim",
+                    uvSimilarity,
+                    0f,
+                    0.5f,
+                    0.005f,
+                    "%.3f",
+                    ModelDecimationAdvancedSettings.DefaultUvSimilarityThreshold,
+                    "Blocks collapses when UVs diverge beyond this threshold.",
+                    itemWidth,
+                    out var uvSimilarityValue))
+            {
+                advanced.UvSimilarityThreshold = uvSimilarityValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var uvSeamCos = advanced.UvSeamAngleCos;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "UV seam cosine",
+                    "batch-adv-uv-seam-cos",
+                    uvSeamCos,
+                    -1f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultUvSeamAngleCos,
+                    "Cosine threshold for UV seam detection (higher is stricter).",
+                    itemWidth,
+                    out var uvSeamCosValue))
+            {
+                advanced.UvSeamAngleCos = uvSeamCosValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var blockUvSeams = advanced.BlockUvSeamVertices;
+            if (DrawBatchAdvancedBoolCell(
+                    "Block UV seam vertices",
+                    "batch-adv-uv-block",
+                    blockUvSeams,
+                    ModelDecimationAdvancedSettings.DefaultBlockUvSeamVertices,
+                    "Prevent collapses across UV seams.",
+                    accent,
+                    out var blockUvSeamsValue))
+            {
+                advanced.BlockUvSeamVertices = blockUvSeamsValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var allowBoundary = advanced.AllowBoundaryCollapses;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedBoolCell(
+                    "Allow boundary collapses",
+                    "batch-adv-boundary",
+                    allowBoundary,
+                    ModelDecimationAdvancedSettings.DefaultAllowBoundaryCollapses,
+                    "Allow collapses on mesh boundaries (can create holes).",
+                    accent,
+                    out var allowBoundaryValue))
+            {
+                advanced.AllowBoundaryCollapses = allowBoundaryValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var bodyDistance = advanced.BodyCollisionDistanceFactor;
+            DrawBatchAdvancedEmptyCell();
+
+            var bodyNoOpDistance = advanced.BodyCollisionNoOpDistanceFactor;
+            DrawBatchAdvancedCategoryRow(
+                "Body collision",
+                "Controls how the body mesh is used as a collision guard to reduce clothing clipping.",
+                scale);
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision distance",
+                    "batch-adv-body-distance",
+                    bodyDistance,
+                    0f,
+                    5f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionDistanceFactor,
+                    "Primary body collision distance factor.",
+                    itemWidth,
+                    out var bodyDistanceValue))
+            {
+                advanced.BodyCollisionDistanceFactor = bodyDistanceValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision fallback distance",
+                    "batch-adv-body-noop",
+                    bodyNoOpDistance,
+                    0f,
+                    5f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionNoOpDistanceFactor,
+                    "Fallback body collision distance for relaxed pass.",
+                    itemWidth,
+                    out var bodyNoOpDistanceValue))
+            {
+                advanced.BodyCollisionNoOpDistanceFactor = bodyNoOpDistanceValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var bodyRelax = advanced.BodyCollisionAdaptiveRelaxFactor;
+            var bodyNearRatio = advanced.BodyCollisionAdaptiveNearRatio;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision relax factor",
+                    "batch-adv-body-relax",
+                    bodyRelax,
+                    0f,
+                    5f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveRelaxFactor,
+                    "Multiplier applied when the mesh is near the body.",
+                    itemWidth,
+                    out var bodyRelaxValue))
+            {
+                advanced.BodyCollisionAdaptiveRelaxFactor = bodyRelaxValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision near ratio",
+                    "batch-adv-body-near",
+                    bodyNearRatio,
+                    0f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveNearRatio,
+                    "Fraction of vertices near the body required to relax.",
+                    itemWidth,
+                    out var bodyNearRatioValue))
+            {
+                advanced.BodyCollisionAdaptiveNearRatio = bodyNearRatioValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var bodyUvRelax = advanced.BodyCollisionAdaptiveUvThreshold;
+            var bodyNoOpUvCos = advanced.BodyCollisionNoOpUvSeamAngleCos;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision UV relax",
+                    "batch-adv-body-uv",
+                    bodyUvRelax,
+                    0f,
+                    0.5f,
+                    0.005f,
+                    "%.3f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveUvThreshold,
+                    "UV similarity threshold used in relaxed mode.",
+                    itemWidth,
+                    out var bodyUvRelaxValue))
+            {
+                advanced.BodyCollisionAdaptiveUvThreshold = bodyUvRelaxValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision UV cosine",
+                    "batch-adv-body-uv-cos",
+                    bodyNoOpUvCos,
+                    -1f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionNoOpUvSeamAngleCos,
+                    "UV seam cosine used in relaxed mode.",
+                    itemWidth,
+                    out var bodyNoOpUvCosValue))
+            {
+                advanced.BodyCollisionNoOpUvSeamAngleCos = bodyNoOpUvCosValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var bodyProtection = advanced.BodyCollisionProtectionFactor;
+            var bodyProxyMin = advanced.BodyProxyTargetRatioMin;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision protection",
+                    "batch-adv-body-protect",
+                    bodyProtection,
+                    0f,
+                    5f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionProtectionFactor,
+                    "Expansion factor for protected vertices near the body.",
+                    itemWidth,
+                    out var bodyProtectionValue))
+            {
+                advanced.BodyCollisionProtectionFactor = bodyProtectionValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Body proxy min ratio",
+                    "batch-adv-body-proxy",
+                    bodyProxyMin,
+                    0f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyProxyTargetRatioMin,
+                    "Minimum target ratio when decimating the body proxy.",
+                    itemWidth,
+                    out var bodyProxyMinValue))
+            {
+                advanced.BodyProxyTargetRatioMin = bodyProxyMinValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var bodyInflate = advanced.BodyCollisionProxyInflate;
+            var bodyPenetration = advanced.BodyCollisionPenetrationFactor;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Body collision inflate",
+                    "batch-adv-body-inflate",
+                    bodyInflate,
+                    0f,
+                    0.01f,
+                    0.0001f,
+                    "%.4f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionProxyInflate,
+                    "Inflate body collision distances by this offset.",
+                    itemWidth,
+                    out var bodyInflateValue))
+            {
+                advanced.BodyCollisionProxyInflate = bodyInflateValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Body penetration factor",
+                    "batch-adv-body-penetration",
+                    bodyPenetration,
+                    0f,
+                    1f,
+                    0.01f,
+                    "%.2f",
+                    ModelDecimationAdvancedSettings.DefaultBodyCollisionPenetrationFactor,
+                    "Reject collapses that penetrate the body below this factor.",
+                    itemWidth,
+                    out var bodyPenetrationValue))
+            {
+                advanced.BodyCollisionPenetrationFactor = bodyPenetrationValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            var minBodyDistance = advanced.MinBodyCollisionDistance;
+            var minBodyCell = advanced.MinBodyCollisionCellSize;
+            ImGui.TableNextRow();
+            if (DrawBatchAdvancedFloatCell(
+                    "Min body collision distance",
+                    "batch-adv-body-min-dist",
+                    minBodyDistance,
+                    1e-6f,
+                    0.01f,
+                    0.00001f,
+                    "%.6f",
+                    ModelDecimationAdvancedSettings.DefaultMinBodyCollisionDistance,
+                    "Lower bound for body collision distance.",
+                    itemWidth,
+                    out var minBodyDistanceValue))
+            {
+                advanced.MinBodyCollisionDistance = minBodyDistanceValue;
+                _playerPerformanceConfig.Save();
+            }
+
+            if (DrawBatchAdvancedFloatCell(
+                    "Min body collision cell size",
+                    "batch-adv-body-min-cell",
+                    minBodyCell,
+                    1e-6f,
+                    0.01f,
+                    0.00001f,
+                    "%.6f",
+                    ModelDecimationAdvancedSettings.DefaultMinBodyCollisionCellSize,
+                    "Lower bound for the body collision grid size.",
+                    itemWidth,
+                    out var minBodyCellValue))
+            {
+                advanced.MinBodyCollisionCellSize = minBodyCellValue;
+                _playerPerformanceConfig.Save();
+            }
+        }
+    }
+
+    private bool DrawBatchAdvancedIntCell(
+        string label,
+        string id,
+        int currentValue,
+        int minValue,
+        int maxValue,
+        int defaultValue,
+        string tooltip,
+        float itemWidth,
+        out int newValue)
+    {
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {defaultValue:N0}. Right-click to reset.");
+
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(itemWidth);
+        newValue = currentValue;
+        var changed = ImGui.DragInt($"##{id}", ref newValue, 1f, minValue, maxValue);
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            newValue = defaultValue;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private bool DrawBatchAdvancedFloatCell(
+        string label,
+        string id,
+        float currentValue,
+        float minValue,
+        float maxValue,
+        float speed,
+        string format,
+        float defaultValue,
+        string tooltip,
+        float itemWidth,
+        out float newValue)
+    {
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        var defaultText = defaultValue.ToString("0.#######", CultureInfo.InvariantCulture);
+        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {defaultText}. Right-click to reset.");
+
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(itemWidth);
+        newValue = currentValue;
+        var changed = ImGui.DragFloat($"##{id}", ref newValue, speed, minValue, maxValue, format);
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            newValue = defaultValue;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private bool DrawBatchAdvancedBoolCell(
+        string label,
+        string id,
+        bool currentValue,
+        bool defaultValue,
+        string tooltip,
+        Vector4 accent,
+        out bool newValue)
+    {
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {(defaultValue ? "On" : "Off")}. Right-click to reset.");
+
+        ImGui.TableNextColumn();
+        newValue = currentValue;
+        var changed = UiSharedService.CheckboxWithBorder($"##{id}", ref newValue, accent, 1.5f);
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            newValue = defaultValue;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private static void DrawBatchAdvancedEmptyCell()
+    {
+        ImGui.TableNextColumn();
+        ImGui.TableNextColumn();
+    }
+
+    private void DrawBatchAdvancedCategoryRow(string label, string tooltip, float scale)
+    {
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(UIColors.Get("LightlessBlue"), label);
+        _uiSharedService.DrawHelpText(tooltip);
+        ImGui.TableSetColumnIndex(1);
+        ImGui.Dummy(Vector2.Zero);
+        ImGui.TableSetColumnIndex(2);
+        ImGui.Dummy(Vector2.Zero);
+        ImGui.TableSetColumnIndex(3);
+        ImGui.Dummy(Vector2.Zero);
+    }
+
+    private void DrawModelBatchActions()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        PruneModelSelections();
+        var selectionCount = _selectedModelKeys.Count;
+        var decimationRunning = _modelDecimationTask != null && !_modelDecimationTask.IsCompleted;
+
+        using (ImRaii.Disabled(decimationRunning || selectionCount == 0))
+        {
+            var label = selectionCount > 0 ? $"Decimate {selectionCount} selected" : "Decimate selected";
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.ProjectDiagram, label, 220f * scale))
+            {
+                StartModelDecimationBatch();
+            }
+        }
+
+        ImGui.SameLine();
+        using (ImRaii.Disabled(decimationRunning || _selectedModelKeys.Count == 0))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Clear marks", 160f * scale))
+            {
+                _selectedModelKeys.Clear();
+            }
+        }
+
+        if (decimationRunning)
+        {
+            ImGui.SameLine();
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.StopCircle, "Cancel", 120f * scale))
+            {
+                _modelDecimationCts.Cancel();
+            }
+        }
+
+        ImGui.SameLine();
+        var searchWidth = 220f * scale;
+        var searchStartX = ImGui.GetCursorPosX();
+        var searchAvail = ImGui.GetContentRegionAvail().X;
+        var searchX = searchStartX + Math.Max(0f, searchAvail - searchWidth);
+        ImGui.SetCursorPosX(searchX);
+        ImGui.SetNextItemWidth(searchWidth);
+        var search = _modelSearch;
+        if (ImGui.InputTextWithHint("##model-search", "Search models...", ref search, 128))
+        {
+            _modelSearch = search;
+        }
+        UiSharedService.AttachToolTip("Filter model rows by name, hash, or path.");
+
+        if (decimationRunning)
+        {
+            var total = Math.Max(_modelDecimationTotalJobs, 1);
+            var completed = Math.Clamp(_modelDecimationCurrentProgress, 0, total);
+            var progress = (float)completed / total;
+            var label = string.IsNullOrEmpty(_modelDecimationCurrentHash)
+                ? $"{completed}/{total}"
+                : $"{completed}/{total} • {_modelDecimationCurrentHash}";
+            ImGui.ProgressBar(progress, new Vector2(-1f, 0f), label);
+        }
+    }
+
+    private void DrawModelDetailPane(IGrouping<string, CharacterAnalyzer.FileDataEntry> modelGroup)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        CharacterAnalyzer.FileDataEntry? selected = null;
+        if (!string.IsNullOrEmpty(_selectedHash))
+        {
+            selected = modelGroup.FirstOrDefault(entry => string.Equals(entry.Hash, _selectedHash, StringComparison.Ordinal));
+        }
+
+        UiSharedService.ColorText("Model Details", UIColors.Get("LightlessPurple"));
+        if (selected != null)
+        {
+            var sourcePath = selected.FilePaths.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(sourcePath))
+            {
+                ImGui.SameLine();
+                ImGui.TextUnformatted(Path.GetFileName(sourcePath));
+                UiSharedService.AttachToolTip("Source file: " + sourcePath);
+            }
+        }
+        ImGui.Separator();
+
+        if (selected == null)
+        {
+            UiSharedService.ColorText("Select a model to view details.", ImGuiColors.DalamudGrey);
+            return;
+        }
+
+        using (ImRaii.Child("modelDetailInfo", new Vector2(-1f, 0f), true, ImGuiWindowFlags.AlwaysVerticalScrollbar))
+        {
+            var labelColor = ImGuiColors.DalamudGrey;
+            using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 2f * scale)))
+            {
+                var metaFlags = ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.PadOuterX;
+                if (ImGui.BeginTable("modelMetaOverview", 2, metaFlags))
+                {
+                    MetaRow(FontAwesomeIcon.Cube, "Object", _selectedObjectTab.ToString());
+                    MetaRow(FontAwesomeIcon.Fingerprint, "Hash", selected.Hash, UIColors.Get("LightlessBlue"));
+
+                    var pendingColor = selected.IsComputed ? (Vector4?)null : UIColors.Get("LightlessYellow");
+                    var triangleLabel = selected.IsComputed
+                        ? selected.Triangles.ToString("N0", CultureInfo.InvariantCulture)
+                        : "Pending";
+                    MetaRow(FontAwesomeIcon.ProjectDiagram, "Triangles", triangleLabel, pendingColor);
+
+                    var originalLabel = selected.IsComputed
+                        ? UiSharedService.ByteToString(selected.OriginalSize)
+                        : "Pending";
+                    var compressedLabel = selected.IsComputed
+                        ? UiSharedService.ByteToString(selected.CompressedSize)
+                        : "Pending";
+                    MetaRow(FontAwesomeIcon.Database, "Original", originalLabel, pendingColor);
+                    MetaRow(FontAwesomeIcon.CompressArrowsAlt, "Compressed", compressedLabel, pendingColor);
+
+                    ImGui.EndTable();
+                }
+            }
+
+            ImGuiHelpers.ScaledDummy(4);
+
+            if (selected.IsComputed)
+            {
+                var savedBytes = selected.OriginalSize - selected.CompressedSize;
+                var savedMagnitude = Math.Abs(savedBytes);
+                var savedColor = savedBytes > 0 ? UIColors.Get("LightlessGreen")
+                    : savedBytes < 0 ? UIColors.Get("DimRed")
+                    : ImGuiColors.DalamudGrey;
+                var savedLabel = savedBytes > 0 ? "Saved" : savedBytes < 0 ? "Over" : "Delta";
+                var savedPercent = selected.OriginalSize > 0 && savedMagnitude > 0
+                    ? $"{savedMagnitude * 100d / selected.OriginalSize:0.#}%"
+                    : null;
+
+                using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 2f * scale)))
+                {
+                    var statFlags = ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.PadOuterX;
+                    if (ImGui.BeginTable("modelSizeSummary", 3, statFlags))
+                    {
+                        ImGui.TableNextRow();
+                        StatCell(FontAwesomeIcon.Database, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(selected.OriginalSize), "Original");
+                        StatCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(selected.CompressedSize), "Compressed");
+                        StatCell(FontAwesomeIcon.ChartLine, savedColor, savedMagnitude > 0 ? UiSharedService.ByteToString(savedMagnitude) : "No change", savedLabel, savedPercent, savedColor);
+                        ImGui.EndTable();
+                    }
+                }
+            }
+            else
+            {
+                UiSharedService.ColorTextWrapped("Size and triangle data are still being computed.", UIColors.Get("LightlessYellow"));
+            }
+
+            ImGuiHelpers.ScaledDummy(6);
+            DrawPathList("File Paths", selected.FilePaths, "No file paths recorded.");
+            DrawPathList("Game Paths", selected.GamePaths, "No game paths recorded.");
+
+            void MetaRow(FontAwesomeIcon icon, string label, string value, Vector4? valueColor = null)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                _uiSharedService.IconText(icon, labelColor);
+                ImGui.SameLine(0f, 4f * scale);
+                using (ImRaii.PushColor(ImGuiCol.Text, labelColor))
+                {
+                    ImGui.TextUnformatted(label);
+                }
+
+                ImGui.TableNextColumn();
+                if (valueColor.HasValue)
+                {
+                    using (ImRaii.PushColor(ImGuiCol.Text, valueColor.Value))
+                    {
+                        ImGui.TextUnformatted(value);
+                    }
+                }
+                else
+                {
+                    ImGui.TextUnformatted(value);
+                }
+            }
+
+            void StatCell(FontAwesomeIcon icon, Vector4 iconColor, string mainText, string caption, string? extra = null, Vector4? extraColor = null)
+            {
+                ImGui.TableNextColumn();
+                _uiSharedService.IconText(icon, iconColor);
+                ImGui.SameLine(0f, 4f * scale);
+                using (ImRaii.PushColor(ImGuiCol.Text, iconColor))
+                {
+                    ImGui.TextUnformatted(mainText);
+                }
+                using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
+                {
+                    ImGui.TextUnformatted(caption);
+                }
+                if (!string.IsNullOrEmpty(extra))
+                {
+                    ImGui.SameLine(0f, 4f * scale);
+                    using (ImRaii.PushColor(ImGuiCol.Text, extraColor ?? iconColor))
+                    {
+                        ImGui.TextUnformatted(extra);
+                    }
+                }
+            }
+
+            void DrawPathList(string title, IReadOnlyList<string> entries, string emptyMessage)
+            {
+                var count = entries.Count;
+                using var headerDefault = ImRaii.PushColor(ImGuiCol.Header, UiSharedService.Color(new Vector4(0.15f, 0.15f, 0.18f, 0.95f)));
+                using var headerHover = ImRaii.PushColor(ImGuiCol.HeaderHovered, UiSharedService.Color(new Vector4(0.2f, 0.2f, 0.25f, 1f)));
+                using var headerActive = ImRaii.PushColor(ImGuiCol.HeaderActive, UiSharedService.Color(new Vector4(0.25f, 0.25f, 0.3f, 1f)));
+                var label = $"{title} ({count})";
+                if (!ImGui.CollapsingHeader(label, count == 0 ? ImGuiTreeNodeFlags.Leaf : ImGuiTreeNodeFlags.None))
+                {
+                    return;
+                }
+
+                if (count == 0)
+                {
+                    UiSharedService.ColorText(emptyMessage, ImGuiColors.DalamudGrey);
+                    return;
+                }
+
+                var tableFlags = ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoHostExtendX | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter;
+                if (ImGui.BeginTable($"{title}Table", 2, tableFlags))
+                {
+                    ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed, 28f * scale);
+                    ImGui.TableSetupColumn("Path", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableHeadersRow();
+
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        ImGui.TableNextRow();
+                        ImGui.TableNextColumn();
+                        ImGui.TextUnformatted($"{i + 1}.");
+
+                        ImGui.TableNextColumn();
+                        var wrapPos = ImGui.GetCursorPosX() + ImGui.GetColumnWidth();
+                        ImGui.PushTextWrapPos(wrapPos);
+                        ImGui.TextUnformatted(entries[i]);
+                        ImGui.PopTextWrapPos();
+                    }
+
+                    ImGui.EndTable();
+                }
+            }
+        }
     }
 
     private void DrawSelectedFileDetails(IGrouping<string, CharacterAnalyzer.FileDataEntry>? fileGroup)
@@ -1955,6 +3493,17 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             InvalidateTextureRows();
         }
+#if DEBUG
+        ImGui.SameLine();
+        using (ImRaii.Disabled(conversionRunning || !UiSharedService.CtrlPressed()))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Cog, "Preview popup (debug)", 200f * scale))
+            {
+                OpenCompressionDebugModal();
+            }
+        }
+        UiSharedService.AttachToolTip("Hold CTRL to open the compression popup preview.");
+#endif
 
         TextureRow? lastSelected = null;
         using (var table = ImRaii.Table("textureDataTable", 9,
@@ -1973,26 +3522,56 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 ImGui.TableSetupColumn("Original", ImGuiTableColumnFlags.PreferSortDescending);
                 ImGui.TableSetupColumn("Compressed", ImGuiTableColumnFlags.PreferSortDescending);
                 ImGui.TableSetupScrollFreeze(0, 1);
-                ImGui.TableHeadersRow();
+                DrawTextureTableHeaderRow();
 
                 var targets = _textureCompressionService.SelectableTargets;
 
                 IEnumerable<TextureRow> orderedRows = rows;
                 var sortSpecs = ImGui.TableGetSortSpecs();
+                var sizeSortColumn = -1;
+                var sizeSortDirection = ImGuiSortDirection.Ascending;
                 if (sortSpecs.SpecsCount > 0)
                 {
                     var spec = sortSpecs.Specs[0];
-                    orderedRows = spec.ColumnIndex switch
+                    if (spec.ColumnIndex is 7 or 8)
                     {
-                        7 => spec.SortDirection == ImGuiSortDirection.Ascending
-                            ? rows.OrderBy(r => r.OriginalSize)
-                            : rows.OrderByDescending(r => r.OriginalSize),
-                        8 => spec.SortDirection == ImGuiSortDirection.Ascending
-                            ? rows.OrderBy(r => r.CompressedSize)
-                            : rows.OrderByDescending(r => r.CompressedSize),
-                        _ => rows
-                    };
+                        sizeSortColumn = spec.ColumnIndex;
+                        sizeSortDirection = spec.SortDirection;
+                    }
+                }
 
+                var hasSizeSort = sizeSortColumn != -1;
+                var indexedRows = rows.Select((row, idx) => (row, idx));
+
+                if (_textureFormatSortMode != TextureFormatSortMode.None)
+                {
+                    bool compressedFirst = _textureFormatSortMode == TextureFormatSortMode.CompressedFirst;
+                    int GroupKey(TextureRow row) => row.IsAlreadyCompressed == compressedFirst ? 0 : 1;
+                    long SizeKey(TextureRow row) => sizeSortColumn == 7 ? row.OriginalSize : row.CompressedSize;
+
+                    var ordered = indexedRows.OrderBy(pair => GroupKey(pair.row));
+                    if (hasSizeSort)
+                    {
+                        ordered = sizeSortDirection == ImGuiSortDirection.Ascending
+                            ? ordered.ThenBy(pair => SizeKey(pair.row))
+                            : ordered.ThenByDescending(pair => SizeKey(pair.row));
+                    }
+
+                    orderedRows = ordered
+                        .ThenBy(pair => pair.idx)
+                        .Select(pair => pair.row);
+                }
+                else if (hasSizeSort)
+                {
+                    long SizeKey(TextureRow row) => sizeSortColumn == 7 ? row.OriginalSize : row.CompressedSize;
+
+                    orderedRows = sizeSortDirection == ImGuiSortDirection.Ascending
+                        ? indexedRows.OrderBy(pair => SizeKey(pair.row)).ThenBy(pair => pair.idx).Select(pair => pair.row)
+                        : indexedRows.OrderByDescending(pair => SizeKey(pair.row)).ThenBy(pair => pair.idx).Select(pair => pair.row);
+                }
+
+                if (sortSpecs.SpecsCount > 0)
+                {
                     sortSpecs.SpecsDirty = false;
                 }
 
@@ -2034,6 +3613,79 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
     }
+
+    private void DrawTextureTableHeaderRow()
+    {
+        ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
+
+        DrawHeaderCell(0, "##select");
+        DrawHeaderCell(1, "Texture");
+        DrawHeaderCell(2, "Slot");
+        DrawHeaderCell(3, "Map");
+        DrawFormatHeaderCell();
+        DrawHeaderCell(5, "Recommended");
+        DrawHeaderCell(6, "Target");
+        DrawHeaderCell(7, "Original");
+        DrawHeaderCell(8, "Compressed");
+    }
+
+    private static void DrawHeaderCell(int columnIndex, string label)
+    {
+        ImGui.TableSetColumnIndex(columnIndex);
+        ImGui.TableHeader(label);
+    }
+
+    private void DrawFormatHeaderCell()
+    {
+        ImGui.TableSetColumnIndex(4);
+        ImGui.TableHeader(GetFormatHeaderLabel());
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+        {
+            CycleTextureFormatSortMode();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Click to cycle sort: normal, compressed first, uncompressed first.");
+        }
+    }
+
+    private string GetFormatHeaderLabel()
+        => _textureFormatSortMode switch
+        {
+            TextureFormatSortMode.CompressedFirst => "Format (C)##formatHeader",
+            TextureFormatSortMode.UncompressedFirst => "Format (U)##formatHeader",
+            _ => "Format##formatHeader"
+        };
+
+    private void SetTextureFormatSortMode(TextureFormatSortMode mode, bool persist = true)
+    {
+        if (_textureFormatSortMode == mode)
+        {
+            return;
+        }
+
+        _textureFormatSortMode = mode;
+        if (persist)
+        {
+            _configService.Current.TextureFormatSortMode = mode;
+            _configService.Save();
+        }
+    }
+
+    private void CycleTextureFormatSortMode()
+    {
+        var nextMode = _textureFormatSortMode switch
+        {
+            TextureFormatSortMode.None => TextureFormatSortMode.CompressedFirst,
+            TextureFormatSortMode.CompressedFirst => TextureFormatSortMode.UncompressedFirst,
+            _ => TextureFormatSortMode.None
+        };
+
+        SetTextureFormatSortMode(nextMode);
+    }
+
     private void StartTextureConversion()
     {
         if (_conversionTask != null && !_conversionTask.IsCompleted)
@@ -2067,8 +3719,44 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _conversionCurrentFileProgress = 0;
         _conversionFailed = false;
 
-        _conversionTask = RunTextureConversionAsync(requests, _conversionCancellationTokenSource.Token);
+        var conversionToken = _conversionCancellationTokenSource.Token;
+        _conversionTask = _processingQueue.Enqueue(
+            queueToken => RunTextureConversionAsync(requests, queueToken),
+            conversionToken);
         _showModal = true;
+    }
+
+    private void StartModelDecimationBatch()
+    {
+        if (_modelDecimationTask != null && !_modelDecimationTask.IsCompleted)
+        {
+            return;
+        }
+
+        if (_cachedAnalysis == null)
+        {
+            return;
+        }
+
+        var selectedEntries = _cachedAnalysis.Values
+            .SelectMany(entries => entries.Values)
+            .Where(entry => string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
+            .Where(entry => _selectedModelKeys.Contains(entry.Hash))
+            .ToList();
+
+        if (selectedEntries.Count == 0)
+        {
+            return;
+        }
+
+        _modelDecimationCts = _modelDecimationCts.CancelRecreate();
+        _modelDecimationTotalJobs = selectedEntries.Count;
+        _modelDecimationCurrentProgress = 0;
+        _modelDecimationCurrentHash = string.Empty;
+        _modelDecimationFailed = false;
+
+        var settings = GetBatchDecimationSettings();
+        _modelDecimationTask = RunModelDecimationAsync(selectedEntries, settings, _modelDecimationCts.Token);
     }
 
     private async Task RunTextureConversionAsync(List<TextureCompressionRequest> requests, CancellationToken token)
@@ -2092,7 +3780,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 {
                     try
                     {
-                        await _characterAnalyzer.UpdateFileEntriesAsync(affectedPaths, token).ConfigureAwait(false);
+                        await _characterAnalyzer.UpdateFileEntriesAsync(affectedPaths, token, force: true).ConfigureAwait(false);
                         _hasUpdate = true;
                     }
                     catch (OperationCanceledException)
@@ -2123,6 +3811,81 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
+    private async Task RunModelDecimationAsync(
+        List<CharacterAnalyzer.FileDataEntry> entries,
+        ModelDecimationSettings settings,
+        CancellationToken token)
+    {
+        var affectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var completed = 0;
+            foreach (var entry in entries)
+            {
+                token.ThrowIfCancellationRequested();
+
+                var sourcePath = entry.FilePaths.FirstOrDefault();
+                _modelDecimationCurrentHash = string.IsNullOrWhiteSpace(sourcePath)
+                    ? entry.Hash
+                    : Path.GetFileName(sourcePath);
+                _modelDecimationCurrentProgress = completed;
+                if (string.IsNullOrWhiteSpace(sourcePath))
+                {
+                    completed++;
+                    continue;
+                }
+
+                _modelDecimationService.ScheduleBatchDecimation(entry.Hash, sourcePath, settings);
+                await _modelDecimationService.WaitForPendingJobsAsync(new[] { entry.Hash }, token).ConfigureAwait(false);
+
+                affectedPaths.Add(sourcePath);
+                completed++;
+                _modelDecimationCurrentProgress = completed;
+            }
+
+            if (!token.IsCancellationRequested && affectedPaths.Count > 0)
+            {
+                await _characterAnalyzer.UpdateFileEntriesAsync(affectedPaths, token, force: true).ConfigureAwait(false);
+                _hasUpdate = true;
+                try
+                {
+                    _ipcManager.Penumbra.RequestImmediateRedraw(0, RedrawType.Redraw);
+                }
+                catch (Exception redrawEx)
+                {
+                    _logger.LogWarning(redrawEx, "Failed to request redraw after batch model decimation.");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogInformation("Model decimation batch was cancelled.");
+        }
+        catch (Exception ex)
+        {
+            _modelDecimationFailed = true;
+            _logger.LogError(ex, "Model decimation batch failed.");
+        }
+        finally
+        {
+            _modelDecimationCurrentHash = string.Empty;
+            _selectedModelKeys.Clear();
+        }
+    }
+
+    private ModelDecimationSettings GetBatchDecimationSettings()
+    {
+        var config = _playerPerformanceConfig.Current;
+        var ratio = Math.Clamp(config.BatchModelDecimationTargetRatio, 0.01, 0.99);
+        var advanced = config.ModelDecimationAdvanced;
+        return new ModelDecimationSettings(
+            Math.Max(0, config.BatchModelDecimationTriangleThreshold),
+            ratio,
+            config.BatchModelDecimationNormalizeTangents,
+            config.BatchModelDecimationAvoidBodyIntersection,
+            advanced);
+    }
+
     private bool DrawVerticalResizeHandle(
         string id,
         float topY,
@@ -2133,12 +3896,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         out bool isDragging,
         bool invert = false,
         bool showToggle = false,
-        bool isCollapsed = false)
+        bool isCollapsed = false,
+        float? splitterWidthOverride = null)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var splitterWidth = (showToggle
+        var baseWidth = splitterWidthOverride ?? (showToggle
             ? (isCollapsed ? TextureDetailSplitterCollapsedWidth : TextureDetailSplitterWidth)
-            : TextureFilterSplitterWidth) * scale;
+            : TextureFilterSplitterWidth);
+        var splitterWidth = baseWidth * scale;
         ImGui.SameLine();
         var cursor = ImGui.GetCursorPos();
         var contentMin = ImGui.GetWindowContentRegionMin();
@@ -2183,7 +3948,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         bool toggleClicked = false;
         if (showToggle)
         {
-            var icon = isCollapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronLeft;
+            var icon = !isCollapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronLeft;
             Vector2 iconSize;
             using (_uiSharedService.IconFont.Push())
             {
@@ -2235,6 +4000,55 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         ImGui.SetCursorPos(new Vector2(cursor.X + splitterWidth + ImGui.GetStyle().ItemSpacing.X, cursor.Y));
         return toggleClicked;
+    }
+
+    private void DrawHorizontalResizeHandle(
+        string id,
+        ref float topHeight,
+        float minHeight,
+        float maxHeight,
+        out bool isDragging,
+        bool invert = false,
+        float? splitterHeightOverride = null)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var baseHeight = splitterHeightOverride ?? ModelBatchSplitterHeight;
+        var splitterHeight = baseHeight * scale;
+        var width = ImGui.GetContentRegionAvail().X;
+        if (width <= 0f || splitterHeight <= 0f)
+        {
+            isDragging = false;
+            return;
+        }
+
+        ImGui.InvisibleButton(id, new Vector2(width, splitterHeight));
+        var drawList = ImGui.GetWindowDrawList();
+        var rectMin = ImGui.GetItemRectMin();
+        var rectMax = ImGui.GetItemRectMax();
+        var windowPos = ImGui.GetWindowPos();
+        var contentMin = ImGui.GetWindowContentRegionMin();
+        var contentMax = ImGui.GetWindowContentRegionMax();
+        var clipMin = windowPos + contentMin;
+        var clipMax = windowPos + contentMax;
+        drawList.PushClipRect(clipMin, clipMax, true);
+
+        var hovered = ImGui.IsItemHovered();
+        isDragging = ImGui.IsItemActive();
+        var baseColor = UIColors.Get("ButtonDefault");
+        var hoverColor = UIColors.Get("LightlessPurple");
+        var activeColor = UIColors.Get("LightlessPurpleActive");
+        var handleColor = isDragging ? activeColor : hovered ? hoverColor : baseColor;
+        var rounding = ImGui.GetStyle().FrameRounding;
+        drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(handleColor), rounding);
+        drawList.AddRect(rectMin, rectMax, UiSharedService.Color(new Vector4(1f, 1f, 1f, 0.12f)), rounding);
+        drawList.PopClipRect();
+
+        if (isDragging)
+        {
+            var delta = ImGui.GetIO().MouseDelta.Y / scale;
+            topHeight += invert ? -delta : delta;
+            topHeight = Math.Clamp(topHeight, minHeight, maxHeight);
+        }
     }
 
     private (IDalamudTextureWrap? Texture, bool IsLoading, string? Error) GetTexturePreview(TextureRow row)
@@ -2335,9 +4149,28 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     {
         if (_texturePreviews.TryGetValue(key, out var state))
         {
+            var loadTask = state.LoadTask;
+            if (loadTask is { IsCompleted: false })
+            {
+                _ = loadTask.ContinueWith(_ =>
+                {
+                    state.Texture?.Dispose();
+                }, TaskScheduler.Default);
+            }
+
             state.Texture?.Dispose();
             _texturePreviews.Remove(key);
         }
+    }
+
+    private void ClearHoverPreview(TextureRow row)
+    {
+        if (string.Equals(_selectedTextureKey, row.Key, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ResetPreview(row.Key);
     }
 
     private TextureResolutionInfo? GetTextureResolution(TextureRow row)
@@ -2440,7 +4273,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             UiSharedService.AttachToolTip("Already stored in a compressed format; additional compression is disabled.");
         }
 
-        DrawSelectableColumn(isSelected, () =>
+        var nameHovered = DrawSelectableColumn(isSelected, () =>
         {
             var selectableLabel = $"{row.DisplayName}##texName{index}";
             if (ImGui.Selectable(selectableLabel, isSelected))
@@ -2448,20 +4281,20 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 _selectedTextureKey = isSelected ? string.Empty : key;
             }
 
-            return () => UiSharedService.AttachToolTip($"{row.PrimaryFilePath}{UiSharedService.TooltipSeparator}{string.Join(Environment.NewLine, row.GamePaths)}");
+            return null;
         });
 
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             ImGui.TextUnformatted(row.Slot);
             return null;
         });
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             ImGui.TextUnformatted(row.MapKind.ToString());
             return null;
         });
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             Action? tooltipAction = null;
             ImGui.TextUnformatted(row.Format);
@@ -2475,7 +4308,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return tooltipAction;
         });
 
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             if (row.SuggestedTarget.HasValue)
             {
@@ -2537,19 +4370,21 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             UiSharedService.AttachToolTip("This texture is already compressed and cannot be processed again.");
         }
 
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             ImGui.TextUnformatted(UiSharedService.ByteToString(row.OriginalSize));
             return null;
         });
-        DrawSelectableColumn(isSelected, () =>
+        _ = DrawSelectableColumn(isSelected, () =>
         {
             ImGui.TextUnformatted(UiSharedService.ByteToString(row.CompressedSize));
             return null;
         });
+
+        DrawTextureRowHoverTooltip(row, nameHovered);
     }
 
-    private static void DrawSelectableColumn(bool isSelected, Func<Action?> draw)
+    private static bool DrawSelectableColumn(bool isSelected, Func<Action?> draw)
     {
         ImGui.TableNextColumn();
         if (isSelected)
@@ -2558,6 +4393,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
 
         var after = draw();
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
 
         if (isSelected)
         {
@@ -2565,6 +4401,127 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
 
         after?.Invoke();
+        return hovered;
+    }
+
+    private void DrawTextureRowHoverTooltip(TextureRow row, bool isHovered)
+    {
+        if (!isHovered)
+        {
+            if (string.Equals(_textureHoverKey, row.Key, StringComparison.Ordinal))
+            {
+                _textureHoverKey = string.Empty;
+                _textureHoverStartTime = 0;
+                ClearHoverPreview(row);
+            }
+            return;
+        }
+
+        var now = ImGui.GetTime();
+        if (!string.Equals(_textureHoverKey, row.Key, StringComparison.Ordinal))
+        {
+            _textureHoverKey = row.Key;
+            _textureHoverStartTime = now;
+        }
+
+        var elapsed = now - _textureHoverStartTime;
+        if (elapsed < TextureHoverPreviewDelaySeconds)
+        {
+            var progress = (float)Math.Clamp(elapsed / TextureHoverPreviewDelaySeconds, 0f, 1f);
+            DrawTextureRowTextTooltip(row, progress);
+            return;
+        }
+
+        DrawTextureRowPreviewTooltip(row);
+    }
+
+    private void DrawTextureRowTextTooltip(TextureRow row, float progress)
+    {
+        ImGui.BeginTooltip();
+        ImGui.SetWindowFontScale(1f);
+        DrawTextureRowTooltipBody(row);
+        ImGuiHelpers.ScaledDummy(4);
+        DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
+        ImGui.EndTooltip();
+    }
+
+    private void DrawTextureRowPreviewTooltip(TextureRow row)
+    {
+        ImGui.BeginTooltip();
+        ImGui.SetWindowFontScale(1f);
+
+        DrawTextureRowTooltipBody(row);
+        ImGuiHelpers.ScaledDummy(4);
+
+        var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
+        var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
+        if (previewTexture != null)
+        {
+            ImGui.Image(previewTexture.Handle, previewSize);
+        }
+        else
+        {
+            using (ImRaii.Child("textureHoverPreview", previewSize, true))
+            {
+                UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
+            }
+        }
+        ImGui.EndTooltip();
+    }
+
+    private static void DrawTextureRowTooltipBody(TextureRow row)
+    {
+        var text = row.GamePaths.Count > 0
+            ? $"{row.PrimaryFilePath}{UiSharedService.TooltipSeparator}{string.Join(Environment.NewLine, row.GamePaths)}"
+            : row.PrimaryFilePath;
+
+        var wrapWidth = GetTextureHoverTooltipWidth();
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + wrapWidth);
+        if (text.Contains(UiSharedService.TooltipSeparator, StringComparison.Ordinal))
+        {
+            var splitText = text.Split(UiSharedService.TooltipSeparator, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < splitText.Length; i++)
+            {
+                ImGui.TextUnformatted(splitText[i]);
+                if (i != splitText.Length - 1)
+                {
+                    ImGui.Separator();
+                }
+            }
+        }
+        else
+        {
+            ImGui.TextUnformatted(text);
+        }
+        ImGui.PopTextWrapPos();
+    }
+
+    private static void DrawTextureHoverProgressBar(float progress, float width)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var barHeight = 4f * scale;
+        var barWidth = width > 0f ? width : -1f;
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 3f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, Vector2.Zero))
+        using (ImRaii.PushColor(ImGuiCol.PlotHistogram, UiSharedService.Color(UIColors.Get("LightlessPurple"))))
+        {
+            ImGui.ProgressBar(progress, new Vector2(barWidth, barHeight), string.Empty);
+        }
+    }
+
+    private static float GetTextureHoverTooltipWidth()
+        => ImGui.GetFontSize() * 35f;
+
+    private static float GetTooltipContentWidth()
+    {
+        var min = ImGui.GetWindowContentRegionMin();
+        var max = ImGui.GetWindowContentRegionMax();
+        var width = max.X - min.X;
+        if (width <= 0f)
+        {
+            width = ImGui.GetContentRegionAvail().X;
+        }
+        return width;
     }
 
     private static void ApplyTextureRowBackground(TextureRow row, bool isSelected)
@@ -2887,24 +4844,33 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void DrawTable(IGrouping<string, CharacterAnalyzer.FileDataEntry> fileGroup)
     {
-        var tableColumns = string.Equals(fileGroup.Key, "mdl", StringComparison.Ordinal) ? 6 : 5;
+        var isModel = string.Equals(fileGroup.Key, "mdl", StringComparison.OrdinalIgnoreCase);
+        var tableColumns = 5;
         var scale = ImGuiHelpers.GlobalScale;
+        var selectionAccent = UIColors.Get("LightlessOrange");
         using var table = ImRaii.Table("Analysis", tableColumns,
-            ImGuiTableFlags.Sortable | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV,
+            ImGuiTableFlags.Sortable | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoHostExtendX,
             new Vector2(-1f, 0f));
         if (!table.Success)
         {
             return;
         }
 
-        ImGui.TableSetupColumn("Hash");
-        ImGui.TableSetupColumn("Filepaths");
-        ImGui.TableSetupColumn("Gamepaths");
-        ImGui.TableSetupColumn("Original Size");
-        ImGui.TableSetupColumn("Compressed Size");
-        if (string.Equals(fileGroup.Key, "mdl", StringComparison.Ordinal))
+        if (isModel)
         {
-            ImGui.TableSetupColumn("Triangles");
+            ImGui.TableSetupColumn("##select", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 32f * scale);
+            ImGui.TableSetupColumn("Model", ImGuiTableColumnFlags.WidthFixed, 380f * scale);
+            ImGui.TableSetupColumn("Triangles", ImGuiTableColumnFlags.WidthFixed, 120f * scale);
+            ImGui.TableSetupColumn("Original", ImGuiTableColumnFlags.WidthFixed, 140f * scale);
+            ImGui.TableSetupColumn("Compressed", ImGuiTableColumnFlags.WidthFixed, 140f * scale);
+        }
+        else
+        {
+            ImGui.TableSetupColumn("Hash", ImGuiTableColumnFlags.WidthFixed, 320f * scale);
+            ImGui.TableSetupColumn("Original", ImGuiTableColumnFlags.WidthFixed, 140f * scale);
+            ImGui.TableSetupColumn("Compressed", ImGuiTableColumnFlags.WidthFixed, 140f * scale);
+            ImGui.TableSetupColumn("File paths", ImGuiTableColumnFlags.WidthFixed, 90f * scale);
+            ImGui.TableSetupColumn("Game paths", ImGuiTableColumnFlags.WidthFixed, 90f * scale);
         }
 
         ImGui.TableSetupScrollFreeze(0, 1);
@@ -2916,73 +4882,192 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var spec = sortSpecs.Specs[0];
             bool ascending = spec.SortDirection == ImGuiSortDirection.Ascending;
 
-            switch (spec.ColumnIndex)
+            var columnIndex = (int)spec.ColumnIndex;
+            if (isModel)
             {
-                case 0:
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Key, ascending, StringComparer.Ordinal);
-                    break;
-                case 1:
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.FilePaths.Count, ascending);
-                    break;
-                case 2:
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.GamePaths.Count, ascending);
-                    break;
-                case 3:
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.OriginalSize, ascending);
-                    break;
-                case 4:
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.CompressedSize, ascending);
-                    break;
-                case 5 when string.Equals(fileGroup.Key, "mdl", StringComparison.Ordinal):
+                if (columnIndex == 0)
+                {
+                    // checkbox column
+                }
+                else if (columnIndex == 1)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => GetModelDisplayName(pair.Value), ascending, StringComparer.OrdinalIgnoreCase);
+                }
+                else if (columnIndex == 2)
+                {
                     SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.Triangles, ascending);
-                    break;
+                }
+                else if (columnIndex == 3)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.OriginalSize, ascending);
+                }
+                else if (columnIndex == 4)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.CompressedSize, ascending);
+                }
+            }
+            else
+            {
+                if (columnIndex == 0)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Key, ascending, StringComparer.Ordinal);
+                }
+                else if (columnIndex == 1)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.OriginalSize, ascending);
+                }
+                else if (columnIndex == 2)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.CompressedSize, ascending);
+                }
+                else if (columnIndex == 3)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.FilePaths.Count, ascending);
+                }
+                else if (columnIndex == 4)
+                {
+                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.GamePaths.Count, ascending);
+                }
             }
 
             sortSpecs.SpecsDirty = false;
         }
 
-        foreach (var item in fileGroup)
+        IEnumerable<CharacterAnalyzer.FileDataEntry> entries = fileGroup;
+        if (isModel && !string.IsNullOrWhiteSpace(_modelSearch))
         {
-            using var textColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(0, 0, 0, 1), string.Equals(item.Hash, _selectedHash, StringComparison.Ordinal));
-            using var missingColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(1, 1, 1, 1), !item.IsComputed);
-            ImGui.TableNextColumn();
-            if (!item.IsComputed)
-            {
-                var warning = UiSharedService.Color(UIColors.Get("DimRed"));
-                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, warning);
-                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, warning);
-            }
-            if (string.Equals(_selectedHash, item.Hash, StringComparison.Ordinal))
-            {
-                var highlight = UiSharedService.Color(UIColors.Get("LightlessYellow"));
-                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, highlight);
-                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, highlight);
-            }
-            ImGui.TextUnformatted(item.Hash);
-            if (ImGui.IsItemClicked())
-            {
-                _selectedHash = string.Equals(_selectedHash, item.Hash, StringComparison.Ordinal)
-                    ? string.Empty
-                    : item.Hash;
-            }
+            var term = _modelSearch.Trim();
+            entries = fileGroup.Where(entry =>
+                entry.Hash.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || GetModelDisplayName(entry).Contains(term, StringComparison.OrdinalIgnoreCase)
+                || entry.FilePaths.Exists(path => path.Contains(term, StringComparison.OrdinalIgnoreCase))
+                || entry.GamePaths.Exists(path => path.Contains(term, StringComparison.OrdinalIgnoreCase)));
+        }
 
-            ImGui.TableNextColumn();
-            ImGui.TextUnformatted(item.FilePaths.Count.ToString());
-
-            ImGui.TableNextColumn();
-            ImGui.TextUnformatted(item.GamePaths.Count.ToString());
-
-            ImGui.TableNextColumn();
-            ImGui.TextUnformatted(UiSharedService.ByteToString(item.OriginalSize));
-
-            ImGui.TableNextColumn();
-            ImGui.TextUnformatted(UiSharedService.ByteToString(item.CompressedSize));
-
-            if (string.Equals(fileGroup.Key, "mdl", StringComparison.Ordinal))
+        foreach (var item in entries)
+        {
+            var isSelected = string.Equals(item.Hash, _selectedHash, StringComparison.Ordinal);
+            var defaultTextColor = ImGui.GetColorU32(ImGuiCol.Text);
+            if (isModel)
             {
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.Triangles.ToString());
+                var marked = _selectedModelKeys.Contains(item.Hash);
+                if (UiSharedService.CheckboxWithBorder($"##model-select-{item.Hash}", ref marked, selectionAccent, 1.5f))
+                {
+                    if (marked)
+                    {
+                        _selectedModelKeys.Add(item.Hash);
+                    }
+                    else
+                    {
+                        _selectedModelKeys.Remove(item.Hash);
+                    }
+                }
+
+                using (ImRaii.PushColor(ImGuiCol.Text, defaultTextColor))
+                {
+                    UiSharedService.AttachToolTip("Mark model for batch decimation.");
+                }
+                ImGui.TableNextColumn();
             }
+            else
+            {
+                ImGui.TableNextColumn();
+            }
+
+            using var textColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(0, 0, 0, 1), isSelected);
+            using var missingColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(1, 1, 1, 1), !item.IsComputed);
+            if (isModel)
+            {
+                if (!item.IsComputed)
+                {
+                    var warning = UiSharedService.Color(UIColors.Get("DimRed"));
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, warning);
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, warning);
+                }
+                if (isSelected)
+                {
+                    var highlight = UiSharedService.Color(UIColors.Get("LightlessYellow"));
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, highlight);
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, highlight);
+                }
+
+                var displayName = GetModelDisplayName(item);
+                ImGui.TextUnformatted(displayName);
+                using (ImRaii.PushColor(ImGuiCol.Text, defaultTextColor))
+                {
+                    UiSharedService.AttachToolTip($"Hash: {item.Hash}");
+                }
+                if (ImGui.IsItemClicked())
+                {
+                    _selectedHash = isSelected ? string.Empty : item.Hash;
+                }
+            }
+            else
+            {
+                if (!item.IsComputed)
+                {
+                    var warning = UiSharedService.Color(UIColors.Get("DimRed"));
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, warning);
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, warning);
+                }
+                if (isSelected)
+                {
+                    var highlight = UiSharedService.Color(UIColors.Get("LightlessYellow"));
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, highlight);
+                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, highlight);
+                }
+
+                ImGui.TextUnformatted(item.Hash);
+                if (ImGui.IsItemClicked())
+                {
+                    _selectedHash = isSelected ? string.Empty : item.Hash;
+                }
+            }
+
+            if (isModel)
+            {
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.IsComputed
+                    ? item.Triangles.ToString("N0", CultureInfo.InvariantCulture)
+                    : "Pending");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.CompressedSize) : "Pending");
+            }
+            else
+            {
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.CompressedSize) : "Pending");
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.FilePaths.Count.ToString(CultureInfo.InvariantCulture));
+                if (item.FilePaths.Count > 0)
+                {
+                    UiSharedService.AttachToolTip(string.Join(Environment.NewLine, item.FilePaths));
+                }
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.GamePaths.Count.ToString(CultureInfo.InvariantCulture));
+                if (item.GamePaths.Count > 0)
+                {
+                    UiSharedService.AttachToolTip(string.Join(Environment.NewLine, item.GamePaths));
+                }
+            }
+        }
+
+        static string GetModelDisplayName(CharacterAnalyzer.FileDataEntry entry)
+        {
+            var sourcePath = entry.FilePaths.FirstOrDefault();
+            return string.IsNullOrWhiteSpace(sourcePath)
+                ? entry.Hash
+                : Path.GetFileName(sourcePath);
         }
     }
 }

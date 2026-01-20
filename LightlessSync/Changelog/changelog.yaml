@@ -1,11 +1,86 @@
-tagline: "Lightless Sync v2.0.1"
-subline: "LIGHTLESS IS EVOLVING!!"
+tagline: "Lightless Sync v2.1.0"
+subline: "Location Sharing, Animation Scanning, Sync Improvements, Lifestream IPC, and More!"
 changelog:
+  - name: "v2.1.0"
+    tagline: "Happy New Year!"
+    date: "January 20 2026"
+   # be sure to set this every new version
+    isCurrent: true
+    versions:
+      - number: "Location Sharing (S/O to Tsubasa from the MareCN team for this feature!)"
+        icon: ""
+        items:
+          - "Are you TIRED of scrambling to find the address of the venue you're in to share with your friends? We are introducing Location Sharing! An optional feature where you can share your location with direct pairs temporarily [30 minutes, 1 hour, 3 hours] or until you turn it off for them. That's up to you!"
+          - "To share your location with a pair, click the three dots beside the pair and choose a duration to share with them."
+          - "To view the location of someone who's shared with you, simply hover over the globe icon!"
+      - number: "Model Optimization (Mesh Decimating)"
+        icon: ""
+        items:
+          - "This new option can automatically “simplify” incoming character meshes to help performance by reducing triangle counts. You choose how strong the reduction is (default/recommended is 80%). "
+          - "Decimation only kicks in when a mesh is above a certain triangle threshold, and only for the items that qualify for it and you selected for."
+          - "Hair meshes is always excluded, since simplifying hair meshes is very prone to breaking."
+          - "You can find everything under Settings → Performance → Model Optimization."
+          - "IF YOU HAVE USED DECIMATION IN TESTING, PLEASE CLEAR YOUR CACHE!" 
+      - number: "Animation (PAP) Validation (Safer animations)"
+        icon: ""
+        items:
+          - "Lightless now checks your currently animations to see if they work with your local skeleton/bone mod. If an animation matches, it’s included in what gets sent to other players. If it doesn’t, Lightless will skip it and write a warning to your log showing how many were skipped due to skeleton changes. Its defaulted to Unsafe (off). turn it on if you experience crashes from others users."
+          - "Lightless also does the same kind of check for incoming animation files, to make sure they match the body/skeleton they were sent with."
+          - "Because these checks can sometimes be a little picky, you can adjust how strict they are in Settings -> General -> Animation & Bones to reduce false positives."
+      - number: "UI Changes (Thanks to Choco for UI Changes)"
+        icon: ""
+        items:
+          - "The top part of the main screen has gotten a makeover. You can adjust the colors of the gradiant in the Color settings of Lightless."
+          - "Settings have gotten some changes as well to make this change more universal, and will use the same color settings."
+          - "The particle effects of the gradient are toggleable in 'Settings -> UI -> Behavior"
+          - "Instead of showing download/upload on bottom of Main UI, it will show VRAM usage and triangles with their optimization options next to it"  
+      - number: "LightFinder / ShellFinder"
+        icon: ""
+        items:
+          - "UI Changes that follow our new design follow the color codes for the Gradient top as the main screen does."
+          - "A list of players using LightFinder near you is now available."
+          - "Improved the look of ShellFinder; a new pop-up for the join screen is included. This will be merged into more spots later."
+      - number: "Syncing Changes"
+        icon: ""
+        items:
+          - "Fixed a bottleneck that caused hitching for some users."
+          - "Fixed a bug where files in the downscale directory were not being deleted correctly."
+          - "Improved performance tracking by tracking both original and effective triangle counts."
+          - "Improved owned object detection."
+          - "Reverted collection work to old way to mitigate the syncing and VFX issues." 
+          - "Fixed minion/mount/pet tracking to validate against player-related."
+          - "Added timeout support to Wait For Fully Loaded."
+          - "Enhanced pair handling to support model decimation. (Effective Triangles)."
+          - "Improved downloads through atomization."
+          - "Improved data management by only pushing to online pairs." 
+      - number: "Syncshell Admin Panel changes"
+        icon: ""
+        items:
+          - "Changes to banned userlist to allow for preemptive banning of users."
+          - "Fixed when you are the owner, the buttons aren't overflowing into the side."
+          - "Pruning has been fixed not to include online users. It will only focus on offline users now."
+          - "Fixed that moderators can finally broadcast the syncshell."
+      - number: "Bug Fixes"
+        icon: ""
+        items:
+          - "Fixed a bug in the client CI/CD workflow where the plugin was contained twice in the zip. This will cut down on overall plugin size."
+          - "Added new flags for certain ImGUI windows to fix focusing issues with Chat2."
+          - "Validating PTRs for the game objects to prevent crashing while switching characters."
+      - number: "Lifestream Plugin integration"
+        icon: ""
+        items:
+          - "We have added Lifestream as an optional plugin you can install to support multiple future implementations >:3. In the near future, you'll be able to go straight to your pair using the Lifestream plugin in as easy as one click. We are also cooking something up for now; it will simply show as an optional plugin."
+          - "Integrated Lifestream to Location Sharing to easily teleport to all plots/apartments, and most maps."
+      - number: "Q1 Roadmap"
+        icon: ""
+        items:
+          - "Diagnostics Window - Est. Feb"
+          - "Ability to set a location as a 'Home' in syncshells - Est. Mid-Late Feb"
+          - "Lifestream support for Syncshell Homes - Est. Mid-Late Feb"
+          - "Community-oriented feature - In Refinement (est. Mar/Apr)"
   - name: "v2.0.2"
     tagline: "Last update of 2025!... ... ... If Nothing breaks"
     date: "December 28 2025"
-   # be sure to set this every new version
-    isCurrent: true
     versions:
       - number: "Chat"
         icon: ""

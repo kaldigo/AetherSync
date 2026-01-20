@@ -47,7 +47,9 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 ImGuiWindowFlags.NoCollapse |
                 ImGuiWindowFlags.NoTitleBar |
                 ImGuiWindowFlags.NoScrollbar |
-                ImGuiWindowFlags.AlwaysAutoResize;  
+                ImGuiWindowFlags.NoFocusOnAppearing |
+                ImGuiWindowFlags.AlwaysAutoResize; 
+                
                 
         PositionCondition = ImGuiCond.Always;
         SizeCondition = ImGuiCond.FirstUseEver;

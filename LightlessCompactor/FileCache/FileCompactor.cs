@@ -1,6 +1,4 @@
-﻿using LightlessSync.LightlessConfiguration;
-using LightlessSync.Services;
-using LightlessSync.Services.Compactor;
+﻿using LightlessSync.Services.Compactor;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using System.Collections.Concurrent;
@@ -20,8 +18,8 @@ public sealed partial class FileCompactor : IDisposable
 
     private readonly ConcurrentDictionary<string, byte> _pendingCompactions;
     private readonly ILogger<FileCompactor> _logger;
-    private readonly LightlessConfigService _lightlessConfigService;
-    private readonly DalamudUtilService _dalamudUtilService;
+    private readonly ICompactorContext _context;
+    private readonly ICompactionExecutor _compactionExecutor;
 
     private readonly Channel<string> _compactionQueue;
     private readonly CancellationTokenSource _compactionCts = new();
@@ -59,12 +57,12 @@ public sealed partial class FileCompactor : IDisposable
         XPRESS16K = 3
     }
 
-    public FileCompactor(ILogger<FileCompactor> logger, LightlessConfigService lightlessConfigService, DalamudUtilService dalamudUtilService)
+    public FileCompactor(ILogger<FileCompactor> logger, ICompactorContext context, ICompactionExecutor compactionExecutor)
     {
         _pendingCompactions = new(StringComparer.OrdinalIgnoreCase);
-        _logger = logger;
-        _lightlessConfigService = lightlessConfigService;
-        _dalamudUtilService = dalamudUtilService;
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _context = context ?? throw new ArgumentNullException(nameof(context));
+        _compactionExecutor = compactionExecutor ?? throw new ArgumentNullException(nameof(compactionExecutor));
         _isWindows = OperatingSystem.IsWindows();
 
         _compactionQueue = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
@@ -94,7 +92,7 @@ public sealed partial class FileCompactor : IDisposable
 
         //Uses an batching service for the filefrag command on Linux
         _fragBatch = new BatchFilefragService(
-            useShell: _dalamudUtilService.IsWine,
+            useShell: _context.IsWine,
             log: _logger,
             batchSize: 64,
             flushMs: 25,
@@ -118,7 +116,7 @@ public sealed partial class FileCompactor : IDisposable
 
         try
         {
-            var folder = _lightlessConfigService.Current.CacheFolder;
+            var folder = _context.CacheFolder;
             if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
             {
                 if (_logger.IsEnabled(LogLevel.Warning))
@@ -127,7 +125,7 @@ public sealed partial class FileCompactor : IDisposable
                 return;
             }
 
-            var files = Directory.EnumerateFiles(folder).ToArray();
+            var files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).ToArray();
             var total = files.Length;
             Progress = $"0/{total}";
             if (total == 0) return;
@@ -155,7 +153,7 @@ public sealed partial class FileCompactor : IDisposable
                     {
                         if (compress)
                         {
-                            if (_lightlessConfigService.Current.UseCompactor)
+                            if (_context.UseCompactor)
                                 CompactFile(file, workerId);
                         }
                         else
@@ -221,8 +219,41 @@ public sealed partial class FileCompactor : IDisposable
 
         await File.WriteAllBytesAsync(filePath, bytes, token).ConfigureAwait(false);
 
-        if (_lightlessConfigService.Current.UseCompactor)
+        if (_context.UseCompactor)
             EnqueueCompaction(filePath);
+    }
+
+    /// <summary>
+    /// Notify the compactor that a file was written directly (streamed) so it can enqueue compaction.
+    /// </summary>
+    public void NotifyFileWritten(string filePath)
+    {
+        EnqueueCompaction(filePath);
+    }
+
+    public bool TryCompactFile(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        if (!_context.UseCompactor || !File.Exists(filePath))
+            return false;
+
+        try
+        {
+            CompactFile(filePath, workerId: -1);
+            return true;
+        }
+        catch (IOException ioEx)
+        {
+            _logger.LogDebug(ioEx, "File being read/written, skipping file: {file}", filePath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error compacting file: {file}", filePath);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -231,9 +262,9 @@ public sealed partial class FileCompactor : IDisposable
     /// <param name="path">Amount of blocks used in the disk</param>
     public long GetFileSizeOnDisk(FileInfo fileInfo)
     {
-        var fsType = GetFilesystemType(fileInfo.FullName, _dalamudUtilService.IsWine);
+        var fsType = GetFilesystemType(fileInfo.FullName, _context.IsWine);
 
-        if (fsType == FilesystemType.NTFS && !_dalamudUtilService.IsWine)
+        if (fsType == FilesystemType.NTFS && !_context.IsWine)
         {
             (bool flowControl, long value) = GetFileSizeNTFS(fileInfo);
             if (!flowControl)
@@ -290,7 +321,7 @@ public sealed partial class FileCompactor : IDisposable
     {
         try
         {
-            var blockSize = GetBlockSizeForPath(fileInfo.FullName, _logger, _dalamudUtilService.IsWine);
+            var blockSize = GetBlockSizeForPath(fileInfo.FullName, _logger, _context.IsWine);
             if (blockSize <= 0)
                 throw new InvalidOperationException($"Invalid block size {blockSize} for {fileInfo.FullName}");
 
@@ -330,7 +361,7 @@ public sealed partial class FileCompactor : IDisposable
             return;
         }
 
-        var fsType = GetFilesystemType(filePath, _dalamudUtilService.IsWine);
+        var fsType = GetFilesystemType(filePath, _context.IsWine);
         var oldSize = fi.Length;
         int blockSize = (int)(GetFileSizeOnDisk(fi) / 512);
 
@@ -346,7 +377,7 @@ public sealed partial class FileCompactor : IDisposable
             return;
         }
 
-        if (fsType == FilesystemType.NTFS && !_dalamudUtilService.IsWine)
+        if (fsType == FilesystemType.NTFS && !_context.IsWine)
         {
             if (!IsWOFCompactedFile(filePath))
             {
@@ -402,9 +433,9 @@ public sealed partial class FileCompactor : IDisposable
     private void DecompressFile(string filePath, int workerId)
     {
         _logger.LogDebug("[W{worker}] Decompress request: {file}", workerId, filePath);
-        var fsType = GetFilesystemType(filePath, _dalamudUtilService.IsWine);
+        var fsType = GetFilesystemType(filePath, _context.IsWine);
 
-        if (fsType == FilesystemType.NTFS && !_dalamudUtilService.IsWine)
+        if (fsType == FilesystemType.NTFS && !_context.IsWine)
         {
             try
             {
@@ -448,7 +479,7 @@ public sealed partial class FileCompactor : IDisposable
         {
             try
             {
-                bool isWine = _dalamudUtilService?.IsWine ?? false;
+                bool isWine = _context.IsWine;
                 string linuxPath = isWine ? ToLinuxPathIfWine(path, isWine) : path;
 
                 var opts = GetMountOptionsForPath(linuxPath);
@@ -961,7 +992,7 @@ public sealed partial class FileCompactor : IDisposable
         if (finished != bothTasks)
             return KillProcess(proc, outTask, errTask, token);
 
-        bool isWine = _dalamudUtilService?.IsWine ?? false;
+        bool isWine = _context.IsWine;
         if (!isWine)
         {
             try { proc.WaitForExit(); } catch { /* ignore quirks */ }
@@ -1005,7 +1036,7 @@ public sealed partial class FileCompactor : IDisposable
         if (string.IsNullOrWhiteSpace(filePath))
             return;
 
-        if (!_lightlessConfigService.Current.UseCompactor)
+        if (!_context.UseCompactor)
             return;
 
         if (!File.Exists(filePath))
@@ -1017,7 +1048,7 @@ public sealed partial class FileCompactor : IDisposable
         bool enqueued = false;
         try
         {
-            bool isWine = _dalamudUtilService?.IsWine ?? false;
+            bool isWine = _context.IsWine;
             var fsType = GetFilesystemType(filePath, isWine);
 
             // If under Wine, we should skip NTFS because its not Windows but might return NTFS.
@@ -1070,8 +1101,11 @@ public sealed partial class FileCompactor : IDisposable
 
                         try
                         {
-                            if (_lightlessConfigService.Current.UseCompactor && File.Exists(filePath))
-                                CompactFile(filePath, workerId);
+                            if (_context.UseCompactor && File.Exists(filePath))
+                            {
+                                if (!_compactionExecutor.TryCompact(filePath))
+                                    CompactFile(filePath, workerId);
+                            }
                         }
                         finally
                         {

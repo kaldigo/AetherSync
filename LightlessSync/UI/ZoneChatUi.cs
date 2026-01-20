@@ -1,5 +1,6 @@
 ﻿using System.Globalization;
 using System.Numerics;
+using System.Reflection;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Data.Enum;
@@ -8,9 +9,11 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Interface.Windowing;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.Chat;
@@ -22,7 +25,6 @@ using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using Dalamud.Interface.Textures.TextureWraps;
-using OtterGui.Text;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
@@ -39,6 +41,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private const string ReportPopupId = "Report Message##zone_chat_report_popup";
     private const string ChannelDragPayloadId = "zone_chat_channel_drag";
     private const string EmotePickerPopupId = "zone_chat_emote_picker";
+    private const string MentionPopupId = "zone_chat_mention_popup";
     private const int EmotePickerColumns = 10;
     private const float DefaultWindowOpacity = .97f;
     private const float DefaultUnfocusedWindowOpacity = 0.6f;
@@ -46,11 +49,37 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private const float MaxWindowOpacity = 1f;
     private const float MinChatFontScale = 0.75f;
     private const float MaxChatFontScale = 1.5f;
+    private const float MinEmoteScale = 0.5f;
+    private const float MaxEmoteScale = 2.0f;
     private const float UnfocusedFadeOutSpeed = 0.22f;
     private const float FocusFadeInSpeed = 2.0f;
     private const int ReportReasonMaxLength = 500;
     private const int ReportContextMaxLength = 1000;
     private const int MaxChannelNoteTabLength = 25;
+    private const int MaxBadgeDisplay = 99;
+    private const int MaxMentionSuggestions = 8;
+    private const int CollapsedMessageCountDisplayCap = 999;
+
+    private static readonly FieldInfo? FadeOutOriginField = typeof(Window).GetField("fadeOutOrigin", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? FadeOutSizeField = typeof(Window).GetField("fadeOutSize", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private enum ChatSettingsTab
+    {
+        General,
+        Messages,
+        Notifications,
+        Visibility,
+        Window
+    }
+
+    private static readonly UiSharedService.TabOption<ChatSettingsTab>[] ChatSettingsTabOptions =
+    [
+        new UiSharedService.TabOption<ChatSettingsTab>("General", ChatSettingsTab.General),
+        new UiSharedService.TabOption<ChatSettingsTab>("Messages", ChatSettingsTab.Messages),
+        new UiSharedService.TabOption<ChatSettingsTab>("Notifications", ChatSettingsTab.Notifications),
+        new UiSharedService.TabOption<ChatSettingsTab>("Visibility", ChatSettingsTab.Visibility),
+        new UiSharedService.TabOption<ChatSettingsTab>("Window", ChatSettingsTab.Window),
+    ];
 
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatService _zoneChatService;
@@ -67,6 +96,9 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private readonly Dictionary<string, string> _draftMessages = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _pendingDraftClears = new(StringComparer.Ordinal);
     private readonly ImGuiWindowFlags _unpinnedWindowFlags;
+    private string? _activeInputChannelKey;
+    private int _pendingDraftCursorPos = -1;
+    private string? _pendingDraftCursorChannelKey;
     private float _currentWindowOpacity = DefaultWindowOpacity;
     private float _baseWindowOpacity = DefaultWindowOpacity;
     private bool _isWindowPinned;
@@ -95,9 +127,19 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private string? _dragHoverKey;
     private bool _openEmotePicker;
     private string _emoteFilter = string.Empty;
+    private int _mentionSelectionIndex = -1;
+    private string? _mentionSelectionKey;
     private bool _HideStateActive;
     private bool _HideStateWasOpen;
     private bool _pushedStyle;
+    private ChatSettingsTab _selectedChatSettingsTab = ChatSettingsTab.General;
+    private bool _isWindowCollapsed;
+    private bool _wasWindowCollapsed;
+    private int _collapsedMessageCount;
+    private bool _forceExpandOnOpen;
+    private Vector2 _lastWindowPos;
+    private Vector2 _lastWindowSize;
+    private bool _hasWindowMetrics;
 
     public ZoneChatUi(
         ILogger<ZoneChatUi> logger,
@@ -159,7 +201,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var config = _chatConfigService.Current;
         var baseOpacity = Math.Clamp(config.ChatWindowOpacity, MinWindowOpacity, MaxWindowOpacity);
         _baseWindowOpacity = baseOpacity;
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1f);
         _pushedStyle = true;
 
         if (config.FadeWhenUnfocused)
@@ -205,10 +247,8 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private void ApplyUiVisibilitySettings()
     {
-        var config = _chatConfigService.Current;
         _uiBuilder.DisableUserUiHide = true;
-        _uiBuilder.DisableCutsceneUiHide = config.ShowInCutscenes;
-        _uiBuilder.DisableGposeUiHide = config.ShowInGpose;
+        _uiBuilder.DisableCutsceneUiHide = true;
     }
 
     private bool ShouldHide()
@@ -216,6 +256,16 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var config = _chatConfigService.Current;
 
         if (!config.ShowWhenUiHidden && _dalamudUtilService.IsGameUiHidden)
+        {
+            return true;
+        }
+
+        if (!config.ShowInGpose && _dalamudUtilService.IsInGpose)
+        {
+            return true;
+        }
+
+        if (!config.ShowInCutscenes && _dalamudUtilService.IsInCutscene)
         {
             return true;
         }
@@ -238,11 +288,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var config = _chatConfigService.Current;
         var isFocused = ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows);
         var isHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows);
-        if (config.FadeWhenUnfocused && isHovered && !isFocused)
-        {
-            ImGui.SetWindowFocus();
-        }
-
         _isWindowFocused = config.FadeWhenUnfocused ? (isFocused || isHovered) : isFocused;
 
         var contentAlpha = 1f;
@@ -256,14 +301,20 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var drawList = ImGui.GetWindowDrawList();
         var windowPos = ImGui.GetWindowPos();
         var windowSize = ImGui.GetWindowSize();
+        _lastWindowPos = windowPos;
+        _lastWindowSize = windowSize;
+        _hasWindowMetrics = true;
+        UpdateCollapsedState(isCollapsed: false);
         using var selune = Selune.Begin(_seluneBrush, drawList, windowPos, windowSize);
         var childBgColor = ImGui.GetStyle().Colors[(int)ImGuiCol.ChildBg];
         childBgColor.W *= _baseWindowOpacity;
         using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, childBgColor);
         DrawConnectionControls();
 
-        var channels = _zoneChatService.GetChannelsSnapshot();
+        IReadOnlyList<ChatChannelSnapshot> channels = _zoneChatService.GetChannelsSnapshot();
+        IReadOnlyList<ChatChannelSnapshot> visibleChannels = GetVisibleChannels(channels);
         DrawReportPopup();
+        CleanupDrafts(channels);
 
         if (channels.Count == 0)
         {
@@ -271,12 +322,18 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             ImGui.TextWrapped("No chat channels available.");
             ImGui.PopStyleColor();
         }
+        else if (visibleChannels.Count == 0)
+        {
+            EnsureSelectedChannel(visibleChannels);
+            ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudGrey3);
+            ImGui.TextWrapped("All chat channels are hidden. Open chat settings to show channels.");
+            ImGui.PopStyleColor();
+        }
         else
         {
-            EnsureSelectedChannel(channels);
-            CleanupDrafts(channels);
+            EnsureSelectedChannel(visibleChannels);
 
-            DrawChannelButtons(channels);
+            DrawChannelButtons(visibleChannels);
 
             if (_selectedChannelKey is null)
             {
@@ -284,10 +341,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            var activeChannel = channels.FirstOrDefault(channel => string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal));
+            ChatChannelSnapshot activeChannel = visibleChannels.FirstOrDefault(channel => string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal));
             if (activeChannel.Equals(default(ChatChannelSnapshot)))
             {
-                activeChannel = channels[0];
+                activeChannel = visibleChannels[0];
                 _selectedChannelKey = activeChannel.Key;
             }
 
@@ -322,6 +379,136 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         ImGui.PushStyleColor(ImGuiCol.TitleBgActive, new Vector4(titleBgActive.X, titleBgActive.Y, titleBgActive.Z, titleBgActive.W * alpha));
         ImGui.PushStyleColor(ImGuiCol.TitleBgCollapsed, new Vector4(titleBgCollapsed.X, titleBgCollapsed.Y, titleBgCollapsed.Z, titleBgCollapsed.W * alpha));
         _titleBarStylePopCount = 3;
+    }
+
+    private void DrawCollapsedMessageBadge(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize)
+    {
+        if (_collapsedMessageCount <= 0)
+        {
+            return;
+        }
+
+        var style = ImGui.GetStyle();
+        var titleBarHeight = ImGui.GetFontSize() + style.FramePadding.Y * 2f;
+        var scale = ImGuiHelpers.GlobalScale;
+
+        var displayCount = _collapsedMessageCount > CollapsedMessageCountDisplayCap
+            ? $"{CollapsedMessageCountDisplayCap}+"
+            : _collapsedMessageCount.ToString(CultureInfo.InvariantCulture);
+        var padding = new Vector2(8f, 3f) * scale;
+
+        var title = WindowName ?? string.Empty;
+        var titleSplitIndex = title.IndexOf("###", StringComparison.Ordinal);
+        if (titleSplitIndex >= 0)
+        {
+            title = title[..titleSplitIndex];
+        }
+        var titleSize = ImGui.CalcTextSize(title);
+        var leftEdge = windowPos.X + style.FramePadding.X + titleSize.X + style.ItemInnerSpacing.X + 6f * scale;
+
+        var buttonCount = GetTitleBarButtonCount();
+        var buttonWidth = ImGui.GetFrameHeight();
+        var buttonSpacing = style.ItemInnerSpacing.X;
+        var buttonArea = buttonCount > 0
+            ? (buttonWidth * buttonCount) + (buttonSpacing * (buttonCount - 1))
+            : 0f;
+        var rightEdge = windowPos.X + windowSize.X - style.FramePadding.X - buttonArea;
+        var availableWidth = rightEdge - leftEdge;
+        if (availableWidth <= 0f)
+        {
+            return;
+        }
+
+        string label = $"New messages: {displayCount}";
+        var textSize = ImGui.CalcTextSize(label);
+        var badgeSize = textSize + padding * 2f;
+        if (badgeSize.X > availableWidth)
+        {
+            label = $"New: {displayCount}";
+            textSize = ImGui.CalcTextSize(label);
+            badgeSize = textSize + padding * 2f;
+        }
+        if (badgeSize.X > availableWidth)
+        {
+            label = displayCount;
+            textSize = ImGui.CalcTextSize(label);
+            badgeSize = textSize + padding * 2f;
+        }
+        if (badgeSize.X > availableWidth)
+        {
+            return;
+        }
+
+        var posX = MathF.Max(leftEdge, rightEdge - badgeSize.X);
+        var posY = windowPos.Y + (titleBarHeight - badgeSize.Y) * 0.5f;
+        var badgeMin = new Vector2(posX, posY);
+        var badgeMax = badgeMin + badgeSize;
+
+        var time = (float)ImGui.GetTime();
+        var pulse = 0.6f + 0.2f * (1f + MathF.Sin(time * 2f));
+        var baseColor = UIColors.Get("DimRed");
+        var fillColor = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, baseColor.W * pulse);
+        drawList.AddRectFilled(badgeMin, badgeMax, ImGui.ColorConvertFloat4ToU32(fillColor), 6f * scale);
+        drawList.AddText(badgeMin + padding, ImGui.ColorConvertFloat4ToU32(ImGuiColors.DalamudWhite), label);
+    }
+
+    private int GetTitleBarButtonCount()
+    {
+        var count = 0;
+        if (!Flags.HasFlag(ImGuiWindowFlags.NoCollapse))
+        {
+            count++;
+        }
+
+        if (ShowCloseButton)
+        {
+            count++;
+        }
+
+        if (AllowPinning || AllowClickthrough)
+        {
+            count++;
+        }
+
+        count += TitleBarButtons?.Count ?? 0;
+        return count;
+    }
+
+    private void UpdateCollapsedState(bool isCollapsed)
+    {
+        if (isCollapsed != _wasWindowCollapsed)
+        {
+            _collapsedMessageCount = 0;
+            _wasWindowCollapsed = isCollapsed;
+        }
+
+        _isWindowCollapsed = isCollapsed;
+    }
+
+    private bool TryUpdateWindowMetricsFromBase()
+    {
+        if (FadeOutOriginField is null || FadeOutSizeField is null)
+        {
+            return false;
+        }
+
+        if (FadeOutOriginField.GetValue(this) is Vector2 pos && FadeOutSizeField.GetValue(this) is Vector2 size)
+        {
+            _lastWindowPos = pos;
+            _lastWindowSize = size;
+            _hasWindowMetrics = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsLikelyCollapsed(Vector2 windowSize)
+    {
+        var style = ImGui.GetStyle();
+        var titleHeight = ImGui.GetFontSize() + style.FramePadding.Y * 2f;
+        var threshold = titleHeight + style.WindowBorderSize * 2f + 2f * ImGuiHelpers.GlobalScale;
+        return windowSize.Y <= threshold;
     }
 
     private void DrawHeader(ChatChannelSnapshot channel)
@@ -411,6 +598,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var showTimestamps = _chatConfigService.Current.ShowMessageTimestamps;
         _chatEmoteService.EnsureGlobalEmotesLoaded();
         PairUiSnapshot? pairSnapshot = null;
+        MentionHighlightData? mentionHighlightData = null;
         var itemSpacing = ImGui.GetStyle().ItemSpacing.X;
 
         if (channel.Messages.Count == 0)
@@ -421,150 +609,190 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         else
         {
-            var itemHeight = ImGui.GetTextLineHeightWithSpacing();
-            using var clipper = ImUtf8.ListClipper(channel.Messages.Count, itemHeight);
-            while (clipper.Step())
+            if (channel.Type == ChatChannelType.Group)
             {
-                for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                pairSnapshot ??= _pairUiService.GetSnapshot();
+                mentionHighlightData = BuildMentionHighlightData(channel, pairSnapshot);
+            }
+
+            var messageCount = channel.Messages.Count;
+            var contentMaxX = ImGui.GetWindowContentRegionMax().X;
+            var cursorStartX = ImGui.GetCursorPosX();
+            var lineHeightWithSpacing = ImGui.GetTextLineHeightWithSpacing();
+            var prefix = new float[messageCount + 1];
+            var totalHeight = 0f;
+
+            for (var i = 0; i < messageCount; i++)
+            {
+                var messageHeight = MeasureMessageHeight(channel, channel.Messages[i], showTimestamps, cursorStartX, contentMaxX, itemSpacing, mentionHighlightData, ref pairSnapshot);
+                if (messageHeight <= 0f)
                 {
-                    var message = channel.Messages[i];
-                    ImGui.PushID(i);
+                    messageHeight = lineHeightWithSpacing;
+                }
 
-                    if (message.IsSystem)
+                totalHeight += messageHeight;
+                prefix[i + 1] = totalHeight;
+            }
+
+            var scrollY = ImGui.GetScrollY();
+            var windowHeight = ImGui.GetWindowHeight();
+            var startIndex = Math.Max(0, UpperBound(prefix, scrollY) - 1);
+            var endIndex = Math.Min(messageCount, LowerBound(prefix, scrollY + windowHeight));
+            startIndex = Math.Max(0, startIndex - 2);
+            endIndex = Math.Min(messageCount, endIndex + 2);
+
+            if (startIndex > 0)
+            {
+                ImGui.Dummy(new Vector2(1f, prefix[startIndex]));
+            }
+
+            for (var i = startIndex; i < endIndex; i++)
+            {
+                var message = channel.Messages[i];
+                ImGui.PushID(i);
+
+                if (message.IsSystem)
+                {
+                    DrawSystemEntry(message);
+                    ImGui.PopID();
+                    continue;
+                }
+
+                if (message.Payload is not { } payload)
+                {
+                    ImGui.PopID();
+                    continue;
+                }
+
+                var timestampText = string.Empty;
+                if (showTimestamps)
+                {
+                    timestampText = $"[{message.ReceivedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)}] ";
+                }
+                var color = message.FromSelf ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudWhite;
+                var showRoleIcons = false;
+                var isOwner = false;
+                var isModerator = false;
+                var isPinned = false;
+
+                if (channel.Type == ChatChannelType.Group
+                    && payload.Sender.Kind == ChatSenderKind.IdentifiedUser
+                    && payload.Sender.User is not null)
+                {
+                    pairSnapshot ??= _pairUiService.GetSnapshot();
+                    var groupId = channel.Descriptor.CustomKey;
+                    if (!string.IsNullOrWhiteSpace(groupId)
+                        && pairSnapshot.GroupsByGid.TryGetValue(groupId, out var groupInfo))
                     {
-                        DrawSystemEntry(message);
-                        ImGui.PopID();
-                        continue;
+                        var senderUid = payload.Sender.User.UID;
+                        isOwner = string.Equals(senderUid, groupInfo.OwnerUID, StringComparison.Ordinal);
+                        if (groupInfo.GroupPairUserInfos.TryGetValue(senderUid, out var info))
+                        {
+                            isModerator = info.IsModerator();
+                            isPinned = info.IsPinned();
+                        }
                     }
 
-                    if (message.Payload is not { } payload)
+                    showRoleIcons = isOwner || isModerator || isPinned;
+                }
+
+                ImGui.BeginGroup();
+                ImGui.PushStyleColor(ImGuiCol.Text, color);
+                var mentionContextOpen = false;
+                if (showRoleIcons)
+                {
+                    if (!string.IsNullOrEmpty(timestampText))
                     {
-                        ImGui.PopID();
-                        continue;
+                        ImGui.TextUnformatted(timestampText);
+                        ImGui.SameLine(0f, 0f);
                     }
 
-                    var timestampText = string.Empty;
-                    if (showTimestamps)
+                    var hasIcon = false;
+                    if (isModerator)
                     {
-                        timestampText = $"[{message.ReceivedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)}] ";
-                    }
-                    var color = message.FromSelf ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudWhite;
-                    var showRoleIcons = false;
-                    var isOwner = false;
-                    var isModerator = false;
-                    var isPinned = false;
-
-                    if (channel.Type == ChatChannelType.Group
-                        && payload.Sender.Kind == ChatSenderKind.IdentifiedUser
-                        && payload.Sender.User is not null)
-                    {
-                        pairSnapshot ??= _pairUiService.GetSnapshot();
-                        var groupId = channel.Descriptor.CustomKey;
-                        if (!string.IsNullOrWhiteSpace(groupId)
-                            && pairSnapshot.GroupsByGid.TryGetValue(groupId, out var groupInfo))
-                        {
-                            var senderUid = payload.Sender.User.UID;
-                            isOwner = string.Equals(senderUid, groupInfo.OwnerUID, StringComparison.Ordinal);
-                            if (groupInfo.GroupPairUserInfos.TryGetValue(senderUid, out var info))
-                            {
-                                isModerator = info.IsModerator();
-                                isPinned = info.IsPinned();
-                            }
-                        }
-
-                        showRoleIcons = isOwner || isModerator || isPinned;
+                        _uiSharedService.IconText(FontAwesomeIcon.UserShield, UIColors.Get("LightlessPurple"));
+                        UiSharedService.AttachToolTip("Moderator");
+                        hasIcon = true;
                     }
 
-                    ImGui.BeginGroup();
-                    ImGui.PushStyleColor(ImGuiCol.Text, color);
-                    if (showRoleIcons)
+                    if (isOwner)
                     {
-                        if (!string.IsNullOrEmpty(timestampText))
-                        {
-                            ImGui.TextUnformatted(timestampText);
-                            ImGui.SameLine(0f, 0f);
-                        }
-
-                        var hasIcon = false;
-                        if (isModerator)
-                        {
-                            _uiSharedService.IconText(FontAwesomeIcon.UserShield, UIColors.Get("LightlessPurple"));
-                            UiSharedService.AttachToolTip("Moderator");
-                            hasIcon = true;
-                        }
-
-                        if (isOwner)
-                        {
-                            if (hasIcon)
-                            {
-                                ImGui.SameLine(0f, itemSpacing);
-                            }
-
-                            _uiSharedService.IconText(FontAwesomeIcon.Crown, UIColors.Get("LightlessYellow"));
-                            UiSharedService.AttachToolTip("Owner");
-                            hasIcon = true;
-                        }
-
-                        if (isPinned)
-                        {
-                            if (hasIcon)
-                            {
-                                ImGui.SameLine(0f, itemSpacing);
-                            }
-
-                            _uiSharedService.IconText(FontAwesomeIcon.Thumbtack, UIColors.Get("LightlessBlue"));
-                            UiSharedService.AttachToolTip("Pinned");
-                            hasIcon = true;
-                        }
-
                         if (hasIcon)
                         {
                             ImGui.SameLine(0f, itemSpacing);
                         }
 
-                        var messageStartX = ImGui.GetCursorPosX();
-                        DrawChatMessageWithEmotes($"{message.DisplayName}: ", payload.Message, messageStartX);
+                        _uiSharedService.IconText(FontAwesomeIcon.Crown, UIColors.Get("LightlessYellow"));
+                        UiSharedService.AttachToolTip("Owner");
+                        hasIcon = true;
                     }
-                    else
-                    {
-                        var messageStartX = ImGui.GetCursorPosX();
-                        DrawChatMessageWithEmotes($"{timestampText}{message.DisplayName}: ", payload.Message, messageStartX);
-                    }
-                    ImGui.PopStyleColor();
-                    ImGui.EndGroup();
 
-                    ImGui.SetNextWindowSizeConstraints(
-                        new Vector2(190f * ImGuiHelpers.GlobalScale, 0f),
-                        new Vector2(float.MaxValue, float.MaxValue));
-                    if (ImGui.BeginPopupContextItem($"chat_msg_ctx##{channel.Key}_{i}"))
+                    if (isPinned)
                     {
-                        var contextLocalTimestamp = payload.SentAtUtc.ToLocalTime();
-                        var contextTimestampText = contextLocalTimestamp.ToString("yyyy-MM-dd HH:mm:ss 'UTC'z", CultureInfo.InvariantCulture);
-                        ImGui.TextDisabled(contextTimestampText);
-                        if (channel.Type == ChatChannelType.Group
-                            && payload.Sender.Kind == ChatSenderKind.IdentifiedUser
-                            && payload.Sender.User is not null)
+                        if (hasIcon)
                         {
-                            var aliasOrUid = payload.Sender.User.AliasOrUID;
-                            if (!string.IsNullOrWhiteSpace(aliasOrUid)
-                                && !string.Equals(message.DisplayName, aliasOrUid, StringComparison.Ordinal))
-                            {
-                                ImGui.TextDisabled(aliasOrUid);
-                            }
-                        }
-                        ImGui.Separator();
-
-                        var actionIndex = 0;
-                        foreach (var action in GetContextMenuActions(channel, message))
-                        {
-                            DrawContextMenuAction(action, actionIndex++);
+                            ImGui.SameLine(0f, itemSpacing);
                         }
 
-                        ImGui.EndPopup();
+                        _uiSharedService.IconText(FontAwesomeIcon.Thumbtack, UIColors.Get("LightlessBlue"));
+                        UiSharedService.AttachToolTip("Pinned");
+                        hasIcon = true;
                     }
 
-                    ImGui.PopID();
+                    if (hasIcon)
+                    {
+                        ImGui.SameLine(0f, itemSpacing);
+                    }
+
+                    var messageStartX = ImGui.GetCursorPosX();
+                    mentionContextOpen = DrawChatMessageWithEmotes($"{message.DisplayName}: ", payload.Message, messageStartX, mentionHighlightData);
                 }
+                else
+                {
+                    var messageStartX = ImGui.GetCursorPosX();
+                    mentionContextOpen = DrawChatMessageWithEmotes($"{timestampText}{message.DisplayName}: ", payload.Message, messageStartX, mentionHighlightData);
+                }
+                ImGui.PopStyleColor();
+                ImGui.EndGroup();
+
+                ImGui.SetNextWindowSizeConstraints(
+                    new Vector2(190f * ImGuiHelpers.GlobalScale, 0f),
+                    new Vector2(float.MaxValue, float.MaxValue));
+                var messagePopupFlags = ImGuiPopupFlags.MouseButtonRight | ImGuiPopupFlags.NoOpenOverExistingPopup;
+                if (!mentionContextOpen && ImGui.BeginPopupContextItem($"chat_msg_ctx##{channel.Key}_{i}", messagePopupFlags))
+                {
+                    var contextLocalTimestamp = payload.SentAtUtc.ToLocalTime();
+                    var contextTimestampText = contextLocalTimestamp.ToString("yyyy-MM-dd HH:mm:ss 'UTC'z", CultureInfo.InvariantCulture);
+                    ImGui.TextDisabled(contextTimestampText);
+                    if (channel.Type == ChatChannelType.Group
+                        && payload.Sender.Kind == ChatSenderKind.IdentifiedUser
+                        && payload.Sender.User is not null)
+                    {
+                        var aliasOrUid = payload.Sender.User.AliasOrUID;
+                        if (!string.IsNullOrWhiteSpace(aliasOrUid)
+                            && !string.Equals(message.DisplayName, aliasOrUid, StringComparison.Ordinal))
+                        {
+                            ImGui.TextDisabled(aliasOrUid);
+                        }
+                    }
+                    ImGui.Separator();
+
+                    var actionIndex = 0;
+                    foreach (var action in GetContextMenuActions(channel, message))
+                    {
+                        DrawContextMenuAction(action, actionIndex++);
+                    }
+
+                    ImGui.EndPopup();
+                }
+
+                ImGui.PopID();
+            }
+
+            var remainingHeight = totalHeight - prefix[endIndex];
+            if (remainingHeight > 0f)
+            {
+                ImGui.Dummy(new Vector2(1f, remainingHeight));
             }
         }
 
@@ -580,12 +808,15 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawChatMessageWithEmotes(string prefix, string message, float lineStartX)
+    private bool DrawChatMessageWithEmotes(string prefix, string message, float lineStartX, MentionHighlightData? mentionHighlightData)
     {
-        var segments = BuildChatSegments(prefix, message);
+        var segments = BuildChatSegments(prefix, message, mentionHighlightData);
         var firstOnLine = true;
-        var emoteSize = new Vector2(ImGui.GetTextLineHeight());
+        var emoteSizeValue = ImGui.GetTextLineHeight() * GetEmoteScale();
+        var emoteSize = new Vector2(emoteSizeValue);
         var remainingWidth = ImGui.GetContentRegionAvail().X;
+        var mentionIndex = 0;
+        var mentionContextOpen = false;
 
         foreach (var segment in segments)
         {
@@ -635,13 +866,102 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             }
             else
             {
-                ImGui.TextUnformatted(segment.Text);
+                if (segment.IsMention)
+                {
+                    Vector4 mentionColor = segment.IsSelfMention
+                        ? UIColors.Get("LightlessYellow")
+                        : UIColors.Get("LightlessPurple");
+                    ImGui.PushStyleColor(ImGuiCol.Text, mentionColor);
+                    ImGui.TextUnformatted(segment.Text);
+                    ImGui.PopStyleColor();
+                    mentionContextOpen |= DrawMentionContextMenu(segment.Text, mentionHighlightData, mentionIndex++);
+                }
+                else
+                {
+                    ImGui.TextUnformatted(segment.Text);
+                }
             }
 
             remainingWidth -= segmentWidth;
             firstOnLine = false;
         }
 
+        return mentionContextOpen;
+    }
+
+    private bool DrawMentionContextMenu(string mentionText, MentionHighlightData? mentionHighlightData, int mentionIndex)
+    {
+        string token = mentionText;
+        if (!string.IsNullOrEmpty(token) && token[0] == '@')
+        {
+            token = token[1..];
+        }
+
+        MentionUserInfo? mentionInfo = null;
+        if (mentionHighlightData.HasValue
+            && !string.IsNullOrWhiteSpace(token)
+            && mentionHighlightData.Value.Users.TryGetValue(token, out var userInfo))
+        {
+            mentionInfo = userInfo;
+        }
+
+        string statusLabel = "Unknown";
+        bool canViewProfile = false;
+        Action? viewProfileAction = null;
+
+        if (mentionInfo.HasValue)
+        {
+            var info = mentionInfo.Value;
+            if (info.IsSelf)
+            {
+                statusLabel = "You";
+            }
+            else if (info.Pair is not null)
+            {
+                statusLabel = info.Pair.IsOnline ? "Online" : "Offline";
+            }
+
+            if (info.Pair is not null)
+            {
+                canViewProfile = true;
+                viewProfileAction = () => Mediator.Publish(new ProfileOpenStandaloneMessage(info.Pair));
+            }
+            else if (info.UserData is not null)
+            {
+                canViewProfile = true;
+                var userData = info.UserData;
+                viewProfileAction = () => RunContextAction(() => OpenStandardProfileAsync(userData));
+            }
+        }
+
+        var style = ImGui.GetStyle();
+        var iconWidth = _uiSharedService.GetIconSize(FontAwesomeIcon.User).X;
+        var actionWidth = ImGui.CalcTextSize("View Profile").X + iconWidth + style.ItemSpacing.X;
+        var baseWidth = MathF.Max(
+            MathF.Max(ImGui.CalcTextSize(mentionText).X, ImGui.CalcTextSize(statusLabel).X),
+            actionWidth);
+        var targetWidth = (baseWidth + style.WindowPadding.X * 2f + style.FramePadding.X * 2f) * 1.5f;
+        ImGui.SetNextWindowSizeConstraints(new Vector2(targetWidth, 0f), new Vector2(float.MaxValue, float.MaxValue));
+
+        if (!ImGui.BeginPopupContextItem($"mention_ctx##{mentionIndex}"))
+        {
+            return false;
+        }
+
+        ImGui.TextUnformatted(mentionText);
+        ImGui.Separator();
+        ImGui.TextDisabled(statusLabel);
+        ImGui.Separator();
+
+        var profileAction = new ChatMessageContextAction(
+            FontAwesomeIcon.User,
+            "View Profile",
+            canViewProfile,
+            viewProfileAction ?? NoopContextAction);
+        DrawContextMenuAction(profileAction, 0);
+
+        ImGui.EndPopup();
+        return true;
     }
 
     private void DrawEmotePickerPopup(ref string draft, string channelKey)
@@ -700,7 +1020,20 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                     var clicked = false;
                     if (texture is not null)
                     {
-                        clicked = ImGui.ImageButton(texture.Handle, new Vector2(emoteSize));
+                        var buttonSize = new Vector2(itemWidth, itemHeight);
+                        clicked = ImGui.InvisibleButton("##emote_button", buttonSize);
+                        var drawList = ImGui.GetWindowDrawList();
+                        var itemMin = ImGui.GetItemRectMin();
+                        var itemMax = ImGui.GetItemRectMax();
+                        var bgColor = ImGui.IsItemActive()
+                            ? ImGui.GetColorU32(ImGuiCol.ButtonActive)
+                            : ImGui.IsItemHovered()
+                                ? ImGui.GetColorU32(ImGuiCol.ButtonHovered)
+                                : ImGui.GetColorU32(ImGuiCol.Button);
+                        drawList.AddRectFilled(itemMin, itemMax, bgColor, style.FrameRounding);
+                        var imageMin = itemMin + style.FramePadding;
+                        var imageMax = imageMin + new Vector2(emoteSize);
+                        drawList.AddImage(texture.Handle, imageMin, imageMax);
                     }
                     else
                     {
@@ -765,15 +1098,15 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
     }
 
-    private List<ChatSegment> BuildChatSegments(string prefix, string message)
+    private List<ChatSegment> BuildChatSegments(string prefix, string message, MentionHighlightData? mentionHighlightData)
     {
         var segments = new List<ChatSegment>(Math.Max(16, message.Length / 4));
-        AppendChatSegments(segments, prefix, allowEmotes: false);
-        AppendChatSegments(segments, message, allowEmotes: true);
+        AppendChatSegments(segments, prefix, allowEmotes: false, mentionHighlightData: null);
+        AppendChatSegments(segments, message, allowEmotes: true, mentionHighlightData);
         return segments;
     }
 
-    private void AppendChatSegments(List<ChatSegment> segments, string text, bool allowEmotes)
+    private void AppendChatSegments(List<ChatSegment> segments, string text, bool allowEmotes, MentionHighlightData? mentionHighlightData)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -815,6 +1148,23 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             }
 
             var token = text[tokenStart..index];
+            if (mentionHighlightData.HasValue
+                && TrySplitMentionToken(token, mentionHighlightData.Value, out var leadingMention, out var mentionText, out var trailingMention, out var isSelfMention))
+            {
+                if (!string.IsNullOrEmpty(leadingMention))
+                {
+                    segments.Add(ChatSegment.FromText(leadingMention));
+                }
+
+                segments.Add(ChatSegment.Mention(mentionText, isSelfMention));
+
+                if (!string.IsNullOrEmpty(trailingMention))
+                {
+                    segments.Add(ChatSegment.FromText(trailingMention));
+                }
+
+                continue;
+            }
             if (allowEmotes && TrySplitToken(token, out var leading, out var core, out var trailing))
             {
                 if (_chatEmoteService.TryGetEmote(core, out var texture) && texture is not null)
@@ -870,7 +1220,691 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private static bool IsEmoteChar(char value)
     {
-        return char.IsLetterOrDigit(value) || value == '_' || value == '-' || value == '!';
+        return char.IsLetterOrDigit(value) || value == '_' || value == '-' || value == '!' || value == '(' || value == ')';
+    }
+
+    private static bool TrySplitMentionToken(string token, MentionHighlightData mentionHighlightData, out string leading, out string mentionText, out string trailing, out bool isSelfMention)
+    {
+        leading = string.Empty;
+        mentionText = string.Empty;
+        trailing = string.Empty;
+        isSelfMention = false;
+
+        if (string.IsNullOrEmpty(token) || mentionHighlightData.Tokens.Count == 0)
+        {
+            return false;
+        }
+
+        for (int index = 0; index < token.Length; index++)
+        {
+            if (token[index] != '@')
+            {
+                continue;
+            }
+
+            if (index > 0 && IsMentionChar(token[index - 1]))
+            {
+                continue;
+            }
+
+            int start = index + 1;
+            int end = start;
+            while (end < token.Length && IsMentionChar(token[end]))
+            {
+                end++;
+            }
+
+            if (end == start)
+            {
+                continue;
+            }
+
+            string mentionToken = token[start..end];
+            if (!mentionHighlightData.Tokens.TryGetValue(mentionToken, out bool matchedSelf))
+            {
+                continue;
+            }
+
+            leading = token[..index];
+            mentionText = "@" + mentionToken;
+            trailing = token[end..];
+            isSelfMention = matchedSelf;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsMentionChar(char value)
+    {
+        return char.IsLetterOrDigit(value) || value == '_' || value == '-' || value == '\'';
+    }
+
+    private static bool IsMentionToken(ReadOnlySpan<char> token, bool allowEmpty)
+    {
+        if (token.Length == 0)
+        {
+            return allowEmpty;
+        }
+
+        for (int i = 0; i < token.Length; i++)
+        {
+            if (!IsMentionChar(token[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryGetMentionQuery(string text, out MentionQuery mentionQuery)
+    {
+        mentionQuery = default;
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        int cursor = text.Length;
+        int index = cursor - 1;
+        while (index >= 0)
+        {
+            char current = text[index];
+            if (current == '@')
+            {
+                if (index > 0 && IsMentionChar(text[index - 1]))
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<char> tokenSpan = text.AsSpan(index + 1, cursor - (index + 1));
+                if (!IsMentionToken(tokenSpan, allowEmpty: true))
+                {
+                    return false;
+                }
+
+                mentionQuery = new MentionQuery(index, cursor, tokenSpan.ToString());
+                return true;
+            }
+
+            if (char.IsWhiteSpace(current))
+            {
+                return false;
+            }
+
+            if (!IsMentionChar(current))
+            {
+                return false;
+            }
+
+            index--;
+        }
+
+        return false;
+    }
+
+    private static string? GetPreferredMentionToken(string uid, string? alias)
+    {
+        if (!string.IsNullOrWhiteSpace(alias) && IsMentionToken(alias.AsSpan(), allowEmpty: false))
+        {
+            return alias;
+        }
+
+        if (IsMentionToken(uid.AsSpan(), allowEmpty: false))
+        {
+            return uid;
+        }
+
+        return null;
+    }
+
+    private static void AddMentionToken(Dictionary<string, bool> tokens, string token, bool isSelf)
+    {
+        if (tokens.TryGetValue(token, out bool existing))
+        {
+            if (isSelf && !existing)
+            {
+                tokens[token] = true;
+            }
+
+            return;
+        }
+
+        tokens[token] = isSelf;
+    }
+
+    private static void AddMentionUserToken(
+        Dictionary<string, MentionUserInfo> users,
+        HashSet<string> ambiguousTokens,
+        string token,
+        MentionUserInfo info)
+    {
+        if (ambiguousTokens.Contains(token))
+        {
+            return;
+        }
+
+        if (users.TryGetValue(token, out var existing))
+        {
+            if (!string.Equals(existing.Uid, info.Uid, StringComparison.Ordinal))
+            {
+                users.Remove(token);
+                ambiguousTokens.Add(token);
+            }
+
+            return;
+        }
+
+        users[token] = info;
+    }
+
+    private static void AddMentionData(
+        Dictionary<string, bool> tokens,
+        Dictionary<string, MentionUserInfo> users,
+        HashSet<string> ambiguousTokens,
+        string uid,
+        string? alias,
+        bool isSelf,
+        Pair? pair,
+        UserData? userData)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+        {
+            return;
+        }
+
+        var info = new MentionUserInfo(uid, userData, pair, isSelf);
+        if (IsMentionToken(uid.AsSpan(), allowEmpty: false))
+        {
+            AddMentionToken(tokens, uid, isSelf);
+            AddMentionUserToken(users, ambiguousTokens, uid, info);
+        }
+
+        if (!string.IsNullOrWhiteSpace(alias) && IsMentionToken(alias.AsSpan(), allowEmpty: false))
+        {
+            AddMentionToken(tokens, alias, isSelf);
+            AddMentionUserToken(users, ambiguousTokens, alias, info);
+        }
+    }
+
+    private static IReadOnlyList<Pair> GetPairsForGroup(PairUiSnapshot snapshot, string groupId, GroupFullInfoDto? groupInfo)
+    {
+        if (groupInfo is not null && snapshot.GroupPairs.TryGetValue(groupInfo, out IReadOnlyList<Pair> groupPairs))
+        {
+            return groupPairs;
+        }
+
+        foreach (KeyValuePair<GroupFullInfoDto, IReadOnlyList<Pair>> entry in snapshot.GroupPairs)
+        {
+            if (string.Equals(entry.Key.Group.GID, groupId, StringComparison.Ordinal))
+            {
+                return entry.Value;
+            }
+        }
+
+        return Array.Empty<Pair>();
+    }
+
+    private void AddMentionCandidate(List<MentionCandidate> candidates, HashSet<string> seenTokens, string uid, string? alias, string? note, bool isSelf, bool includeSelf)
+    {
+        if (!includeSelf && isSelf)
+        {
+            return;
+        }
+
+        string? token = GetPreferredMentionToken(uid, alias);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+
+        if (!seenTokens.Add(token))
+        {
+            return;
+        }
+
+        string displayName = !string.IsNullOrWhiteSpace(alias) ? alias : uid;
+        candidates.Add(new MentionCandidate(token, displayName, note, uid, isSelf));
+    }
+
+    private List<MentionCandidate> BuildMentionCandidates(ChatChannelSnapshot channel, PairUiSnapshot snapshot, bool includeSelf)
+    {
+        List<MentionCandidate> candidates = new();
+        if (channel.Type != ChatChannelType.Group)
+        {
+            return candidates;
+        }
+
+        string? groupId = channel.Descriptor.CustomKey;
+        if (string.IsNullOrWhiteSpace(groupId))
+        {
+            return candidates;
+        }
+
+        HashSet<string> seenTokens = new(StringComparer.OrdinalIgnoreCase);
+        string selfUid = _apiController.UID;
+
+        GroupFullInfoDto? groupInfo = null;
+        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto found))
+        {
+            groupInfo = found;
+        }
+
+        if (groupInfo is not null)
+        {
+            bool ownerIsSelf = string.Equals(groupInfo.Owner.UID, selfUid, StringComparison.Ordinal);
+            string? ownerNote = _serverConfigurationManager.GetNoteForUid(groupInfo.Owner.UID);
+            AddMentionCandidate(candidates, seenTokens, groupInfo.Owner.UID, groupInfo.Owner.Alias, ownerNote, ownerIsSelf, includeSelf);
+
+            IReadOnlyList<Pair> groupPairs = GetPairsForGroup(snapshot, groupId, groupInfo);
+            foreach (Pair pair in groupPairs)
+            {
+                bool isSelf = string.Equals(pair.UserData.UID, selfUid, StringComparison.Ordinal);
+                string? note = pair.GetNote();
+                AddMentionCandidate(candidates, seenTokens, pair.UserData.UID, pair.UserData.Alias, note, isSelf, includeSelf);
+            }
+        }
+        else
+        {
+            IReadOnlyList<Pair> groupPairs = GetPairsForGroup(snapshot, groupId, null);
+            foreach (Pair pair in groupPairs)
+            {
+                bool isSelf = string.Equals(pair.UserData.UID, selfUid, StringComparison.Ordinal);
+                string? note = pair.GetNote();
+                AddMentionCandidate(candidates, seenTokens, pair.UserData.UID, pair.UserData.Alias, note, isSelf, includeSelf);
+            }
+        }
+
+        if (includeSelf)
+        {
+            string? note = _serverConfigurationManager.GetNoteForUid(selfUid);
+            AddMentionCandidate(candidates, seenTokens, selfUid, _apiController.DisplayName, note, isSelf: true, includeSelf: true);
+        }
+
+        return candidates;
+    }
+
+    private MentionHighlightData? BuildMentionHighlightData(ChatChannelSnapshot channel, PairUiSnapshot snapshot)
+    {
+        if (channel.Type != ChatChannelType.Group)
+        {
+            return null;
+        }
+
+        string? groupId = channel.Descriptor.CustomKey;
+        if (string.IsNullOrWhiteSpace(groupId))
+        {
+            return null;
+        }
+
+        Dictionary<string, bool> tokens = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, MentionUserInfo> users = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> ambiguousTokens = new(StringComparer.OrdinalIgnoreCase);
+        string selfUid = _apiController.UID;
+        if (!string.IsNullOrWhiteSpace(selfUid))
+        {
+            var selfData = new UserData(selfUid, _apiController.DisplayName);
+            snapshot.PairsByUid.TryGetValue(selfUid, out var selfPair);
+            AddMentionData(tokens, users, ambiguousTokens, selfUid, _apiController.DisplayName, true, selfPair, selfData);
+        }
+
+        GroupFullInfoDto? groupInfo = null;
+        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto found))
+        {
+            groupInfo = found;
+        }
+
+        if (groupInfo is not null)
+        {
+            bool ownerIsSelf = string.Equals(groupInfo.Owner.UID, selfUid, StringComparison.Ordinal);
+            var ownerUid = groupInfo.Owner.UID;
+            snapshot.PairsByUid.TryGetValue(ownerUid, out var ownerPair);
+            AddMentionData(tokens, users, ambiguousTokens, ownerUid, groupInfo.Owner.Alias, ownerIsSelf, ownerPair, groupInfo.Owner);
+
+            IReadOnlyList<Pair> groupPairs = GetPairsForGroup(snapshot, groupId, groupInfo);
+            foreach (Pair pair in groupPairs)
+            {
+                bool isSelf = string.Equals(pair.UserData.UID, selfUid, StringComparison.Ordinal);
+                AddMentionData(tokens, users, ambiguousTokens, pair.UserData.UID, pair.UserData.Alias, isSelf, pair, pair.UserData);
+            }
+        }
+        else
+        {
+            IReadOnlyList<Pair> groupPairs = GetPairsForGroup(snapshot, groupId, null);
+            foreach (Pair pair in groupPairs)
+            {
+                bool isSelf = string.Equals(pair.UserData.UID, selfUid, StringComparison.Ordinal);
+                AddMentionData(tokens, users, ambiguousTokens, pair.UserData.UID, pair.UserData.Alias, isSelf, pair, pair.UserData);
+            }
+        }
+
+        if (tokens.Count == 0)
+        {
+            return null;
+        }
+
+        return new MentionHighlightData(tokens, users);
+    }
+
+    private static List<MentionCandidate> FilterMentionCandidates(IEnumerable<MentionCandidate> candidates, string query)
+    {
+        string trimmed = query.Trim();
+        IEnumerable<MentionCandidate> filtered = candidates;
+
+        if (trimmed.Length > 0)
+        {
+            filtered = filtered.Where(candidate =>
+                candidate.Token.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                || candidate.DisplayName.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                || candidate.Uid.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(candidate.Note) && candidate.Note.Contains(trimmed, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        List<MentionCandidate> result = filtered
+            .OrderBy(candidate => string.IsNullOrWhiteSpace(candidate.Note) ? candidate.DisplayName : candidate.Note, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(candidate => candidate.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxMentionSuggestions)
+            .ToList();
+        return result;
+    }
+
+    private static string BuildMentionLabel(MentionCandidate candidate)
+    {
+        string label = candidate.DisplayName;
+        if (!string.IsNullOrWhiteSpace(candidate.Note) && !string.Equals(candidate.Note, candidate.DisplayName, StringComparison.OrdinalIgnoreCase))
+        {
+            label = $"{candidate.Note} ({label})";
+        }
+
+        if (!string.Equals(candidate.Token, candidate.DisplayName, StringComparison.OrdinalIgnoreCase))
+        {
+            label = $"{label} [{candidate.Token}]";
+        }
+
+        return label;
+    }
+
+    private static string ApplyMentionToDraft(string draft, MentionQuery mentionQuery, string token, int maxLength, out int cursorPos)
+    {
+        string before = mentionQuery.StartIndex > 0 ? draft[..mentionQuery.StartIndex] : string.Empty;
+        string after = mentionQuery.EndIndex < draft.Length ? draft[mentionQuery.EndIndex..] : string.Empty;
+        string mentionText = "@" + token;
+
+        if (string.IsNullOrEmpty(after) || !char.IsWhiteSpace(after[0]))
+        {
+            mentionText += " ";
+        }
+
+        string updated = before + mentionText + after;
+        if (updated.Length > maxLength)
+        {
+            updated = updated[..maxLength];
+        }
+
+        cursorPos = Math.Min(before.Length + mentionText.Length, updated.Length);
+        return updated;
+    }
+
+    private unsafe int ChatInputCallback(ref ImGuiInputTextCallbackData data)
+    {
+        if (_pendingDraftCursorPos < 0)
+        {
+            return 0;
+        }
+
+        if (!string.Equals(_pendingDraftCursorChannelKey, _activeInputChannelKey, StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        int clampedCursor = Math.Clamp(_pendingDraftCursorPos, 0, data.BufTextLen);
+        data.CursorPos = clampedCursor;
+        data.SelectionStart = clampedCursor;
+        data.SelectionEnd = clampedCursor;
+
+        _pendingDraftCursorPos = -1;
+        _pendingDraftCursorChannelKey = null;
+        return 0;
+    }
+
+    private float MeasureMessageHeight(
+        ChatChannelSnapshot channel,
+        ChatMessageEntry message,
+        bool showTimestamps,
+        float cursorStartX,
+        float contentMaxX,
+        float itemSpacing,
+        MentionHighlightData? mentionHighlightData,
+        ref PairUiSnapshot? pairSnapshot)
+    {
+        if (message.IsSystem)
+        {
+            return MeasureSystemEntryHeight(message);
+        }
+
+        if (message.Payload is not { } payload)
+        {
+            return 0f;
+        }
+
+        var timestampText = string.Empty;
+        if (showTimestamps)
+        {
+            timestampText = $"[{message.ReceivedAtUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)}] ";
+        }
+
+        var showRoleIcons = false;
+        var isOwner = false;
+        var isModerator = false;
+        var isPinned = false;
+
+        if (channel.Type == ChatChannelType.Group
+            && payload.Sender.Kind == ChatSenderKind.IdentifiedUser
+            && payload.Sender.User is not null)
+        {
+            pairSnapshot ??= _pairUiService.GetSnapshot();
+            var groupId = channel.Descriptor.CustomKey;
+            if (!string.IsNullOrWhiteSpace(groupId)
+                && pairSnapshot.GroupsByGid.TryGetValue(groupId, out var groupInfo))
+            {
+                var senderUid = payload.Sender.User.UID;
+                isOwner = string.Equals(senderUid, groupInfo.OwnerUID, StringComparison.Ordinal);
+                if (groupInfo.GroupPairUserInfos.TryGetValue(senderUid, out var info))
+                {
+                    isModerator = info.IsModerator();
+                    isPinned = info.IsPinned();
+                }
+            }
+
+            showRoleIcons = isOwner || isModerator || isPinned;
+        }
+
+        var lineStartX = cursorStartX;
+        string prefix;
+        if (showRoleIcons)
+        {
+            lineStartX += MeasureRolePrefixWidth(timestampText, isOwner, isModerator, isPinned, itemSpacing);
+            prefix = $"{message.DisplayName}: ";
+        }
+        else
+        {
+            prefix = $"{timestampText}{message.DisplayName}: ";
+        }
+
+        return MeasureChatMessageHeight(prefix, payload.Message, lineStartX, contentMaxX, mentionHighlightData);
+    }
+
+    private float MeasureChatMessageHeight(string prefix, string message, float lineStartX, float contentMaxX, MentionHighlightData? mentionHighlightData)
+    {
+        var segments = BuildChatSegments(prefix, message, mentionHighlightData);
+        if (segments.Count == 0)
+        {
+            return ImGui.GetTextLineHeightWithSpacing();
+        }
+
+        var baseLineHeight = ImGui.GetTextLineHeight();
+        var emoteSize = baseLineHeight * GetEmoteScale();
+        var spacingY = ImGui.GetStyle().ItemSpacing.Y;
+        var availableWidth = Math.Max(1f, contentMaxX - lineStartX);
+        var remainingWidth = availableWidth;
+        var firstOnLine = true;
+        var lineHeight = baseLineHeight;
+        var totalHeight = 0f;
+
+        foreach (var segment in segments)
+        {
+            if (segment.IsLineBreak)
+            {
+                totalHeight += lineHeight + spacingY;
+                lineHeight = baseLineHeight;
+                firstOnLine = true;
+                remainingWidth = availableWidth;
+                continue;
+            }
+
+            if (segment.IsWhitespace && firstOnLine)
+            {
+                continue;
+            }
+
+            var segmentWidth = segment.IsEmote ? emoteSize : ImGui.CalcTextSize(segment.Text).X;
+            if (!firstOnLine)
+            {
+                if (segmentWidth > remainingWidth)
+                {
+                    totalHeight += lineHeight + spacingY;
+                    lineHeight = baseLineHeight;
+                    firstOnLine = true;
+                    remainingWidth = availableWidth;
+                    if (segment.IsWhitespace)
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            if (segment.IsEmote)
+            {
+                lineHeight = MathF.Max(lineHeight, emoteSize);
+            }
+
+            remainingWidth -= segmentWidth;
+            firstOnLine = false;
+        }
+
+        totalHeight += lineHeight + spacingY;
+        return totalHeight;
+    }
+
+    private float MeasureRolePrefixWidth(string timestampText, bool isOwner, bool isModerator, bool isPinned, float itemSpacing)
+    {
+        var width = 0f;
+
+        if (!string.IsNullOrEmpty(timestampText))
+        {
+            width += ImGui.CalcTextSize(timestampText).X;
+        }
+
+        var hasIcon = false;
+        if (isModerator)
+        {
+            width += MeasureIconWidth(FontAwesomeIcon.UserShield);
+            hasIcon = true;
+        }
+
+        if (isOwner)
+        {
+            if (hasIcon)
+            {
+                width += itemSpacing;
+            }
+
+            width += MeasureIconWidth(FontAwesomeIcon.Crown);
+            hasIcon = true;
+        }
+
+        if (isPinned)
+        {
+            if (hasIcon)
+            {
+                width += itemSpacing;
+            }
+
+            width += MeasureIconWidth(FontAwesomeIcon.Thumbtack);
+            hasIcon = true;
+        }
+
+        if (hasIcon)
+        {
+            width += itemSpacing;
+        }
+
+        return width;
+    }
+
+    private float GetEmoteScale()
+        => Math.Clamp(_chatConfigService.Current.EmoteScale, MinEmoteScale, MaxEmoteScale);
+
+    private float MeasureIconWidth(FontAwesomeIcon icon)
+    {
+        using var font = _uiSharedService.IconFont.Push();
+        return ImGui.CalcTextSize(icon.ToIconString()).X;
+    }
+
+    private float MeasureSystemEntryHeight(ChatMessageEntry entry)
+    {
+        _ = entry;
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var lineHeightWithSpacing = ImGui.GetTextLineHeightWithSpacing();
+        var separatorHeight = Math.Max(1f, ImGuiHelpers.GlobalScale);
+
+        var height = spacing;
+        height += lineHeightWithSpacing;
+        height += spacing * 0.35f;
+        height += separatorHeight;
+        height += spacing;
+        return height;
+    }
+
+    private static int LowerBound(float[] values, float target)
+    {
+        var low = 0;
+        var high = values.Length;
+        while (low < high)
+        {
+            var mid = (low + high) / 2;
+            if (values[mid] < target)
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+
+        return low;
+    }
+
+    private static int UpperBound(float[] values, float target)
+    {
+        var low = 0;
+        var high = values.Length;
+        while (low < high)
+        {
+            var mid = (low + high) / 2;
+            if (values[mid] <= target)
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+
+        return low;
     }
 
     private void DrawEmoteTooltip(string name, IDalamudTextureWrap? texture)
@@ -902,11 +1936,17 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         ImGui.EndTooltip();
     }
 
-    private readonly record struct ChatSegment(string Text, IDalamudTextureWrap? Texture, string? EmoteName, bool IsEmote, bool IsWhitespace, bool IsLineBreak)
+    private readonly record struct MentionQuery(int StartIndex, int EndIndex, string Token);
+    private readonly record struct MentionCandidate(string Token, string DisplayName, string? Note, string Uid, bool IsSelf);
+    private readonly record struct MentionUserInfo(string Uid, UserData? UserData, Pair? Pair, bool IsSelf);
+    private readonly record struct MentionHighlightData(IReadOnlyDictionary<string, bool> Tokens, IReadOnlyDictionary<string, MentionUserInfo> Users);
+
+    private readonly record struct ChatSegment(string Text, IDalamudTextureWrap? Texture, string? EmoteName, bool IsEmote, bool IsWhitespace, bool IsLineBreak, bool IsMention, bool IsSelfMention)
     {
-        public static ChatSegment FromText(string text, bool isWhitespace = false) => new(text, null, null, false, isWhitespace, false);
-        public static ChatSegment Emote(IDalamudTextureWrap texture, string name) => new(string.Empty, texture, name, true, false, false);
-        public static ChatSegment LineBreak() => new(string.Empty, null, null, false, false, true);
+        public static ChatSegment FromText(string text, bool isWhitespace = false) => new(text, null, null, false, isWhitespace, false, false, false);
+        public static ChatSegment Emote(IDalamudTextureWrap texture, string name) => new(string.Empty, texture, name, true, false, false, false, false);
+        public static ChatSegment LineBreak() => new(string.Empty, null, null, false, false, true, false, false);
+        public static ChatSegment Mention(string text, bool isSelfMention) => new(text, null, null, false, false, false, true, isSelfMention);
     }
 
     private void DrawInput(ChatChannelSnapshot channel)
@@ -930,18 +1970,152 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             _refocusChatInput = false;
             _refocusChatInputKey = null;
         }
-        ImGui.InputText(inputId, ref draft, MaxMessageLength);
-        if (ImGui.IsItemActive())
+        _activeInputChannelKey = channel.Key;
+        ImGui.InputText(inputId, ref draft, MaxMessageLength, ImGuiInputTextFlags.CallbackAlways, ChatInputCallback);
+        _activeInputChannelKey = null;
+        Vector2 inputMin = ImGui.GetItemRectMin();
+        Vector2 inputMax = ImGui.GetItemRectMax();
+        bool inputActive = ImGui.IsItemActive();
+        if (inputActive)
         {
             var drawList = ImGui.GetWindowDrawList();
-            var itemMin = ImGui.GetItemRectMin();
-            var itemMax = ImGui.GetItemRectMax();
             var highlight = UIColors.Get("LightlessPurple").WithAlpha(0.35f);
             var highlightU32 = ImGui.ColorConvertFloat4ToU32(highlight);
-            drawList.AddRect(itemMin, itemMax, highlightU32, style.FrameRounding, ImDrawFlags.None, Math.Max(1f, ImGuiHelpers.GlobalScale));
+            drawList.AddRect(inputMin, inputMax, highlightU32, style.FrameRounding, ImDrawFlags.None, Math.Max(1f, ImGuiHelpers.GlobalScale));
         }
         var enterPressed = ImGui.IsItemFocused()
             && (ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter));
+        bool mentionHandled = false;
+        bool showMentionPopup = false;
+        bool popupAlreadyOpen = ImGui.IsPopupOpen(MentionPopupId, ImGuiPopupFlags.AnyPopupLevel);
+        bool mentionContextActive = (inputActive || popupAlreadyOpen) && channel.Type == ChatChannelType.Group;
+        if (mentionContextActive)
+        {
+            if (TryGetMentionQuery(draft, out MentionQuery mentionQuery))
+            {
+                PairUiSnapshot mentionSnapshot = _pairUiService.GetSnapshot();
+                List<MentionCandidate> mentionCandidates = BuildMentionCandidates(channel, mentionSnapshot, includeSelf: false);
+                List<MentionCandidate> filteredCandidates = FilterMentionCandidates(mentionCandidates, mentionQuery.Token);
+
+                if (filteredCandidates.Count > 0)
+                {
+                    string mentionSelectionKey = $"{channel.Key}:{mentionQuery.Token}";
+                    if (!string.Equals(_mentionSelectionKey, mentionSelectionKey, StringComparison.Ordinal))
+                    {
+                        _mentionSelectionKey = mentionSelectionKey;
+                        _mentionSelectionIndex = 0;
+                    }
+                    else
+                    {
+                        _mentionSelectionIndex = Math.Clamp(_mentionSelectionIndex, 0, filteredCandidates.Count - 1);
+                    }
+
+                    if (ImGui.IsKeyPressed(ImGuiKey.DownArrow))
+                    {
+                        _mentionSelectionIndex = Math.Min(_mentionSelectionIndex + 1, filteredCandidates.Count - 1);
+                    }
+
+                    if (ImGui.IsKeyPressed(ImGuiKey.UpArrow))
+                    {
+                        _mentionSelectionIndex = Math.Max(_mentionSelectionIndex - 1, 0);
+                    }
+
+                    if (enterPressed || ImGui.IsKeyPressed(ImGuiKey.Tab))
+                    {
+                        int selectedIndex = Math.Clamp(_mentionSelectionIndex, 0, filteredCandidates.Count - 1);
+                        MentionCandidate selected = filteredCandidates[selectedIndex];
+                        draft = ApplyMentionToDraft(draft, mentionQuery, selected.Token, MaxMessageLength, out int cursorPos);
+                        _pendingDraftCursorPos = cursorPos;
+                        _pendingDraftCursorChannelKey = channel.Key;
+                        _refocusChatInput = true;
+                        _refocusChatInputKey = channel.Key;
+                        enterPressed = false;
+                        mentionHandled = true;
+                    }
+
+                    bool popupRequested = inputActive && !mentionHandled;
+                    showMentionPopup = popupRequested || popupAlreadyOpen;
+                    if (showMentionPopup)
+                    {
+                        float popupWidth = Math.Max(260f * ImGuiHelpers.GlobalScale, inputMax.X - inputMin.X);
+                        ImGui.SetNextWindowPos(new Vector2(inputMin.X, inputMax.Y + style.ItemSpacing.Y), ImGuiCond.Always);
+                        ImGui.SetNextWindowSizeConstraints(new Vector2(popupWidth, 0f), new Vector2(popupWidth, float.MaxValue));
+                    }
+
+                    if (popupRequested && !popupAlreadyOpen)
+                    {
+                        ImGui.OpenPopup(MentionPopupId);
+                    }
+
+                    const ImGuiWindowFlags mentionPopupFlags = ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNavFocus | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings;
+                    if (showMentionPopup && ImGui.BeginPopup(MentionPopupId, mentionPopupFlags))
+                    {
+                        float lineHeight = ImGui.GetTextLineHeightWithSpacing();
+                        int visibleEntries = Math.Min(3, filteredCandidates.Count);
+                        float desiredHeight = lineHeight * visibleEntries;
+                        using (ImRaii.Child("##mention_list", new Vector2(-1f, desiredHeight), true))
+                        {
+                            for (int i = 0; i < filteredCandidates.Count; i++)
+                            {
+                                MentionCandidate candidate = filteredCandidates[i];
+                                string label = BuildMentionLabel(candidate);
+                                bool isSelected = i == _mentionSelectionIndex;
+                                if (ImGui.Selectable(label, isSelected))
+                                {
+                                    draft = ApplyMentionToDraft(draft, mentionQuery, candidate.Token, MaxMessageLength, out int cursorPos);
+                                    _pendingDraftCursorPos = cursorPos;
+                                    _pendingDraftCursorChannelKey = channel.Key;
+                                    _refocusChatInput = true;
+                                    _refocusChatInputKey = channel.Key;
+                                    enterPressed = false;
+                                    mentionHandled = true;
+                                    ImGui.CloseCurrentPopup();
+                                    break;
+                                }
+
+                                if (ImGui.IsItemHovered())
+                                {
+                                    _mentionSelectionIndex = i;
+                                }
+                            }
+                        }
+
+                        ImGui.EndPopup();
+                    }
+                }
+                else
+                {
+                    _mentionSelectionKey = null;
+                    _mentionSelectionIndex = -1;
+                    if (popupAlreadyOpen && ImGui.BeginPopup(MentionPopupId))
+                    {
+                        ImGui.CloseCurrentPopup();
+                        ImGui.EndPopup();
+                    }
+                }
+            }
+            else
+            {
+                _mentionSelectionKey = null;
+                _mentionSelectionIndex = -1;
+                if (popupAlreadyOpen && ImGui.BeginPopup(MentionPopupId))
+                {
+                    ImGui.CloseCurrentPopup();
+                    ImGui.EndPopup();
+                }
+            }
+        }
+        else
+        {
+            _mentionSelectionKey = null;
+            _mentionSelectionIndex = -1;
+            if (popupAlreadyOpen && ImGui.BeginPopup(MentionPopupId))
+            {
+                ImGui.CloseCurrentPopup();
+                ImGui.EndPopup();
+            }
+        }
+
         _draftMessages[channel.Key] = draft;
 
         ImGui.SameLine();
@@ -1309,6 +2483,25 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     public override void PostDraw()
     {
+        if (_forceExpandOnOpen && IsOpen)
+        {
+            Collapsed = null;
+            _forceExpandOnOpen = false;
+        }
+        if (IsOpen)
+        {
+            var metricsUpdated = TryUpdateWindowMetricsFromBase();
+            if (metricsUpdated)
+            {
+                var isCollapsed = IsLikelyCollapsed(_lastWindowSize);
+                UpdateCollapsedState(isCollapsed);
+            }
+
+            if (_isWindowCollapsed && _collapsedMessageCount > 0 && _hasWindowMetrics)
+            {
+                DrawCollapsedMessageBadge(ImGui.GetForegroundDrawList(), _lastWindowPos, _lastWindowSize);
+            }
+        }
         if (_pushedStyle)
         {
             ImGui.PopStyleVar(1);
@@ -1698,11 +2891,57 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         });
     }
 
+    private void HandleIncomingMessageForCollapsedBadge(ChatMessageEntry message)
+    {
+        if (!IsCountableIncomingMessage(message))
+        {
+            return;
+        }
+
+        var config = _chatConfigService.Current;
+        if (!IsOpen)
+        {
+            if (config.AutoOpenChatOnNewMessage && !ShouldHide())
+            {
+                IsOpen = true;
+                Collapsed = false;
+                CollapsedCondition = ImGuiCond.Appearing;
+                _forceExpandOnOpen = true;
+            }
+
+            return;
+        }
+
+        if (_isWindowCollapsed)
+        {
+            if (_collapsedMessageCount < CollapsedMessageCountDisplayCap + 1)
+            {
+                _collapsedMessageCount++;
+            }
+        }
+    }
+
+    private static bool IsCountableIncomingMessage(ChatMessageEntry message)
+    {
+        if (message.FromSelf || message.IsSystem)
+        {
+            return false;
+        }
+
+        return message.Payload?.Message is { Length: > 0 };
+    }
+
     private void OnChatChannelMessageAdded(ChatChannelMessageAdded message)
     {
-        if (_selectedChannelKey is not null && string.Equals(_selectedChannelKey, message.ChannelKey, StringComparison.Ordinal))
+        var channelHidden = IsChannelHidden(message.ChannelKey);
+        if (!channelHidden && _selectedChannelKey is not null && string.Equals(_selectedChannelKey, message.ChannelKey, StringComparison.Ordinal))
         {
             _scrollToBottom = true;
+        }
+
+        if (!channelHidden)
+        {
+            HandleIncomingMessageForCollapsedBadge(message.Message);
         }
 
         if (!message.Message.FromSelf || message.Message.Payload?.Message is not { Length: > 0 } payloadText)
@@ -1815,9 +3054,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         if (_selectedChannelKey is not null && channels.Any(channel => string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal)))
             return;
 
-        _selectedChannelKey = channels.Count > 0 ? channels[0].Key : null;
-        if (_selectedChannelKey is not null)
+        string? nextKey = channels.Count > 0 ? channels[0].Key : null;
+        if (!string.Equals(_selectedChannelKey, nextKey, StringComparison.Ordinal))
         {
+            _selectedChannelKey = nextKey;
             _zoneChatService.SetActiveChannel(_selectedChannelKey);
             _scrollToBottom = true;
         }
@@ -1839,6 +3079,43 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             _refocusChatInputKey = null;
             _refocusChatInput = false;
         }
+    }
+
+    private IReadOnlyList<ChatChannelSnapshot> GetVisibleChannels(IReadOnlyList<ChatChannelSnapshot> channels)
+    {
+        Dictionary<string, bool> hiddenChannels = _chatConfigService.Current.HiddenChannels;
+        if (hiddenChannels.Count == 0)
+        {
+            return channels;
+        }
+
+        List<ChatChannelSnapshot> visibleChannels = new List<ChatChannelSnapshot>(channels.Count);
+        foreach (var channel in channels)
+        {
+            if (!hiddenChannels.TryGetValue(channel.Key, out var isHidden) || !isHidden)
+            {
+                visibleChannels.Add(channel);
+            }
+        }
+
+        return visibleChannels;
+    }
+
+    private bool IsChannelHidden(string channelKey)
+        => _chatConfigService.Current.HiddenChannels.TryGetValue(channelKey, out var isHidden) && isHidden;
+
+    private void SetChannelHidden(string channelKey, bool hidden)
+    {
+        if (hidden)
+        {
+            _chatConfigService.Current.HiddenChannels[channelKey] = true;
+        }
+        else
+        {
+            _chatConfigService.Current.HiddenChannels.Remove(channelKey);
+        }
+
+        _chatConfigService.Save();
     }
 
     private void DrawConnectionControls()
@@ -2012,14 +3289,50 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private void DrawChatSettingsPopup()
     {
         const ImGuiWindowFlags popupFlags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings;
+        var workSize = ImGui.GetMainViewport().WorkSize;
+        var minWidth = MathF.Min(420f * ImGuiHelpers.GlobalScale, workSize.X * 0.9f);
+        var minHeight = MathF.Min(360f * ImGuiHelpers.GlobalScale, workSize.Y * 0.85f);
+        var minSize = new Vector2(minWidth, minHeight);
+        var maxSize = new Vector2(
+            MathF.Max(minSize.X, workSize.X * 0.95f),
+            MathF.Max(minSize.Y, workSize.Y * 0.95f));
+        ImGui.SetNextWindowSizeConstraints(minSize, maxSize);
+        ImGui.SetNextWindowSize(minSize, ImGuiCond.Appearing);
         if (!ImGui.BeginPopup(SettingsPopupId, popupFlags))
             return;
 
         ImGui.TextUnformatted("Chat Settings");
         ImGui.Separator();
 
+        UiSharedService.Tab("ChatSettingsTabs", ChatSettingsTabOptions, ref _selectedChatSettingsTab);
+        ImGuiHelpers.ScaledDummy(5);
+
         var chatConfig = _chatConfigService.Current;
 
+        switch (_selectedChatSettingsTab)
+        {
+            case ChatSettingsTab.General:
+                DrawChatSettingsGeneral(chatConfig);
+                break;
+            case ChatSettingsTab.Messages:
+                DrawChatSettingsMessages(chatConfig);
+                break;
+            case ChatSettingsTab.Notifications:
+                DrawChatSettingsNotifications(chatConfig);
+                break;
+            case ChatSettingsTab.Visibility:
+                DrawChatSettingsVisibility(chatConfig);
+                break;
+            case ChatSettingsTab.Window:
+                DrawChatSettingsWindow(chatConfig);
+                break;
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private void DrawChatSettingsGeneral(ChatConfig chatConfig)
+    {
         var autoEnable = chatConfig.AutoEnableChatOnLogin;
         if (ImGui.Checkbox("Auto-enable chat on login", ref autoEnable))
         {
@@ -2061,6 +3374,28 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         {
             ImGui.SetTooltip("Toggles if the rules popup appears everytime the chat is opened for the first time.");
         }
+    }
+
+    private void DrawChatSettingsMessages(ChatConfig chatConfig)
+    {
+        var fontScale = Math.Clamp(chatConfig.ChatFontScale, MinChatFontScale, MaxChatFontScale);
+        var fontScaleChanged = ImGui.SliderFloat("Message font scale", ref fontScale, MinChatFontScale, MaxChatFontScale, "%.2fx");
+        var resetFontScale = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+        if (resetFontScale)
+        {
+            fontScale = 1.0f;
+            fontScaleChanged = true;
+        }
+
+        if (fontScaleChanged)
+        {
+            chatConfig.ChatFontScale = fontScale;
+            _chatConfigService.Save();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Adjust scale of chat message text.\nRight-click to reset to default.");
+        }
 
         var showTimestamps = chatConfig.ShowMessageTimestamps;
         if (ImGui.Checkbox("Show message timestamps", ref showTimestamps))
@@ -2084,8 +3419,127 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             ImGui.SetTooltip("When enabled, your notes replace user names in syncshell chat.");
         }
 
+        var enableAnimatedEmotes = chatConfig.EnableAnimatedEmotes;
+        if (ImGui.Checkbox("Enable animated emotes", ref enableAnimatedEmotes))
+        {
+            chatConfig.EnableAnimatedEmotes = enableAnimatedEmotes;
+            _chatConfigService.Save();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("When disabled, emotes render as static images.");
+        }
+
+        var emoteScale = Math.Clamp(chatConfig.EmoteScale, MinEmoteScale, MaxEmoteScale);
+        var emoteScaleChanged = ImGui.SliderFloat("Emote size", ref emoteScale, MinEmoteScale, MaxEmoteScale, "%.2fx");
+        var resetEmoteScale = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+        if (resetEmoteScale)
+        {
+            emoteScale = 1.0f;
+            emoteScaleChanged = true;
+        }
+
+        if (emoteScaleChanged)
+        {
+            chatConfig.EmoteScale = emoteScale;
+            _chatConfigService.Save();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Scales emotes relative to text height.\nRight-click to reset to default.");
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("History");
+        ImGui.Separator();
+
+        bool persistHistory = chatConfig.PersistSyncshellHistory;
+        if (ImGui.Checkbox("Persist syncshell chat history", ref persistHistory))
+        {
+            chatConfig.PersistSyncshellHistory = persistHistory;
+            _chatConfigService.Save();
+            if (!persistHistory)
+            {
+                _zoneChatService.ClearPersistedSyncshellHistory(clearLoadedMessages: false);
+            }
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Stores the latest 200 syncshell messages on disk and restores them when chat loads.\nStored messages are considered stale and cannot be muted or reported.");
+        }
+
+        bool hasPersistedHistory = chatConfig.SyncshellChannelHistory.Count > 0;
+        using (ImRaii.Disabled(!hasPersistedHistory || !UiSharedService.CtrlPressed()))
+        {
+            if (ImGui.Button("Clear saved syncshell history"))
+            {
+                _zoneChatService.ClearPersistedSyncshellHistory(clearLoadedMessages: true);
+            }
+        }
+        UiSharedService.AttachToolTip("Clears saved syncshell chat history and loaded cached messages."
+                                      + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
+    }
+
+    private void DrawChatSettingsNotifications(ChatConfig chatConfig)
+    {
+        var notifyMentions = chatConfig.EnableMentionNotifications;
+        if (ImGui.Checkbox("Notify on mentions", ref notifyMentions))
+        {
+            chatConfig.EnableMentionNotifications = notifyMentions;
+            _chatConfigService.Save();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Show a notification when someone mentions you in syncshell chat.");
+        }
+
+        var autoOpenOnMessage = chatConfig.AutoOpenChatOnNewMessage;
+        if (ImGui.Checkbox("Auto-open chat on new messages when closed", ref autoOpenOnMessage))
+        {
+            chatConfig.AutoOpenChatOnNewMessage = autoOpenOnMessage;
+            _chatConfigService.Save();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Reopens the chat window when a new message arrives while it is closed.");
+        }
+    }
+
+    private void DrawChatSettingsVisibility(ChatConfig chatConfig)
+    {
+        ImGui.TextUnformatted("Channel Visibility");
+        ImGui.Separator();
+
+        IReadOnlyList<ChatChannelSnapshot> channels = _zoneChatService.GetChannelsSnapshot();
+        if (channels.Count == 0)
+        {
+            ImGui.TextDisabled("No chat channels available.");
+        }
+        else
+        {
+            ImGui.TextDisabled("Uncheck a channel to hide its tab.");
+            ImGui.TextDisabled("Hidden channels still receive messages.");
+
+            float maxListHeight = 200f * ImGuiHelpers.GlobalScale;
+            float listHeight = Math.Min(maxListHeight, channels.Count * ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y);
+            using var child = ImRaii.Child("chat_channel_visibility_list", new Vector2(0f, listHeight), true);
+            if (child)
+            {
+                foreach (var channel in channels)
+                {
+                    bool isVisible = !IsChannelHidden(channel.Key);
+                    string prefix = channel.Type == ChatChannelType.Zone ? "Zone" : "Syncshell";
+                    if (ImGui.Checkbox($"{prefix}: {channel.DisplayName}##{channel.Key}", ref isVisible))
+                    {
+                        SetChannelHidden(channel.Key, !isVisible);
+                    }
+                }
+            }
+        }
+
         ImGui.Separator();
         ImGui.TextUnformatted("Chat Visibility");
+        ImGui.Separator();
 
         var autoHideCombat = chatConfig.HideInCombat;
         if (ImGui.Checkbox("Hide in combat", ref autoHideCombat))
@@ -2146,28 +3600,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         {
             ImGui.SetTooltip("Allow the chat window to remain visible in /gpose.");
         }
+    }
 
-        ImGui.Separator();
-
-        var fontScale = Math.Clamp(chatConfig.ChatFontScale, MinChatFontScale, MaxChatFontScale);
-        var fontScaleChanged = ImGui.SliderFloat("Message font scale", ref fontScale, MinChatFontScale, MaxChatFontScale, "%.2fx");
-        var resetFontScale = ImGui.IsItemClicked(ImGuiMouseButton.Right);
-        if (resetFontScale)
-        {
-            fontScale = 1.0f;
-            fontScaleChanged = true;
-        }
-
-        if (fontScaleChanged)
-        {
-            chatConfig.ChatFontScale = fontScale;
-            _chatConfigService.Save();
-        }
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip("Adjust scale of chat message text.\nRight-click to reset to default.");
-        }
-
+    private void DrawChatSettingsWindow(ChatConfig chatConfig)
+    {
         var windowOpacity = Math.Clamp(chatConfig.ChatWindowOpacity, MinWindowOpacity, MaxWindowOpacity);
         var opacityChanged = ImGui.SliderFloat("Window transparency", ref windowOpacity, MinWindowOpacity, MaxWindowOpacity, "%.2f");
         var resetOpacity = ImGui.IsItemClicked(ImGuiMouseButton.Right);
@@ -2196,7 +3632,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("When enabled, the chat window fades after it loses focus.\nHovering the window restores focus.");
+            ImGui.SetTooltip("When enabled, the chat window fades after it loses focus.\nHovering the window restores opacity.");
         }
 
         ImGui.BeginDisabled(!fadeUnfocused);
@@ -2218,8 +3654,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             ImGui.SetTooltip("Target transparency while the chat window is unfocused.\nRight-click to reset to default.");
         }
         ImGui.EndDisabled();
-
-        ImGui.EndPopup();
     }
 
     private static float MoveTowards(float current, float target, float maxDelta)
@@ -2254,27 +3688,49 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private unsafe void DrawChannelButtons(IReadOnlyList<ChatChannelSnapshot> channels)
     {
-        var style = ImGui.GetStyle();
-        var baseFramePadding = style.FramePadding;
-        var available = ImGui.GetContentRegionAvail().X;
-        var buttonHeight = ImGui.GetFrameHeight();
-        var arrowWidth = buttonHeight;
-        var hasChannels = channels.Count > 0;
-        var scrollWidth = hasChannels ? Math.Max(0f, available - (arrowWidth * 2f + style.ItemSpacing.X * 2f)) : 0f;
+        ImGuiStylePtr style = ImGui.GetStyle();
+        Vector2 baseFramePadding = style.FramePadding;
+        float available = ImGui.GetContentRegionAvail().X;
+        float buttonHeight = ImGui.GetFrameHeight();
+        float arrowWidth = buttonHeight;
+        bool hasChannels = channels.Count > 0;
+        float scrollWidth = hasChannels ? Math.Max(0f, available - (arrowWidth * 2f + style.ItemSpacing.X * 2f)) : 0f;
         if (hasChannels)
         {
-            var minimumWidth = 120f * ImGuiHelpers.GlobalScale;
+            float minimumWidth = 120f * ImGuiHelpers.GlobalScale;
             scrollWidth = Math.Max(scrollWidth, minimumWidth);
         }
-        var scrollStep = scrollWidth > 0f ? scrollWidth * 0.9f : 120f;
+        float scrollStep = scrollWidth > 0f ? scrollWidth * 0.9f : 120f;
+        float badgeSpacing = 4f * ImGuiHelpers.GlobalScale;
+        Vector2 badgePadding = new Vector2(4f, 1.5f) * ImGuiHelpers.GlobalScale;
+        bool showScrollbar = false;
+        if (hasChannels)
+        {
+            float totalWidth = 0f;
+            bool firstWidth = true;
+            foreach (ChatChannelSnapshot channel in channels)
+            {
+                if (!firstWidth)
+                {
+                    totalWidth += style.ItemSpacing.X;
+                }
+
+                totalWidth += GetChannelTabWidth(channel, baseFramePadding, badgeSpacing, badgePadding);
+                firstWidth = false;
+            }
+
+            showScrollbar = totalWidth > scrollWidth;
+        }
+
+        float childHeight = buttonHeight + style.FramePadding.Y * 2f + (showScrollbar ? style.ScrollbarSize : 0f);
         if (!hasChannels)
         {
             _pendingChannelScroll = null;
             _channelScroll = 0f;
             _channelScrollMax = 0f;
         }
-        var prevScroll = hasChannels ? _channelScroll : 0f;
-        var prevMax = hasChannels ? _channelScrollMax : 0f;
+        float prevScroll = hasChannels ? _channelScroll : 0f;
+        float prevMax = hasChannels ? _channelScrollMax : 0f;
         float currentScroll = prevScroll;
         float maxScroll = prevMax;
 
@@ -2299,7 +3755,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         ImGui.SameLine(0f, style.ItemSpacing.X);
 
-        var childHeight = buttonHeight + style.FramePadding.Y * 2f + style.ScrollbarSize;
         var alignPushed = false;
         if (hasChannels)
         {
@@ -2307,31 +3762,29 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             alignPushed = true;
         }
 
-        const int MaxBadgeDisplay = 99;
-
         using (var child = ImRaii.Child("channel_scroll", new Vector2(scrollWidth, childHeight), false, ImGuiWindowFlags.HorizontalScrollbar))
         {
             if (child)
             {
-                var dragActive = _dragChannelKey is not null && ImGui.IsMouseDragging(ImGuiMouseButton.Left);
-                var hoveredTargetThisFrame = false;
-                var first = true;
+                bool dragActive = _dragChannelKey is not null && ImGui.IsMouseDragging(ImGuiMouseButton.Left);
+                bool hoveredTargetThisFrame = false;
+                bool first = true;
                 foreach (var channel in channels)
                 {
                     if (!first)
                         ImGui.SameLine();
 
-                    var isSelected = string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal);
-                    var showBadge = !isSelected && channel.UnreadCount > 0;
-                    var isZoneChannel = channel.Type == ChatChannelType.Zone;
+                    bool isSelected = string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal);
+                    bool showBadge = !isSelected && channel.UnreadCount > 0;
+                    bool isZoneChannel = channel.Type == ChatChannelType.Zone;
                     (string Text, Vector2 TextSize, float Width, float Height)? badgeMetrics = null;
-                    var channelLabel = GetChannelTabLabel(channel);
+                    string channelLabel = GetChannelTabLabel(channel);
 
-                    var normal = isSelected ? UIColors.Get("LightlessPurpleDefault") : UIColors.Get("ButtonDefault");
-                    var hovered = isSelected
+                    Vector4 normal = isSelected ? UIColors.Get("LightlessPurpleDefault") : UIColors.Get("ButtonDefault");
+                    Vector4 hovered = isSelected
                         ? UIColors.Get("LightlessPurple").WithAlpha(0.9f)
                         : UIColors.Get("ButtonDefault").WithAlpha(0.85f);
-                    var active = isSelected
+                    Vector4 active = isSelected
                         ? UIColors.Get("LightlessPurpleDefault").WithAlpha(0.8f)
                         : UIColors.Get("ButtonDefault").WithAlpha(0.75f);
 
@@ -2341,20 +3794,18 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
                     if (showBadge)
                     {
-                        var badgeSpacing = 4f * ImGuiHelpers.GlobalScale;
-                        var badgePadding = new Vector2(4f, 1.5f) * ImGuiHelpers.GlobalScale;
-                        var badgeText = channel.UnreadCount > MaxBadgeDisplay
+                        string badgeText = channel.UnreadCount > MaxBadgeDisplay
                             ? $"{MaxBadgeDisplay}+"
                             : channel.UnreadCount.ToString(CultureInfo.InvariantCulture);
-                        var badgeTextSize = ImGui.CalcTextSize(badgeText);
-                        var badgeWidth = badgeTextSize.X + badgePadding.X * 2f;
-                        var badgeHeight = badgeTextSize.Y + badgePadding.Y * 2f;
-                        var customPadding = new Vector2(baseFramePadding.X + badgeWidth + badgeSpacing, baseFramePadding.Y);
+                        Vector2 badgeTextSize = ImGui.CalcTextSize(badgeText);
+                        float badgeWidth = badgeTextSize.X + badgePadding.X * 2f;
+                        float badgeHeight = badgeTextSize.Y + badgePadding.Y * 2f;
+                        Vector2 customPadding = new Vector2(baseFramePadding.X + badgeWidth + badgeSpacing, baseFramePadding.Y);
                         ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, customPadding);
                         badgeMetrics = (badgeText, badgeTextSize, badgeWidth, badgeHeight);
                     }
 
-                    var clicked = ImGui.Button($"{channelLabel}##chat_channel_{channel.Key}");
+                    bool clicked = ImGui.Button($"{channelLabel}##chat_channel_{channel.Key}");
 
                     if (showBadge)
                     {
@@ -2390,12 +3841,12 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         ImGui.EndDragDropSource();
                     }
 
-                    var isDragTarget = false;
+                    bool isDragTarget = false;
 
                     if (ImGui.BeginDragDropTarget())
                     {
-                        var acceptFlags = ImGuiDragDropFlags.AcceptBeforeDelivery | ImGuiDragDropFlags.AcceptNoDrawDefaultRect;
-                        var payload = ImGui.AcceptDragDropPayload(ChannelDragPayloadId, acceptFlags);
+                        ImGuiDragDropFlags acceptFlags = ImGuiDragDropFlags.AcceptBeforeDelivery | ImGuiDragDropFlags.AcceptNoDrawDefaultRect;
+                        ImGuiPayloadPtr payload = ImGui.AcceptDragDropPayload(ChannelDragPayloadId, acceptFlags);
                         if (!payload.IsNull && _dragChannelKey is { } draggedKey
                             && !string.Equals(draggedKey, channel.Key, StringComparison.Ordinal))
                         {
@@ -2410,7 +3861,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         ImGui.EndDragDropTarget();
                     }
 
-                    var isHoveredDuringDrag = dragActive
+                    bool isHoveredDuringDrag = dragActive
                         && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
 
                     if (!isDragTarget && isHoveredDuringDrag
@@ -2424,14 +3875,14 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         }
                     }
 
-                    var drawList = ImGui.GetWindowDrawList();
-                    var itemMin = ImGui.GetItemRectMin();
-                    var itemMax = ImGui.GetItemRectMax();
+                    ImDrawListPtr drawList = ImGui.GetWindowDrawList();
+                    Vector2 itemMin = ImGui.GetItemRectMin();
+                    Vector2 itemMax = ImGui.GetItemRectMax();
 
                     if (isHoveredDuringDrag)
                     {
-                        var highlight = UIColors.Get("LightlessPurple").WithAlpha(0.35f);
-                        var highlightU32 = ImGui.ColorConvertFloat4ToU32(highlight);
+                        Vector4 highlight = UIColors.Get("LightlessPurple").WithAlpha(0.35f);
+                        uint highlightU32 = ImGui.ColorConvertFloat4ToU32(highlight);
                         drawList.AddRectFilled(itemMin, itemMax, highlightU32, style.FrameRounding);
                         drawList.AddRect(itemMin, itemMax, highlightU32, style.FrameRounding, ImDrawFlags.None, Math.Max(1f, ImGuiHelpers.GlobalScale));
                     }
@@ -2443,23 +3894,23 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
                     if (isZoneChannel)
                     {
-                        var borderColor = UIColors.Get("LightlessOrange");
-                        var borderColorU32 = ImGui.ColorConvertFloat4ToU32(borderColor);
-                        var borderThickness = Math.Max(1f, ImGuiHelpers.GlobalScale);
+                        Vector4 borderColor = UIColors.Get("LightlessOrange");
+                        uint borderColorU32 = ImGui.ColorConvertFloat4ToU32(borderColor);
+                        float borderThickness = Math.Max(1f, ImGuiHelpers.GlobalScale);
                         drawList.AddRect(itemMin, itemMax, borderColorU32, style.FrameRounding, ImDrawFlags.None, borderThickness);
                     }
 
                     if (showBadge && badgeMetrics is { } metrics)
                     {
-                        var buttonSizeY = itemMax.Y - itemMin.Y;
-                        var badgeMin = new Vector2(
+                        float buttonSizeY = itemMax.Y - itemMin.Y;
+                        Vector2 badgeMin = new Vector2(
                             itemMin.X + baseFramePadding.X,
                             itemMin.Y + (buttonSizeY - metrics.Height) * 0.5f);
-                        var badgeMax = badgeMin + new Vector2(metrics.Width, metrics.Height);
-                        var badgeColor = UIColors.Get("DimRed");
-                        var badgeColorU32 = ImGui.ColorConvertFloat4ToU32(badgeColor);
+                        Vector2 badgeMax = badgeMin + new Vector2(metrics.Width, metrics.Height);
+                        Vector4 badgeColor = UIColors.Get("DimRed");
+                        uint badgeColorU32 = ImGui.ColorConvertFloat4ToU32(badgeColor);
                         drawList.AddRectFilled(badgeMin, badgeMax, badgeColorU32, metrics.Height * 0.5f);
-                        var textPos = new Vector2(
+                        Vector2 textPos = new Vector2(
                             badgeMin.X + (metrics.Width - metrics.TextSize.X) * 0.5f,
                             badgeMin.Y + (metrics.Height - metrics.TextSize.Y) * 0.5f);
                         drawList.AddText(textPos, ImGui.ColorConvertFloat4ToU32(ImGuiColors.DalamudWhite), metrics.Text);
@@ -2522,6 +3973,26 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPosY(ImGui.GetCursorPosY() - style.ItemSpacing.Y * 0.3f);
     }
 
+    private float GetChannelTabWidth(ChatChannelSnapshot channel, Vector2 baseFramePadding, float badgeSpacing, Vector2 badgePadding)
+    {
+        string channelLabel = GetChannelTabLabel(channel);
+        float textWidth = ImGui.CalcTextSize(channelLabel).X;
+        bool isSelected = string.Equals(channel.Key, _selectedChannelKey, StringComparison.Ordinal);
+        bool showBadge = !isSelected && channel.UnreadCount > 0;
+        if (!showBadge)
+        {
+            return textWidth + baseFramePadding.X * 2f;
+        }
+
+        string badgeText = channel.UnreadCount > MaxBadgeDisplay
+            ? $"{MaxBadgeDisplay}+"
+            : channel.UnreadCount.ToString(CultureInfo.InvariantCulture);
+        Vector2 badgeTextSize = ImGui.CalcTextSize(badgeText);
+        float badgeWidth = badgeTextSize.X + badgePadding.X * 2f;
+        float customPaddingX = baseFramePadding.X + badgeWidth + badgeSpacing;
+        return textWidth + customPaddingX * 2f;
+    }
+
     private string GetChannelTabLabel(ChatChannelSnapshot channel)
     {
         if (channel.Type != ChatChannelType.Group)
@@ -2557,27 +4028,33 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private bool ShouldShowChannelTabContextMenu(ChatChannelSnapshot channel)
     {
-        if (channel.Type != ChatChannelType.Group)
-        {
-            return false;
-        }
-
-        if (_chatConfigService.Current.PreferNotesForChannels.TryGetValue(channel.Key, out var preferNote) && preferNote)
-        {
-            return true;
-        }
-
-        var note = GetChannelNote(channel);
-        return !string.IsNullOrWhiteSpace(note);
+        return true;
     }
 
     private void DrawChannelTabContextMenu(ChatChannelSnapshot channel)
     {
+        if (ImGui.MenuItem("Hide Channel"))
+        {
+            SetChannelHidden(channel.Key, true);
+            if (string.Equals(_selectedChannelKey, channel.Key, StringComparison.Ordinal))
+            {
+                _selectedChannelKey = null;
+                _zoneChatService.SetActiveChannel(null);
+            }
+            ImGui.CloseCurrentPopup();
+            return;
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Unhide channels from Chat Settings -> Visibility.");
+        }
+
         var preferNote = _chatConfigService.Current.PreferNotesForChannels.TryGetValue(channel.Key, out var value) && value;
         var note = GetChannelNote(channel);
         var hasNote = !string.IsNullOrWhiteSpace(note);
         if (preferNote || hasNote)
         {
+            ImGui.Separator();
             var label = preferNote ? "Prefer Name Instead" : "Prefer Note Instead";
             if (ImGui.MenuItem(label))
             {

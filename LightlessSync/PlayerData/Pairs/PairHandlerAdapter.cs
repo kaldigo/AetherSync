@@ -1,16 +1,19 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using Dalamud.Plugin.Services;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TextureCompression;
@@ -21,7 +24,6 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
-using FileReplacementDataComparer = LightlessSync.PlayerData.Data.FileReplacementDataComparer;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -36,6 +38,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     private readonly ActorObjectService _actorObjectService;
     private readonly FileDownloadManager _downloadManager;
     private readonly FileCacheManager _fileDbManager;
+    private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly IpcManager _ipcManager;
     private readonly IHostApplicationLifetime _lifetime;
@@ -44,44 +47,55 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly TextureDownscaleService _textureDownscaleService;
+    private readonly ModelDecimationService _modelDecimationService;
     private readonly PairStateCache _pairStateCache;
     private readonly PairPerformanceMetricsCache _performanceMetricsCache;
+    private readonly XivDataAnalyzer _modelAnalyzer;
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
+    private readonly LightlessConfigService _configService;
+    private readonly SemaphoreSlim _metricsComputeGate = new(1, 1);
     private readonly PairManager _pairManager;
+    private readonly IFramework _framework;
     private CancellationTokenSource? _applicationCancellationTokenSource;
     private Guid _applicationId;
     private Task? _applicationTask;
     private CharacterData? _cachedData = null;
+    private CharacterData? _lastAppliedData = null;
     private GameObjectHandler? _charaHandler;
     private readonly Dictionary<ObjectKind, Guid?> _customizeIds = [];
     private CombatData? _dataReceivedInDowntime;
     private CancellationTokenSource? _downloadCancellationTokenSource;
     private bool _forceApplyMods = false;
-    private bool _forceFullReapply;
-    private Dictionary<(string GamePath, string? Hash), string>? _lastAppliedModdedPaths;
-    private bool _needsCollectionRebuild;
     private bool _pendingModReapply;
     private bool _lastModApplyDeferred;
     private int _lastMissingCriticalMods;
     private int _lastMissingNonCriticalMods;
     private int _lastMissingForbiddenMods;
-    private bool _lastMissingCachedFiles;
     private bool _isVisible;
     private Guid _penumbraCollection;
     private readonly object _collectionGate = new();
+    private Task<Guid>? _penumbraCollectionTask;
     private bool _redrawOnNextApplication = false;
     private readonly object _initializationGate = new();
     private readonly object _pauseLock = new();
     private Task _pauseTransitionTask = Task.CompletedTask;
     private bool _pauseRequested;
+    private bool _wasRevertedOnPause;
     private DateTime? _lastDataReceivedAt;
     private DateTime? _lastApplyAttemptAt;
     private DateTime? _lastSuccessfulApplyAt;
     private string? _lastFailureReason;
     private IReadOnlyList<string> _lastBlockingConditions = Array.Empty<string>();
-    private readonly object _visibilityGraceGate = new();
-    private CancellationTokenSource? _visibilityGraceCts;
-    private static readonly TimeSpan VisibilityEvictionGrace = TimeSpan.FromMinutes(1);
+    private readonly object _ownedRetryGate = new();
+    private readonly Dictionary<ObjectKind, HashSet<PlayerChanges>> _pendingOwnedChanges = new();
+    private CancellationTokenSource? _ownedRetryCts;
+    private Task _ownedRetryTask = Task.CompletedTask;
+
+
+
+    private static readonly TimeSpan OwnedRetryInitialDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan OwnedRetryMaxDelay = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OwnedRetryStaleDataGrace = TimeSpan.FromMinutes(5);
     private static readonly HashSet<string> NonPriorityModExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".tmb",
@@ -90,18 +104,27 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         ".avfx",
         ".scd"
     };
-    private DateTime? _invisibleSinceUtc;
-    private DateTime? _visibilityEvictionDueAtUtc;
+
+    private readonly ConcurrentDictionary<string, byte> _blockedPapHashes = new(StringComparer.OrdinalIgnoreCase);
+    private AnimationValidationMode _lastAnimMode = (AnimationValidationMode)(-1);
+    private bool _lastAllowOneBasedShift;
+    private bool _lastAllowNeighborTolerance;
+    private readonly ConcurrentDictionary<string, byte> _dumpedRemoteSkeletonForHash = new(StringComparer.OrdinalIgnoreCase);
+
     private DateTime _nextActorLookupUtc = DateTime.MinValue;
     private static readonly TimeSpan ActorLookupInterval = TimeSpan.FromSeconds(1);
     private static readonly SemaphoreSlim ActorInitializationLimiter = new(1, 1);
+    private static readonly SemaphoreSlim _papParseLimiter = new(1, 1);
+    private const int FullyLoadedTimeoutMsPlayer = 30000;
+    private const int FullyLoadedTimeoutMsOther = 5000;
     private readonly object _actorInitializationGate = new();
     private ActorObjectService.ActorDescriptor? _pendingActorDescriptor;
     private bool _actorInitializationInProgress;
     private bool _frameworkUpdateSubscribed;
+    private nint _lastKnownAddress = nint.Zero;
+    private ushort _lastKnownObjectIndex = ushort.MaxValue;
+    private string? _lastKnownName;
 
-    public DateTime? InvisibleSinceUtc => _invisibleSinceUtc;
-    public DateTime? VisibilityEvictionDueAtUtc => _visibilityEvictionDueAtUtc;
     public string Ident { get; }
     public bool Initialized { get; private set; }
     public bool ScheduledForDeletion { get; set; }
@@ -118,23 +141,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             if (!_isVisible)
             {
                 DisableSync();
-
-                _invisibleSinceUtc = DateTime.UtcNow;
-                _visibilityEvictionDueAtUtc = _invisibleSinceUtc.Value.Add(VisibilityEvictionGrace);
-
-                StartVisibilityGraceTask();
-            }
-            else
-            {
-                CancelVisibilityGraceTask();
-
-                _invisibleSinceUtc = null;
-                _visibilityEvictionDueAtUtc = null;
-
-                ScheduledForDeletion = false;
-
-                if (_charaHandler is not null && _charaHandler.Address != nint.Zero)
-                    _ = EnsurePenumbraCollection();
             }
 
             var user = GetPrimaryUserData();
@@ -147,6 +153,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
     public long LastAppliedDataBytes { get; private set; }
     public long LastAppliedDataTris { get; set; } = -1;
+    public long LastAppliedApproximateEffectiveTris { get; set; } = -1;
     public long LastAppliedApproximateVRAMBytes { get; set; } = -1;
     public long LastAppliedApproximateEffectiveVRAMBytes { get; set; } = -1;
     public CharacterData? LastReceivedCharacterData { get; private set; }
@@ -161,8 +168,8 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     public string? LastFailureReason => _lastFailureReason;
     public IReadOnlyList<string> LastBlockingConditions => _lastBlockingConditions;
     public bool IsApplying => _applicationTask is { IsCompleted: false };
-    public bool IsDownloading => _downloadManager.IsDownloading;
-    public int PendingDownloadCount => _downloadManager.CurrentDownloads.Count;
+    public bool IsDownloading => _downloadManager.IsDownloadingFor(_charaHandler);
+    public int PendingDownloadCount => _downloadManager.GetPendingDownloadCount(_charaHandler);
     public int ForbiddenDownloadCount => _downloadManager.ForbiddenTransfers.Count;
 
     public PairHandlerAdapter(
@@ -175,16 +182,21 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         FileDownloadManager transferManager,
         PluginWarningNotificationService pluginWarningNotificationManager,
         DalamudUtilService dalamudUtil,
+        IFramework framework,
         ActorObjectService actorObjectService,
         IHostApplicationLifetime lifetime,
         FileCacheManager fileDbManager,
+        PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
+        ModelDecimationService modelDecimationService,
         PairStateCache pairStateCache,
         PairPerformanceMetricsCache performanceMetricsCache,
-        PenumbraTempCollectionJanitor tempCollectionJanitor) : base(logger, mediator)
+        PenumbraTempCollectionJanitor tempCollectionJanitor,
+        XivDataAnalyzer modelAnalyzer,
+        LightlessConfigService configService) : base(logger, mediator)
     {
         _pairManager = pairManager;
         Ident = ident;
@@ -193,16 +205,23 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         _downloadManager = transferManager;
         _pluginWarningNotificationManager = pluginWarningNotificationManager;
         _dalamudUtil = dalamudUtil;
+        _framework = framework;
         _actorObjectService = actorObjectService;
         _lifetime = lifetime;
         _fileDbManager = fileDbManager;
+        _playerPerformanceConfigService = playerPerformanceConfigService;
         _playerPerformanceService = playerPerformanceService;
         _pairProcessingLimiter = pairProcessingLimiter;
         _serverConfigManager = serverConfigManager;
         _textureDownscaleService = textureDownscaleService;
+        _modelDecimationService = modelDecimationService;
         _pairStateCache = pairStateCache;
         _performanceMetricsCache = performanceMetricsCache;
         _tempCollectionJanitor = tempCollectionJanitor;
+        _modelAnalyzer = modelAnalyzer;
+        _configService = configService;
+
+        _ = EnsurePenumbraCollectionAsync();
     }
 
     public void Initialize()
@@ -225,7 +244,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 return;
             }
 
-            if (LastAppliedDataBytes < 0 || LastAppliedDataTris < 0
+            if (LastAppliedDataBytes < 0 || LastAppliedDataTris < 0 || LastAppliedApproximateEffectiveTris < 0
                 || LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
             {
                 _forceApplyMods = true;
@@ -239,13 +258,14 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             }
             Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ =>
             {
+                LogDownloadCancellation("zone switch start");
                 _downloadCancellationTokenSource?.CancelDispose();
                 _charaHandler?.Invalidate();
                 IsVisible = false;
             });
-            Mediator.Subscribe<PenumbraInitializedMessage>(this, _ =>
+            Mediator.Subscribe<PenumbraInitializedMessage>(this, __ =>
             {
-                ResetPenumbraCollection(releaseFromPenumbra: false, reason: "PenumbraInitialized");
+                _ = EnsurePenumbraCollectionAsync();
                 if (!IsVisible && _charaHandler is not null)
                 {
                     PlayerName = string.Empty;
@@ -254,7 +274,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 }
                 EnableSync();
             });
-            Mediator.Subscribe<PenumbraDisposedMessage>(this, _ => ResetPenumbraCollection(releaseFromPenumbra: false, reason: "PenumbraDisposed"));
             Mediator.Subscribe<ClassJobChangedMessage>(this, msg =>
             {
                 if (msg.GameObjectHandler == _charaHandler)
@@ -279,23 +298,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 if (_charaHandler is null || !ReferenceEquals(msg.DownloadId, _charaHandler))
                 {
                     return;
-                }
-
-                if (_pendingModReapply && IsVisible)
-                {
-                    if (LastReceivedCharacterData is not null)
-                    {
-                        Logger.LogDebug("Downloads finished for {handler}, reapplying pending mod data", GetLogIdentifier());
-                        ApplyLastReceivedData(forced: true);
-                        return;
-                    }
-
-                    if (_cachedData is not null)
-                    {
-                        Logger.LogDebug("Downloads finished for {handler}, reapplying pending mod data from cache", GetLogIdentifier());
-                        ApplyCharacterData(Guid.NewGuid(), _cachedData, forceApplyCustomization: true);
-                        return;
-                    }
                 }
 
                 TryApplyQueuedData();
@@ -386,32 +388,65 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         return string.Equals(alias, Ident, StringComparison.Ordinal) ? alias : $"{alias} ({Ident})";
     }
 
-    private Guid EnsurePenumbraCollection()
+    private void LogDownloadCancellation(string reason, Guid? applicationBase = null)
     {
-        if (!IsVisible)
+        if (_downloadCancellationTokenSource is null)
         {
-            return Guid.Empty;
+            return;
         }
 
+        var inFlight = _pairDownloadTask is { IsCompleted: false };
+        if (inFlight)
+        {
+            if (applicationBase.HasValue)
+            {
+                Logger.LogDebug("[BASE-{appBase}] {handler}: Cancelling in-flight download ({reason})",
+                    applicationBase.Value, GetLogIdentifier(), reason);
+            }
+            else
+            {
+                Logger.LogDebug("{handler}: Cancelling in-flight download ({reason})",
+                    GetLogIdentifier(), reason);
+            }
+        }
+        else
+        {
+            if (applicationBase.HasValue)
+            {
+                Logger.LogDebug("[BASE-{appBase}] {handler}: Cancelling download token ({reason}, in-flight={inFlight})",
+                    applicationBase.Value, GetLogIdentifier(), reason, inFlight);
+            }
+            else
+            {
+                Logger.LogDebug("{handler}: Cancelling download token ({reason}, in-flight={inFlight})",
+                    GetLogIdentifier(), reason, inFlight);
+            }
+        }
+    }
+
+    private Task<Guid> EnsurePenumbraCollectionAsync()
+    {
         if (_penumbraCollection != Guid.Empty)
         {
-            return _penumbraCollection;
+            return Task.FromResult(_penumbraCollection);
         }
 
         lock (_collectionGate)
         {
             if (_penumbraCollection != Guid.Empty)
             {
-                return _penumbraCollection;
+                return Task.FromResult(_penumbraCollection);
             }
 
-            var cached = _pairStateCache.TryGetTemporaryCollection(Ident);
-            if (cached.HasValue && cached.Value != Guid.Empty)
-            {
-                _penumbraCollection = cached.Value;
-                return _penumbraCollection;
-            }
+            _penumbraCollectionTask ??= Task.Run(CreatePenumbraCollectionAsync);
+            return _penumbraCollectionTask;
+        }
+    }
 
+    private async Task<Guid> CreatePenumbraCollectionAsync()
+    {
+        try
+        {
             if (!_ipcManager.Penumbra.APIAvailable)
             {
                 return Guid.Empty;
@@ -419,20 +454,32 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
             var user = GetPrimaryUserDataSafe();
             var uid = !string.IsNullOrEmpty(user.UID) ? user.UID : Ident;
-            var created = _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, uid)
-                .ConfigureAwait(false).GetAwaiter().GetResult();
-            if (created != Guid.Empty)
+            var collection = await _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, uid).ConfigureAwait(false);
+            if (collection != Guid.Empty)
             {
-                _penumbraCollection = created;
-                _pairStateCache.StoreTemporaryCollection(Ident, created);
-                _tempCollectionJanitor.Register(created);
+                _tempCollectionJanitor.Register(collection);
             }
 
-            return _penumbraCollection;
+            lock (_collectionGate)
+            {
+                if (_penumbraCollection == Guid.Empty && collection != Guid.Empty)
+                {
+                    _penumbraCollection = collection;
+                }
+            }
+
+            return collection;
+        }
+        finally
+        {
+            lock (_collectionGate)
+            {
+                _penumbraCollectionTask = null;
+            }
         }
     }
 
-    private void ResetPenumbraCollection(bool releaseFromPenumbra = true, string? reason = null)
+    private void ResetPenumbraCollection(bool releaseFromPenumbra = true, string? reason = null, bool awaitIpc = true)
     {
         Guid toRelease = Guid.Empty;
         bool hadCollection = false;
@@ -446,18 +493,8 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             }
         }
 
-        var cached = _pairStateCache.ClearTemporaryCollection(Ident);
-        if (cached.HasValue && cached.Value != Guid.Empty)
-        {
-            toRelease = cached.Value;
-            hadCollection = true;
-        }
-
         if (hadCollection)
         {
-            _needsCollectionRebuild = true;
-            _forceFullReapply = true;
-            _forceApplyMods = true;
             _tempCollectionJanitor.Unregister(toRelease);
         }
 
@@ -466,16 +503,33 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             return;
         }
 
-        try
+        var applicationId = Guid.NewGuid();
+        if (awaitIpc)
         {
-            var applicationId = Guid.NewGuid();
-            Logger.LogTrace("[{applicationId}] Removing temp collection {CollectionId} for {handler} ({reason})", applicationId, toRelease, GetLogIdentifier(), reason ?? "Cleanup");
-            _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).GetAwaiter().GetResult();
+            try
+            {
+                Logger.LogTrace("[{applicationId}] Removing temp collection {CollectionId} for {handler} ({reason})", applicationId, toRelease, GetLogIdentifier(), reason ?? "Cleanup");
+                _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
+            }
+            return;
         }
-        catch (Exception ex)
+
+        _ = Task.Run(async () =>
         {
-            Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
-        }
+            try
+            {
+                Logger.LogTrace("[{applicationId}] Removing temp collection {CollectionId} for {handler} ({reason})", applicationId, toRelease, GetLogIdentifier(), reason ?? "Cleanup");
+                await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
+            }
+        });
     }
 
     private bool AnyPair(Func<PairConnection, bool> predicate)
@@ -483,9 +537,29 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         return GetCurrentPairs().Any(predicate);
     }
 
-    private bool ShouldSkipDownscale()
+    private bool IsPreferredDirectPair()
     {
         return GetCurrentPairs().Any(p => p.IsDirectlyPaired && p.SelfToOtherPermissions.IsSticky());
+    }
+
+    private bool ShouldSkipDownscale()
+    {
+        if (!_playerPerformanceConfigService.Current.SkipTextureDownscaleForPreferredPairs)
+        {
+            return false;
+        }
+
+        return IsPreferredDirectPair();
+    }
+
+    private bool ShouldSkipDecimation()
+    {
+        if (!_playerPerformanceConfigService.Current.SkipModelDecimationForPreferredPairs)
+        {
+            return false;
+        }
+
+        return IsPreferredDirectPair();
     }
 
     private bool IsPaused()
@@ -545,6 +619,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         _forceApplyMods = true;
         LastAppliedDataBytes = -1;
         LastAppliedDataTris = -1;
+        LastAppliedApproximateEffectiveTris = -1;
         LastAppliedApproximateVRAMBytes = -1;
         LastAppliedApproximateEffectiveVRAMBytes = -1;
     }
@@ -558,25 +633,10 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             return;
         }
 
-        var hasMissingCachedFiles = HasMissingCachedFiles(LastReceivedCharacterData);
-        var missingResolved = _lastMissingCachedFiles && !hasMissingCachedFiles;
-        _lastMissingCachedFiles = hasMissingCachedFiles;
-        var shouldForce = forced || missingResolved;
-
         if (IsPaused())
         {
             Logger.LogTrace("Permissions paused for {Ident}, skipping reapply", Ident);
             return;
-        }
-
-        if (shouldForce)
-        {
-            _forceApplyMods = true;
-            _forceFullReapply = true;
-            LastAppliedDataBytes = -1;
-            LastAppliedDataTris = -1;
-            LastAppliedApproximateVRAMBytes = -1;
-            LastAppliedApproximateEffectiveVRAMBytes = -1;
         }
 
         var sanitized = CloneAndSanitizeLastReceived(out _);
@@ -588,15 +648,27 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
         _pairStateCache.Store(Ident, sanitized);
 
+        if (!IsVisible && !_pauseRequested)
+        {
+            if (_charaHandler is not null && _charaHandler.Address == nint.Zero)
+            {
+                _charaHandler.Refresh();
+            }
+
+            if (PlayerCharacter != nint.Zero)
+            {
+                IsVisible = true;
+            }
+        }
+
         if (!IsVisible)
         {
             Logger.LogTrace("Handler for {Ident} not visible, caching sanitized data for later", Ident);
             _cachedData = sanitized;
-            _forceFullReapply = true;
             return;
         }
 
-        ApplyCharacterData(Guid.NewGuid(), sanitized, shouldForce);
+        ApplyCharacterData(Guid.NewGuid(), sanitized, forceApplyCustomization: forced);
     }
 
     public bool FetchPerformanceMetricsFromCache()
@@ -616,6 +688,74 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         _cachedData = sanitized;
         _pairStateCache.Store(Ident, sanitized);
         return true;
+    }
+
+    public async Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken)
+    {
+        EnsureInitialized();
+
+        if (LastReceivedCharacterData is null || IsApplying)
+        {
+            return;
+        }
+
+        if (LastAppliedApproximateVRAMBytes >= 0
+            && LastAppliedDataTris >= 0
+            && LastAppliedApproximateEffectiveVRAMBytes >= 0
+            && LastAppliedApproximateEffectiveTris >= 0)
+        {
+            return;
+        }
+
+        await _metricsComputeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (LastReceivedCharacterData is null)
+            {
+                return;
+            }
+
+            if (LastAppliedApproximateVRAMBytes >= 0
+                && LastAppliedDataTris >= 0
+                && LastAppliedApproximateEffectiveVRAMBytes >= 0
+                && LastAppliedApproximateEffectiveTris >= 0)
+            {
+                return;
+            }
+
+            var sanitized = CloneAndSanitizeLastReceived(out var dataHash);
+            if (sanitized is null)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(dataHash) && TryApplyCachedMetrics(dataHash))
+            {
+                _cachedData = sanitized;
+                _pairStateCache.Store(Ident, sanitized);
+                return;
+            }
+
+            if (LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
+            {
+                _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, sanitized, []);
+            }
+
+            if (LastAppliedDataTris < 0 || LastAppliedApproximateEffectiveTris < 0)
+            {
+                await _playerPerformanceService.CheckTriangleUsageThresholds(this, sanitized).ConfigureAwait(false);
+            }
+
+            StorePerformanceMetrics(sanitized);
+            _cachedData = sanitized;
+            _pairStateCache.Store(Ident, sanitized);
+        }
+        finally
+        {
+            _metricsComputeGate.Release();
+        }
     }
 
     private CharacterData? CloneAndSanitizeLastReceived(out string? dataHash)
@@ -668,6 +808,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     private void ApplyCachedMetrics(PairPerformanceMetrics metrics)
     {
         LastAppliedDataTris = metrics.TriangleCount;
+        LastAppliedApproximateEffectiveTris = metrics.ApproximateEffectiveTris;
         LastAppliedApproximateVRAMBytes = metrics.ApproximateVramBytes;
         LastAppliedApproximateEffectiveVRAMBytes = metrics.ApproximateEffectiveVramBytes;
     }
@@ -675,6 +816,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     private void StorePerformanceMetrics(CharacterData charaData)
     {
         if (LastAppliedDataTris < 0
+            || LastAppliedApproximateEffectiveTris < 0
             || LastAppliedApproximateVRAMBytes < 0
             || LastAppliedApproximateEffectiveVRAMBytes < 0)
         {
@@ -690,55 +832,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         _performanceMetricsCache.StoreMetrics(
             Ident,
             dataHash,
-            new PairPerformanceMetrics(LastAppliedDataTris, LastAppliedApproximateVRAMBytes, LastAppliedApproximateEffectiveVRAMBytes));
-    }
-
-    private bool HasMissingCachedFiles(CharacterData characterData)
-    {
-        try
-        {
-            HashSet<string> inspectedHashes = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var replacements in characterData.FileReplacements.Values)
-            {
-                foreach (var replacement in replacements)
-                {
-                    if (!string.IsNullOrEmpty(replacement.FileSwapPath))
-                    {
-                        if (Path.IsPathRooted(replacement.FileSwapPath) && !File.Exists(replacement.FileSwapPath))
-                        {
-                            Logger.LogTrace("Missing file swap path {Path} detected for {Handler}", replacement.FileSwapPath, GetLogIdentifier());
-                            return true;
-                        }
-                        continue;
-                    }
-
-                    if (string.IsNullOrEmpty(replacement.Hash) || !inspectedHashes.Add(replacement.Hash))
-                    {
-                        continue;
-                    }
-
-                    var cacheEntry = _fileDbManager.GetFileCacheByHash(replacement.Hash);
-                    if (cacheEntry is null)
-                    {
-                        Logger.LogTrace("Missing cached file {Hash} detected for {Handler}", replacement.Hash, GetLogIdentifier());
-                        return true;
-                    }
-
-                    if (!File.Exists(cacheEntry.ResolvedFilepath))
-                    {
-                        Logger.LogTrace("Cached file {Hash} missing on disk for {Handler}, removing cache entry", replacement.Hash, GetLogIdentifier());
-                        _fileDbManager.RemoveHashedFile(cacheEntry.Hash, cacheEntry.PrefixedFilePath);
-                        return true;
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug(ex, "Failed to determine cache availability for {Handler}", GetLogIdentifier());
-        }
-
-        return false;
+            new PairPerformanceMetrics(LastAppliedDataTris, LastAppliedApproximateVRAMBytes, LastAppliedApproximateEffectiveVRAMBytes, LastAppliedApproximateEffectiveTris));
     }
 
     private CharacterData? RemoveNotSyncedFiles(CharacterData? data)
@@ -793,27 +887,42 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         return data;
     }
 
-    private bool HasValidCachedModdedPaths()
-    {
-        if (_lastAppliedModdedPaths is null || _lastAppliedModdedPaths.Count == 0)
-        {
-            return false;
-        }
+    private bool IsForbiddenHash(string hash)
+        => _downloadManager.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, hash, StringComparison.Ordinal));
 
-        foreach (var entry in _lastAppliedModdedPaths)
+    private bool HasMissingFiles(CharacterData data)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var replacement in data.FileReplacements.SelectMany(k => k.Value))
         {
-            if (string.IsNullOrEmpty(entry.Value) || !File.Exists(entry.Value))
+            if (!string.IsNullOrEmpty(replacement.FileSwapPath))
             {
-                Logger.LogDebug("Cached file path {path} missing for {handler}, forcing recalculation", entry.Value ?? "empty", GetLogIdentifier());
-                return false;
+                continue;
+            }
+
+            var hash = replacement.Hash;
+            if (string.IsNullOrWhiteSpace(hash) || !seen.Add(hash))
+            {
+                continue;
+            }
+
+            var fileCache = _fileDbManager.GetFileCacheByHash(hash);
+            if (fileCache is null || !File.Exists(fileCache.ResolvedFilepath))
+            {
+                if (fileCache is not null)
+                {
+                    _fileDbManager.RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
+                }
+
+                if (!IsForbiddenHash(hash))
+                {
+                    return true;
+                }
             }
         }
 
-        return true;
+        return false;
     }
-
-    private bool IsForbiddenHash(string hash)
-        => _downloadManager.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, hash, StringComparison.Ordinal));
 
     private static bool IsNonPriorityModPath(string? gamePath)
     {
@@ -906,7 +1015,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         SetUploading(false);
     }
 
-    public void ApplyCharacterData(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization = false)
+    public void ApplyCharacterData(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization = false, bool suppressForcedModRedraw = false)
     {
         _lastApplyAttemptAt = DateTime.UtcNow;
         ClearFailureState();
@@ -976,31 +1085,47 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 "Cannot apply character data: Receiving Player is in an invalid state, deferring application")));
             Logger.LogDebug("[BASE-{appBase}] Received data but player was in invalid state, charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull}",
                 applicationBase, _charaHandler == null, PlayerCharacter == IntPtr.Zero);
-            var hasDiffMods = characterData.CheckUpdatedData(applicationBase, _cachedData, Logger,
+            var hasDiffMods = characterData.CheckUpdatedData(applicationBase, _lastAppliedData, Logger,
                 this, forceApplyCustomization, forceApplyMods: false)
                 .Any(p => p.Value.Contains(PlayerChanges.ModManip) || p.Value.Contains(PlayerChanges.ModFiles));
-            _forceApplyMods = hasDiffMods || _forceApplyMods || _cachedData == null;
+            _forceApplyMods = hasDiffMods || _forceApplyMods || _lastAppliedData == null;
+            _pendingModReapply = true;
             _cachedData = characterData;
-            _forceFullReapply = true;
             Logger.LogDebug("[BASE-{appBase}] Setting data: {hash}, forceApplyMods: {force}", applicationBase, _cachedData.DataHash.Value, _forceApplyMods);
+            return;
         }
 
         SetUploading(false);
 
         Logger.LogDebug("[BASE-{appbase}] Applying data for {player}, forceApplyCustomization: {forced}, forceApplyMods: {forceMods}", applicationBase, GetLogIdentifier(), forceApplyCustomization, _forceApplyMods);
-        Logger.LogDebug("[BASE-{appbase}] Hash for data is {newHash}, current cache hash is {oldHash}", applicationBase, characterData.DataHash.Value, _cachedData?.DataHash.Value ?? "NODATA");
+        Logger.LogDebug("[BASE-{appbase}] Hash for data is {newHash}, last applied hash is {oldHash}", applicationBase, characterData.DataHash.Value, _lastAppliedData?.DataHash.Value ?? "NODATA");
 
-        if (handlerReady
-            && string.Equals(characterData.DataHash.Value, _cachedData?.DataHash.Value ?? string.Empty, StringComparison.Ordinal)
-            && !forceApplyCustomization && !_forceApplyMods)
+        var hasMissingFiles = false;
+        if (string.Equals(characterData.DataHash.Value, _lastAppliedData?.DataHash.Value ?? string.Empty, StringComparison.Ordinal)
+            && !forceApplyCustomization
+            && !_forceApplyMods
+            && !_pendingModReapply)
         {
-            return;
+            hasMissingFiles = HasMissingFiles(characterData);
+            if (!hasMissingFiles)
+            {
+                return;
+            }
         }
+
+        _pendingModReapply = false;
+        _lastModApplyDeferred = false;
+        _lastMissingCriticalMods = 0;
+        _lastMissingNonCriticalMods = 0;
+        _lastMissingForbiddenMods = 0;
 
         Mediator.Publish(new EventMessage(new Event(PlayerName, user, nameof(PairHandlerAdapter), EventSeverity.Informational,
             "Applying Character Data")));
 
-        var charaDataToUpdate = characterData.CheckUpdatedData(applicationBase, _cachedData?.DeepClone() ?? new(), Logger, this, forceApplyCustomization, _forceApplyMods);
+        _forceApplyMods |= forceApplyCustomization || hasMissingFiles;
+
+        var charaDataToUpdate = characterData.CheckUpdatedData(applicationBase, _lastAppliedData?.DeepClone() ?? new(), Logger, this,
+            forceApplyCustomization, _forceApplyMods, suppressForcedModRedraw);
 
         if (handlerReady && _forceApplyMods)
         {
@@ -1019,11 +1144,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         }
 
         Logger.LogDebug("[BASE-{appbase}] Downloading and applying character for {name}", applicationBase, GetPrimaryAliasOrUidSafe());
-
-        var forceFullReapply = _forceFullReapply
-            || LastAppliedApproximateVRAMBytes < 0 || LastAppliedDataTris < 0;
-
-        DownloadAndApplyCharacter(applicationBase, characterData.DeepClone(), charaDataToUpdate, forceFullReapply);
+        DownloadAndApplyCharacter(applicationBase, characterData.DeepClone(), charaDataToUpdate);
     }
 
     public override string ToString()
@@ -1057,44 +1178,164 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         }
     }
 
-    private void CancelVisibilityGraceTask()
+    private void ScheduleOwnedObjectRetry(ObjectKind kind, HashSet<PlayerChanges> changes)
     {
-        lock (_visibilityGraceGate)
+        if (kind == ObjectKind.Player || changes.Count == 0)
         {
-            _visibilityGraceCts?.CancelDispose();
-            _visibilityGraceCts = null;
+            return;
+        }
+
+        lock (_ownedRetryGate)
+        {
+            _pendingOwnedChanges[kind] = new HashSet<PlayerChanges>(changes);
+            if (!_ownedRetryTask.IsCompleted)
+            {
+                return;
+            }
+
+            _ownedRetryCts = _ownedRetryCts?.CancelRecreate() ?? new CancellationTokenSource();
+            var token = _ownedRetryCts.Token;
+            _ownedRetryTask = Task.Run(() => OwnedObjectRetryLoopAsync(token), CancellationToken.None);
         }
     }
 
-    private void StartVisibilityGraceTask()
+    private void ClearOwnedObjectRetry(ObjectKind kind)
     {
-        CancellationToken token;
-        lock (_visibilityGraceGate)
+        lock (_ownedRetryGate)
         {
-            _visibilityGraceCts = _visibilityGraceCts?.CancelRecreate() ?? new CancellationTokenSource();
-            token = _visibilityGraceCts.Token;
+            if (!_pendingOwnedChanges.Remove(kind))
+            {
+                return;
+            }
+        }
+    }
+
+    private void ClearAllOwnedObjectRetries()
+    {
+        lock (_ownedRetryGate)
+        {
+            _pendingOwnedChanges.Clear();
+        }
+    }
+
+    private bool IsOwnedRetryDataStale()
+    {
+        if (!_lastDataReceivedAt.HasValue)
+        {
+            return true;
         }
 
-        _visibilityGraceTask = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(VisibilityEvictionGrace, token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                if (IsVisible) return;
+        return DateTime.UtcNow - _lastDataReceivedAt.Value > OwnedRetryStaleDataGrace;
+    }
 
-                ScheduledForDeletion = true;
-                ResetPenumbraCollection(reason: "VisibilityLostTimeout");
-            }
-            catch (OperationCanceledException)
+    private async Task OwnedObjectRetryLoopAsync(CancellationToken token)
+    {
+        var delay = OwnedRetryInitialDelay;
+        try
+        {
+            while (!token.IsCancellationRequested)
             {
-                // operation cancelled, do nothing
+                if (IsOwnedRetryDataStale())
+                {
+                    ClearAllOwnedObjectRetries();
+                    return;
+                }
+
+                Dictionary<ObjectKind, HashSet<PlayerChanges>> pending;
+                lock (_ownedRetryGate)
+                {
+                    if (_pendingOwnedChanges.Count == 0)
+                    {
+                        return;
+                    }
+
+                    pending = _pendingOwnedChanges.ToDictionary(kvp => kvp.Key, kvp => new HashSet<PlayerChanges>(kvp.Value));
+                }
+
+                if (!IsVisible || IsPaused() || !CanApplyNow() || PlayerCharacter == nint.Zero || _charaHandler is null)
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                    delay = IncreaseRetryDelay(delay);
+                    continue;
+                }
+
+                if ((_applicationTask?.IsCompleted ?? true) == false || (_pairDownloadTask?.IsCompleted ?? true) == false)
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                    delay = IncreaseRetryDelay(delay);
+                    continue;
+                }
+
+                var sanitized = CloneAndSanitizeLastReceived(out _);
+                if (sanitized is null)
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                    delay = IncreaseRetryDelay(delay);
+                    continue;
+                }
+
+                bool anyApplied = false;
+                foreach (var entry in pending)
+                {
+                    if (!HasAppearanceDataForKind(sanitized, entry.Key))
+                    {
+                        ClearOwnedObjectRetry(entry.Key);
+                        continue;
+                    }
+
+                    var applied = await ApplyCustomizationDataAsync(Guid.NewGuid(), entry, sanitized, token).ConfigureAwait(false);
+                    if (applied)
+                    {
+                        ClearOwnedObjectRetry(entry.Key);
+                        anyApplied = true;
+                    }
+                }
+
+                if (!anyApplied)
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                    delay = IncreaseRetryDelay(delay);
+                }
+                else
+                {
+                    delay = OwnedRetryInitialDelay;
+                }
             }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "Visibility grace task failed for {handler}", GetLogIdentifier());
-            }
-        }, CancellationToken.None);
+        }
+        catch (OperationCanceledException)
+        {
+            // ignore
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Owned object retry task failed for {handler}", GetLogIdentifier());
+        }
+    }
+
+    private static TimeSpan IncreaseRetryDelay(TimeSpan delay)
+    {
+        var nextMs = Math.Min(delay.TotalMilliseconds * 2, OwnedRetryMaxDelay.TotalMilliseconds);
+        return TimeSpan.FromMilliseconds(nextMs);
+    }
+
+    private static bool HasAppearanceDataForKind(CharacterData data, ObjectKind kind)
+    {
+        if (data.FileReplacements.TryGetValue(kind, out var replacements) && replacements.Count > 0)
+        {
+            return true;
+        }
+
+        if (data.GlamourerData.TryGetValue(kind, out var glamourer) && !string.IsNullOrEmpty(glamourer))
+        {
+            return true;
+        }
+
+        if (data.CustomizePlusData.TryGetValue(kind, out var customize) && !string.IsNullOrEmpty(customize))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     protected override void Dispose(bool disposing)
@@ -1103,6 +1344,17 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
         SetUploading(false);
         var name = PlayerName;
+        if (!string.IsNullOrEmpty(name))
+        {
+            _lastKnownName = name;
+        }
+
+        var currentAddress = PlayerCharacter;
+        if (currentAddress != nint.Zero)
+        {
+            _lastKnownAddress = currentAddress;
+        }
+
         var user = GetPrimaryUserDataSafe();
         var alias = GetPrimaryAliasOrUidSafe();
         Logger.LogDebug("Disposing {name} ({user})", name, alias);
@@ -1111,57 +1363,76 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             Guid applicationId = Guid.NewGuid();
             _applicationCancellationTokenSource?.CancelDispose();
             _applicationCancellationTokenSource = null;
+            LogDownloadCancellation("dispose");
             _downloadCancellationTokenSource?.CancelDispose();
             _downloadCancellationTokenSource = null;
+            ClearAllOwnedObjectRetries();
+            _ownedRetryCts?.CancelDispose();
+            _ownedRetryCts = null;
             _downloadManager.Dispose();
             _charaHandler?.Dispose();
-            CancelVisibilityGraceTask();
             _charaHandler = null;
-            _invisibleSinceUtc = null;
-            _visibilityEvictionDueAtUtc = null;
 
             if (!string.IsNullOrEmpty(name))
             {
                 Mediator.Publish(new EventMessage(new Event(name, user, nameof(PairHandlerAdapter), EventSeverity.Informational, "Disposing User")));
             }
 
-            if (_lifetime.ApplicationStopping.IsCancellationRequested) return;
-
-            if (_dalamudUtil is { IsZoning: false, IsInCutscene: false } && !string.IsNullOrEmpty(name))
+            if (IsFrameworkUnloading())
             {
-                Logger.LogTrace("[{applicationId}] Restoring state for {name} ({user})", applicationId, name, alias);
-                Logger.LogDebug("[{applicationId}] Removing Temp Collection for {name} ({user})", applicationId, name, alias);
-                ResetPenumbraCollection(reason: nameof(Dispose));
-                if (!IsVisible)
+                Logger.LogWarning("Framework is unloading, skipping disposal for {name} ({user})", name, alias);
+                return;
+            }
+
+            var isStopping = _lifetime.ApplicationStopping.IsCancellationRequested;
+            if (isStopping)
+            {
+                ScheduleSafeRevertOnDisposal(applicationId, name, alias);
+                return;
+            }
+
+            var canCleanup = !string.IsNullOrEmpty(name)
+                && _dalamudUtil.IsLoggedIn
+                && !_dalamudUtil.IsZoning
+                && !_dalamudUtil.IsInCutscene;
+
+            if (!canCleanup)
+            {
+                return;
+            }
+
+            Logger.LogTrace("[{applicationId}] Restoring state for {name} ({user})", applicationId, name, alias);
+            Logger.LogDebug("[{applicationId}] Removing Temp Collection for {name} ({user})", applicationId, name, alias);
+            ResetPenumbraCollection(reason: nameof(Dispose));
+            if (!IsVisible)
+            {
+                Logger.LogDebug("[{applicationId}] Restoring Glamourer for {name} ({user})", applicationId, name, alias);
+                _ipcManager.Glamourer.RevertByNameAsync(Logger, name, applicationId).GetAwaiter().GetResult();
+            }
+            else
+            {
+                using var cts = new CancellationTokenSource();
+                cts.CancelAfter(TimeSpan.FromSeconds(60));
+
+                var effectiveCachedData = _cachedData ?? _pairStateCache.TryLoad(Ident);
+                if (effectiveCachedData is not null)
                 {
-                    Logger.LogDebug("[{applicationId}] Restoring Glamourer for {name} ({user})", applicationId, name, alias);
-                    _ipcManager.Glamourer.RevertByNameAsync(Logger, name, applicationId).GetAwaiter().GetResult();
+                    _cachedData = effectiveCachedData;
                 }
-                else
+
+                Logger.LogInformation("[{applicationId}] CachedData is null {isNull}, contains things: {contains}",
+                    applicationId, _cachedData == null, _cachedData?.FileReplacements.Any() ?? false);
+
+                foreach (KeyValuePair<ObjectKind, List<FileReplacementData>> item in _cachedData?.FileReplacements ?? [])
                 {
-                    using var cts = new CancellationTokenSource();
-                    cts.CancelAfter(TimeSpan.FromSeconds(60));
-
-                    var effectiveCachedData = _cachedData ?? _pairStateCache.TryLoad(Ident);
-                    if (effectiveCachedData is not null)
+                    try
                     {
-                        _cachedData = effectiveCachedData;
+                        RevertCustomizationDataAsync(item.Key, name, applicationId, cts.Token).GetAwaiter().GetResult();
                     }
-
-                    Logger.LogInformation("[{applicationId}] CachedData is null {isNull}, contains things: {contains}",
-                        applicationId, _cachedData == null, _cachedData?.FileReplacements.Any() ?? false);
-
-                    foreach (KeyValuePair<ObjectKind, List<FileReplacementData>> item in _cachedData?.FileReplacements ?? [])
+                    catch (InvalidOperationException ex)
                     {
-                        try
-                        {
-                            RevertCustomizationDataAsync(item.Key, name, applicationId, cts.Token).GetAwaiter().GetResult();
-                        }
-                        catch (InvalidOperationException ex)
-                        {
-                            Logger.LogWarning(ex, "Failed disposing player (not present anymore?)");
-                            break;
-                        }
+                        Logger.LogWarning(ex, "Failed disposing player (not present anymore?)");
+                        break;
                     }
                 }
             }
@@ -1174,16 +1445,152 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         {
             PlayerName = null;
             _cachedData = null;
-            _lastAppliedModdedPaths = null;
-            _needsCollectionRebuild = false;
+            _lastAppliedData = null;
+            LastReceivedCharacterData = null;
             _performanceMetricsCache.Clear(Ident);
             Logger.LogDebug("Disposing {name} complete", name);
         }
     }
 
-    private async Task ApplyCustomizationDataAsync(Guid applicationId, KeyValuePair<ObjectKind, HashSet<PlayerChanges>> changes, CharacterData charaData, CancellationToken token)
+    private bool IsFrameworkUnloading()
     {
-        if (PlayerCharacter == nint.Zero) return;
+        try
+        {
+            var prop = _framework.GetType().GetProperty("IsFrameworkUnloading");
+            if (prop?.PropertyType == typeof(bool))
+            {
+                return (bool)prop.GetValue(_framework)!;
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+
+        return false;
+    }
+
+    private void ScheduleSafeRevertOnDisposal(Guid applicationId, string? name, string alias)
+    {
+        var cleanupName = !string.IsNullOrEmpty(name) ? name : _lastKnownName;
+        var cleanupAddress = _lastKnownAddress != nint.Zero
+            ? _lastKnownAddress
+            : _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(Ident);
+        var cleanupObjectIndex = _lastKnownObjectIndex;
+        var cleanupIdent = Ident;
+        var customizeIds = _customizeIds.Values.Where(id => id.HasValue)
+            .Select(id => id!.Value)
+            .Distinct()
+            .ToList();
+
+        if (string.IsNullOrEmpty(cleanupName)
+            && cleanupAddress == nint.Zero
+            && cleanupObjectIndex == ushort.MaxValue
+            && customizeIds.Count == 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() => SafeRevertOnDisposalAsync(
+            applicationId,
+            cleanupName,
+            cleanupAddress,
+            cleanupObjectIndex,
+            cleanupIdent,
+            customizeIds,
+            alias));
+    }
+
+    private async Task SafeRevertOnDisposalAsync(
+        Guid applicationId,
+        string? cleanupName,
+        nint cleanupAddress,
+        ushort cleanupObjectIndex,
+        string cleanupIdent,
+        IReadOnlyList<Guid> customizeIds,
+        string alias)
+    {
+        try
+        {
+            if (IsFrameworkUnloading())
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(cleanupName) && _ipcManager.Glamourer.APIAvailable)
+            {
+                Logger.LogDebug("[{applicationId}] Restoring Glamourer for {name} ({user})", applicationId, cleanupName, alias);
+                await _ipcManager.Glamourer.RevertByNameAsync(Logger, cleanupName, applicationId).ConfigureAwait(false);
+            }
+
+            if (_ipcManager.CustomizePlus.APIAvailable && customizeIds.Count > 0)
+            {
+                foreach (var customizeId in customizeIds)
+                {
+                    await _ipcManager.CustomizePlus.RevertByIdAsync(customizeId).ConfigureAwait(false);
+                }
+            }
+
+            var address = cleanupAddress;
+            if (address == nint.Zero && cleanupObjectIndex != ushort.MaxValue)
+            {
+                address = await _dalamudUtil.RunOnFrameworkThread(() =>
+                {
+                    var obj = _dalamudUtil.GetCharacterFromObjectTableByIndex(cleanupObjectIndex);
+                    if (obj is not Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter player)
+                    {
+                        return nint.Zero;
+                    }
+
+                    if (!DalamudUtilService.TryGetHashedCID(player, out var hash)
+                        || !string.Equals(hash, cleanupIdent, StringComparison.Ordinal))
+                    {
+                        return nint.Zero;
+                    }
+
+                    return player.Address;
+                }).ConfigureAwait(false);
+            }
+
+            if (address == nint.Zero)
+            {
+                return;
+            }
+
+            if (_ipcManager.CustomizePlus.APIAvailable)
+            {
+                await _ipcManager.CustomizePlus.RevertAsync(address).ConfigureAwait(false);
+            }
+
+            if (_ipcManager.Heels.APIAvailable)
+            {
+                await _ipcManager.Heels.RestoreOffsetForPlayerAsync(address).ConfigureAwait(false);
+            }
+
+            if (_ipcManager.Honorific.APIAvailable)
+            {
+                await _ipcManager.Honorific.ClearTitleAsync(address).ConfigureAwait(false);
+            }
+
+            if (_ipcManager.Moodles.APIAvailable)
+            {
+                await _ipcManager.Moodles.RevertStatusAsync(address).ConfigureAwait(false);
+            }
+
+            if (_ipcManager.PetNames.APIAvailable)
+            {
+                await _ipcManager.PetNames.ClearPlayerData(address).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed shutdown cleanup for {name}", cleanupName ?? cleanupIdent);
+        }
+    }
+
+    private async Task<bool> ApplyCustomizationDataAsync(Guid applicationId, KeyValuePair<ObjectKind, HashSet<PlayerChanges>> changes, CharacterData charaData, CancellationToken token)
+    {
+        if (PlayerCharacter == nint.Zero) return false;
         var ptr = PlayerCharacter;
 
         var handler = changes.Key switch
@@ -1199,14 +1606,29 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         {
             if (handler.Address == nint.Zero)
             {
-                return;
+                return false;
             }
 
             Logger.LogDebug("[{applicationId}] Applying Customization Data for {handler}", applicationId, handler);
-            await _dalamudUtil.WaitWhileCharacterIsDrawing(Logger, handler, applicationId, 30000, token).ConfigureAwait(false);
+            await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false);
+            if (handler.ObjectKind != ObjectKind.Player
+                && handler.CurrentDrawCondition == GameObjectHandler.DrawCondition.DrawObjectZero)
+            {
+                Logger.LogDebug("[{applicationId}] Skipping customization apply for {handler}, draw object not available", applicationId, handler);
+                return false;
+            }
+
+            var drawTimeoutMs = handler.ObjectKind == ObjectKind.Player ? 30000 : 5000;
+            var fullyLoadedTimeoutMs = handler.ObjectKind == ObjectKind.Player ? FullyLoadedTimeoutMsPlayer : FullyLoadedTimeoutMsOther;
+            await _dalamudUtil.WaitWhileCharacterIsDrawing(Logger, handler, applicationId, drawTimeoutMs, token).ConfigureAwait(false);
             if (handler.Address != nint.Zero)
             {
-                await _actorObjectService.WaitForFullyLoadedAsync(handler.Address, token).ConfigureAwait(false);
+                var fullyLoaded = await _actorObjectService.WaitForFullyLoadedAsync(handler.Address, token, fullyLoadedTimeoutMs).ConfigureAwait(false);
+                if (!fullyLoaded)
+                {
+                    Logger.LogDebug("[{applicationId}] Timed out waiting for {handler} to fully load, skipping customization apply", applicationId, handler);
+                    return false;
+                }
             }
 
             token.ThrowIfCancellationRequested();
@@ -1270,6 +1692,8 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             {
                 await _ipcManager.Penumbra.RedrawAsync(Logger, handler, applicationId, token).ConfigureAwait(false);
             }
+
+            return true;
         }
         finally
         {
@@ -1343,227 +1767,126 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         return result;
     }
 
-    private static bool PlayerModFilesChanged(CharacterData newData, CharacterData? previousData)
-    {
-        return !FileReplacementListsEqual(
-            TryGetFileReplacementList(newData, ObjectKind.Player),
-            TryGetFileReplacementList(previousData, ObjectKind.Player));
-    }
-
-    private static IReadOnlyCollection<FileReplacementData>? TryGetFileReplacementList(CharacterData? data, ObjectKind objectKind)
-    {
-        if (data is null)
-        {
-            return null;
-        }
-
-        return data.FileReplacements.TryGetValue(objectKind, out var list) ? list : null;
-    }
-
-    private static bool FileReplacementListsEqual(IReadOnlyCollection<FileReplacementData>? left, IReadOnlyCollection<FileReplacementData>? right)
-    {
-        if (left is null || left.Count == 0)
-        {
-            return right is null || right.Count == 0;
-        }
-
-        if (right is null || right.Count == 0)
-        {
-            return false;
-        }
-
-        var comparer = FileReplacementDataComparer.Instance;
-        return !left.Except(right, comparer).Any() && !right.Except(left, comparer).Any();
-    }
-
-    private void DownloadAndApplyCharacter(Guid applicationBase, CharacterData charaData, Dictionary<ObjectKind, HashSet<PlayerChanges>> updatedData, bool forceFullReapply)
+    private void DownloadAndApplyCharacter(Guid applicationBase, CharacterData charaData, Dictionary<ObjectKind, HashSet<PlayerChanges>> updatedData)
     {
         if (!updatedData.Any())
         {
-            if (forceFullReapply)
-            {
-                updatedData = BuildFullChangeSet(charaData);
-            }
-
-            if (!updatedData.Any())
-            {
-                Logger.LogDebug("[BASE-{appBase}] Nothing to update for {obj}", applicationBase, GetLogIdentifier());
-                _forceFullReapply = false;
-                return;
-            }
+            Logger.LogDebug("[BASE-{appBase}] Nothing to update for {obj}", applicationBase, GetLogIdentifier());
+            return;
         }
 
         var updateModdedPaths = updatedData.Values.Any(v => v.Any(p => p == PlayerChanges.ModFiles));
         var updateManip = updatedData.Values.Any(v => v.Any(p => p == PlayerChanges.ModManip));
-        var needsCollectionRebuild = _needsCollectionRebuild;
-        var reuseCachedModdedPaths = !updateModdedPaths && needsCollectionRebuild && _lastAppliedModdedPaths is not null;
-        updateModdedPaths = updateModdedPaths || needsCollectionRebuild;
-        updateManip = updateManip || needsCollectionRebuild;
-        Dictionary<(string GamePath, string? Hash), string>? cachedModdedPaths = null;
-        if (reuseCachedModdedPaths)
-        {
-            if (HasValidCachedModdedPaths())
-            {
-                cachedModdedPaths = _lastAppliedModdedPaths;
-            }
-            else
-            {
-                Logger.LogDebug("{handler}: Cached files missing, recalculating mappings", GetLogIdentifier());
-                _lastAppliedModdedPaths = null;
-            }
-        }
 
+        LogDownloadCancellation("new download request", applicationBase);
         _downloadCancellationTokenSource = _downloadCancellationTokenSource?.CancelRecreate() ?? new CancellationTokenSource();
         var downloadToken = _downloadCancellationTokenSource.Token;
-        _ = DownloadAndApplyCharacterAsync(applicationBase, charaData, updatedData, updateModdedPaths, updateManip, cachedModdedPaths, downloadToken)
+        _ = DownloadAndApplyCharacterAsync(applicationBase, charaData, updatedData, updateModdedPaths, updateManip, downloadToken)
             .ConfigureAwait(false);
     }
 
     private Task? _pairDownloadTask;
-    private Task _visibilityGraceTask;
 
     private async Task DownloadAndApplyCharacterAsync(Guid applicationBase, CharacterData charaData, Dictionary<ObjectKind, HashSet<PlayerChanges>> updatedData,
-     bool updateModdedPaths, bool updateManip, Dictionary<(string GamePath, string? Hash), string>? cachedModdedPaths, CancellationToken downloadToken)
+     bool updateModdedPaths, bool updateManip, CancellationToken downloadToken)
     {
         var concurrencyLease = await _pairProcessingLimiter.AcquireAsync(downloadToken).ConfigureAwait(false);
         try
         {
             bool skipDownscaleForPair = ShouldSkipDownscale();
+            bool skipDecimationForPair = ShouldSkipDecimation();
             var user = GetPrimaryUserData();
-            Dictionary<(string GamePath, string? Hash), string> moddedPaths;
-            List<FileReplacementData> missingReplacements = [];
+            Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
 
             if (updateModdedPaths)
             {
-                if (cachedModdedPaths is not null)
-                {
-                    moddedPaths = new Dictionary<(string GamePath, string? Hash), string>(cachedModdedPaths, cachedModdedPaths.Comparer);
-                }
-                else
-                {
-                    int attempts = 0;
-                    List<FileReplacementData> toDownloadReplacements = TryCalculateModdedDictionary(applicationBase, charaData, out moddedPaths, downloadToken);
-                    missingReplacements = toDownloadReplacements;
+                int attempts = 0;
+                List<FileReplacementData> toDownloadReplacements = TryCalculateModdedDictionary(applicationBase, charaData, out moddedPaths, downloadToken);
 
-                    while (toDownloadReplacements.Count > 0 && attempts++ <= 10 && !downloadToken.IsCancellationRequested)
+                while (toDownloadReplacements.Count > 0 && attempts++ <= 10 && !downloadToken.IsCancellationRequested)
+                {
+                    if (_pairDownloadTask != null && !_pairDownloadTask.IsCompleted)
                     {
-                        if (_pairDownloadTask != null && !_pairDownloadTask.IsCompleted)
-                        {
-                            Logger.LogDebug("[BASE-{appBase}] Finishing prior running download task for player {name}, {kind}", applicationBase, PlayerName, updatedData);
-                            await _pairDownloadTask.ConfigureAwait(false);
-                        }
-
-                        Logger.LogDebug("[BASE-{appBase}] Downloading missing files for player {name}, {kind}", applicationBase, PlayerName, updatedData);
-
-                        Mediator.Publish(new EventMessage(new Event(PlayerName, user, nameof(PairHandlerAdapter), EventSeverity.Informational,
-                            $"Starting download for {toDownloadReplacements.Count} files")));
-                        var toDownloadFiles = await _downloadManager.InitiateDownloadList(_charaHandler!, toDownloadReplacements, downloadToken).ConfigureAwait(false);
-
-                        if (!_playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, charaData, toDownloadFiles))
-                        {
-                            RecordFailure("Auto pause triggered by VRAM usage thresholds", "VRAMThreshold");
-                            _downloadManager.ClearDownload();
-                            return;
-                        }
-
-                        var handlerForDownload = _charaHandler;
-                        _pairDownloadTask = Task.Run(async () => await _downloadManager.DownloadFiles(handlerForDownload, toDownloadReplacements, downloadToken, skipDownscaleForPair).ConfigureAwait(false));
-
+                        Logger.LogDebug("[BASE-{appBase}] Finishing prior running download task for player {name}, {kind}", applicationBase, PlayerName, updatedData);
                         await _pairDownloadTask.ConfigureAwait(false);
-
-                        if (downloadToken.IsCancellationRequested)
-                        {
-                            Logger.LogTrace("[BASE-{appBase}] Detected cancellation", applicationBase);
-                            RecordFailure("Download cancelled", "Cancellation");
-                            return;
-                        }
-
-                        if (!skipDownscaleForPair)
-                        {
-                            var downloadedTextureHashes = toDownloadReplacements
-                                .Where(static replacement => replacement.GamePaths.Any(static path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
-                                .Select(static replacement => replacement.Hash)
-                                .Distinct(StringComparer.OrdinalIgnoreCase)
-                                .ToList();
-
-                            if (downloadedTextureHashes.Count > 0)
-                            {
-                                await _textureDownscaleService.WaitForPendingJobsAsync(downloadedTextureHashes, downloadToken).ConfigureAwait(false);
-                            }
-                        }
-
-                        toDownloadReplacements = TryCalculateModdedDictionary(applicationBase, charaData, out moddedPaths, downloadToken);
-                        missingReplacements = toDownloadReplacements;
-
-                        if (toDownloadReplacements.TrueForAll(c => _downloadManager.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, c.Hash, StringComparison.Ordinal))))
-                        {
-                            break;
-                        }
-
-                        await Task.Delay(TimeSpan.FromSeconds(2), downloadToken).ConfigureAwait(false);
                     }
 
-                    if (!await _playerPerformanceService.CheckBothThresholds(this, charaData).ConfigureAwait(false))
+                    Logger.LogDebug("[BASE-{appBase}] Downloading missing files for player {name}, {kind}", applicationBase, PlayerName, updatedData);
+
+                    Mediator.Publish(new EventMessage(new Event(PlayerName, user, nameof(PairHandlerAdapter), EventSeverity.Informational,
+                        $"Starting download for {toDownloadReplacements.Count} files")));
+                    var toDownloadFiles = await _downloadManager.InitiateDownloadList(_charaHandler!, toDownloadReplacements, downloadToken).ConfigureAwait(false);
+
+                    if (!_playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, charaData, toDownloadFiles))
                     {
-                        RecordFailure("Auto pause triggered by performance thresholds", "PerformanceThreshold");
+                        RecordFailure("Auto pause triggered by VRAM usage thresholds", "VRAMThreshold");
+                        _downloadManager.ClearDownload();
                         return;
                     }
+
+                    var handlerForDownload = _charaHandler;
+                    _pairDownloadTask = _downloadManager.DownloadFiles(handlerForDownload, toDownloadReplacements, toDownloadFiles, downloadToken, skipDownscaleForPair, skipDecimationForPair);
+
+                    await _pairDownloadTask.ConfigureAwait(false);
+
+                    if (downloadToken.IsCancellationRequested)
+                    {
+                        Logger.LogTrace("[BASE-{appBase}] Detected cancellation", applicationBase);
+                        _pendingModReapply = true;
+                        RecordFailure("Download cancelled", "Cancellation");
+                        return;
+                    }
+
+                    if (!skipDownscaleForPair)
+                    {
+                        var downloadedTextureHashes = toDownloadReplacements
+                            .Where(static replacement => replacement.GamePaths.Any(static path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
+                            .Select(static replacement => replacement.Hash)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+
+                        if (downloadedTextureHashes.Count > 0)
+                        {
+                            await _textureDownscaleService.WaitForPendingJobsAsync(downloadedTextureHashes, downloadToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (!skipDecimationForPair)
+                    {
+                        var downloadedModelHashes = toDownloadReplacements
+                            .Where(static replacement => replacement.GamePaths.Any(static path => path.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)))
+                            .Select(static replacement => replacement.Hash)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+
+                        if (downloadedModelHashes.Count > 0)
+                        {
+                            await _modelDecimationService.WaitForPendingJobsAsync(downloadedModelHashes, downloadToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    toDownloadReplacements = TryCalculateModdedDictionary(applicationBase, charaData, out moddedPaths, downloadToken);
+
+                    if (toDownloadReplacements.TrueForAll(c => _downloadManager.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, c.Hash, StringComparison.Ordinal))))
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(2), downloadToken).ConfigureAwait(false);
                 }
-            }
-            else
-            {
-                moddedPaths = cachedModdedPaths is not null
-                    ? new Dictionary<(string GamePath, string? Hash), string>(cachedModdedPaths, cachedModdedPaths.Comparer)
-                    : [];
-            }
 
-            var wantsModApply = updateModdedPaths || updateManip;
-            var pendingModReapply = false;
-            var deferModApply = false;
-
-            if (wantsModApply && missingReplacements.Count > 0)
-            {
-                CountMissingReplacements(missingReplacements, out var missingCritical, out var missingNonCritical, out var missingForbidden);
-                _lastMissingCriticalMods = missingCritical;
-                _lastMissingNonCriticalMods = missingNonCritical;
-                _lastMissingForbiddenMods = missingForbidden;
-
-                var hasCriticalMissing = missingCritical > 0;
-                var hasNonCriticalMissing = missingNonCritical > 0;
-                var hasDownloadableMissing = missingReplacements.Any(replacement => !IsForbiddenHash(replacement.Hash));
-                var hasDownloadableCriticalMissing = hasCriticalMissing
-                    && missingReplacements.Any(replacement => !IsForbiddenHash(replacement.Hash) && IsCriticalModReplacement(replacement));
-
-                pendingModReapply = hasDownloadableMissing;
-                _lastModApplyDeferred = false;
-
-                if (hasDownloadableCriticalMissing)
+                if (!await _playerPerformanceService.CheckBothThresholds(this, charaData).ConfigureAwait(false))
                 {
-                    deferModApply = true;
-                    _lastModApplyDeferred = true;
-                    Logger.LogDebug("[BASE-{appBase}] Critical mod files missing for {handler}, deferring mod apply ({count} missing)",
-                        applicationBase, GetLogIdentifier(), missingReplacements.Count);
+                    RecordFailure("Auto pause triggered by performance thresholds", "PerformanceThreshold");
+                    return;
                 }
-                else if (hasNonCriticalMissing && hasDownloadableMissing)
-                {
-                    Logger.LogDebug("[BASE-{appBase}] Non-critical mod files missing for {handler}, applying partial mods and reapplying after downloads ({count} missing)",
-                        applicationBase, GetLogIdentifier(), missingReplacements.Count);
-                }
-            }
-            else
-            {
-                _lastMissingCriticalMods = 0;
-                _lastMissingNonCriticalMods = 0;
-                _lastMissingForbiddenMods = 0;
-                _lastModApplyDeferred = false;
             }
 
-            if (deferModApply)
-            {
-                updateModdedPaths = false;
-                updateManip = false;
-                RemoveModApplyChanges(updatedData);
-            }
+            _pendingModReapply = false;
+            _lastMissingCriticalMods = 0;
+            _lastMissingNonCriticalMods = 0;
+            _lastMissingForbiddenMods = 0;
+            _lastModApplyDeferred = false;
 
             downloadToken.ThrowIfCancellationRequested();
 
@@ -1571,46 +1894,38 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             if (handlerForApply is null || handlerForApply.Address == nint.Zero)
             {
                 Logger.LogDebug("[BASE-{appBase}] Handler not available for {player}, cached data for later application", applicationBase, GetLogIdentifier());
+                _pendingModReapply = true;
                 _cachedData = charaData;
                 _pairStateCache.Store(Ident, charaData);
-                _forceFullReapply = true;
                 RecordFailure("Handler not available for application", "HandlerUnavailable");
                 return;
             }
-            _applicationCancellationTokenSource = _applicationCancellationTokenSource.CancelRecreate() ?? new CancellationTokenSource();
 
-            if (_applicationTask != null && !_applicationTask.IsCompleted)
+            var appToken = _applicationCancellationTokenSource?.Token;
+            while ((!_applicationTask?.IsCompleted ?? false)
+                   && !downloadToken.IsCancellationRequested
+                   && (!appToken?.IsCancellationRequested ?? false))
             {
-                Logger.LogDebug("[BASE-{appBase}] Cancelling current data application (Id: {id}) for player ({handler})", applicationBase, _applicationId, PlayerName);
-
-                var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(downloadToken, timeoutCts.Token);
-
-                try
-                {
-                    await _applicationTask.WaitAsync(combinedCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    Logger.LogWarning("[BASE-{appBase}] Timeout waiting for application task {id} to complete, proceeding anyway", applicationBase, _applicationId);
-                }
-                finally
-                {
-                    timeoutCts.Dispose();
-                    combinedCts.Dispose();
-                }
+                Logger.LogDebug("[BASE-{appBase}] Waiting for current data application (Id: {id}) for player ({handler}) to finish",
+                    applicationBase, _applicationId, PlayerName);
+                await Task.Delay(250).ConfigureAwait(false);
             }
 
-            if (downloadToken.IsCancellationRequested)
+            if (downloadToken.IsCancellationRequested || (appToken?.IsCancellationRequested ?? false))
             {
-                _forceFullReapply = true;
                 RecordFailure("Application cancelled", "Cancellation");
                 return;
             }
 
+            _applicationCancellationTokenSource = _applicationCancellationTokenSource.CancelRecreate() ?? new CancellationTokenSource();
             var token = _applicationCancellationTokenSource.Token;
 
-            _applicationTask = ApplyCharacterDataAsync(applicationBase, handlerForApply, charaData, updatedData, updateModdedPaths, updateManip, moddedPaths, wantsModApply, pendingModReapply, token);
+            _applicationTask = ApplyCharacterDataAsync(applicationBase, handlerForApply, charaData, updatedData, updateModdedPaths, updateManip, moddedPaths, token);
+        }
+        catch (OperationCanceledException) when (downloadToken.IsCancellationRequested)
+        {
+            _pendingModReapply = true;
+            RecordFailure("Download cancelled", "Cancellation");
         }
         finally
         {
@@ -1619,7 +1934,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     }
 
     private async Task ApplyCharacterDataAsync(Guid applicationBase, GameObjectHandler handlerForApply, CharacterData charaData, Dictionary<ObjectKind, HashSet<PlayerChanges>> updatedData, bool updateModdedPaths, bool updateManip,
-        Dictionary<(string GamePath, string? Hash), string> moddedPaths, bool wantsModApply, bool pendingModReapply, CancellationToken token)
+        Dictionary<(string GamePath, string? Hash), string> moddedPaths, CancellationToken token)
     {
         try
         {
@@ -1630,7 +1945,17 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             await _dalamudUtil.WaitWhileCharacterIsDrawing(Logger, handlerForApply, _applicationId, 30000, token).ConfigureAwait(false);
             if (handlerForApply.Address != nint.Zero)
             {
-                await _actorObjectService.WaitForFullyLoadedAsync(handlerForApply.Address, token).ConfigureAwait(false);
+                var fullyLoaded = await _actorObjectService.WaitForFullyLoadedAsync(handlerForApply.Address, token, FullyLoadedTimeoutMsPlayer).ConfigureAwait(false);
+                if (!fullyLoaded)
+                {
+                    Logger.LogDebug("[BASE-{applicationId}] Timed out waiting for {handler} to fully load, caching data for later application",
+                        applicationBase, GetLogIdentifier());
+                    _pendingModReapply = true;
+                    _cachedData = charaData;
+                    _pairStateCache.Store(Ident, charaData);
+                    RecordFailure("Actor not fully loaded within timeout", "FullyLoadedTimeout");
+                    return;
+                }
             }
 
             token.ThrowIfCancellationRequested();
@@ -1638,13 +1963,13 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             Guid penumbraCollection = Guid.Empty;
             if (updateModdedPaths || updateManip)
             {
-                penumbraCollection = EnsurePenumbraCollection();
+                penumbraCollection = await EnsurePenumbraCollectionAsync().ConfigureAwait(false);
                 if (penumbraCollection == Guid.Empty)
                 {
                     Logger.LogTrace("[BASE-{applicationId}] Penumbra collection unavailable for {handler}, caching data for later application", applicationBase, GetLogIdentifier());
+                    _pendingModReapply = true;
                     _cachedData = charaData;
                     _pairStateCache.Store(Ident, charaData);
-                    _forceFullReapply = true;
                     RecordFailure("Penumbra collection unavailable", "PenumbraUnavailable");
                     return;
                 }
@@ -1652,7 +1977,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
             if (updateModdedPaths)
             {
-                // ensure collection is set
                 var objIndex = await _dalamudUtil.RunOnFrameworkThread(() =>
                 {
                     var gameObject = handlerForApply.GetGameObject();
@@ -1662,18 +1986,41 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 if (!objIndex.HasValue)
                 {
                     Logger.LogDebug("[BASE-{applicationId}] GameObject not available for {handler}, caching data for later application", applicationBase, GetLogIdentifier());
+                    _pendingModReapply = true;
                     _cachedData = charaData;
                     _pairStateCache.Store(Ident, charaData);
-                    _forceFullReapply = true;
                     RecordFailure("Game object not available for application", "GameObjectUnavailable");
                     return;
                 }
 
                 await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, objIndex.Value).ConfigureAwait(false);
 
-                await _ipcManager.Penumbra.SetTemporaryModsAsync(Logger, _applicationId, penumbraCollection,
-                    moddedPaths.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal)).ConfigureAwait(false);
-                _lastAppliedModdedPaths = new Dictionary<(string GamePath, string? Hash), string>(moddedPaths, moddedPaths.Comparer);
+                SplitPapMappings(moddedPaths, out var withoutPap, out var papOnly);
+                var hasPap = papOnly.Count > 0;
+
+                await _ipcManager.Penumbra.SetTemporaryModsAsync(
+                    Logger, _applicationId, penumbraCollection,
+                    withoutPap.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal))
+                    .ConfigureAwait(false);
+
+                if (hasPap)
+                {
+                    var removedPap = await StripIncompatiblePapAsync(handlerForApply, charaData, papOnly, token).ConfigureAwait(false);
+                    if (removedPap > 0)
+                    {
+                        Logger.LogTrace("[{applicationId}] Removed {removedPap} incompatible PAP mappings found for {handler}", _applicationId, removedPap, GetLogIdentifier());
+                    }
+
+                    var merged = new Dictionary<(string GamePath, string? Hash), string>(withoutPap, withoutPap.Comparer);
+                    foreach (var kv in papOnly)
+                        merged[kv.Key] = kv.Value;
+
+                    await _ipcManager.Penumbra.SetTemporaryModsAsync(
+                        Logger, _applicationId, penumbraCollection,
+                        merged.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal))
+                        .ConfigureAwait(false);
+                }
+
                 LastAppliedDataBytes = -1;
                 foreach (var path in moddedPaths.Values.Distinct(StringComparer.OrdinalIgnoreCase).Select(v => new FileInfo(v)).Where(p => p.Exists))
                 {
@@ -1692,59 +2039,61 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
 
             foreach (var kind in updatedData)
             {
-                await ApplyCustomizationDataAsync(_applicationId, kind, charaData, token).ConfigureAwait(false);
+                var applied = await ApplyCustomizationDataAsync(_applicationId, kind, charaData, token).ConfigureAwait(false);
+                if (applied)
+                {
+                    ClearOwnedObjectRetry(kind.Key);
+                }
+                else if (kind.Key != ObjectKind.Player)
+                {
+                    ScheduleOwnedObjectRetry(kind.Key, kind.Value);
+                }
                 token.ThrowIfCancellationRequested();
             }
 
             _cachedData = charaData;
+            _lastAppliedData = charaData;
             _pairStateCache.Store(Ident, charaData);
-            if (wantsModApply)
-            {
-                _pendingModReapply = pendingModReapply;
-            }
-            _forceFullReapply = _pendingModReapply;
-            _needsCollectionRebuild = false;
             if (LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
             {
-            _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, charaData, new List<DownloadFileTransfer>());
-        }
-        if (LastAppliedDataTris < 0)
-        {
-            await _playerPerformanceService.CheckTriangleUsageThresholds(this, charaData).ConfigureAwait(false);
-        }
+                _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, charaData, new List<DownloadFileTransfer>());
+            }
 
-        StorePerformanceMetrics(charaData);
-        _lastSuccessfulApplyAt = DateTime.UtcNow;
-        ClearFailureState();
-        Logger.LogDebug("[{applicationId}] Application finished", _applicationId);
-    }
-    catch (OperationCanceledException)
-    {
-        Logger.LogDebug("[{applicationId}] Application cancelled for {handler}", _applicationId, GetLogIdentifier());
-        _cachedData = charaData;
-        _pairStateCache.Store(Ident, charaData);
-        _forceFullReapply = true;
-        RecordFailure("Application cancelled", "Cancellation");
-    }
-    catch (Exception ex)
-    {
-        if (ex is AggregateException aggr && aggr.InnerExceptions.Any(e => e is ArgumentNullException))
+            if (LastAppliedDataTris < 0 || LastAppliedApproximateEffectiveTris < 0)
+            {
+                await _playerPerformanceService.CheckTriangleUsageThresholds(this, charaData).ConfigureAwait(false);
+            }
+
+            StorePerformanceMetrics(charaData);
+            _lastSuccessfulApplyAt = DateTime.UtcNow;
+            ClearFailureState();
+            Logger.LogDebug("[{applicationId}] Application finished", _applicationId);
+        }
+        catch (OperationCanceledException)
         {
-            IsVisible = false;
-                _forceApplyMods = true;
+            Logger.LogDebug("[{applicationId}] Application cancelled for {handler}", _applicationId, GetLogIdentifier());
+            _pendingModReapply = true;
             _cachedData = charaData;
             _pairStateCache.Store(Ident, charaData);
-            _forceFullReapply = true;
-            Logger.LogDebug("[{applicationId}] Cancelled, player turned null during application", _applicationId);
+            RecordFailure("Application cancelled", "Cancellation");
         }
-        else
+        catch (Exception ex)
         {
-            Logger.LogWarning(ex, "[{applicationId}] Cancelled", _applicationId);
-            _forceFullReapply = true;
+            if (ex is AggregateException aggr && aggr.InnerExceptions.Any(e => e is ArgumentNullException))
+            {
+                IsVisible = false;
+                _forceApplyMods = true;
+                _cachedData = charaData;
+                _pairStateCache.Store(Ident, charaData);
+                Logger.LogDebug("[{applicationId}] Cancelled, player turned null during application", _applicationId);
+            }
+            else
+            {
+                Logger.LogWarning(ex, "[{applicationId}] Cancelled", _applicationId);
+            }
+            RecordFailure($"Application failed: {ex.Message}", "Exception");
         }
-        RecordFailure($"Application failed: {ex.Message}", "Exception");
     }
-}
 
     private void FrameworkUpdate()
     {
@@ -1784,7 +2133,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 {
                     try
                     {
-                        _forceFullReapply = true;
                         ApplyCharacterData(appData, cachedData!, forceApplyCustomization: true);
                     }
                     catch (Exception ex)
@@ -1801,7 +2149,6 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 {
                     try
                     {
-                        _forceFullReapply = true;
                         ApplyLastReceivedData(forced: true);
                     }
                     catch (Exception ex)
@@ -1821,12 +2168,33 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         }
 
         TryApplyQueuedData();
+
+        if (_pendingModReapply && IsVisible && !IsApplying && LastReceivedCharacterData is not null && CanApplyNow())
+        {
+            var now = DateTime.UtcNow;
+            if (!_lastApplyAttemptAt.HasValue || now - _lastApplyAttemptAt.Value > TimeSpan.FromSeconds(5))
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        ApplyLastReceivedData(forced: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogError(ex, "Failed to reapply pending data for {handler}", GetLogIdentifier());
+                    }
+                });
+            }
+        }
     }
 
     private void HandleVisibilityLoss(bool logChange)
     {
         IsVisible = false;
         _charaHandler?.Invalidate();
+        ClearAllOwnedObjectRetries();
+        LogDownloadCancellation("visibility lost");
         _downloadCancellationTokenSource?.CancelDispose();
         _downloadCancellationTokenSource = null;
         if (logChange)
@@ -1839,6 +2207,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     {
         PlayerName = name;
         _charaHandler = _gameObjectHandlerFactory.Create(ObjectKind.Player, () => _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(Ident), isWatched: false).GetAwaiter().GetResult();
+        UpdateLastKnownActor(_charaHandler.Address, name);
 
         var user = GetPrimaryUserData();
         if (!string.IsNullOrEmpty(user.UID))
@@ -1862,6 +2231,29 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 return;
 
             _ = ReapplyPetNamesAsync(petNamesData!);
+        });
+
+        var handlerForAssign = _charaHandler;
+        _ = Task.Run(async () =>
+        {
+            if (handlerForAssign is null)
+            {
+                return;
+            }
+
+            var penumbraCollection = await EnsurePenumbraCollectionAsync().ConfigureAwait(false);
+            if (penumbraCollection == Guid.Empty)
+            {
+                return;
+            }
+
+            var objIndex = await _dalamudUtil.RunOnFrameworkThread(() => handlerForAssign.GetGameObject()?.ObjectIndex)
+                .ConfigureAwait(false);
+            if (objIndex.HasValue)
+            {
+                await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, objIndex.Value)
+                    .ConfigureAwait(false);
+            }
         });
     }
 
@@ -1953,9 +2345,12 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         ConcurrentDictionary<(string GamePath, string? Hash), string> outputDict = new();
         bool hasMigrationChanges = false;
         bool skipDownscaleForPair = ShouldSkipDownscale();
+        bool skipDecimationForPair = ShouldSkipDecimation();
 
         try
         {
+            RefreshPapBlockCacheIfAnimSettingsChanged();
+
             var replacementList = charaData.FileReplacements.SelectMany(k => k.Value.Where(v => string.IsNullOrEmpty(v.FileSwapPath))).ToList();
             Parallel.ForEach(replacementList, new ParallelOptions()
             {
@@ -1965,6 +2360,11 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             (item) =>
             {
                 token.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(item.Hash))
+                {
+                    Logger.LogTrace("[BASE-{appBase}] Skipping replacement with empty hash for paths: {paths}", applicationBase, string.Join(", ", item.GamePaths));
+                    return;
+                }
                 var fileCache = _fileDbManager.GetFileCacheByHash(item.Hash);
                 if (fileCache is not null && !File.Exists(fileCache.ResolvedFilepath))
                 {
@@ -1978,14 +2378,44 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                     if (string.IsNullOrEmpty(new FileInfo(fileCache.ResolvedFilepath).Extension))
                     {
                         hasMigrationChanges = true;
-                        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, item.GamePaths[0].Split(".")[^1]);
+                        var anyGamePath = item.GamePaths.FirstOrDefault();
+
+                        if (!string.IsNullOrEmpty(anyGamePath))
+                        {
+                            var ext = Path.GetExtension(anyGamePath);
+                            var extNoDot = ext.StartsWith('.') ? ext[1..] : ext;
+
+                            if (!string.IsNullOrEmpty(extNoDot))
+                            {
+                                hasMigrationChanges = true;
+                                fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, extNoDot);
+                            }
+                        }
                     }
 
                     foreach (var gamePath in item.GamePaths)
                     {
-                        var preferredPath = skipDownscaleForPair
-                            ? fileCache.ResolvedFilepath
-                            : _textureDownscaleService.GetPreferredPath(item.Hash, fileCache.ResolvedFilepath);
+                        var mode = _configService.Current.AnimationValidationMode;
+
+                        if (mode != AnimationValidationMode.Unsafe
+                            && gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrEmpty(item.Hash)
+                            && _blockedPapHashes.ContainsKey(item.Hash))
+                        {
+                            continue;
+                        }
+
+                        var preferredPath = fileCache.ResolvedFilepath;
+                        if (!skipDownscaleForPair && gamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                        {
+                            preferredPath = _textureDownscaleService.GetPreferredPath(item.Hash, preferredPath);
+                        }
+
+                        if (!skipDecimationForPair && gamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+                        {
+                            preferredPath = _modelDecimationService.GetPreferredPath(item.Hash, preferredPath);
+                        }
+
                         outputDict[(gamePath, item.Hash)] = preferredPath;
                     }
                 }
@@ -2028,6 +2458,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         {
             Logger.LogDebug("Pausing handler {handler}", GetLogIdentifier());
             DisableSync();
+            _wasRevertedOnPause = false;
 
             if (_charaHandler is null || _charaHandler.Address == nint.Zero)
             {
@@ -2036,7 +2467,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             }
 
             var applicationId = Guid.NewGuid();
-            await RevertToRestoredAsync(applicationId).ConfigureAwait(false);
+            _wasRevertedOnPause = await RevertToRestoredAsync(applicationId).ConfigureAwait(false);
             IsVisible = false;
         }
         catch (Exception ex)
@@ -2060,9 +2491,12 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 IsVisible = true;
             }
 
+            var forceApply = _wasRevertedOnPause;
+            _wasRevertedOnPause = false;
+
             if (LastReceivedCharacterData is not null)
             {
-                ApplyLastReceivedData(forced: true);
+                ApplyLastReceivedData(forced: forceApply);
             }
         }
         catch (Exception ex)
@@ -2071,29 +2505,40 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         }
     }
 
-    private async Task RevertToRestoredAsync(Guid applicationId)
+    private async Task<bool> RevertToRestoredAsync(Guid applicationId)
     {
-        if (_charaHandler is null || _charaHandler.Address == nint.Zero)
+        var handler = _charaHandler;
+        if (handler is null || handler.Address == nint.Zero)
         {
-            return;
+            return false;
         }
 
         try
         {
-            var gameObject = await _dalamudUtil.RunOnFrameworkThread(() => _charaHandler.GetGameObject()).ConfigureAwait(false);
+            var reverted = false;
+            var gameObject = await _dalamudUtil.RunOnFrameworkThread(() =>
+            {
+                if (handler.Address == nint.Zero)
+                {
+                    return null;
+                }
+
+                return handler.GetGameObject();
+            }).ConfigureAwait(false);
             if (gameObject is not Dalamud.Game.ClientState.Objects.Types.ICharacter character)
             {
-                return;
+                return false;
             }
 
             if (_ipcManager.Penumbra.APIAvailable)
             {
-                var penumbraCollection = EnsurePenumbraCollection();
+                var penumbraCollection = await EnsurePenumbraCollectionAsync().ConfigureAwait(false);
                 if (penumbraCollection != Guid.Empty)
                 {
                     await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, character.ObjectIndex).ConfigureAwait(false);
                     await _ipcManager.Penumbra.SetTemporaryModsAsync(Logger, applicationId, penumbraCollection, new Dictionary<string, string>(StringComparer.Ordinal)).ConfigureAwait(false);
                     await _ipcManager.Penumbra.SetManipulationDataAsync(Logger, applicationId, penumbraCollection, string.Empty).ConfigureAwait(false);
+                    reverted = true;
                 }
             }
 
@@ -2116,28 +2561,28 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
             if (string.IsNullOrEmpty(characterName))
             {
                 Logger.LogWarning("[{applicationId}] Failed to determine character name for {handler} while reverting", applicationId, GetLogIdentifier());
-                return;
+                return reverted;
             }
 
             foreach (var kind in kinds)
             {
                 await RevertCustomizationDataAsync(kind, characterName, applicationId, CancellationToken.None).ConfigureAwait(false);
+                reverted = true;
             }
 
-            _cachedData = null;
-            LastAppliedDataBytes = -1;
-            LastAppliedDataTris = -1;
-            LastAppliedApproximateVRAMBytes = -1;
-            LastAppliedApproximateEffectiveVRAMBytes = -1;
+            return reverted;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to revert handler {handler} during pause", GetLogIdentifier());
         }
+
+        return false;
     }
 
     private void DisableSync()
     {
+        LogDownloadCancellation("sync disabled");
         _downloadCancellationTokenSource = _downloadCancellationTokenSource?.CancelRecreate();
         _applicationCancellationTokenSource = _applicationCancellationTokenSource?.CancelRecreate();
     }
@@ -2145,6 +2590,11 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
     private void EnableSync()
     {
         TryApplyQueuedData();
+
+        if (_pendingModReapply && LastReceivedCharacterData is not null && !IsApplying && CanApplyNow())
+        {
+            ApplyLastReceivedData(forced: true);
+        }
     }
 
     private void TryApplyQueuedData()
@@ -2168,10 +2618,10 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
                 ApplyCharacterData(pending.ApplicationId, pending.CharacterData, pending.Forced);
             }
             catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed applying queued data for {handler}", GetLogIdentifier());
-        }
-    });
+            {
+                Logger.LogError(ex, "Failed applying queued data for {handler}", GetLogIdentifier());
+            }
+        });
     }
 
     private void HandleActorTracked(ActorObjectService.ActorDescriptor descriptor)
@@ -2185,6 +2635,7 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         if (descriptor.Address == nint.Zero)
             return;
 
+        UpdateLastKnownActor(descriptor);
         RefreshTrackedHandler(descriptor);
         QueueActorInitialization(descriptor);
     }
@@ -2304,9 +2755,194 @@ internal sealed class PairHandlerAdapter : DisposableMediatorSubscriberBase, IPa
         if (descriptor.ObjectKind != DalamudObjectKind.Player || descriptor.Address == nint.Zero)
             return false;
 
-        hashedCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(descriptor.Address);
-        return !string.IsNullOrEmpty(hashedCid);
+        return _dalamudUtil.TryGetHashedCIDFromAddress(descriptor.Address, out hashedCid)
+            && !string.IsNullOrEmpty(hashedCid);
     }
+
+    private void UpdateLastKnownActor(ActorObjectService.ActorDescriptor descriptor)
+    {
+        _lastKnownAddress = descriptor.Address;
+        _lastKnownObjectIndex = descriptor.ObjectIndex;
+        if (!string.IsNullOrEmpty(descriptor.Name))
+        {
+            _lastKnownName = descriptor.Name;
+        }
+    }
+
+    private void UpdateLastKnownActor(nint address, string? name)
+    {
+        if (address != nint.Zero)
+        {
+            _lastKnownAddress = address;
+        }
+
+        if (!string.IsNullOrEmpty(name))
+        {
+            _lastKnownName = name;
+        }
+    }
+
+    private void RefreshPapBlockCacheIfAnimSettingsChanged()
+    {
+        var cfg = _configService.Current;
+
+        if (cfg.AnimationValidationMode != _lastAnimMode
+            || cfg.AnimationAllowOneBasedShift != _lastAllowOneBasedShift
+            || cfg.AnimationAllowNeighborIndexTolerance != _lastAllowNeighborTolerance)
+        {
+            _lastAnimMode = cfg.AnimationValidationMode;
+            _lastAllowOneBasedShift = cfg.AnimationAllowOneBasedShift;
+            _lastAllowNeighborTolerance = cfg.AnimationAllowNeighborIndexTolerance;
+
+            _blockedPapHashes.Clear();
+            _dumpedRemoteSkeletonForHash.Clear();
+
+            Logger.LogDebug("{handler}: Cleared blocked PAP cache due to animation setting change (mode={mode}, shift={shift}, neigh={neigh})",
+                GetLogIdentifier(), _lastAnimMode, _lastAllowOneBasedShift, _lastAllowNeighborTolerance);
+        }
+    }
+
+    private static void SplitPapMappings(
+        Dictionary<(string GamePath, string? Hash), string> moddedPaths,
+        out Dictionary<(string GamePath, string? Hash), string> withoutPap,
+        out Dictionary<(string GamePath, string? Hash), string> papOnly)
+    {
+        withoutPap = new(moddedPaths.Comparer);
+        papOnly = new(moddedPaths.Comparer);
+
+        foreach (var kv in moddedPaths)
+        {
+            var gamePath = kv.Key.GamePath;
+            if (gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))
+                papOnly[kv.Key] = kv.Value;
+            else
+                withoutPap[kv.Key] = kv.Value;
+        }
+    }
+
+    private async Task<int> StripIncompatiblePapAsync(
+        GameObjectHandler handlerForApply,
+        CharacterData charaData,
+        Dictionary<(string GamePath, string? Hash), string> papOnly,
+        CancellationToken token)
+    {
+        RefreshPapBlockCacheIfAnimSettingsChanged();
+
+        var mode = _configService.Current.AnimationValidationMode;
+        var allowBasedShift = _configService.Current.AnimationAllowOneBasedShift;
+        var allowNeighborIndex = _configService.Current.AnimationAllowNeighborIndexTolerance;
+
+        if (mode == AnimationValidationMode.Unsafe || papOnly.Count == 0)
+            return 0;
+
+        var boneIndices = await _dalamudUtil.RunOnFrameworkThread(
+                () => _modelAnalyzer.GetSkeletonBoneIndices(handlerForApply))
+            .ConfigureAwait(false);
+
+        if (boneIndices == null || boneIndices.Count == 0)
+        {
+            var removedCount = papOnly.Count;
+            papOnly.Clear();
+            return removedCount;
+        }
+
+        var localBoneSets = new Dictionary<string, HashSet<ushort>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rawKey, list) in boneIndices)
+        {
+            var key = XivDataAnalyzer.CanonicalizeSkeletonKey(rawKey);
+            if (string.IsNullOrEmpty(key) || list == null || list.Count == 0)
+                continue;
+
+            if (!localBoneSets.TryGetValue(key, out var set))
+                localBoneSets[key] = set = new HashSet<ushort>();
+
+            foreach (var v in list)
+                set.Add(v);
+        }
+
+        if (localBoneSets.Count == 0)
+        {
+            var removedCount = papOnly.Count;
+            papOnly.Clear();
+            return removedCount;
+        }
+
+        int removed = 0;
+
+        var groups = papOnly
+            .Where(kvp => !string.IsNullOrEmpty(kvp.Key.Hash))
+            .GroupBy(kvp => kvp.Key.Hash!, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var grp in groups)
+        {
+            token.ThrowIfCancellationRequested();
+
+            var hash = grp.Key;
+
+            var papPath = grp.Select(x => x.Value)
+                .FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p));
+
+            if (string.IsNullOrEmpty(papPath))
+                continue;
+
+            var havokBytes = await Task.Run(() => XivDataAnalyzer.ReadHavokBytesFromPap(papPath), token)
+                .ConfigureAwait(false);
+
+            if (havokBytes is not { Length: > 8 })
+                continue;
+
+            Dictionary<string, List<ushort>>? papIndices;
+
+            await _papParseLimiter.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                papIndices = await _dalamudUtil.RunOnFrameworkThread(
+                        () => _modelAnalyzer.ParseHavokBytesOnFrameworkThread(havokBytes, hash, persistToConfig: false))
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                _papParseLimiter.Release();
+            }
+
+            if (papIndices == null || papIndices.Count == 0)
+                continue;
+
+            if (papIndices.All(k => k.Value == null || k.Value.Count == 0 || k.Value.Max() <= 105))
+                continue;
+
+            if (XivDataAnalyzer.IsPapCompatible(localBoneSets, papIndices, mode, allowBasedShift, allowNeighborIndex, out var reason))
+                continue;
+
+            var keysToRemove = grp.Select(x => x.Key).ToList();
+            foreach (var k in keysToRemove)
+                papOnly.Remove(k);
+
+            removed += keysToRemove.Count;
+
+            if (_blockedPapHashes.TryAdd(hash, 0))
+                Logger.LogWarning("Blocked remote object PAP {papPath} (hash {hash}) for {handler}: {reason}",
+                    papPath, hash, GetLogIdentifier(), reason);
+
+            if (charaData.FileReplacements.TryGetValue(ObjectKind.Player, out var list))
+            {
+                list.RemoveAll(r =>
+                    string.Equals(r.Hash, hash, StringComparison.OrdinalIgnoreCase) &&
+                    r.GamePaths.Any(p => p.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)));
+            }
+        }
+
+        var nullHashKeys = papOnly.Keys.Where(k => string.IsNullOrEmpty(k.Hash)).ToList();
+        foreach (var k in nullHashKeys)
+        {
+            papOnly.Remove(k);
+            removed++;
+        }
+
+        return removed;
+    }
+
 
     private async Task ApplyCustomizeAsync(nint address, string customizeData, ObjectKind kind)
     {
