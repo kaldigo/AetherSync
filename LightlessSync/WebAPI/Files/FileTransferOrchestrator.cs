@@ -16,7 +16,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly ConcurrentDictionary<Guid, bool> _downloadReady = new();
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
-    private readonly object _semaphoreModificationLock = new();
+    private readonly Lock _semaphoreModificationLock = new();
     private readonly TokenProvider _tokenProvider;
 
     private int _availableDownloadSlots;
@@ -130,7 +130,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <returns>Bytes of the download limit</returns>
     public long DownloadLimitPerSlot()
     {
-        var limit = _lightlessConfig.Current.DownloadSpeedLimitInBytes;
+        long limit = _lightlessConfig.Current.DownloadSpeedLimitInBytes;
         if (limit <= 0) return 0;
 
         limit = _lightlessConfig.Current.DownloadSpeedType switch
@@ -169,10 +169,16 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         Uri uri,
         CancellationToken? ct = null,
         HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        bool withToken = true)
+        bool withToken = true,
+        Action<HttpRequestMessage>? configure = null)
     {
         return await SendRequestInternalAsync(
-            () => new HttpRequestMessage(method, uri),
+            () =>
+            {
+                var requestMessage = new HttpRequestMessage(method, uri);
+                configure?.Invoke(requestMessage);
+                return requestMessage;
+            },
             ct,
             httpCompletionOption,
             withToken,

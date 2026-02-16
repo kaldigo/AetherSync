@@ -15,6 +15,7 @@ public class PairFactory
     private readonly ILoggerFactory _loggerFactory;
     private readonly LightlessMediator _lightlessMediator;
     private readonly Lazy<ServerConfigurationManager> _serverConfigurationManager;
+    private readonly PairPauseService _pauseService;
     private readonly Lazy<ApiController> _apiController;
 
     public PairFactory(
@@ -22,12 +23,14 @@ public class PairFactory
         PairLedger pairLedger,
         LightlessMediator lightlessMediator,
         Lazy<ServerConfigurationManager> serverConfigurationManager,
+        PairPauseService pauseService,
         Lazy<ApiController> apiController)
     {
         _loggerFactory = loggerFactory;
         _pairLedger = pairLedger;
         _lightlessMediator = lightlessMediator;
         _serverConfigurationManager = serverConfigurationManager;
+        _pauseService = pauseService;
         _apiController = apiController;
     }
 
@@ -78,6 +81,7 @@ public class PairFactory
             _pairLedger,
             _lightlessMediator,
             _serverConfigurationManager.Value,
+            _pauseService,
             _apiController);
     }
 }

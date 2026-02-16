@@ -651,8 +651,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         var displayName = !string.IsNullOrEmpty(shell.Group.Alias) ? shell.Group.Alias : shell.Group.GID;
         if (isOwnBroadcast)
             displayName += " (You)";
-        var style = ImGui.GetStyle();
-        float availW = ImGui.GetContentRegionAvail().X;
 
         ImGui.AlignTextToFramePadding();
         _uiSharedService.MediumText(displayName, isOwnBroadcast ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple"));
@@ -1646,6 +1644,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         var drawList = ImGui.GetWindowDrawList();
         var style = ImGui.GetStyle();
+        var defaultTextColor = style.Colors[(int)ImGuiCol.Text];
         var defaultTextColorU32 = ImGui.GetColorU32(ImGuiCol.Text);
 
         var baseLocal = ImGui.GetCursorPos();
@@ -1664,7 +1663,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             if (!tag.HasContent)
                 continue;
 
-            var tagSize = ProfileTagRenderer.MeasureTag(tag, scale, style, _tagBackgroundColor, _tagBorderColor, defaultTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
+            var tagSize = ProfileTagRenderer.MeasureTag(tag, scale, style, _tagBackgroundColor, _tagBorderColor, defaultTextColor, defaultTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
 
             float tagWidth = tagSize.X;
             float tagHeight = tagSize.Y;
@@ -1676,7 +1675,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             ImGui.SetCursorScreenPos(tagScreenPos);
             ImGui.InvisibleButton($"##profileTagInline_{i}", tagSize);
 
-            ProfileTagRenderer.RenderTag(tag, tagScreenPos, scale, drawList, style, _tagBackgroundColor, _tagBorderColor, defaultTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
+            ProfileTagRenderer.RenderTag(tag, tagScreenPos, scale, drawList, style, _tagBackgroundColor, _tagBorderColor, defaultTextColor, defaultTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
 
             cursorLocalX += tagWidth + style.ItemSpacing.X;
             cursorScreenX += tagWidth + style.ItemSpacing.X;

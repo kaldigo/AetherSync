@@ -14,7 +14,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     private readonly PairFactory _pairFactory;
     private readonly PairManager _pairManager;
 
-    private readonly object _snapshotGate = new();
+    private readonly Lock _snapshotGate = new();
     private PairUiSnapshot _snapshot = PairUiSnapshot.Empty;
     private Pair? _lastAddedPair;
     private bool _needsRefresh = true;

@@ -4,9 +4,7 @@ using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync;
 using LightlessSync.PlayerData.Factories;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
@@ -25,6 +23,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly ILogger<NotificationService> _logger;
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtilService;
+    private readonly BlacklistService _blacklistService;
     private readonly INotificationManager _notificationManager;
     private readonly IChatGui _chatGui;
     private readonly PairRequestService _pairRequestService;
@@ -41,7 +40,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         LightlessMediator mediator,
         PairRequestService pairRequestService,
         PairUiService pairUiService,
-        PairFactory pairFactory) : base(logger, mediator)
+        PairFactory pairFactory,
+        BlacklistService blacklistService) : base(logger, mediator)
     {
         _logger = logger;
         _configService = configService;
@@ -51,6 +51,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         _pairRequestService = pairRequestService;
         _pairUiService = pairUiService;
         _pairFactory = pairFactory;
+        _blacklistService = blacklistService;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -124,16 +125,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline)
     {
         var location = GetNotificationLocation(NotificationType.PairRequest);
-        
-        // Show in chat if configured
+
         if (location == NotificationLocation.Chat || location == NotificationLocation.ChatAndLightlessUi)
         {
             ShowChat(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
         }
-        
-        // Show Lightless notification if configured and action buttons are enabled
-        if ((location == NotificationLocation.LightlessUi || location == NotificationLocation.ChatAndLightlessUi) 
-            && _configService.Current.UseLightlessNotifications 
+
+        if ((location == NotificationLocation.LightlessUi || location == NotificationLocation.ChatAndLightlessUi)
+            && _configService.Current.UseLightlessNotifications
             && _configService.Current.ShowPairRequestNotificationActions)
         {
             var notification = new LightlessNotification
@@ -144,19 +143,16 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 Type = NotificationType.PairRequest,
                 Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
                 SoundEffectId = GetPairRequestSoundId(),
-                Actions = CreatePairRequestActions(onAccept, onDecline)
+                Actions = CreatePairRequestActions(senderName, senderId, onAccept, onDecline),
             };
 
             if (notification.SoundEffectId.HasValue)
-            {
                 PlayNotificationSound(notification.SoundEffectId.Value);
-            }
 
             Mediator.Publish(new LightlessNotificationMessage(notification));
         }
         else if (location != NotificationLocation.Nowhere && location != NotificationLocation.Chat)
         {
-            // Fall back to regular notification without action buttons
             HandleNotificationMessage(new NotificationMessage("Pair Request Received", $"{senderName} wants to directly pair with you.", NotificationType.PairRequest));
         }
     }
@@ -164,39 +160,63 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private uint? GetPairRequestSoundId() =>
         !_configService.Current.DisablePairRequestSound ? _configService.Current.PairRequestSoundId : null;
 
-    private List<LightlessNotificationAction> CreatePairRequestActions(Action onAccept, Action onDecline)
+    private List<LightlessNotificationAction> CreatePairRequestActions(
+        string senderName,
+        string senderId,
+        Action onAccept,
+        Action onDecline)
     {
         return new List<LightlessNotificationAction>
+    {
+        new()
         {
-            new()
+            Id = "accept",
+            Label = "Accept",
+            Icon = FontAwesomeIcon.Check,
+            Color = UIColors.Get("LightlessGreen"),
+            IsPrimary = true,
+            OnClick = (n) =>
             {
-                Id = "accept",
-                Label = "Accept",
-                Icon = FontAwesomeIcon.Check,
-                Color = UIColors.Get("LightlessGreen"),
-                IsPrimary = true,
-                OnClick = (n) =>
-                {
-                    _logger.LogInformation("Pair request accepted");
-                    onAccept();
-                    DismissNotification(n);
-                }
-            },
-            new()
-            {
-                Id = "decline",
-                Label = "Decline",
-                Icon = FontAwesomeIcon.Times,
-                Color = UIColors.Get("DimRed"),
-                IsDestructive = true,
-                OnClick = (n) =>
-                {
-                    _logger.LogInformation("Pair request declined");
-                    onDecline();
-                    DismissNotification(n);
-                }
+                _logger.LogInformation("Pair request accepted");
+                onAccept();
+                DismissNotification(n);
             }
-        };
+        },
+        new()
+        {
+            Id = "decline",
+            Label = "Decline",
+            Icon = FontAwesomeIcon.Times,
+            Color = UIColors.Get("DimRed"),
+            IsDestructive = true,
+            OnClick = (n) =>
+            {
+                _logger.LogInformation("Pair request declined");
+                onDecline();
+                DismissNotification(n);
+            }
+        },
+        new()
+        {
+            Id = "blacklist",
+            Label = "Blacklist",
+            Icon = FontAwesomeIcon.Ban,
+            Color = UIColors.Get("DimRed"),
+            IsDestructive = true,
+            OnClick = (n) =>
+            {
+                _logger.LogInformation("Pair request blacklisted: {SenderName} ({SenderId})", senderName, senderId);
+
+                using var _ = _blacklistService.BlockAsync(senderId);
+
+                onDecline();
+
+                Mediator.Publish(new RefreshUiMessage());
+
+                DismissNotification(n);
+            },
+        },
+    };
     }
 
     public void ShowDownloadCompleteNotification(string fileName, int fileCount, Action? onOpenFolder = null)
@@ -585,6 +605,14 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void HandlePairRequestReceived(PairRequestReceivedMessage msg)
     {
+        if (IsBlacklistedPairRequest(msg.HashedCid))
+        {
+            Logger.LogDebug("Ignoring pair request from blacklisted sender {HashedCid}", msg.HashedCid);
+
+            _pairRequestService.RemoveRequest(msg.HashedCid);
+            return;
+        }
+
         var request = _pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message);
         var senderName = string.IsNullOrEmpty(request.DisplayName) ? "Unknown User" : request.DisplayName;
 
@@ -594,6 +622,23 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             request.HashedCid,
             onAccept: () => _pairRequestService.AcceptPairRequest(request.HashedCid, senderName),
             onDecline: () => _pairRequestService.DeclinePairRequest(request.HashedCid, senderName));
+    }
+
+    private bool IsBlacklistedPairRequest(string hashedCid)
+    {
+        if (string.IsNullOrWhiteSpace(hashedCid))
+            return false;
+
+        if (_blacklistService.IsBlacklisted(hashedCid))
+            return true;
+
+        var snapshot = _pairUiService.GetSnapshot();
+        var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
+        var uid = pair?.UserData?.UID;
+        if (!string.IsNullOrEmpty(uid) && _blacklistService.IsBlacklisted(uid))
+             return true;
+
+        return false;
     }
 
     private void HandlePairRequestsUpdated(PairRequestsUpdatedMessage _)

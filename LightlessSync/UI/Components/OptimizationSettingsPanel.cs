@@ -291,7 +291,7 @@ public sealed class OptimizationSettingsPanel
                 new SeStringUtils.RichTextEntry("target ratio", UIColors.Get("LightlessGreen"), true),
                 new SeStringUtils.RichTextEntry(". This can reduce quality or alter intended structure."));
 
-            _uiSharedService.DrawNoteLine("i ", UIColors.Get("LightlessGreen"),
+            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessGreen"),
                 new SeStringUtils.RichTextEntry("Decimation only applies to "),
                 new SeStringUtils.RichTextEntry("newly downloaded pairs", UIColors.Get("LightlessYellow"), true),
                 new SeStringUtils.RichTextEntry(". Existing downloads are not reprocessed; re-download to apply."));

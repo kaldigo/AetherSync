@@ -26,6 +26,8 @@ public class AnimatedHeader
         public float Hue;
     }
 
+    private readonly record struct StaticStar(Vector2 RelativePosition, float Brightness);
+
     private enum ParticleType
     {
         TwinklingStar,
@@ -33,11 +35,14 @@ public class AnimatedHeader
     }
 
     private readonly List<Particle> _particles = [];
+    private readonly List<StaticStar> _staticStars = [];
     private float _particleSpawnTimer;
     private readonly Random _random = new();
+    private Vector2 _lastStaticStarSize = Vector2.Zero;
 
     private const float _particleSpawnInterval = 0.2f;
     private const int _maxParticles = 50;
+    private const int _staticStarCount = 50;
     private const int _maxTrailLength = 50;
     private const float _edgeFadeDistance = 30f;
     private const float _extendedParticleHeight = 40f;
@@ -173,16 +178,12 @@ public class AnimatedHeader
 
         // Draw static background stars
         var starBase = ResolveColor(StaticStarColorKey, StaticStarColor);
-
-        var random = new Random(42);
-        for (int i = 0; i < 50; i++)
+        var headerSize = headerEnd - headerStart;
+        EnsureStaticStars(headerSize);
+        foreach (var star in _staticStars)
         {
-            var starPos = headerStart + new Vector2(
-                (float)random.NextDouble() * (headerEnd.X - headerStart.X),
-                (float)random.NextDouble() * (headerEnd.Y - headerStart.Y)
-            );
-            var brightness = 0.3f + (float)random.NextDouble() * 0.4f;
-            var starColor = starBase with { W = starBase.W * brightness };
+            var starPos = headerStart + star.RelativePosition;
+            var starColor = starBase with { W = starBase.W * star.Brightness };
 
             drawList.AddCircleFilled(starPos, 1f, ImGui.GetColorU32(starColor));
         }
@@ -193,6 +194,10 @@ public class AnimatedHeader
         var drawList = ImGui.GetWindowDrawList();
         var gradientHeight = GradientHeight;
         var bottom = ResolveColor(BottomColorKey, BottomColor);
+        if (gradientHeight <= 0f)
+        {
+            return;
+        }
 
         for (int i = 0; i < gradientHeight; i++)
         {
@@ -211,6 +216,27 @@ public class AnimatedHeader
                 ImGui.GetColorU32(gradientColor),
                 1f
             );
+        }
+    }
+
+    private void EnsureStaticStars(Vector2 headerSize)
+    {
+        if (_staticStars.Count == _staticStarCount && Vector2.DistanceSquared(_lastStaticStarSize, headerSize) < 0.5f)
+        {
+            return;
+        }
+
+        _staticStars.Clear();
+        _lastStaticStarSize = headerSize;
+
+        var random = new Random(42);
+        for (var i = 0; i < _staticStarCount; i++)
+        {
+            var position = new Vector2(
+                (float)random.NextDouble() * headerSize.X,
+                (float)random.NextDouble() * headerSize.Y);
+            var brightness = 0.3f + (float)random.NextDouble() * 0.4f;
+            _staticStars.Add(new StaticStar(position, brightness));
         }
     }
 
@@ -273,6 +299,7 @@ public class AnimatedHeader
         }
 
         var drawList = ImGui.GetWindowDrawList();
+        var shootingBase = ResolveColor(ShootingStarColorKey, ShootingStarColor);
 
         for (int i = _particles.Count - 1; i >= 0; i--)
         {
@@ -330,8 +357,6 @@ public class AnimatedHeader
             var finalAlpha = particle.Type == ParticleType.TwinklingStar
                 ? baseAlpha * (0.6f + 0.4f * MathF.Sin(particle.Twinkle))
                 : baseAlpha;
-
-            var shootingBase = ResolveColor(ShootingStarColorKey, ShootingStarColor);
 
             if (particle.Type == ParticleType.ShootingStar && particle.Trail != null && particle.Trail.Count > 1)
             {

@@ -13,7 +13,7 @@ public class TransientConfig : ILightlessConfiguration
         public Dictionary<uint, List<string>> JobSpecificCache { get; set; } = [];
         public Dictionary<uint, List<string>> JobSpecificPetCache { get; set; } = [];
 
-        private readonly object _cacheLock = new();
+        private readonly Lock _cacheLock = new();
 
         public TransientPlayerConfig()
         {

@@ -46,6 +46,37 @@ public static class Crypto
     #region File Hashing
 
     /// <summary>
+    /// Compute hash of a byte buffer with given algorithm, supports BLAKE3 and SHA1
+    /// </summary>
+    /// <param name="data">Byte data to hash</param>
+    /// <param name="algo">BLAKE3 or Sha1</param>
+    /// <returns>Hex-encoded hash string</returns>
+    public static string ComputeHash(ReadOnlySpan<byte> data, HashAlgo algo)
+    {
+        return algo switch
+        {
+            HashAlgo.Blake3 => ComputeBlake3(data),
+            HashAlgo.Sha1 => ComputeSha1(data),
+            _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
+        };
+    }
+
+    private static string ComputeSha1(ReadOnlySpan<byte> data)
+    {
+        Span<byte> hash = stackalloc byte[20]; // SHA1 is 20 bytes
+        SHA1.HashData(data, hash);
+        return Convert.ToHexString(hash);
+    }
+
+    private static string ComputeBlake3(ReadOnlySpan<byte> data)
+    {
+        using var hasher = Hasher.New();
+        hasher.Update(data);
+        var hash = hasher.Finalize();
+        return hash.ToString();
+    }
+
+    /// <summary>
     /// Compute file hash with given algorithm, supports BLAKE3 and Sha1 for file hashing
     /// </summary>
     /// <param name="filePath">Filepath for the hashing</param>

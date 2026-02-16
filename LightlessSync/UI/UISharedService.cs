@@ -52,6 +52,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly IpcManager _ipcManager;
+    private readonly PerformanceCollectorService _performanceCollector;
     private readonly Dalamud.Localization _localization;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly Dictionary<string, object?> _selectedComboItems = new(StringComparer.Ordinal);
@@ -85,7 +86,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         LightlessConfigService configService, DalamudUtilService dalamudUtil, IDalamudPluginInterface pluginInterface,
         ITextureProvider textureProvider,
         Dalamud.Localization localization,
-        ServerConfigurationManager serverManager, TokenProvider tokenProvider, LightlessMediator mediator) : base(logger, mediator)
+        ServerConfigurationManager serverManager, TokenProvider tokenProvider, LightlessMediator mediator,
+        PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
         _ipcManager = ipcManager;
         _apiController = apiController;
@@ -93,6 +95,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         FileDialogManager = fileDialogManager;
         _configService = configService;
         _dalamudUtil = dalamudUtil;
+        _performanceCollector = performanceCollector;
         _pluginInterface = pluginInterface;
         _textureProvider = textureProvider;
         _localization = localization;
@@ -103,17 +106,18 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _isDirectoryWritable = IsDirectoryWritable(_configService.Current.CacheFolder);
 
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
-        {
-            _penumbraExists = _ipcManager.Penumbra.APIAvailable;
-            _glamourerExists = _ipcManager.Glamourer.APIAvailable;
-            _customizePlusExists = _ipcManager.CustomizePlus.APIAvailable;
-            _heelsExists = _ipcManager.Heels.APIAvailable;
-            _honorificExists = _ipcManager.Honorific.APIAvailable;
-            _moodlesExists = _ipcManager.Moodles.APIAvailable;
-            _petNamesExists = _ipcManager.PetNames.APIAvailable;
-            _brioExists = _ipcManager.Brio.APIAvailable;
-            _lifestreamExists = _ipcManager.Lifestream.APIAvailable;
-        });
+            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", () =>
+            {
+                _penumbraExists = _ipcManager.Penumbra.APIAvailable;
+                _glamourerExists = _ipcManager.Glamourer.APIAvailable;
+                _customizePlusExists = _ipcManager.CustomizePlus.APIAvailable;
+                _heelsExists = _ipcManager.Heels.APIAvailable;
+                _honorificExists = _ipcManager.Honorific.APIAvailable;
+                _moodlesExists = _ipcManager.Moodles.APIAvailable;
+                _petNamesExists = _ipcManager.PetNames.APIAvailable;
+                _brioExists = _ipcManager.Brio.APIAvailable;
+                _lifestreamExists = _ipcManager.Lifestream.APIAvailable;
+            }));
 
         UidFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
         {
@@ -153,6 +157,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public IFontHandle MediumFont { get; init; }
 
     public Dictionary<ushort, string> WorldData => _dalamudUtil.WorldData.Value;
+    public Dictionary<uint, string> DataCenterData => _dalamudUtil.DataCenterData.Value;
+    public Dictionary<ushort, uint> WorldDataCenters => _dalamudUtil.WorldDataCenters.Value;
     public uint WorldId => _dalamudUtil.GetHomeWorldId();
 
     public static void AttachToolTip(string text)
@@ -206,6 +212,135 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             Value = value;
             Enabled = enabled;
         }
+    }
+
+    private uint _ltTooltipHoverId;
+    private float _ltTooltipHoverTime;
+
+    private bool TooltipReady(uint id, bool hoveredThisFrame, float delaySeconds)
+    {
+        if (!hoveredThisFrame)
+        {
+            if (_ltTooltipHoverId == id)
+            {
+                _ltTooltipHoverId = 0;
+                _ltTooltipHoverTime = 0f;
+            }
+            return false;
+        }
+
+        if (_ltTooltipHoverId != id)
+        {
+            _ltTooltipHoverId = id;
+            _ltTooltipHoverTime = 0f;
+        }
+
+        _ltTooltipHoverTime += ImGui.GetIO().DeltaTime;
+        return _ltTooltipHoverTime >= delaySeconds;
+    }
+
+    public void DrawLightlessTooltip(Action Body)
+    {
+        float scale = ImGuiHelpers.GlobalScale;
+        var accent = UIColors.Get("LightlessPurple");
+
+        using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
+        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale);
+        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
+        using var _border = ImRaii.PushStyle(ImGuiStyleVar.WindowBorderSize, 1f * scale);
+        using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
+
+        ImGui.BeginTooltip();
+
+        var dl = ImGui.GetWindowDrawList();
+        var pos = ImGui.GetWindowPos();
+        var sz = ImGui.GetWindowSize();
+        dl.AddRectFilled(pos, new Vector2(pos.X + sz.X, pos.Y + 2f * scale), ImGui.GetColorU32(accent));
+
+        Body();
+
+        ImGui.EndTooltip();
+    }
+
+    public bool LightlessTooltipReady(string stableId, bool hoveredThisFrame, float delaySeconds = 0.15f)
+    {
+        uint id = ImGui.GetID(stableId);
+        return TooltipReady(id, hoveredThisFrame, delaySeconds);
+    }
+
+    public void AttachLightlessToolTip(
+        string text,
+        string stableId,
+        float delaySeconds = 0.0f,
+        ImGuiHoveredFlags hoverFlags = ImGuiHoveredFlags.None,
+        float alpha = 0.85f,
+        float wrapEms = 34f)
+    {
+        bool hovered = ImGui.IsItemHovered(hoverFlags);
+        uint id = ImGui.GetID(stableId);
+
+        if (!TooltipReady(id, hovered, delaySeconds))
+            return;
+
+        DrawLightlessTooltip(() =>
+        {
+            if (wrapEms > 0)
+                ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
+
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+                ImGui.TextUnformatted(text);
+
+            if (wrapEms > 0)
+                ImGui.PopTextWrapPos();
+        });
+    }
+
+    public void AttachLightlessTextTooltip(
+        string stableId,
+        bool hoveredThisFrame,
+        string text,
+        float delaySeconds = 0.15f,
+        float wrapEms = 42f,
+        bool useColoredSeparator = true)
+    {
+        uint id = ImGui.GetID(stableId);
+
+        if (!TooltipReady(id, hoveredThisFrame, delaySeconds))
+            return;
+
+        DrawLightlessTooltip(() =>
+        {
+            ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
+
+            if (!string.IsNullOrEmpty(text) &&
+                !string.IsNullOrEmpty(TooltipSeparator) &&
+                text.Contains(TooltipSeparator, StringComparison.Ordinal))
+            {
+                var parts = text.Split([TooltipSeparator], StringSplitOptions.None);
+
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    var part = parts[i]?.Trim();
+                    if (!string.IsNullOrEmpty(part))
+                        ImGui.TextWrapped(part);
+
+                    if (i < parts.Length - 1)
+                    {
+                        if (useColoredSeparator)
+                            ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                        else
+                            ImGui.Separator();
+                    }
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(text))
+                    ImGui.TextWrapped(text);
+            }
+
+            ImGui.PopTextWrapPos();
+        });
     }
 
     public static bool Tab<T>(string id, IReadOnlyList<TabOption<T>> options, ref T selectedValue) where T : struct

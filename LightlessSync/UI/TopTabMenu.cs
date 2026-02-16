@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
@@ -14,7 +13,6 @@ using LightlessSync.UI.Models;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
-using System;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -27,22 +25,26 @@ public class TopTabMenu
 
     private readonly PairRequestService _pairRequestService;
     private readonly DalamudUtilService _dalamudUtilService;
+    private readonly BlacklistService _blacklistService;
     private readonly LightFinderService _lightFinderService;
     private readonly LightFinderScannerService _lightFinderScannerService;
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
-    private bool _pairRequestsExpanded; // useless for now
+    private bool _pairRequestsExpanded;
     private int _lastRequestCount;
     private readonly UiSharedService _uiSharedService;
     private readonly NotificationService _lightlessNotificationService;
+    private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
     private float _pairRequestsHeight = 150f;
     private string _pairToAdd = string.Empty;
+    private ulong _cachedCid;
+    private string _cachedCidHash = string.Empty;
 
     private SelectedTab _selectedTab = SelectedTab.None;
     private PairUiSnapshot? _currentSnapshot;
 
-    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService)
+    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService)
     {
         _lightlessMediator = lightlessMediator;
         _apiController = apiController;
@@ -52,6 +54,7 @@ public class TopTabMenu
         _lightlessNotificationService = lightlessNotificationService;
         _lightFinderService = lightFinderService;
         _lightFinderScannerService = lightFinderScannerService;
+        _blacklistService = blacklistService;
     }
 
     private enum SelectedTab
@@ -100,7 +103,7 @@ public class TopTabMenu
             const float buttonBorderThickness = 12f;
             var buttonRounding = ImGui.GetStyle().FrameRounding;
             var drawList = ImGui.GetWindowDrawList();
-            var underlineColor = ImGui.GetColorU32(UIColors.Get("LightlessPurpleActive")); // ImGui.GetColorU32(ImGuiCol.Separator);
+            var underlineColor = ImGui.GetColorU32(UIColors.Get("LightlessPurpleActive"));
             var btncolor = ImRaii.PushColor(ImGuiCol.Button, ImGui.ColorConvertFloat4ToU32(new(0, 0, 0, 0)));
 
             ImGuiHelpers.ScaledDummy(spacing.Y / 2f);
@@ -123,7 +126,7 @@ public class TopTabMenu
                         xAfter with { Y = xAfter.Y + buttonSize.Y + spacing.Y, X = xAfter.X - spacing.X },
                         underlineColor, 2);
             }
-            UiSharedService.AttachToolTip("Individual Pair Menu");
+            _uiSharedService.AttachLightlessToolTip("Individual Pair Menu", "individual_pair_menu_item");
 
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
@@ -143,7 +146,7 @@ public class TopTabMenu
                         xAfter with { Y = xAfter.Y + buttonSize.Y + spacing.Y, X = xAfter.X - spacing.X },
                         underlineColor, 2);
             }
-            UiSharedService.AttachToolTip("Syncshell Menu");
+            _uiSharedService.AttachLightlessToolTip("Syncshell Menu", "syncshell_menu_item");
 
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
@@ -156,8 +159,7 @@ public class TopTabMenu
                     Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, buttonBorderThickness, exactSize: true, clipToElement: true, roundingOverride: buttonRounding);
                 }
             }
-            UiSharedService.AttachToolTip("Lightless Chat");
-            ImGui.SameLine();
+            _uiSharedService.AttachLightlessToolTip("Lightless Chat", "zone_chat_menu_item");
 
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
@@ -187,7 +189,8 @@ public class TopTabMenu
                 var textPos = new Vector2(badgeCenter.X - textSize.X * 0.45f, badgeCenter.Y - textSize.Y * 0.55f);
                 drawList.AddText(textPos, ImGui.GetColorU32(new Vector4(1, 1, 1, 1)), badgeText);
             }
-            UiSharedService.AttachToolTip(nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder");
+            var tooltipText = nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
+            _uiSharedService.AttachLightlessToolTip(tooltipText, "lightfinder_menu_item");
 
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
@@ -209,12 +212,11 @@ public class TopTabMenu
                         xAfter with { Y = xAfter.Y + buttonSize.Y + spacing.Y, X = xAfter.X - spacing.X },
                         underlineColor, 2);
             }
-            UiSharedService.AttachToolTip("Your User Menu");
+            _uiSharedService.AttachLightlessToolTip("Your User Menu", "user_menu_item");
 
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
-                var x = ImGui.GetCursorScreenPos();
                 if (ImGui.Button(FontAwesomeIcon.Cog.ToIconString(), buttonSize))
                 {
                     _lightlessMediator.Publish(new UiToggleMessage(typeof(SettingsUi)));
@@ -225,7 +227,7 @@ public class TopTabMenu
                 }
                 ImGui.SameLine();
             }
-            UiSharedService.AttachToolTip("Open Lightless Settings");
+            _uiSharedService.AttachLightlessToolTip("Your Lightless Settings", "settings_menu_item");
 
             ImGui.NewLine();
             btncolor.Dispose();
@@ -278,7 +280,9 @@ public class TopTabMenu
                 _pairToAdd = string.Empty;
             }
         }
-        UiSharedService.AttachToolTip("Pair with " + (_pairToAdd.IsNullOrEmpty() ? "other user" : _pairToAdd));
+
+        var pairTooltip = "Pair with " + (_pairToAdd.IsNullOrEmpty() ? "other user" : _pairToAdd);
+        _uiSharedService.AttachLightlessToolTip(pairTooltip, "add_pair_tooltip");
     }
 
     private void DrawIncomingPairRequests(float availableWidth)
@@ -312,7 +316,6 @@ public class TopTabMenu
 
             if (open)
             {
-                var lineHeight = ImGui.GetTextLineHeightWithSpacing();
                 //var desiredHeight = Math.Clamp(count * lineHeight * 2f, 130f * ImGuiHelpers.GlobalScale, 185f * ImGuiHelpers.GlobalScale); we use resize bar instead
 
                 ImGui.SetCursorPosX(ImGui.GetCursorPosX() - 2f);
@@ -359,8 +362,7 @@ public class TopTabMenu
     private void DrawPairRequestList(IReadOnlyList<PairRequestService.PairRequestDisplay> requests)
     {
         float playerColWidth = 207f * ImGuiHelpers.GlobalScale;
-        float receivedColWidth = 73f * ImGuiHelpers.GlobalScale;
-        float actionsColWidth = 50f * ImGuiHelpers.GlobalScale;
+        float receivedColWidth = 65f * ImGuiHelpers.GlobalScale;
 
         ImGui.Separator();
         ImGui.TextUnformatted("Player");
@@ -398,25 +400,43 @@ public class TopTabMenu
     private void DrawPairRequestActions(PairRequestService.PairRequestDisplay request)
     {
         using var id = ImRaii.PushId(request.HashedCid);
+
         var label = string.IsNullOrEmpty(request.DisplayName) ? request.HashedCid : request.DisplayName;
         var inFlight = _pendingPairRequestActions.Contains(request.HashedCid);
+
         using (ImRaii.Disabled(inFlight))
         {
             if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
-            {
                 _ = AcceptPairRequestAsync(request);
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Accept request");
+
+            var acceptHovered = ImGui.IsItemHovered();
+            _uiSharedService.AttachLightlessTextTooltip("tt_accept", acceptHovered, "Accept request", delaySeconds: 0.05f);
 
             ImGui.SameLine();
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Times))
-            {
                 RejectPairRequest(request.HashedCid, label);
+
+            var declineHovered = ImGui.IsItemHovered();
+            _uiSharedService.AttachLightlessTextTooltip("tt_decline", declineHovered, "Decline request", delaySeconds: 0.05f);
+
+            ImGui.SameLine();
+
+            if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
+            {
+                _ = _blacklistService.BlockAsync(request.HashedCid);
+
+                _pairRequestService.RemoveRequest(request.HashedCid);
+
+                _lightlessMediator.Publish(new NotificationMessage(
+                    "User blacklisted",
+                    $"Blacklisted {label}. Future pair requests will be ignored.",
+                    NotificationType.Info,
+                    TimeSpan.FromSeconds(3)));
             }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Decline request");
+
+            var blHovered = ImGui.IsItemHovered();
+            _uiSharedService.AttachLightlessTextTooltip("tt_blacklist", blHovered, "Blacklist + decline", delaySeconds: 0.05f);
         }
     }
 
@@ -445,7 +465,6 @@ public class TopTabMenu
 
         try
         {
-            var myCidHash = _dalamudUtilService.GetCID().ToString().GetHash256();
             await _apiController.TryPairWithContentId(request.HashedCid).ConfigureAwait(false);
             _pairRequestService.RemoveRequest(request.HashedCid);
 
@@ -521,101 +540,94 @@ public class TopTabMenu
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Pause.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Individual Pause");
-            }
         }
-        UiSharedService.AttachToolTip("Globally resume or pause all individual pairs." + UiSharedService.TooltipSeparator
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var pauseHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var pauseTip =
+            "Globally resume or pause all individual pairs." + UiSharedService.TooltipSeparator +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_ind_pause", pauseHovered, pauseTip, delaySeconds: 0.10f, wrapEms: 40f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.VolumeUp.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Individual Sounds");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable sound sync with all individual pairs."
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var soundsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var soundsTip =
+            "Globally enable or disable sound sync with all individual pairs." +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_ind_sounds", soundsHovered, soundsTip, delaySeconds: 0.10f, wrapEms: 40f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Running.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Individual Animations");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable animation sync with all individual pairs." + UiSharedService.TooltipSeparator
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var animHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var animTip =
+            "Globally enable or disable animation sync with all individual pairs." + UiSharedService.TooltipSeparator +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_ind_anims", animHovered, animTip, delaySeconds: 0.10f, wrapEms: 40f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Sun.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Individual VFX");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable VFX sync with all individual pairs." + UiSharedService.TooltipSeparator
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
 
+        var vfxHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var vfxTip =
+            "Globally enable or disable VFX sync with all individual pairs." + UiSharedService.TooltipSeparator +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_ind_vfx", vfxHovered, vfxTip, delaySeconds: 0.10f, wrapEms: 40f);
 
         PopupIndividualSetting("Individual Pause", "Unpause all individuals", "Pause all individuals",
             FontAwesomeIcon.Play, FontAwesomeIcon.Pause,
-            (perm) =>
-            {
-                perm.SetPaused(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetPaused(true);
-                return perm;
-            });
+            (perm) => { perm.SetPaused(false); return perm; },
+            (perm) => { perm.SetPaused(true); return perm; });
+
         PopupIndividualSetting("Individual Sounds", "Enable sounds for all individuals", "Disable sounds for all individuals",
             FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute,
-            (perm) =>
-            {
-                perm.SetDisableSounds(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableSounds(true);
-                return perm;
-            });
+            (perm) => { perm.SetDisableSounds(false); return perm; },
+            (perm) => { perm.SetDisableSounds(true); return perm; });
+
         PopupIndividualSetting("Individual Animations", "Enable animations for all individuals", "Disable animations for all individuals",
             FontAwesomeIcon.Running, FontAwesomeIcon.Stop,
-            (perm) =>
-            {
-                perm.SetDisableAnimations(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableAnimations(true);
-                return perm;
-            });
+            (perm) => { perm.SetDisableAnimations(false); return perm; },
+            (perm) => { perm.SetDisableAnimations(true); return perm; });
+
         PopupIndividualSetting("Individual VFX", "Enable VFX for all individuals", "Disable VFX for all individuals",
             FontAwesomeIcon.Sun, FontAwesomeIcon.Circle,
-            (perm) =>
-            {
-                perm.SetDisableVFX(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableVFX(true);
-                return perm;
-            });
+            (perm) => { perm.SetDisableVFX(false); return perm; },
+            (perm) => { perm.SetDisableVFX(true); return perm; });
     }
 
     private void DrawGlobalSyncshellButtons(float availableXWidth, float spacingX)
@@ -629,107 +641,81 @@ public class TopTabMenu
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Pause.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Syncshell Pause");
-            }
         }
-        UiSharedService.AttachToolTip("Globally resume or pause all syncshells." + UiSharedService.TooltipSeparator
-                        + "Note: This will not affect users with preferred permissions in syncshells."
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var pauseHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var pauseTip =
+            "Globally resume or pause all syncshells." + UiSharedService.TooltipSeparator +
+            "Note: This will not affect users with preferred permissions in syncshells." +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_shell_pause", pauseHovered, pauseTip, delaySeconds: 0.10f, wrapEms: 42f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.VolumeUp.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Syncshell Sounds");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable sound sync with all syncshells." + UiSharedService.TooltipSeparator
-                        + "Note: This will not affect users with preferred permissions in syncshells."
-                        + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var soundsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var soundsTip =
+            "Globally enable or disable sound sync with all syncshells." + UiSharedService.TooltipSeparator +
+            "Note: This will not affect users with preferred permissions in syncshells." +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_shell_sounds", soundsHovered, soundsTip, delaySeconds: 0.10f, wrapEms: 42f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Running.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Syncshell Animations");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable animation sync with all syncshells." + UiSharedService.TooltipSeparator
-                        + "Note: This will not affect users with preferred permissions in syncshells."
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var animHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var animTip =
+            "Globally enable or disable animation sync with all syncshells." + UiSharedService.TooltipSeparator +
+            "Note: This will not affect users with preferred permissions in syncshells." +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_shell_anims", animHovered, animTip, delaySeconds: 0.10f, wrapEms: 42f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0);
 
             if (ImGui.Button(FontAwesomeIcon.Sun.ToIconString(), buttonSize))
-            {
                 ImGui.OpenPopup("Syncshell VFX");
-            }
         }
-        UiSharedService.AttachToolTip("Globally enable or disable VFX sync with all syncshells." + UiSharedService.TooltipSeparator
-                        + "Note: This will not affect users with preferred permissions in syncshells."
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
 
+        var vfxHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var vfxTip =
+            "Globally enable or disable VFX sync with all syncshells." + UiSharedService.TooltipSeparator +
+            "Note: This will not affect users with preferred permissions in syncshells." +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
 
-        PopupSyncshellSetting("Syncshell Pause", "Unpause all syncshells", "Pause all syncshells",
-            FontAwesomeIcon.Play, FontAwesomeIcon.Pause,
-            (perm) =>
-            {
-                perm.SetPaused(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetPaused(true);
-                return perm;
-            });
-        PopupSyncshellSetting("Syncshell Sounds", "Enable sounds for all syncshells", "Disable sounds for all syncshells",
-            FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute,
-            (perm) =>
-            {
-                perm.SetDisableSounds(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableSounds(true);
-                return perm;
-            });
-        PopupSyncshellSetting("Syncshell Animations", "Enable animations for all syncshells", "Disable animations for all syncshells",
-            FontAwesomeIcon.Running, FontAwesomeIcon.Stop,
-            (perm) =>
-            {
-                perm.SetDisableAnimations(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableAnimations(true);
-                return perm;
-            });
-        PopupSyncshellSetting("Syncshell VFX", "Enable VFX for all syncshells", "Disable VFX for all syncshells",
-            FontAwesomeIcon.Sun, FontAwesomeIcon.Circle,
-            (perm) =>
-            {
-                perm.SetDisableVFX(false);
-                return perm;
-            },
-            (perm) =>
-            {
-                perm.SetDisableVFX(true);
-                return perm;
-            });
+        _uiSharedService.AttachLightlessTextTooltip("tt_shell_vfx", vfxHovered, vfxTip, delaySeconds: 0.10f, wrapEms: 42f);
 
         ImGui.SameLine();
+
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             using var disabled = ImRaii.Disabled(_globalControlCountdown > 0 || !UiSharedService.CtrlPressed());
@@ -737,7 +723,9 @@ public class TopTabMenu
             if (ImGui.Button(FontAwesomeIcon.Check.ToIconString(), buttonSize))
             {
                 _ = GlobalControlCountdown(10);
-                var bulkSyncshells = Snapshot.GroupPairs.Keys.OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
+
+                var bulkSyncshells = Snapshot.GroupPairs.Keys
+                    .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Group.GID, g =>
                     {
                         var perm = g.GroupUserPermissions;
@@ -750,12 +738,39 @@ public class TopTabMenu
                 _ = _apiController.SetBulkPermissions(new(new(StringComparer.Ordinal), bulkSyncshells)).ConfigureAwait(false);
             }
         }
-        UiSharedService.AttachToolTip("Globally align syncshell permissions to suggested syncshell permissions." + UiSharedService.TooltipSeparator
-            + "Note: This will not affect users with preferred permissions in syncshells." + Environment.NewLine
-            + "Note: If multiple users share one syncshell the permissions to that user will be set to " + Environment.NewLine
-            + "the ones of the last applied syncshell in alphabetical order." + UiSharedService.TooltipSeparator
-            + "Hold CTRL to enable this button"
-            + (_globalControlCountdown > 0 ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds." : string.Empty));
+
+        var alignHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var alignTip =
+            "Globally align syncshell permissions to suggested syncshell permissions." + UiSharedService.TooltipSeparator +
+            "Note: This will not affect users with preferred permissions in syncshells." + Environment.NewLine +
+            "Note: If multiple users share one syncshell the permissions to that user will be set to " + Environment.NewLine +
+            "the ones of the last applied syncshell in alphabetical order." + UiSharedService.TooltipSeparator +
+            "Hold CTRL to enable this button" +
+            (_globalControlCountdown > 0
+                ? UiSharedService.TooltipSeparator + "Available again in " + _globalControlCountdown + " seconds."
+                : string.Empty);
+
+        _uiSharedService.AttachLightlessTextTooltip("tt_shell_align", alignHovered, alignTip, delaySeconds: 0.10f, wrapEms: 46f);
+
+        PopupSyncshellSetting("Syncshell Pause", "Unpause all syncshells", "Pause all syncshells",
+            FontAwesomeIcon.Play, FontAwesomeIcon.Pause,
+            (perm) => { perm.SetPaused(false); return perm; },
+            (perm) => { perm.SetPaused(true); return perm; });
+
+        PopupSyncshellSetting("Syncshell Sounds", "Enable sounds for all syncshells", "Disable sounds for all syncshells",
+            FontAwesomeIcon.VolumeUp, FontAwesomeIcon.VolumeMute,
+            (perm) => { perm.SetDisableSounds(false); return perm; },
+            (perm) => { perm.SetDisableSounds(true); return perm; });
+
+        PopupSyncshellSetting("Syncshell Animations", "Enable animations for all syncshells", "Disable animations for all syncshells",
+            FontAwesomeIcon.Running, FontAwesomeIcon.Stop,
+            (perm) => { perm.SetDisableAnimations(false); return perm; },
+            (perm) => { perm.SetDisableAnimations(true); return perm; });
+
+        PopupSyncshellSetting("Syncshell VFX", "Enable VFX for all syncshells", "Disable VFX for all syncshells",
+            FontAwesomeIcon.Sun, FontAwesomeIcon.Circle,
+            (perm) => { perm.SetDisableVFX(false); return perm; },
+            (perm) => { perm.SetDisableVFX(true); return perm; });
     }
 
     private void DrawSyncshellMenu(float availableWidth, float spacingX)
@@ -787,36 +802,62 @@ public class TopTabMenu
         if (!_lightFinderService.IsBroadcasting)
             return 0;
 
-        var myHashedCid = _dalamudUtilService.GetCID().ToString().GetHash256();
+        var myHashedCid = GetCachedCidHash();
+        _nearbySyncshellBuffer.Clear();
+        foreach (var broadcast in _lightFinderScannerService.GetActiveSyncshellBroadcasts())
+        {
+            var gid = broadcast.GID;
+            if (string.IsNullOrEmpty(gid))
+            {
+                continue;
+            }
 
-        return _lightFinderScannerService
-            .GetActiveSyncshellBroadcasts()
-            .Where(b =>
-                !string.IsNullOrEmpty(b.GID) &&
-                !string.Equals(b.HashedCID, myHashedCid, StringComparison.Ordinal))
-            .Select(b => b.GID!)
-            .Distinct(StringComparer.Ordinal)
-            .Count();
+            if (string.Equals(broadcast.HashedCID, myHashedCid, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            _nearbySyncshellBuffer.Add(gid);
+        }
+
+        return _nearbySyncshellBuffer.Count;
+    }
+
+    private string GetCachedCidHash()
+    {
+        var cid = _dalamudUtilService.GetCID();
+        if (cid != _cachedCid || string.IsNullOrEmpty(_cachedCidHash))
+        {
+            _cachedCid = cid;
+            _cachedCidHash = cid.ToString().GetHash256();
+        }
+
+        return _cachedCidHash;
     }
 
     private void DrawUserConfig(float availableWidth, float spacingX)
     {
         var buttonX = (availableWidth - spacingX) / 2f;
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserCircle, "Edit Lightless Profile", buttonX))
-        {
             _lightlessMediator.Publish(new UiToggleMessage(typeof(EditProfileUi)));
-        }
-        UiSharedService.AttachToolTip("Edit your Lightless Profile");
+
+        var editHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_profile", editHovered, "Edit your Lightless Profile", delaySeconds: 0.10f);
+
         ImGui.SameLine();
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis", buttonX))
-        {
             _lightlessMediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
-        }
-        UiSharedService.AttachToolTip("View and analyze your generated character data");
+
+        var analysisHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_analysis", analysisHovered, "View and analyze your generated character data", delaySeconds: 0.10f, wrapEms: 40f);
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Running, "Character Data Hub", availableWidth))
-        {
             _lightlessMediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi)));
-        }
+
+        var hubHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        _uiSharedService.AttachLightlessTextTooltip("tt_usercfg_hub", hubHovered, "Open the Character Data Hub", delaySeconds: 0.10f);
     }
 
     private async Task GlobalControlCountdown(int countdown)

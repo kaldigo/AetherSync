@@ -1,5 +1,6 @@
 using LightlessSync.Interop.Ipc;
 using LightlessSync.FileCache;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using System.Globalization;
@@ -138,7 +139,7 @@ public sealed class TextureCompressionService
             {
                 if (hasExpectedHash)
                 {
-                    entry = _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash);
+                    entry = TryCreateCacheEntryWithExpectedHash(path, expectedHash);
                 }
 
                 entry ??= _fileCacheManager.CreateFileEntry(path);
@@ -152,7 +153,7 @@ public sealed class TextureCompressionService
             {
                 _logger.LogDebug("Fixing cache hash mismatch for {Path}: {Current} -> {Expected}", path, entry.Hash, expectedHash);
                 _fileCacheManager.RemoveHashedFile(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false);
-                var corrected = _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash);
+                var corrected = TryCreateCacheEntryWithExpectedHash(path, expectedHash);
                 if (corrected is not null)
                 {
                     entry = corrected;
@@ -161,11 +162,20 @@ public sealed class TextureCompressionService
 
             try
             {
+                if (!File.Exists(path))
+                {
+                    _logger.LogDebug("Skipping cache refresh for missing file {Path}", path);
+                    _fileCacheManager.RemoveHashedFile(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false);
+                    continue;
+                }
+
                 if (entry.IsCacheEntry)
                 {
                     var info = new FileInfo(path);
                     entry.Size = info.Length;
                     entry.CompressedSize = null;
+                    var hashForAlgo = string.IsNullOrWhiteSpace(entry.ContentHash) ? entry.Hash : entry.ContentHash;
+                    entry.ContentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(hashForAlgo));
                     entry.LastModifiedDateTicks = info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
                     _fileCacheManager.UpdateHashedFile(entry, computeProperties: false);
                 }
@@ -178,6 +188,20 @@ public sealed class TextureCompressionService
             {
                 _logger.LogWarning(ex, "Failed to refresh file cache entry for {Path}", path);
             }
+        }
+    }
+
+    private FileCacheEntity? TryCreateCacheEntryWithExpectedHash(string path, string expectedHash)
+    {
+        try
+        {
+            var contentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(expectedHash));
+            return _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash, contentHash);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Falling back to expected-hash cache entry for {Path}", path);
+            return _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash, expectedHash);
         }
     }
 

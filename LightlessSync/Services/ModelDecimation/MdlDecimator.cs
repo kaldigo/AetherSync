@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Nano = Nanomesh;
 using Penumbra.GameData.Files.ModelStructs;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using BoneWeight = Nanomesh.BoneWeight;
 using MdlFile = Penumbra.GameData.Files.MdlFile;
 using MsLogger = Microsoft.Extensions.Logging.ILogger;
@@ -21,6 +22,7 @@ internal static class MdlDecimator
     private const int MaxUvChannels = 4;
     private const int ReadRetryCount = 8;
     private const int ReadRetryDelayMs = 250;
+    private const int MaxDecimationComponentsPerSubMesh = 100;
 
     private static readonly HashSet<MdlFile.VertexUsage> SupportedUsages =
     [
@@ -54,6 +56,15 @@ internal static class MdlDecimator
 
     public static bool TryDecimate(string sourcePath, string destinationPath, ModelDecimationSettings settings, MsLogger logger)
     {
+        var modelHash = Path.GetFileNameWithoutExtension(sourcePath);
+        if (string.IsNullOrWhiteSpace(modelHash))
+        {
+            modelHash = sourcePath;
+        }
+
+        var totalStopwatch = Stopwatch.StartNew();
+        var succeeded = false;
+        logger.LogDebug("Model decimation START hash {Hash} source {SourcePath}", modelHash, sourcePath);
         try
         {
             var tuning = settings.Advanced;
@@ -117,7 +128,8 @@ internal static class MdlDecimator
                         tuning,
                         out bodyCollision,
                         out bodyMeshOverrides,
-                        logger))
+                        logger,
+                        modelHash))
                 {
                     bodyCollision = null;
                 }
@@ -128,6 +140,10 @@ internal static class MdlDecimator
             var newVertexBuffer = new List<byte>(mdl.VertexBufferSize[lodIndex] > 0 ? (int)mdl.VertexBufferSize[lodIndex] : 0);
             var newIndexBuffer = new List<ushort>(mdl.IndexBufferSize[lodIndex] > 0 ? (int)(mdl.IndexBufferSize[lodIndex] / sizeof(ushort)) : 0);
             var subMeshCursor = 0;
+            var hasBounds = false;
+            var boundsMin = new Vector3d(double.MaxValue, double.MaxValue, double.MaxValue);
+            var boundsMax = new Vector3d(double.MinValue, double.MinValue, double.MinValue);
+            double maxDistanceSq = 0;
 
             for (var meshIndex = 0; meshIndex < meshes.Length; meshIndex++)
             {
@@ -162,7 +178,8 @@ internal static class MdlDecimator
                         out vertexStreams,
                         out indices,
                         out decimated,
-                        logger))
+                        logger,
+                        modelHash))
                 {
                     updatedSubMeshes = OffsetSubMeshes(updatedSubMeshes, meshIndexBase);
                 }
@@ -210,11 +227,47 @@ internal static class MdlDecimator
                 newSubMeshes.AddRange(updatedSubMeshes);
                 subMeshCursor += updatedSubMeshes.Length;
                 newIndexBuffer.AddRange(indices.Select(static i => (ushort)i));
+
+                var indexBytesCount = newIndexBuffer.Count * sizeof(ushort);
+                var paddingBytes = (16 - (indexBytesCount % 16)) % 16;
+                if (paddingBytes > 0)
+                {
+                    var paddingIndices = paddingBytes / sizeof(ushort);
+                    for (var pad = 0; pad < paddingIndices; pad++)
+                    {
+                        newIndexBuffer.Add(0);
+                    }
+                }
+
+                if (TryBuildVertexFormat(mdl.VertexDeclarations[meshIndex], out var boundsFormat, out _)
+                    && TryAccumulateBounds(boundsFormat, updatedMesh, vertexStreams, ref boundsMin, ref boundsMax, ref maxDistanceSq))
+                {
+                    hasBounds = true;
+                }
             }
 
             if (!anyDecimated)
             {
                 logger.LogDebug("Skipping model decimation; no eligible meshes for {Path}", sourcePath);
+                return false;
+            }
+
+            if (!ValidateModelLayout(
+                    mdl,
+                    lodIndex,
+                    meshes,
+                    newSubMeshes,
+                    newVertexBuffer,
+                    newIndexBuffer,
+                    (uint)newVertexBuffer.Count,
+                    (uint)(newIndexBuffer.Count * sizeof(ushort)),
+                    0,
+                    (uint)newVertexBuffer.Count,
+                    logger,
+                    sourcePath,
+                    out var validationReason))
+            {
+                logger.LogWarning("Skipping model decimation; validation failed for {Path}: {Reason}", sourcePath, validationReason);
                 return false;
             }
 
@@ -256,17 +309,39 @@ internal static class MdlDecimator
 
             mdl.RemainingData = [.. newVertexBuffer, .. indexBytes];
 
+            if (hasBounds)
+            {
+                ExpandBoundingBox(ref mdl.BoundingBoxes, boundsMin, boundsMax);
+                ExpandBoundingBox(ref mdl.ModelBoundingBoxes, boundsMin, boundsMax);
+
+                var computedRadius = (float)Math.Sqrt(maxDistanceSq);
+                if (computedRadius > mdl.Radius)
+                {
+                    mdl.Radius = computedRadius;
+                }
+            }
+
             var outputData = mdl.Write();
             Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
             var tempPath = destinationPath + ".tmp";
             File.WriteAllBytes(tempPath, outputData);
             File.Move(tempPath, destinationPath, overwrite: true);
+            succeeded = true;
             return true;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to decimate model {Path}", sourcePath);
             return false;
+        }
+        finally
+        {
+            totalStopwatch.Stop();
+            logger.LogDebug(
+                "Model decimation END hash {Hash} success {Success} elapsed {ElapsedMs:0.###}ms",
+                modelHash,
+                succeeded,
+                totalStopwatch.Elapsed.TotalMilliseconds);
         }
     }
 
@@ -353,7 +428,8 @@ internal static class MdlDecimator
         out byte[][] vertexStreams,
         out int[] indices,
         out bool decimated,
-        MsLogger logger)
+        MsLogger logger,
+        string modelHash)
     {
         updatedMesh = mesh;
         updatedSubMeshes = [];
@@ -379,20 +455,20 @@ internal static class MdlDecimator
 
         if (!TryBuildVertexFormat(mdl.VertexDeclarations[meshIndex], out var format, out var reason))
         {
-            logger.LogDebug("Mesh {MeshIndex} vertex format unsupported: {Reason}", meshIndex, reason);
+            logger.LogInformation("Mesh {MeshIndex} vertex format unsupported: {Reason}", meshIndex, reason);
             return false;
         }
 
         if (!TryDecodeMeshData(mdl, lodIndex, mesh, format, meshSubMeshes, out var decoded, out var subMeshIndices, out var decodeReason))
         {
-            logger.LogDebug("Mesh {MeshIndex} decode failed: {Reason}", meshIndex, decodeReason);
+            logger.LogWarning("Mesh {MeshIndex} decode failed: {Reason}", meshIndex, decodeReason);
             return false;
         }
 
         var targetTriangles = (int)Math.Floor(triangleCount * settings.TargetRatio);
         if (targetTriangles < 1 || targetTriangles >= triangleCount)
         {
-            logger.LogDebug(
+            logger.LogWarning(
                 "Mesh {MeshIndex} decimation target invalid ({Target} vs {Triangles})",
                 meshIndex,
                 targetTriangles,
@@ -406,15 +482,28 @@ internal static class MdlDecimator
             collisionData = null;
         }
 
-        if (!TryDecimateWithNanomesh(decoded, subMeshIndices, format, targetTriangles, tuning, collisionData, out var decimatedData, out var decimatedSubMeshIndices, out var decimationStats, out var decimationReason))
+        if (!TryDecimateWithNanomesh(
+                decoded,
+                subMeshIndices,
+                format,
+                targetTriangles,
+                tuning,
+                collisionData,
+                logger,
+                modelHash,
+                meshIndex,
+                out var decimatedData,
+                out var decimatedSubMeshIndices,
+                out var decimationStats,
+                out var decimationReason))
         {
-            logger.LogDebug("Mesh {MeshIndex} decimation failed: {Reason}", meshIndex, decimationReason);
+            logger.LogWarning("Mesh {MeshIndex} decimation failed: {Reason}", meshIndex, decimationReason);
             return false;
         }
 
         if (decimatedSubMeshIndices.Length != meshSubMeshes.Length)
         {
-            logger.LogDebug("Mesh {MeshIndex} submesh count changed after decimation", meshIndex);
+            logger.LogWarning("Mesh {MeshIndex} submesh count changed after decimation", meshIndex);
             return false;
         }
 
@@ -426,7 +515,7 @@ internal static class MdlDecimator
 
         if (decimatedTriangles <= 0 || decimatedTriangles >= triangleCount)
         {
-            logger.LogDebug(
+            logger.LogInformation(
                 "Mesh {MeshIndex} decimation produced no reduction (before {Before}, after {After}, components {Components}, eligible {Eligible}, min {Min}, max {Max}, avg {Avg:0.##}, eval {Evaluated}, collapsed {Collapsed}, reject bone {RejectBone}, body {RejectBody}, topo {RejectTopo}, invert {RejectInvert} (deg {RejectDeg}, area {RejectArea}, flip {RejectFlip})",
                 meshIndex,
                 triangleCount,
@@ -450,7 +539,7 @@ internal static class MdlDecimator
 
         if (!TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, settings.NormalizeTangents, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
         {
-            logger.LogDebug("Mesh {MeshIndex} encode failed: {Reason}", meshIndex, encodeReason);
+            logger.LogWarning("Mesh {MeshIndex} encode failed: {Reason}", meshIndex, encodeReason);
             return false;
         }
 
@@ -465,6 +554,9 @@ internal static class MdlDecimator
         int targetTriangles,
         ModelDecimationAdvancedSettings tuning,
         BodyCollisionData? bodyCollision,
+        MsLogger logger,
+        string modelHash,
+        int meshIndex,
         out DecodedMeshData decimated,
         out int[][] decimatedSubMeshIndices,
         out ComponentStats componentStats,
@@ -536,13 +628,22 @@ internal static class MdlDecimator
             }
 
             var components = BuildComponentsForSubMesh(indices);
-            foreach (var componentIndices in components)
+            var allowComponentDecimation = components.Count <= MaxDecimationComponentsPerSubMesh;
+            var useWholeSubMeshDecimation = !allowComponentDecimation;
+            if (useWholeSubMeshDecimation)
             {
-                if (componentIndices.Length == 0)
-                {
-                    continue;
-                }
+                logger.LogInformation(
+                    "Component count {ComponentCount} exceeds limit {Limit} for hash {Hash} mesh {MeshIndex} submesh {SubMeshIndex}; using whole-submesh decimation.",
+                    components.Count,
+                    MaxDecimationComponentsPerSubMesh,
+                    modelHash,
+                    meshIndex,
+                    subMeshIndex);
+            }
 
+            if (useWholeSubMeshDecimation)
+            {
+                var componentIndices = indices;
                 var componentTriangles = componentIndices.Length / 3;
                 if (componentTriangles == 0)
                 {
@@ -550,6 +651,7 @@ internal static class MdlDecimator
                 }
 
                 var componentTarget = ComputeComponentTarget(componentTriangles, targetRatio, tuning.MinComponentTriangles);
+
                 componentCount++;
                 totalComponentTriangles += componentTriangles;
                 minComponentTriangles = Math.Min(minComponentTriangles, componentTriangles);
@@ -569,7 +671,119 @@ internal static class MdlDecimator
 
                 if (componentTarget < componentTriangles)
                 {
-                    if (TryDecimateComponent(componentDecoded, format, componentLocalIndices, componentTarget, decoded.BlendWeightEncoding, tuning, bodyCollision, out var decimatedComponent, out var decimatedComponentIndices, out var decimatorStats, out _))
+                    var attributeProtectedVertices = BuildAttributeProtectedVertices(componentDecoded, format, tuning);
+                    if (TryDecimateComponent(
+                            componentDecoded,
+                            format,
+                            componentLocalIndices,
+                            componentTarget,
+                            decoded.BlendWeightEncoding,
+                            tuning,
+                            bodyCollision,
+                            attributeProtectedVertices,
+                            logger,
+                            modelHash,
+                            meshIndex,
+                            subMeshIndex,
+                            0,
+                            out var decimatedComponent,
+                            out var decimatedComponentIndices,
+                            out var decimatorStats,
+                            out _))
+                    {
+                        componentDecimated = decimatedComponent;
+                        componentDecimatedIndices = decimatedComponentIndices;
+                        evaluatedEdges += decimatorStats.EvaluatedEdges;
+                        collapsedEdges += decimatorStats.CollapsedEdges;
+                        rejectedBoneWeights += decimatorStats.RejectedBoneWeights;
+                        rejectedTopology += decimatorStats.RejectedTopology;
+                        rejectedInversion += decimatorStats.RejectedInversion;
+                        rejectedDegenerate += decimatorStats.RejectedDegenerate;
+                        rejectedArea += decimatorStats.RejectedArea;
+                        rejectedFlip += decimatorStats.RejectedFlip;
+                        rejectedBodyCollision += decimatorStats.RejectedBodyCollision;
+                    }
+                }
+
+                if (!AppendComponentData(
+                        componentDecimated,
+                        componentDecimatedIndices,
+                        format,
+                        positions,
+                        normals,
+                        tangents,
+                        tangents2,
+                        colors,
+                        boneWeights,
+                        uvChannels,
+                        positionWs,
+                        normalWs,
+                        outputSubMeshes[subMeshIndex],
+                        out reason))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            for (var componentIndex = 0; componentIndex < components.Count; componentIndex++)
+            {
+                var componentIndices = components[componentIndex];
+                if (componentIndices.Length == 0)
+                {
+                    continue;
+                }
+
+                var componentTriangles = componentIndices.Length / 3;
+                if (componentTriangles == 0)
+                {
+                    continue;
+                }
+
+                var componentTarget = componentTriangles;
+                if (allowComponentDecimation)
+                {
+                    componentTarget = ComputeComponentTarget(componentTriangles, targetRatio, tuning.MinComponentTriangles);
+                }
+
+                componentCount++;
+                totalComponentTriangles += componentTriangles;
+                minComponentTriangles = Math.Min(minComponentTriangles, componentTriangles);
+                maxComponentTriangles = Math.Max(maxComponentTriangles, componentTriangles);
+                if (allowComponentDecimation && componentTarget < componentTriangles)
+                {
+                    eligibleCount++;
+                }
+
+                if (!TryBuildComponentDecoded(decoded, format, componentIndices, out var componentDecoded, out var componentLocalIndices, out reason))
+                {
+                    return false;
+                }
+
+                DecodedMeshData componentDecimated = componentDecoded;
+                var componentDecimatedIndices = componentLocalIndices;
+
+                if (allowComponentDecimation && componentTarget < componentTriangles)
+                {
+                    if (TryDecimateComponent(
+                            componentDecoded,
+                            format,
+                            componentLocalIndices,
+                            componentTarget,
+                            decoded.BlendWeightEncoding,
+                            tuning,
+                            bodyCollision,
+                            null,
+                            logger,
+                            modelHash,
+                            meshIndex,
+                            subMeshIndex,
+                            componentIndex,
+                            out var decimatedComponent,
+                            out var decimatedComponentIndices,
+                            out var decimatorStats,
+                            out _))
                     {
                         componentDecimated = decimatedComponent;
                         componentDecimatedIndices = decimatedComponentIndices;
@@ -641,6 +855,7 @@ internal static class MdlDecimator
             decoded.BlendWeightEncoding);
 
         decimatedSubMeshIndices = outputSubMeshes.Select(list => list.ToArray()).ToArray();
+
         return true;
     }
 
@@ -900,6 +1115,12 @@ internal static class MdlDecimator
         BlendWeightEncoding blendWeightEncoding,
         ModelDecimationAdvancedSettings tuning,
         BodyCollisionData? bodyCollision,
+        bool[]? attributeProtectedVertices,
+        MsLogger logger,
+        string modelHash,
+        int meshIndex,
+        int subMeshIndex,
+        int componentIndex,
         out DecodedMeshData decimated,
         out int[] decimatedIndices,
         out Nano.DecimationStats decimatorStats,
@@ -933,17 +1154,6 @@ internal static class MdlDecimator
             if (!TryBuildNanomeshMesh(componentDecoded, [componentIndices], format, out var sharedMesh, out runReason))
             {
                 return false;
-            }
-
-            if (avgEdgeLength > 0f && tuning.MaxCollapseEdgeLengthFactor > 0f)
-            {
-                Nano.DecimateModifier.LimitCollapseEdgeLength = true;
-                Nano.DecimateModifier.MaxCollapseEdgeLength = avgEdgeLength * tuning.MaxCollapseEdgeLengthFactor;
-            }
-            else
-            {
-                Nano.DecimateModifier.LimitCollapseEdgeLength = false;
-                Nano.DecimateModifier.MaxCollapseEdgeLength = float.PositiveInfinity;
             }
 
             var relaxTopology = forceRelaxTopology;
@@ -983,11 +1193,28 @@ internal static class MdlDecimator
                         var protectedVertices = protectedDistanceSq != null
                             ? BuildProtectedVertices(componentDecoded.Positions.Length, componentIndices, protectedDistanceSq, protectionThresholdSq, useExpandedProtection)
                             : null;
-                        if (protectedVertices != null)
+                        var mergedProtected = MergeProtectedVertices(protectedVertices, attributeProtectedVertices, componentDecoded.Positions.Length);
+                        if (mergedProtected != null)
                         {
-                            decimator.SetProtectedVertices(protectedVertices);
+                            decimator.SetProtectedVertices(mergedProtected);
                         }
                     }
+                    else if (attributeProtectedVertices != null)
+                    {
+                        var mergedProtected = MergeProtectedVertices(null, attributeProtectedVertices, componentDecoded.Positions.Length);
+                        if (mergedProtected != null)
+                        {
+                            decimator.SetProtectedVertices(mergedProtected);
+                        }
+                    }
+                }
+            }
+            else if (attributeProtectedVertices != null)
+            {
+                var mergedProtected = MergeProtectedVertices(null, attributeProtectedVertices, componentDecoded.Positions.Length);
+                if (mergedProtected != null)
+                {
+                    decimator.SetProtectedVertices(mergedProtected);
                 }
             }
 
@@ -997,49 +1224,59 @@ internal static class MdlDecimator
             }
 
             var connectedMesh = sharedMesh.ToConnectedMesh();
-            Nano.DecimateModifier.CollapseToEndpointsOnly = true;
-            var previousNormalSimilarity = Nano.DecimateModifier.NormalSimilarityThresholdDegrees;
-            var previousBoneWeightSimilarity = Nano.DecimateModifier.BoneWeightSimilarityThreshold;
-            var previousBodyPenetration = Nano.DecimateModifier.BodyCollisionPenetrationFactor;
-            var previousUvThreshold = Nano.DecimateModifier.UvSimilarityThreshold;
-            var previousAllowBoundary = Nano.DecimateModifier.AllowBoundaryCollapses;
-            var previousBlockUvSeamVertices = Nano.DecimateModifier.BlockUvSeamVertices;
-            var previousUvSeamAngleCos = Nano.DecimateModifier.UvSeamAngleCos;
+            var desiredLimitCollapseEdgeLength = avgEdgeLength > 0f && tuning.MaxCollapseEdgeLengthFactor > 0f;
+            var desiredMaxCollapseEdgeLength = desiredLimitCollapseEdgeLength
+                ? avgEdgeLength * tuning.MaxCollapseEdgeLengthFactor
+                : float.PositiveInfinity;
+
+            var uvSimilarityThreshold = relaxTopology ? tuning.BodyCollisionAdaptiveUvThreshold : tuning.UvSimilarityThreshold;
+            var allowBoundaryCollapses = !relaxTopology && tuning.AllowBoundaryCollapses;
+            var uvSeamAngleCos = uvSeamAngleCosOverride ?? tuning.UvSeamAngleCos;
+            var settingsOverride = Nano.DecimateModifier.CreateDefaultSettings() with
+            {
+                LimitCollapseEdgeLength = desiredLimitCollapseEdgeLength,
+                MaxCollapseEdgeLength = desiredMaxCollapseEdgeLength,
+                CollapseToEndpointsOnly = true,
+                NormalSimilarityThresholdDegrees = tuning.NormalSimilarityThresholdDegrees,
+                BoneWeightSimilarityThreshold = tuning.BoneWeightSimilarityThreshold,
+                BodyCollisionPenetrationFactor = tuning.BodyCollisionPenetrationFactor,
+                UvSimilarityThreshold = uvSimilarityThreshold,
+                AllowBoundaryCollapses = allowBoundaryCollapses,
+                BlockUvSeamVertices = blockUvSeamVertices && tuning.BlockUvSeamVertices,
+                UvSeamAngleCos = uvSeamAngleCos,
+            };
+            decimator.SetSettings(settingsOverride);
+
+            decimator.Initialize(connectedMesh);
+            logger.LogDebug(
+                "Mesh decimator START hash {Hash} mesh {MeshIndex} submesh {SubMeshIndex} component {ComponentIndex} sourceTriangles {SourceTriangles} targetTriangles {TargetTriangles}",
+                modelHash,
+                meshIndex,
+                subMeshIndex,
+                componentIndex,
+                componentTriangles,
+                targetTriangles);
+            var decimateStopwatch = Stopwatch.StartNew();
+            var decimateCompleted = false;
             try
             {
-                Nano.DecimateModifier.NormalSimilarityThresholdDegrees = tuning.NormalSimilarityThresholdDegrees;
-                Nano.DecimateModifier.BoneWeightSimilarityThreshold = tuning.BoneWeightSimilarityThreshold;
-                Nano.DecimateModifier.BodyCollisionPenetrationFactor = tuning.BodyCollisionPenetrationFactor;
-                Nano.DecimateModifier.UvSimilarityThreshold = tuning.UvSimilarityThreshold;
-                Nano.DecimateModifier.AllowBoundaryCollapses = tuning.AllowBoundaryCollapses;
-                Nano.DecimateModifier.BlockUvSeamVertices = blockUvSeamVertices && tuning.BlockUvSeamVertices;
-                Nano.DecimateModifier.UvSeamAngleCos = tuning.UvSeamAngleCos;
-
-                if (relaxTopology)
-                {
-                    Nano.DecimateModifier.UvSimilarityThreshold = tuning.BodyCollisionAdaptiveUvThreshold;
-                    Nano.DecimateModifier.AllowBoundaryCollapses = false;
-                }
-
-                if (uvSeamAngleCosOverride.HasValue)
-                {
-                    Nano.DecimateModifier.UvSeamAngleCos = uvSeamAngleCosOverride.Value;
-                }
-
-                decimator.Initialize(connectedMesh);
                 decimator.DecimateToPolycount(targetTriangles);
-                runDecimatorStats = decimator.GetStats();
+                decimateCompleted = true;
             }
             finally
             {
-                Nano.DecimateModifier.NormalSimilarityThresholdDegrees = previousNormalSimilarity;
-                Nano.DecimateModifier.BoneWeightSimilarityThreshold = previousBoneWeightSimilarity;
-                Nano.DecimateModifier.BodyCollisionPenetrationFactor = previousBodyPenetration;
-                Nano.DecimateModifier.UvSimilarityThreshold = previousUvThreshold;
-                Nano.DecimateModifier.AllowBoundaryCollapses = previousAllowBoundary;
-                Nano.DecimateModifier.BlockUvSeamVertices = previousBlockUvSeamVertices;
-                Nano.DecimateModifier.UvSeamAngleCos = previousUvSeamAngleCos;
+                decimateStopwatch.Stop();
+                logger.LogDebug(
+                    "Mesh decimator END hash {Hash} mesh {MeshIndex} submesh {SubMeshIndex} component {ComponentIndex} completed {Completed} elapsed {ElapsedMs:0.###}ms",
+                    modelHash,
+                    meshIndex,
+                    subMeshIndex,
+                    componentIndex,
+                    decimateCompleted,
+                    decimateStopwatch.Elapsed.TotalMilliseconds);
             }
+
+            runDecimatorStats = decimator.GetStats();
 
             var decimatedShared = connectedMesh.ToSharedMesh();
             if (!TryConvertNanomeshMesh(decimatedShared, format, 1, blendWeightEncoding, out runDecimated, out var subMeshes, out runReason))
@@ -1178,6 +1415,190 @@ internal static class MdlDecimator
         return expanded;
     }
 
+    private static bool[]? MergeProtectedVertices(bool[]? primary, bool[]? secondary, int vertexCount)
+    {
+        if (primary == null)
+        {
+            return secondary;
+        }
+
+        if (secondary == null)
+        {
+            return primary;
+        }
+
+        var merged = new bool[vertexCount];
+        var primaryLen = primary.Length;
+        var secondaryLen = secondary.Length;
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var primaryProtected = i < primaryLen && primary[i];
+            var secondaryProtected = i < secondaryLen && secondary[i];
+            merged[i] = primaryProtected || secondaryProtected;
+        }
+
+        return merged;
+    }
+
+    private static bool[]? BuildAttributeProtectedVertices(DecodedMeshData decoded, VertexFormat format, ModelDecimationAdvancedSettings tuning)
+    {
+        var positions = decoded.Positions;
+        if (positions.Length == 0)
+        {
+            return null;
+        }
+
+        var uvChannels = decoded.UvChannels;
+        var hasUv = format.UvChannelCount > 0 && uvChannels != null && uvChannels.Length > 0;
+        var boneWeights = decoded.BoneWeights;
+        var hasBones = format.HasSkinning && boneWeights != null && boneWeights.Length == positions.Length;
+        if (!hasUv && !hasBones)
+        {
+            return null;
+        }
+
+        const double positionEpsilon = 1e-6;
+        var inv = 1d / positionEpsilon;
+        var buckets = new Dictionary<PositionKey, List<int>>(positions.Length);
+        for (var i = 0; i < positions.Length; i++)
+        {
+            var pos = positions[i];
+            var key = new PositionKey(
+                (long)Math.Round(pos.x * inv),
+                (long)Math.Round(pos.y * inv),
+                (long)Math.Round(pos.z * inv));
+
+            if (!buckets.TryGetValue(key, out var list))
+            {
+                list = [];
+                buckets[key] = list;
+            }
+
+            list.Add(i);
+        }
+
+        bool[]? protectedVertices = null;
+        var uvThresholdSq = tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold;
+        var boneThreshold = tuning.BoneWeightSimilarityThreshold;
+
+        foreach (var bucket in buckets.Values)
+        {
+            if (bucket.Count <= 1)
+            {
+                continue;
+            }
+
+            var first = bucket[0];
+            for (var i = 1; i < bucket.Count; i++)
+            {
+                var current = bucket[i];
+                if (hasUv && !AreUvsSimilar(uvChannels!, format.UvChannelCount, first, current, uvThresholdSq))
+                {
+                    protectedVertices ??= new bool[positions.Length];
+                    protectedVertices[current] = true;
+                    continue;
+                }
+
+                if (hasBones && !AreBoneWeightsSimilar(boneWeights!, first, current, boneThreshold))
+                {
+                    protectedVertices ??= new bool[positions.Length];
+                    protectedVertices[current] = true;
+                }
+            }
+        }
+
+        return protectedVertices;
+    }
+
+    private static bool AreUvsSimilar(Vector2[][] uvChannels, int channelCount, int indexA, int indexB, float thresholdSq)
+    {
+        var channels = Math.Min(channelCount, uvChannels.Length);
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var uvs = uvChannels[channel];
+            if (uvs == null || (uint)indexA >= (uint)uvs.Length || (uint)indexB >= (uint)uvs.Length)
+            {
+                continue;
+            }
+
+            var uvA = uvs[indexA];
+            var uvB = uvs[indexB];
+            var dx = uvA.x - uvB.x;
+            var dy = uvA.y - uvB.y;
+            if ((dx * dx) + (dy * dy) > thresholdSq)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreBoneWeightsSimilar(BoneWeight[] boneWeights, int indexA, int indexB, float threshold)
+    {
+        if ((uint)indexA >= (uint)boneWeights.Length || (uint)indexB >= (uint)boneWeights.Length)
+        {
+            return true;
+        }
+
+        if (threshold <= 0f)
+        {
+            return true;
+        }
+
+        var a = boneWeights[indexA];
+        var b = boneWeights[indexB];
+        var overlap = GetBoneWeightOverlap(a, b);
+        var sumA = GetBoneWeightSum(a);
+        var sumB = GetBoneWeightSum(b);
+        var denom = MathF.Max(sumA, sumB);
+        if (denom <= 1e-6f)
+        {
+            return true;
+        }
+
+        return (overlap / denom) >= threshold;
+    }
+
+    private static float GetBoneWeightSum(in BoneWeight weight)
+        => weight.weight0 + weight.weight1 + weight.weight2 + weight.weight3;
+
+    private static float GetBoneWeightOverlap(in BoneWeight a, in BoneWeight b)
+    {
+        var overlap = 0f;
+        for (var i = 0; i < 4; i++)
+        {
+            var index = a.GetIndex(i);
+            if (index < 0)
+            {
+                continue;
+            }
+
+            var weightA = a.GetWeight(i);
+            if (weightA <= 0f)
+            {
+                continue;
+            }
+
+            for (var j = 0; j < 4; j++)
+            {
+                if (b.GetIndex(j) == index)
+                {
+                    var weightB = b.GetWeight(j);
+                    if (weightB > 0f)
+                    {
+                        overlap += MathF.Min(weightA, weightB);
+                    }
+                    break;
+                }
+            }
+        }
+
+        return overlap;
+    }
+
+    private readonly record struct PositionKey(long X, long Y, long Z);
+
     private static bool IsNearBodyDominant(float[] distanceSq, float thresholdSq, int vertexCount, float adaptiveNearRatio)
     {
         if (vertexCount <= 0 || distanceSq.Length == 0 || thresholdSq <= 0f)
@@ -1198,6 +1619,52 @@ internal static class MdlDecimator
         return nearCount >= limit * adaptiveNearRatio;
     }
 
+    private static long EstimateBodyCollisionCellInserts(Vector3d[] positions, int[] indices, float cellSize)
+    {
+        if (positions.Length == 0 || indices.Length < 3 || cellSize <= 0f)
+        {
+            return 0L;
+        }
+
+        var cellSizeInv = 1f / cellSize;
+        long inserts = 0;
+        for (var i = 0; i + 2 < indices.Length; i += 3)
+        {
+            var a = indices[i];
+            var b = indices[i + 1];
+            var c = indices[i + 2];
+            if ((uint)a >= positions.Length || (uint)b >= positions.Length || (uint)c >= positions.Length)
+            {
+                continue;
+            }
+
+            var p0 = positions[a];
+            var p1 = positions[b];
+            var p2 = positions[c];
+            var min = Vector3d.Min(p0, Vector3d.Min(p1, p2));
+            var max = Vector3d.Max(p0, Vector3d.Max(p1, p2));
+
+            var minX = (int)Math.Floor(min.x * cellSizeInv);
+            var minY = (int)Math.Floor(min.y * cellSizeInv);
+            var minZ = (int)Math.Floor(min.z * cellSizeInv);
+            var maxX = (int)Math.Floor(max.x * cellSizeInv);
+            var maxY = (int)Math.Floor(max.y * cellSizeInv);
+            var maxZ = (int)Math.Floor(max.z * cellSizeInv);
+
+            var spanX = (long)maxX - minX + 1L;
+            var spanY = (long)maxY - minY + 1L;
+            var spanZ = (long)maxZ - minZ + 1L;
+            if (spanX <= 0L || spanY <= 0L || spanZ <= 0L)
+            {
+                continue;
+            }
+
+            inserts += spanX * spanY * spanZ;
+        }
+
+        return inserts;
+    }
+
     private sealed record PreprocessedMeshOutput(
         MeshStruct Mesh,
         MdlStructs.SubmeshStruct[] SubMeshes,
@@ -1214,7 +1681,8 @@ internal static class MdlDecimator
         ModelDecimationAdvancedSettings tuning,
         out BodyCollisionData? bodyCollision,
         out Dictionary<int, PreprocessedMeshOutput> bodyMeshOverrides,
-        MsLogger logger)
+        MsLogger logger,
+        string modelHash)
     {
         bodyCollision = null;
         bodyMeshOverrides = [];
@@ -1283,7 +1751,20 @@ internal static class MdlDecimator
                 var targetTriangles = (int)Math.Floor(triangleCount * proxyTargetRatio);
                 if (targetTriangles >= 1 && targetTriangles < triangleCount)
                 {
-                    if (TryDecimateWithNanomesh(decoded, subMeshIndices, format, targetTriangles, tuning, null, out var decimatedData, out var decimatedSubMeshIndices, out _, out var decimationReason))
+                    if (TryDecimateWithNanomesh(
+                            decoded,
+                            subMeshIndices,
+                            format,
+                            targetTriangles,
+                            tuning,
+                            null,
+                            logger,
+                            modelHash,
+                            meshIndex,
+                            out var decimatedData,
+                            out var decimatedSubMeshIndices,
+                            out _,
+                            out var decimationReason))
                     {
                         if (TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, settings.NormalizeTangents, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
                         {
@@ -1332,6 +1813,14 @@ internal static class MdlDecimator
         var indexArray = bodyIndices.ToArray();
         var avgEdgeLength = ComputeAverageEdgeLength(positionArray, indexArray);
         var cellSize = MathF.Max(avgEdgeLength, tuning.MinBodyCollisionCellSize);
+        var bodyTriangleCount = indexArray.Length / 3;
+        var estimatedCellInserts = EstimateBodyCollisionCellInserts(positionArray, indexArray, cellSize);
+        logger.LogDebug(
+            "Body collision build hash {Hash}: triangles {TriangleCount}, cellSize {CellSize:0.####}, estimatedCellInserts {EstimatedCellInserts}",
+            modelHash,
+            bodyTriangleCount,
+            cellSize,
+            estimatedCellInserts);
         bodyCollision = new BodyCollisionData(positionArray, indexArray, cellSize, tuning.MinBodyCollisionCellSize);
         return true;
     }
@@ -2375,6 +2864,221 @@ internal static class MdlDecimator
         }
 
         return indexBytes;
+    }
+
+    private static bool ValidateModelLayout(
+        MdlFile mdl,
+        int lodIndex,
+        MeshStruct[] meshes,
+        List<MdlStructs.SubmeshStruct> subMeshes,
+        List<byte> vertexBuffer,
+        List<ushort> indexBuffer,
+        uint vertexBufferSize,
+        uint indexBufferSize,
+        uint vertexOffset,
+        uint indexOffset,
+        MsLogger logger,
+        string sourcePath,
+        out string reason)
+    {
+        reason = string.Empty;
+        var vertexBufferLength = (uint)vertexBuffer.Count;
+        var indexBufferLengthBytes = (uint)(indexBuffer.Count * sizeof(ushort));
+        var totalDataLength = vertexBufferSize + indexBufferSize;
+
+        if (vertexBufferSize != vertexBufferLength)
+        {
+            reason = $"Vertex buffer size mismatch (header {vertexBufferSize}, actual {vertexBufferLength}).";
+            return false;
+        }
+
+        if (indexBufferSize != indexBufferLengthBytes)
+        {
+            reason = $"Index buffer size mismatch (header {indexBufferSize}, actual {indexBufferLengthBytes}).";
+            return false;
+        }
+
+        if (vertexOffset + vertexBufferSize > totalDataLength)
+        {
+            reason = "Vertex buffer range exceeds data length.";
+            return false;
+        }
+
+        if (indexOffset + indexBufferSize > totalDataLength)
+        {
+            reason = "Index buffer range exceeds data length.";
+            return false;
+        }
+
+        var totalIndexCount = indexBuffer.Count;
+        if (totalIndexCount == 0)
+        {
+            reason = "Index buffer is empty.";
+            return false;
+        }
+
+        for (var meshIndex = 0; meshIndex < meshes.Length; meshIndex++)
+        {
+            var mesh = meshes[meshIndex];
+            var vertexCount = mesh.VertexCount;
+            var startIndex = (int)mesh.StartIndex;
+            var indexCount = (int)mesh.IndexCount;
+
+            if (indexCount < 0 || startIndex < 0)
+            {
+                reason = $"Mesh {meshIndex}: negative index range.";
+                return false;
+            }
+
+            if (startIndex + indexCount > totalIndexCount)
+            {
+                reason = $"Mesh {meshIndex}: index range out of bounds ({startIndex}+{indexCount} > {totalIndexCount}).";
+                return false;
+            }
+
+            for (var stream = 0; stream < MaxStreams; stream++)
+            {
+                var stride = mesh.VertexBufferStride(stream);
+                if (stride == 0 || vertexCount == 0)
+                {
+                    continue;
+                }
+
+                var offset = (long)mesh.VertexBufferOffset(stream);
+                var size = (long)stride * vertexCount;
+                if (offset < 0 || offset + size > vertexBufferSize)
+                {
+                    reason = $"Mesh {meshIndex}: vertex stream {stream} out of bounds.";
+                    return false;
+                }
+            }
+
+            for (var i = 0; i < indexCount; i++)
+            {
+                var idx = indexBuffer[startIndex + i];
+                if (idx >= vertexCount)
+                {
+                    reason = $"Mesh {meshIndex}: index {idx} exceeds vertex count {vertexCount}.";
+                    return false;
+                }
+            }
+        }
+
+        for (var meshIndex = 0; meshIndex < meshes.Length; meshIndex++)
+        {
+            var mesh = meshes[meshIndex];
+            var meshStart = (int)mesh.StartIndex;
+            var meshEnd = meshStart + (int)mesh.IndexCount;
+            var subMeshStart = mesh.SubMeshIndex;
+            var subMeshEnd = subMeshStart + mesh.SubMeshCount;
+            if (subMeshEnd > subMeshes.Count)
+            {
+                reason = $"Mesh {meshIndex}: submesh range exceeds list.";
+                return false;
+            }
+
+            for (var subMeshIndex = subMeshStart; subMeshIndex < subMeshEnd; subMeshIndex++)
+            {
+                var subMesh = subMeshes[subMeshIndex];
+                var subStart = (int)subMesh.IndexOffset;
+                var subEnd = subStart + (int)subMesh.IndexCount;
+                if (subStart < meshStart || subEnd > meshEnd)
+                {
+                    reason = $"Mesh {meshIndex}: submesh {subMeshIndex} index range out of mesh bounds.";
+                    return false;
+                }
+            }
+        }
+
+        logger.LogDebug("Model validation passed for {Path}", sourcePath);
+        return true;
+    }
+
+    private static bool TryAccumulateBounds(
+        VertexFormat format,
+        MeshStruct mesh,
+        byte[][] vertexStreams,
+        ref Vector3d min,
+        ref Vector3d max,
+        ref double maxDistanceSq)
+    {
+        if (mesh.VertexCount == 0)
+        {
+            return false;
+        }
+
+        var element = format.PositionElement;
+        var stream = element.Stream;
+        var stride = mesh.VertexBufferStride(stream);
+        if (stride == 0)
+        {
+            return false;
+        }
+
+        var type = (MdlFile.VertexType)element.Type;
+        if (type is not MdlFile.VertexType.Single3 and not MdlFile.VertexType.Single4)
+        {
+            return false;
+        }
+        var elementSize = GetElementSize(type);
+        if (element.Offset + elementSize > stride)
+        {
+            return false;
+        }
+
+        var streamData = vertexStreams[stream];
+        var requiredLength = stride * mesh.VertexCount;
+        if (streamData.Length < requiredLength)
+        {
+            return false;
+        }
+
+        for (var vertexIndex = 0; vertexIndex < mesh.VertexCount; vertexIndex++)
+        {
+            var baseOffset = vertexIndex * stride + element.Offset;
+            var pos = ReadPosition(type, streamData.AsSpan(baseOffset, elementSize));
+
+            min = new Vector3d(
+                Math.Min(min.x, pos.x),
+                Math.Min(min.y, pos.y),
+                Math.Min(min.z, pos.z));
+
+            max = new Vector3d(
+                Math.Max(max.x, pos.x),
+                Math.Max(max.y, pos.y),
+                Math.Max(max.z, pos.z));
+
+            var distSq = pos.x * pos.x + pos.y * pos.y + pos.z * pos.z;
+            if (distSq > maxDistanceSq)
+            {
+                maxDistanceSq = distSq;
+            }
+        }
+
+        return true;
+    }
+
+    private static Vector3d ReadPosition(MdlFile.VertexType type, ReadOnlySpan<byte> data)
+    {
+        return type switch
+        {
+            MdlFile.VertexType.Single3 => new Vector3d(ReadSingle(data, 0), ReadSingle(data, 4), ReadSingle(data, 8)),
+            MdlFile.VertexType.Single4 => new Vector3d(ReadSingle(data, 0), ReadSingle(data, 4), ReadSingle(data, 8)),
+            _ => throw new InvalidOperationException($"Unsupported position type {type}"),
+        };
+    }
+
+    private static float ReadSingle(ReadOnlySpan<byte> data, int offset)
+        => BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset, 4)));
+
+    private static void ExpandBoundingBox(ref MdlStructs.BoundingBoxStruct box, Vector3d min, Vector3d max)
+    {
+        box.Min[0] = MathF.Min(box.Min[0], (float)min.x);
+        box.Min[1] = MathF.Min(box.Min[1], (float)min.y);
+        box.Min[2] = MathF.Min(box.Min[2], (float)min.z);
+        box.Max[0] = MathF.Max(box.Max[0], (float)max.x);
+        box.Max[1] = MathF.Max(box.Max[1], (float)max.y);
+        box.Max[2] = MathF.Max(box.Max[2], (float)max.z);
     }
 
     private static int[] ReadIndices(MdlFile mdl, int lodIndex, MeshStruct mesh)

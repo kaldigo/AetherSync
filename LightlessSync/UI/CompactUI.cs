@@ -46,6 +46,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly DrawEntityFactory _drawEntityFactory;
     private readonly FileUploadManager _fileTransferManager;
+    private readonly BlacklistService _blacklistService;
     private readonly IpcManager _ipcManager;
     private readonly LightFinderService _broadcastService;
     private readonly LightlessConfigService _configService;
@@ -98,6 +99,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     public CompactUi(
         ILogger<CompactUi> logger,
         UiSharedService uiShared,
+        BlacklistService blacklistService,
         LightlessConfigService configService,
         ApiController apiController,
         PairUiService pairUiService,
@@ -136,7 +138,8 @@ public class CompactUi : WindowMediatorSubscriberBase
         _broadcastService = broadcastService;
         _pairLedger = pairLedger;
         _dalamudUtilService = dalamudUtilService;
-        _tabMenu = new TopTabMenu(Mediator, _apiController, _uiSharedService, pairRequestService, dalamudUtilService, lightlessNotificationService, broadcastService, lightFinderScannerService);
+        _blacklistService = blacklistService;
+        _tabMenu = new TopTabMenu(Mediator, _apiController, _uiSharedService, pairRequestService, dalamudUtilService, lightlessNotificationService, broadcastService, lightFinderScannerService, blacklistService);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
         WindowBuilder.For(this)
@@ -173,6 +176,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             _currentDownloads[msg.DownloadId] = new Dictionary<string, FileDownloadStatus>(msg.DownloadStatus, StringComparer.Ordinal);
         });
         Mediator.Subscribe<DownloadFinishedMessage>(this, (msg) => _currentDownloads.TryRemove(msg.DownloadId, out _));
+        Mediator.Subscribe<DownloadClearedMessage>(this, _ => _currentDownloads.Clear());
         Mediator.Subscribe<RefreshUiMessage>(this, (msg) => _drawFolders = [.. DrawFolders]);
 
         _characterAnalyzer = characterAnalyzer;
@@ -194,6 +198,8 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        PruneInvalidDownloads();
+
         var drawList = ImGui.GetWindowDrawList();
         var windowPos = ImGui.GetWindowPos();
         var windowSize = ImGui.GetWindowSize();
@@ -271,7 +277,8 @@ public class CompactUi : WindowMediatorSubscriberBase
             bool drewFooter;
             using (ImRaii.PushId("optimization-summary"))
             {
-                drewFooter = _optimizationSummaryCard.Draw(_currentDownloads.Count);
+                var downloadSummary = GetDownloadSummary();
+                drewFooter = _optimizationSummaryCard.Draw(_currentDownloads.Count, downloadSummary);
             }
             _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
             _hasFooterPartHeight = true;
@@ -331,6 +338,25 @@ public class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
+    private void PruneInvalidDownloads()
+    {
+        if (_currentDownloads.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var entry in _currentDownloads)
+        {
+            var handler = entry.Key;
+            if (handler.Address != IntPtr.Zero && handler.GetGameObject() != null)
+            {
+                continue;
+            }
+
+            _currentDownloads.TryRemove(handler, out _);
+        }
+    }
+
     #endregion
 
     #region Content Drawing
@@ -352,9 +378,151 @@ public class CompactUi : WindowMediatorSubscriberBase
         ImGui.EndChild();
     }
 
+    private OptimizationSummaryCard.DownloadSummary GetDownloadSummary()
+    {
+        long totalBytes = 0;
+        long transferredBytes = 0;
+        int totalFiles = 0;
+        int transferredFiles = 0;
+
+        foreach (var kvp in _currentDownloads)
+        {
+            if (kvp.Value is not { Count: > 0 } statuses)
+            {
+                continue;
+            }
+
+            foreach (var status in statuses.Values)
+            {
+                totalBytes += status.TotalBytes;
+                transferredBytes += status.TransferredBytes;
+                totalFiles += status.TotalFiles;
+                transferredFiles += status.TransferredFiles;
+            }
+        }
+
+        return new OptimizationSummaryCard.DownloadSummary(totalFiles, transferredFiles, transferredBytes, totalBytes);
+    }
+
     #endregion
 
     #region Header Drawing
+
+
+    private void DrawTextTooltip(string stableId, bool hoveredThisFrame, string text)
+    {
+        _uiSharedService.AttachLightlessTextTooltip(stableId, hoveredThisFrame, text);
+    }
+
+    private static void DrawCopyHintLine(string text = "Click to copy UID")
+    {
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.85f))
+            ImGui.TextUnformatted(text);
+    }
+
+    private void DrawSelfPerfTooltip(string stableId, bool showCopyHint, bool hoveredThisFrame)
+    {
+        if (!_uiSharedService.LightlessTooltipReady(stableId, hoveredThisFrame))
+            return;
+
+        var analysisSummary = _characterAnalyzer.LatestSummary;
+        if (_apiController.ServerState is not ServerState.Connected || !analysisSummary.HasData)
+        {
+            _uiSharedService.DrawLightlessTooltip(() =>
+            {
+                if (showCopyHint) DrawCopyHintLine();
+            });
+            return;
+        }
+
+        var obj = analysisSummary.Objects.Values.FirstOrDefault(s => s.HasEntries);
+        if (!obj.HasEntries)
+        {
+            _uiSharedService.DrawLightlessTooltip(() =>
+            {
+                if (showCopyHint) DrawCopyHintLine();
+            });
+            return;
+        }
+
+        long vramBytes = obj.TexOriginalBytes;
+        long tris = obj.TotalTriangles;
+
+        long vramLimit = _playerPerformanceConfig.Current.VRAMSizeWarningThresholdMiB * 1024L * 1024L;
+        long trisLimit = _playerPerformanceConfig.Current.TrisWarningThresholdThousands * 1000L;
+
+        float vramRatio = vramLimit > 0 ? (float)vramBytes / vramLimit : 0f;
+        float trisRatio = trisLimit > 0 ? (float)tris / trisLimit : 0f;
+
+        static Vector4 PickColor(float ratio)
+            => ratio >= 1f ? UIColors.Get("DimRed")
+             : ratio >= 0.85f ? UIColors.Get("LightlessYellow")
+             : UIColors.Get("LightlessGreen");
+
+        var vramColor = PickColor(vramRatio);
+        var trisColor = PickColor(trisRatio);
+
+        float scale = ImGuiHelpers.GlobalScale;
+        var accent = UIColors.Get("LightlessPurple");
+
+        _uiSharedService.DrawLightlessTooltip(() =>
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
+            ImGui.TextUnformatted("Your own player load");
+            ImGui.PopStyleColor();
+
+            UiSharedService.ColoredSeparator(accent, 2f);
+            ImGuiHelpers.ScaledDummy(0.2f);
+
+            if (ImGui.BeginTable("##self-perf", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX))
+            {
+                const string vramLabel = "VRAM usage";
+                const string trisLabel = "Triangles";
+
+                float keyWidth = MathF.Max(
+                    ImGui.CalcTextSize(vramLabel).X,
+                    ImGui.CalcTextSize(trisLabel).X
+                ) + (16f * scale);
+
+                ImGui.TableSetupColumn("k", ImGuiTableColumnFlags.WidthFixed, keyWidth);
+                ImGui.TableSetupColumn("v", ImGuiTableColumnFlags.WidthStretch);
+
+                ImGui.TableNextRow();
+                ImGui.TableSetColumnIndex(0);
+                ImGui.TextUnformatted(vramLabel);
+                ImGui.TableSetColumnIndex(1);
+                ImGui.TextColored(vramColor, UiSharedService.ByteToString(vramBytes));
+                ImGui.PushStyleColor(ImGuiCol.PlotHistogram, vramColor);
+                ImGui.ProgressBar(Math.Clamp(vramRatio, 0f, 1f), new Vector2(-1, 6f * scale), string.Empty);
+                ImGui.PopStyleColor();
+                using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.75f))
+                    ImGui.TextUnformatted($"Limit: {UiSharedService.ByteToString(vramLimit)}");
+
+                ImGuiHelpers.ScaledDummy(0.2f);
+
+                ImGui.TableNextRow();
+                ImGui.TableSetColumnIndex(0);
+                ImGui.TextUnformatted(trisLabel);
+                ImGui.TableSetColumnIndex(1);
+                ImGui.TextColored(trisColor, tris.ToString("N0", CultureInfo.InvariantCulture));
+                ImGui.PushStyleColor(ImGuiCol.PlotHistogram, trisColor);
+                ImGui.ProgressBar(Math.Clamp(trisRatio, 0f, 1f), new Vector2(-1, 6f * scale), string.Empty);
+                ImGui.PopStyleColor();
+                using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.75f))
+                    ImGui.TextUnformatted($"Limit: {trisLimit.ToString("N0", CultureInfo.InvariantCulture)}");
+
+                ImGui.EndTable();
+            }
+
+            UiSharedService.ColoredSeparator(accent, 2f);
+
+            if (showCopyHint)
+            {
+                ImGuiHelpers.ScaledDummy(0.2f);
+                DrawCopyHintLine();
+            }
+        });
+    }
 
     private void DrawUIDHeader()
     {
@@ -420,7 +588,6 @@ public class CompactUi : WindowMediatorSubscriberBase
         headerItemClicked = ImGui.IsItemClicked();
         
         // Track position for icons next to UID text
-        // Use uidTextSize.Y (actual font height) for vertical centering, not hitbox height
         float nextIconX = uidTextRectMin.X + uidTextRect.X + 10f;
         float iconYOffset = (uidTextSize.Y - iconSize.Y) * 0.5f;
         float textVerticalOffset = (uidTextRect.Y - uidTextSize.Y) * 0.5f;
@@ -429,82 +596,88 @@ public class CompactUi : WindowMediatorSubscriberBase
         if (_configService.Current.BroadcastEnabled && _apiController.IsConnected)
         {
             ImGui.SetCursorScreenPos(new Vector2(nextIconX, uidTextRectMin.Y + textVerticalOffset));
-            
-            ImGui.InvisibleButton("BroadcastIcon", buttonSize);
+            ImGui.InvisibleButton("lightfinder_icon_header", buttonSize);
+
+            var rectMin = ImGui.GetItemRectMin();
+            var rectMax = ImGui.GetItemRectMax();
+
+            var hovered = ImGui.IsItemHovered();
+            var clicked = ImGui.IsItemClicked();
+
             var iconPos = ImGui.GetItemRectMin() + new Vector2(0f, iconYOffset);
             using (_uiSharedService.IconFont.Push())
                 ImGui.GetWindowDrawList().AddText(iconPos, ImGui.GetColorU32(UIColors.Get("LightlessGreen")), FontAwesomeIcon.Wifi.ToIconString());
-            
-            nextIconX = ImGui.GetItemRectMax().X + 6f;
 
+            nextIconX = rectMax.X + 6f;
 
-            if (ImGui.IsItemHovered())
+            _uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered);
+
+            if (hovered)
             {
                 var padding = new Vector2(10f * ImGuiHelpers.GlobalScale);
-                Selune.RegisterHighlight(
-                    ImGui.GetItemRectMin() - padding,
-                    ImGui.GetItemRectMax() + padding,
-                    SeluneHighlightMode.Point,
-                    exactSize: true,
-                    clipToElement: true,
-                    clipPadding: padding,
+                Selune.RegisterHighlight(rectMin - padding, rectMax + padding, SeluneHighlightMode.Point,
+                    exactSize: true, clipToElement: true, clipPadding: padding,
                     highlightColorOverride: UIColors.Get("LightlessGreen"),
                     highlightAlphaOverride: 0.2f);
 
-                ImGui.BeginTooltip();
-                ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
-
-                ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
-                ImGui.Text("Lightfinder");
-                ImGui.PopStyleColor();
-
-                ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
-                ImGui.TextWrapped("Use Lightfinder when you're okay with being visible to other users and understand that you are responsible for your own experience.");
-                ImGui.PopStyleColor();
-
-                ImGuiHelpers.ScaledDummy(0.2f);
-                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-
-                if (_configService.Current.BroadcastEnabled)
+                if (_uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered))
                 {
-                    ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessGreen"));
-                    ImGui.Text("The Lightfinder calls, and somewhere, a soul may answer."); // cringe..
-                    ImGui.PopStyleColor();
+                    _uiSharedService.DrawLightlessTooltip(() =>
+                    {
+                        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
 
-                    var ttl = _broadcastService.RemainingTtl;
-                    if (ttl is { } remaining && remaining > TimeSpan.Zero)
-                    {
-                        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
-                        ImGui.Text($"Still shining, for {remaining:hh\\:mm\\:ss}");
+                        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
+                        ImGui.Text("Lightfinder");
                         ImGui.PopStyleColor();
-                    }
-                    else
-                    {
+
                         ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
-                        ImGui.Text("The Lightfinder's light wanes, but not in vain."); // cringe..
+                        ImGui.TextWrapped("Use Lightfinder when you're okay with being visible to other users and understand that you are responsible for your own experience.");
                         ImGui.PopStyleColor();
-                    }
-                }
-                else
-                {
-                    ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
-                    ImGui.Text("The Lightfinder rests, waiting to shine again."); // cringe..
-                    ImGui.PopStyleColor();
-                }
 
-                var cooldown = _broadcastService.RemainingCooldown;
-                if (cooldown is { } cd)
-                {
-                    ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
-                    ImGui.Text($"The Lightfinder gathers its strength... ({Math.Ceiling(cd.TotalSeconds)}s)");
-                    ImGui.PopStyleColor();
-                }
+                        ImGuiHelpers.ScaledDummy(0.2f);
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
-                ImGui.PopTextWrapPos();
-                ImGui.EndTooltip();
+                        if (_configService.Current.BroadcastEnabled)
+                        {
+                            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessGreen"));
+                            ImGui.Text("The Lightfinder calls, and somewhere, a soul may answer."); // cringe..
+                            ImGui.PopStyleColor();
+
+                            var ttl = _broadcastService.RemainingTtl;
+                            if (ttl is { } remaining && remaining > TimeSpan.Zero)
+                            {
+                                ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+                                ImGui.Text($"Still shining, for {remaining:hh\\:mm\\:ss}");
+                                ImGui.PopStyleColor();
+                            }
+                            else
+                            {
+                                ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
+                                ImGui.Text("The Lightfinder's light wanes, but not in vain."); // cringe..
+                                ImGui.PopStyleColor();
+                            }
+                        }
+                        else
+                        {
+                            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
+                            ImGui.Text("The Lightfinder rests, waiting to shine again."); // cringe..
+                            ImGui.PopStyleColor();
+                        }
+
+                        var cooldown = _broadcastService.RemainingCooldown;
+                        if (cooldown is { } cd)
+                        {
+                            ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("DimRed"));
+                            ImGui.Text($"The Lightfinder gathers its strength... ({Math.Ceiling(cd.TotalSeconds)}s)");
+                            ImGui.PopStyleColor();
+                        }
+
+                        ImGui.PopTextWrapPos();
+                    });
+                }
             }
 
-            if (ImGui.IsItemClicked())
+            if (clicked)
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
         }
         
@@ -529,21 +702,24 @@ public class CompactUi : WindowMediatorSubscriberBase
                     using (_uiSharedService.IconFont.Push())
                         ImGui.GetWindowDrawList().AddText(warningIconPos, ImGui.GetColorU32(UIColors.Get("LightlessYellow")), FontAwesomeIcon.ExclamationTriangle.ToIconString());
 
-                    if (ImGui.IsItemHovered())
+
+                    string warningMessage = "";
+                    if (isOverTriHold)
                     {
-                        string warningMessage = "";
-                        if (isOverTriHold)
-                        {
-                            warningMessage += $"You exceed your own triangles threshold by " +
-                                $"{actualTriCount - _playerPerformanceConfig.Current.TrisWarningThresholdThousands * 1000} triangles.";
-                            warningMessage += Environment.NewLine;
-                        }
-                        if (isOverVRAMUsage)
-                        {
-                            warningMessage += $"You exceed your own VRAM threshold by " +
-                                    $"{UiSharedService.ByteToString(actualVramUsage - (_playerPerformanceConfig.Current.VRAMSizeWarningThresholdMiB * 1024 * 1024))}.";
-                        }
-                        UiSharedService.AttachToolTip(warningMessage);
+                        warningMessage += $"You exceed your own triangles threshold by " +
+                            $"{actualTriCount - _playerPerformanceConfig.Current.TrisWarningThresholdThousands * 1000} triangles.";
+                        warningMessage += Environment.NewLine;
+                    }
+                    if (isOverVRAMUsage)
+                    {
+                        warningMessage += $"You exceed your own VRAM threshold by " +
+                                $"{UiSharedService.ByteToString(actualVramUsage - (_playerPerformanceConfig.Current.VRAMSizeWarningThresholdMiB * 1024 * 1024))}.";
+                    }
+
+                    var isHovered = ImGui.IsItemHovered();
+                    if (isHovered)
+                    {
+                        DrawTextTooltip("warning-tris-vram", isHovered, warningMessage);
                     }
                     
                     if (ImGui.IsItemClicked())
@@ -553,7 +729,6 @@ public class CompactUi : WindowMediatorSubscriberBase
                 }
             }
         }
-
 
         if (uidTextHovered)
         {
@@ -567,9 +742,9 @@ public class CompactUi : WindowMediatorSubscriberBase
                 clipPadding: padding,
                 highlightColorOverride: vanityGlowColor,
                 highlightAlphaOverride: 0.05f);
-            
-            ImGui.SetTooltip("Click to copy");
-        }
+
+            DrawSelfPerfTooltip("self-alias-perf", showCopyHint: true, hoveredThisFrame: uidTextHovered);
+        }   
 
         if (headerItemClicked)
         {
@@ -624,7 +799,16 @@ public class CompactUi : WindowMediatorSubscriberBase
                 }
 
                 bool uidFooterClicked = ImGui.IsItemClicked();
-                UiSharedService.AttachToolTip("Click to copy");
+                bool uidFooterHovered = ImGui.IsItemHovered();
+
+                if (_uiSharedService.LightlessTooltipReady("self-footer-uid", uidFooterHovered, 0.15f))
+                {
+                    _uiSharedService.DrawLightlessTooltip(() =>
+                    {
+                        DrawCopyHintLine();
+                    });
+                }
+
                 if (uidFooterClicked)
                 {
                     ImGui.SetClipboardText(_apiController.UID);
@@ -703,7 +887,11 @@ public class CompactUi : WindowMediatorSubscriberBase
                     roundingOverride: ImGui.GetStyle().FrameRounding);
             }
 
-            UiSharedService.AttachToolTip(isConnectingOrConnected ? "Disconnect from " + _serverManager.CurrentServer.ServerName : "Connect to " + _serverManager.CurrentServer.ServerName);
+            var hovered = ImGui.IsItemHovered();
+            if (hovered) {
+                var textTooltip = isConnectingOrConnected ? "Click to disconnect from " + _serverManager.CurrentServer.ServerName : "Click to connect " + _serverManager.CurrentServer.ServerName;
+                DrawTextTooltip("lightless_connected_tooltip", hovered, textTooltip);
+            }
         }
     }
 
@@ -869,7 +1057,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         return !string.IsNullOrEmpty(entry.Note) ? entry.Note : entry.AliasOrUid;
     }
 
-    private bool FilterOnlineOrPausedSelf(PairUiEntry entry) => entry.IsOnline || (!entry.IsOnline && !_configService.Current.ShowOfflineUsersSeparately) || entry.SelfPermissions.IsPaused();
+    private bool FilterOnlineOrPausedSelf(PairUiEntry entry) => entry.IsOnline || (!entry.IsOnline && !_configService.Current.ShowOfflineUsersSeparately) || entry.IsPaused;
 
     private bool FilterVisibleUsers(PairUiEntry entry) => entry.IsVisible && entry.IsOnline && (_configService.Current.ShowSyncshellUsersInVisible || entry.IsDirectlyPaired);
 
@@ -884,10 +1072,10 @@ public class CompactUi : WindowMediatorSubscriberBase
         var groups = entry.DisplayEntry.Groups;
         var includeDirect = _configService.Current.ShowSyncshellOfflineUsersSeparately ? entry.IsDirectlyPaired : true;
         var includeGroup = !entry.IsOneSided || groups.Count != 0;
-        return includeDirect && includeGroup && !entry.IsOnline && !entry.SelfPermissions.IsPaused();
+        return includeDirect && includeGroup && !entry.IsOnline && !entry.IsPaused;
     }
 
-    private static bool FilterOfflineSyncshellUsers(PairUiEntry entry) => !entry.IsDirectlyPaired && !entry.IsOnline && !entry.SelfPermissions.IsPaused();
+    private static bool FilterOfflineSyncshellUsers(PairUiEntry entry) => !entry.IsDirectlyPaired && !entry.IsOnline && !entry.IsPaused;
 
     private ImmutableList<PairUiEntry> SortEntries(IEnumerable<PairUiEntry> entries)
     {

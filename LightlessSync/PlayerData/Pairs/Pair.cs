@@ -21,7 +21,9 @@ public class Pair
     private readonly ILogger<Pair> _logger;
     private readonly LightlessMediator _mediator;
     private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly PairPauseService _pauseService;
     private readonly Lazy<ApiController> _apiController;
+    private UserFullPairDto _userPair;
 
     private const int _lightlessPrefixColor = 708;
 
@@ -31,13 +33,15 @@ public class Pair
         PairLedger pairLedger,
         LightlessMediator mediator,
         ServerConfigurationManager serverConfigurationManager,
+        PairPauseService pauseService,
         Lazy<ApiController> apiController)
     {
         _logger = logger;
-        UserPair = userPair;
+        _userPair = userPair;
         _pairLedger = pairLedger;
         _mediator = mediator;
         _serverConfigurationManager = serverConfigurationManager;
+        _pauseService = pauseService;
         _apiController = apiController;
     }
 
@@ -63,10 +67,11 @@ public class Pair
     public bool IsOnline => TryGetConnection()?.IsOnline ?? false;
 
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
-    public bool IsPaused => UserPair.OwnPermissions.IsPaused();
+    public bool IsPaused => _pauseService.IsEffectivelyPaused(UniqueIdent);
     public bool IsVisible => _pairLedger.IsPairVisible(PairIdent);
     public CharacterData? LastReceivedCharacterData => TryGetHandler()?.LastReceivedCharacterData;
-    public string? PlayerName => TryGetHandler()?.PlayerName ?? UserPair.User.AliasOrUID;
+    public string? PlayerName => TryGetHandler()?.PlayerName ?? _userPair.User.AliasOrUID;
+    public nint PlayerCharacter => TryGetHandler()?.PlayerCharacter ?? nint.Zero;
     public long LastAppliedDataBytes => TryGetHandler()?.LastAppliedDataBytes ?? -1;
     public long LastAppliedDataTris => TryGetHandler()?.LastAppliedDataTris ?? -1;
     public long LastAppliedApproximateEffectiveTris => TryGetHandler()?.LastAppliedApproximateEffectiveTris ?? -1;
@@ -76,9 +81,45 @@ public class Pair
     public uint PlayerCharacterId => TryGetHandler()?.PlayerCharacterId ?? uint.MaxValue;
     public PairUniqueIdentifier UniqueIdent => new(UserData.UID);
 
-    public UserData UserData => UserPair.User;
+    public UserData UserData => _userPair.User;
 
-    public UserFullPairDto UserPair { get; set; }
+    public UserFullPairDto UserPair
+    {
+        get
+        {
+            SyncUserPairFromConnection();
+            return _userPair;
+        }
+        set => _userPair = value;
+    }
+
+    private void SyncUserPairFromConnection()
+    {
+        var connection = TryGetConnection();
+        if (connection is null)
+        {
+            return;
+        }
+
+        var ownPermissions = connection.SelfToOtherPermissions;
+        var otherPermissions = connection.OtherToSelfPermissions;
+        var status = connection.IndividualPairStatus ?? IndividualPairStatus.None;
+
+        if (_userPair.OwnPermissions != ownPermissions)
+        {
+            _userPair.OwnPermissions = ownPermissions;
+        }
+
+        if (_userPair.OtherPermissions != otherPermissions)
+        {
+            _userPair.OtherPermissions = otherPermissions;
+        }
+
+        if (_userPair.IndividualPairStatus != status)
+        {
+            _userPair.IndividualPairStatus = status;
+        }
+    }
 
     public void AddContextMenu(IMenuOpenedArgs args)
     {
@@ -225,6 +266,8 @@ public class Pair
             handler.LastDataReceivedAt,
             handler.LastApplyAttemptAt,
             handler.LastSuccessfulApplyAt,
+            handler.LastDownloadCancelReason,
+            handler.LastDownloadCancelAt,
             handler.LastFailureReason,
             handler.LastBlockingConditions,
             handler.IsApplying,
@@ -235,6 +278,7 @@ public class Pair
             handler.ModApplyDeferred,
             handler.MissingCriticalMods,
             handler.MissingNonCriticalMods,
-            handler.MissingForbiddenMods);
+            handler.MissingForbiddenMods,
+            handler.GetVisibilityDebugInfo());
     }
 }

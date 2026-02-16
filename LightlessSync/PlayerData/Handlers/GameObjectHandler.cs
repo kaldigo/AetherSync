@@ -4,7 +4,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static FFXIVClientStructs.FFXIV.Client.Game.Character.DrawDataContainer;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
@@ -17,9 +17,11 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private readonly Func<IntPtr> _getAddress;
     private readonly bool _isOwnedObject;
     private readonly PerformanceCollectorService _performanceCollector;
-    private readonly object _frameworkUpdateGate = new();
+    private readonly Lock _frameworkUpdateGate = new();
     private bool _frameworkUpdateSubscribed;
     private byte _classJob = 0;
+    private int _generation;
+    private uint _lastEntityId = uint.MaxValue;
     private Task? _delayedZoningTask;
     private bool _haltProcessing = false;
     private CancellationTokenSource _zoningCts = new();
@@ -99,12 +101,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public IntPtr Address { get; private set; }
     public DrawCondition CurrentDrawCondition { get; set; } = DrawCondition.None;
-    public byte Gender { get; private set; }
+    public byte Gender { get; }
     public string Name { get; private set; }
     public uint EntityId { get; private set; } = uint.MaxValue;
     public ObjectKind ObjectKind { get; }
-    public byte RaceId { get; private set; }
-    public byte TribeId { get; private set; }
+    public byte RaceId { get; }
+    public byte TribeId { get; }
     private byte[] CustomizeData { get; set; } = new byte[26];
     private IntPtr DrawObjectAddress { get; set; }
     private byte[] EquipSlotData { get; set; } = new byte[40];
@@ -176,106 +178,136 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     {
         var prevAddr = Address;
         var prevDrawObj = DrawObjectAddress;
-        string? nameString = null;
+
+        static bool CompareAndUpdateWeapon(in Weapon weapon, ushort[] buf3)
+        {
+            bool changed = false;
+
+            if (buf3[0] != weapon.ModelSetId) { buf3[0] = weapon.ModelSetId; changed = true; }
+            if (buf3[1] != weapon.Variant) { buf3[1] = weapon.Variant; changed = true; }
+            if (buf3[2] != weapon.SecondaryId) { buf3[2] = weapon.SecondaryId; changed = true; }
+
+            return changed;
+        }
 
         var nextAddr = _getAddress();
 
-        if (nextAddr != IntPtr.Zero && !PtrGuard.LooksLikePtr(nextAddr))
+        string? nameFromSnapshot = null;
+        nint nextDrawObj = 0;
+        uint nextEntityId;
+
+        if (PtrGuard.TryRead(nextAddr, _dalamudUtil.IsWine, out FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject goSnap))
         {
-            nextAddr = IntPtr.Zero;
-        }
+            nextDrawObj = (nint)goSnap.DrawObject;
+            if (!PtrGuard.LooksLikePtr(nextDrawObj, _dalamudUtil.IsWine))
+                nextDrawObj = 0;
 
-        if (nextAddr != IntPtr.Zero &&
-            !PtrGuard.IsReadable(nextAddr, (nuint)sizeof(FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject)))
-        {
-            nextAddr = IntPtr.Zero;
-        }
+            nextEntityId = goSnap.EntityId;
 
-        Address = nextAddr;
-
-        if (Address != IntPtr.Zero)
-        {
-            var gameObject = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)Address;
-
-            var draw = (nint)gameObject->DrawObject;
-
-            if (!PtrGuard.LooksLikePtr(draw) || !PtrGuard.IsReadable(draw, (nuint)sizeof(DrawObject)))
-                draw = 0;
-
-            DrawObjectAddress = draw;
-            EntityId = gameObject->EntityId;
-
-            if (PtrGuard.IsReadable(Address, (nuint)sizeof(Character)))
+            fixed (byte* pName = goSnap.Name)
             {
-                var chara = (Character*)Address;
-                nameString = chara->GameObject.NameString;
-
-                if (!string.IsNullOrEmpty(nameString) && !string.Equals(nameString, Name, StringComparison.Ordinal))
-                    Name = nameString;
+                nameFromSnapshot = PtrGuard.Utf8Z(new ReadOnlySpan<byte>(pName, 64));
             }
         }
         else
         {
-            DrawObjectAddress = IntPtr.Zero;
-            EntityId = uint.MaxValue;
+            nextAddr = 0;
+            nextDrawObj = 0;
+            nextEntityId = uint.MaxValue;
         }
 
-        CurrentDrawCondition = (Address != IntPtr.Zero && DrawObjectAddress != IntPtr.Zero)
-            ? IsBeingDrawnUnsafe()
-            : DrawCondition.DrawObjectZero;
+        Address = nextAddr;
+        DrawObjectAddress = nextDrawObj;
+        EntityId = nextEntityId;
+
+        bool nameChange = false;
+        if (!string.IsNullOrEmpty(nameFromSnapshot) &&
+            !string.Equals(nameFromSnapshot, Name, StringComparison.Ordinal))
+        {
+            Name = nameFromSnapshot;
+            nameChange = true;
+        }
+
+        if (Address == 0)
+        {
+            CurrentDrawCondition = DrawCondition.ObjectZero;
+        }
+        else if (DrawObjectAddress == 0)
+        {
+            CurrentDrawCondition = DrawCondition.DrawObjectZero;
+        }
+        else
+        {
+            var renderFlags = goSnap.RenderFlags;
+            if (renderFlags != VisibilityFlags.None)
+            {
+                CurrentDrawCondition = DrawCondition.RenderFlags;
+            }
+            else if (ObjectKind == ObjectKind.Player && PtrGuard.TryRead(DrawObjectAddress, _dalamudUtil.IsWine, out CharacterBase cbSnap))
+            {
+                if (cbSnap.HasModelInSlotLoaded != 0)
+                    CurrentDrawCondition = DrawCondition.ModelInSlotLoaded;
+                else if (cbSnap.HasModelFilesInSlotLoaded != 0)
+                    CurrentDrawCondition = DrawCondition.ModelFilesInSlotLoaded;
+                else
+                    CurrentDrawCondition = DrawCondition.None;
+            }
+            else
+            {
+                CurrentDrawCondition = DrawCondition.None;
+            }
+        }
 
         if (_haltProcessing || !allowPublish) return;
 
-        bool drawObjDiff = DrawObjectAddress != prevDrawObj;
         bool addrDiff = Address != prevAddr;
 
-        if (Address != IntPtr.Zero && DrawObjectAddress != IntPtr.Zero
-            && PtrGuard.IsReadable(Address, (nuint)sizeof(Character))
-            && PtrGuard.IsReadable(DrawObjectAddress, (nuint)sizeof(DrawObject)))
+        bool entityIdDiff = EntityId != _lastEntityId;
+        if (addrDiff || entityIdDiff)
         {
-            var chara = (Character*)Address;
-            var drawObj = (DrawObject*)DrawObjectAddress;
+            _lastEntityId = EntityId;
 
-            var objType = drawObj->Object.GetObjectType();
-            var isHuman = objType == ObjectType.CharacterBase
-                          && ((CharacterBase*)drawObj)->GetModelType() == CharacterBase.ModelType.Human;
+            Array.Clear(EquipSlotData);
+            Array.Clear(CustomizeData);
+            Array.Clear(MainHandData);
+            Array.Clear(OffHandData);
+            _classJob = 0;
 
-            nameString ??= chara->GameObject.NameString;
-            var nameChange = !string.Equals(nameString, Name, StringComparison.Ordinal);
-            if (nameChange) Name = nameString;
+            Interlocked.Increment(ref _generation);
 
+            if (_isOwnedObject)
+                Mediator.Publish(new ClearCacheForObjectMessage(this));
+        }
+
+        bool drawObjDiff = DrawObjectAddress != prevDrawObj;
+
+        if (Address != 0 && PtrGuard.TryRead(Address, _dalamudUtil.IsWine, out Character charaSnap))
+        {
             bool equipDiff = false;
+            bool customizeDiff = false;
 
-            if (isHuman)
+            var classJob = charaSnap.CharacterData.ClassJob;
+            if (classJob != _classJob)
             {
-                if (PtrGuard.IsReadable(DrawObjectAddress, (nuint)sizeof(Human)))
-                {
-                    var classJob = chara->CharacterData.ClassJob;
-                    if (classJob != _classJob)
-                    {
-                        Logger.LogTrace("[{this}] classjob changed from {old} to {new}", this, _classJob, classJob);
-                        _classJob = classJob;
-                        Mediator.Publish(new ClassJobChangedMessage(this));
-                    }
-
-                    equipDiff = CompareAndUpdateEquipByteData((byte*)&((Human*)drawObj)->Head);
-
-                    ref var mh = ref chara->DrawData.Weapon(WeaponSlot.MainHand);
-                    ref var oh = ref chara->DrawData.Weapon(WeaponSlot.OffHand);
-
-                    equipDiff |= CompareAndUpdateMainHand((Weapon*)mh.DrawObject);
-                    equipDiff |= CompareAndUpdateOffHand((Weapon*)oh.DrawObject);
-                }
-                else
-                {
-                    isHuman = false;
-                }
+                Logger.LogTrace("[{this}] classjob changed from {old} to {new}", this, _classJob, classJob);
+                _classJob = classJob;
+                Mediator.Publish(new ClassJobChangedMessage(this));
             }
 
-            if (!isHuman)
-            {
-                equipDiff = CompareAndUpdateEquipByteData((byte*)Unsafe.AsPointer(ref chara->DrawData.EquipmentModelIds[0]));
-            }
+            var equipSpan = MemoryMarshal.AsBytes(
+                MemoryMarshal.CreateReadOnlySpan(
+                    ref charaSnap.DrawData.EquipmentModelIds[0], 10));
+
+            equipDiff = CompareAndUpdateEquipByteData(equipSpan);
+
+            ref var mh = ref charaSnap.DrawData.Weapon(WeaponSlot.MainHand);
+            ref var oh = ref charaSnap.DrawData.Weapon(WeaponSlot.OffHand);
+
+            if (PtrGuard.TryRead((nint)mh.DrawObject, _dalamudUtil.IsWine, out Weapon mhWeapon))
+                equipDiff |= CompareAndUpdateWeapon(in mhWeapon, MainHandData);
+
+            if (PtrGuard.TryRead((nint)oh.DrawObject, _dalamudUtil.IsWine, out Weapon ohWeapon))
+                equipDiff |= CompareAndUpdateWeapon(in ohWeapon, OffHandData);
 
             if (equipDiff && !_isOwnedObject)
             {
@@ -283,31 +315,11 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 return;
             }
 
-            bool customizeDiff = false;
+            Span<byte> cust = stackalloc byte[26];
+            for (int i = 0; i < 26; i++)
+                cust[i] = charaSnap.DrawData.CustomizeData.Data[i];
 
-            if (isHuman && PtrGuard.IsReadable(DrawObjectAddress, (nuint)sizeof(Human)))
-            {
-                var human = (Human*)drawObj;
-
-                var gender = human->Customize.Sex;
-                var raceId = human->Customize.Race;
-                var tribeId = human->Customize.Tribe;
-
-                if (_isOwnedObject && ObjectKind == ObjectKind.Player
-                    && (gender != Gender || raceId != RaceId || tribeId != TribeId))
-                {
-                    Mediator.Publish(new CensusUpdateMessage(gender, raceId, tribeId));
-                    Gender = gender;
-                    RaceId = raceId;
-                    TribeId = tribeId;
-                }
-
-                customizeDiff = CompareAndUpdateCustomizeData(human->Customize.Data);
-            }
-            else
-            {
-                customizeDiff = CompareAndUpdateCustomizeData(chara->DrawData.CustomizeData.Data);
-            }
+            customizeDiff = CompareAndUpdateCustomizeData(cust);
 
             if ((addrDiff || drawObjDiff || equipDiff || customizeDiff || nameChange) && _isOwnedObject)
             {
@@ -319,19 +331,20 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         {
             CurrentDrawCondition = DrawCondition.DrawObjectZero;
             Logger.LogTrace("[{this}] Changed", this);
+
             if (_isOwnedObject && ObjectKind != ObjectKind.Player)
                 Mediator.Publish(new ClearCacheForObjectMessage(this));
         }
     }
 
-
-    private unsafe bool CompareAndUpdateCustomizeData(Span<byte> customizeData)
+    private bool CompareAndUpdateCustomizeData(ReadOnlySpan<byte> customizeData)
     {
         bool hasChanges = false;
+        int len = Math.Min(customizeData.Length, CustomizeData.Length);
 
-        for (int i = 0; i < customizeData.Length; i++)
+        for (int i = 0; i < len; i++)
         {
-            var data = customizeData[i];
+            byte data = customizeData[i];
             if (CustomizeData[i] != data)
             {
                 CustomizeData[i] = data;
@@ -342,53 +355,24 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return hasChanges;
     }
 
-    private unsafe bool CompareAndUpdateEquipByteData(byte* equipSlotData)
+    private bool CompareAndUpdateEquipByteData(ReadOnlySpan<byte> equipSlotData)
     {
         bool hasChanges = false;
-        for (int i = 0; i < EquipSlotData.Length; i++)
+        int len = Math.Min(equipSlotData.Length, EquipSlotData.Length);
+
+        for (int i = 0; i < len; i++)
         {
-            var data = equipSlotData[i];
+            byte data = equipSlotData[i];
             if (EquipSlotData[i] != data)
             {
                 EquipSlotData[i] = data;
                 hasChanges = true;
             }
         }
-
         return hasChanges;
     }
 
-    private unsafe bool CompareAndUpdateMainHand(Weapon* weapon)
-    {
-        var p = (nint)weapon;
-        if (!PtrGuard.LooksLikePtr(p) || !PtrGuard.IsReadable(p, (nuint)sizeof(Weapon)))
-            return false;
-
-        bool hasChanges = false;
-        hasChanges |= weapon->ModelSetId != MainHandData[0];
-        MainHandData[0] = weapon->ModelSetId;
-        hasChanges |= weapon->Variant != MainHandData[1];
-        MainHandData[1] = weapon->Variant;
-        hasChanges |= weapon->SecondaryId != MainHandData[2];
-        MainHandData[2] = weapon->SecondaryId;
-        return hasChanges;
-    }
-
-    private unsafe bool CompareAndUpdateOffHand(Weapon* weapon)
-    {
-        var p = (nint)weapon;
-        if (!PtrGuard.LooksLikePtr(p) || !PtrGuard.IsReadable(p, (nuint)sizeof(Weapon)))
-            return false;
-
-        bool hasChanges = false;
-        hasChanges |= weapon->ModelSetId != OffHandData[0];
-        OffHandData[0] = weapon->ModelSetId;
-        hasChanges |= weapon->Variant != OffHandData[1];
-        OffHandData[1] = weapon->Variant;
-        hasChanges |= weapon->SecondaryId != OffHandData[2];
-        OffHandData[2] = weapon->SecondaryId;
-        return hasChanges;
-    }
+    private bool IsCurrentGeneration(int gen) => gen == Volatile.Read(ref _generation);
 
     private void FrameworkUpdate()
     {

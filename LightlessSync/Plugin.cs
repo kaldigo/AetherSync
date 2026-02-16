@@ -41,7 +41,6 @@ using OtterTex;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ModelDecimation;
-using LightlessSync.UI.Models;
 
 namespace LightlessSync;
 
@@ -130,8 +129,10 @@ public sealed class Plugin : IDalamudPlugin
         services.AddSingleton<TextureCompressionService>();
         services.AddSingleton<TextureDownscaleService>();
         services.AddSingleton<ModelDecimationService>();
+        services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<GameObjectHandlerFactory>();
         services.AddSingleton<FileDownloadDeduplicator>();
+        services.AddSingleton<ShardHealthTracker>();
         services.AddSingleton<FileDownloadManagerFactory>();
         services.AddSingleton<PairProcessingLimiter>();
         services.AddSingleton<XivDataAnalyzer>();
@@ -160,6 +161,7 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<PairLedger>(),
             sp.GetRequiredService<LightlessMediator>(),
             new Lazy<ServerConfigurationManager>(() => sp.GetRequiredService<ServerConfigurationManager>()),
+            sp.GetRequiredService<PairPauseService>(),
             sp.GetRequiredService<Lazy<ApiController>>()));
 
         services.AddSingleton(sp => new TransientResourceManager(
@@ -210,14 +212,21 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<ILogger<EventAggregator>>(),
             sp.GetRequiredService<LightlessMediator>()));
 
+        services.AddSingleton(sp => new DrawObjectTrackingService(
+            sp.GetRequiredService<ILogger<DrawObjectTrackingService>>(),
+            framework,
+            gameInteropProvider,
+            sp.GetRequiredService<LightlessMediator>()));
+
         services.AddSingleton(sp => new ActorObjectService(
             sp.GetRequiredService<ILogger<ActorObjectService>>(),
             framework,
             gameInteropProvider,
-            objectTable,
             clientState,
             condition,
-            sp.GetRequiredService<LightlessMediator>()));
+            sp.GetRequiredService<LightlessMediator>(),
+            sp.GetRequiredService<PerformanceCollectorService>(),
+            sp.GetRequiredService<DrawObjectTrackingService>()));
 
         services.AddSingleton(sp => new DalamudUtilService(
             sp.GetRequiredService<ILogger<DalamudUtilService>>(),
@@ -231,6 +240,7 @@ public sealed class Plugin : IDalamudPlugin
             gameConfig,
             playerState,
             sp.GetRequiredService<ActorObjectService>(),
+            sp.GetRequiredService<DrawObjectTrackingService>(),
             sp.GetRequiredService<BlockedCharacterHandler>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
@@ -240,6 +250,7 @@ public sealed class Plugin : IDalamudPlugin
 
         // Pairing and Dtr integration
         services.AddSingleton<PairManager>();
+        services.AddSingleton<PairPauseService>();
         services.AddSingleton<PairStateCache>();
         services.AddSingleton<PairPerformanceMetricsCache>();
         services.AddSingleton<PairLedger>();
@@ -249,6 +260,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddSingleton(sp => new PairHandlerRegistry(
             sp.GetRequiredService<IPairHandlerAdapterFactory>(),
             sp.GetRequiredService<PairManager>(),
+            sp.GetRequiredService<PairPauseService>(),
             sp.GetRequiredService<PairStateCache>(),
             sp.GetRequiredService<PairPerformanceMetricsCache>(),
             sp.GetRequiredService<ILogger<PairHandlerRegistry>>()));
@@ -271,6 +283,7 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairHandlerRegistry>(),
+            sp.GetRequiredService<PairPauseService>(),
             sp.GetRequiredService<PairManager>(),
             sp.GetRequiredService<PairLedger>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
@@ -397,8 +410,15 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<IpcCallerMoodles>(),
             sp.GetRequiredService<IpcCallerPetNames>(),
             sp.GetRequiredService<IpcCallerBrio>(),
-            sp.GetRequiredService<IpcCallerLifestream>()
+            sp.GetRequiredService<IpcCallerLifestream>(),
+            sp.GetRequiredService<PerformanceCollectorService>()
             ));
+
+        services.AddSingleton(sp => new BlacklistService(
+            sp.GetRequiredService<ILogger<BlacklistService>>(),
+            sp.GetRequiredService<LightlessMediator>(),
+            sp.GetRequiredService<Lazy<ApiController>>())
+        );
 
         // Notifications / HTTP
         services.AddSingleton(sp => new NotificationService(
@@ -410,7 +430,8 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<PairUiService>(),
-            sp.GetRequiredService<PairFactory>()));
+            sp.GetRequiredService<PairFactory>(),
+            sp.GetRequiredService<BlacklistService>()));
 
         services.AddSingleton(sp =>
         {
@@ -473,6 +494,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddScoped<WindowMediatorSubscriberBase, JoinSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, CreateSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, EventViewerUI>();
+        services.AddScoped<WindowMediatorSubscriberBase, PerformanceGraphUi>();
         services.AddScoped<WindowMediatorSubscriberBase, CharaDataHubUi>();
         services.AddScoped<WindowMediatorSubscriberBase, UpdateNotesUi>();
         services.AddScoped<WindowMediatorSubscriberBase, ZoneChatUi>();
@@ -537,7 +559,7 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<CacheMonitor>(),
             sp.GetRequiredService<ApiController>(),
             sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<LightlessConfigService>()));
+            sp.GetRequiredService<LightlessConfigService>()));  
 
         services.AddScoped(sp => new UiSharedService(
             sp.GetRequiredService<ILogger<UiSharedService>>(),
@@ -552,7 +574,8 @@ public sealed class Plugin : IDalamudPlugin
             sp.GetRequiredService<Dalamud.Localization>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
             sp.GetRequiredService<TokenProvider>(),
-            sp.GetRequiredService<LightlessMediator>()));
+            sp.GetRequiredService<LightlessMediator>(),
+            sp.GetRequiredService<PerformanceCollectorService>()));
 
         services.AddScoped(sp => new NameplateService(
             sp.GetRequiredService<ILogger<NameplateService>>(),
@@ -567,6 +590,7 @@ public sealed class Plugin : IDalamudPlugin
         // Hosted services
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
+        services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessMediator>());
         services.AddHostedService(sp => sp.GetRequiredService<ZoneChatService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());

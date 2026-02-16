@@ -215,15 +215,46 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         try
         {
+            ProfileHousingAddress? existingHousing = null;
+            ProfileWorldInfo? existingWorld = null;
+            ProfileTimeInfo? existingTime = null;
+            if (_lightlessUserProfiles.TryGetValue(data, out var existingUserProfile))
+            {
+                existingHousing = existingUserProfile.HousingAddress;
+                existingWorld = existingUserProfile.WorldInfo;
+                existingTime = existingUserProfile.TimeInfo;
+            }
+            if (_lightlessProfiles.TryGetValue(data, out var existingProfile))
+            {
+                if (existingHousing is null)
+                    existingHousing = existingProfile.HousingAddress;
+                if (existingWorld is null)
+                    existingWorld = existingProfile.WorldInfo;
+                if (existingTime is null)
+                    existingTime = existingProfile.TimeInfo;
+            }
+
             _logger.LogTrace("Inputting loading data in _lightlessUserProfiles for User {data}", data.AliasOrUID);
             _lightlessUserProfiles[data] = _loadingProfileUserData;
             _lightlessProfiles[data] = _loadingProfileData;
             var profile = await _apiController.UserGetProfile(new API.Dto.User.UserDto(data)).ConfigureAwait(false);
             var tags = profile.Tags ?? _emptyTagSet;
-            var profileData = BuildProfileData(data, profile, tags);
+            var housingFromServer = BuildHousingAddress(profile.Housing);
+            var worldFromServer = BuildWorldInfo(profile.World);
+            var timeFromServer = BuildTimeInfo(profile.Time);
+            var profileData = BuildProfileData(
+                data,
+                profile,
+                tags,
+                housingFromServer ?? existingHousing,
+                worldFromServer ?? existingWorld,
+                timeFromServer ?? existingTime);
             var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
                 ? _lightlessSupporter
                 : string.Empty;
+            ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
+                profile.Colors.BackgroundColorHex,
+                profile.Colors.AccentColorHex);
             LightlessUserProfileData profileUserData = new(
                 IsFlagged: profile.Disabled,
                 IsNSFW: profile.IsNSFW ?? false,
@@ -231,7 +262,11 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 Base64SupporterPicture: supporterImage,
                 Base64BannerPicture: string.IsNullOrEmpty(profile.BannerPictureBase64) ? _lightlessBanner : profile.BannerPictureBase64,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noUserDescription : profile.Description,
-                Tags: tags);
+                Tags: tags,
+                Colors: colors,
+                HousingAddress: housingFromServer ?? existingHousing,
+                WorldInfo: worldFromServer ?? existingWorld,
+                TimeInfo: timeFromServer ?? existingTime);
 
             _logger.LogTrace("Replacing data in _lightlessUserProfiles for User {data}", data.AliasOrUID);
             if (profileUserData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
@@ -263,18 +298,38 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         try
         {
+            ProfileHousingAddress? existingHousing = null;
+            ProfileWorldInfo? existingWorld = null;
+            ProfileTimeInfo? existingTime = null;
+            if (_lightlessGroupProfiles.TryGetValue(data, out var existingGroupProfile))
+            {
+                existingHousing = existingGroupProfile.HousingAddress;
+                existingWorld = existingGroupProfile.WorldInfo;
+                existingTime = existingGroupProfile.TimeInfo;
+            }
+
             _logger.LogTrace("Inputting loading data in _lightlessGroupProfiles for Group {data}", data.AliasOrGID);
             _lightlessGroupProfiles[data] = _loadingProfileGroupData;
             var profile = await _apiController.GroupGetProfile(new API.Dto.Group.GroupDto(data)).ConfigureAwait(false);
             var tags = profile.Tags ?? _emptyTagSet;
+            var housingFromServer = BuildHousingAddress(profile.Housing);
+            var worldFromServer = BuildWorldInfo(profile.World);
+            var timeFromServer = BuildTimeInfo(profile.Time);
 
+            ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
+                profile.Colors.BackgroundColorHex,
+                profile.Colors.AccentColorHex);
             LightlessGroupProfileData profileGroupData = new(
                 IsDisabled: profile.IsDisabled ?? false,
                 IsNsfw: profile.IsNsfw ?? false,
                 Base64ProfilePicture: string.IsNullOrEmpty(profile.PictureBase64) ? _lightlessLogo : profile.PictureBase64,
                 Base64BannerPicture: string.IsNullOrEmpty(profile.BannerBase64) ? _lightlessBanner : profile.BannerBase64,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noGroupDescription : profile.Description,
-                Tags: tags);
+                Tags: tags,
+                Colors: colors,
+                HousingAddress: housingFromServer ?? existingHousing,
+                WorldInfo: worldFromServer ?? existingWorld,
+                TimeInfo: timeFromServer ?? existingTime);
 
             _logger.LogTrace("Replacing data in _lightlessGroupProfiles for Group {data}", data.AliasOrGID);
             if (profileGroupData.IsNsfw && !_lightlessConfigService.Current.ProfilesAllowNsfw)
@@ -294,11 +349,29 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
     }
 
-    private LightlessProfileData BuildProfileData(UserData data, UserProfileDto profile, IReadOnlyList<int> tags)
+    private LightlessProfileData BuildProfileData(UserData data, UserProfileDto profile, IReadOnlyList<int> tags, ProfileHousingAddress? existingHousingOverride = null, ProfileWorldInfo? existingWorldOverride = null, ProfileTimeInfo? existingTimeOverride = null)
     {
         var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
             ? _lightlessSupporter
             : string.Empty;
+        var existingHousing = existingHousingOverride;
+        var existingWorld = existingWorldOverride;
+        var existingTime = existingTimeOverride;
+        if (_lightlessProfiles.TryGetValue(data, out var existingProfile))
+        {
+            if (existingHousing is null)
+                existingHousing = existingProfile.HousingAddress;
+            if (existingWorld is null)
+                existingWorld = existingProfile.WorldInfo;
+            if (existingTime is null)
+                existingTime = existingProfile.TimeInfo;
+        }
+        ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
+            profile.Colors.BackgroundColorHex,
+            profile.Colors.AccentColorHex);
+        var housingFromServer = BuildHousingAddress(profile.Housing);
+        var worldFromServer = BuildWorldInfo(profile.World);
+        var timeFromServer = BuildTimeInfo(profile.Time);
         var profileData = new LightlessProfileData(
             IsFlagged: profile.Disabled,
             IsNSFW: profile.IsNSFW ?? false,
@@ -306,7 +379,11 @@ public class LightlessProfileManager : MediatorSubscriberBase
             Base64SupporterPicture: supporterImage,
             Base64BannerPicture: string.IsNullOrEmpty(profile.BannerPictureBase64) ? _lightlessBanner : profile.BannerPictureBase64,
             Description: string.IsNullOrEmpty(profile.Description) ? _noDescription : profile.Description,
-            Tags: tags);
+            Tags: tags,
+            Colors: colors,
+            HousingAddress: housingFromServer ?? existingHousing,
+            WorldInfo: worldFromServer ?? existingWorld,
+            TimeInfo: timeFromServer ?? existingTime);
 
         if (profileData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
         {
@@ -314,6 +391,135 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
 
         return profileData;
+    }
+
+    public void UpdateProfileColors(UserData data, string? backgroundColorHex, string? accentColorHex)
+    {
+        var normalizedBackground = string.IsNullOrWhiteSpace(backgroundColorHex) ? null : backgroundColorHex;
+        var normalizedAccent = string.IsNullOrWhiteSpace(accentColorHex) ? null : accentColorHex;
+
+        var colors = normalizedBackground is null && normalizedAccent is null
+            ? (ProfileColorsInfo?)null
+            : new ProfileColorsInfo(normalizedBackground, normalizedAccent);
+        if (_lightlessUserProfiles.TryGetValue(data, out var userProfile))
+            _lightlessUserProfiles[data] = userProfile with { Colors = colors };
+
+        if (_lightlessProfiles.TryGetValue(data, out var profile))
+            _lightlessProfiles[data] = profile with { Colors = colors };
+    }
+
+    public void UpdateGroupProfileColors(GroupData data, string? backgroundColorHex, string? accentColorHex)
+    {
+        var normalizedBackground = string.IsNullOrWhiteSpace(backgroundColorHex) ? null : backgroundColorHex;
+        var normalizedAccent = string.IsNullOrWhiteSpace(accentColorHex) ? null : accentColorHex;
+
+        var colors = normalizedBackground is null && normalizedAccent is null
+            ? (ProfileColorsInfo?)null
+            : new ProfileColorsInfo(normalizedBackground, normalizedAccent);
+        if (_lightlessGroupProfiles.TryGetValue(data, out var profile))
+            _lightlessGroupProfiles[data] = profile with { Colors = colors };
+    }
+
+    public void UpdateGroupProfileHousingAddress(GroupData data, ProfileHousingAddress? housingAddress)
+    {
+        if (_lightlessGroupProfiles.TryGetValue(data, out var profile))
+            _lightlessGroupProfiles[data] = profile with { HousingAddress = housingAddress };
+    }
+
+    public void UpdateGroupProfileWorldInfo(GroupData data, ProfileWorldInfo? worldInfo)
+    {
+        if (_lightlessGroupProfiles.TryGetValue(data, out var profile))
+            _lightlessGroupProfiles[data] = profile with { WorldInfo = worldInfo };
+    }
+
+    public void UpdateGroupProfileTimeInfo(GroupData data, ProfileTimeInfo? timeInfo)
+    {
+        if (_lightlessGroupProfiles.TryGetValue(data, out var profile))
+            _lightlessGroupProfiles[data] = profile with { TimeInfo = timeInfo };
+    }
+
+    public void UpdateProfileHousingAddress(UserData data, ProfileHousingAddress? housingAddress)
+    {
+        if (_lightlessUserProfiles.TryGetValue(data, out var userProfile))
+            _lightlessUserProfiles[data] = userProfile with { HousingAddress = housingAddress };
+
+        if (_lightlessProfiles.TryGetValue(data, out var profile))
+            _lightlessProfiles[data] = profile with { HousingAddress = housingAddress };
+    }
+
+    public void UpdateProfileWorldInfo(UserData data, ProfileWorldInfo? worldInfo)
+    {
+        if (_lightlessUserProfiles.TryGetValue(data, out var userProfile))
+            _lightlessUserProfiles[data] = userProfile with { WorldInfo = worldInfo };
+
+        if (_lightlessProfiles.TryGetValue(data, out var profile))
+            _lightlessProfiles[data] = profile with { WorldInfo = worldInfo };
+    }
+
+    public void UpdateProfileTimeInfo(UserData data, ProfileTimeInfo? timeInfo)
+    {
+        if (_lightlessUserProfiles.TryGetValue(data, out var userProfile))
+            _lightlessUserProfiles[data] = userProfile with { TimeInfo = timeInfo };
+
+        if (_lightlessProfiles.TryGetValue(data, out var profile))
+            _lightlessProfiles[data] = profile with { TimeInfo = timeInfo };
+    }
+
+    private static ProfileHousingAddress? BuildHousingAddress(LightlessSync.API.Dto.Profile.ProfileHousingDto? dto)
+    {
+        if (dto is null)
+            return null;
+        if (!dto.District.HasValue || !dto.Ward.HasValue || !dto.Plot.HasValue)
+            return null;
+
+        if (!Enum.IsDefined(typeof(ProfileHousingDistrict), dto.District.Value))
+            return null;
+
+        var district = (ProfileHousingDistrict)dto.District.Value;
+        var ward = Math.Clamp(dto.Ward.Value, 1, 30);
+        var plot = Math.Clamp(dto.Plot.Value, 1, 60);
+        var size = ProfileHousingAddress.GetSize(district, plot);
+        var isLocked = dto.IsLocked ?? false;
+        return new ProfileHousingAddress(district, ward, plot, size, isLocked);
+    }
+
+    private static ProfileWorldInfo? BuildWorldInfo(LightlessSync.API.Dto.Profile.ProfileWorldDto? dto)
+    {
+        if (dto is null)
+            return null;
+        if (!dto.DataCenterId.HasValue || !dto.WorldId.HasValue)
+            return null;
+        if (dto.DataCenterId.Value == 0 || dto.WorldId.Value == 0)
+            return null;
+
+        return new ProfileWorldInfo(dto.DataCenterId.Value, dto.WorldId.Value);
+    }
+
+    private static ProfileTimeInfo? BuildTimeInfo(LightlessSync.API.Dto.Profile.ProfileTimeDto? dto)
+    {
+        if (dto is null)
+            return null;
+        if (!dto.UtcOffsetMinutes.HasValue)
+            return null;
+
+        var utcOffset = dto.UtcOffsetMinutes.Value;
+        if (utcOffset < ProfileTimeInfo.MinUtcOffsetMinutes || utcOffset > ProfileTimeInfo.MaxUtcOffsetMinutes)
+            return null;
+
+        var use24Hour = dto.Use24Hour ?? true;
+        var hasPlayWindow = dto.HasPlayWindow ?? false;
+        var playStart = dto.PlayWindowStartMinutes ?? 0;
+        var playEnd = dto.PlayWindowEndMinutes ?? 0;
+        if (hasPlayWindow && (!ProfileTimeInfo.IsValidTime(playStart) || !ProfileTimeInfo.IsValidTime(playEnd)))
+            return null;
+
+        var hasDays = dto.HasDayAvailability ?? false;
+        var daysMask = dto.DaysMask ?? ProfileTimeInfo.AllDaysMask;
+        daysMask = ProfileTimeInfo.NormalizeDaysMask(daysMask);
+        if (hasDays && daysMask == 0)
+            return null;
+
+        return new ProfileTimeInfo(utcOffset, use24Hour, hasPlayWindow, playStart, playEnd, hasDays, daysMask);
     }
 
     public async Task<(UserData User, LightlessProfileData ProfileData)?> GetLightfinderProfileAsync(string hashedCid)

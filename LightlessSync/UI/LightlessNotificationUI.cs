@@ -25,9 +25,9 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private const float _contentPaddingY = 6f;
     private const float _titleMessageSpacing = 4f;
     private const float _actionButtonSpacing = 8f;
-    
+
     private readonly List<LightlessNotification> _notifications = [];
-    private readonly object _notificationLock = new();
+    private readonly Lock _notificationLock = new();
     private readonly LightlessConfigService _configService;
     private readonly Dictionary<string, float> _notificationYOffsets = [];
     private readonly Dictionary<string, float> _notificationTargetYOffsets = [];
@@ -604,8 +604,8 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     {
         var buttonWidth = CalculateActionButtonWidth(notification.Actions.Count, availableWidth);
         
-        _logger.LogTrace("Drawing {ActionCount} notification actions, buttonWidth: {ButtonWidth}, availableWidth: {AvailableWidth}", 
-            notification.Actions.Count, buttonWidth, availableWidth);
+        //_logger.LogTrace("Drawing {ActionCount} notification actions, buttonWidth: {ButtonWidth}, availableWidth: {AvailableWidth}", 
+        //    notification.Actions.Count, buttonWidth, availableWidth);
         
         var startX = ImGui.GetCursorPosX();
         
@@ -634,7 +634,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
     private void DrawActionButton(LightlessNotificationAction action, LightlessNotification notification, float alpha, float buttonWidth)
     {
-        _logger.LogTrace("Drawing action button: {ActionId} - {ActionLabel}, width: {ButtonWidth}", action.Id, action.Label, buttonWidth);
+        //_logger.LogTrace("Drawing action button: {ActionId} - {ActionLabel}, width: {ButtonWidth}", action.Id, action.Label, buttonWidth);
         
         var buttonColor = action.Color;
         buttonColor.W *= alpha;
@@ -661,19 +661,19 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 buttonPressed = ImGui.Button(action.Label, new Vector2(buttonWidth, 0));
             }
             
-            _logger.LogTrace("Button {ActionId} pressed: {ButtonPressed}", action.Id, buttonPressed);
+            //_logger.LogTrace("Button {ActionId} pressed: {ButtonPressed}", action.Id, buttonPressed);
             
             if (buttonPressed)
             {
                 try
                 {
-                    _logger.LogTrace("Executing action: {ActionId}", action.Id);
+                    //_logger.LogTrace("Executing action: {ActionId}", action.Id);
                     action.OnClick(notification);
-                    _logger.LogTrace("Action executed successfully: {ActionId}", action.Id);
+                    //_logger.LogTrace("Action executed successfully: {ActionId}", action.Id);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Error executing notification action: {ActionId}", action.Id);
+                    //_logger.LogError(ex, "Error executing notification action: {ActionId}", action.Id);
                 }
             }
         }

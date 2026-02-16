@@ -9,6 +9,7 @@ using Lumina.Text.ReadOnly;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Text;
 using DalamudSeString = Dalamud.Game.Text.SeStringHandling.SeString;
 using DalamudSeStringBuilder = Dalamud.Game.Text.SeStringHandling.SeStringBuilder;
@@ -20,6 +21,10 @@ public static class SeStringUtils
 {
     private static int _seStringHitboxCounter;
     private static int _iconHitboxCounter;
+    private static readonly Regex ColorTagEqualsRegex = new(@"<(color|edgecolor)=(?<value>[^>]+)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ColorTagParenRegex = new(@"<(color|edgecolor)\((?<value>[^)]*)\)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ColorCloseRegex = new(@"</color>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex EdgeColorCloseRegex = new(@"</edgecolor>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static bool TryRenderSeStringMarkupAtCursor(string payload)
     {
@@ -31,61 +36,67 @@ public static class SeStringUtils
             wrapWidth = float.MaxValue;
 
         var normalizedPayload = payload.ReplaceLineEndings("<br>");
-        try
+        var normalizedArgb = NormalizeColorTags(normalizedPayload);
+        var candidates = normalizedArgb == normalizedPayload
+            ? new[] { normalizedPayload }
+            : new[] { normalizedPayload, normalizedArgb };
+
+        for (int i = 0; i < candidates.Length; i++)
         {
-            _ = ReadOnlySeString.FromMacroString(normalizedPayload, new MacroStringParseOptions
+            var candidate = candidates[i];
+            if (string.IsNullOrWhiteSpace(candidate))
+                continue;
+
+            try
             {
-                ExceptionMode = MacroStringParseExceptionMode.Throw
-            });
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-
-        try
-        {
-            var drawParams = new SeStringDrawParams
-            {
-                WrapWidth = wrapWidth,
-                Font = ImGui.GetFont(),
-                Color = ImGui.GetColorU32(ImGuiCol.Text),
-            };
-
-            var renderId = ImGui.GetID($"SeStringMarkup##{normalizedPayload.GetHashCode(StringComparison.Ordinal)}");
-            var drawResult = ImGuiHelpers.CompileSeStringWrapped(normalizedPayload, drawParams, renderId);
-            var height = drawResult.Size.Y;
-            if (height <= 0f)
-                height = ImGui.GetTextLineHeight();
-
-            ImGui.Dummy(new Vector2(0f, height));
-
-            if (drawResult.InteractedPayloadEnvelope.Length > 0 &&
-                TryExtractLink(drawResult.InteractedPayloadEnvelope, drawResult.InteractedPayload, out var linkUrl, out var tooltipText))
-            {
-                var hoverText = !string.IsNullOrEmpty(linkUrl) ? linkUrl : tooltipText;
-
-                if (!string.IsNullOrEmpty(hoverText))
+                _ = ReadOnlySeString.FromMacroString(candidate, new MacroStringParseOptions
                 {
-                    ImGui.BeginTooltip();
-                    ImGui.TextUnformatted(hoverText);
-                    ImGui.EndTooltip();
+                    ExceptionMode = MacroStringParseExceptionMode.Throw
+                });
+
+                var drawParams = new SeStringDrawParams
+                {
+                    WrapWidth = wrapWidth,
+                    Font = ImGui.GetFont(),
+                    Color = ImGui.GetColorU32(ImGuiCol.Text),
+                };
+
+                var renderId = ImGui.GetID($"SeStringMarkup##{candidate.GetHashCode(StringComparison.Ordinal)}");
+                var drawResult = ImGuiHelpers.CompileSeStringWrapped(candidate, drawParams, renderId);
+                var height = drawResult.Size.Y;
+                if (height <= 0f)
+                    height = ImGui.GetTextLineHeight();
+
+                ImGui.Dummy(new Vector2(0f, height));
+
+                if (drawResult.InteractedPayloadEnvelope.Length > 0 &&
+                    TryExtractLink(drawResult.InteractedPayloadEnvelope, drawResult.InteractedPayload, out var linkUrl, out var tooltipText))
+                {
+                    var hoverText = !string.IsNullOrEmpty(linkUrl) ? linkUrl : tooltipText;
+
+                    if (!string.IsNullOrEmpty(hoverText))
+                    {
+                        ImGui.BeginTooltip();
+                        ImGui.TextUnformatted(hoverText);
+                        ImGui.EndTooltip();
+                    }
+
+                    if (!string.IsNullOrEmpty(linkUrl))
+                        ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+
+                    if (drawResult.Clicked && !string.IsNullOrEmpty(linkUrl))
+                        Dalamud.Utility.Util.OpenLink(linkUrl);
                 }
 
-                if (!string.IsNullOrEmpty(linkUrl))
-                    ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-
-                if (drawResult.Clicked && !string.IsNullOrEmpty(linkUrl))
-                    Dalamud.Utility.Util.OpenLink(linkUrl);
+                return true;
             }
+            catch (Exception)
+            {
+                continue;
+            }
+        }
 
-            return true;
-        }
-        catch (Exception ex)
-        {
-            ImGui.TextDisabled($"[SeString error] {ex.Message}");
-            return false;
-        }
+        return false;
     }
 
     public enum SeStringSegmentType
@@ -164,6 +175,9 @@ public static class SeStringUtils
         return resolvedSegments.Count > 0;
     }
 
+    public static Vector2 GetIconSize(IDalamudTextureWrap wrap, float scale)
+        => CalculateIconSize(wrap, scale);
+
     private enum ParsedSegmentType
     {
         Text,
@@ -239,11 +253,10 @@ public static class SeStringUtils
     {
         if (tagContent.StartsWith("color", StringComparison.OrdinalIgnoreCase))
         {
-            var equalsIndex = tagContent.IndexOf('=');
-            if (equalsIndex == -1)
+            var value = ExtractMacroValue(tagContent);
+            if (string.IsNullOrEmpty(value))
                 return false;
 
-            var value = tagContent.Substring(equalsIndex + 1).Trim().Trim('"');
             if (!TryParseColor(value, out var color))
                 return false;
 
@@ -410,10 +423,16 @@ public static class SeStringUtils
     private static bool TryParseColor(string value, out Vector4 color)
     {
         color = default;
-        if (string.IsNullOrEmpty(value) || value[0] != '#')
+        if (string.IsNullOrEmpty(value))
             return false;
 
-        var hex = value.AsSpan(1);
+        var trimmed = value.Trim();
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[2..];
+        if (trimmed.StartsWith("#", StringComparison.Ordinal))
+            trimmed = trimmed[1..];
+
+        var hex = trimmed.AsSpan();
         if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed))
             return false;
 
@@ -427,10 +446,21 @@ public static class SeStringUtils
         }
         else if (hex.Length == 8)
         {
-            a = (byte)(parsed >> 24);
-            r = (byte)(parsed >> 16);
-            g = (byte)(parsed >> 8);
-            b = (byte)parsed;
+            var isArgb = value.TrimStart().StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            if (isArgb)
+            {
+                a = (byte)(parsed >> 24);
+                r = (byte)(parsed >> 16);
+                g = (byte)(parsed >> 8);
+                b = (byte)parsed;
+            }
+            else
+            {
+                r = (byte)(parsed >> 24);
+                g = (byte)(parsed >> 16);
+                b = (byte)(parsed >> 8);
+                a = (byte)parsed;
+            }
         }
         else
         {
@@ -440,6 +470,77 @@ public static class SeStringUtils
         const float inv = 1.0f / 255f;
         color = new Vector4(r * inv, g * inv, b * inv, a * inv);
         return true;
+    }
+
+    private static string NormalizeColorTags(string payload)
+    {
+        if (string.IsNullOrEmpty(payload))
+            return payload;
+
+        string ReplaceTag(Match match)
+        {
+            var tagName = match.Groups[1].Value;
+            var rawValue = match.Groups["value"].Value;
+            if (!TryNormalizeMacroColorValue(rawValue, out var normalized))
+                return match.Value;
+
+            return $"<{tagName}({normalized})>";
+        }
+
+        var normalized = ColorTagParenRegex.Replace(payload, ReplaceTag);
+        normalized = ColorTagEqualsRegex.Replace(normalized, ReplaceTag);
+        normalized = ColorCloseRegex.Replace(normalized, "<color(stackcolor)>");
+        normalized = EdgeColorCloseRegex.Replace(normalized, "<edgecolor(stackcolor)>");
+        return normalized;
+    }
+
+    private static bool TryNormalizeMacroColorValue(string raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        var trimmed = raw.Trim().Trim('"');
+        if (trimmed.Equals("stackcolor", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        bool startedWith0x = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+        bool startedWithHash = trimmed.StartsWith("#", StringComparison.Ordinal);
+        var hex = startedWith0x ? trimmed[2..] : (startedWithHash ? trimmed[1..] : trimmed);
+
+        if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
+            return false;
+
+        if (hex.Length == 6)
+        {
+            normalized = $"0xFF{hex}";
+            return true;
+        }
+
+        if (hex.Length == 8)
+        {
+            if (startedWith0x)
+                normalized = $"0x{hex}";
+            else
+                normalized = $"0x{hex[6..8]}{hex[..6]}";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string? ExtractMacroValue(string tagContent)
+    {
+        var equalsIndex = tagContent.IndexOf('=');
+        if (equalsIndex >= 0)
+            return tagContent[(equalsIndex + 1)..].Trim().Trim('"');
+
+        var openIndex = tagContent.IndexOf('(');
+        var closeIndex = tagContent.LastIndexOf(')');
+        if (openIndex >= 0 && closeIndex > openIndex)
+            return tagContent[(openIndex + 1)..closeIndex].Trim().Trim('"');
+
+        return null;
     }
 
     private static Vector2 CalculateIconSize(IDalamudTextureWrap wrap, float scale)

@@ -2,16 +2,15 @@
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.Interop;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
-using LightlessSync.PlayerData.Handlers;
+using System.Runtime.InteropServices;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
-using IPlayerCharacter = Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -33,18 +32,20 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly ILogger<ActorObjectService> _logger;
     private readonly IFramework _framework;
     private readonly IGameInteropProvider _interop;
-    private readonly IObjectTable _objectTable;
     private readonly IClientState _clientState;
     private readonly ICondition _condition;
     private readonly LightlessMediator _mediator;
-    private readonly object _playerRelatedHandlerLock = new();
-    private readonly HashSet<GameObjectHandler> _playerRelatedHandlers = [];
+    private readonly PerformanceCollectorService _performanceCollector;
+    private readonly DrawObjectTrackingService _drawObjectTracking;
 
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _activePlayers = new();
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _gposePlayers = new();
-    private readonly ConcurrentDictionary<string, ActorDescriptor> _actorsByHash = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<nint, ActorDescriptor>> _actorsByName = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<nint, byte> _pendingHashResolutions = new();
+    private readonly ConcurrentDictionary<string, nint> _playersByHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<nint, byte> _pendingHashBackfill = new();
+    private IReadOnlyDictionary<string, ActorDescriptor> _visiblePlayersByHash = new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal);
+    private int _visibilityGeneration;
+    private readonly ConcurrentDictionary<nint, byte> _renderedPlayers = new();
+    private readonly ConcurrentDictionary<nint, byte> _renderedCompanions = new();
     private ActorSnapshot _snapshot = ActorSnapshot.Empty;
     private GposeSnapshot _gposeSnapshot = GposeSnapshot.Empty;
 
@@ -55,45 +56,33 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private Hook<Companion.Delegates.Terminate>? _onCompanionTerminateHook;
 
     private bool _hooksActive;
-    private static readonly TimeSpan SnapshotRefreshInterval = TimeSpan.FromSeconds(1);
-    private DateTime _nextRefreshAllowed = DateTime.MinValue;
 
     public ActorObjectService(
         ILogger<ActorObjectService> logger,
         IFramework framework,
         IGameInteropProvider interop,
-        IObjectTable objectTable,
         IClientState clientState,
         ICondition condition,
-        LightlessMediator mediator)
+        LightlessMediator mediator,
+        PerformanceCollectorService performanceCollector,
+        DrawObjectTrackingService drawObjectTracking)
     {
         _logger = logger;
         _framework = framework;
         _interop = interop;
-        _objectTable = objectTable;
         _clientState = clientState;
         _condition = condition;
         _mediator = mediator;
+        _performanceCollector = performanceCollector;
+        _drawObjectTracking = drawObjectTracking;
 
-        _mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
-        {
-            if (!msg.OwnedObject) return;
-            lock (_playerRelatedHandlerLock)
-            {
-                _playerRelatedHandlers.Add(msg.GameObjectHandler);
-            }
-            RefreshTrackedActors(force: true);
-        });
-        _mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, (msg) =>
-        {
-            if (!msg.OwnedObject) return;
-            lock (_playerRelatedHandlerLock)
-            {
-                _playerRelatedHandlers.Remove(msg.GameObjectHandler);
-            }
-            RefreshTrackedActors(force: true);
-        });
         _mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearTrackingState());
+        _mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
+            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", RefreshVisibilitySnapshot));
+        _mediator.Subscribe<GposeStartMessage>(this, _ => RefreshTrackedActors());
+        _mediator.Subscribe<GposeEndMessage>(this, _ => ClearGposeTracking());
+        _mediator.Subscribe<DrawObjectLinkedMessage>(this, HandleDrawObjectLinked);
+        _mediator.Subscribe<DrawObjectUnlinkedMessage>(this, HandleDrawObjectUnlinked);
     }
 
     private bool IsZoning => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
@@ -108,50 +97,99 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     public IReadOnlyList<ActorDescriptor> OwnedDescriptors => Snapshot.OwnedDescriptors;
     public IReadOnlyList<ActorDescriptor> GposeDescriptors => CurrentGposeSnapshot.GposeDescriptors;
     public LightlessMediator Mediator => _mediator;
+    public int VisibilityGeneration => Volatile.Read(ref _visibilityGeneration);
+    public IReadOnlyDictionary<string, ActorDescriptor> VisiblePlayersByHash => Volatile.Read(ref _visiblePlayersByHash);
+    public readonly record struct TrackingStats(
+        int Active,
+        int Players,
+        int Gpose,
+        int Visible,
+        int Hashes,
+        int PendingHash,
+        int RenderedPlayers,
+        int RenderedCompanions,
+        bool HooksActive,
+        bool IsGpose);
 
-    public bool TryGetActorByHash(string hash, out ActorDescriptor descriptor) => _actorsByHash.TryGetValue(hash, out descriptor);
+    public TrackingStats GetTrackingStatsSnapshot()
+    {
+        var snapshot = Snapshot;
+        var gposeSnapshot = CurrentGposeSnapshot;
+        var visible = VisiblePlayersByHash;
+        return new TrackingStats(
+            _activePlayers.Count,
+            snapshot.PlayerDescriptors.Count,
+            gposeSnapshot.GposeDescriptors.Count,
+            visible.Count,
+            _playersByHash.Count,
+            _pendingHashBackfill.Count,
+            _renderedPlayers.Count,
+            _renderedCompanions.Count,
+            _hooksActive,
+            _clientState.IsGPosing);
+    }
+
+    public bool TryGetTrackedDescriptor(nint address, out ActorDescriptor descriptor)
+    {
+        if (_activePlayers.TryGetValue(address, out descriptor))
+            return true;
+        if (_gposePlayers.TryGetValue(address, out descriptor))
+            return true;
+
+        descriptor = default;
+        return false;
+    }
+
+    public bool TryGetTrackedActorByHash(string hash, out ActorDescriptor descriptor)
+    {
+        descriptor = default;
+        if (string.IsNullOrEmpty(hash))
+            return false;
+
+        if (_framework.IsInFrameworkUpdateThread)
+            return TryGetTrackedActorByHashInternal(hash, out descriptor);
+
+        var resolved = _framework.RunOnFrameworkThread(() =>
+        {
+            var success = TryGetTrackedActorByHashInternal(hash, out var candidate);
+            return (success, candidate);
+        }).GetAwaiter().GetResult();
+
+        descriptor = resolved.candidate;
+        return resolved.success;
+    }
+
+    public bool TryGetVisibleActorByHash(string hash, out ActorDescriptor descriptor)
+    {
+        descriptor = default;
+        if (string.IsNullOrEmpty(hash))
+            return false;
+
+        return VisiblePlayersByHash.TryGetValue(hash, out descriptor);
+    }
+
     public bool TryGetValidatedActorByHash(string hash, out ActorDescriptor descriptor)
     {
         descriptor = default;
-        if (!_actorsByHash.TryGetValue(hash, out var candidate))
+        if (string.IsNullOrEmpty(hash))
             return false;
 
-        if (!ValidateDescriptorThreadSafe(candidate))
-            return false;
-
-        descriptor = candidate;
-        return true;
-    }
-
-    public bool TryGetPlayerByName(string name, out ActorDescriptor descriptor)
-    {
-        descriptor = default;
-
-        if (!_actorsByName.TryGetValue(name, out var entries) || entries.IsEmpty)
-            return false;
-
-        ActorDescriptor? best = null;
-        foreach (var candidate in entries.Values)
+        if (_framework.IsInFrameworkUpdateThread)
         {
-            if (!ValidateDescriptorThreadSafe(candidate))
-                continue;
-
-            if (best is null || IsBetterNameMatch(candidate, best.Value))
-            {
-                best = candidate;
-            }
+            return TryFindActorByHashInternal(hash, out descriptor);
         }
 
-        if (best is { } selected)
+        var resolved = _framework.RunOnFrameworkThread(() =>
         {
-            descriptor = selected;
-            return true;
-        }
+            var success = TryFindActorByHashInternal(hash, out var candidate);
+            return (success, candidate);
+        }).GetAwaiter().GetResult();
 
-        return false;
+        descriptor = resolved.candidate;
+        return resolved.success;
     }
+
     public bool HooksActive => _hooksActive;
-    public bool HasPendingHashResolutions => !_pendingHashResolutions.IsEmpty;
     public IReadOnlyList<nint> RenderedPlayerAddresses => Snapshot.OwnedObjects.RenderedPlayers;
     public IReadOnlyList<nint> RenderedCompanionAddresses => Snapshot.OwnedObjects.RenderedCompanions;
     public IReadOnlyList<nint> OwnedObjectAddresses => Snapshot.OwnedObjects.OwnedAddresses;
@@ -161,8 +199,150 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     public nint LocalMinionOrMountAddress => Snapshot.OwnedObjects.LocalMinionOrMount;
     public nint LocalCompanionAddress => Snapshot.OwnedObjects.LocalCompanion;
 
-    public bool TryGetOwnedKind(nint address, out LightlessObjectKind kind)
-        => OwnedObjects.TryGetValue(address, out kind);
+    public bool TryGetHashedCidFromAddress(nint address, out string hashedCid)
+    {
+        hashedCid = string.Empty;
+        if (address == nint.Zero)
+            return false;
+
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            return TryGetHashedCidFromPointerInternal(address, out hashedCid);
+        }
+
+        var resolved = _framework.RunOnFrameworkThread(() =>
+        {
+            var success = TryGetHashedCidFromPointerInternal(address, out var candidate);
+            return (success, candidate);
+        }).GetAwaiter().GetResult();
+
+        hashedCid = resolved.candidate;
+        return resolved.success;
+    }
+
+    private void HandleDrawObjectLinked(DrawObjectLinkedMessage msg)
+    {
+        if (msg.GameObject == nint.Zero)
+            return;
+
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            EnsureTrackedFromDrawLink(msg.GameObject);
+            UpdateRenderedState(msg.GameObject, linked: true);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() =>
+        {
+            EnsureTrackedFromDrawLink(msg.GameObject);
+            UpdateRenderedState(msg.GameObject, linked: true);
+        });
+    }
+
+    private void EnsureTrackedFromDrawLink(nint address)
+    {
+        if (address == nint.Zero)
+            return;
+
+        if (_activePlayers.ContainsKey(address) || _gposePlayers.ContainsKey(address))
+            return;
+
+        if (!TryResolveDescriptorByAddressInternal(address, out var descriptor))
+            return;
+
+        if (descriptor.ObjectKind != DalamudObjectKind.Player && descriptor.OwnedKind is null)
+            return;
+
+        TrackDescriptor(descriptor);
+    }
+
+    private void HandleDrawObjectUnlinked(DrawObjectUnlinkedMessage msg)
+    {
+        if (msg.GameObject == nint.Zero)
+            return;
+
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            UpdateRenderedState(msg.GameObject, linked: false);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() => UpdateRenderedState(msg.GameObject, linked: false));
+    }
+
+    private void UpdateRenderedState(nint address, bool linked)
+    {
+        if (address == nint.Zero)
+            return;
+
+        if (!linked)
+        {
+            ClearRenderedAddress(address);
+            PublishSnapshot();
+            return;
+        }
+
+        if (TryGetTrackedDescriptor(address, out var descriptor))
+        {
+            MarkRendered(descriptor);
+        }
+
+        PublishSnapshot();
+    }
+
+    private void MarkRendered(ActorDescriptor descriptor)
+    {
+        if (descriptor.ObjectKind == DalamudObjectKind.Player)
+        {
+            _renderedPlayers[descriptor.Address] = 1;
+            _renderedCompanions.TryRemove(descriptor.Address, out _);
+            return;
+        }
+
+        if (descriptor.ObjectKind == DalamudObjectKind.Companion)
+        {
+            _renderedCompanions[descriptor.Address] = 1;
+            _renderedPlayers.TryRemove(descriptor.Address, out _);
+        }
+    }
+
+    private void SyncRenderedState(ActorDescriptor descriptor)
+    {
+        if (_drawObjectTracking.HooksActive && _drawObjectTracking.HasDrawObjectLinked(descriptor.Address))
+        {
+            MarkRendered(descriptor);
+        }
+
+        if (descriptor.ObjectKind != DalamudObjectKind.Player)
+        {
+            _renderedPlayers.TryRemove(descriptor.Address, out _);
+        }
+
+        if (descriptor.ObjectKind != DalamudObjectKind.Companion)
+        {
+            _renderedCompanions.TryRemove(descriptor.Address, out _);
+        }
+    }
+
+    private void ClearRenderedAddress(nint address)
+    {
+        _renderedPlayers.TryRemove(address, out _);
+        _renderedCompanions.TryRemove(address, out _);
+    }
+
+    public void AdoptDescriptor(ActorDescriptor descriptor)
+    {
+        if (descriptor.Address == nint.Zero)
+            return;
+
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            TrackDescriptor(descriptor);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() => TrackDescriptor(descriptor));
+    }
 
     public bool TryGetOwnedActor(LightlessObjectKind kind, out ActorDescriptor descriptor)
     {
@@ -170,41 +350,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryGetOwnedObject(kind, out var address))
             return false;
         return TryGetDescriptor(address, out descriptor);
-    }
-
-    public bool TryGetOwnedObjectByIndex(ushort objectIndex, out LightlessObjectKind ownedKind)
-    {
-        ownedKind = default;
-        var ownedDescriptors = OwnedDescriptors;
-        for (var i = 0; i < ownedDescriptors.Count; i++)
-        {
-            var descriptor = ownedDescriptors[i];
-            if (descriptor.ObjectIndex != objectIndex)
-                continue;
-
-            if (descriptor.OwnedKind is { } resolvedKind)
-            {
-                ownedKind = resolvedKind;
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public bool TryGetOwnedObject(LightlessObjectKind kind, out nint address)
-    {
-        var ownedSnapshot = Snapshot.OwnedObjects;
-        address = kind switch
-        {
-            LightlessObjectKind.Player => ownedSnapshot.LocalPlayer,
-            LightlessObjectKind.Pet => ownedSnapshot.LocalPet,
-            LightlessObjectKind.MinionOrMount => ownedSnapshot.LocalMinionOrMount,
-            LightlessObjectKind.Companion => ownedSnapshot.LocalCompanion,
-            _ => nint.Zero
-        };
-
-        return address != nint.Zero;
     }
 
     public bool TryGetOwnedActor(uint ownerEntityId, LightlessObjectKind? kindFilter, out ActorDescriptor descriptor)
@@ -225,16 +370,38 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return false;
     }
 
-    public bool TryGetPlayerAddressByHash(string hash, out nint address)
+    public bool TryResolveDescriptorByAddress(nint address, out ActorDescriptor descriptor)
     {
-        if (TryGetValidatedActorByHash(hash, out var descriptor) && descriptor.Address != nint.Zero)
-        {
-            address = descriptor.Address;
-            return true;
-        }
+        descriptor = default;
+        if (address == nint.Zero)
+            return false;
 
-        address = nint.Zero;
-        return false;
+        if (_framework.IsInFrameworkUpdateThread)
+            return TryResolveDescriptorByAddressInternal(address, out descriptor);
+
+        var resolved = _framework.RunOnFrameworkThread(() =>
+        {
+            var success = TryResolveDescriptorByAddressInternal(address, out var candidate);
+            return (success, candidate);
+        }).GetAwaiter().GetResult();
+
+        descriptor = resolved.candidate;
+        return resolved.success;
+    }
+
+    public bool TryGetOwnedObject(LightlessObjectKind kind, out nint address)
+    {
+        var ownedSnapshot = Snapshot.OwnedObjects;
+        address = kind switch
+        {
+            LightlessObjectKind.Player => ownedSnapshot.LocalPlayer,
+            LightlessObjectKind.Pet => ownedSnapshot.LocalPet,
+            LightlessObjectKind.MinionOrMount => ownedSnapshot.LocalMinionOrMount,
+            LightlessObjectKind.Companion => ownedSnapshot.LocalCompanion,
+            _ => nint.Zero
+        };
+
+        return address != nint.Zero;
     }
 
     public async Task<bool> WaitForFullyLoadedAsync(nint address, CancellationToken cancellationToken = default, int timeOutMs = 30000)
@@ -261,66 +428,96 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
     }
 
-    private bool ValidateDescriptorThreadSafe(ActorDescriptor descriptor)
+    private unsafe bool TryResolveDescriptorByAddressInternal(nint address, out ActorDescriptor descriptor)
     {
-        if (_framework.IsInFrameworkUpdateThread)
-            return ValidateDescriptorInternal(descriptor);
+        descriptor = default;
 
-        return _framework.RunOnFrameworkThread(() => ValidateDescriptorInternal(descriptor)).GetAwaiter().GetResult();
-    }
-
-    private bool ValidateDescriptorInternal(ActorDescriptor descriptor)
-    {
-        if (descriptor.Address == nint.Zero)
+        if (!TryGetGameObjectByAddress(address, out var gameObject))
             return false;
 
-        if (descriptor.ObjectKind == DalamudObjectKind.Player &&
-            !string.IsNullOrEmpty(descriptor.HashedContentId))
-        {
-            if (!TryGetLivePlayerHash(descriptor, out var liveHash))
-            {
-                UntrackGameObject(descriptor.Address);
-                return false;
-            }
+        var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
+        if (!IsSupportedObjectKind(objectKind))
+            return false;
 
-            if (!string.Equals(liveHash, descriptor.HashedContentId, StringComparison.Ordinal))
-            {
-                UntrackGameObject(descriptor.Address);
-                return false;
-            }
-        }
+        if (!IsValidTrackingIndex(gameObject->ObjectIndex))
+            return false;
 
+        var localPlayerAddress = GetLocalPlayerAddress();
+        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        if (BuildDescriptor(gameObject, objectKind, localPlayerAddress, localEntityId) is not { } built)
+            return false;
+
+        descriptor = built;
         return true;
     }
 
-    private bool TryGetLivePlayerHash(ActorDescriptor descriptor, out string liveHash)
+    private unsafe bool TryFindActorByHashInternal(string hash, out ActorDescriptor descriptor)
     {
-        liveHash = string.Empty;
+        descriptor = default;
 
-        if (_objectTable.CreateObjectReference(descriptor.Address) is not IPlayerCharacter playerCharacter)
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
             return false;
 
-        return DalamudUtilService.TryGetHashedCID(playerCharacter, out liveHash);
-    }
-
-    public void RefreshTrackedActors(bool force = false)
-    {
-        var now = DateTime.UtcNow;
-        if (!force && _hooksActive)
+        var objects = manager->Objects.IndexSorted;
+        var max = Math.Min(GposeIndexUtils.GposeCameraIndex, objects.Length);
+        for (var i = 0; i < max; i++)
         {
-            if (now < _nextRefreshAllowed)
-                return;
+            var obj = objects[i].Value;
+            if (obj == null)
+                continue;
 
-            _nextRefreshAllowed = now + SnapshotRefreshInterval;
+            if ((DalamudObjectKind)obj->ObjectKind != DalamudObjectKind.Player)
+                continue;
+
+            var foundHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)obj);
+            if (!string.Equals(foundHash, hash, StringComparison.Ordinal))
+                continue;
+
+            if (BuildDescriptor(obj, DalamudObjectKind.Player) is not { } built)
+                return false;
+
+            descriptor = built;
+            return true;
         }
 
+        if (!_clientState.IsGPosing)
+            return false;
+
+        var gposeStart = Math.Min(GposeIndexUtils.GposePlayerIndexStart, objects.Length);
+        var gposeEnd = Math.Min(GposeIndexUtils.GposePlayerIndexEnd, objects.Length);
+        for (var i = gposeStart; i < gposeEnd; i++)
+        {
+            var obj = objects[i].Value;
+            if (obj == null)
+                continue;
+
+            if ((DalamudObjectKind)obj->ObjectKind != DalamudObjectKind.Player)
+                continue;
+
+            var foundHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)obj);
+            if (!string.Equals(foundHash, hash, StringComparison.Ordinal))
+                continue;
+
+            if (BuildDescriptor(obj, DalamudObjectKind.Player) is not { } built)
+                return false;
+
+            descriptor = built;
+            return true;
+        }
+
+        return false;
+    }
+
+    public void RefreshTrackedActors()
+    {
         if (_framework.IsInFrameworkUpdateThread)
         {
-            RefreshTrackedActorsInternal();
+            SeedExistingActorsInternal();
         }
         else
         {
-            _ = _framework.RunOnFrameworkThread(RefreshTrackedActorsInternal);
+            _ = _framework.RunOnFrameworkThread(SeedExistingActorsInternal);
         }
     }
 
@@ -387,8 +584,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     {
         return _framework.RunOnFrameworkThread(() =>
         {
-            RefreshTrackedActorsInternal();
-            _nextRefreshAllowed = DateTime.UtcNow + SnapshotRefreshInterval;
+            SeedExistingActorsInternal();
         });
     }
 
@@ -401,14 +597,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private unsafe void OnCharacterTerminated(Character* chara)
     {
         var address = (nint)chara;
-        QueueUntrack(address);
+        UntrackGameObject(address);
         ExecuteOriginal(() => _onTerminateHook!.Original(chara), "Error invoking original character terminate.");
     }
 
     private unsafe GameObject* OnCharacterDisposed(Character* chara, byte freeMemory)
     {
         var address = (nint)chara;
-        QueueUntrack(address);
+        UntrackGameObject(address);
         try
         {
             return _onDestructorHook!.Original(chara, freeMemory);
@@ -426,22 +622,51 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return;
 
         var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
-
         if (!IsSupportedObjectKind(objectKind))
             return;
 
-        if (BuildDescriptor(gameObject, objectKind) is not { } descriptor)
+        if (!IsValidTrackingIndex(gameObject->ObjectIndex))
+            return;
+
+        var localPlayerAddress = GetLocalPlayerAddress();
+        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        if (BuildDescriptor(gameObject, objectKind, localPlayerAddress, localEntityId) is not { } descriptor)
             return;
 
         if (descriptor.ObjectKind != DalamudObjectKind.Player && descriptor.OwnedKind is null)
             return;
 
+        TrackDescriptor(descriptor);
+    }
+
+    private void TrackDescriptor(ActorDescriptor descriptor)
+    {
         if (_activePlayers.TryGetValue(descriptor.Address, out var existing))
         {
+            PublishUntrackIfReplaced(existing, descriptor);
             RemoveDescriptor(existing);
         }
 
         AddDescriptor(descriptor);
+
+        if (descriptor.ObjectKind == DalamudObjectKind.Player && !string.IsNullOrEmpty(descriptor.HashedContentId))
+        {
+            _playersByHash[descriptor.HashedContentId] = descriptor.Address;
+        }
+        else if (descriptor.ObjectKind == DalamudObjectKind.Player && _logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("Tracked player with empty hash: addr={Address:X} name={Name}", descriptor.Address, descriptor.Name);
+            _pendingHashBackfill[descriptor.Address] = 0;
+        }
+
+        if (descriptor.ObjectKind == DalamudObjectKind.Player && descriptor.IsInGpose)
+        {
+            _gposePlayers[descriptor.Address] = descriptor;
+            PublishGposeSnapshot();
+        }
+
+        PublishAddressTracked(descriptor);
+        PublishOwnedTracked(descriptor);
 
         if (_logger.IsEnabled(LogLevel.Debug))
         {
@@ -454,49 +679,237 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 descriptor.IsInGpose);
         }
 
-        _mediator.Publish(new ActorTrackedMessage(descriptor));
     }
 
     private unsafe ActorDescriptor? BuildDescriptor(GameObject* gameObject, DalamudObjectKind objectKind)
+    {
+        var localPlayerAddress = GetLocalPlayerAddress();
+        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        return BuildDescriptor(gameObject, objectKind, localPlayerAddress, localEntityId);
+    }
+
+    private unsafe ActorDescriptor? BuildDescriptor(GameObject* gameObject, DalamudObjectKind objectKind, nint localPlayerAddress, uint localEntityId)
     {
         if (gameObject == null)
             return null;
 
         var address = (nint)gameObject;
-        string name = string.Empty;
-        ushort objectIndex = gameObject->ObjectIndex;
-        bool isInGpose = objectIndex >= 200;
-        bool isLocal = _objectTable.LocalPlayer?.Address == address;
-        string hashedCid = string.Empty;
+        var name = gameObject->NameString ?? string.Empty;
+        var objectIndex = gameObject->ObjectIndex;
+        var isInGpose = _clientState.IsGPosing && GposeIndexUtils.IsGposePlayerIndex(objectIndex);
+        var isLocal = address == localPlayerAddress;
+        var hashedCid = string.Empty;
 
-        IPlayerCharacter? resolvedPlayer = null;
-        if (_objectTable.CreateObjectReference(address) is IPlayerCharacter playerCharacter)
+        var (ownedKind, ownerEntityId) = DetermineOwnedKind(gameObject, objectKind, isLocal, localEntityId);
+        if (objectKind == DalamudObjectKind.Player
+            && TryGetHashedCidFromPointerInternal(address, out var resolved))
         {
-            resolvedPlayer = playerCharacter;
-            name = playerCharacter.Name.TextValue ?? string.Empty;
-            objectIndex = playerCharacter.ObjectIndex;
-            isInGpose = objectIndex >= 200;
-            isLocal = playerCharacter.Address == _objectTable.LocalPlayer?.Address;
+            hashedCid = resolved;
         }
-        else
-        {
-            name = gameObject->NameString ?? string.Empty;
-        }
-
-        if (objectKind == DalamudObjectKind.Player)
-        {
-            if (resolvedPlayer == null || !DalamudUtilService.TryGetHashedCID(resolvedPlayer, out hashedCid))
-            {
-                hashedCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(address);
-            }
-        }
-
-        var (ownedKind, ownerEntityId) = DetermineOwnedKind(gameObject, objectKind, isLocal);
 
         return new ActorDescriptor(name, hashedCid, address, objectIndex, isLocal, isInGpose, objectKind, ownedKind, ownerEntityId);
     }
 
-    private unsafe (LightlessObjectKind? OwnedKind, uint OwnerEntityId) DetermineOwnedKind(GameObject* gameObject, DalamudObjectKind objectKind, bool isLocalPlayer)
+    private bool TryGetTrackedActorByHashInternal(string hash, out ActorDescriptor descriptor)
+    {
+        descriptor = default;
+
+        if (_playersByHash.TryGetValue(hash, out var address)
+            && TryGetTrackedDescriptor(address, out var tracked)
+            && tracked.ObjectKind == DalamudObjectKind.Player)
+        {
+            if (TryGetHashedCidFromPointerInternal(tracked.Address, out var liveHash))
+            {
+                if (!string.Equals(liveHash, tracked.HashedContentId, StringComparison.Ordinal))
+                {
+                    UpdateTrackedDescriptorHash(tracked, liveHash);
+                    tracked = tracked with { HashedContentId = liveHash };
+                }
+
+                if (string.Equals(liveHash, hash, StringComparison.Ordinal))
+                {
+                    descriptor = tracked;
+                    return true;
+                }
+            }
+            else if (!string.IsNullOrEmpty(tracked.HashedContentId)
+                && string.Equals(tracked.HashedContentId, hash, StringComparison.Ordinal))
+            {
+                descriptor = tracked;
+                return true;
+            }
+        }
+
+        var snapshot = Snapshot;
+        var players = snapshot.PlayerDescriptors;
+        for (var i = 0; i < players.Count; i++)
+        {
+            var candidate = players[i];
+            if (candidate.ObjectKind != DalamudObjectKind.Player)
+                continue;
+
+            var candidateHash = candidate.HashedContentId;
+            var updatedHash = string.Empty;
+            var hasUpdatedHash = TryGetHashedCidFromPointerInternal(candidate.Address, out updatedHash);
+            if (string.IsNullOrEmpty(candidateHash))
+            {
+                if (!hasUpdatedHash)
+                    continue;
+
+                candidateHash = updatedHash;
+                UpdateTrackedDescriptorHash(candidate, candidateHash);
+                candidate = candidate with { HashedContentId = candidateHash };
+            }
+            else if (hasUpdatedHash && !string.Equals(updatedHash, candidateHash, StringComparison.Ordinal))
+            {
+                candidateHash = updatedHash;
+                UpdateTrackedDescriptorHash(candidate, candidateHash);
+                candidate = candidate with { HashedContentId = candidateHash };
+            }
+
+            if (string.Equals(candidateHash, hash, StringComparison.Ordinal))
+            {
+                descriptor = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void UpdateTrackedDescriptorHash(ActorDescriptor existing, string hashedCid)
+    {
+        if (string.IsNullOrEmpty(hashedCid)
+            || string.Equals(existing.HashedContentId, hashedCid, StringComparison.Ordinal))
+            return;
+
+        if (!string.IsNullOrEmpty(existing.HashedContentId))
+        {
+            _playersByHash.TryRemove(existing.HashedContentId, out _);
+        }
+
+        var updated = existing with { HashedContentId = hashedCid };
+        _activePlayers[updated.Address] = updated;
+        _playersByHash[hashedCid] = updated.Address;
+        _pendingHashBackfill.TryRemove(updated.Address, out _);
+        if (updated.ObjectKind == DalamudObjectKind.Player && updated.IsInGpose)
+        {
+            _gposePlayers[updated.Address] = updated;
+            PublishGposeSnapshot();
+        }
+        PublishSnapshot();
+        if (updated.ObjectKind == DalamudObjectKind.Player)
+        {
+            PublishAddressTracked(updated);
+        }
+    }
+
+    private void RefreshVisibilitySnapshot()
+    {
+        if (!_framework.IsInFrameworkUpdateThread)
+        {
+            _ = _framework.RunOnFrameworkThread(RefreshVisibilitySnapshot);
+            return;
+        }
+
+        if (!_hooksActive)
+        {
+            SeedExistingActorsInternal();
+        }
+
+        var players = Snapshot.PlayerDescriptors;
+        if (players.Count == 0)
+        {
+            UpdateVisiblePlayersSnapshot(new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal));
+            return;
+        }
+
+        var visible = new Dictionary<string, ActorDescriptor>(players.Count, StringComparer.Ordinal);
+        for (var i = 0; i < players.Count; i++)
+        {
+            var descriptor = players[i];
+            if (descriptor.ObjectKind != DalamudObjectKind.Player)
+                continue;
+
+            if (descriptor.IsInGpose && !_clientState.IsGPosing)
+                continue;
+
+            var hash = descriptor.HashedContentId;
+            if (string.IsNullOrEmpty(hash))
+            {
+                if (!TryGetHashedCidFromPointerInternal(descriptor.Address, out var resolved))
+                {
+                    _pendingHashBackfill.TryAdd(descriptor.Address, 1);
+                    continue;
+                }
+
+                UpdateTrackedDescriptorHash(descriptor, resolved);
+                hash = resolved;
+                descriptor = descriptor with { HashedContentId = resolved };
+            }
+            else if (TryGetHashedCidFromPointerInternal(descriptor.Address, out var liveHash)
+                && !string.Equals(liveHash, hash, StringComparison.Ordinal))
+            {
+                UpdateTrackedDescriptorHash(descriptor, liveHash);
+                hash = liveHash;
+                descriptor = descriptor with { HashedContentId = liveHash };
+            }
+
+            if (string.IsNullOrEmpty(hash))
+                continue;
+
+            if (!visible.TryGetValue(hash, out var existing) || IsBetterNameMatch(descriptor, existing))
+            {
+                visible[hash] = descriptor;
+            }
+        }
+
+        UpdateVisiblePlayersSnapshot(visible);
+    }
+
+    private void UpdateVisiblePlayersSnapshot(Dictionary<string, ActorDescriptor> visible)
+    {
+        var previous = VisiblePlayersByHash;
+        if (VisiblePlayersEqual(previous, visible))
+            return;
+
+        Volatile.Write(ref _visiblePlayersByHash, visible);
+        Interlocked.Increment(ref _visibilityGeneration);
+    }
+
+    private static bool VisiblePlayersEqual(IReadOnlyDictionary<string, ActorDescriptor> left, Dictionary<string, ActorDescriptor> right)
+    {
+        if (left.Count != right.Count)
+            return false;
+
+        foreach (var entry in right)
+        {
+            if (!left.TryGetValue(entry.Key, out var existing))
+                return false;
+
+            if (!existing.Equals(entry.Value))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static unsafe bool TryGetHashedCidFromPointerInternal(nint address, out string hashedCid)
+    {
+        hashedCid = string.Empty;
+        if (address == nint.Zero)
+            return false;
+
+        var chara = (BattleChara*)address;
+        var contentId = chara->Character.ContentId;
+        if (contentId == 0)
+            return false;
+
+        hashedCid = contentId.ToString().GetHash256();
+        return true;
+    }
+
+    private static unsafe (LightlessObjectKind? OwnedKind, uint OwnerEntityId) DetermineOwnedKind(GameObject* gameObject, DalamudObjectKind objectKind, bool isLocalPlayer, uint localEntityId)
     {
         if (gameObject == null)
             return (null, 0);
@@ -508,65 +921,82 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
 
         var ownerId = ResolveOwnerId(gameObject);
-        var localPlayerAddress = _objectTable.LocalPlayer?.Address ?? nint.Zero;
-        if (localPlayerAddress == nint.Zero)
-            return (null, ownerId);
-
-        var localEntityId = ((Character*)localPlayerAddress)->EntityId;
         if (localEntityId == 0)
             return (null, ownerId);
 
+        if (!IsLocalPlayerRelated(gameObject->ObjectIndex, ownerId, localEntityId))
+            return (null, ownerId);
+
+        var resolvedOwner = ownerId != 0 ? ownerId : localEntityId;
+
         if (objectKind is DalamudObjectKind.MountType or DalamudObjectKind.Companion)
+            return (LightlessObjectKind.MinionOrMount, resolvedOwner);
+
+        if (objectKind == DalamudObjectKind.BattleNpc)
         {
-            var expectedMinionOrMount = GetMinionOrMountAddress(localPlayerAddress, localEntityId);
-            if (expectedMinionOrMount != nint.Zero
-                && (nint)gameObject == expectedMinionOrMount
-                && IsPlayerRelatedOwnedAddress(expectedMinionOrMount, LightlessObjectKind.MinionOrMount))
-            {
-                var resolvedOwner = ownerId != 0 ? ownerId : localEntityId;
-                return (LightlessObjectKind.MinionOrMount, resolvedOwner);
-            }
+            var subKind = gameObject->BattleNpcSubKind;
+            if (subKind == BattleNpcSubKind.Pet)
+                return (LightlessObjectKind.Pet, resolvedOwner);
+            if (subKind == BattleNpcSubKind.Buddy)
+                return (LightlessObjectKind.Companion, resolvedOwner);
         }
 
-        if (objectKind != DalamudObjectKind.BattleNpc)
-            return (null, ownerId);
-
-        if (ownerId != localEntityId)
-            return (null, ownerId);
-
-        var expectedPet = GetPetAddress(localPlayerAddress, localEntityId);
-        if (expectedPet != nint.Zero
-            && (nint)gameObject == expectedPet
-            && IsPlayerRelatedOwnedAddress(expectedPet, LightlessObjectKind.Pet))
-            return (LightlessObjectKind.Pet, ownerId);
-
-        var expectedCompanion = GetCompanionAddress(localPlayerAddress, localEntityId);
-        if (expectedCompanion != nint.Zero
-            && (nint)gameObject == expectedCompanion
-            && IsPlayerRelatedOwnedAddress(expectedCompanion, LightlessObjectKind.Companion))
-            return (LightlessObjectKind.Companion, ownerId);
-
-        return (null, ownerId);
+        return (null, resolvedOwner);
     }
 
-    private bool IsPlayerRelatedOwnedAddress(nint address, LightlessObjectKind expectedKind)
+    private static bool IsLocalPlayerRelated(ushort objectIndex, uint ownerId, uint localEntityId)
     {
-        if (address == nint.Zero)
-            return false;
+        if (objectIndex < 2)
+            return true;
 
-        lock (_playerRelatedHandlerLock)
+        if (objectIndex < GposeIndexUtils.GposeCameraIndex)
         {
-            foreach (var handler in _playerRelatedHandlers)
-            {
-                if (handler.Address == address && handler.ObjectKind == expectedKind)
-                    return true;
-            }
+            if ((objectIndex & 1) != 0)
+                return false;
+
+            return ownerId != 0 && ownerId == localEntityId;
         }
+
+        if (GposeIndexUtils.IsGposePlayerIndex(objectIndex))
+            return ownerId != 0 && ownerId == localEntityId;
 
         return false;
     }
 
-    private unsafe nint GetMinionOrMountAddress(nint localPlayerAddress, uint ownerEntityId)
+    private static unsafe nint GetLocalPlayerAddress()
+    {
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return nint.Zero;
+
+        var objects = manager->Objects.IndexSorted;
+        if (objects.Length == 0)
+            return nint.Zero;
+
+        var obj = objects[0].Value;
+        if (obj == null)
+            return nint.Zero;
+
+        return (DalamudObjectKind)obj->ObjectKind == DalamudObjectKind.Player
+            ? (nint)obj
+            : nint.Zero;
+    }
+
+    private static unsafe nint GetObjectAddressByIndex(ushort objectIndex)
+    {
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return nint.Zero;
+
+        var objects = manager->Objects.IndexSorted;
+        if (objectIndex >= objects.Length)
+            return nint.Zero;
+
+        var obj = objects[objectIndex].Value;
+        return obj != null ? (nint)obj : nint.Zero;
+    }
+
+    private static unsafe nint GetMinionOrMountAddress(nint localPlayerAddress, uint ownerEntityId)
     {
         if (localPlayerAddress == nint.Zero)
             return nint.Zero;
@@ -575,7 +1005,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return nint.Zero;
 
         var playerObject = (GameObject*)localPlayerAddress;
-        var candidateAddress = _objectTable.GetObjectAddress(playerObject->ObjectIndex + 1);
+        var candidateIndex = (ushort)(playerObject->ObjectIndex + 1);
+        var candidateAddress = GetObjectAddressByIndex(candidateIndex);
         if (candidateAddress == nint.Zero)
             return nint.Zero;
 
@@ -586,7 +1017,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             : nint.Zero;
     }
 
-    private unsafe nint GetPetAddress(nint localPlayerAddress, uint ownerEntityId)
+    private static unsafe nint GetPetAddress(nint localPlayerAddress, uint ownerEntityId)
     {
         if (localPlayerAddress == nint.Zero || ownerEntityId == 0)
             return nint.Zero;
@@ -606,7 +1037,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return nint.Zero;
     }
 
-    private unsafe nint GetCompanionAddress(nint localPlayerAddress, uint ownerEntityId)
+    private static unsafe nint GetCompanionAddress(nint localPlayerAddress, uint ownerEntityId)
     {
         if (localPlayerAddress == nint.Zero || ownerEntityId == 0)
             return nint.Zero;
@@ -680,6 +1111,10 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (_activePlayers.TryRemove(address, out var descriptor))
         {
             RemoveDescriptor(descriptor);
+            if (descriptor.ObjectKind == DalamudObjectKind.Player)
+            {
+                _pendingHashBackfill.TryRemove(descriptor.Address, out _);
+            }
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogTrace("Actor untracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind}",
@@ -689,98 +1124,121 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                     descriptor.OwnedKind?.ToString() ?? "<none>");
             }
 
-            _mediator.Publish(new ActorUntrackedMessage(descriptor));
+            PublishAddressUntracked(descriptor.Address);
         }
     }
 
-    private unsafe void RefreshTrackedActorsInternal()
+    private unsafe void SeedExistingActorsInternal()
     {
-        var addresses = EnumerateActiveCharacterAddresses();
-        HashSet<nint> seen = new(addresses.Count);
-
-        foreach (var address in addresses)
+        var localPlayerAddress = GetLocalPlayerAddress();
+        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        var manager = GameObjectManager.Instance();
+        if (manager != null)
         {
-            if (address == nint.Zero)
-                continue;
-
-            if (!seen.Add(address))
-                continue;
-
-            var gameObject = (GameObject*)address;
-            if (_activePlayers.TryGetValue(address, out var existing))
+            var seenAddresses = new HashSet<nint>();
+            var objects = manager->Objects.IndexSorted;
+            var limit = Math.Min(GposeIndexUtils.GposeCameraIndex, objects.Length);
+            for (var i = 0; i < limit; i++)
             {
-                RefreshDescriptorIfNeeded(existing, gameObject);
-                continue;
+                var obj = objects[i].Value;
+                if (obj == null)
+                    continue;
+
+                var objectKind = (DalamudObjectKind)obj->ObjectKind;
+                if (!IsSupportedObjectKind(objectKind))
+                    continue;
+
+                var address = (nint)obj;
+                var hasExisting = _activePlayers.ContainsKey(address);
+                if (BuildDescriptor(obj, objectKind, localPlayerAddress, localEntityId) is not { } descriptor)
+                    continue;
+
+                if (descriptor.ObjectKind != DalamudObjectKind.Player && descriptor.OwnedKind is null)
+                    continue;
+
+                if (!seenAddresses.Add(address))
+                    continue;
+
+                if (hasExisting)
+                {
+                    continue;
+                }
+
+                TrackDescriptor(descriptor);
             }
 
-            TrackGameObject(gameObject);
-        }
+            if (_clientState.IsGPosing)
+            {
+                var gposeStart = Math.Min(GposeIndexUtils.GposePlayerIndexStart, objects.Length);
+                var gposeEnd = Math.Min(GposeIndexUtils.GposePlayerIndexEnd, objects.Length);
+                for (var i = gposeStart; i < gposeEnd; i++)
+                {
+                    var obj = objects[i].Value;
+                    if (obj == null)
+                        continue;
 
-        var stale = _activePlayers.Keys.Where(addr => !seen.Contains(addr)).ToList();
-        foreach (var staleAddress in stale)
-        {
-            UntrackGameObject(staleAddress);
-        }
+                    var objectKind = (DalamudObjectKind)obj->ObjectKind;
+                    if (!IsSupportedObjectKind(objectKind))
+                        continue;
 
-        if (_hooksActive)
-        {
-            _nextRefreshAllowed = DateTime.UtcNow + SnapshotRefreshInterval;
-        }
+                    var address = (nint)obj;
+                    var hasExisting = _activePlayers.ContainsKey(address);
+                    if (BuildDescriptor(obj, objectKind, localPlayerAddress, localEntityId) is not { } descriptor)
+                        continue;
 
-        if (_clientState.IsGPosing)
-        {
-            RefreshGposeActorsInternal();
-        }
-        else if (!_gposePlayers.IsEmpty)
-        {
-            _gposePlayers.Clear();
-            PublishGposeSnapshot();
+                    if (descriptor.ObjectKind != DalamudObjectKind.Player && descriptor.OwnedKind is null)
+                        continue;
+
+                    if (!seenAddresses.Add(address))
+                        continue;
+
+                    if (hasExisting)
+                        continue;
+
+                    TrackDescriptor(descriptor);
+                }
+            }
         }
     }
 
-    private unsafe void RefreshDescriptorIfNeeded(ActorDescriptor existing, GameObject* gameObject)
+
+
+
+
+    private void PublishUntrackIfReplaced(ActorDescriptor existing, ActorDescriptor updated)
     {
-        if (gameObject == null)
+        if (!ShouldPublishUntrack(existing, updated))
             return;
 
-        if (existing.ObjectKind != DalamudObjectKind.Player || !string.IsNullOrEmpty(existing.HashedContentId))
-            return;
-
-        var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
-        if (!IsSupportedObjectKind(objectKind))
-            return;
-
-        if (BuildDescriptor(gameObject, objectKind) is not { } updated)
-            return;
-
-        if (string.IsNullOrEmpty(updated.HashedContentId))
-            return;
-
-        ReplaceDescriptor(existing, updated);
-        _mediator.Publish(new ActorTrackedMessage(updated));
+        PublishAddressUntracked(existing.Address);
     }
 
-    private void ReplaceDescriptor(ActorDescriptor existing, ActorDescriptor updated)
+    private static bool ShouldPublishUntrack(ActorDescriptor existing, ActorDescriptor updated)
     {
-        RemoveDescriptorFromIndexes(existing);
-        _activePlayers[updated.Address] = updated;
-        IndexDescriptor(updated);
-        UpdatePendingHashResolutions(updated);
-        PublishSnapshot();
-    }
-
-    private void IndexDescriptor(ActorDescriptor descriptor)
-    {
-        if (!string.IsNullOrEmpty(descriptor.HashedContentId))
+        if (existing.ObjectKind == DalamudObjectKind.Player)
         {
-            _actorsByHash[descriptor.HashedContentId] = descriptor;
+            if (updated.ObjectKind != DalamudObjectKind.Player)
+                return true;
+
+            if (!string.IsNullOrEmpty(existing.HashedContentId)
+                && !string.IsNullOrEmpty(updated.HashedContentId)
+                && !string.Equals(existing.HashedContentId, updated.HashedContentId, StringComparison.Ordinal))
+                return true;
         }
 
-        if (descriptor.ObjectKind == DalamudObjectKind.Player && !string.IsNullOrEmpty(descriptor.Name))
+        if (existing.OwnedKind.HasValue)
         {
-            var bucket = _actorsByName.GetOrAdd(descriptor.Name, _ => new ConcurrentDictionary<nint, ActorDescriptor>());
-            bucket[descriptor.Address] = descriptor;
+            if (!updated.OwnedKind.HasValue)
+                return true;
+
+            if (existing.OwnedKind.Value != updated.OwnedKind.Value)
+                return true;
+
+            if (existing.OwnerEntityId != updated.OwnerEntityId)
+                return true;
         }
+
+        return false;
     }
 
     private static bool IsBetterNameMatch(ActorDescriptor candidate, ActorDescriptor current)
@@ -805,59 +1263,33 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private unsafe void OnCompanionTerminated(Companion* companion)
     {
         var address = (nint)companion;
-        QueueUntrack(address);
+        UntrackGameObject(address);
         ExecuteOriginal(() => _onCompanionTerminateHook!.Original(companion), "Error invoking original companion terminate.");
-    }
-
-    private void RemoveDescriptorFromIndexes(ActorDescriptor descriptor)
-    {
-        if (!string.IsNullOrEmpty(descriptor.HashedContentId))
-        {
-            _actorsByHash.TryRemove(descriptor.HashedContentId, out _);
-        }
-
-        if (descriptor.ObjectKind == DalamudObjectKind.Player
-            && !string.IsNullOrEmpty(descriptor.Name)
-            && _actorsByName.TryGetValue(descriptor.Name, out var bucket))
-        {
-            bucket.TryRemove(descriptor.Address, out _);
-            if (bucket.IsEmpty)
-            {
-                _actorsByName.TryRemove(descriptor.Name, out _);
-            }
-        }
     }
 
     private void AddDescriptor(ActorDescriptor descriptor)
     {
         _activePlayers[descriptor.Address] = descriptor;
-        IndexDescriptor(descriptor);
-        UpdatePendingHashResolutions(descriptor);
+        SyncRenderedState(descriptor);
         PublishSnapshot();
     }
 
     private void RemoveDescriptor(ActorDescriptor descriptor)
     {
-        RemoveDescriptorFromIndexes(descriptor);
-        _pendingHashResolutions.TryRemove(descriptor.Address, out _);
+        PublishOwnedUntracked(descriptor);
+        ClearRenderedAddress(descriptor.Address);
+        if (descriptor.ObjectKind == DalamudObjectKind.Player && !string.IsNullOrEmpty(descriptor.HashedContentId))
+        {
+            _playersByHash.TryRemove(descriptor.HashedContentId, out _);
+        }
+
+        if (descriptor.ObjectKind == DalamudObjectKind.Player
+            && descriptor.IsInGpose
+            && _gposePlayers.TryRemove(descriptor.Address, out _))
+        {
+            PublishGposeSnapshot();
+        }
         PublishSnapshot();
-    }
-
-    private void UpdatePendingHashResolutions(ActorDescriptor descriptor)
-    {
-        if (descriptor.ObjectKind != DalamudObjectKind.Player)
-        {
-            _pendingHashResolutions.TryRemove(descriptor.Address, out _);
-            return;
-        }
-
-        if (string.IsNullOrEmpty(descriptor.HashedContentId))
-        {
-            _pendingHashResolutions[descriptor.Address] = 1;
-            return;
-        }
-
-        _pendingHashResolutions.TryRemove(descriptor.Address, out _);
     }
 
     private void PublishSnapshot()
@@ -865,7 +1297,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var descriptors = _activePlayers.Values.ToArray();
         var playerCount = 0;
         var ownedCount = 0;
-        var companionCount = 0;
+        var renderedPlayerCount = 0;
+        var renderedCompanionCount = 0;
 
         foreach (var descriptor in descriptors)
         {
@@ -875,14 +1308,24 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             if (descriptor.OwnedKind is not null)
                 ownedCount++;
 
-            if (descriptor.ObjectKind == DalamudObjectKind.Companion)
-                companionCount++;
+            if (descriptor.ObjectKind == DalamudObjectKind.Player
+                && _renderedPlayers.ContainsKey(descriptor.Address))
+            {
+                renderedPlayerCount++;
+            }
+
+            if (descriptor.ObjectKind == DalamudObjectKind.Companion
+                && _renderedCompanions.ContainsKey(descriptor.Address))
+            {
+                renderedCompanionCount++;
+            }
         }
 
         var playerDescriptors = new ActorDescriptor[playerCount];
         var ownedDescriptors = new ActorDescriptor[ownedCount];
         var playerAddresses = new nint[playerCount];
-        var renderedCompanions = new nint[companionCount];
+        var renderedPlayers = new nint[renderedPlayerCount];
+        var renderedCompanions = new nint[renderedCompanionCount];
         var ownedAddresses = new nint[ownedCount];
         var ownedMap = new Dictionary<nint, LightlessObjectKind>(ownedCount);
         nint localPlayer = nint.Zero;
@@ -892,7 +1335,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         var playerIndex = 0;
         var ownedIndex = 0;
-        var companionIndex = 0;
+        var renderedPlayerIndex = 0;
+        var renderedCompanionIndex = 0;
 
         foreach (var descriptor in descriptors)
         {
@@ -901,12 +1345,19 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 playerDescriptors[playerIndex] = descriptor;
                 playerAddresses[playerIndex] = descriptor.Address;
                 playerIndex++;
+
+                if (_renderedPlayers.ContainsKey(descriptor.Address))
+                {
+                    renderedPlayers[renderedPlayerIndex] = descriptor.Address;
+                    renderedPlayerIndex++;
+                }
             }
 
-            if (descriptor.ObjectKind == DalamudObjectKind.Companion)
+            if (descriptor.ObjectKind == DalamudObjectKind.Companion
+                && _renderedCompanions.ContainsKey(descriptor.Address))
             {
-                renderedCompanions[companionIndex] = descriptor.Address;
-                companionIndex++;
+                renderedCompanions[renderedCompanionIndex] = descriptor.Address;
+                renderedCompanionIndex++;
             }
 
             if (descriptor.OwnedKind is not { } ownedKind)
@@ -938,7 +1389,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
 
         var ownedSnapshot = new OwnedObjectSnapshot(
-            playerAddresses,
+            renderedPlayers,
             renderedCompanions,
             ownedAddresses,
             ownedMap,
@@ -949,20 +1400,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var nextGeneration = Snapshot.Generation + 1;
         var snapshot = new ActorSnapshot(playerDescriptors, ownedDescriptors, playerAddresses, ownedSnapshot, nextGeneration);
         Volatile.Write(ref _snapshot, snapshot);
-    }
-
-    private void QueueFrameworkUpdate(Action action)
-    {
-        if (action == null)
-            return;
-
-        if (_framework.IsInFrameworkUpdateThread)
-        {
-            action();
-            return;
-        }
-
-        _ = _framework.RunOnFrameworkThread(action);
     }
 
     private void ExecuteOriginal(Action action, string errorMessage)
@@ -977,11 +1414,68 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
     }
 
-    private unsafe void QueueTrack(GameObject* gameObject)
-        => QueueFrameworkUpdate(() => TrackGameObject(gameObject));
+    private void PublishAddressTracked(ActorDescriptor descriptor)
+    {
+        var message = new ActorAddressTrackedMessage(descriptor.Address, descriptor.ObjectIndex, descriptor.ObjectKind, descriptor.IsInGpose);
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            _mediator.Publish(message);
+            return;
+        }
 
-    private void QueueUntrack(nint address)
-        => QueueFrameworkUpdate(() => UntrackGameObject(address));
+        _ = _framework.RunOnFrameworkThread(() => _mediator.Publish(message));
+    }
+
+    private void PublishAddressUntracked(nint address)
+    {
+        var message = new ActorAddressUntrackedMessage(address);
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            _mediator.Publish(message);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() => _mediator.Publish(message));
+    }
+
+    private void PublishOwnedTracked(ActorDescriptor descriptor)
+    {
+        if (descriptor.OwnedKind is not { } ownedKind)
+            return;
+
+        var message = new OwnedObjectTrackedMessage(descriptor.Address, ownedKind, descriptor.OwnerEntityId);
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            _mediator.Publish(message);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() => _mediator.Publish(message));
+    }
+
+    private void PublishOwnedUntracked(ActorDescriptor descriptor)
+    {
+        if (descriptor.OwnedKind is not { } ownedKind)
+            return;
+
+        var message = new OwnedObjectUntrackedMessage(descriptor.Address, ownedKind, descriptor.OwnerEntityId);
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            _mediator.Publish(message);
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() => _mediator.Publish(message));
+    }
+
+    private unsafe void QueueTrack(GameObject* gameObject)
+    {
+        if (gameObject == null)
+            return;
+
+        var address = (nint)gameObject;
+        _ = _framework.RunOnFrameworkThread(() => TrackGameObject((GameObject*)address));
+    }
 
     private void DisposeHooks()
     {
@@ -1022,16 +1516,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     {
         _activePlayers.Clear();
         _gposePlayers.Clear();
-        _actorsByHash.Clear();
-        _actorsByName.Clear();
-        _pendingHashResolutions.Clear();
-        lock (_playerRelatedHandlerLock)
-        {
-            _playerRelatedHandlers.Clear();
-        }
+        _playersByHash.Clear();
+        _pendingHashBackfill.Clear();
+        _renderedPlayers.Clear();
+        _renderedCompanions.Clear();
+        Volatile.Write(ref _visiblePlayersByHash, new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal));
+        Volatile.Write(ref _visibilityGeneration, 0);
         Volatile.Write(ref _snapshot, ActorSnapshot.Empty);
         Volatile.Write(ref _gposeSnapshot, GposeSnapshot.Empty);
-        _nextRefreshAllowed = DateTime.MinValue;
     }
 
     public void Dispose()
@@ -1047,88 +1539,17 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             or DalamudObjectKind.Companion
             or DalamudObjectKind.MountType;
 
-    private static unsafe List<nint> EnumerateActiveCharacterAddresses()
+    private bool IsValidTrackingIndex(ushort objectIndex)
     {
-        var results = new List<nint>(64);
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return results;
+        if (objectIndex < GposeIndexUtils.GposeCameraIndex)
+            return true;
 
-        const int objectLimit = 200;
+        if (!_clientState.IsGPosing)
+            return false;
 
-        unsafe
-        {
-            for (var i = 0; i < objectLimit; i++)
-            {
-                Pointer<GameObject> objPtr = manager->Objects.IndexSorted[i];
-                var obj = objPtr.Value;
-                if (obj == null)
-                    continue;
-
-                var objectKind = (DalamudObjectKind)obj->ObjectKind;
-                if (!IsSupportedObjectKind(objectKind))
-                    continue;
-
-                results.Add((nint)obj);
-            }
-        }
-
-        return results;
+        return GposeIndexUtils.IsGposePlayerIndex(objectIndex);
     }
 
-    private unsafe void RefreshGposeActorsInternal()
-    {
-        var addresses = EnumerateGposeCharacterAddresses();
-        HashSet<nint> seen = new(addresses.Count);
-
-        foreach (var address in addresses)
-        {
-            if (address == nint.Zero)
-                continue;
-
-            if (!seen.Add(address))
-                continue;
-
-            if (_gposePlayers.ContainsKey(address))
-                continue;
-
-            TrackGposeObject((GameObject*)address);
-        }
-
-        var stale = _gposePlayers.Keys.Where(addr => !seen.Contains(addr)).ToList();
-        foreach (var staleAddress in stale)
-        {
-            UntrackGposeObject(staleAddress);
-        }
-
-        PublishGposeSnapshot();
-    }
-
-    private unsafe void TrackGposeObject(GameObject* gameObject)
-    {
-        if (gameObject == null)
-            return;
-
-        var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
-        if (objectKind != DalamudObjectKind.Player)
-            return;
-
-        if (BuildDescriptor(gameObject, objectKind) is not { } descriptor)
-            return;
-
-        if (!descriptor.IsInGpose)
-            return;
-
-        _gposePlayers[descriptor.Address] = descriptor;
-    }
-
-    private void UntrackGposeObject(nint address)
-    {
-        if (address == nint.Zero)
-            return;
-
-        _gposePlayers.TryRemove(address, out _);
-    }
 
     private void PublishGposeSnapshot()
     {
@@ -1142,41 +1563,96 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         Volatile.Write(ref _gposeSnapshot, snapshot);
     }
 
-    private List<nint> EnumerateGposeCharacterAddresses()
+    private void ClearGposeTracking()
     {
-        var results = new List<nint>(16);
-        foreach (var obj in _objectTable)
+        if (_framework.IsInFrameworkUpdateThread)
         {
-            if (obj.ObjectKind != DalamudObjectKind.Player)
-                continue;
-
-            if (obj.ObjectIndex < 200)
-                continue;
-
-            results.Add(obj.Address);
+            ClearGposeTrackingInternal();
+            return;
         }
 
-        return results;
+        _ = _framework.RunOnFrameworkThread(ClearGposeTrackingInternal);
     }
 
-    private LoadState GetObjectLoadState(nint address)
+    private void ClearGposeTrackingInternal()
+    {
+        var gposeAddresses = _gposePlayers.Keys.ToArray();
+        foreach (var address in gposeAddresses)
+        {
+            UntrackGameObject(address);
+        }
+
+        var staleGpose = _activePlayers.Values
+            .Where(descriptor => descriptor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
+            .Select(descriptor => descriptor.Address)
+            .ToList();
+        foreach (var address in staleGpose)
+        {
+            UntrackGameObject(address);
+        }
+
+        if (!_gposePlayers.IsEmpty)
+        {
+            _gposePlayers.Clear();
+        }
+
+        PublishGposeSnapshot();
+    }
+
+    private unsafe LoadState GetObjectLoadState(nint address)
     {
         if (address == nint.Zero)
             return LoadState.Invalid;
 
-        var obj = _objectTable.CreateObjectReference(address);
-        if (obj is null || obj.Address != address)
+        if (!TryGetGameObjectByAddress(address, out var gameObject))
             return LoadState.Invalid;
 
-        return new LoadState(true, IsObjectFullyLoaded(address));
+        return new LoadState(true, IsObjectFullyLoaded(gameObject));
     }
 
-    private static unsafe bool IsObjectFullyLoaded(nint address)
+    private unsafe bool TryGetGameObjectByAddress(nint address, out GameObject* gameObject)
     {
+        gameObject = null;
         if (address == nint.Zero)
             return false;
 
-        var gameObject = (GameObject*)address;
+        if (_activePlayers.TryGetValue(address, out var descriptor)
+            || _gposePlayers.TryGetValue(address, out descriptor))
+        {
+            var candidateAddress = GetObjectAddressByIndex(descriptor.ObjectIndex);
+            if (candidateAddress == address)
+            {
+                gameObject = (GameObject*)candidateAddress;
+                return true;
+            }
+
+            UntrackGameObject(address);
+            return false;
+        }
+
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return false;
+
+        var objects = manager->Objects.IndexSorted;
+        for (var i = 0; i < objects.Length; i++)
+        {
+            var obj = objects[i].Value;
+            if (obj == null)
+                continue;
+
+            if ((nint)obj == address)
+            {
+                gameObject = obj;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe bool IsObjectFullyLoaded(GameObject* gameObject)
+    {
         if (gameObject == null)
             return false;
 
@@ -1197,6 +1673,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return true;
     }
 
+    [StructLayout(LayoutKind.Auto)]
     private readonly record struct LoadState(bool IsValid, bool IsLoaded)
     {
         public static LoadState Invalid => new(false, false);

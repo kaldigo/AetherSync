@@ -12,24 +12,51 @@ public class FileCacheEntity
         string prefixedFilePath,
         string lastModifiedDateTicks,
         long? size = null,
-        long? compressedSize = null)
+        long? compressedSize = null,
+        string contentHash = null)
     {
         Size = size;
         CompressedSize = compressedSize;
-        Hash = hash;
+        Hash = NormalizeHash(hash);
+        ContentHash = string.IsNullOrWhiteSpace(contentHash) ? Hash : NormalizeHash(contentHash);
         PrefixedFilePath = prefixedFilePath;
         LastModifiedDateTicks = lastModifiedDateTicks;
     }
 
     public long? CompressedSize { get; set; }
-    public string CsvEntry => $"{Hash}{FileCacheManager.CsvSplit}{PrefixedFilePath}{FileCacheManager.CsvSplit}{LastModifiedDateTicks}|{Size ?? -1}|{CompressedSize ?? -1}";
+    public string CsvEntry
+    {
+        get
+        {
+            var normalizedContentHash = string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;
+            var metadata = $"{LastModifiedDateTicks}|{Size ?? -1}|{CompressedSize ?? -1}";
+
+            if (string.Equals(normalizedContentHash, Hash, StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{Hash}{FileCacheManager.CsvSplit}{PrefixedFilePath}{FileCacheManager.CsvSplit}{metadata}";
+            }
+
+            return $"{Hash}{FileCacheManager.CsvSplit}{PrefixedFilePath}{FileCacheManager.CsvSplit}{metadata}|{normalizedContentHash}";
+        }
+    }
+    public string ContentHash { get; set; }
     public string Hash { get; set; }
     public bool IsCacheEntry => PrefixedFilePath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase);
     public string LastModifiedDateTicks { get; set; }
     public string PrefixedFilePath { get; init; }
-    public string ResolvedFilepath { get; private set; } = string.Empty;
+    public string ResolvedFilepath { get; internal set; } = string.Empty;
     public long? Size { get; set; }
 
     public void SetResolvedFilePath(string filePath)
         => ResolvedFilepath = filePath.ToLowerInvariant().Replace("\\\\", "\\", StringComparison.Ordinal);
+
+    private static string NormalizeHash(string hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return string.Empty;
+        }
+
+        return hash.Trim().ToUpperInvariant();
+    }
 }

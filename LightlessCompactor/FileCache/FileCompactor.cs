@@ -33,6 +33,10 @@ public sealed partial class FileCompactor : IDisposable
 
     private readonly bool _isWindows;
     private readonly int _workerCount;
+    private readonly int _maxParallelCompactions;
+
+    private const int MaxParallelCompactionCap = 2;
+    private const int MaxQueueWorkers = 4;
 
     private readonly WofFileCompressionInfoV1 _efInfo = new()
     {
@@ -72,11 +76,14 @@ public sealed partial class FileCompactor : IDisposable
         });
 
         //Amount of threads given for the compactor
-        int workers = Math.Clamp(Math.Min(Environment.ProcessorCount / 2, 4), 1, 8);
+        _maxParallelCompactions = Math.Clamp(Environment.ProcessorCount / 2, 1, MaxParallelCompactionCap);
+
         //Setup gates for the threads and setup worker count
-        _globalGate = new SemaphoreSlim(workers, workers);
-        _btrfsGate = new SemaphoreSlim(workers / 2, workers / 2);
-        _workerCount = Math.Max(workers * 2, workers);
+        _globalGate = new SemaphoreSlim(_maxParallelCompactions, _maxParallelCompactions);
+        var btrfsLanes = Math.Max(1, _maxParallelCompactions / 2);
+        _btrfsGate = new SemaphoreSlim(btrfsLanes, btrfsLanes);
+
+        _workerCount = Math.Clamp(_maxParallelCompactions * 2, 1, MaxQueueWorkers);
 
         //Setup workers on the queue
         for (int i = 0; i < _workerCount; i++)
@@ -100,7 +107,8 @@ public sealed partial class FileCompactor : IDisposable
             runShell: RunProcessShell
          );
 
-        _logger.LogInformation("FileCompactor started with {workers} workers", _workerCount);
+        _logger.LogInformation("FileCompactor started with {workers} queue workers and {parallel} parallel compactions",
+            _workerCount, _maxParallelCompactions);
     }
 
     public bool MassCompactRunning { get; private set; }
@@ -130,7 +138,7 @@ public sealed partial class FileCompactor : IDisposable
             Progress = $"0/{total}";
             if (total == 0) return;
 
-            var degree = maxDegree ?? Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
+            var degree = maxDegree ?? _maxParallelCompactions;
 
             var done = 0;
             int workerCounter = -1;

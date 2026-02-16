@@ -28,6 +28,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
     private readonly PairCoordinator _pairCoordinator;
+    private readonly PairPauseService _pauseService;
     private readonly PairRequestService _pairRequestService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
@@ -46,12 +47,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairCoordinator pairCoordinator, PairRequestService pairRequestService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        PairCoordinator pairCoordinator, PairPauseService pauseService, PairRequestService pairRequestService, ServerConfigurationManager serverManager, LightlessMediator mediator,
         TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
         _pairCoordinator = pairCoordinator;
+        _pauseService = pauseService;
         _pairRequestService = pairRequestService;
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
@@ -432,6 +434,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 var targetPermissions = entry.SelfPermissions;
                 targetPermissions.SetPaused(paused: true);
+                _pauseService.MarkPauseRequested(entry.User.UID, paused: true);
 
                 await UserSetPairPermissions(new UserPermissionsDto(entry.User, targetPermissions)).ConfigureAwait(false);
 
@@ -459,6 +462,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 }
 
                 targetPermissions.SetPaused(paused: false);
+                _pauseService.MarkPauseRequested(entry.User.UID, paused: false);
                 await UserSetPairPermissions(new UserPermissionsDto(entry.User, targetPermissions)).ConfigureAwait(false);
 
                 Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
@@ -501,6 +505,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         var permissions = entry.SelfPermissions;
         permissions.SetPaused(paused);
+        _pauseService.MarkPauseRequested(userData.UID, paused);
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
     }
 
@@ -775,6 +780,5 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         ServerState = state;
     }
-
 }
 #pragma warning restore MA0040

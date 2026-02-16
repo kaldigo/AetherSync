@@ -1,44 +1,46 @@
 ﻿using System.Runtime.InteropServices;
+using System.Text;
 using static LightlessSync.Utils.PtrGuardMemory;
 
 namespace LightlessSync.Utils
 {
     public static partial class PtrGuard
     {
-        private const ulong _aligmentPtr = 0x7UL;
-        private static readonly nuint _minAppAddr = (nuint)GetMinAppAddr();
-        private static readonly nuint _maxAppAddr = (nuint)GetMaxAppAddr();
+        private static readonly nuint _hardMinWindows =
+            (nuint)(IntPtr.Size == 8 ? 0x0000000100000000UL : 0x0000000000010000UL);
+        private static readonly nuint _hardMaxWindows =
+            (nuint)(IntPtr.Size == 8 ? 0x00007FFFFFFFFFFFUL : 0x7FFFFFFFUL);
+        private const nuint _alignmentPtr = 0x7;
 
-        private static nint GetMinAppAddr()
+        private static readonly (nuint min, nuint max) _sysRange = GetSysRange();
+
+        private static (nuint min, nuint max) GetSysRange()
         {
             GetSystemInfo(out var si);
-            return si.lpMinimumApplicationAddress;
+            return ((nuint)si.lpMinimumApplicationAddress, (nuint)si.lpMaximumApplicationAddress);
         }
 
-        private static nint GetMaxAppAddr()
+        private static nuint GetMinAppAddr(bool isWine) => isWine ? _sysRange.min : _hardMinWindows;
+        private static nuint GetMaxAppAddr(bool isWine) => isWine ? _sysRange.max : _hardMaxWindows;
+
+        public static bool LooksLikePtr(nint p, bool isWine = false)
         {
-            GetSystemInfo(out var si);
-            return si.lpMaximumApplicationAddress;
+            if (p == 0) return false;
+            nuint u = (nuint)p;
+
+            if (u < GetMinAppAddr(isWine)) return false;
+            if (u > GetMaxAppAddr(isWine)) return false;
+            if ((u & _alignmentPtr) != 0) return false;
+            if ((uint)u == 0x12345679u) return false;
+
+            return true;
         }
 
-            public static bool LooksLikePtr(nint p)
-            {
-                if (p == 0) return false;
-                nuint u = (nuint)p;
-
-                if (u < _minAppAddr) return false;
-                if (u > _maxAppAddr) return false;
-                if ((u & _aligmentPtr) != 0) return false;
-                if ((uint)u == 0x12345679u) return false;
-
-                return true;
-            }
-
-        public static bool TryReadIntPtr(nint addr, out nint value)
+        public static bool TryReadIntPtr(nint addr, bool isWine, out nint value)
         {
             value = 0;
-            
-            if (!LooksLikePtr(addr))
+
+            if (!LooksLikePtr(addr, isWine))
                 return false;
 
             return ReadProcessMemory(GetCurrentProcess(), addr, out value, (nuint)IntPtr.Size, out nuint bytesRead)
@@ -49,7 +51,7 @@ namespace LightlessSync.Utils
         {
             if (addr == 0 || size == 0) return false;
 
-            if (VirtualQuery(addr, out var mbi, (nuint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>()) == 0)
+            if (VirtualQuery(addr, out var mbi, (nuint)Marshal.SizeOf<MemoryBasicInformation>()) == 0)
                 return false;
 
             const uint Commit = 0x1000;
@@ -66,6 +68,43 @@ namespace LightlessSync.Utils
             ulong r1 = r0 + mbi.RegionSize - 1;
 
             return start >= r0 && end <= r1;
+        }
+
+        public static unsafe bool TryReadBytes(nint addr, bool isWine, Span<byte> destination)
+        {
+            if (destination.Length == 0) return false;
+            if (!LooksLikePtr(addr, isWine)) return false;
+
+            fixed (byte* pDest = destination)
+            {
+                return ReadProcessMemory(
+                           GetCurrentProcess(),
+                           addr,
+                           (nint)pDest,
+                           (nuint)destination.Length,
+                           out nuint bytesRead)
+                       && bytesRead == (nuint)destination.Length;
+            }
+        }
+
+        public static bool TryRead<T>(nint addr, bool isWine, out T value) where T : unmanaged
+        {
+            value = default;
+            if (!LooksLikePtr(addr, isWine)) return false;
+
+            Span<byte> buf = stackalloc byte[Marshal.SizeOf<T>()];
+            if (!TryReadBytes(addr, isWine, buf))
+                return false;
+
+            value = MemoryMarshal.Read<T>(buf);
+            return true;
+        }
+
+        public static string Utf8Z(ReadOnlySpan<byte> bytes)
+        {
+            int len = bytes.IndexOf((byte)0);
+            if (len < 0) len = bytes.Length;
+            return len == 0 ? string.Empty : Encoding.UTF8.GetString(bytes[..len]);
         }
     }
 }

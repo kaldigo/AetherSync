@@ -1,12 +1,8 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Linq;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Factories;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -29,9 +25,11 @@ public class DrawEntityFactory
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly LightlessConfigService _configService;
     private readonly UiSharedService _uiSharedService;
+    private readonly BlacklistService _blacklistService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly LocationShareService _locationShareService;
     private readonly CharaDataManager _charaDataManager;
+    private readonly PairOptimizationService _pairOptimizationService;
     private readonly SelectTagForPairUi _selectTagForPairUi;
     private readonly RenamePairTagUi _renamePairTagUi;
     private readonly SelectTagForSyncshellUi _selectTagForSyncshellUi;
@@ -58,12 +56,14 @@ public class DrawEntityFactory
         PlayerPerformanceConfigService playerPerformanceConfigService,
         LocationShareService locationShareService,
         CharaDataManager charaDataManager,
+        PairOptimizationService pairOptimizationService,
         SelectTagForSyncshellUi selectTagForSyncshellUi,
         RenameSyncshellTagUi renameSyncshellTagUi,
         SelectSyncshellForTagUi selectSyncshellForTagUi,
         PairLedger pairLedger,
         PairFactory pairFactory,
-        IpcCallerLifestream lifestreamIpc)
+        IpcCallerLifestream lifestreamIpc,
+        BlacklistService blacklistService)
     {
         _logger = logger;
         _apiController = apiController;
@@ -79,12 +79,14 @@ public class DrawEntityFactory
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _locationShareService = locationShareService;
         _charaDataManager = charaDataManager;
+        _pairOptimizationService = pairOptimizationService;
         _selectTagForSyncshellUi = selectTagForSyncshellUi;
         _renameSyncshellTagUi = renameSyncshellTagUi;
         _selectSyncshellForTagUi = selectSyncshellForTagUi;
         _pairLedger = pairLedger;
         _pairFactory = pairFactory;
         _lifestreamIpc = lifestreamIpc;
+        _blacklistService = blacklistService;
     }
 
     public DrawFolderGroup CreateGroupFolder(
@@ -171,8 +173,9 @@ public class DrawEntityFactory
             _configService,
             _locationShareService,
             _charaDataManager,
-            _pairLedger,
-            _lifestreamIpc);
+            _pairOptimizationService,
+            _lifestreamIpc,
+            _blacklistService);
     }
 
     public IReadOnlyList<PairUiEntry> GetAllEntries()
@@ -204,15 +207,20 @@ public class DrawEntityFactory
             : alias;
 
         var note = _serverConfigurationManager.GetNoteForUid(entry.Ident.UserId) ?? string.Empty;
-        var isPaused = entry.SelfPermissions.IsPaused();
+        var ownPaused = entry.SelfPermissions.IsPaused();
+        var otherPaused = entry.OtherPermissions.IsPaused();
+        var maskAsOffline = otherPaused && !ownPaused;
+        var isPaused = ownPaused;
+        var isOnline = entry.IsOnline && !maskAsOffline;
+        var isVisible = entry.IsVisible && !maskAsOffline;
 
         return new PairUiEntry(
             entry,
             alias,
             displayName,
             note,
-            entry.IsVisible,
-            entry.IsOnline,
+            isVisible,
+            isOnline,
             entry.IsDirectlyPaired,
             entry.IsOneSided,
             entry.HasAnyConnection,

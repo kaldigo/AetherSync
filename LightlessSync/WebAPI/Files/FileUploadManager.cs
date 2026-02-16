@@ -3,14 +3,16 @@ using LightlessSync.API.Dto.Files;
 using LightlessSync.API.Routes;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Collections.Concurrent;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -21,7 +23,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private readonly FileTransferOrchestrator _orchestrator;
     private readonly ServerConfigurationManager _serverManager;
     private readonly ConcurrentDictionary<string, DateTime> _verifiedUploadedHashes = new(StringComparer.Ordinal);
-    private readonly object _currentUploadsLock = new();
+    private readonly Lock _currentUploadsLock = new();
+    private readonly Lock _uploadThrottleLock = new();
+    private UploadThrottle? _uploadThrottle;
     private readonly Dictionary<string, FileTransfer> _currentUploadsByHash = new(StringComparer.Ordinal);
     private CancellationTokenSource? _uploadCancellationTokenSource = new();
 
@@ -52,6 +56,36 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 return CurrentUploads.Count > 0;
             }
+        }
+    }
+
+    private UploadThrottle? GetOrCreateUploadThrottle(out int maxChunkBytes)
+    {
+        var cfg = _lightlessConfigService.Current;
+
+        if (cfg.UploadSpeedLimitInBytes <= 0)
+        {
+            maxChunkBytes = 0;
+            return null;
+        }
+
+        long bytesPerSecLong = cfg.UploadSpeedType switch
+        {
+            DownloadSpeeds.Bps => cfg.UploadSpeedLimitInBytes,
+            DownloadSpeeds.KBps => (long)cfg.UploadSpeedLimitInBytes * 1024L,
+            DownloadSpeeds.MBps => (long)cfg.UploadSpeedLimitInBytes * 1024L * 1024L,
+            _ => (long)cfg.UploadSpeedLimitInBytes * 1024L * 1024L,
+        };
+
+        var bytesPerSec = (int)Math.Clamp(bytesPerSecLong, 1, int.MaxValue);
+
+        maxChunkBytes = Math.Min(Math.Clamp(bytesPerSec / 4, 512, 64 * 1024), bytesPerSec);
+
+        lock (_uploadThrottleLock)
+        {
+            _uploadThrottle ??= new UploadThrottle(bytesPerSec);
+            _uploadThrottle.SetRate(bytesPerSec);
+            return _uploadThrottle;
         }
     }
 
@@ -258,6 +292,13 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         using var ms = new MemoryStream(compressedFile);
 
+        Stream uploadStream = ms;
+        var throttle = GetOrCreateUploadThrottle(out var maxChunkBytes);
+        if (throttle != null)
+        {
+            uploadStream = new ThrottledReadStream(ms, throttle, maxChunkBytes);
+        }
+
         Progress<UploadProgress>? prog = !postProgress ? null : new((prog) =>
         {
             try
@@ -280,8 +321,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             }
         });
 
-        var streamContent = new ProgressableStreamContent(ms, prog);
+        var streamContent = new ProgressableStreamContent(uploadStream, prog);
         streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
         HttpResponseMessage response;
         if (!munged)
             response = await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadFullPath(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false);
@@ -402,4 +444,124 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             }
         }
     }
+
+    private sealed class UploadThrottle
+    {
+        private readonly Lock _lockObj = new();
+        private int _bytesPerSec;
+        private double _tokens;
+        private double _capacity;
+        private long _lastTicks;
+
+        public UploadThrottle(int bytesPerSec)
+        {
+            SetRate(bytesPerSec);
+        }
+
+        public void SetRate(int bytesPerSec)
+        {
+            lock (_lockObj)
+            {
+                _bytesPerSec = Math.Max(0, bytesPerSec);
+                _capacity = _bytesPerSec;
+                _tokens = Math.Min(_tokens, _capacity);
+                _lastTicks = Stopwatch.GetTimestamp();
+            }
+        }
+
+        public async ValueTask WaitAsync(int bytes, CancellationToken ct)
+        {
+            if (bytes <= 0) return;
+
+            while (true)
+            {
+                TimeSpan delay;
+                lock (_lockObj)
+                {
+                    if (_bytesPerSec <= 0) return;
+
+                    RefillLocked();
+
+                    if (_tokens >= bytes)
+                    {
+                        _tokens -= bytes;
+                        return;
+                    }
+
+                    var deficit = bytes - _tokens;
+                    _tokens = 0;
+                    delay = TimeSpan.FromSeconds(deficit / (double)_bytesPerSec);
+                }
+
+                if (delay < TimeSpan.FromMilliseconds(1))
+                    delay = TimeSpan.FromMilliseconds(1);
+
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+            }
+        }
+
+        private void RefillLocked()
+        {
+            var now = Stopwatch.GetTimestamp();
+            var elapsedSeconds = (now - _lastTicks) / (double)Stopwatch.Frequency;
+            if (elapsedSeconds <= 0) return;
+
+            _lastTicks = now;
+            _tokens = Math.Min(_capacity, _tokens + elapsedSeconds * _bytesPerSec);
+        }
+    }
+
+    private sealed class ThrottledReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly UploadThrottle _throttle;
+        private readonly int _maxChunk;
+
+        public ThrottledReadStream(Stream inner, UploadThrottle throttle, int maxChunk)
+        {
+            _inner = inner;
+            _throttle = throttle;
+            _maxChunk = Math.Max(1, maxChunk);
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => _inner.SetLength(value);
+
+        public override int Read(byte[] buffer, int offset, int count)
+            => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var toRead = Math.Min(count, _maxChunk);
+            var read = await _inner.ReadAsync(buffer.AsMemory(offset, toRead), cancellationToken).ConfigureAwait(false);
+            if (read > 0)
+                await _throttle.WaitAsync(read, cancellationToken).ConfigureAwait(false);
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var toRead = Math.Min(buffer.Length, _maxChunk);
+            var read = await _inner.ReadAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
+            if (read > 0)
+                await _throttle.WaitAsync(read, cancellationToken).ConfigureAwait(false);
+            return read;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => _inner.WriteAsync(buffer, cancellationToken);
+    }
+
 }

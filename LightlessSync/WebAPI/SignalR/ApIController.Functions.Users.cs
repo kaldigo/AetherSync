@@ -83,6 +83,24 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<BroadcastStatusBatchDto>(nameof(AreUsersBroadcasting), hashedCids).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<UserBlacklistDto>> UserGetBlacklistedUsers()
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
+    }
+
+    public async Task UserBlacklist(string targetUid)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub!.InvokeAsync(nameof(UserBlacklist), targetUid).ConfigureAwait(false);
+    }
+
+    public async Task UserUnblacklist(string targetUid)
+    {
+        if(!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub!.InvokeAsync(nameof(UserUnblacklist), targetUid).ConfigureAwait(false);
+    }
+
     public async Task<TimeSpan?> GetBroadcastTtl()
     {
         CheckConnection();

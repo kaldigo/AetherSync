@@ -8,13 +8,16 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 {
     private const int _hardLimit = 32;
     private readonly LightlessConfigService _configService;
-    private readonly object _limitLock = new();
+    private readonly Lock _disposeGate = new();
+    private readonly Lock _limitLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _semaphore;
     private int _currentLimit;
     private int _pendingReductions;
     private int _pendingIncrements;
     private int _waiting;
     private int _inFlight;
+    private int _isDisposed;
 
     public PairProcessingLimiter(ILogger<PairProcessingLimiter> logger, LightlessMediator mediator, LightlessConfigService configService)
         : base(logger, mediator)
@@ -36,8 +39,10 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
     {
         lock (_limitLock)
         {
-            var enabled = IsEnabled;
-            var limit = enabled ? _currentLimit : CalculateLimit();
+            var currentConfig = _configService.Current;
+            var enabled = currentConfig.EnablePairProcessingLimiter;
+
+            var limit = enabled ? _currentLimit : _hardLimit;
             var waiting = Math.Max(0, Volatile.Read(ref _waiting));
             var inFlight = Math.Max(0, Volatile.Read(ref _inFlight));
             return new PairProcessingLimiterSnapshot(enabled, limit, inFlight, waiting);
@@ -45,28 +50,63 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
     }
 
     private bool IsEnabled => _configService.Current.EnablePairProcessingLimiter;
+    private bool IsDisposed => Volatile.Read(ref _isDisposed) != 0;
 
     private async ValueTask<IAsyncDisposable> WaitInternalAsync(CancellationToken token)
     {
-        if (!IsEnabled)
+        if (IsDisposed)
         {
             return NoopReleaser.Instance;
         }
 
+        var enabledAtEntry = IsEnabled;
+        if (!enabledAtEntry)
+        {
+            return NoopReleaser.Instance;
+        }
+
+        CancellationTokenSource? linkedTokenSource = null;
         Interlocked.Increment(ref _waiting);
         try
         {
-            await _semaphore.WaitAsync(token).ConfigureAwait(false);
+            lock (_disposeGate)
+            {
+                if (IsDisposed)
+                {
+                    return NoopReleaser.Instance;
+                }
+
+                linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
+            }
+
+            await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            return NoopReleaser.Instance;
+        }
+        catch (ObjectDisposedException) when (_disposeCts.IsCancellationRequested || IsDisposed)
+        {
+            return NoopReleaser.Instance;
         }
         catch
         {
-            Interlocked.Decrement(ref _waiting);
             throw;
         }
+        finally
+        {
+            linkedTokenSource?.Dispose();
+            Interlocked.Decrement(ref _waiting);
+        }
 
-        Interlocked.Decrement(ref _waiting);
+        if (IsDisposed)
+        {
+            TryReleaseSemaphore();
+            return NoopReleaser.Instance;
+        }
 
-        if (!IsEnabled)
+        var enabledAfterWait = IsEnabled;
+        if (!enabledAfterWait)
         {
             TryReleaseSemaphore();
             return NoopReleaser.Instance;
@@ -80,8 +120,14 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
     {
         lock (_limitLock)
         {
-            var enabled = IsEnabled;
-            var desiredLimit = CalculateLimit();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            var currentConfig = _configService.Current;
+            var enabled = currentConfig.EnablePairProcessingLimiter;
+            var desiredLimit = Math.Clamp(currentConfig.MaxConcurrentPairApplications, 1, _hardLimit);
 
             if (!enabled)
             {
@@ -99,6 +145,7 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 
             if (desiredLimit == _currentLimit)
             {
+                AlignAvailableSlotsToLimit(desiredLimit);
                 return;
             }
 
@@ -142,6 +189,42 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         }
     }
 
+    private void AlignAvailableSlotsToLimit(int desiredLimit)
+    {
+        var inFlight = Math.Max(0, Volatile.Read(ref _inFlight));
+        var targetAvailable = Math.Max(0, desiredLimit - inFlight);
+        var requestedReduction = Math.Max(0, _semaphore.CurrentCount - targetAvailable);
+        if (requestedReduction <= 0)
+        {
+            return;
+        }
+
+        var removed = 0;
+        while (removed < requestedReduction && _semaphore.Wait(0))
+        {
+            removed++;
+        }
+
+        var remaining = requestedReduction - removed;
+        if (remaining > 0)
+        {
+            _pendingReductions += remaining;
+        }
+
+        if (_pendingIncrements > 0)
+        {
+            var offset = Math.Min(_pendingIncrements, _pendingReductions);
+            _pendingIncrements -= offset;
+            _pendingReductions -= offset;
+        }
+
+        if (removed > 0 || remaining > 0)
+        {
+            Logger.LogDebug("Pair processing available slots realigned to {targetAvailable} (removed: {removed}, pending reductions: {pending})",
+                targetAvailable, removed, _pendingReductions);
+        }
+    }
+
     private int CalculateLimit()
     {
         var configured = _configService.Current.MaxConcurrentPairApplications;
@@ -165,6 +248,10 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
             Logger.LogDebug(ex, "Attempted to release {count} pair processing slots but semaphore is already at the hard limit.", count);
             return false;
         }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
     }
 
     private void ReleaseOne()
@@ -173,6 +260,11 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         if (inFlight < 0)
         {
             Interlocked.Exchange(ref _inFlight, 0);
+        }
+
+        if (IsDisposed)
+        {
+            return;
         }
 
         if (!IsEnabled)
@@ -205,13 +297,26 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
         if (!disposing)
         {
+            base.Dispose(disposing);
             return;
         }
 
+        lock (_disposeGate)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _isDisposed, 1);
+            _disposeCts.Cancel();
+        }
+
+        base.Dispose(disposing);
         _semaphore.Dispose();
+        _disposeCts.Dispose();
     }
 
     private sealed class Releaser : IAsyncDisposable

@@ -62,7 +62,7 @@ public sealed class PairConnection
     public IndividualPairStatus? IndividualPairStatus { get; private set; }
     public Dictionary<string, GroupPairRelationship> Groups { get; }
 
-    public bool IsPaused => SelfToOtherPermissions.IsPaused();
+    public bool IsPaused => SelfToOtherPermissions.IsPaused() || OtherToSelfPermissions.IsPaused();
     public bool IsDirectlyPaired => IndividualPairStatus is not null && IndividualPairStatus != API.Data.Enum.IndividualPairStatus.None;
     public bool IsOneSided => IndividualPairStatus == API.Data.Enum.IndividualPairStatus.OneSided;
     public bool HasAnyConnection => IsDirectlyPaired || Groups.Count > 0;

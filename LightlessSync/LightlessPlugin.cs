@@ -76,6 +76,8 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly PairHandlerRegistry _pairHandlerRegistry;
     private readonly IServiceScopeFactory _serviceScopeFactory;
+    private readonly PairStateCache _pairStateCache;
+    private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
 
@@ -83,13 +85,18 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
         ServerConfigurationManager serverConfigurationManager,
         DalamudUtilService dalamudUtil,
         PairHandlerRegistry pairHandlerRegistry,
-        IServiceScopeFactory serviceScopeFactory, LightlessMediator mediator) : base(logger, mediator)
+        IServiceScopeFactory serviceScopeFactory,
+        PairStateCache pairStateCache,
+        PairPerformanceMetricsCache pairPerformanceMetricsCache,
+        LightlessMediator mediator) : base(logger, mediator)
     {
         _lightlessConfigService = lightlessConfigService;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtil = dalamudUtil;
         _pairHandlerRegistry = pairHandlerRegistry;
         _serviceScopeFactory = serviceScopeFactory;
+        _pairStateCache = pairStateCache;
+        _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -156,6 +163,8 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     {
         Logger?.LogDebug("Client logout");
 
+        _pairStateCache.ClearAll();
+        _pairPerformanceMetricsCache.ClearAll();
         _runtimeServiceScope?.Dispose();
     }
 
@@ -179,8 +188,8 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
                 Mediator.Publish(new SwitchToIntroUiMessage());
                 return;
             }
-            _runtimeServiceScope.ServiceProvider.GetRequiredService<CacheCreationService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<TransientResourceManager>();
+            _runtimeServiceScope.ServiceProvider.GetRequiredService<CacheCreationService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<VisibleUserDataDistributor>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<NotificationService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<NameplateService>();

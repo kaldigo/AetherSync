@@ -45,6 +45,9 @@ public sealed class OptimizationSummaryCard
     }
 
     public bool Draw(int activeDownloads)
+        => Draw(activeDownloads, default);
+
+    public bool Draw(int activeDownloads, DownloadSummary downloadSummary)
     {
         var totals = GetPerformanceTotals();
         var scale = ImGuiHelpers.GlobalScale;
@@ -58,7 +61,14 @@ public sealed class OptimizationSummaryCard
         var lineSpacing = summaryItemSpacing.Y;
         var statsContentHeight = (lineHeight * 2f) + lineSpacing;
         var summaryHeight = MathF.Max(56f * scale, statsContentHeight + (summaryPadding.Y * 2f) + (cellPadding.Y * 2f));
-        var activeUploads = _fileTransferManager.GetCurrentUploadsSnapshot().Count(upload => !upload.IsTransferred);
+        var uploadSummary = GetUploadSummary();
+        var activeUploads = uploadSummary.ActiveUploads;
+        var uploadValue = BuildUploadValue(uploadSummary);
+        var downloadValue = BuildDownloadValue(downloadSummary);
+        var uploadTooltip = BuildUploadTooltip(uploadSummary);
+        var downloadTooltip = BuildDownloadTooltip(downloadSummary);
+        var uploadLabel = uploadValue;
+        var downloadLabel = downloadValue;
 
         var textureButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Images);
         var modelButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ProjectDiagram);
@@ -118,28 +128,71 @@ public sealed class OptimizationSummaryCard
                         ImGui.TableNextColumn();
                         var availableHeight = summaryHeight - (summaryPadding.Y * 2f) - (cellPadding.Y * 2f);
                         var verticalPad = MathF.Max(0f, (availableHeight - statsContentHeight) * 0.5f);
-                        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
+                        var separatorTop = ImGui.GetWindowPos().Y + summaryPadding.Y;
+                        var separatorBottom = ImGui.GetWindowPos().Y + summaryHeight - summaryPadding.Y;
+                        var uploadTextWidth = string.IsNullOrEmpty(uploadLabel) ? 0f : ImGui.CalcTextSize(uploadLabel).X;
+                        var downloadTextWidth = string.IsNullOrEmpty(downloadLabel) ? 0f : ImGui.CalcTextSize(downloadLabel).X;
+                        var transferTextWidth = MathF.Max(uploadTextWidth, downloadTextWidth);
+                        var transferTextSpacing = transferTextWidth > 0f ? 6f * scale : 0f;
+                        var transferIconWidth = GetIconWidth(FontAwesomeIcon.ArrowUp);
+                        var transferRightPadding = summaryItemSpacing.X * 0.25f;
+                        var transferWidth = transferTextWidth + transferTextSpacing + transferIconWidth + transferRightPadding;
+                        if (ImGui.BeginTable("optimizationSummaryStats", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoSavedSettings))
                         {
-                            if (verticalPad > 0f)
+                            ImGui.TableSetupColumn("CoreStats", ImGuiTableColumnFlags.WidthStretch, 1f);
+                            ImGui.TableSetupColumn("Transfers", ImGuiTableColumnFlags.WidthFixed, transferWidth);
+                            ImGui.TableNextRow();
+
+                            ImGui.TableNextColumn();
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
                             {
-                                ImGui.Dummy(new Vector2(0f, verticalPad));
+                                if (verticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                }
+                                DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM usage", vramValue, vramTooltip, scale);
+                                if (lineSpacing > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, lineSpacing));
+                                }
+                                DrawOptimizationStatLine(FontAwesomeIcon.ProjectDiagram, UIColors.Get("LightlessPurple"), "Triangles", triangleValue, triangleTooltip, scale);
+                                if (verticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                }
                             }
-                            DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM usage", vramValue, vramTooltip, scale);
-                            if (lineSpacing > 0f)
+
+                            ImGui.TableNextColumn();
+                            var transferSeparatorX = ImGui.GetCursorScreenPos().X - (summaryItemSpacing.X * 0.5f);
+                            ImGui.GetWindowDrawList().AddLine(
+                                new Vector2(transferSeparatorX, separatorTop),
+                                new Vector2(transferSeparatorX, separatorBottom),
+                                ImGui.ColorConvertFloat4ToU32(accentBorder),
+                                MathF.Max(1f, 1f * scale));
+
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
                             {
-                                ImGui.Dummy(new Vector2(0f, lineSpacing));
+                                if (verticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                }
+                                DrawOptimizationTransferLine(FontAwesomeIcon.ArrowUp, UIColors.Get("LightlessGreen"), uploadTooltip, uploadValue, transferTextWidth, transferTextSpacing, scale);
+                                if (lineSpacing > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, lineSpacing));
+                                }
+                                DrawOptimizationTransferLine(FontAwesomeIcon.ArrowDown, UIColors.Get("LightlessYellow"), downloadTooltip, downloadValue, transferTextWidth, transferTextSpacing, scale);
+                                if (verticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                }
                             }
-                            DrawOptimizationStatLine(FontAwesomeIcon.ProjectDiagram, UIColors.Get("LightlessPurple"), "Triangles", triangleValue, triangleTooltip, scale);
-                            if (verticalPad > 0f)
-                            {
-                                ImGui.Dummy(new Vector2(0f, verticalPad));
-                            }
+
+                            ImGui.EndTable();
                         }
 
                         ImGui.TableNextColumn();
                         var separatorX = ImGui.GetCursorScreenPos().X - cellPadding.X;
-                        var separatorTop = ImGui.GetWindowPos().Y + summaryPadding.Y;
-                        var separatorBottom = ImGui.GetWindowPos().Y + summaryHeight - summaryPadding.Y;
                         ImGui.GetWindowDrawList().AddLine(
                             new Vector2(separatorX, separatorTop),
                             new Vector2(separatorX, separatorBottom),
@@ -557,6 +610,154 @@ public sealed class OptimizationSummaryCard
         return ImGui.CalcTextSize(icon.ToIconString()).X;
     }
 
+    private UploadSummary GetUploadSummary()
+    {
+        var currentUploads = _fileTransferManager.GetCurrentUploadsSnapshot();
+        int totalUploads = currentUploads.Count;
+        int doneUploads = 0;
+        long totalUploaded = 0;
+        long totalToUpload = 0;
+
+        foreach (var upload in currentUploads)
+        {
+            if (upload.IsTransferred)
+            {
+                doneUploads++;
+            }
+
+            totalUploaded += upload.Transferred;
+            totalToUpload += upload.Total;
+        }
+
+        return new UploadSummary(totalUploads, doneUploads, totalUploaded, totalToUpload);
+    }
+
+    private static string BuildUploadValue(UploadSummary summary)
+    {
+        if (!summary.HasUploads)
+        {
+            return string.Empty;
+        }
+
+        return summary.TotalUploads > 0
+            ? $"{summary.DoneUploads}/{summary.TotalUploads}"
+            : $"{UiSharedService.ByteToString(summary.TransferredBytes)}/{UiSharedService.ByteToString(summary.TotalBytes)}";
+    }
+
+    private static string BuildDownloadValue(DownloadSummary summary)
+    {
+        if (!summary.HasDownloads)
+        {
+            return string.Empty;
+        }
+
+        return summary.TotalFiles > 0
+            ? $"{summary.TransferredFiles}/{summary.TotalFiles}"
+            : $"{UiSharedService.ByteToString(summary.TransferredBytes)}/{UiSharedService.ByteToString(summary.TotalBytes)}";
+    }
+
+    private static string BuildUploadTooltip(UploadSummary summary)
+    {
+        if (!summary.HasUploads)
+        {
+            return "No uploads in progress";
+        }
+
+        var countText = summary.TotalUploads > 0
+            ? $"{summary.DoneUploads}/{summary.TotalUploads}"
+            : "n/a";
+
+        if (summary.TotalBytes > 0)
+        {
+            var bytesText =
+                $"{UiSharedService.ByteToString(summary.TransferredBytes)}/{UiSharedService.ByteToString(summary.TotalBytes)}";
+            return $"Uploads in progress\n{countText} ({bytesText})";
+        }
+
+        return $"Uploads in progress\n{countText}";
+    }
+
+    private static string BuildDownloadTooltip(DownloadSummary summary)
+    {
+        if (!summary.HasDownloads)
+        {
+            return "No downloads in progress";
+        }
+
+        var countText = summary.TotalFiles > 0
+            ? $"{summary.TransferredFiles}/{summary.TotalFiles}"
+            : "n/a";
+
+        if (summary.TotalBytes > 0)
+        {
+            var bytesText =
+                $"{UiSharedService.ByteToString(summary.TransferredBytes)}/{UiSharedService.ByteToString(summary.TotalBytes)}";
+            return $"Downloads in progress\n{countText} ({bytesText})";
+        }
+
+        return $"Downloads in progress\n{countText}";
+    }
+
+    private void DrawOptimizationTransferLine(
+        FontAwesomeIcon icon,
+        Vector4 iconColor,
+        string tooltip,
+        string value,
+        float reservedTextWidth,
+        float textSpacing,
+        float scale)
+    {
+        ImGui.AlignTextToFramePadding();
+        float startX = ImGui.GetCursorPosX();
+        float startY = ImGui.GetCursorPosY();
+        bool hovered = false;
+        Vector2 afterTextPos;
+        if (!string.IsNullOrEmpty(value))
+        {
+            ImGui.TextUnformatted(value);
+            hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+            afterTextPos = ImGui.GetCursorPos();
+        }
+        else
+        {
+            ImGui.Dummy(new Vector2(reservedTextWidth, ImGui.GetTextLineHeight()));
+            afterTextPos = ImGui.GetCursorPos();
+        }
+
+        ImGui.SetCursorPos(new Vector2(startX + reservedTextWidth + textSpacing, startY));
+        _uiSharedService.IconText(icon, iconColor);
+        hovered |= ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        ImGui.SetCursorPos(afterTextPos);
+        if (hovered)
+        {
+            DrawTransferTooltip(tooltip);
+        }
+    }
+
+    private static void DrawTransferTooltip(string text)
+    {
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
+        if (text.Contains(UiSharedService.TooltipSeparator, StringComparison.Ordinal))
+        {
+            var splitText = text.Split(UiSharedService.TooltipSeparator, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < splitText.Length; i++)
+            {
+                ImGui.TextUnformatted(splitText[i]);
+                if (i != splitText.Length - 1)
+                {
+                    ImGui.Separator();
+                }
+            }
+        }
+        else
+        {
+            ImGui.TextUnformatted(text);
+        }
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
+    }
+
     private readonly record struct OptimizationStatTooltip(string Title, string Description, Vector4 TitleColor, IReadOnlyList<OptimizationTooltipLine> Lines);
 
     private static void DrawOptimizationStatTooltip(OptimizationStatTooltip tooltip)
@@ -787,4 +988,17 @@ public sealed class OptimizationSummaryCard
         bool HasTriangleData,
         bool HasOriginalTriangles,
         bool HasEffectiveTriangles);
+
+    [StructLayout(LayoutKind.Auto)]
+    public readonly record struct DownloadSummary(int TotalFiles, int TransferredFiles, long TransferredBytes, long TotalBytes)
+    {
+        public bool HasDownloads => TotalFiles > 0 || TotalBytes > 0;
+    }
+
+    [StructLayout(LayoutKind.Auto)]
+    private readonly record struct UploadSummary(int TotalUploads, int DoneUploads, long TransferredBytes, long TotalBytes)
+    {
+        public int ActiveUploads => Math.Max(0, TotalUploads - DoneUploads);
+        public bool HasUploads => TotalUploads > 0 || TotalBytes > 0;
+    }
 }

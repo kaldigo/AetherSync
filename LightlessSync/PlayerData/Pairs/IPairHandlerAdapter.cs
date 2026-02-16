@@ -15,10 +15,13 @@ public interface IPairHandlerAdapter : IDisposable, IPairPerformanceSubject
     long LastAppliedDataBytes { get; }
     new string? PlayerName { get; }
     string PlayerNameHash { get; }
+    nint PlayerCharacter { get; }
     uint PlayerCharacterId { get; }
     DateTime? LastDataReceivedAt { get; }
     DateTime? LastApplyAttemptAt { get; }
     DateTime? LastSuccessfulApplyAt { get; }
+    string? LastDownloadCancelReason { get; }
+    DateTime? LastDownloadCancelAt { get; }
     string? LastFailureReason { get; }
     IReadOnlyList<string> LastBlockingConditions { get; }
     bool IsApplying { get; }
@@ -39,4 +42,5 @@ public interface IPairHandlerAdapter : IDisposable, IPairPerformanceSubject
     void LoadCachedCharacterData(CharacterData data);
     void SetUploading(bool uploading);
     void SetPaused(bool paused);
+    PairVisibilityDebugInfo GetVisibilityDebugInfo();
 }

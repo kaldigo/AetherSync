@@ -27,7 +27,7 @@ public sealed class ChatEmoteService : IDisposable
     private readonly ConcurrentDictionary<string, EmoteEntry> _emotes = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _downloadGate = new(3, 3);
 
-    private readonly object _loadLock = new();
+    private readonly Lock _loadLock = new();
     private Task? _loadTask;
 
     public ChatEmoteService(ILogger<ChatEmoteService> logger, HttpClient httpClient, UiSharedService uiSharedService, ChatConfigService chatConfigService)

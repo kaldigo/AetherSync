@@ -18,6 +18,8 @@ public class VisibleUserDataDistributor : DisposableMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileUploadManager _fileTransferManager;
     private readonly PairLedger _pairLedger;
+    private readonly PairPauseService _pauseService;
+    private readonly PerformanceCollectorService _performanceCollector;
     private CharacterData? _lastCreatedData;
     private CharacterData? _uploadingCharacterData = null;
     private readonly List<UserData> _previouslyVisiblePlayers = [];
@@ -27,13 +29,17 @@ public class VisibleUserDataDistributor : DisposableMediatorSubscriberBase
     private readonly CancellationTokenSource _runtimeCts = new();
 
     public VisibleUserDataDistributor(ILogger<VisibleUserDataDistributor> logger, ApiController apiController, DalamudUtilService dalamudUtil,
-        PairLedger pairLedger, LightlessMediator mediator, FileUploadManager fileTransferManager) : base(logger, mediator)
+        PairLedger pairLedger, PairPauseService pauseService, LightlessMediator mediator, FileUploadManager fileTransferManager,
+        PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
         _apiController = apiController;
         _dalamudUtil = dalamudUtil;
         _pairLedger = pairLedger;
+        _pauseService = pauseService;
         _fileTransferManager = fileTransferManager;
-        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) => FrameworkOnUpdate());
+        _performanceCollector = performanceCollector;
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
+            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", FrameworkOnUpdate));
         Mediator.Subscribe<CharacterDataCreatedMessage>(this, (msg) =>
         {
             var newData = msg.CharacterData;
@@ -168,5 +174,7 @@ public class VisibleUserDataDistributor : DisposableMediatorSubscriberBase
     }
 
     private List<UserData> GetVisibleUsers()
-        => [.. _pairLedger.GetVisiblePairs().Where(connection => connection.IsOnline).Select(connection => connection.User)];
+        => [.. _pairLedger.GetVisiblePairs()
+            .Where(connection => connection.IsOnline && !_pauseService.IsPaused(connection))
+            .Select(connection => connection.User)];
 }

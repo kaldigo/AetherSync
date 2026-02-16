@@ -9,6 +9,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 {
     private readonly DalamudUtilService _dalamudUtil;
     private readonly PairUiService _pairUiService;
+    private readonly BlacklistService _blacklistService;
     private readonly Lazy<WebAPI.ApiController> _apiController;
     private readonly Lock _syncRoot = new();
     private readonly List<PairRequestEntry> _requests = [];
@@ -17,11 +18,12 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
     private static readonly TimeSpan _expiration = TimeSpan.FromMinutes(5);
 
     public PairRequestService(
-        ILogger<PairRequestService> logger, 
-        LightlessMediator mediator, 
-        DalamudUtilService dalamudUtil, 
-        PairUiService pairUiService, 
-        Lazy<WebAPI.ApiController> apiController)
+        ILogger<PairRequestService> logger,
+        LightlessMediator mediator,
+        DalamudUtilService dalamudUtil,
+        PairUiService pairUiService,
+        Lazy<WebAPI.ApiController> apiController,
+        BlacklistService blacklistService)
         : base(logger, mediator)
     {
         _dalamudUtil = dalamudUtil;
@@ -41,6 +43,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
                 Mediator.Publish(new PairRequestsUpdatedMessage());
             }
         });
+        _blacklistService = blacklistService;
     }
 
     public PairRequestDisplay RegisterIncomingRequest(string hashedCid, string messageTemplate)
@@ -57,6 +60,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         {
             CleanupExpiredUnsafe();
             var index = _requests.FindIndex(r => string.Equals(r.HashedCid, hashedCid, StringComparison.Ordinal));
+
             if (index >= 0)
             {
                 _requests[index] = entry;
@@ -81,13 +85,11 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         lock (_syncRoot)
         {
             CleanupExpiredUnsafe();
-            entries = _requests
-                .OrderByDescending(r => r.ReceivedAt)
-                .ToList();
+            entries = [.. _requests.OrderByDescending(r => r.ReceivedAt)];
         }
 
         return _dalamudUtil.IsOnFrameworkThread
-            ? entries.Select(ToDisplay).ToList()
+            ? [.. entries.Select(ToDisplay)]
             : _dalamudUtil.RunOnFrameworkThread(() => entries.Select(ToDisplay).ToList()).GetAwaiter().GetResult();
     }
 
@@ -161,9 +163,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         }
 
         var snapshot = _pairUiService.GetSnapshot();
-        var pair = snapshot.PairsByUid.Values
-            .Where(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()))
-            .FirstOrDefault(p => string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
+        var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
 
         if (pair != null)
         {

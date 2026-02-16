@@ -38,11 +38,22 @@ public sealed class TextureDownscaleService
 
     private readonly TaskRegistry<string> _downscaleDeduplicator = new();
     private readonly ConcurrentDictionary<string, string> _downscaledPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _downscaleSemaphore = new(4);
     private readonly SemaphoreSlim _compressionSemaphore = new(1);
     private static readonly IReadOnlyDictionary<int, TextureCompressionTarget> BlockCompressedFormatMap =
         new Dictionary<int, TextureCompressionTarget>
         {
+            // TexFile.TextureFormat values
+            [unchecked((int)TexFile.TextureFormat.BC1)] = TextureCompressionTarget.BC1,
+            [unchecked((int)TexFile.TextureFormat.BC2)] = TextureCompressionTarget.BC3,
+            [unchecked((int)TexFile.TextureFormat.BC3)] = TextureCompressionTarget.BC3,
+            [unchecked((int)TexFile.TextureFormat.BC5)] = TextureCompressionTarget.BC5,
+            [unchecked((int)TexFile.TextureFormat.BC7)] = TextureCompressionTarget.BC7,
+            [0x6120] = TextureCompressionTarget.BC4, // BC4 format
+            [0x6330] = TextureCompressionTarget.BC7, // BC6H treated as BC7 for detection
+
+            // DXGI_FORMAT values (used when downscaling from DXGI metadata)
             [70] = TextureCompressionTarget.BC1, // DXGI_FORMAT_BC1_TYPELESS
             [71] = TextureCompressionTarget.BC1, // DXGI_FORMAT_BC1_UNORM
             [72] = TextureCompressionTarget.BC1, // DXGI_FORMAT_BC1_UNORM_SRGB
@@ -86,20 +97,44 @@ public sealed class TextureDownscaleService
         _processingQueue = processingQueue;
     }
 
-    public void ScheduleDownscale(string hash, string filePath, TextureMapKind mapKind)
-        => ScheduleDownscale(hash, filePath, () => mapKind);
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        TextureMapKind mapKind,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(hash, filePath, () => mapKind, preserveOriginal: false, cancellationToken);
 
-    public void ScheduleDownscale(string hash, string filePath, Func<TextureMapKind> mapKindFactory)
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        Func<TextureMapKind> mapKindFactory,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(hash, filePath, mapKindFactory, preserveOriginal: false, cancellationToken);
+
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        Func<TextureMapKind> mapKindFactory,
+        bool preserveOriginal,
+        CancellationToken cancellationToken = default)
     {
         if (!filePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)) return;
+        if (_suppressedHashes.ContainsKey(hash)) return;
+        if (cancellationToken.IsCancellationRequested) return;
         if (_downscaleDeduplicator.TryGetExisting(hash, out _)) return;
 
         _downscaleDeduplicator.GetOrStart(hash, () => _processingQueue.Enqueue(async token =>
         {
+            token.ThrowIfCancellationRequested();
+
             TextureMapKind mapKind;
             try
             {
                 mapKind = mapKindFactory();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -107,8 +142,8 @@ public sealed class TextureDownscaleService
                 return;
             }
 
-            await DownscaleInternalAsync(hash, filePath, mapKind).ConfigureAwait(false);
-        }, CancellationToken.None));
+            await DownscaleInternalAsync(hash, filePath, mapKind, preserveOriginal, token).ConfigureAwait(false);
+        }, cancellationToken, $"Downscale {hash}"));
     }
 
     public bool ShouldScheduleDownscale(string filePath)
@@ -120,6 +155,31 @@ public sealed class TextureDownscaleService
         return performanceConfig.EnableNonIndexTextureMipTrim
             || performanceConfig.EnableIndexTextureDownscale
             || performanceConfig.EnableUncompressedTextureCompression;
+    }
+
+    public void SetDownscaleSuppressed(IEnumerable<string> hashes, bool suppressed)
+    {
+        if (hashes is null)
+        {
+            return;
+        }
+
+        foreach (var hash in hashes)
+        {
+            if (string.IsNullOrWhiteSpace(hash))
+            {
+                continue;
+            }
+
+            if (suppressed)
+            {
+                _suppressedHashes[hash] = 1;
+            }
+            else
+            {
+                _suppressedHashes.TryRemove(hash, out _);
+            }
+        }
     }
 
     public string GetPreferredPath(string hash, string originalPath)
@@ -137,6 +197,23 @@ public sealed class TextureDownscaleService
         }
 
         return originalPath;
+    }
+
+    public bool TryClearDownscaledTexture(string hash, bool deleteFile = true)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return false;
+        }
+
+        _downscaledPaths.TryRemove(hash, out var tracked);
+        var path = tracked ?? GetExistingDownscaledPath(hash);
+        if (deleteFile && !string.IsNullOrEmpty(path))
+        {
+            TryDelete(path);
+        }
+
+        return !string.IsNullOrEmpty(path);
     }
 
     public Task WaitForPendingJobsAsync(IEnumerable<string>? hashes, CancellationToken token)
@@ -170,17 +247,26 @@ public sealed class TextureDownscaleService
         return Task.WhenAll(pending).WaitAsync(token);
     }
 
-    private async Task DownscaleInternalAsync(string hash, string sourcePath, TextureMapKind mapKind)
+    private async Task DownscaleInternalAsync(
+        string hash,
+        string sourcePath,
+        TextureMapKind mapKind,
+        bool preserveOriginal,
+        CancellationToken cancellationToken)
     {
         TexHeaderInfo? headerInfo = null;
         string? destination = null;
         int targetMaxDimension = 0;
         bool onlyDownscaleUncompressed = false;
         bool? isIndexTexture = null;
+        var downscaleSemaphoreHeld = false;
 
-        await _downscaleSemaphore.WaitAsync().ConfigureAwait(false);
+        await _downscaleSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        downscaleSemaphoreHeld = true;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (!File.Exists(sourcePath))
             {
                 _logger.LogWarning("Cannot downscale texture {Hash}; source path missing: {Path}", hash, sourcePath);
@@ -204,8 +290,8 @@ public sealed class TextureDownscaleService
             destination = Path.Combine(GetDownscaledDirectory(), $"{hash}.tex");
             if (File.Exists(destination))
             {
-                RegisterDownscaledTexture(hash, sourcePath, destination);
-                await TryAutoCompressAsync(hash, destination, mapKind, null).ConfigureAwait(false);
+                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
+                await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -214,9 +300,9 @@ public sealed class TextureDownscaleService
             if (!indexTexture)
             {
                 if (performanceConfig.EnableNonIndexTextureMipTrim
-                    && await TryDropTopMipAsync(hash, sourcePath, destination, targetMaxDimension, onlyDownscaleUncompressed, headerInfo).ConfigureAwait(false))
+                    && await TryDropTopMipAsync(hash, sourcePath, destination, targetMaxDimension, onlyDownscaleUncompressed, preserveOriginal, headerInfo).ConfigureAwait(false))
                 {
-                    await TryAutoCompressAsync(hash, destination, mapKind, null).ConfigureAwait(false);
+                    await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -227,7 +313,7 @@ public sealed class TextureDownscaleService
 
                 _downscaledPaths[hash] = sourcePath;
                 _logger.LogTrace("Skipping downscale for non-index texture {Hash}; no mip reduction required.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -235,7 +321,7 @@ public sealed class TextureDownscaleService
             {
                 _downscaledPaths[hash] = sourcePath;
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; feature disabled.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -245,7 +331,7 @@ public sealed class TextureDownscaleService
             {
                 _downscaledPaths[hash] = sourcePath;
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; header dimensions {Width}x{Height} within target.", hash, headerValue.Width, headerValue.Height);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -253,7 +339,7 @@ public sealed class TextureDownscaleService
             {
                 _downscaledPaths[hash] = sourcePath;
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; block compressed format {Format}.", hash, headerInfo.Value.Format);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -274,7 +360,7 @@ public sealed class TextureDownscaleService
             {
                 _downscaledPaths[hash] = sourcePath;
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; already within bounds.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -285,9 +371,9 @@ public sealed class TextureDownscaleService
             if (!TryConvertForSave(resizedScratch, sourceFormat, out var finalScratch, canReencodeWithPenumbra))
             {
                 if (canReencodeWithPenumbra
-                    && await TryReencodeWithPenumbraAsync(hash, sourcePath, destination, resizedScratch, compressionTarget).ConfigureAwait(false))
+                    && await TryReencodeWithPenumbraAsync(hash, sourcePath, destination, resizedScratch, compressionTarget, preserveOriginal, cancellationToken).ConfigureAwait(false))
                 {
-                    await TryAutoCompressAsync(hash, destination, mapKind, null).ConfigureAwait(false);
+                    await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -296,17 +382,21 @@ public sealed class TextureDownscaleService
                     "Skipping downscale for index texture {Hash}; failed to re-encode to {Format}.",
                     hash,
                     sourceFormat);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             using (finalScratch)
             {
                 TexFileHelper.Save(destination, finalScratch);
-                RegisterDownscaledTexture(hash, sourcePath, destination);
+                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
             }
 
-            await TryAutoCompressAsync(hash, destination, mapKind, null).ConfigureAwait(false);
+            await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -325,7 +415,10 @@ public sealed class TextureDownscaleService
         }
         finally
         {
-            _downscaleSemaphore.Release();
+            if (downscaleSemaphoreHeld)
+            {
+                _downscaleSemaphore.Release();
+            }
         }
     }
 
@@ -439,7 +532,9 @@ public sealed class TextureDownscaleService
         string sourcePath,
         string destination,
         ScratchImage resizedScratch,
-        TextureCompressionTarget target)
+        TextureCompressionTarget target,
+        bool preserveOriginal,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -454,13 +549,19 @@ public sealed class TextureDownscaleService
             return false;
         }
 
-        await _compressionSemaphore.WaitAsync().ConfigureAwait(false);
+        var compressionSemaphoreHeld = false;
+        await _compressionSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        compressionSemaphoreHeld = true;
         try
         {
             var request = new TextureCompressionRequest(destination, Array.Empty<string>(), target);
             await _textureCompressionService
-                .ConvertTexturesAsync(new[] { request }, null, CancellationToken.None, requestRedraw: false)
+                .ConvertTexturesAsync(new[] { request }, null, cancellationToken, requestRedraw: false)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -470,15 +571,23 @@ public sealed class TextureDownscaleService
         }
         finally
         {
-            _compressionSemaphore.Release();
+            if (compressionSemaphoreHeld)
+            {
+                _compressionSemaphore.Release();
+            }
         }
 
-        RegisterDownscaledTexture(hash, sourcePath, destination);
+        RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
         _logger.LogDebug("Downscaled texture {Hash} -> {Path} (re-encoded via Penumbra).", hash, destination);
         return true;
     }
 
-    private async Task TryAutoCompressAsync(string hash, string texturePath, TextureMapKind mapKind, TexHeaderInfo? headerInfo)
+    private async Task TryAutoCompressAsync(
+        string hash,
+        string texturePath,
+        TextureMapKind mapKind,
+        TexHeaderInfo? headerInfo,
+        CancellationToken cancellationToken)
     {
         var performanceConfig = _playerPerformanceConfigService.Current;
         if (!performanceConfig.EnableUncompressedTextureCompression)
@@ -504,6 +613,12 @@ public sealed class TextureDownscaleService
             return;
         }
 
+        if (!IsAutoCompressSourceFormat(info.Value.Format))
+        {
+            _logger.LogTrace("Skipping auto-compress for texture {Hash}; unsupported format {Format}.", hash, info.Value.Format);
+            return;
+        }
+
         var suggestion = TextureMetadataHelper.GetSuggestedTarget(info.Value.Format.ToString(), mapKind, texturePath);
         if (suggestion is null)
         {
@@ -517,14 +632,28 @@ public sealed class TextureDownscaleService
             return;
         }
 
-        await _compressionSemaphore.WaitAsync().ConfigureAwait(false);
+        _logger.LogDebug(
+            "Auto-compressing texture {Hash} ({Path}) format {Format} map {MapKind} -> {Target}",
+            hash,
+            texturePath,
+            info.Value.Format,
+            mapKind,
+            target);
+
+        var compressionSemaphoreHeld = false;
+        await _compressionSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        compressionSemaphoreHeld = true;
         try
         {
             var includeMipMaps = !performanceConfig.SkipUncompressedTextureCompressionMipMaps;
             var request = new TextureCompressionRequest(texturePath, Array.Empty<string>(), target);
             await _textureCompressionService
-                .ConvertTexturesAsync(new[] { request }, null, CancellationToken.None, requestRedraw: false, includeMipMaps: includeMipMaps)
+                .ConvertTexturesAsync(new[] { request }, null, cancellationToken, requestRedraw: false, includeMipMaps: includeMipMaps)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -532,9 +661,18 @@ public sealed class TextureDownscaleService
         }
         finally
         {
-            _compressionSemaphore.Release();
+            if (compressionSemaphoreHeld)
+            {
+                _compressionSemaphore.Release();
+            }
         }
     }
+
+    private static bool IsAutoCompressSourceFormat(TexFile.TextureFormat format)
+        => format == TexFile.TextureFormat.B8G8R8A8
+            || format == TexFile.TextureFormat.B8G8R8X8
+            || format == TexFile.TextureFormat.B4G4R4A4
+            || format == TexFile.TextureFormat.B5G5R5A1;
 
     private static bool IsIndexMap(TextureMapKind kind)
         => kind is TextureMapKind.Mask
@@ -546,6 +684,7 @@ public sealed class TextureDownscaleService
         string destination,
         int targetMaxDimension,
         bool onlyDownscaleUncompressed,
+        bool preserveOriginal,
         TexHeaderInfo? headerInfo = null)
     {
         TexHeaderInfo? header = headerInfo;
@@ -611,7 +750,7 @@ public sealed class TextureDownscaleService
 
             using var trimmed = TrimMipChain(original, dropCount);
             TexFileHelper.Save(destination, trimmed);
-            RegisterDownscaledTexture(hash, sourcePath, destination);
+            RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
             _logger.LogDebug("Trimmed {DropCount} top mip level(s) for texture {Hash} -> {Path}", dropCount, hash, destination);
             return Task.FromResult(true);
         }
@@ -818,10 +957,15 @@ public sealed class TextureDownscaleService
         return false;
     }
 
-    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination)
+    private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _downscaledPaths[hash] = destination;
         _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
+
+        if (preserveOriginal)
+        {
+            return;
+        }
 
         var performanceConfig = _playerPerformanceConfigService.Current;
         if (performanceConfig.KeepOriginalTextureFiles)
@@ -879,7 +1023,8 @@ public sealed class TextureDownscaleService
                 prefixed,
                 info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
                 info.Length,
-                cacheEntry.CompressedSize);
+                cacheEntry.CompressedSize,
+                contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
             replacement.SetResolvedFilePath(destination);
 
             if (!string.Equals(cacheEntry.PrefixedFilePath, prefixed, StringComparison.OrdinalIgnoreCase))

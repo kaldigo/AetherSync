@@ -98,6 +98,12 @@ public sealed class PerformanceCollectorService : IHostedService
             _logger.LogWarning("Performance counters are disabled");
         }
 
+        var text = GetPerformanceStatsText(limitBySeconds);
+        _logger.LogInformation("{perf}", text);
+    }
+
+    internal string GetPerformanceStatsText(int limitBySeconds = 0)
+    {
         StringBuilder sb = new();
         if (limitBySeconds > 0)
         {
@@ -107,7 +113,14 @@ public sealed class PerformanceCollectorService : IHostedService
         {
             sb.AppendLine("Performance metrics over total lifetime of each counter");
         }
+
         var data = PerformanceCounters.ToList();
+        if (data.Count == 0)
+        {
+            sb.AppendLine("No performance counters recorded.");
+            return sb.ToString();
+        }
+
         var longestCounterName = data.OrderByDescending(d => d.Key.Length).First().Key.Length + 2;
         sb.Append("-Last".PadRight(15, '-'));
         sb.Append('|');
@@ -121,7 +134,8 @@ public sealed class PerformanceCollectorService : IHostedService
         sb.Append('|');
         sb.Append("-Counter Name".PadRight(longestCounterName, '-'));
         sb.AppendLine();
-        var orderedData = data.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToList(); 
+
+        var orderedData = data.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToList();
         var previousCaller = SplitCounterKey(orderedData[0].Key).Owner;
         foreach (var entry in orderedData)
         {
@@ -156,8 +170,7 @@ public sealed class PerformanceCollectorService : IHostedService
         }
 
         DrawSeparator(sb, longestCounterName);
-
-        _logger.LogInformation("{perf}", sb.ToString());
+        return sb.ToString();
     }
 
     private static (string Owner, string Counter) SplitCounterKey(string cn)

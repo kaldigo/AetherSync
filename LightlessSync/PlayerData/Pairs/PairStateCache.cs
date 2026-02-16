@@ -109,6 +109,11 @@ public sealed class PairStateCache
         _cache.TryRemove(ident, out _);
     }
 
+    public void ClearAll()
+    {
+        _cache.Clear();
+    }
+
     private void TryRemoveIfEmpty(string ident, PairState state)
     {
         if (state.IsEmpty)

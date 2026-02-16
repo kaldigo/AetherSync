@@ -13,7 +13,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
     private readonly string _pipeName;
     private Process? _workerProcess;
     private bool _disposed;
-    private readonly object _sync = new();
+    private readonly Lock _sync = new();
 
     public ExternalCompactionExecutor(ILogger<ExternalCompactionExecutor> logger, ICompactorContext context)
     {

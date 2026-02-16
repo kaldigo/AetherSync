@@ -17,6 +17,7 @@ public sealed partial class PairCoordinator : MediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _mediator;
     private readonly PairHandlerRegistry _handlerRegistry;
+    private readonly PairPauseService _pauseService;
     private readonly PairManager _pairManager;
     private readonly PairLedger _pairLedger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
@@ -28,6 +29,7 @@ public sealed partial class PairCoordinator : MediatorSubscriberBase
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairHandlerRegistry handlerRegistry,
+        PairPauseService pauseService,
         PairManager pairManager,
         PairLedger pairLedger,
         ServerConfigurationManager serverConfigurationManager,
@@ -38,6 +40,7 @@ public sealed partial class PairCoordinator : MediatorSubscriberBase
         _configService = configService;
         _mediator = mediator;
         _handlerRegistry = handlerRegistry;
+        _pauseService = pauseService;
         _pairManager = pairManager;
         _pairLedger = pairLedger;
         _serverConfigurationManager = serverConfigurationManager;
@@ -45,6 +48,26 @@ public sealed partial class PairCoordinator : MediatorSubscriberBase
 
         mediator.Subscribe<ActiveServerChangedMessage>(this, msg => HandleActiveServerChange(msg.ServerUrl));
         mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnected());
+        _mediator.Subscribe<BlacklistChangedMessage>(this, msg =>
+        {
+            if (!msg.IsBlacklisted)
+                return; 
+
+            var removed = _pairManager.RemovePairCompletely(msg.Uid);
+            if (!removed.Success)
+            {
+                Logger.LogDebug("Blacklist eviction: failed removing {Uid}: {Error}", msg.Uid, removed.Error);
+                return;
+            }
+
+            if (removed.Value is PairRegistration reg && reg.CharacterIdent is not null)
+            {
+                _handlerRegistry.DeregisterOfflinePair(reg, forceDisposal: true);
+            }
+
+            PublishPairDataChanged(groupChanged: true);
+            _mediator.Publish(new VisibilityChange());
+        });
     }
 
     internal PairLedger Ledger => _pairLedger;

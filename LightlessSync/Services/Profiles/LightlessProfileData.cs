@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LightlessSync.Services.Profiles;
 
 namespace LightlessSync.Services;
 
@@ -10,7 +11,11 @@ public record LightlessProfileData(
     string Base64SupporterPicture,
     string Base64BannerPicture,
     string Description,
-    IReadOnlyList<int> Tags)
+    IReadOnlyList<int> Tags,
+    ProfileColorsInfo? Colors = null,
+    ProfileHousingAddress? HousingAddress = null,
+    ProfileWorldInfo? WorldInfo = null,
+    ProfileTimeInfo? TimeInfo = null)
 {
     public Lazy<byte[]> ImageData { get; } = new(() => ConvertSafe(Base64ProfilePicture));
     public Lazy<byte[]> SupporterImageData { get; } = new(() => ConvertSafe(Base64SupporterPicture));

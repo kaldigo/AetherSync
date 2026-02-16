@@ -111,6 +111,29 @@ public sealed class ProfileTagService
                 "WU/T"),
 
 
+            // Pronoun Tags
+            [101] = ProfileTagDefinition.FromIconAndText(
+                62045,
+                "He/Him",
+                background: new Vector4(0.22f, 0.18f, 0.28f, 0.95f),
+                border: new Vector4(0.56f, 0.40f, 0.68f, 0.85f),
+                textColor: new Vector4(0.95f, 0.86f, 1f, 1f)),
+
+            [102] = ProfileTagDefinition.FromIconAndText(
+                62045,
+                "She/Her",
+                background: new Vector4(0.22f, 0.18f, 0.28f, 0.95f),
+                border: new Vector4(0.56f, 0.40f, 0.68f, 0.85f),
+                textColor: new Vector4(0.95f, 0.86f, 1f, 1f)),
+
+            [103] = ProfileTagDefinition.FromIconAndText(
+                62045,
+                "They/Them",
+                background: new Vector4(0.22f, 0.18f, 0.28f, 0.95f),
+                border: new Vector4(0.56f, 0.40f, 0.68f, 0.85f),
+                textColor: new Vector4(0.95f, 0.86f, 1f, 1f)),
+
+
             [1001] = ProfileTagDefinition.FromIcon(61806), // PVP
             [1002] = ProfileTagDefinition.FromIcon(61832), // Ultimate
             [1003] = ProfileTagDefinition.FromIcon(61802), // Raids

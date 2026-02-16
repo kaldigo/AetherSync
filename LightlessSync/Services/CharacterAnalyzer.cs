@@ -30,6 +30,20 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             var token = _baseAnalysisCts.Token;
             _ = Task.Run(async () => await BaseAnalysis(msg.CharacterData, token).ConfigureAwait(false), token);
         });
+        Mediator.Subscribe<ModelDecimationCompletedMessage>(this, (msg) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await RefreshEntryByHashAsync(msg.Hash, msg.SourcePath, CancellationToken.None, force: true).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Failed to refresh model analysis for {Hash}", msg.Hash);
+                }
+            });
+        });
         _fileCacheManager = fileCacheManager;
         _xivDataAnalyzer = modelAnalyzer;
     }
@@ -116,24 +130,43 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             return;
         }
 
+        var normalizedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in normalized)
+        {
+            normalizedPaths.Add(NormalizePathForCompare(path));
+        }
+
         var updated = false;
         foreach (var objectEntries in LastAnalysis.Values)
         {
             foreach (var entry in objectEntries.Values)
             {
-                if (!entry.FilePaths.Exists(path => normalized.Contains(path)))
+                if (!entry.FilePaths.Exists(path => normalizedPaths.Contains(NormalizePathForCompare(path))))
                 {
                     continue;
                 }
+
+                var resolvedPath = entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
+                if (string.IsNullOrWhiteSpace(resolvedPath) || !File.Exists(resolvedPath))
+                {
+                    var cacheEntry = _fileCacheManager.GetFileCacheByHash(entry.Hash);
+                    if (cacheEntry is not null && !string.IsNullOrWhiteSpace(cacheEntry.ResolvedFilepath) && File.Exists(cacheEntry.ResolvedFilepath))
+                    {
+                        resolvedPath = cacheEntry.ResolvedFilepath;
+                        entry.FilePaths.Clear();
+                        entry.FilePaths.Add(resolvedPath);
+                    }
+                }
+
                 token.ThrowIfCancellationRequested();
                 await entry.ComputeSizes(_fileCacheManager, token, force).ConfigureAwait(false);
 
                 if (string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
                 {
-                    var sourcePath = entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
-                    if (!string.IsNullOrWhiteSpace(sourcePath))
+                    var triangleSourcePath = resolvedPath ?? entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
+                    if (!string.IsNullOrWhiteSpace(triangleSourcePath))
                     {
-                        entry.UpdateTriangles(_xivDataAnalyzer.RefreshTrianglesForPath(entry.Hash, sourcePath));
+                        entry.UpdateTriangles(_xivDataAnalyzer.RefreshTrianglesForPath(entry.Hash, triangleSourcePath));
                     }
                 }
 
@@ -145,6 +178,90 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         {
             RecalculateSummary();
             Mediator.Publish(new CharacterDataAnalyzedMessage());
+        }
+    }
+
+    private static string NormalizePathForCompare(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            path = Path.GetFullPath(path);
+        }
+        catch
+        {
+            // ignore invalid paths
+        }
+
+        return path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+            .TrimEnd(Path.DirectorySeparatorChar);
+    }
+
+    private async Task RefreshEntryByHashAsync(string hash, string? sourcePath, CancellationToken token, bool force)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return;
+        }
+
+        var updated = false;
+        foreach (var objectEntries in LastAnalysis.Values)
+        {
+            foreach (var entry in objectEntries.Values)
+            {
+                if (!string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var resolvedPath = entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
+                if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+                {
+                    resolvedPath = sourcePath;
+                    entry.FilePaths.Clear();
+                    entry.FilePaths.Add(sourcePath);
+                }
+
+                if (string.IsNullOrWhiteSpace(resolvedPath) || !File.Exists(resolvedPath))
+                {
+                    var cacheEntry = _fileCacheManager.GetFileCacheByHash(entry.Hash);
+                    if (cacheEntry is not null && !string.IsNullOrWhiteSpace(cacheEntry.ResolvedFilepath) && File.Exists(cacheEntry.ResolvedFilepath))
+                    {
+                        resolvedPath = cacheEntry.ResolvedFilepath;
+                        entry.FilePaths.Clear();
+                        entry.FilePaths.Add(resolvedPath);
+                    }
+                }
+
+                token.ThrowIfCancellationRequested();
+                await entry.ComputeSizes(_fileCacheManager, token, force).ConfigureAwait(false);
+
+                if (string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
+                {
+                    var triangleSourcePath = resolvedPath ?? entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
+                    if (!string.IsNullOrWhiteSpace(triangleSourcePath))
+                    {
+                        entry.UpdateTriangles(_xivDataAnalyzer.RefreshTrianglesForPath(entry.Hash, triangleSourcePath));
+                    }
+                }
+
+                updated = true;
+            }
+        }
+
+        if (updated)
+        {
+            RecalculateSummary();
+            Mediator.Publish(new CharacterDataAnalyzedMessage());
+        }
+
+        if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+        {
+            await UpdateFileEntriesAsync(new[] { sourcePath }, token, force).ConfigureAwait(false);
         }
     }
 
@@ -184,11 +301,20 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 var first = fileCacheEntries[0];
                 if (first.Size > 0) orig = first.Size.Value;
                 if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
+                if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+                {
+                    orig = new FileInfo(resolved).Length;
+                }
 
                 if (_fileCacheManager.TryGetSizeInfo(fileEntry.Hash, out var cached))
                 {
                     if (orig <= 0 && cached.Original > 0) orig = cached.Original;
                     if (comp <= 0 && cached.Compressed > 0) comp = cached.Compressed;
+                }
+
+                if (comp <= 0 && orig > 0 && !string.Equals(ext, "tex", StringComparison.OrdinalIgnoreCase))
+                {
+                    comp = orig;
                 }
 
                 data[fileEntry.Hash] = new FileDataEntry(

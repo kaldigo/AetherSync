@@ -1,4 +1,5 @@
-﻿using LightlessSync.Services.Mediator;
+﻿using LightlessSync.Services;
+using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc;
@@ -6,12 +7,14 @@ namespace LightlessSync.Interop.Ipc;
 public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 {
     private bool _wasInitialized;
+    private readonly PerformanceCollectorService _performanceCollector;
 
     public IpcManager(ILogger<IpcManager> logger, LightlessMediator mediator,
         IpcCallerPenumbra penumbraIpc, IpcCallerGlamourer glamourerIpc, IpcCallerCustomize customizeIpc, IpcCallerHeels heelsIpc,
         IpcCallerHonorific honorificIpc, IpcCallerMoodles moodlesIpc, IpcCallerPetNames ipcCallerPetNames, IpcCallerBrio ipcCallerBrio,
-        IpcCallerLifestream ipcCallerLifestream) : base(logger, mediator)
+        IpcCallerLifestream ipcCallerLifestream, PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
+        _performanceCollector = performanceCollector;
         CustomizePlus = customizeIpc;
         Heels = heelsIpc;
         Glamourer = glamourerIpc;
@@ -28,7 +31,8 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
             Mediator.Publish(new PenumbraInitializedMessage());
         }
 
-        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) => PeriodicApiStateCheck());
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
+            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", PeriodicApiStateCheck));
 
         try
         {

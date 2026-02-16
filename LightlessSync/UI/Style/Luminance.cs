@@ -60,5 +60,29 @@ namespace LightlessSync.UI.Style
 
             return currentBg;
         }
+
+        public static Vector4 ForegroundContrast(Vector4 backgroundColor, Vector4 defaultTextColor, ref Vector4 currentText)
+        {
+            float bgBrightness = Brightness(backgroundColor);
+            float fgBrightness = Brightness(defaultTextColor);
+            float diff = Math.Abs(bgBrightness - fgBrightness);
+
+            Vector4 targetText;
+            if (diff >= BrightnessThreshold)
+            {
+                targetText = defaultTextColor;
+            }
+            else
+            {
+                bool useDarkText = bgBrightness > 0.5f;
+                float tone = useDarkText ? 0f : 1f;
+                targetText = new Vector4(tone, tone, tone, defaultTextColor.W);
+            }
+
+            float t = Math.Clamp(SmoothFactor, 0f, 1f);
+            currentText = t <= 0f ? targetText : Vector4.Lerp(currentText, targetText, t);
+
+            return currentText;
+        }
     }
 }

@@ -5,7 +5,7 @@ namespace LightlessSync.Utils
     internal static class PtrGuardMemory
     {
         [StructLayout(LayoutKind.Sequential)]
-        internal struct MEMORY_BASIC_INFORMATION
+        internal struct MemoryBasicInformation
         {
             public nint BaseAddress;
             public nint AllocationBase;
@@ -19,7 +19,7 @@ namespace LightlessSync.Utils
         [DllImport("kernel32.dll", SetLastError = true)]
         internal static extern nuint VirtualQuery(
             nint lpAddress,
-            out MEMORY_BASIC_INFORMATION lpBuffer,
+            out MemoryBasicInformation lpBuffer,
             nuint dwLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -30,14 +30,22 @@ namespace LightlessSync.Utils
             nuint nSize,
             out nuint lpNumberOfBytesRead);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(
+        nint hProcess,
+        nint lpBaseAddress,
+        nint lpBuffer,
+        nuint nSize,
+        out nuint lpNumberOfBytesRead);
+
         [DllImport("kernel32.dll")]
         internal static extern nint GetCurrentProcess();
 
         [DllImport("kernel32.dll")]
-        internal static extern void GetSystemInfo(out SYSTEM_INFO lpSystemInfo);
+        internal static extern void GetSystemInfo(out SystemInfo lpSystemInfo);
 
         [StructLayout(LayoutKind.Sequential)]
-        internal struct SYSTEM_INFO
+        internal struct SystemInfo
         {
             public ushort wProcessorArchitecture;
             public ushort wReserved;

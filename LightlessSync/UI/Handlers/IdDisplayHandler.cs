@@ -9,8 +9,6 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
-using System;
-using System.Collections.Generic;
 using System.Numerics;
 using System.Text;
 
@@ -22,6 +20,7 @@ public class IdDisplayHandler
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly LightlessMediator _mediator;
     private readonly ServerConfigurationManager _serverManager;
+    private readonly UiSharedService _uiSharedService;
     private readonly Dictionary<string, bool> _showIdForEntry = new(StringComparer.Ordinal);
     private string _editComment = string.Empty;
     private string _editEntry = string.Empty;
@@ -37,12 +36,14 @@ public class IdDisplayHandler
         LightlessMediator mediator,
         ServerConfigurationManager serverManager,
         LightlessConfigService lightlessConfigService,
-        PlayerPerformanceConfigService playerPerformanceConfigService)
+        PlayerPerformanceConfigService playerPerformanceConfigService,
+        UiSharedService uiSharedService)
     {
         _mediator = mediator;
         _serverManager = serverManager;
         _lightlessConfigService = lightlessConfigService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
+        _uiSharedService = uiSharedService;
     }
 
     public void DrawGroupText(string id, GroupFullInfoDto group, float textPosX, Func<float> editBoxWidth)
@@ -57,12 +58,13 @@ public class IdDisplayHandler
                 ImGui.TextUnformatted(playerText);
             }
 
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.SetTooltip("Left click to switch between ID display and alias"
+            var tooltipText = "Left click to switch between ID display and alias"
                     + Environment.NewLine + "Right click to edit notes for this syncshell"
-                    + Environment.NewLine + "Middle Mouse Button to open syncshell profile in a separate window");
-            }
+                    + Environment.NewLine + "Middle Mouse Button to open syncshell profile in a separate window";
+
+            var groupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            _uiSharedService.AttachLightlessTextTooltip($"group_text_{id}", groupHovered, tooltipText, delaySeconds: 0.05f, wrapEms: 42f);
+
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
@@ -110,7 +112,9 @@ public class IdDisplayHandler
             {
                 _editEntry = string.Empty;
             }
-            UiSharedService.AttachToolTip("Hit ENTER to save\nRight click to cancel");
+
+            var saveHover = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            _uiSharedService.AttachLightlessTextTooltip($"save_group_{id}", saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
         }
     }
 
@@ -119,6 +123,10 @@ public class IdDisplayHandler
         ImGui.SameLine(textPosX);
         (bool textIsUid, string playerText) = GetPlayerText(pair);
         var compactPerformanceText = BuildCompactPerformanceUsageText(pair);
+
+        void ToolTip(string suffix, bool hovered, string text, float wrapEms = 70f, float delay = 0.05f)
+            => _uiSharedService.AttachLightlessTextTooltip(
+                $"tt_pairtext_{suffix}_{pair.UserData.UID}", hovered, text, delaySeconds: delay, wrapEms: wrapEms);
 
         if (!string.Equals(_editEntry, pair.UserData.UID, StringComparison.Ordinal))
         {
@@ -143,14 +151,10 @@ public class IdDisplayHandler
                 if (pair.UserData.HasVanity)
                 {
                     if (!string.IsNullOrWhiteSpace(pair.UserData.TextColorHex))
-                    {
                         textColor = UIColors.HexToRgba(pair.UserData.TextColorHex);
-                    }
 
                     if (!string.IsNullOrWhiteSpace(pair.UserData.TextGlowColorHex))
-                    {
                         glowColor = UIColors.HexToRgba(pair.UserData.TextGlowColorHex);
-                    }
                 }
 
                 var useVanityColors = _lightlessConfigService.Current.useColoredUIDs && (textColor != null || glowColor != null);
@@ -166,7 +170,6 @@ public class IdDisplayHandler
                 if (useVanityColors)
                 {
                     float boost = Luminance.ComputeHighlight(textColor, glowColor);
-
                     if (boost > 0f)
                     {
                         var style = ImGui.GetStyle();
@@ -175,7 +178,6 @@ public class IdDisplayHandler
                         highlightPadY = MathF.Max(style.FramePadding.Y * 0.55f, 1.25f * ImGuiHelpers.GlobalScale);
                         drawList.ChannelsSplit(2);
                         drawList.ChannelsSetCurrent(1);
-
                         _highlightBoost = boost;
                     }
                     else
@@ -210,8 +212,7 @@ public class IdDisplayHandler
                         0.25f + _highlightBoost,
                         0.25f + _highlightBoost,
                         0.25f + _highlightBoost,
-                        1f
-                    );
+                        1f);
 
                     highlightColor = Luminance.BackgroundContrast(textColor, glowColor, highlightColor, ref _currentBg);
 
@@ -225,25 +226,32 @@ public class IdDisplayHandler
                     drawList.ChannelsMerge();
                 }
             }
+
             {
                 var style = ImGui.GetStyle();
                 frameHeightForStats = ImGui.GetFrameHeight();
                 rowTopForStats = nameRectMin.Y - style.FramePadding.Y;
             }
-            if (ImGui.IsItemHovered())
+
+            var hoveredName = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+
+            if (hoveredName)
             {
                 if (!string.Equals(_lastMouseOverUid, id, StringComparison.Ordinal))
-                {
                     _popupTime = DateTime.UtcNow.AddSeconds(_lightlessConfigService.Current.ProfileDelay);
-                }
 
                 _lastMouseOverUid = id;
 
                 if (_popupTime > DateTime.UtcNow || !_lightlessConfigService.Current.ProfilesShow)
                 {
-                    ImGui.SetTooltip("Left click to switch between UID display and nick" + Environment.NewLine
-                        + "Right click to change nick for " + pair.UserData.AliasOrUID + Environment.NewLine
-                        + "Middle Mouse Button to open their profile in a separate window");
+                    var help =
+                        "Left click to switch between UID display and nick"
+                        + Environment.NewLine
+                        + "Right click to change nick for " + pair.UserData.AliasOrUID
+                        + Environment.NewLine
+                        + "Middle mouse button to open their profile in a separate window";
+
+                    ToolTip("name_help", hoveredName, help, wrapEms: 78f, delay: 0.03f);
                 }
                 else if (_popupTime < DateTime.UtcNow && !_popupShown)
                 {
@@ -265,22 +273,17 @@ public class IdDisplayHandler
             {
                 var prevState = textIsUid;
                 if (_showIdForEntry.ContainsKey(pair.UserData.UID))
-                {
                     prevState = _showIdForEntry[pair.UserData.UID];
-                }
+
                 _showIdForEntry[pair.UserData.UID] = !prevState;
             }
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 if (_editIsUid)
-                {
                     _serverManager.SetNoteForUid(_editEntry, _editComment, save: true);
-                }
                 else
-                {
                     _serverManager.SetNoteForGid(_editEntry, _editComment, save: true);
-                }
 
                 _editComment = pair.GetNote() ?? string.Empty;
                 _editEntry = pair.UserData.UID;
@@ -288,9 +291,7 @@ public class IdDisplayHandler
             }
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Middle))
-            {
                 _mediator.Publish(new ProfileOpenStandaloneMessage(pair));
-            }
 
             if (!string.IsNullOrEmpty(compactPerformanceText))
             {
@@ -307,16 +308,15 @@ public class IdDisplayHandler
                 var performanceText = string.Empty;
                 var wasTruncated = false;
                 if (availableWidth > 0f)
-                {
                     performanceText = TruncateTextToWidth(compactPerformanceText, availableWidth, out wasTruncated);
-                }
 
                 ImGui.TextDisabled(performanceText);
                 ImGui.SetWindowFontScale(1f);
 
-                if (wasTruncated && ImGui.IsItemHovered())
+                if (wasTruncated)
                 {
-                    ImGui.SetTooltip(compactPerformanceText);
+                    var hoveredPerf = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+                    ToolTip("perf_full", hoveredPerf, compactPerformanceText, wrapEms: 52f, delay: 0.05f);
                 }
             }
         }
@@ -333,14 +333,13 @@ public class IdDisplayHandler
             }
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-            {
                 _editEntry = string.Empty;
-            }
 
-            UiSharedService.AttachToolTip("Hit ENTER to save\nRight click to cancel");
+            var hoveredEdit = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+            var editTip = "Hit ENTER to save" + UiSharedService.TooltipSeparator + "Right click to cancel";
+            ToolTip("edit_help", hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
         }
     }
-
 
     public (bool isGid, string text) GetGroupText(GroupFullInfoDto group)
     {

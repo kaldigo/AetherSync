@@ -13,16 +13,16 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private readonly SemaphoreSlim _cacheCreateLock = new(1);
     private readonly HashSet<ObjectKind> _cachesToCreate = [];
     private readonly PlayerDataFactory _characterDataFactory;
-    private readonly HashSet<ObjectKind> _currentlyCreating = [];
     private readonly HashSet<ObjectKind> _debouncedObjectCache = [];
     private readonly CharacterData _playerData = new();
     private readonly Dictionary<ObjectKind, GameObjectHandler> _playerRelatedObjects = [];
     private readonly CancellationTokenSource _runtimeCts = new();
     private CancellationTokenSource _creationCts = new();
     private CancellationTokenSource _debounceCts = new();
-    private string? _lastPublishedHash;
     private bool _haltCharaDataCreation;
     private bool _isZoning = false;
+    private long _latestRequestedGeneration;
+    private long _lastPublishedGeneration;
 
     public CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator, GameObjectHandlerFactory gameObjectHandlerFactory,
         PlayerDataFactory characterDataFactory, DalamudUtilService dalamudUtil) : base(logger, mediator)
@@ -158,6 +158,8 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     private void AddCacheToCreate(ObjectKind kind = ObjectKind.Player)
     {
+        Interlocked.Increment(ref _latestRequestedGeneration);
+
         _debounceCts.Cancel();
         _debounceCts.Dispose();
         _debounceCts = new();
@@ -207,23 +209,21 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _creationCts.Cancel();
         _creationCts.Dispose();
         _creationCts = new();
-        _cacheCreateLock.Wait(_creationCts.Token);
+        var creationCts = _creationCts;
+        _cacheCreateLock.Wait(creationCts.Token);
         var objectKindsToCreate = _cachesToCreate.ToList();
         if (objectKindsToCreate.Count == 0)
         {
             _cacheCreateLock.Release();
             return;
         }
-        foreach (var creationObj in objectKindsToCreate)
-        {
-            _currentlyCreating.Add(creationObj);
-        }
         _cachesToCreate.Clear();
+        var buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
         _cacheCreateLock.Release();
 
         _ = Task.Run(async () =>
         {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_creationCts.Token, _runtimeCts.Token);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(creationCts.Token, _runtimeCts.Token);
 
             await Task.Delay(TimeSpan.FromSeconds(1), linkedCts.Token).ConfigureAwait(false);
 
@@ -232,7 +232,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
             try
             {
                 Dictionary<ObjectKind, CharacterDataFragment?> createdData = [];
-                foreach (var objectKind in _currentlyCreating)
+                foreach (var objectKind in objectKindsToCreate)
                 {
                     createdData[objectKind] = await _characterDataFactory.BuildCharacterData(_playerRelatedObjects[objectKind], linkedCts.Token).ConfigureAwait(false);
                 }
@@ -242,17 +242,29 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     _playerData.SetFragment(kvp.Key, kvp.Value);
                 }
 
+                var latestRequestedGeneration = Volatile.Read(ref _latestRequestedGeneration);
+                if (buildTargetGeneration != latestRequestedGeneration)
+                {
+                    Logger.LogDebug(
+                        "Skipping stale cache publish (buildGeneration={buildGeneration}, latestGeneration={latestGeneration})",
+                        buildTargetGeneration,
+                        latestRequestedGeneration);
+                    return;
+                }
+
+                var lastPublishedGeneration = Volatile.Read(ref _lastPublishedGeneration);
+                if (buildTargetGeneration <= lastPublishedGeneration)
+                {
+                    Logger.LogDebug(
+                        "Skipping duplicate cache publish (buildGeneration={buildGeneration}, lastPublishedGeneration={lastPublishedGeneration})",
+                        buildTargetGeneration,
+                        lastPublishedGeneration);
+                    return;
+                }
+
                 var apiData = _playerData.ToAPI();
-                var currentHash = apiData.DataHash.Value;
-                if (string.Equals(_lastPublishedHash, currentHash, StringComparison.Ordinal))
-                {
-                    Logger.LogTrace("Cache creation produced identical character data ({hash}), skipping publish.", currentHash);
-                }
-                else
-                {
-                    _lastPublishedHash = currentHash;
-                    Mediator.Publish(new CharacterDataCreatedMessage(apiData));
-                }
+                Mediator.Publish(new CharacterDataCreatedMessage(apiData));
+                Interlocked.Exchange(ref _lastPublishedGeneration, buildTargetGeneration);
             }
             catch (OperationCanceledException)
             {
@@ -264,7 +276,6 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
             }
             finally
             {
-                _currentlyCreating.Clear();
                 Logger.LogDebug("Cache Creation complete");
             }
         });

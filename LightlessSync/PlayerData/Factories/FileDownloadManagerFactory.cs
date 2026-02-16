@@ -1,5 +1,6 @@
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
@@ -20,6 +21,8 @@ public class FileDownloadManagerFactory
     private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
+    private readonly BlacklistService _blacklistService;
+    private readonly ShardHealthTracker _shardHealthTracker;
 
     public FileDownloadManagerFactory(
         ILoggerFactory loggerFactory,
@@ -31,7 +34,9 @@ public class FileDownloadManagerFactory
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
         TextureMetadataHelper textureMetadataHelper,
-        FileDownloadDeduplicator downloadDeduplicator)
+        FileDownloadDeduplicator downloadDeduplicator,
+        BlacklistService blacklistService,
+        ShardHealthTracker shardHealthTracker)
     {
         _loggerFactory = loggerFactory;
         _lightlessMediator = lightlessMediator;
@@ -43,6 +48,8 @@ public class FileDownloadManagerFactory
         _modelDecimationService = modelDecimationService;
         _textureMetadataHelper = textureMetadataHelper;
         _downloadDeduplicator = downloadDeduplicator;
+        _blacklistService = blacklistService;
+        _shardHealthTracker = shardHealthTracker;
     }
 
     public FileDownloadManager Create()
@@ -57,6 +64,9 @@ public class FileDownloadManagerFactory
             _textureDownscaleService,
             _modelDecimationService,
             _textureMetadataHelper,
-            _downloadDeduplicator);
+            _shardHealthTracker,
+            _downloadDeduplicator,
+            _blacklistService
+            );
     }
 }

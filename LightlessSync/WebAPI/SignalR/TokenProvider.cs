@@ -25,7 +25,6 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         _logger = logger;
         _serverManager = serverManager;
         _dalamudUtil = dalamudUtil;
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
         Mediator = lightlessMediator;
         _httpClient = httpClient;
         Mediator.Subscribe<DalamudLogoutMessage>(this, (_) =>

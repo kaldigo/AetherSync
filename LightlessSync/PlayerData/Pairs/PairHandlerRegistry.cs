@@ -1,4 +1,3 @@
-using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
 using Microsoft.Extensions.Logging;
 
@@ -9,15 +8,16 @@ namespace LightlessSync.PlayerData.Pairs;
 /// </summary>
 public sealed class PairHandlerRegistry : IDisposable
 {
-    private readonly object _gate = new();
-    private readonly object _pendingGate = new();
-    private readonly object _visibilityGate = new();
+    private readonly Lock _gate = new();
+    private readonly Lock _pendingGate = new();
+    private readonly Lock _visibilityGate = new();
     private readonly Dictionary<string, PairHandlerEntry> _entriesByIdent = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _pendingInvisibleEvictions = new(StringComparer.Ordinal);
     private readonly Dictionary<IPairHandlerAdapter, PairHandlerEntry> _entriesByHandler = new(ReferenceEqualityComparer.Instance);
 
     private readonly IPairHandlerAdapterFactory _handlerFactory;
     private readonly PairManager _pairManager;
+    private readonly PairPauseService _pauseService;
     private readonly PairStateCache _pairStateCache;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private readonly ILogger<PairHandlerRegistry> _logger;
@@ -30,12 +30,14 @@ public sealed class PairHandlerRegistry : IDisposable
     public PairHandlerRegistry(
         IPairHandlerAdapterFactory handlerFactory,
         PairManager pairManager,
+        PairPauseService pauseService,
         PairStateCache pairStateCache,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         ILogger<PairHandlerRegistry> logger)
     {
         _handlerFactory = handlerFactory;
         _pairManager = pairManager;
+        _pauseService = pauseService;
         _pairStateCache = pairStateCache;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _logger = logger;
@@ -185,6 +187,12 @@ public sealed class PairHandlerRegistry : IDisposable
             return PairOperationResult.Fail($"Character data received without ident for {registration.PairIdent.UserId}.");
         }
 
+        if (_pauseService.IsPaused(registration.PairIdent))
+        {
+            _logger.LogTrace("Dropping character data for {UserId}: paused.", registration.PairIdent.UserId);
+            return PairOperationResult.Ok();
+        }
+
         if (!TryGetHandler(registration.CharacterIdent, out var handler) || handler is null)
         {
             var registerResult = RegisterOnlinePair(registration);
@@ -204,6 +212,16 @@ public sealed class PairHandlerRegistry : IDisposable
         {
             handler.Initialize();
             QueuePendingCharacterData(registration, dto);
+            return PairOperationResult.Ok();
+        }
+
+        var incomingHash = dto.CharaData.DataHash.Value;
+        if (handler.LastReceivedCharacterData is not null
+            && (handler.IsDownloading || handler.IsApplying)
+            && string.Equals(handler.LastReceivedCharacterData.DataHash.Value, incomingHash, StringComparison.Ordinal))
+        {
+            _logger.LogTrace("Skipping duplicate character data for {UserId} (hash {Hash}) while apply/download in flight.",
+                registration.PairIdent.UserId, incomingHash);
             return PairOperationResult.Ok();
         }
 
@@ -230,6 +248,12 @@ public sealed class PairHandlerRegistry : IDisposable
         }
 
         handler.SetUploading(uploading);
+        return PairOperationResult.Ok();
+    }
+
+    public PairOperationResult CancelPendingApplyForIdent(string ident)
+    {
+        CancelPendingCharacterData(ident);
         return PairOperationResult.Ok();
     }
 
@@ -274,8 +298,12 @@ public sealed class PairHandlerRegistry : IDisposable
     private void ApplyPauseStateForHandler(IPairHandlerAdapter handler)
     {
         var pairs = _pairManager.GetPairsByIdent(handler.Ident);
-        bool paused = pairs.Any(p => p.SelfToOtherPermissions.IsPaused() || p.OtherToSelfPermissions.IsPaused());
-        handler.SetPaused(paused);
+        bool hardPaused = pairs.Any(_pauseService.IsPaused);
+        handler.SetPaused(hardPaused);
+        if (hardPaused)
+        {
+            CancelPendingCharacterData(handler.Ident);
+        }
     }
 
     internal bool TryGetHandler(string ident, out IPairHandlerAdapter? handler)
@@ -496,6 +524,12 @@ public sealed class PairHandlerRegistry : IDisposable
         {
             while (!token.IsCancellationRequested)
             {
+                if (_pauseService.IsPaused(registration.PairIdent))
+                {
+                    _logger.LogTrace("Dropping pending character data for {UserId}: paused.", registration.PairIdent.UserId);
+                    break;
+                }
+
                 if (TryGetHandler(registration.CharacterIdent, out var handler) && handler is not null && handler.Initialized)
                 {
                     handler.ApplyData(dto.CharaData);
@@ -521,5 +555,16 @@ public sealed class PairHandlerRegistry : IDisposable
 
             source.Dispose();
         }
+    }
+
+    public PairOperationResult ApplyPauseStateForIdent(PairUniqueIdentifier pairIdent, string ident)
+    {
+        if (!TryGetHandler(ident, out var handler) || handler is null)
+        {
+            return PairOperationResult.Fail($"Cannot update pause state for {pairIdent.UserId}: handler not found.");
+        }
+
+        ApplyPauseStateForHandler(handler);
+        return PairOperationResult.Ok();
     }
 }

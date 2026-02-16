@@ -1118,7 +1118,6 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
     private static void DrawUserListHeader()
     {
-        var style = ImGui.GetStyle();
         float x0 = ImGui.GetCursorPosX();
         float fullW = ImGui.GetContentRegionAvail().X;
 

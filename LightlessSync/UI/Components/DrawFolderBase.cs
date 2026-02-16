@@ -17,8 +17,10 @@ public abstract class DrawFolderBase : IDrawFolder
     protected readonly TagHandler _tagHandler;
     protected readonly UiSharedService _uiSharedService;
     private float _menuWidth = -1;
-    public int OnlinePairs => DrawPairs.Count(u => u.DisplayEntry.Connection.IsOnline);
-    public int TotalPairs => _allPairs.Count;
+    private int _onlinePairs;
+    private int _totalPairs;
+    public int OnlinePairs => _onlinePairs;
+    public int TotalPairs => _totalPairs;
     private bool _wasHovered = false;
     private bool _suppressNextRowToggle;
     private bool _rowClickArmed;
@@ -31,6 +33,7 @@ public abstract class DrawFolderBase : IDrawFolder
         _allPairs = allPairs;
         _tagHandler = tagHandler;
         _uiSharedService = uiSharedService;
+        _totalPairs = allPairs.Count;
     }
 
     protected abstract bool RenderIfEmpty { get; }
@@ -42,6 +45,7 @@ public abstract class DrawFolderBase : IDrawFolder
         var drawPairCount = DrawPairs.Count;
         if (!RenderIfEmpty && drawPairCount == 0) return;
 
+        _onlinePairs = CountOnlinePairs(drawPairCount);
         _suppressNextRowToggle = false;
 
         using var id = ImRaii.PushId("folder_" + _id);
@@ -130,6 +134,25 @@ public abstract class DrawFolderBase : IDrawFolder
 
             ImGui.Separator();
         }
+    }
+
+    private int CountOnlinePairs(int drawPairCount)
+    {
+        if (drawPairCount == 0)
+        {
+            return 0;
+        }
+
+        var onlineCount = 0;
+        foreach (var drawPair in DrawPairs)
+        {
+            if (drawPair.DisplayEntry.Connection.IsOnline)
+            {
+                onlineCount++;
+            }
+        }
+
+        return onlineCount;
     }
 
     protected abstract float DrawIcon();

@@ -9,7 +9,7 @@ namespace LightlessSync.Services.Mediator;
 
 public sealed class LightlessMediator : IHostedService
 {
-    private readonly object _addRemoveLock = new();
+    private readonly Lock _addRemoveLock = new();
     private readonly ConcurrentDictionary<object, DateTime> _lastErrorTime = [];
     private readonly ILogger<LightlessMediator> _logger;
     private readonly CancellationTokenSource _loopCts = new();
@@ -17,8 +17,9 @@ public sealed class LightlessMediator : IHostedService
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ConcurrentDictionary<Type, HashSet<SubscriberAction>> _subscriberDict = [];
+    private readonly ConcurrentDictionary<Type, SubscriberAction[]> _subscriberCache = [];
     private bool _processQueue = false;
-    private readonly ConcurrentDictionary<Type, MethodInfo?> _genericExecuteMethods = new();
+    private readonly ConcurrentDictionary<Type, Action<IReadOnlyList<SubscriberAction>, MessageBase>> _executeDelegates = new();
     public LightlessMediator(ILogger<LightlessMediator> logger, PerformanceCollectorService performanceCollector, LightlessConfigService lightlessConfigService)
     {
         _logger = logger;
@@ -114,6 +115,8 @@ public sealed class LightlessMediator : IHostedService
             {
                 throw new InvalidOperationException("Already subscribed");
             }
+
+            _subscriberCache.TryRemove(typeof(T), out _);
         }
     }
 
@@ -124,6 +127,7 @@ public sealed class LightlessMediator : IHostedService
             if (_subscriberDict.ContainsKey(typeof(T)))
             {
                 _subscriberDict[typeof(T)].RemoveWhere(p => p.Subscriber == subscriber);
+                _subscriberCache.TryRemove(typeof(T), out _);
             }
         }
     }
@@ -138,6 +142,7 @@ public sealed class LightlessMediator : IHostedService
                 if (unSubbed > 0)
                 {
                     _logger.LogDebug("{sub} unsubscribed from {msg}", subscriber.GetType().Name, kvp.Name);
+                    _subscriberCache.TryRemove(kvp, out _);
                 }
             }
         }
@@ -145,34 +150,66 @@ public sealed class LightlessMediator : IHostedService
 
     private void ExecuteMessage(MessageBase message)
     {
-        if (!_subscriberDict.TryGetValue(message.GetType(), out HashSet<SubscriberAction>? subscribers) || subscribers == null || !subscribers.Any()) return;
-
-        List<SubscriberAction> subscribersCopy = [];
-        lock (_addRemoveLock)
-        {
-            subscribersCopy = subscribers?.Where(s => s.Subscriber != null).OrderBy(k => k.Subscriber is IHighPriorityMediatorSubscriber ? 0 : 1).ToList() ?? [];
-        }
-
-#pragma warning disable S3011 // Reflection should not be used to increase accessibility of classes, methods, or fields
         var msgType = message.GetType();
-        if (!_genericExecuteMethods.TryGetValue(msgType, out var methodInfo))
+        if (!_subscriberDict.TryGetValue(msgType, out HashSet<SubscriberAction>? subscribers) || subscribers == null || subscribers.Count == 0)
+            return;
+
+        if (!_subscriberCache.TryGetValue(msgType, out var cached))
         {
-            _genericExecuteMethods[msgType] = methodInfo = GetType()
-                 .GetMethod(nameof(ExecuteReflected), BindingFlags.NonPublic | BindingFlags.Instance)?
-                 .MakeGenericMethod(msgType);
+            lock (_addRemoveLock)
+            {
+                if (!_subscriberCache.TryGetValue(msgType, out cached))
+                {
+                    var list = new List<SubscriberAction>(subscribers.Count);
+                    foreach (var sub in subscribers)
+                    {
+                        if (sub.Subscriber != null)
+                            list.Add(sub);
+                    }
+
+                    list.Sort((a, b) =>
+                    {
+                        var aPriority = a.Subscriber is IHighPriorityMediatorSubscriber ? 0 : 1;
+                        var bPriority = b.Subscriber is IHighPriorityMediatorSubscriber ? 0 : 1;
+                        return aPriority.CompareTo(bPriority);
+                    });
+
+                    cached = list.ToArray();
+                    _subscriberCache[msgType] = cached;
+                }
+            }
         }
 
-        methodInfo!.Invoke(this, [subscribersCopy, message]);
-#pragma warning restore S3011 // Reflection should not be used to increase accessibility of classes, methods, or fields
+        var executor = _executeDelegates.GetOrAdd(msgType, CreateExecutor);
+        executor(cached, message);
     }
 
-    private void ExecuteReflected<T>(List<SubscriberAction> subscribers, T message) where T : MessageBase
+    private Action<IReadOnlyList<SubscriberAction>, MessageBase> CreateExecutor(Type messageType)
     {
+        var method = GetType()
+            .GetMethod(nameof(CreateExecutorGeneric), BindingFlags.Public | BindingFlags.Instance)?
+            .MakeGenericMethod(messageType);
+
+        if (method == null)
+            throw new InvalidOperationException($"Unable to create executor for {messageType.Name}");
+
+        return (Action<IReadOnlyList<SubscriberAction>, MessageBase>)method.Invoke(this, Array.Empty<object>())!;
+    }
+
+    public Action<IReadOnlyList<SubscriberAction>, MessageBase> CreateExecutorGeneric<T>() where T : MessageBase
+    {
+        Action<IReadOnlyList<SubscriberAction>, T> exec = ExecuteReflected;
+        return (subscribers, message) => exec(subscribers, (T)message);
+    }
+
+    private void ExecuteReflected<T>(IReadOnlyList<SubscriberAction> subscribers, T message) where T : MessageBase
+    {
+        var skipPerf = message is DelayedFrameworkUpdateMessage or FrameworkUpdateMessage;
         foreach (SubscriberAction subscriber in subscribers)
         {
             try
             {
-                if (_lightlessConfigService.Current.LogPerformance)
+                if (_lightlessConfigService.Current.LogPerformance && !skipPerf)
                 {
                     var isSameThread = message.KeepThreadContext ? "$" : string.Empty;
                     _performanceCollector.LogPerformance(this, $"{isSameThread}Execute>{message.GetType().Name}+{subscriber.Subscriber.GetType().Name}>{subscriber.Subscriber}",
@@ -201,7 +238,7 @@ public sealed class LightlessMediator : IHostedService
         _processQueue = true;
     }
 
-    private sealed class SubscriberAction
+    public sealed class SubscriberAction
     {
         public SubscriberAction(IMediatorSubscriber subscriber, object action)
         {

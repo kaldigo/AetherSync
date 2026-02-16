@@ -96,6 +96,13 @@ public sealed partial class PairCoordinator
             {
                 _logger.LogDebug("RegisterOnlinePair failed for {Uid}: {Error}", dto.User.UID, handlerResult.Error);
             }
+
+            var pauseApplyResult = _pauseService.ApplyPauseStateForIdent(_handlerRegistry, new PairUniqueIdentifier(dto.User.UID), registration.CharacterIdent);
+            if (!pauseApplyResult.Success && _logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Failed to apply pause state for {Uid}: {Error}", dto.User.UID, pauseApplyResult.Error);
+            }
+
         }
 
         var connectionResult = _pairManager.GetPair(dto.User.UID);
@@ -135,18 +142,24 @@ public sealed partial class PairCoordinator
         if (registrationResult.Success)
         {
             _pendingCharacterData.TryRemove(user.UID, out _);
+
             if (registrationResult.Value.CharacterIdent is not null)
             {
-                _ = _handlerRegistry.DeregisterOfflinePair(registrationResult.Value, forceDisposal: true);
+                var deregisterResult = _handlerRegistry.DeregisterOfflinePair(registrationResult.Value, forceDisposal: true);
+                if (!deregisterResult.Success)
+                {
+                    _logger.LogDebug("DeregisterOfflinePair failed for {Uid}: {Error}", user.UID, deregisterResult.Error);
+                }
             }
 
             _mediator.Publish(new ClearProfileUserDataMessage(user));
-            PublishPairDataChanged();
         }
         else if (_logger.IsEnabled(LogLevel.Debug))
         {
             _logger.LogDebug("MarkOffline failed for {Uid}: {Error}", user.UID, registrationResult.Error);
         }
+
+        PublishPairDataChanged();
     }
 
     public void HandleUserPermissions(UserPermissionsDto dto)
@@ -171,23 +184,25 @@ public sealed partial class PairCoordinator
             return;
         }
 
+        var otherPauseApplyResult = _pauseService.ApplyPauseStateForConnection(_handlerRegistry, connection);
+        if (!otherPauseApplyResult.Success && _logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("Failed to apply pause state for {Uid}: {Error}", dto.User.UID, otherPauseApplyResult.Error);
+        }
+
         PublishPairDataChanged();
 
         if (previous.IsPaused() != dto.Permissions.IsPaused())
         {
             _mediator.Publish(new ClearProfileUserDataMessage(dto.User));
 
-            if (connection.Ident is not null)
+            if (dto.Permissions.IsPaused())
             {
-                var pauseResult = _handlerRegistry.SetPausedState(new PairUniqueIdentifier(dto.User.UID), connection.Ident, dto.Permissions.IsPaused());
-                if (!pauseResult.Success && _logger.IsEnabled(LogLevel.Debug))
-                {
-                    _logger.LogDebug("Failed to update pause state for {Uid}: {Error}", dto.User.UID, pauseResult.Error);
-                }
+                _pendingCharacterData.TryRemove(dto.User.UID, out _);
             }
         }
 
-        if (!connection.IsPaused && connection.Ident is not null)
+        if (!_pauseService.IsEffectivelyPaused(connection) && connection.Ident is not null)
         {
             ReapplyLastKnownData(dto.User.UID, connection.Ident);
         }
@@ -208,11 +223,24 @@ public sealed partial class PairCoordinator
         var connection = pairResult.Value;
         var previous = connection.SelfToOtherPermissions;
 
+        var permissions = dto.Permissions;
+        if (_pauseService.ShouldIgnorePauseUpdate(dto.User.UID, permissions.IsPaused(), out _))
+        {
+            permissions.SetPaused(previous.IsPaused());
+            dto = dto with { Permissions = permissions };
+        }
+
         var updateResult = _pairManager.UpdateSelfPermissions(dto);
         if (!updateResult.Success && _logger.IsEnabled(LogLevel.Debug))
         {
             _logger.LogDebug("Failed to update self permissions for {Uid}: {Error}", dto.User.UID, updateResult.Error);
             return;
+        }
+
+        var selfPauseApplyResult = _pauseService.ApplyPauseStateForConnection(_handlerRegistry, connection);
+        if (!selfPauseApplyResult.Success && _logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("Failed to apply pause state for {Uid}: {Error}", dto.User.UID, selfPauseApplyResult.Error);
         }
 
         PublishPairDataChanged();
@@ -221,17 +249,13 @@ public sealed partial class PairCoordinator
         {
             _mediator.Publish(new ClearProfileUserDataMessage(dto.User));
 
-            if (connection.Ident is not null)
+            if (dto.Permissions.IsPaused())
             {
-                var pauseResult = _handlerRegistry.SetPausedState(new PairUniqueIdentifier(dto.User.UID), connection.Ident, dto.Permissions.IsPaused());
-                if (!pauseResult.Success && _logger.IsEnabled(LogLevel.Debug))
-                {
-                    _logger.LogDebug("Failed to update pause state for {Uid}: {Error}", dto.User.UID, pauseResult.Error);
-                }
+                _pendingCharacterData.TryRemove(dto.User.UID, out _);
             }
         }
 
-        if (!connection.IsPaused && connection.Ident is not null)
+        if (!_pauseService.IsEffectivelyPaused(connection) && connection.Ident is not null)
         {
             ReapplyLastKnownData(dto.User.UID, connection.Ident);
         }
@@ -276,6 +300,16 @@ public sealed partial class PairCoordinator
         }
 
         var connection = pairResult.Value;
+        if (_pauseService.IsPaused(connection))
+        {
+            if (_logger.IsEnabled(LogLevel.Trace))
+            {
+                _logger.LogTrace("Character data received for {Uid} while paused; dropping.", dto.User.UID);
+            }
+            _pendingCharacterData.TryRemove(dto.User.UID, out _);
+            return;
+        }
+
         _mediator.Publish(new EventMessage(new Event(connection.User, nameof(PairCoordinator), EventSeverity.Informational, "Received Character Data")));
         if (connection.Ident is null)
         {

@@ -4,11 +4,11 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
-using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -41,7 +41,8 @@ public class DrawUserPair
     private readonly LightlessConfigService _configService;
     private readonly LocationShareService _locationShareService;
     private readonly CharaDataManager _charaDataManager;
-    private readonly PairLedger _pairLedger;
+    private readonly PairOptimizationService _pairOptimizationService;
+    private readonly BlacklistService _blacklistService;
     private readonly IpcCallerLifestream _lifestreamIpc;
     private float _menuWidth = -1;
     private bool _wasHovered = false;
@@ -63,14 +64,15 @@ public class DrawUserPair
         LightlessConfigService configService,
         LocationShareService locationShareService,
         CharaDataManager charaDataManager,
-        PairLedger pairLedger,
-        IpcCallerLifestream lifestreamIpc)
+        PairOptimizationService pairOptimizationService,
+        IpcCallerLifestream lifestreamIpc,
+        BlacklistService blacklistService)
     {
         _id = id;
         _uiEntry = uiEntry;
         _displayEntry = uiEntry.DisplayEntry;
         _pair = legacyPair ?? throw new ArgumentNullException(nameof(legacyPair));
-        _syncedGroups = uiEntry.DisplayEntry.Groups.ToList();
+        _syncedGroups = [.. uiEntry.DisplayEntry.Groups];
         _currentGroup = currentGroup;
         _apiController = apiController;
         _displayHandler = uIDDisplayHandler;
@@ -82,8 +84,9 @@ public class DrawUserPair
         _configService = configService;
         _locationShareService = locationShareService;
         _charaDataManager = charaDataManager;
-        _pairLedger = pairLedger;
+        _pairOptimizationService = pairOptimizationService;
         _lifestreamIpc = lifestreamIpc;
+        _blacklistService = blacklistService;
     }
 
     public PairDisplayEntry DisplayEntry => _displayEntry;
@@ -122,6 +125,15 @@ public class DrawUserPair
 
     private void DrawCommonClientMenu()
     {
+        void ToolTip(string id, string text, float wrapEms = 52f)
+        {
+            var hovered = ImGui.IsItemHovered(
+                ImGuiHoveredFlags.AllowWhenDisabled |
+                ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+
+            _uiSharedService.AttachLightlessTextTooltip(id, hovered, text, delaySeconds: 0.05f, wrapEms: wrapEms);
+        }
+
         if (!_pair.IsPaused)
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.User, "Open Profile", _menuWidth, true))
@@ -129,8 +141,9 @@ public class DrawUserPair
                 _displayHandler.OpenProfile(_pair);
                 ImGui.CloseCurrentPopup();
             }
-            UiSharedService.AttachToolTip("Opens the profile for this user in a new window");
+            ToolTip("tt_open_profile", "Opens the profile for this user in a new window", 46f);
         }
+
         if (_pair.IsVisible)
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Sync, "Reload last data", _menuWidth, true))
@@ -138,7 +151,7 @@ public class DrawUserPair
                 _pair.ApplyLastReceivedData(forced: true);
                 ImGui.CloseCurrentPopup();
             }
-            UiSharedService.AttachToolTip("This reapplies the last received character data to this character");
+            ToolTip("tt_reload_last", "This reapplies the last received character data to this character", 56f);
         }
 
         var isPaused = _pair.UserPair!.OwnPermissions.IsPaused();
@@ -149,7 +162,7 @@ public class DrawUserPair
                 _ = _apiController.PauseAsync(_pair.UserData);
                 ImGui.CloseCurrentPopup();
             }
-            UiSharedService.AttachToolTip("Pauses syncing with this user.");
+            ToolTip("tt_pause", "Pauses syncing with this user.", 44f);
         }
         else
         {
@@ -158,7 +171,7 @@ public class DrawUserPair
                 _ = _apiController.UnpauseAsync(_pair.UserData);
                 ImGui.CloseCurrentPopup();
             }
-            UiSharedService.AttachToolTip("Resumes syncing with this user.");
+            ToolTip("tt_unpause", "Resumes syncing with this user.", 44f);
         }
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Cycle pause state", _menuWidth, true))
@@ -166,95 +179,206 @@ public class DrawUserPair
             _ = _apiController.CyclePauseAsync(_pair);
             ImGui.CloseCurrentPopup();
         }
+		if (_uiSharedService.IconTextButton(FontAwesomeIcon.Truck, "Blacklist Pair", _menuWidth, true))
+		{
+			_ = _blacklistService.BlockAsync(_pair.UserData.UID);
+			ImGui.CloseCurrentPopup();
+		}
+		ToolTip("tt_blacklist_pair", "Blacklists the pair from being paired completely", 48f);
+
+
+		UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+		var performanceConfig = _performanceConfigService.Current;
+        var textureOptimizationsEnabled = PairOptimizationService.IsTextureOptimizationEnabled(performanceConfig);
+        var modelOptimizationsEnabled = performanceConfig.EnableModelDecimation;
+        var optimizationsEnabled = textureOptimizationsEnabled || modelOptimizationsEnabled;
         ImGui.Separator();
+        ImGui.TextUnformatted("Optimization Functions");
+
+        var hasCachedData = _pair.LastReceivedCharacterData is not null;
+        using (ImRaii.Disabled(!hasCachedData || !optimizationsEnabled))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.CompressArrowsAlt, "Reprocess downloaded assets", _menuWidth, true))
+            {
+                StartPairAssetReprocess(textureOptimizationsEnabled, modelOptimizationsEnabled);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            using var tooltip = ImRaii.Tooltip();
+            if (!optimizationsEnabled)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("LightlessYellow"), "Enable any optimization option to use this.");
+                ImGui.Separator();
+            }
+            if (!hasCachedData)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("DimRed"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("DimRed"), "Requires cached data for this pair.");
+                ImGui.Separator();
+                ImGui.TextUnformatted("Runs the current optimization settings on already downloaded assets for this pair.");
+                ImGui.Separator();
+                _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("LightlessGreen"), "Originals are preserved when reprocessing.");
+            }
+            else
+            {
+                ImGui.TextUnformatted("Runs the current optimization settings on already downloaded assets for this pair.");
+                ImGui.Separator();
+                _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("LightlessGreen"), "Originals are preserved when reprocessing.");
+            }
+        }
+
+        var canRestoreTextures = !textureOptimizationsEnabled || performanceConfig.KeepOriginalTextureFiles;
+        var canRestoreModels = !modelOptimizationsEnabled || performanceConfig.KeepOriginalModelFiles;
+        var canRestore = canRestoreTextures && canRestoreModels;
+        var restoreDisabled = !hasCachedData || !canRestore || !optimizationsEnabled;
+        using (ImRaii.Disabled(restoreDisabled))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Undo, "Use original assets", _menuWidth, true))
+            {
+                RestorePairOriginalAssets(textureOptimizationsEnabled, modelOptimizationsEnabled);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            var missing = new List<string>();
+            if (textureOptimizationsEnabled && !performanceConfig.KeepOriginalTextureFiles)
+            {
+                missing.Add("textures");
+            }
+            if (modelOptimizationsEnabled && !performanceConfig.KeepOriginalModelFiles)
+            {
+                missing.Add("models");
+            }
+            var missingLabel = missing.Count == 0 ? "assets" : string.Join(" and ", missing);
+            using var tooltip = ImRaii.Tooltip();
+            if (!optimizationsEnabled)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("LightlessYellow"), "Enable any optimization option to use this.");
+                ImGui.Separator();
+            }
+            if (!hasCachedData)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("DimRed"));
+                ImGui.SameLine();
+                ImGui.TextColored(UIColors.Get("DimRed"), "Requires cached data for this pair.");
+                ImGui.Separator();
+            }
+            if (canRestore)
+            {
+                ImGui.TextUnformatted("Stops using processed copies for this pair and reapplies the original assets.");
+            }
+            else
+            {
+                ImGui.TextUnformatted($"Original {missingLabel} were not kept. Enable \"Keep original\" to restore.");
+            }
+            ImGui.Separator();
+            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+            ImGui.SameLine();
+            ImGui.TextColored(UIColors.Get("LightlessYellow"),
+                "Processed copies are deleted only when originals were kept.");
+        }
 
         ImGui.TextUnformatted("Pair Permission Functions");
+
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.WindowMaximize, "Open Permissions Window", _menuWidth, true))
         {
             _mediator.Publish(new OpenPermissionWindow(_pair));
             ImGui.CloseCurrentPopup();
         }
-        UiSharedService.AttachToolTip("Opens the Permissions Window which allows you to manage multiple permissions at once.");
+        ToolTip("tt_perm_window", "Opens the Permissions Window which allows you to manage multiple permissions at once.", 60f);
 
         var isSticky = _pair.UserPair!.OwnPermissions.IsSticky();
         string stickyText = isSticky ? "Disable Preferred Permissions" : "Enable Preferred Permissions";
         var stickyIcon = isSticky ? FontAwesomeIcon.ArrowCircleDown : FontAwesomeIcon.ArrowCircleUp;
+
         if (_uiSharedService.IconTextButton(stickyIcon, stickyText, _menuWidth, true))
         {
             var permissions = _pair.UserPair.OwnPermissions;
             permissions.SetSticky(!isSticky);
             _ = _apiController.UserSetPairPermissions(new(_pair.UserData, permissions));
         }
-        UiSharedService.AttachToolTip("Preferred permissions means that this pair will not" + Environment.NewLine + " be affected by any syncshell permission changes through you.");
+        ToolTip("tt_preferred",
+            "Preferred permissions means that this pair will not" + Environment.NewLine +
+            "be affected by any syncshell permission changes through you.",
+            62f);
 
-        string individualText = Environment.NewLine + Environment.NewLine + "Note: changing this permission will turn the permissions for this"
-            + Environment.NewLine + "user to preferred permissions. You can change this behavior"
-            + Environment.NewLine + "in the permission settings.";
+        string individualText =
+            Environment.NewLine + Environment.NewLine + "Note: changing this permission will turn the permissions for this" +
+            Environment.NewLine + "user to preferred permissions. You can change this behavior" +
+            Environment.NewLine + "in the permission settings.";
+
         bool individual = !_pair.IsDirectlyPaired && _apiController.DefaultPermissions!.IndividualIsSticky;
 
         var isDisableSounds = _pair.UserPair!.OwnPermissions.IsDisableSounds();
         string disableSoundsText = isDisableSounds ? "Enable sound sync" : "Disable sound sync";
         var disableSoundsIcon = isDisableSounds ? FontAwesomeIcon.VolumeUp : FontAwesomeIcon.VolumeMute;
+
         if (_uiSharedService.IconTextButton(disableSoundsIcon, disableSoundsText, _menuWidth, true))
         {
             var permissions = _pair.UserPair.OwnPermissions;
             permissions.SetDisableSounds(!isDisableSounds);
             _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(_pair.UserData, permissions));
         }
-        UiSharedService.AttachToolTip("Changes sound sync permissions with this user." + (individual ? individualText : string.Empty));
+        ToolTip("tt_sounds", "Changes sound sync permissions with this user." + (individual ? individualText : string.Empty), 70f);
 
         var isDisableAnims = _pair.UserPair!.OwnPermissions.IsDisableAnimations();
         string disableAnimsText = isDisableAnims ? "Enable animation sync" : "Disable animation sync";
         var disableAnimsIcon = isDisableAnims ? FontAwesomeIcon.Running : FontAwesomeIcon.Stop;
+
         if (_uiSharedService.IconTextButton(disableAnimsIcon, disableAnimsText, _menuWidth, true))
         {
             var permissions = _pair.UserPair.OwnPermissions;
             permissions.SetDisableAnimations(!isDisableAnims);
             _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(_pair.UserData, permissions));
         }
-        UiSharedService.AttachToolTip("Changes animation sync permissions with this user." + (individual ? individualText : string.Empty));
+        ToolTip("tt_anims", "Changes animation sync permissions with this user." + (individual ? individualText : string.Empty), 70f);
 
         var isDisableVFX = _pair.UserPair!.OwnPermissions.IsDisableVFX();
         string disableVFXText = isDisableVFX ? "Enable VFX sync" : "Disable VFX sync";
         var disableVFXIcon = isDisableVFX ? FontAwesomeIcon.Sun : FontAwesomeIcon.Circle;
+
         if (_uiSharedService.IconTextButton(disableVFXIcon, disableVFXText, _menuWidth, true))
         {
             var permissions = _pair.UserPair.OwnPermissions;
             permissions.SetDisableVFX(!isDisableVFX);
             _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(_pair.UserData, permissions));
         }
-        UiSharedService.AttachToolTip("Changes VFX sync permissions with this user." + (individual ? individualText : string.Empty));
-        
+        ToolTip("tt_vfx", "Changes VFX sync permissions with this user." + (individual ? individualText : string.Empty), 70f);
+
         ImGui.SetCursorPosX(10f);
         _uiSharedService.IconText(FontAwesomeIcon.Globe);
         ImGui.SameLine();
         if (ImGui.BeginMenu("Toggle Location sharing"))
         {
             if (ImGui.MenuItem("Share for 30 Mins"))
-            {
-                _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddMinutes(30)); 
-            }
+                _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddMinutes(30));
 
             if (ImGui.MenuItem("Share for 1 Hour"))
-            {
-                _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddHours(1)); 
-            }
+                _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddHours(1));
 
             if (ImGui.MenuItem("Share for 3 Hours"))
-            {
                 _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddHours(3));
-            }
-            
+
             if (ImGui.MenuItem("Share until manually stop"))
-            {
                 _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.MaxValue);
-            }
-            
-            ImGui.Separator();
+
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
             if (ImGui.MenuItem("Stop Sharing"))
-            {
                 _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.MinValue);
-            }
+
             ImGui.EndMenu();
         }
     }
@@ -270,29 +394,34 @@ public class DrawUserPair
 
     private void DrawIndividualMenu()
     {
+        using var idScope = ImRaii.PushId(_pair.UserData.UID);
+
         ImGui.TextUnformatted("Individual Pair Functions");
         var entryUID = _pair.UserData.AliasOrUID;
 
-        if (_pair.IndividualPairStatus != API.Data.Enum.IndividualPairStatus.None)
+        if (_pair.IndividualPairStatus != IndividualPairStatus.None)
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Folder, "Pair Groups", _menuWidth, true))
-            {
                 _selectTagForPairUi.Open(_pair);
-            }
-            UiSharedService.AttachToolTip("Choose pair groups for " + entryUID);
+
+            var groupsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            _uiSharedService.AttachLightlessTextTooltip("tt_pair_groups", groupsHovered, "Choose pair groups for " + entryUID, delaySeconds: 0.05f, wrapEms: 40f);
+
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Unpair Permanently", _menuWidth, true) && UiSharedService.CtrlPressed())
             {
                 _ = _apiController.UserRemovePair(new(_pair.UserData));
             }
-            UiSharedService.AttachToolTip("Hold CTRL and click to unpair permanently from " + entryUID);
+
+            var unpairHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            _uiSharedService.AttachLightlessTextTooltip("tt_unpair_perm", unpairHovered, "Hold CTRL and click to unpair permanently from " + entryUID, delaySeconds: 0.05f, wrapEms: 50f);
         }
         else
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Pair individually", _menuWidth, true))
-            {
                 _ = _apiController.UserAddPair(new(_pair.UserData));
-            }
-            UiSharedService.AttachToolTip("Pair individually with " + entryUID);
+
+            var pairHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            _uiSharedService.AttachLightlessTextTooltip("tt_pair_individual", pairHovered, "Pair individually with " + entryUID, delaySeconds: 0.05f, wrapEms: 42f);
         }
     }
 
@@ -305,12 +434,19 @@ public class DrawUserPair
             return;
         }
 
-        if (_pair.IsPaused)
+        var ownPaused = _pair.UserPair!.OwnPermissions.IsPaused();
+        var otherPaused = _pair.UserPair!.OtherPermissions.IsPaused();
+        var maskAsOffline = otherPaused && !ownPaused;
+        var displayPaused = ownPaused;
+        var displayOnline = _pair.IsOnline && !maskAsOffline;
+        var displayVisible = _pair.IsVisible && !maskAsOffline;
+
+        if (displayPaused)
         {
             using var _ = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
             _uiSharedService.IconText(FontAwesomeIcon.PauseCircle);
         }
-        else if (!_pair.IsOnline)
+        else if (!displayOnline)
         {
             using var _ = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed"));
             _uiSharedService.IconText(_pair.IndividualPairStatus == API.Data.Enum.IndividualPairStatus.OneSided
@@ -318,7 +454,7 @@ public class DrawUserPair
                 : (_pair.IndividualPairStatus == API.Data.Enum.IndividualPairStatus.Bidirectional
                     ? FontAwesomeIcon.User : FontAwesomeIcon.Users));
         }
-        else if (_pair.IsVisible)
+        else if (displayVisible)
         {
             if (_configService.Current.ShowVisiblePairsGreenEye)
             {
@@ -341,13 +477,14 @@ public class DrawUserPair
         else
         {
             using var _ = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
-            _uiSharedService.IconText(_pair.IndividualPairStatus == API.Data.Enum.IndividualPairStatus.Bidirectional
+            _uiSharedService.IconText(_pair.IndividualPairStatus == IndividualPairStatus.Bidirectional
                 ? FontAwesomeIcon.User : FontAwesomeIcon.Users);
         }
 
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        var stateHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (stateHovered)
         {
-            UiSharedService.AttachToolTip(GetUserTooltip());
+            _uiSharedService.AttachLightlessTextTooltip("tt_pair_state", true, GetUserTooltip(), delaySeconds: 0.10f, wrapEms: 58f);
         }
 
         if (_performanceConfigService.Current.ShowPerformanceIndicator
@@ -379,7 +516,8 @@ public class DrawUserPair
                     userWarningText += $"Approx. Triangle count: Used: {_pair.LastAppliedDataTris}, Threshold: {_performanceConfigService.Current.TrisWarningThresholdThousands * 1000}";
                 }
 
-                UiSharedService.AttachToolTip(userWarningText);
+                var warnHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+                _uiSharedService.AttachLightlessTextTooltip("tt_pair_warn", warnHovered, userWarningText, delaySeconds: 0.10f, wrapEms: 60f);
             }
         }
 
@@ -396,16 +534,18 @@ public class DrawUserPair
             var iconPos = ImGui.GetCursorScreenPos();
             SeStringUtils.RenderIconWithHitbox(iconId, iconPos);
 
-            if (ImGui.IsItemHovered())
+            var roleHovered = ImGui.IsItemHovered();
+            if (roleHovered && _uiSharedService.LightlessTooltipReady("tt_role", true, 0.05f))
             {
-                ImGui.BeginTooltip();
-                using (ImRaii.PushColor(ImGuiCol.Text, roleColor))
+                _uiSharedService.DrawLightlessTooltip(() =>
                 {
-                    ImGui.TextUnformatted(_pair.UserData.IsAdmin
-                        ? "Official Lightless Developer"
-                        : "Official Lightless Moderator");
-                }
-                ImGui.EndTooltip();
+                    using (ImRaii.PushColor(ImGuiCol.Text, roleColor))
+                    {
+                        ImGui.TextUnformatted(_pair.UserData.IsAdmin
+                            ? "Official Lightless Developer"
+                            : "Official Lightless Moderator");
+                    }
+                });
             }
         }
 
@@ -429,10 +569,17 @@ public class DrawUserPair
             }
         }
 
+        var ownPaused = _pair.UserPair!.OwnPermissions.IsPaused();
+        var otherPaused = _pair.UserPair!.OtherPermissions.IsPaused();
+        var maskAsOffline = otherPaused && !ownPaused;
+        var displayPaused = ownPaused;
+        var displayOnline = _pair.IsOnline && !maskAsOffline;
+        var displayVisible = _pair.IsVisible && !maskAsOffline;
+
         var snapshot = new TooltipSnapshot(
-            _pair.IsPaused,
-            _pair.IsOnline,
-            _pair.IsVisible,
+            displayPaused,
+            displayOnline,
+            displayVisible,
             _pair.IndividualPairStatus,
             _pair.UserData.AliasOrUID,
             _pair.PlayerName ?? string.Empty,
@@ -574,7 +721,7 @@ public class DrawUserPair
     {
         DrawIndividualMenu();
 
-        if (_syncedGroups.Any()) ImGui.Separator();
+        if (_syncedGroups.Any()) UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         foreach (var entry in _syncedGroups)
         {
             bool selfIsOwner = string.Equals(_apiController.UID, entry.Owner.UID, StringComparison.Ordinal);
@@ -624,15 +771,27 @@ public class DrawUserPair
             perm.SetPaused(!perm.IsPaused());
             _ = _apiController.UserSetPairPermissions(new(_pair.UserData, perm));
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-        {
-            UiSharedService.AttachToolTip(!_pair.UserPair!.OwnPermissions.IsPaused()
-                ? ("Pause pairing with " + _pair.UserData.AliasOrUID
-                    + (_pair.UserPair!.OwnPermissions.IsSticky()
-                        ? string.Empty
-                        : UiSharedService.TooltipSeparator + "Hold CTRL to enable preferred permissions while pausing." + Environment.NewLine + "This will leave this pair paused even if unpausing syncshells including this pair."))
-                : "Resume pairing with " + _pair.UserData.AliasOrUID);
-        }
+
+        var hovered = ImGui.IsItemHovered(
+            ImGuiHoveredFlags.AllowWhenDisabled |
+            ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+
+        var tip = !_pair.UserPair!.OwnPermissions.IsPaused()
+            ? ("Pause pairing with " + _pair.UserData.AliasOrUID
+                + (_pair.UserPair!.OwnPermissions.IsSticky()
+                    ? string.Empty
+                    : UiSharedService.TooltipSeparator
+                      + "Hold CTRL to enable preferred permissions while pausing."
+                      + Environment.NewLine
+                      + "This will leave this pair paused even if unpausing syncshells including this pair."))
+            : "Resume pairing with " + _pair.UserData.AliasOrUID;
+
+        _uiSharedService.AttachLightlessTextTooltip(
+            $"tt_pair_pause_{_pair.UserData.UID}",
+            hovered,
+            tip,
+            delaySeconds: 0.08f,
+            wrapEms: 64f);
 
         if (_pair.IsPaired)
         {
@@ -668,56 +827,57 @@ public class DrawUserPair
                     ImGui.OpenPopup(popupId);
                 }
 
-                if (ImGui.IsItemHovered())
+                var locationHovered = ImGui.IsItemHovered();
+
+                if (_uiSharedService.LightlessTooltipReady($"tt_loc_{_pair.UserData.UID}", locationHovered, 0.08f))
                 {
-                    ImGui.BeginTooltip();
-                    
-                    if (_pair.IsOnline)
+                    _uiSharedService.DrawLightlessTooltip(() =>
                     {
-                        if (shareLocation)
+                        if (_pair.IsOnline)
                         {
-                            if (!string.IsNullOrEmpty(location))
+                            if (shareLocation)
                             {
-                                _uiSharedService.IconText(FontAwesomeIcon.LocationArrow);
-                                ImGui.SameLine();
-                                ImGui.TextUnformatted(location);
-                                ImGui.Separator();
-                                ImGui.TextUnformatted("Click to teleport to this location");
+                                if (!string.IsNullOrEmpty(location))
+                                {
+                                    _uiSharedService.IconText(FontAwesomeIcon.LocationArrow);
+                                    ImGui.SameLine();
+                                    ImGui.TextUnformatted(location);
+                                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                                    ImGui.TextUnformatted("Click to teleport to this location");
+                                }
+                                else
+                                {
+                                    ImGui.TextUnformatted("Location info not updated, reconnect or wait for update.");
+                                }
                             }
                             else
                             {
-                                ImGui.TextUnformatted("Location info not updated, reconnect or wait for update.");
+                                ImGui.TextUnformatted("NOT Sharing location with you. o(TヘTo)");
                             }
                         }
                         else
                         {
-                            ImGui.TextUnformatted("NOT Sharing location with you. o(TヘTo)");
+                            ImGui.TextUnformatted("User not online. (´･ω･`)?");
                         }
-                    }
-                    else
-                    {
-                        ImGui.TextUnformatted("User not online. (´･ω･`)?");
-                    }
-                    ImGui.Separator();
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
-                    if (shareLocationToOther)
-                    {
-                        ImGui.TextUnformatted("Sharing your location. ヾ(•ω•`)o");
-                        if (expireAt != DateTimeOffset.MaxValue)
+                        if (shareLocationToOther)
                         {
-                            ImGui.TextUnformatted("Expires at " + expireAt.ToLocalTime().ToString("g"));
+                            ImGui.TextUnformatted("Sharing your location. ヾ(•ω•`)o");
+                            if (expireAt != DateTimeOffset.MaxValue)
+                            {
+                                ImGui.TextUnformatted("Expires at " + expireAt.ToLocalTime().ToString("g"));
+                            }
                         }
-                    }
-                    else
-                    {
-                        ImGui.TextUnformatted("NOT sharing your location. ￣へ￣");
-                    }
-                    ImGui.EndTooltip();
+                        else
+                        {
+                            ImGui.TextUnformatted("NOT sharing your location. ￣へ￣");
+                        }
+                    });
                 }
 
                 if (ImGui.BeginPopup(popupId))
                 {
-
                     var locationInfo = _locationShareService.GetLocationForLifestreamByUid(_pair.UserData.UID);
                     if (locationInfo != null)
                     {
@@ -725,7 +885,7 @@ public class DrawUserPair
                         var housingAddress = _locationShareService.GetAddressBookEntryByLocation(locationLi);
                         var mapAddress = _locationShareService.GetMapAddressByLocation(locationLi);
                         ImGui.TextUnformatted("Teleport to user?");
-                        ImGui.Separator();
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
                         if (!_lifestreamIpc.APIAvailable)
                         {
                             ImGui.TextUnformatted("Lifestream IPC is not available. Please ensure Lifestream is enabled");
@@ -739,7 +899,7 @@ public class DrawUserPair
                         {
                             ImGui.TextUnformatted("Lifestream cannot teleport here. If you are in a residential area, please make sure you're inside a plot.");
                         }
-                        ImGui.Separator();
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
                         if (_lifestreamIpc.APIAvailable && (housingAddress != null || mapAddress != null))
                         {
                             if (locationLi.HouseId is not 0 && housingAddress != null)
@@ -779,78 +939,79 @@ public class DrawUserPair
                 ImGui.SameLine(currentRightSide);
                 using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), individualAnimDisabled || individualSoundsDisabled || individualVFXDisabled))
                     _uiSharedService.IconText(individualIcon);
-                if (ImGui.IsItemHovered())
+                var indivualPermHovered = ImGui.IsItemHovered();
+
+                if (_uiSharedService.LightlessTooltipReady($"permissions_indiv_{_pair.UserData.UID}", indivualPermHovered, 0.08f))
                 {
-                    ImGui.BeginTooltip();
-
-                    ImGui.TextUnformatted("Individual User permissions");
-                    ImGui.Separator();
-
-                    if (individualIsSticky)
+                    _uiSharedService.DrawLightlessTooltip(() =>
                     {
-                        _uiSharedService.IconText(individualIcon);
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("Preferred permissions enabled");
-                        if (individualAnimDisabled || individualSoundsDisabled || individualVFXDisabled)
-                            ImGui.Separator();
-                    }
+                        ImGui.TextUnformatted("Individual User permissions");
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
-                    if (individualSoundsDisabled)
-                    {
-                        var userSoundsText = "Sound sync";
-                        _uiSharedService.IconText(FontAwesomeIcon.VolumeOff);
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted(userSoundsText);
-                        ImGui.NewLine();
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("You");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableSounds());
-                        ImGui.SameLine();
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("They");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableSounds());
-                    }
+                        if (individualIsSticky)
+                        {
+                            _uiSharedService.IconText(individualIcon);
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("Preferred permissions enabled");
+                            if (individualAnimDisabled || individualSoundsDisabled || individualVFXDisabled)
+                                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                        }
 
-                    if (individualAnimDisabled)
-                    {
-                        var userAnimText = "Animation sync";
-                        _uiSharedService.IconText(FontAwesomeIcon.Stop);
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted(userAnimText);
-                        ImGui.NewLine();
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("You");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableAnimations());
-                        ImGui.SameLine();
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("They");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableAnimations());
-                    }
+                        if (individualSoundsDisabled)
+                        {
+                            var userSoundsText = "Sound sync";
+                            _uiSharedService.IconText(FontAwesomeIcon.VolumeOff);
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted(userSoundsText);
+                            ImGui.NewLine();
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("You");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableSounds());
+                            ImGui.SameLine();
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("They");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableSounds());
+                        }
 
-                    if (individualVFXDisabled)
-                    {
-                        var userVFXText = "VFX sync";
-                        _uiSharedService.IconText(FontAwesomeIcon.Circle);
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted(userVFXText);
-                        ImGui.NewLine();
-                        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("You");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableVFX());
-                        ImGui.SameLine();
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.TextUnformatted("They");
-                        _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableVFX());
-                    }
+                        if (individualAnimDisabled)
+                        {
+                            var userAnimText = "Animation sync";
+                            _uiSharedService.IconText(FontAwesomeIcon.Stop);
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted(userAnimText);
+                            ImGui.NewLine();
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("You");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableAnimations());
+                            ImGui.SameLine();
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("They");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableAnimations());
+                        }
 
-                    ImGui.EndTooltip();
+                        if (individualVFXDisabled)
+                        {
+                            var userVFXText = "VFX sync";
+                            _uiSharedService.IconText(FontAwesomeIcon.Circle);
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted(userVFXText);
+                            ImGui.NewLine();
+                            ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("You");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OwnPermissions.IsDisableVFX());
+                            ImGui.SameLine();
+                            ImGui.AlignTextToFramePadding();
+                            ImGui.TextUnformatted("They");
+                            _uiSharedService.BooleanToColoredIcon(!_pair.UserPair!.OtherPermissions.IsDisableVFX());
+                        }
+                    });
                 }
             }
         }
@@ -860,15 +1021,17 @@ public class DrawUserPair
             currentRightSide -= (_uiSharedService.GetIconSize(FontAwesomeIcon.Running).X + (spacingX / 2f));
             ImGui.SameLine(currentRightSide);
             _uiSharedService.IconText(FontAwesomeIcon.Running);
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            {
-                UiSharedService.AttachToolTip($"This user has shared {sharedData.Count} Character Data Sets with you." + UiSharedService.TooltipSeparator
-                    + "Click to open the Character Data Hub and show the entries.");
-            }
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
-            {
-                _mediator.Publish(new OpenCharaDataHubWithFilterMessage(_pair.UserData));
-            }
+            var managerHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            var managerTip = $"This user has shared {sharedData.Count} Character Data Sets with you."
+                      + UiSharedService.TooltipSeparator
+                      + "Click to open the Character Data Hub and show the entries.";
+
+            _uiSharedService.AttachLightlessTextTooltip(
+                $"tt_shared_chara_{_pair.UserData.UID}",
+                managerHovered,
+                managerTip,
+                delaySeconds: 0.08f,
+                wrapEms: 58f);
         }
 
         if (_currentGroup != null)
@@ -899,7 +1062,14 @@ public class DrawUserPair
                 currentRightSide -= (_uiSharedService.GetIconSize(icon).X + spacingX);
                 ImGui.SameLine(currentRightSide);
                 _uiSharedService.IconText(icon);
-                UiSharedService.AttachToolTip(text);
+
+                var groupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+                _uiSharedService.AttachLightlessTextTooltip(
+                    $"tt_group_role_{_pair.UserData.UID}",
+                    groupHovered,
+                    text,
+                    delaySeconds: 0.06f,
+                    wrapEms: 52f);
             }
         }
 
@@ -909,7 +1079,7 @@ public class DrawUserPair
             {
                 ImGui.TextUnformatted("Common Pair Functions");
                 DrawCommonClientMenu();
-                ImGui.Separator();
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
                 DrawPairedClientMenu();
                 if (_menuWidth <= 0)
                 {
@@ -923,39 +1093,79 @@ public class DrawUserPair
         return currentRightSide - spacingX;
     }
 
+    private void StartPairAssetReprocess(bool textureOptimizationsEnabled, bool modelOptimizationsEnabled)
+    {
+        var data = _pair.LastReceivedCharacterData;
+        if (data is null)
+        {
+            return;
+        }
+        _pairOptimizationService.StartPairAssetReprocess(_pair.UniqueIdent, data, textureOptimizationsEnabled, modelOptimizationsEnabled);
+    }
+
+    private void RestorePairOriginalAssets(bool textureOptimizationsEnabled, bool modelOptimizationsEnabled)
+    {
+        var data = _pair.LastReceivedCharacterData;
+        if (data is null)
+        {
+            return;
+        }
+        _pairOptimizationService.RestorePairOriginalAssets(_pair.UniqueIdent, data, textureOptimizationsEnabled, modelOptimizationsEnabled);
+    }
+
     private void DrawSyncshellMenu(GroupFullInfoDto group, bool selfIsOwner, bool selfIsModerator, bool userIsPinned, bool userIsModerator)
     {
         var showModeratorActions = selfIsOwner || (selfIsModerator && !userIsModerator);
         var showOwnerActions = selfIsOwner;
 
+        void ToolTip(string stableId, string text, float wrapEms = 60f)
+        {
+            var hovered = ImGui.IsItemHovered(
+                ImGuiHoveredFlags.AllowWhenDisabled |
+                ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+
+            _uiSharedService.AttachLightlessTextTooltip(
+                stableId,
+                hovered,
+                text,
+                delaySeconds: 0.06f,
+                wrapEms: wrapEms);
+        }
+
         if (showModeratorActions || showOwnerActions)
-            ImGui.Separator();
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
         if (showModeratorActions)
         {
             ImGui.TextUnformatted("Syncshell Moderator Functions");
+
             var pinText = userIsPinned ? "Unpin user" : "Pin user";
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Thumbtack, pinText, _menuWidth, true))
             {
                 ImGui.CloseCurrentPopup();
                 if (!group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var userinfo))
-                {
-                    userinfo = API.Data.Enum.GroupPairUserInfo.IsPinned;
-                }
+                    userinfo = GroupPairUserInfo.IsPinned;
                 else
-                {
                     userinfo.SetPinned(!userinfo.IsPinned());
-                }
+
                 _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(group.Group, _pair.UserData, userinfo));
             }
-            UiSharedService.AttachToolTip("Pin this user to the Syncshell. Pinned users will not be deleted in case of a manually initiated Syncshell clean");
+
+            ToolTip($"tt_syncshell_pin_{group.GID}_{_pair.UserData.UID}",
+                "Pin this user to the Syncshell."
+                + UiSharedService.TooltipSeparator
+                + "Pinned users will not be deleted in case of a manually initiated Syncshell clean",
+                wrapEms: 64f);
 
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Remove user", _menuWidth, true) && UiSharedService.CtrlPressed())
             {
                 ImGui.CloseCurrentPopup();
                 _ = _apiController.GroupRemoveUser(new(group.Group, _pair.UserData));
             }
-            UiSharedService.AttachToolTip("Hold CTRL and click to remove user " + (_pair.UserData.AliasOrUID) + " from Syncshell");
+
+            ToolTip($"tt_syncshell_remove_{group.GID}_{_pair.UserData.UID}",
+                "Hold CTRL and click to remove user " + _pair.UserData.AliasOrUID + " from Syncshell",
+                wrapEms: 60f);
 
             var banEnabled = UiSharedService.CtrlPressed();
             var banLabel = banEnabled ? "Ban user" : "Ban user (Hold CTRL)";
@@ -964,42 +1174,49 @@ public class DrawUserPair
                 _mediator.Publish(new OpenBanUserPopupMessage(_pair, group));
                 ImGui.CloseCurrentPopup();
             }
-            UiSharedService.AttachToolTip("Hold CTRL to ban user " + (_pair.UserData.AliasOrUID) + " from this Syncshell");
+
+            ToolTip($"tt_syncshell_ban_{group.GID}_{_pair.UserData.UID}",
+                "Hold CTRL to ban user " + _pair.UserData.AliasOrUID + " from this Syncshell",
+                wrapEms: 60f);
 
             if (showOwnerActions)
-            {
-                ImGui.Separator();
-            }
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         }
 
         if (showOwnerActions)
         {
             ImGui.TextUnformatted("Syncshell Owner Functions");
+
             string modText = userIsModerator ? "Demod user" : "Mod user";
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserShield, modText, _menuWidth, true) && UiSharedService.CtrlPressed())
             {
                 ImGui.CloseCurrentPopup();
                 if (!group.GroupPairUserInfos.TryGetValue(_pair.UserData.UID, out var userinfo))
-                {
                     userinfo = API.Data.Enum.GroupPairUserInfo.IsModerator;
-                }
                 else
-                {
                     userinfo.SetModerator(!userinfo.IsModerator());
-                }
 
                 _ = _apiController.GroupSetUserInfo(new GroupPairUserInfoDto(group.Group, _pair.UserData, userinfo));
             }
-            UiSharedService.AttachToolTip("Hold CTRL to change the moderator status for " + (_pair.UserData.AliasOrUID) + Environment.NewLine +
-                "Moderators can kick, ban/unban, pin/unpin users and clear the Syncshell.");
 
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Crown, "Transfer Ownership", _menuWidth, true) && UiSharedService.CtrlPressed() && UiSharedService.ShiftPressed())
+            ToolTip($"tt_syncshell_mod_{group.GID}_{_pair.UserData.UID}",
+                "Hold CTRL to change the moderator status for " + _pair.UserData.AliasOrUID
+                + UiSharedService.TooltipSeparator
+                + "Moderators can kick, ban/unban, pin/unpin users and clear the Syncshell.",
+                wrapEms: 66f);
+
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Crown, "Transfer Ownership", _menuWidth, true)
+                && UiSharedService.CtrlPressed() && UiSharedService.ShiftPressed())
             {
                 ImGui.CloseCurrentPopup();
                 _ = _apiController.GroupChangeOwnership(new(group.Group, _pair.UserData));
             }
-            UiSharedService.AttachToolTip("Hold CTRL and SHIFT and click to transfer ownership of this Syncshell to "
-                + (_pair.UserData.AliasOrUID) + Environment.NewLine + "WARNING: This action is irreversible.");
+
+            ToolTip($"tt_syncshell_transfer_{group.GID}_{_pair.UserData.UID}",
+                "Hold CTRL and SHIFT and click to transfer ownership of this Syncshell to " + _pair.UserData.AliasOrUID
+                + UiSharedService.TooltipSeparator
+                + "WARNING: This action is irreversible.",
+                wrapEms: 70f);
         }
     }
 }

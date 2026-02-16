@@ -214,7 +214,7 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
         return UiBlockingComputation = Task.Run(async () =>
         {
             var apply = await CanApplyInGpose().ConfigureAwait(false);
-            if (pose.WorldData == default || !(await CanApplyInGpose().ConfigureAwait(false)).CanApply) return;
+            if (pose.WorldData == default || !apply.CanApply) return;
             var gposeChara = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(targetName, true).ConfigureAwait(false);
             if (gposeChara == null) return;
 
@@ -597,6 +597,11 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
         return extended;
     }
 
+    private void CacheData(CharaDataMetaInfoExtendedDto charaData)
+    {
+        _metaInfoCache[charaData.FullId] = charaData;
+    }
+
     private readonly SemaphoreSlim _distributionSemaphore = new(1, 1);
 
     private void DistributeMetaInfo()
@@ -605,11 +610,6 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
         _nearbyManager.UpdateSharedData(_metaInfoCache.ToDictionary());
         _characterHandler.UpdateHandledData(_metaInfoCache.ToDictionary());
         _distributionSemaphore.Release();
-    }
-
-    private void CacheData(CharaDataMetaInfoExtendedDto charaData)
-    {
-        _metaInfoCache[charaData.FullId] = charaData;
     }
 
     public bool TryGetMetaInfo(string key, out CharaDataMetaInfoExtendedDto? metaInfo)
@@ -739,7 +739,7 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
             await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             unsafe
             {
-                _dalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)newActor.Address;
+                DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)newActor.Address;
             }
 
             await McdfApplyToGposeTarget().ConfigureAwait(false);
@@ -784,7 +784,7 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
         var gposeActor = _dalamudUtilService.GetGposeCharacterFromObjectTableByName(actor.Name, true);
         if (gposeActor != null)
         {
-            _dalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gposeActor.Address;
+            DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gposeActor.Address;
         }
     }
 

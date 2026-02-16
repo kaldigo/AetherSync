@@ -52,7 +52,7 @@ public sealed class PenumbraCollections : PenumbraBase
             return Guid.Empty;
         }
 
-        var (collectionId, collectionName) = await DalamudUtil.RunOnFrameworkThread(() =>
+        var (collectionId, _) = await DalamudUtil.RunOnFrameworkThread(() =>
         {
             var name = $"Lightless_{uid}";
             var createResult = _createNamedTemporaryCollection.Invoke(name, name, out var tempCollectionId);
@@ -88,11 +88,6 @@ public sealed class PenumbraCollections : PenumbraBase
 
         await DalamudUtil.RunOnFrameworkThread(() =>
         {
-            foreach (var mod in modPaths)
-            {
-                logger.LogTrace("[{ApplicationId}] Change: {From} => {To}", applicationId, mod.Key, mod.Value);
-            }
-
             var removeResult = _removeTemporaryMod.Invoke("LightlessChara_Files", collectionId, 0);
             logger.LogTrace("[{ApplicationId}] Removing temp files mod for {CollectionId}, Success: {Result}", applicationId, collectionId, removeResult);
 

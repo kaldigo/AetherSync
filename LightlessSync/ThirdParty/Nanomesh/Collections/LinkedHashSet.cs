@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace Nanomesh
 {
@@ -246,6 +247,12 @@ namespace Nanomesh
         /// <param name="item">The element to add to the set.</param>
         public bool Add(T item)
         {
+            if (item is null)
+            {
+                Trace.TraceWarning($"LinkedHashSet<{typeof(T).Name}> ignored null item in Add.");
+                return false;
+            }
+
             if (elements.ContainsKey(item))
             {
                 return false;
@@ -272,6 +279,12 @@ namespace Nanomesh
 
         public bool AddAfter(T item, LinkedHashNode<T> itemInPlace)
         {
+            if (item is null)
+            {
+                Trace.TraceWarning($"LinkedHashSet<{typeof(T).Name}> ignored null item in AddAfter.");
+                return false;
+            }
+
             if (elements.ContainsKey(item))
             {
                 return false;
@@ -298,6 +311,12 @@ namespace Nanomesh
 
         public bool PushAfter(T item, LinkedHashNode<T> itemInPlace)
         {
+            if (item is null)
+            {
+                Trace.TraceWarning($"LinkedHashSet<{typeof(T).Name}> ignored null item in PushAfter.");
+                return false;
+            }
+
             if (elements.ContainsKey(item))
             {
                 return false;
@@ -329,6 +348,12 @@ namespace Nanomesh
 
         public bool AddBefore(T item, LinkedHashNode<T> itemInPlace)
         {
+            if (item is null)
+            {
+                Trace.TraceWarning($"LinkedHashSet<{typeof(T).Name}> ignored null item in AddBefore.");
+                return false;
+            }
+
             if (elements.ContainsKey(item))
             {
                 return false;
@@ -355,6 +380,12 @@ namespace Nanomesh
 
         public bool PushBefore(T item, LinkedHashNode<T> itemInPlace)
         {
+            if (item is null)
+            {
+                Trace.TraceWarning($"LinkedHashSet<{typeof(T).Name}> ignored null item in PushBefore.");
+                return false;
+            }
+
             if (elements.ContainsKey(item))
             {
                 return false;

@@ -102,7 +102,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         HaltScanLocks[source]++;
     }
 
-    record WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null);
+    record WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null, bool IsDirectory = false);  
     private readonly record struct CacheEvictionCandidate(string FullPath, long Size, DateTime LastAccessTime);
     private readonly Dictionary<string, WatcherChange> _watcherChanges = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, WatcherChange> _lightlessChanges = new(StringComparer.OrdinalIgnoreCase);
@@ -164,8 +164,6 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
 
     private void LightlessWatcher_FileChanged(object sender, FileSystemEventArgs e)
     {
-        Logger.LogTrace("Lightless FSW: FileChanged: {change} => {path}", e.ChangeType, e.FullPath);
-
         if (!HasAllowedExtension(e.FullPath)) return;
 
         lock (_watcherChanges)
@@ -220,41 +218,46 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
             _watcherChanges[e.FullPath] = new(e.ChangeType);
         }
 
-        Logger.LogTrace("FSW {event}: {path}", e.ChangeType, e.FullPath);
 
         _ = PenumbraWatcherExecution();
     }
 
     private void Fs_Renamed(object sender, RenamedEventArgs e)
     {
-        if (Directory.Exists(e.FullPath))
+        try
         {
-            var directoryFiles = Directory.GetFiles(e.FullPath, "*.*", SearchOption.AllDirectories);
-            lock (_watcherChanges)
+            var isDir = Directory.Exists(e.FullPath);
+
+            if (isDir)
             {
-                foreach (var file in directoryFiles)
+                var oldPrefix = NormalizeDirPrefix(e.OldFullPath);
+                var newPrefix = NormalizeDirPrefix(e.FullPath);
+
+                RemovePendingChangesUnderPrefixes(oldPrefix, newPrefix);
+
+                lock (_watcherChanges)
                 {
-                    if (!HasAllowedExtension(file)) continue;
-                    var oldPath = file.Replace(e.FullPath, e.OldFullPath, StringComparison.OrdinalIgnoreCase);
-
-                    _watcherChanges.Remove(oldPath);
-                    _watcherChanges[file] = new(WatcherChangeTypes.Renamed, oldPath);
-                    Logger.LogTrace("FSW Renamed: {path} -> {new}", oldPath, file);
-
+                    _watcherChanges[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: true);
                 }
+
+                Logger.LogTrace("FSW Directory Renamed (bulk): {old} -> {new}", e.OldFullPath, e.FullPath);
+            }
+            else
+            {
+                if (!HasAllowedExtension(e.FullPath)) return;
+
+                lock (_watcherChanges)
+                {
+                    _watcherChanges.Remove(e.OldFullPath);
+                    _watcherChanges[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: false);
+                }
+
+                Logger.LogTrace("FSW File Renamed: {old} -> {new}", e.OldFullPath, e.FullPath);
             }
         }
-        else
+        catch (Exception ex)
         {
-            if (!HasAllowedExtension(e.FullPath)) return;
-
-            lock (_watcherChanges)
-            {
-                _watcherChanges.Remove(e.OldFullPath);
-                _watcherChanges[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath);
-            }
-
-            Logger.LogTrace("FSW Renamed: {path} -> {new}", e.OldFullPath, e.FullPath);
+            Logger.LogWarning(ex, "FSW Renamed handler failed for {old} -> {new}", e.OldFullPath, e.FullPath);
         }
 
         _ = PenumbraWatcherExecution();
@@ -266,10 +269,18 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
     public FileSystemWatcher? PenumbraWatcher { get; private set; }
     public FileSystemWatcher? LightlessWatcher { get; private set; }
 
-    private static bool HasAllowedExtension(string path)
+    private bool HasAllowedExtension(string path)
     {
         if (string.IsNullOrEmpty(path))
         {
+            return false;
+        }
+
+        var fileName = Path.GetFileName(path);
+        if (_configService.Current.BlockCharacterLegacyShpk && 
+            fileName.Equals("characterlegacy.shpk", StringComparison.OrdinalIgnoreCase))
+        {
+            Logger.LogDebug("Blocking file {file} due to BlockCharacterLegacyShpk setting", fileName);
             return false;
         }
 
@@ -312,35 +323,131 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
     {
         lock (_fileDbManager)
         {
-            var deletedEntries = changes.Where(c => c.Value.ChangeType == WatcherChangeTypes.Deleted).Select(c => c.Key);
-            var renamedEntries = changes.Where(c => c.Value.ChangeType == WatcherChangeTypes.Renamed);
-            var remainingEntries = changes.Where(c => c.Value.ChangeType != WatcherChangeTypes.Deleted).Select(c => c.Key);
+            var deletedEntries = changes
+                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Deleted)
+                .Select(c => c.Key);
+
+            var dirRenames = changes
+                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Renamed && c.Value.IsDirectory);
+
+            var fileRenames = changes
+                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Renamed && !c.Value.IsDirectory);
+
+            var remainingEntries = changes
+                .Where(c => c.Value.ChangeType != WatcherChangeTypes.Deleted)
+                .Where(c => !(c.Value.ChangeType == WatcherChangeTypes.Renamed && c.Value.IsDirectory))
+                .Select(c => c.Key);
 
             foreach (var entry in deletedEntries)
-            {
                 Logger.LogDebug("FSW Change: Deletion - {val}", entry);
-            }
 
-            foreach (var entry in renamedEntries)
-            {
-                Logger.LogDebug("FSW Change: Renamed - {oldVal} => {val}", entry.Value.OldPath, entry.Key);
-            }
+            foreach (var entry in dirRenames)
+                Logger.LogDebug("FSW Change: Directory Renamed - {oldVal} => {val}", entry.Value.OldPath, entry.Key);
+
+            foreach (var entry in fileRenames)
+                Logger.LogDebug("FSW Change: File Renamed - {oldVal} => {val}", entry.Value.OldPath, entry.Key);
 
             foreach (var entry in remainingEntries)
-            {
                 Logger.LogDebug("FSW Change: Creation or Change - {val}", entry);
+
+            var anyCsvChange = false;
+
+            foreach (var dr in dirRenames)
+            {
+                var oldDir = dr.Value.OldPath;
+                var newDir = dr.Key;
+                if (!string.IsNullOrEmpty(oldDir) && !string.IsNullOrEmpty(newDir))
+                {
+                    var updated = ApplyDirectoryRenameToCsv(oldDir, newDir);
+                    if (updated > 0) anyCsvChange = true;
+                }
             }
 
-            var allChanges = deletedEntries
-                .Concat(renamedEntries.Select(c => c.Value.OldPath!))
-                .Concat(renamedEntries.Select(c => c.Key))
+            var fileLevelPaths = deletedEntries
+                .Concat(fileRenames.Select(c => c.Value.OldPath!).Where(p => !string.IsNullOrEmpty(p)))
+                .Concat(fileRenames.Select(c => c.Key))
                 .Concat(remainingEntries)
                 .ToArray();
 
-            _ = _fileDbManager.GetFileCachesByPaths(allChanges);
+            if (fileLevelPaths.Length > 0)
+            {
+                _ = _fileDbManager.GetFileCachesByPaths(fileLevelPaths);
+                anyCsvChange = true;
+            }
 
-            _fileDbManager.WriteOutFullCsv();
+            if (anyCsvChange)
+                _fileDbManager.WriteOutFullCsv();
         }
+    }
+
+    private static string NormalizeDirPrefix(string path)
+    {
+        var full = Path.GetFullPath(path);
+
+        full = full.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+
+        if (!full.EndsWith(Path.DirectorySeparatorChar))
+            full += Path.DirectorySeparatorChar;
+
+        return full;
+    }
+
+    private static bool IsUnderPrefix(string path, string dirPrefix)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        return path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RemovePendingChangesUnderPrefixes(string oldDirPrefix, string newDirPrefix)
+    {
+        lock (_watcherChanges)
+        {
+            var keysToRemove = _watcherChanges.Keys
+                .Where(k => IsUnderPrefix(k, oldDirPrefix) || IsUnderPrefix(k, newDirPrefix))
+                .ToList();
+
+            foreach (var k in keysToRemove)
+                _watcherChanges.Remove(k);
+        }
+    }
+
+    private int ApplyDirectoryRenameToCsv(string oldDir, string newDir)
+    {
+        if (string.IsNullOrEmpty(oldDir) || string.IsNullOrEmpty(newDir))
+            return 0;
+
+        var oldPrefix = NormalizeDirPrefix(oldDir);
+        var newPrefix = NormalizeDirPrefix(newDir);
+
+        var all = _fileDbManager.GetAllFileCaches().ToList();
+        var updated = 0;
+
+        foreach (var entity in all)
+        {
+            var p = entity.ResolvedFilepath;
+            if (string.IsNullOrEmpty(p))
+                continue;
+
+            var normalized = p.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+
+            if (!normalized.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var rest = normalized.Substring(oldPrefix.Length);
+            var rewritten = newPrefix + rest;
+
+            if (rewritten.Equals(normalized, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            entity.ResolvedFilepath = rewritten;
+            _fileDbManager.UpdateHashedFile(entity);
+            updated++;
+        }
+
+        Logger.LogDebug("FSW Change: Directory rename DB rewrite updated {count} entries: {old} -> {new}",
+            updated, oldPrefix, newPrefix);
+
+        return updated;
     }
 
     private async Task PenumbraWatcherExecution()

@@ -2,6 +2,7 @@
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI.Info;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop;
@@ -23,7 +24,7 @@ public unsafe class BlockedCharacterHandler
 
     private CharaData? TryGetIdsFromPlayerPointer(nint ptr, ushort objectIndex)
     {
-        if (ptr == nint.Zero || objectIndex >= 200)
+        if (ptr == nint.Zero || objectIndex >= GposeIndexUtils.GposeCameraIndex)
             return null;
 
         var obj = _objectTable[objectIndex];

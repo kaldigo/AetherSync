@@ -48,28 +48,29 @@ public class DrawGroupedGroupFolder : IDrawFolder
     {
         string _id = "__folder_syncshells";
         if (_tag != "")
-        {
             _id = $"__folder_{_tag}";
-        }
 
         using var id = ImRaii.PushId(_id);
+
         var drawPairs = DrawPairs;
         var onlinePairs = CountOnlinePairs(drawPairs);
         var totalPairs = TotalPairs;
         var hasPairs = drawPairs.Count > 0;
+
         var color = ImRaii.PushColor(ImGuiCol.ChildBg, ImGui.GetColorU32(ImGuiCol.FrameBgHovered), _wasHovered);
         var allowRowClick = string.IsNullOrEmpty(_tag);
         var suppressRowToggle = false;
-        using (ImRaii.Child("folder__" + _id, new System.Numerics.Vector2(UiSharedService.GetWindowContentRegionWidth() - ImGui.GetCursorPosX(), ImGui.GetFrameHeight())))
+
+        using (ImRaii.Child("folder__" + _id, new Vector2(UiSharedService.GetWindowContentRegionWidth() - ImGui.GetCursorPosX(), ImGui.GetFrameHeight())))
         {
             ImGui.Dummy(new Vector2(0f, ImGui.GetFrameHeight()));
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0f, 0f)))
                 ImGui.SameLine();
 
-            var icon = _tagHandler.IsTagOpen(_id) ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight;
+            var caretIcon = _tagHandler.IsTagOpen(_id) ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight;
             ImGui.AlignTextToFramePadding();
 
-            _uiSharedService.IconText(icon);
+            _uiSharedService.IconText(caretIcon);
             if (ImGui.IsItemClicked())
             {
                 _tagHandler.SetTagOpen(_id, !_tagHandler.IsTagOpen(_id));
@@ -79,25 +80,30 @@ public class DrawGroupedGroupFolder : IDrawFolder
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
 
-            if (_tag != "")
-            {
-                _uiSharedService.IconText(FontAwesomeIcon.FolderPlus);
-            } 
-            else
-            {
-                _uiSharedService.IconText(FontAwesomeIcon.UsersRectangle);
-            }
+            _uiSharedService.IconText(_tag != "" ? FontAwesomeIcon.FolderPlus : FontAwesomeIcon.UsersRectangle);
 
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, ImGui.GetStyle().ItemSpacing with { X = ImGui.GetStyle().ItemSpacing.X / 2f }))
+            {
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted("[" + onlinePairs.ToString() + "]");
+
+                bool countsHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+
+                if (_uiSharedService.LightlessTooltipReady("syncshell-folder-counts", countsHovered, 0.15f))
                 {
-                    ImGui.SameLine();
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted("[" + onlinePairs.ToString() + "]");
+                    _uiSharedService.DrawLightlessTooltip(() =>
+                    {
+                        ImGui.TextUnformatted($"{onlinePairs} online in all of your joined syncshells");
+                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                        ImGui.TextUnformatted($"{totalPairs} pairs combined in all of your joined syncshells");
+                    });
                 }
-            UiSharedService.AttachToolTip(onlinePairs + " online in all of your joined syncshells" + Environment.NewLine +
-                totalPairs + " pairs combined in all of your joined syncshells");
+            }
+
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
+
             if (_tag != "")
             {
                 ImGui.TextUnformatted(_tag);
@@ -106,7 +112,8 @@ public class DrawGroupedGroupFolder : IDrawFolder
                 DrawPauseButton(hasPairs);
                 ImGui.SameLine();
                 DrawMenu(ref suppressRowToggle);
-            } else
+            }
+            else
             {
                 ImGui.TextUnformatted("All Syncshells");
 
@@ -114,16 +121,16 @@ public class DrawGroupedGroupFolder : IDrawFolder
                 DrawPauseButton(hasPairs);
             }
         }
+
         color.Dispose();
+
         var rowHovered = ImGui.IsItemHovered();
         _wasHovered = rowHovered;
 
         if (allowRowClick)
         {
             if (rowHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && !suppressRowToggle)
-            {
                 _rowClickArmed = true;
-            }
 
             if (_rowClickArmed && rowHovered && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
             {
@@ -132,9 +139,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
             }
 
             if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
-            {
                 _rowClickArmed = false;
-            }
         }
         else
         {
@@ -142,9 +147,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
         }
 
         if (_wasHovered)
-        {
             Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), spanFullWidth: true);
-        }
 
         ImGui.Separator();
 
@@ -152,9 +155,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
         {
             using var indent = ImRaii.PushIndent(20f);
             foreach (var entry in _groups)
-            {
                 entry.GroupDrawFolder.Draw();
-            }
         }
     }
 
@@ -239,6 +240,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
     protected void GroupMenu(float menuWidth)
     {
         ImGui.TextUnformatted("Syncshell Group Menu");
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Syncshells", menuWidth, isInPopup: true))
         {
             _selectSyncshellForTagUi.Open(_tag);
@@ -251,6 +253,11 @@ public class DrawGroupedGroupFolder : IDrawFolder
         {
             _tagHandler.RemoveSyncshellTag(_tag);
         }
-        UiSharedService.AttachToolTip("Hold CTRL to remove this Group permanently.");
+
+        var isHovered = ImGui.IsItemHovered();
+        if (isHovered)
+        {
+            _uiSharedService.AttachLightlessTextTooltip($"leave-group-{_tag}", isHovered, "Hold CTRL to remove this Group permanently.");
+        }
     }
 }

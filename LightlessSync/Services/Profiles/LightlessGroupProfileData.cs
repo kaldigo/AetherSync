@@ -6,7 +6,11 @@ public record LightlessGroupProfileData(
     string Base64ProfilePicture,
     string Base64BannerPicture,
     string Description,
-    IReadOnlyList<int> Tags)
+    IReadOnlyList<int> Tags,
+    ProfileColorsInfo? Colors = null,
+    ProfileHousingAddress? HousingAddress = null,
+    ProfileWorldInfo? WorldInfo = null,
+    ProfileTimeInfo? TimeInfo = null)
 {
     public Lazy<byte[]> ProfileImageData { get; } = new(() => ConvertSafe(Base64ProfilePicture));
     public Lazy<byte[]> BannerImageData { get; } = new(() => ConvertSafe(Base64BannerPicture));

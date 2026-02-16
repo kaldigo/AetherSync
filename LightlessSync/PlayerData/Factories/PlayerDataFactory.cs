@@ -7,12 +7,15 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Factories;
@@ -25,9 +28,11 @@ public class PlayerDataFactory
     private readonly ILogger<PlayerDataFactory> _logger;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly LightlessConfigService _configService;
+    private readonly XivDataStorageService _xivDataStorageService;
     private readonly XivDataAnalyzer _modelAnalyzer;
     private readonly LightlessMediator _lightlessMediator;
     private readonly TransientResourceManager _transientResourceManager;
+    private readonly DrawObjectTrackingService _drawObjectTracking;
     private static readonly SemaphoreSlim _papParseLimiter = new(1, 1);
 
     // Transient resolved entries threshold
@@ -36,35 +41,44 @@ public class PlayerDataFactory
     // Character build caches
     private readonly TaskRegistry<nint> _characterBuildInflight = new();
     private readonly ConcurrentDictionary<nint, CacheEntry> _characterBuildCache = new();
+    private readonly TaskRegistry<string> _papIndicesInflight = new();
+    private readonly ConcurrentDictionary<string, PapCompatibilityEntry> _papCompatibilityCache = new(StringComparer.Ordinal);
 
     // Time out thresholds
     private static readonly TimeSpan _characterCacheTtl = TimeSpan.FromMilliseconds(750);
     private static readonly TimeSpan _softReturnIfBusyAfter = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan _hardBuildTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _papCompatibilityTtl = TimeSpan.FromMinutes(60);
+    private const int _maxPapCompatibilityEntries = 1337;
 
     public PlayerDataFactory(
         ILogger<PlayerDataFactory> logger,
         DalamudUtilService dalamudUtil,
         IpcManager ipcManager,
         TransientResourceManager transientResourceManager,
+        DrawObjectTrackingService drawObjectTracking,
         FileCacheManager fileReplacementFactory,
         PerformanceCollectorService performanceCollector,
         XivDataAnalyzer modelAnalyzer,
         LightlessMediator lightlessMediator,
-        LightlessConfigService configService)
+        LightlessConfigService configService,
+        XivDataStorageService xivDataStorageService)
     {
         _logger = logger;
         _dalamudUtil = dalamudUtil;
         _ipcManager = ipcManager;
         _transientResourceManager = transientResourceManager;
+        _drawObjectTracking = drawObjectTracking;
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
         _modelAnalyzer = modelAnalyzer;
         _lightlessMediator = lightlessMediator;
         _configService = configService;
+        _xivDataStorageService = xivDataStorageService;
         _logger.LogTrace("Creating {this}", nameof(PlayerDataFactory));
     }
     private sealed record CacheEntry(CharacterDataFragment Fragment, DateTime CreatedUtc);
+    private readonly record struct PapCompatibilityEntry(bool IsCompatible, string Reason, DateTime CreatedUtc);
 
     public async Task<CharacterDataFragment?> BuildCharacterData(GameObjectHandler playerRelatedObject, CancellationToken token)
     {
@@ -123,11 +137,21 @@ public class PlayerDataFactory
         (int)Marshal.OffsetOf<GameObject>(nameof(GameObject.DrawObject));
 
     private async Task<bool> CheckForNullDrawObject(IntPtr playerPointer)
-        => await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            nint basePtr = playerPointer;
+    {
+        nint basePtr = playerPointer;
+        if (basePtr == nint.Zero)
+            return true;
 
-            if (!PtrGuard.LooksLikePtr(basePtr))
+        if (_drawObjectTracking.HooksActive
+            && _drawObjectTracking.TryGetDrawObject(basePtr, out var drawObject)
+            && drawObject != nint.Zero)
+        {
+            return false;
+        }
+
+        return await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (!PtrGuard.LooksLikePtr(basePtr, _dalamudUtil.IsWine))
                 return true;
 
             nint drawObjAddr = basePtr + _drawObjectOffset;
@@ -135,14 +159,15 @@ public class PlayerDataFactory
             if (!PtrGuard.IsReadable(drawObjAddr, (nuint)IntPtr.Size))
                 return true;
 
-            if (!PtrGuard.TryReadIntPtr(drawObjAddr, out var drawObj))
+            if (!PtrGuard.TryReadIntPtr(drawObjAddr, _dalamudUtil.IsWine, out var drawObj))
                 return true;
 
-            if (drawObj != 0 && !PtrGuard.LooksLikePtr(drawObj))
+            if (drawObj != 0 && !PtrGuard.LooksLikePtr(drawObj, _dalamudUtil.IsWine))
                 return true;
 
             return drawObj == 0;
         }).ConfigureAwait(false);
+    }
 
     private static bool IsCacheFresh(CacheEntry entry)
         => (DateTime.UtcNow - entry.CreatedUtc) <= _characterCacheTtl;
@@ -153,13 +178,19 @@ public class PlayerDataFactory
     private async Task<CharacterDataFragment> CreateCharacterDataCoalesced(GameObjectHandler obj, CancellationToken ct)
     {
         var key = obj.Address;
+        var allowCachedResult = obj.ObjectKind != ObjectKind.Player;
 
-        if (_characterBuildCache.TryGetValue(key, out CacheEntry cached) && IsCacheFresh(cached) && !_characterBuildInflight.TryGetExisting(key, out _))
+        if (allowCachedResult
+            && _characterBuildCache.TryGetValue(key, out CacheEntry? cached)
+            && cached is not null
+            && IsCacheFresh(cached)
+            && !_characterBuildInflight.TryGetExisting(key, out _))
             return cached.Fragment;
 
         Task<CharacterDataFragment> buildTask = _characterBuildInflight.GetOrStart(key, () => BuildAndCacheAsync(obj, key));
 
-        if (_characterBuildCache.TryGetValue(key, out cached))
+        if (allowCachedResult
+            && _characterBuildCache.TryGetValue(key, out cached) && cached is not null)
         {
             var completed = await Task.WhenAny(buildTask, Task.Delay(_softReturnIfBusyAfter, ct)).ConfigureAwait(false);
             if (completed != buildTask && (DateTime.UtcNow - cached.CreatedUtc) <= TimeSpan.FromSeconds(5))
@@ -203,7 +234,6 @@ public class PlayerDataFactory
         CharacterDataFragment fragment = objectKind == ObjectKind.Player ? new CharacterDataFragmentPlayer() : new();
 
         var logDebug = _logger.IsEnabled(LogLevel.Debug);
-        var sw = Stopwatch.StartNew();
 
         _logger.LogDebug("Building character data for {obj}", playerRelatedObject);
 
@@ -221,18 +251,7 @@ public class PlayerDataFactory
         if (await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false))
             throw new InvalidOperationException("DrawObject became null during build (actor despawned)");
 
-        Task<string> getGlamourerData = _ipcManager.Glamourer.GetCharacterCustomizationAsync(playerRelatedObject.Address);
-        Task<string?> getCustomizeData = _ipcManager.CustomizePlus.GetScaleAsync(playerRelatedObject.Address);
-        Task<string?>? getMoodlesData = null;
-        Task<string>? getHeelsOffset = null;
-        Task<string>? getHonorificTitle = null;
-
-        if (objectKind == ObjectKind.Player)
-        {
-            getHeelsOffset = _ipcManager.Heels.GetOffsetAsync();
-            getHonorificTitle = _ipcManager.Honorific.GetTitle();
-            getMoodlesData = _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address);
-        }
+        var sw = Stopwatch.StartNew();
 
         Guid penumbraRequestId = Guid.Empty;
         Stopwatch? penumbraSw = null;
@@ -277,36 +296,10 @@ public class PlayerDataFactory
         var staticReplacements = new HashSet<FileReplacement>(fragment.FileReplacements, FileReplacementComparer.Instance);
 
         var transientTask = ResolveTransientReplacementsAsync(
-            playerRelatedObject,
             objectKind,
             staticReplacements,
             waitRecordingTask,
             ct);
-
-        fragment.GlamourerString = await getGlamourerData.ConfigureAwait(false);
-        _logger.LogDebug("Glamourer is now: {data}", fragment.GlamourerString);
-
-        var customizeScale = await getCustomizeData.ConfigureAwait(false);
-        fragment.CustomizePlusScale = customizeScale ?? string.Empty;
-        _logger.LogDebug("Customize is now: {data}", fragment.CustomizePlusScale);
-
-        if (objectKind == ObjectKind.Player)
-        {
-            CharacterDataFragmentPlayer? playerFragment = fragment as CharacterDataFragmentPlayer ?? throw new InvalidOperationException("Failed to cast CharacterDataFragment to Player variant");
-
-            playerFragment.ManipulationString = _ipcManager.Penumbra.GetMetaManipulations();
-            playerFragment.HonorificData = await getHonorificTitle!.ConfigureAwait(false);
-            _logger.LogDebug("Honorific is now: {data}", playerFragment!.HonorificData);
-
-            playerFragment.PetNamesData = _ipcManager.PetNames.GetLocalNames();
-            _logger.LogDebug("Pet Nicknames is now: {petnames}", playerFragment!.PetNamesData);
-
-            playerFragment.HeelsData = await getHeelsOffset!.ConfigureAwait(false);
-            _logger.LogDebug("Heels is now: {heels}", playerFragment!.HeelsData);
-
-            playerFragment.MoodlesData = (await getMoodlesData!.ConfigureAwait(false)) ?? string.Empty;
-            _logger.LogDebug("Moodles is now: {moodles}", playerFragment!.MoodlesData);
-        }
 
         ct.ThrowIfCancellationRequested();
 
@@ -340,6 +333,35 @@ public class PlayerDataFactory
             FileReplacementComparer.Instance);
 
         ct.ThrowIfCancellationRequested();
+
+        Task<string> getHeelsOffset = _ipcManager.Heels.GetOffsetAsync();
+        Task<string> getGlamourerData = _ipcManager.Glamourer.GetCharacterCustomizationAsync(playerRelatedObject.Address);
+        Task<string?> getCustomizeData = _ipcManager.CustomizePlus.GetScaleAsync(playerRelatedObject.Address);
+        Task<string> getHonorificTitle = _ipcManager.Honorific.GetTitle();
+
+        fragment.GlamourerString = await getGlamourerData.ConfigureAwait(false);
+        _logger.LogDebug("Glamourer is now: {data}", fragment.GlamourerString);
+        var customizeScale = await getCustomizeData.ConfigureAwait(false);
+        fragment.CustomizePlusScale = customizeScale ?? string.Empty;
+        _logger.LogDebug("Customize is now: {data}", fragment.CustomizePlusScale);
+
+        if (objectKind == ObjectKind.Player)
+        {
+            CharacterDataFragmentPlayer? playerFragment = fragment as CharacterDataFragmentPlayer ?? throw new InvalidOperationException("Failed to cast CharacterDataFragment to Player variant");
+            playerFragment.ManipulationString = _ipcManager.Penumbra.GetMetaManipulations();
+
+            playerFragment.HonorificData = await getHonorificTitle.ConfigureAwait(false);
+            _logger.LogDebug("Honorific is now: {data}", playerFragment.HonorificData);
+
+            playerFragment.HeelsData = await getHeelsOffset.ConfigureAwait(false);
+            _logger.LogDebug("Heels is now: {heels}", playerFragment.HeelsData);
+
+            playerFragment.MoodlesData = await _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address).ConfigureAwait(false) ?? string.Empty;
+            _logger.LogDebug("Moodles is now: {moodles}", playerFragment.MoodlesData);
+
+            playerFragment.PetNamesData = _ipcManager.PetNames.GetLocalNames();
+            _logger.LogDebug("Pet Nicknames is now: {petnames}", playerFragment.PetNamesData);
+        }
 
         var toCompute = fragment.FileReplacements.Where(f => !f.IsFileSwap).ToArray();
         _logger.LogDebug("Getting Hashes for {amount} Files", toCompute.Length);
@@ -388,9 +410,8 @@ public class PlayerDataFactory
                         .ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException e)
+            catch (OperationCanceledException)
             {
-                _logger.LogDebug(e, "Cancelled during player animation verification");
                 throw;
             }
             catch (Exception e)
@@ -444,7 +465,6 @@ public class PlayerDataFactory
 
     private async Task<(IReadOnlyDictionary<string, string[]> ResolvedPaths, HashSet<FileReplacement>? ClearedReplacements)>
         ResolveTransientReplacementsAsync(
-            GameObjectHandler obj,
             ObjectKind objectKind,
             HashSet<FileReplacement> staticReplacements,
             Task waitRecordingTask,
@@ -468,7 +488,11 @@ public class PlayerDataFactory
 
         ct.ThrowIfCancellationRequested();
 
-        _transientResourceManager.ClearTransientPaths(objectKind, [.. staticReplacements.SelectMany(c => c.GamePaths)]);
+        List<string> pathsToClear = objectKind == ObjectKind.Pet
+            ? []
+            : [.. staticReplacements.SelectMany(c => c.GamePaths)];
+
+        _transientResourceManager.ClearTransientPaths(objectKind, pathsToClear);
 
         var transientPaths = ManageSemiTransientData(objectKind);
         if (transientPaths.Count == 0)
@@ -495,7 +519,7 @@ public class PlayerDataFactory
     {
         var mode = _configService.Current.AnimationValidationMode;
         var allowBasedShift = _configService.Current.AnimationAllowOneBasedShift;
-        var allownNightIndex = _configService.Current.AnimationAllowNeighborIndexTolerance;
+        var allowNeighborIndex = _configService.Current.AnimationAllowNeighborIndexTolerance;
 
         if (mode == AnimationValidationMode.Unsafe)
             return;
@@ -523,6 +547,8 @@ public class PlayerDataFactory
 
         if (localBoneSets.Count == 0)
             return;
+
+        var localSkeletonSignature = BuildLocalSkeletonSignature(localBoneSets);
 
         if (_logger.IsEnabled(LogLevel.Debug))
         {
@@ -559,31 +585,7 @@ public class PlayerDataFactory
             if (papPathSummary.IsNullOrEmpty())
                 papPathSummary = "<unknown pap path>";
 
-            Dictionary<string, List<ushort>>? papIndices = null;
-
-            await _papParseLimiter.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                var cacheEntity = _fileCacheManager.GetFileCacheByHash(hash);
-                var papPath = cacheEntity?.ResolvedFilepath;
-
-                if (!string.IsNullOrEmpty(papPath) && File.Exists(papPath))
-                {
-                    var havokBytes = await Task.Run(() => XivDataAnalyzer.ReadHavokBytesFromPap(papPath), ct)
-                        .ConfigureAwait(false);
-
-                    if (havokBytes is { Length: > 8 })
-                    {
-                        papIndices = await _dalamudUtil.RunOnFrameworkThread(
-                                () => _modelAnalyzer.ParseHavokBytesOnFrameworkThread(havokBytes, hash, persistToConfig: false))
-                            .ConfigureAwait(false);
-                    }
-                }
-            }
-            finally
-            {
-                _papParseLimiter.Release();
-            }
+            var papIndices = await GetPapIndicesByHashAsync(hash, ct).ConfigureAwait(false);
 
             if (papIndices == null || papIndices.Count == 0)
                 continue;
@@ -622,17 +624,34 @@ public class PlayerDataFactory
                 }
             }
 
-            bool isCompatible = false;
-            string reason = string.Empty;
-            try
+            var compatibilityKey = BuildPapCompatibilityCacheKey(
+                hash,
+                localSkeletonSignature,
+                mode,
+                allowBasedShift,
+                allowNeighborIndex);
+
+            bool isCompatible;
+            string reason;
+            if (TryGetPapCompatibilityResult(compatibilityKey, out var cachedResult))
             {
-                isCompatible = XivDataAnalyzer.IsPapCompatible(localBoneSets, papIndices, mode, allowBasedShift, allownNightIndex, out reason);
+                isCompatible = cachedResult.IsCompatible;
+                reason = cachedResult.Reason;
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogWarning(ex, "Error checking PAP compatibility for hash={hash}, path={path}. Treating as incompatible.", hash, papPathSummary);
-                reason = $"Exception during compatibility check: {ex.Message}";
-                isCompatible = false;
+                try
+                {
+                    isCompatible = XivDataAnalyzer.IsPapCompatible(localBoneSets, papIndices, mode, allowBasedShift, allowNeighborIndex, out reason);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Error checking PAP compatibility for hash={hash}, path={path}. Treating as incompatible.", hash, papPathSummary);
+                    reason = $"Exception during compatibility check: {ex.Message}";
+                    isCompatible = false;
+                }
+
+                StorePapCompatibilityResult(compatibilityKey, isCompatible, reason);
             }
 
             if (isCompatible)
@@ -674,6 +693,133 @@ public class PlayerDataFactory
         }
     }
 
+    private async Task<Dictionary<string, List<ushort>>?> GetPapIndicesByHashAsync(string hash, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+            return null;
+
+        var normalizedHash = hash.ToUpperInvariant();
+        if (_xivDataStorageService.Current.BonesDictionary.TryGetValue(normalizedHash, out var cached)
+            && cached is { Count: > 0 })
+        {
+            return cached;
+        }
+
+        var parseTask = _papIndicesInflight.GetOrStart(normalizedHash, () => ParsePapIndicesByHashAsync(normalizedHash));
+        return await parseTask.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<Dictionary<string, List<ushort>>?> ParsePapIndicesByHashAsync(string normalizedHash)
+    {
+        var cacheEntity = _fileCacheManager.GetFileCacheByHash(normalizedHash);
+        var papPath = cacheEntity?.ResolvedFilepath;
+        if (string.IsNullOrEmpty(papPath) || !File.Exists(papPath))
+            return null;
+
+        var havokBytes = await Task.Run(() => XivDataAnalyzer.ReadHavokBytesFromPap(papPath)).ConfigureAwait(false);
+        if (havokBytes is not { Length: > 8 })
+            return null;
+
+        await _papParseLimiter.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await _dalamudUtil.RunOnFrameworkThread(
+                () => _modelAnalyzer.ParseHavokBytesOnFrameworkThread(havokBytes, normalizedHash, persistToConfig: false))
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _papParseLimiter.Release();
+        }
+    }
+
+    private static string BuildLocalSkeletonSignature(Dictionary<string, HashSet<ushort>> localBoneSets)
+    {
+        var signatureBuilder = new StringBuilder(localBoneSets.Count * 64);
+        foreach (var bucket in localBoneSets.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            signatureBuilder.Append(bucket.Key).Append(':');
+            foreach (var index in bucket.Value.OrderBy(v => v))
+            {
+                signatureBuilder.Append(index).Append(',');
+            }
+
+            signatureBuilder.Append('|');
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(signatureBuilder.ToString())));
+    }
+
+    private static string BuildPapCompatibilityCacheKey(
+        string papHash,
+        string localSkeletonSignature,
+        AnimationValidationMode mode,
+        bool allowOneBasedShift,
+        bool allowNeighborIndexTolerance)
+    {
+        return string.Concat(
+            papHash.ToUpperInvariant(),
+            "|",
+            localSkeletonSignature,
+            "|",
+            (int)mode,
+            "|",
+            allowOneBasedShift ? "1" : "0",
+            "|",
+            allowNeighborIndexTolerance ? "1" : "0");
+    }
+
+    private bool TryGetPapCompatibilityResult(string cacheKey, out PapCompatibilityEntry cachedResult)
+    {
+        cachedResult = default;
+        if (!_papCompatibilityCache.TryGetValue(cacheKey, out var entry))
+            return false;
+
+        if ((DateTime.UtcNow - entry.CreatedUtc) > _papCompatibilityTtl)
+        {
+            _papCompatibilityCache.TryRemove(cacheKey, out _);
+            return false;
+        }
+
+        cachedResult = entry;
+        return true;
+    }
+
+    private void StorePapCompatibilityResult(string cacheKey, bool isCompatible, string reason)
+    {
+        _papCompatibilityCache[cacheKey] = new PapCompatibilityEntry(isCompatible, reason, DateTime.UtcNow);
+        PrunePapCompatibilityCacheIfNeeded();
+    }
+
+    private void PrunePapCompatibilityCacheIfNeeded()
+    {
+        if (_papCompatibilityCache.Count <= _maxPapCompatibilityEntries)
+            return;
+
+        var now = DateTime.UtcNow;
+        foreach (var entry in _papCompatibilityCache)
+        {
+            if ((now - entry.Value.CreatedUtc) > _papCompatibilityTtl)
+            {
+                _papCompatibilityCache.TryRemove(entry.Key, out _);
+            }
+        }
+
+        var overflow = _papCompatibilityCache.Count - _maxPapCompatibilityEntries;
+        if (overflow <= 0)
+            return;
+
+        var keysToRemove = _papCompatibilityCache
+            .OrderBy(kvp => kvp.Value.CreatedUtc)
+            .Take(overflow)
+            .Select(kvp => kvp.Key)
+            .ToArray();
+        foreach (var key in keysToRemove)
+        {
+            _papCompatibilityCache.TryRemove(key, out _);
+        }
+    }
+
 
     private async Task<IReadOnlyDictionary<string, string[]>> GetFileReplacementsFromPaths(
         HashSet<string> forwardResolve,
@@ -686,7 +832,6 @@ public class PlayerDataFactory
             return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase).AsReadOnly();
         }
 
-        var forwardPathsLower = forwardPaths.Length == 0 ? [] : forwardPaths.Select(p => p.ToLowerInvariant()).ToArray();
         var reversePathsLower = reversePaths.Length == 0 ? [] : reversePaths.Select(p => p.ToLowerInvariant()).ToArray();
 
         Dictionary<string, List<string>> resolvedPaths = new(forwardPaths.Length + reversePaths.Length, StringComparer.Ordinal);

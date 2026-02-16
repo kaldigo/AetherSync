@@ -10,26 +10,25 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 
 namespace LightlessSync.FileCache;
 
 public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 {
-    private readonly object _cacheAdditionLock = new();
+    private readonly Lock _cacheAdditionLock = new();
     private readonly HashSet<string> _cachedHandledPaths = new(StringComparer.Ordinal);
     private readonly TransientConfigService _configurationService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ActorObjectService _actorObjectService;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
-    private readonly object _ownedHandlerLock = new();
+    private readonly Lock _ownedHandlerLock = new();
     private readonly string[] _handledFileTypes = ["tmb", "pap", "avfx", "atex", "sklb", "eid", "phyb", "scd", "skp", "shpk", "kdb"];
     private readonly string[] _handledRecordingFileTypes = ["tex", "mdl", "mtrl"];
     private readonly HashSet<GameObjectHandler> _playerRelatedPointers = [];
-    private readonly object _playerRelatedLock = new();
+    private readonly Lock _playerRelatedLock = new();
     private readonly ConcurrentDictionary<nint, GameObjectHandler> _playerRelatedByAddress = new();
     private readonly Dictionary<nint, GameObjectHandler> _ownedHandlers = new();
-    private ConcurrentDictionary<nint, ObjectKind> _cachedFrameAddresses = new();
+    private readonly ConcurrentDictionary<nint, ObjectKind> _cachedFrameAddresses = new();
     private ConcurrentDictionary<ObjectKind, HashSet<string>>? _semiTransientResources = null;
     private uint _lastClassJobId = uint.MaxValue;
     public bool IsTransientRecording { get; private set; } = false;
@@ -42,8 +41,8 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         _actorObjectService = actorObjectService;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         Mediator.Subscribe<PenumbraResourceLoadMessage>(this, Manager_PenumbraResourceLoadEvent);
-        Mediator.Subscribe<ActorTrackedMessage>(this, msg => HandleActorTracked(msg.Descriptor));
-        Mediator.Subscribe<ActorUntrackedMessage>(this, msg => HandleActorUntracked(msg.Descriptor));
+        Mediator.Subscribe<OwnedObjectTrackedMessage>(this, msg => HandleOwnedObjectTracked(msg));
+        Mediator.Subscribe<OwnedObjectUntrackedMessage>(this, msg => HandleOwnedObjectUntracked(msg));
         Mediator.Subscribe<PenumbraModSettingChangedMessage>(this, (_) => Manager_PenumbraModSettingChanged());
         Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, (_) => DalamudUtil_FrameworkUpdate());
         Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
@@ -63,9 +62,12 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             }
         });
 
-        foreach (var descriptor in _actorObjectService.ObjectDescriptors)
+        foreach (var descriptor in _actorObjectService.OwnedDescriptors)
         {
-            HandleActorTracked(descriptor);
+            if (descriptor.OwnedKind is ObjectKind ownedKind)
+            {
+                HandleOwnedObjectTracked(new OwnedObjectTrackedMessage(descriptor.Address, ownedKind, descriptor.OwnerEntityId));
+            }
         }
     }
 
@@ -235,7 +237,9 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     internal void ClearTransientPaths(ObjectKind objectKind, List<string> list)
     {
         // ignore all recording only datatypes
-        int recordingOnlyRemoved = list.RemoveAll(entry => _handledRecordingFileTypes.Any(ext => entry.EndsWith(ext, StringComparison.OrdinalIgnoreCase)));
+        int recordingOnlyRemoved = list.RemoveAll(entry =>
+            _handledRecordingFileTypes.Any(ext => entry.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+            || (objectKind == ObjectKind.Pet && entry.EndsWith("sklb", StringComparison.OrdinalIgnoreCase)));
         if (recordingOnlyRemoved > 0)
         {
             Logger.LogTrace("Ignored {0} game paths when clearing transients", recordingOnlyRemoved);
@@ -279,6 +283,15 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     {
         base.Dispose(disposing);
 
+        try
+        {
+            _sendTransientCts.Cancel();
+            _sendTransientCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignore dispose race
+        }
         TransientResources.Clear();
         SemiTransientResources.Clear();
 
@@ -318,7 +331,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             foreach (var handler in _playerRelatedPointers)
             {
-                var address = (nint)handler.Address;
+                nint address = handler.Address;
                 if (address != nint.Zero)
                 {
                     tempMap[address] = handler;
@@ -390,13 +403,18 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         _semiTransientResources = null;
     }
 
-    private void HandleActorTracked(ActorObjectService.ActorDescriptor descriptor)
+    private void HandleOwnedObjectTracked(OwnedObjectTrackedMessage msg)
     {
+        if (msg.Address == nint.Zero)
+            return;
+
+        if (!_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out var descriptor))
+            return;
+
         if (descriptor.IsInGpose)
             return;
 
-        if (descriptor.OwnedKind is not ObjectKind ownedKind)
-            return;
+        var ownedKind = msg.OwnedKind;
 
         if (Logger.IsEnabled(LogLevel.Debug))
         {
@@ -404,6 +422,9 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         _cachedFrameAddresses[descriptor.Address] = ownedKind;
+
+        if (ownedKind == ObjectKind.Player)
+            return;
 
         lock (_ownedHandlerLock)
         {
@@ -414,23 +435,16 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private void HandleActorUntracked(ActorObjectService.ActorDescriptor descriptor)
+    private void HandleOwnedObjectUntracked(OwnedObjectUntrackedMessage msg)
     {
-        if (Logger.IsEnabled(LogLevel.Debug))
-        {
-            var kindLabel = descriptor.OwnedKind?.ToString()
-                ?? (descriptor.ObjectKind == DalamudObjectKind.Player ? ObjectKind.Player.ToString() : "<none>");
-            Logger.LogDebug("ActorObject untracked: addr={address:X} name={name} kind={kind}", descriptor.Address, descriptor.Name, kindLabel);
-        }
-
-        _cachedFrameAddresses.TryRemove(descriptor.Address, out _);
-
-        if (descriptor.OwnedKind is not ObjectKind)
+        if (msg.Address == nint.Zero)
             return;
+
+        _cachedFrameAddresses.TryRemove(msg.Address, out _);
 
         lock (_ownedHandlerLock)
         {
-            if (_ownedHandlers.Remove(descriptor.Address, out var handler))
+            if (_ownedHandlers.Remove(msg.Address, out var handler))
             {
                 handler.Dispose();
             }
@@ -445,13 +459,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 kind,
                 () =>
                 {
-                    if (!string.IsNullOrEmpty(descriptor.HashedContentId) &&
-                        _actorObjectService.TryGetValidatedActorByHash(descriptor.HashedContentId, out var current) &&
-                        current.OwnedKind == kind)
-                    {
-                        return current.Address;
-                    }
-
                     return descriptor.Address;
                 },
                 true).ConfigureAwait(false);
@@ -488,34 +495,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             return string.Empty;
 
         return path.Replace("\\", "/", StringComparison.Ordinal).ToLowerInvariant();
-    }
-
-    private static string NormalizeFilePath(string path)
-    {
-        if (string.IsNullOrEmpty(path))
-            return string.Empty;
-
-        if (path.StartsWith("|", StringComparison.Ordinal))
-        {
-            var lastPipe = path.LastIndexOf('|');
-            if (lastPipe >= 0 && lastPipe + 1 < path.Length)
-            {
-                path = path[(lastPipe + 1)..];
-            }
-        }
-
-        return NormalizeGamePath(path);
-    }
-
-    private static bool HasHandledFileType(string gamePath, string[] handledTypes)
-    {
-        for (var i = 0; i < handledTypes.Length; i++)
-        {
-            if (gamePath.EndsWith(handledTypes[i], StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
     }
 
     private void Manager_PenumbraResourceLoadEvent(PenumbraResourceLoadMessage msg)
@@ -610,8 +589,16 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private void SendTransients(nint gameObject, ObjectKind objectKind)
     {
-        _sendTransientCts.Cancel();
-        _sendTransientCts = new();
+        try
+        {
+            _sendTransientCts.Cancel();
+            _sendTransientCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignore dispose race
+        }
+        _sendTransientCts = new CancellationTokenSource();
         var token = _sendTransientCts.Token;
 
         _ = Task.Run(async () =>
@@ -626,13 +613,9 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                     Mediator.Publish(new TransientResourceChangedMessage(gameObject));
                 }
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
-
-            }
-            catch (System.OperationCanceledException)
-            {
-
+                // probably when the transient debounce is cancelled
             }
         });
     }

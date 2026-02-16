@@ -1,5 +1,6 @@
 using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Group;
@@ -29,8 +30,12 @@ public enum PerformanceSettingsSection
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
 public record DalamudLoginMessage : MessageBase;
 public record DalamudLogoutMessage : MessageBase;
-public record ActorTrackedMessage(ActorObjectService.ActorDescriptor Descriptor) : SameThreadMessage;
-public record ActorUntrackedMessage(ActorObjectService.ActorDescriptor Descriptor) : SameThreadMessage;
+public record ActorAddressTrackedMessage(nint Address, ushort ObjectIndex, Dalamud.Game.ClientState.Objects.Enums.ObjectKind ObjectKind, bool IsInGpose) : SameThreadMessage;
+public record ActorAddressUntrackedMessage(nint Address) : SameThreadMessage;
+public record OwnedObjectTrackedMessage(nint Address, ObjectKind OwnedKind, uint OwnerEntityId) : SameThreadMessage;
+public record OwnedObjectUntrackedMessage(nint Address, ObjectKind OwnedKind, uint OwnerEntityId) : SameThreadMessage;
+public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
+public record DrawObjectUnlinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
 public record PriorityFrameworkUpdateMessage : SameThreadMessage;
 public record FrameworkUpdateMessage : SameThreadMessage;
 public record ClassJobChangedMessage(GameObjectHandler GameObjectHandler) : MessageBase;
@@ -81,6 +86,7 @@ public record FileCacheInitializedMessage : MessageBase;
 public record DownloadReadyMessage(Guid RequestId) : MessageBase;
 public record DownloadStartedMessage(GameObjectHandler DownloadId, IReadOnlyDictionary<string, FileDownloadStatus> DownloadStatus) : MessageBase;
 public record DownloadFinishedMessage(GameObjectHandler DownloadId) : MessageBase;
+public record DownloadClearedMessage : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
 public record PlayerUploadingMessage(GameObjectHandler Handler, bool IsUploading) : MessageBase;
 public record ClearProfileUserDataMessage(UserData? UserData = null) : MessageBase;
@@ -110,6 +116,7 @@ public record PairUiUpdatedMessage(PairUiSnapshot Snapshot) : MessageBase;
 public record CensusUpdateMessage(byte Gender, byte RaceId, byte TribeId) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;
 public record PairFocusCharacterMessage(Pair Pair) : SameThreadMessage;
+public record ModelDecimationCompletedMessage(string Hash, string SourcePath) : MessageBase;
 public record PairOnlineMessage(PairUniqueIdentifier PairIdent) : MessageBase;
 public record CombatStartMessage : MessageBase;
 public record CombatEndMessage : MessageBase;
@@ -144,5 +151,6 @@ public record GroupCollectionChangedMessage : MessageBase;
 public record OpenUserProfileMessage(UserData User) : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;
+public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
 #pragma warning restore S2094
 #pragma warning restore MA0048 // File name must match type name

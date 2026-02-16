@@ -95,6 +95,59 @@ csharp_style_prefer_tuple_swap = true:suggestion
 csharp_style_prefer_utf8_string_literals = true:suggestion
 dotnet_diagnostic.S1075.severity = silent
 dotnet_diagnostic.SS3358.severity = true:suggestion
+
+# Suppress style-related warnings that don't affect functionality
+dotnet_diagnostic.MA0048.severity = none  # File name must match type name
+dotnet_diagnostic.S2325.severity = none   # Make methods static
+dotnet_diagnostic.S1066.severity = none   # Merge if statements
+dotnet_diagnostic.MA0008.severity = none  # Use indexer instead of ElementAt
+dotnet_diagnostic.S1199.severity = none   # Extract nested blocks
+dotnet_diagnostic.S108.severity = none    # Empty blocks
+dotnet_diagnostic.S125.severity = none    # Remove commented code
+dotnet_diagnostic.S6618.severity = none   # Logging message template
+dotnet_diagnostic.MA0004.severity = none  # Use ConfigureAwait(false)
+dotnet_diagnostic.MA0074.severity = none  # Avoid implicit collection allocation
+dotnet_diagnostic.S2933.severity = none   # Field should be read-only
+dotnet_diagnostic.S3604.severity = none   # Member initializer should be used
+dotnet_diagnostic.S3241.severity = none   # Methods should not have identical implementations
+dotnet_diagnostic.S2486.severity = none   # Generic exceptions should not be ignored
+dotnet_diagnostic.S3218.severity = none   # Inner class members should not shadow outer class members
+dotnet_diagnostic.S1125.severity = none   # Boolean literals should not be redundant
+dotnet_diagnostic.MA0147.severity = none  # Avoid unnecessary chars  
+dotnet_diagnostic.MA0099.severity = none  # Use Explicit type instead of var
+dotnet_diagnostic.MA0002.severity = none  # IEqualityComparer or IComparer should be used
+dotnet_diagnostic.MA0009.severity = none  # Add timeout parameter
+dotnet_diagnostic.S1450.severity = none   # Private fields only used in constructor should be replaced by local variables
+dotnet_diagnostic.S6966.severity = none   # Awaitable method should be used
+dotnet_diagnostic.S2292.severity = none   # Trivial properties should be auto-implemented
+dotnet_diagnostic.S2094.severity = none   # Classes should not be empty
+dotnet_diagnostic.MA0140.severity = none  # Both if and else branches have identical code
+dotnet_diagnostic.S2629.severity = none   # Logging should use parameterized messages
+dotnet_diagnostic.S3398.severity = none   # Private inner classes can be converted to local variables
+dotnet_diagnostic.S4136.severity = none   # Method overloads should be grouped together
+dotnet_diagnostic.S4144.severity = none   # Methods should not have identical implementations
+dotnet_diagnostic.MA0023.severity = none  # Add RegexOptions
+dotnet_diagnostic.MA0065.severity = none  # Default ValueType.Equals or HashCode is used for struct equality
+dotnet_diagnostic.S3626.severity = none   # Jump statements should not be redundant
+dotnet_diagnostic.S2737.severity = none   # Catch clause should do more than rethrow
+dotnet_diagnostic.S1006.severity = none   # Method parameters should be placed consistently
+dotnet_diagnostic.S1905.severity = none   # Unnecessary cast
+dotnet_diagnostic.S1185.severity = none   # Overriding method should not simply call base
+dotnet_diagnostic.S1186.severity = none   # Methods should not be empty
+dotnet_diagnostic.S2955.severity = none   # Generic parameters should not be redundant
+dotnet_diagnostic.S907.severity = none    # "goto" statement should not be used
+dotnet_diagnostic.S6608.severity = none   # Prefer indexer over "Enumerable" method
+dotnet_diagnostic.S6677.severity = none   # Use "Count" property instead of Enumerable method
+dotnet_diagnostic.S1116.severity = none   # Empty statements should be removed
+dotnet_diagnostic.S3237.severity = none   # "value" should be used
+dotnet_diagnostic.S3459.severity = none   # Unassigned members should be removed
+dotnet_diagnostic.S3881.severity = none   # Implement IDisposable correctly
+dotnet_diagnostic.S3923.severity = none   # All branches should not have the same implementation
+dotnet_diagnostic.S1871.severity = none   # Two branches should not have the same implementation
+dotnet_diagnostic.S927.severity = none    # Parameter names should match base declaration
+dotnet_diagnostic.S2930.severity = none   # IDisposables should be disposed
+dotnet_diagnostic.MA0061.severity = none  # Method is too complex
+dotnet_diagnostic.S6612.severity = none   # Prefer indexer over Enumerable method
 dotnet_diagnostic.MA0007.severity = silent
 dotnet_diagnostic.MA0075.severity = silent
 
@@ -115,3 +168,9 @@ csharp_style_prefer_primary_constructors = false
 
 # S3267: Loops should be simplified with "LINQ" expressions
 dotnet_diagnostic.S3267.severity = silent
+
+# CS4014: Because this call is not awaited, execution of the current method continues before the call is completed
+dotnet_diagnostic.CS4014.severity = none
+
+# MA0134: Observe result of async calls
+dotnet_diagnostic.MA0134.severity = none

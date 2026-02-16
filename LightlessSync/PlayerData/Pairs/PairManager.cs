@@ -1,8 +1,9 @@
-using System.Diagnostics.CodeAnalysis;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
+using LightlessSync.Services;
+using System.Diagnostics.CodeAnalysis;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -11,16 +12,55 @@ namespace LightlessSync.PlayerData.Pairs;
 /// </summary>
 public sealed class PairManager
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly Dictionary<string, PairConnection> _pairs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Syncshell> _groups = new(StringComparer.Ordinal);
+    private readonly BlacklistService? _blacklist;
+
+    public PairManager(BlacklistService? blacklist = null)
+    {
+        _blacklist = blacklist;
+    }
 
     public PairConnection? LastAddedUser { get; private set; }
+
+    private bool IsBlacklisted(string uid)
+    => _blacklist?.IsBlacklisted(uid) ?? false;
+
+    private void PruneBlacklisted_NoLock()
+    {
+        if (_blacklist is null || _pairs.Count == 0) return;
+
+        var toRemove = _pairs.Keys.Where(IsBlacklisted).ToList();
+        foreach (var uid in toRemove)
+            RemovePairCompletely_NoLock(uid);
+    }
+
+    private void RemovePairCompletely_NoLock(string userUid)
+    {
+        if (_pairs.Remove(userUid, out _))
+        {
+            foreach (var shell in _groups.Values)
+                shell.Users.Remove(userUid);
+
+            if (LastAddedUser?.User.UID == userUid)
+                LastAddedUser = null;
+        }
+        else
+        {
+            foreach (var shell in _groups.Values)
+                shell.Users.Remove(userUid);
+
+            if (LastAddedUser?.User.UID == userUid)
+                LastAddedUser = null;
+        }
+    }
 
     public IReadOnlyDictionary<string, PairConnection> GetAllPairs()
     {
         lock (_gate)
         {
+            PruneBlacklisted_NoLock();
             return new Dictionary<string, PairConnection>(_pairs);
         }
     }
@@ -63,10 +103,11 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            if (IsBlacklisted(userId))
+                return PairOperationResult<PairConnection>.Fail($"Pair {userId} is blacklisted.");
+
             if (_pairs.TryGetValue(userId, out var connection))
-            {
                 return PairOperationResult<PairConnection>.Ok(connection);
-            }
 
             return PairOperationResult<PairConnection>.Fail($"Pair {userId} not found.");
         }
@@ -76,6 +117,12 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            if (IsBlacklisted(userId))
+            {
+                connection = null;
+                return false;
+            }
+
             return _pairs.TryGetValue(userId, out connection);
         }
     }
@@ -97,6 +144,7 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            PruneBlacklisted_NoLock();
             return _pairs.Values.Where(p => p.IsDirectlyPaired).ToList();
         }
     }
@@ -105,6 +153,7 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            PruneBlacklisted_NoLock();
             return _pairs.Values
                 .Where(p => p.Ident is not null && string.Equals(p.Ident, ident, StringComparison.Ordinal))
                 .ToList();
@@ -141,9 +190,15 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            if (IsBlacklisted(dto.User.UID))
+            {
+                RemovePairCompletely_NoLock(dto.User.UID);
+                return PairOperationResult<PairRegistration>.Fail($"User {dto.User.UID} is blacklisted.");
+            }
+
             if (!_pairs.TryGetValue(dto.User.UID, out var connection))
             {
-                connection = GetOrCreatePair(dto.User);
+                return PairOperationResult<PairRegistration>.Fail($"Pair {dto.User.UID} not found.");
             }
 
             connection.SetOnline(dto.Ident);
@@ -155,10 +210,14 @@ public sealed class PairManager
     {
         lock (_gate)
         {
-            if (!_pairs.TryGetValue(user.UID, out var connection))
+            if (IsBlacklisted(user.UID))
             {
-                return PairOperationResult<PairRegistration>.Fail($"Pair {user.UID} not found.");
+                RemovePairCompletely_NoLock(user.UID);
+                return PairOperationResult<PairRegistration>.Fail($"User {user.UID} is blacklisted.");
             }
+
+            if (!_pairs.TryGetValue(user.UID, out var connection))
+                return PairOperationResult<PairRegistration>.Fail($"Pair {user.UID} not found.");
 
             var ident = connection.Ident;
             connection.SetOffline();
@@ -170,6 +229,12 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            if (IsBlacklisted(dto.User.UID))
+            {
+                RemovePairCompletely_NoLock(dto.User.UID);
+                return PairOperationResult<PairRegistration>.Fail($"User {dto.User.UID} is blacklisted.");
+            }
+
             var connection = GetOrCreatePair(dto.User, out var created);
             connection.UpdatePermissions(dto.OwnPermissions, dto.OtherPermissions);
             connection.UpdateStatus(dto.IndividualPairStatus == IndividualPairStatus.None ? null : dto.IndividualPairStatus);
@@ -216,6 +281,37 @@ public sealed class PairManager
             }
 
             return PairOperationResult<PairRegistration>.Ok(new PairRegistration(new PairUniqueIdentifier(dto.User.UID), connection.Ident));
+        }
+    }
+
+    public PairOperationResult<PairRegistration?> RemovePairCompletely(string userUid)
+    {
+        userUid = (userUid ?? string.Empty).Trim();
+        if (userUid.Length == 0)
+            return PairOperationResult<PairRegistration?>.Fail("UID was empty.");
+
+        lock (_gate)
+        {
+            PairRegistration? registration = null;
+
+            if (_pairs.TryGetValue(userUid, out var connection))
+            {
+                var ident = connection.Ident;
+
+                if (connection.IsOnline)
+                    connection.SetOffline();
+
+                _pairs.Remove(userUid);
+                registration = new PairRegistration(new PairUniqueIdentifier(userUid), ident);
+            }
+
+            foreach (var shell in _groups.Values)
+                shell.Users.Remove(userUid);
+
+            if (string.Equals(LastAddedUser?.User.UID, userUid, StringComparison.Ordinal))
+                LastAddedUser = null;
+
+            return PairOperationResult<PairRegistration?>.Ok(registration);
         }
     }
 
@@ -282,11 +378,20 @@ public sealed class PairManager
         lock (_gate)
         {
             var shell = GetOrCreateShell(dto.Group);
-            var connection = GetOrCreatePair(dto.User);
+			if (IsBlacklisted(dto.User.UID))
+			{
+				shell.Users.Remove(dto.User.UID);
+				RemovePairCompletely_NoLock(dto.User.UID);
+				return PairOperationResult.Ok();
+			}
+			var connection = GetOrCreatePair(dto.User, out var created);
 
             var groupInfo = shell.GroupFullInfo.GroupPairUserInfos.GetValueOrDefault(dto.User.UID, GroupPairUserInfo.None);
             connection.EnsureGroupRelationship(dto.Group.GID, groupInfo == GroupPairUserInfo.None ? null : groupInfo);
-            connection.UpdatePermissions(dto.SelfToOtherPermissions, dto.OtherToSelfPermissions);
+            if (created)
+            {
+                connection.UpdatePermissions(dto.SelfToOtherPermissions, dto.OtherToSelfPermissions);
+            }
 
             shell.Users[dto.User.UID] = connection;
             return PairOperationResult.Ok();
@@ -474,6 +579,12 @@ public sealed class PairManager
     {
         lock (_gate)
         {
+            if (IsBlacklisted(dto.User.UID))
+            {
+                RemovePairCompletely_NoLock(dto.User.UID);
+                return PairOperationResult.Fail($"User {dto.User.UID} is blacklisted.");
+            }
+
             if (!_pairs.TryGetValue(dto.User.UID, out var connection))
             {
                 return PairOperationResult.Fail($"Pair {dto.User.UID} not found.");

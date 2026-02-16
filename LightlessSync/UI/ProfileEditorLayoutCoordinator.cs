@@ -12,7 +12,7 @@ internal static class ProfileEditorLayoutCoordinator
 
     private const float ProfileWidth = 840f;
     private const float ProfileHeight = 525f;
-    private const float EditorWidth = 380f;
+    private const float EditorWidth = 450f;
     private const float Spacing = 0f;
     private static readonly Vector2 DefaultOffset = new(50f, 70f);
 

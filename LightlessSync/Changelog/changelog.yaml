@@ -1,11 +1,61 @@
-tagline: "Lightless Sync v2.1.0"
-subline: "Location Sharing, Animation Scanning, Sync Improvements, Lifestream IPC, and More!"
+tagline: "Lightless Sync v2.2.0"
+subline: "Profile Locations, Tooltip Overhaul, Download Improvements, User Blacklisting, and More!"
 changelog:
+  - name: "v2.2.0"
+    tagline: "Profile Updates, Tooltip Changes, Download Changes, QOL, and More!"
+    date: "February 15 2026"
+   # be sure to set this every new version
+    isCurrent: true
+    versions:
+      - number: "Profile Changes"
+        icon: ""
+        items:
+          - "Profile editor has been revamped to make it simpler; there are also more options for you to edit and tweak your profile."
+          - "There is a dedicated description editor to use; it will pop out of the editor window and have buttons for making links or icons."
+          - "Style and Location tabs have been added to the editor. You can tweak the colors of your own profile window and add location, show datacenter, and UTC/playtime/dates in your profile to show that information."
+      - number: "Tooltip and UI changes"
+        icon: ""
+        items:
+          - "There are new tooltips in the Main UI of Lightless to match the look of the UI. It is customizable with the colors given in the Color settings."
+          - "Hovering over your UID will now show your own character information regarding Triangles and VRAM usage; the bars are bound to your own thresholds."
+          - "Download/Upload activity indicators returned to the footer as icons."
+          - "The \"no focus\" flags for Lightfinder elements, icon fixes, and small alignment tweaks."
+          - "This will be continued to be adopted to all UI elements, at the moment its on main UI only but will be customizable."
+      - number: "Transfers & downloads changes"
+        icon: ""
+        items:
+          - "Direct downloads now automatically switch to a healthier server if one becomes slow or unstable (Due to a bad hop for example)."
+          - "If a download stops making progress, it will now automatically retry instead of hanging indefinitely."
+          - "If repeated direct download failures are detected, Lightspeed will temporarily disable itself for the session to prevent constant retry loops."
+          - "Improved detection of incomplete or corrupted downloads."
+          - "Fixed cases where the client could wait forever for a download slot."
+          - "Downloads are now handled more conservatively per pair, preventing download of duplicate files if pairs share similar mods."
+          - "If the transfer system is not ready yet, downloads are deferred properly instead of failing immediately. #159"
+          - "Reduced unnecessary re-downloads of already processed files."
+          - "Added additional validation checks to prevent invalid or malformed files from being downloaded, addressing 3e6 crash cases."
+          - "Partially downloaded files can now resume instead of restarting from the beginning."
+      - number: "QoL Changes"
+        icon: ""
+        items:
+          - "User blacklisting is possible now, it will block pair requests before they notify you, and hide blacklisted users from pair-lists/syncshell visibility; includes quick blacklist actions from pair request flows / notifications and allows unblocking in settings."
+          - "Added an upload limit in Transfers settings to limit your upload speed in Lightless if you desire to do so. #158"
+          - "Added an option to block characterlegacy.shpk (shader pack) to reduce crash/weird-shadow scenarios; this block now applies both outbound and inbound."
+          - "Actor tracking and handling have been revamped; it should work faster and more reliably now."
+          - "Pet and companion handling have been changed to fix those issues with VFX and minions."
+      - number: "Bug Fixes"
+        icon: ""
+        items:
+          - "Character switching stability improvements (extra guarding / crash fixes)."
+          - "The filter icon has been centered between the buttons instead of being off by a bit."
+          - "Stricter checks are being done for Animation files and pointers to hopefully decrease the number of crashes."
+          - "Honorific title shouldn't get stuck anymore; it should cycle back to the other one."
+          - "PAP files should be sent correctly with no indices changed."
+          - "File cache improvements for decimation/compression and processed asset handling."
+          - "Validator now handles the .llz4 files in storage that have been stuck or not handled correctly; Will dispose of them correctly now."
+          - "Reduced overly chatty logging + small optimizations (including batching some disk writes)."
   - name: "v2.1.0"
     tagline: "Happy New Year!"
     date: "January 20 2026"
-   # be sure to set this every new version
-    isCurrent: true
     versions:
       - number: "Location Sharing (S/O to Tsubasa from the MareCN team for this feature!)"
         icon: ""

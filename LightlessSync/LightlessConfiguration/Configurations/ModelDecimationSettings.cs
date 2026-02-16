@@ -3,7 +3,7 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 public static class ModelDecimationDefaults
 {
     public const bool EnableAutoDecimation = false;
-    public const int TriangleThreshold = 15_000;
+    public const int TriangleThreshold = 8_000;
     public const double TargetRatio = 0.8;
     public const bool NormalizeTangents = true;
     public const bool AvoidBodyIntersection = true;

@@ -8,6 +8,8 @@ public sealed record PairDebugInfo(
     DateTime? LastDataReceivedAt,
     DateTime? LastApplyAttemptAt,
     DateTime? LastSuccessfulApplyAt,
+    string? LastDownloadCancelReason,
+    DateTime? LastDownloadCancelAt,
     string? LastFailureReason,
     IReadOnlyList<string> BlockingConditions,
     bool IsApplying,
@@ -18,13 +20,16 @@ public sealed record PairDebugInfo(
     bool ModApplyDeferred,
     int MissingCriticalMods,
     int MissingNonCriticalMods,
-    int MissingForbiddenMods)
+    int MissingForbiddenMods,
+    PairVisibilityDebugInfo Visibility)
 {
     public static PairDebugInfo Empty { get; } = new(
         false,
         false,
         false,
         false,
+        null,
+        null,
         null,
         null,
         null,
@@ -38,5 +43,31 @@ public sealed record PairDebugInfo(
         false,
         0,
         0,
-        0);
+        0,
+        PairVisibilityDebugInfo.Empty);
+}
+
+public sealed record PairVisibilityDebugInfo(
+    bool HooksActive,
+    nint HandlerAddress,
+    nint CurrentTrackedAddress,
+    nint LastKnownAddress,
+    string? LastKnownName,
+    bool IsTracked,
+    nint TrackedAddressByHash,
+    string? ResolvedHash,
+    string? LastVisibilityLossReason,
+    DateTime? LastVisibilityLossAt)
+{
+    public static PairVisibilityDebugInfo Empty { get; } = new(
+        false,
+        nint.Zero,
+        nint.Zero,
+        nint.Zero,
+        null,
+        false,
+        nint.Zero,
+        null,
+        null,
+        null);
 }

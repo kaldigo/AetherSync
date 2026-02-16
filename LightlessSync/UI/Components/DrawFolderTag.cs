@@ -1,7 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Collections.Immutable;
-using System.Linq;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
@@ -13,6 +9,11 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Models;
 using LightlessSync.WebAPI;
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using YamlDotNet.Core.Tokens;
 
 namespace LightlessSync.UI.Components;
 
@@ -184,7 +185,7 @@ public class DrawFolderTag : DrawFolderBase
             return currentRightSideX;
         }
 
-        var allArePaused = _allPairs.All(entry => entry.SelfPermissions.IsPaused());
+        var allArePaused = _allPairs.All(entry => entry.IsPaused);
         var pauseIcon = allArePaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
         var pauseButtonSize = _uiSharedService.GetIconButtonSize(pauseIcon);
 
@@ -240,7 +241,7 @@ public class DrawFolderTag : DrawFolderBase
     {
         var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
         var spacingX = ImGui.GetStyle().ItemSpacing.X;
-        var buttonStart = currentRightSideX - buttonSize.X;
+        var buttonStart = currentRightSideX - buttonSize.X + 3f;
 
         ImGui.SameLine(buttonStart);
         if (_uiSharedService.IconButton(FontAwesomeIcon.Filter))
@@ -248,13 +249,16 @@ public class DrawFolderTag : DrawFolderBase
             SuppressNextRowToggle();
             ImGui.OpenPopup($"visible-filter-{_id}");
         }
-
-        UiSharedService.AttachToolTip("Adjust how visible pairs are ordered.");
+        var isHovered = ImGui.IsItemHovered();
+        if (isHovered)
+        {
+            _uiSharedService.AttachLightlessTextTooltip($"visible-filter-pair-list-tooltip", isHovered, "Adjust how visible pairs are ordered.");
+        }
 
         if (ImGui.BeginPopup($"visible-filter-{_id}"))
         {
             ImGui.TextUnformatted("Visible Pair Ordering");
-            ImGui.Separator();
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
             foreach (VisiblePairSortMode mode in Enum.GetValues<VisiblePairSortMode>())
             {
@@ -282,7 +286,7 @@ public class DrawFolderTag : DrawFolderBase
     {
         var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
         var spacingX = ImGui.GetStyle().ItemSpacing.X;
-        var buttonStart = currentRightSideX - buttonSize.X;
+        var buttonStart = currentRightSideX - buttonSize.X + 3f;
 
         ImGui.SameLine(buttonStart);
         if (_uiSharedService.IconButton(FontAwesomeIcon.Filter))
@@ -291,12 +295,16 @@ public class DrawFolderTag : DrawFolderBase
             ImGui.OpenPopup($"online-filter-{_id}");
         }
 
-        UiSharedService.AttachToolTip("Adjust how online pairs are ordered.");
+        var isHovered = ImGui.IsItemHovered();
+        if (isHovered)
+        {
+            _uiSharedService.AttachLightlessTextTooltip($"online-filter-pair-list-tooltip", isHovered, "Adjust how online pairs are ordered.");
+        }
 
         if (ImGui.BeginPopup($"online-filter-{_id}"))
         {
             ImGui.TextUnformatted("Online Pair Ordering");
-            ImGui.Separator();
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
             foreach (OnlinePairSortMode mode in Enum.GetValues<OnlinePairSortMode>())
             {

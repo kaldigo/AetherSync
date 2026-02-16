@@ -88,6 +88,21 @@ public class DownloadUi : WindowMediatorSubscriberBase
                 _lastDownloadStateHash = 0;
             }
         });
+        Mediator.Subscribe<DownloadClearedMessage>(this, _ =>
+        {
+            _currentDownloads.Clear();
+            _downloadSpeeds.Clear();
+            _downloadInitialTotals.Clear();
+            _smoothed.Clear();
+
+            if (!_notificationDismissed)
+            {
+                Mediator.Publish(new LightlessNotificationDismissMessage("pair_download_progress"));
+                _notificationDismissed = true;
+            }
+
+            _lastDownloadStateHash = 0;
+        });
         Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<GposeEndMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<PlayerUploadingMessage>(this, (msg) =>
@@ -105,6 +120,8 @@ public class DownloadUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        PruneInvalidDownloads();
+
         if (_configService.Current.ShowTransferWindow)
         {
             var limiterSnapshot = _pairProcessingLimiter.GetSnapshot();
@@ -163,6 +180,27 @@ public class DownloadUi : WindowMediatorSubscriberBase
         if (_configService.Current.ShowTransferBars)
         {
             DrawTransferBar();
+        }
+    }
+
+    private void PruneInvalidDownloads()
+    {
+        if (_currentDownloads.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var handler in _currentDownloads.Keys.ToList())
+        {
+            if (handler.Address != IntPtr.Zero && handler.GetGameObject() != null)
+            {
+                continue;
+            }
+
+            _currentDownloads.TryRemove(handler, out _);
+            _downloadSpeeds.Remove(handler);
+            _downloadInitialTotals.Remove(handler);
+            _smoothed.Remove(handler);
         }
     }
 

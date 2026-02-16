@@ -2416,7 +2416,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     ImGui.TableSetColumnIndex(0);
                     ImGui.AlignTextToFramePadding();
                     ImGui.TextUnformatted("Avoid body intersection");
-                    UiSharedService.AttachToolTip($"Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation. Default: {(ModelDecimationDefaults.BatchAvoidBodyIntersection ? "On" : "Off")}.\nRight-click to reset.");
+                    UiSharedService.AttachToolTip($"Uses the body mesh as a collision guard to reduce clothing clipping. Slower and may reduce decimation. Default: {(ModelDecimationDefaults.BatchAvoidBodyIntersection ? "On" : "Off")}.\nRight-click to reset.");
 
                     ImGui.TableSetColumnIndex(1);
                     var avoidBodyIntersection = config.BatchModelDecimationAvoidBodyIntersection;
@@ -2434,6 +2434,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
 
             ImGuiHelpers.ScaledDummy(4);
+            ImGui.Separator();
+            ImGuiHelpers.ScaledDummy(4);
             var showAdvanced = _showModelBatchAdvancedSettings;
             if (UiSharedService.CheckboxWithBorder("##batch-decimation-advanced-toggle", ref showAdvanced, accent, 1.5f))
             {
@@ -2443,7 +2445,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             ImGui.SameLine(0f, 6f * scale);
             ImGui.TextUnformatted("Advanced settings");
             ImGuiHelpers.ScaledDummy(2);
-            UiSharedService.ColorTextWrapped("Applies to automatic and batch decimation.", UIColors.Get("LightlessGrey"));
+            UiSharedService.ColorTextWrapped("Advanced settings applies to both automatic and batch decimation.", UIColors.Get("LightlessGrey"));
+            ImGui.AlignTextToFramePadding();
+            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+            ImGui.SameLine(0f, 6f * scale);
+            UiSharedService.ColorTextWrapped(
+                "Only use if you know what you're doing, if not please use the default settings.",
+                UIColors.Get("LightlessYellow"));
 
             if (_showModelBatchAdvancedSettings)
             {
@@ -2991,12 +2999,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
-        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {defaultValue:N0}. Right-click to reset.");
+        var tooltipText = $"{tooltip}\nDefault: {defaultValue:N0}. Right-click to reset.";
+        UiSharedService.AttachToolTip(tooltipText);
 
         ImGui.TableNextColumn();
         ImGui.SetNextItemWidth(itemWidth);
         newValue = currentValue;
         var changed = ImGui.DragInt($"##{id}", ref newValue, 1f, minValue, maxValue);
+        UiSharedService.AttachToolTip(tooltipText);
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
             newValue = defaultValue;
@@ -3023,12 +3033,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
         var defaultText = defaultValue.ToString("0.#######", CultureInfo.InvariantCulture);
-        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {defaultText}. Right-click to reset.");
+        var tooltipText = $"{tooltip}\nDefault: {defaultText}. Right-click to reset.";
+        UiSharedService.AttachToolTip(tooltipText);
 
         ImGui.TableNextColumn();
         ImGui.SetNextItemWidth(itemWidth);
         newValue = currentValue;
         var changed = ImGui.DragFloat($"##{id}", ref newValue, speed, minValue, maxValue, format);
+        UiSharedService.AttachToolTip(tooltipText);
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
             newValue = defaultValue;
@@ -3050,11 +3062,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
-        UiSharedService.AttachToolTip($"{tooltip}\nDefault: {(defaultValue ? "On" : "Off")}. Right-click to reset.");
+        var tooltipText = $"{tooltip}\nDefault: {(defaultValue ? "On" : "Off")}. Right-click to reset.";
+        UiSharedService.AttachToolTip(tooltipText);
 
         ImGui.TableNextColumn();
         newValue = currentValue;
         var changed = UiSharedService.CheckboxWithBorder($"##{id}", ref newValue, accent, 1.5f);
+        UiSharedService.AttachToolTip(tooltipText);
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
             newValue = defaultValue;
@@ -3185,7 +3199,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     MetaRow(FontAwesomeIcon.Fingerprint, "Hash", selected.Hash, UIColors.Get("LightlessBlue"));
 
                     var pendingColor = selected.IsComputed ? (Vector4?)null : UIColors.Get("LightlessYellow");
-                    var triangleLabel = selected.IsComputed
+                    var triangleLabel = selected.Triangles > 0
                         ? selected.Triangles.ToString("N0", CultureInfo.InvariantCulture)
                         : "Pending";
                     MetaRow(FontAwesomeIcon.ProjectDiagram, "Triangles", triangleLabel, pendingColor);
@@ -3505,7 +3519,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         UiSharedService.AttachToolTip("Hold CTRL to open the compression popup preview.");
 #endif
 
-        TextureRow? lastSelected = null;
         using (var table = ImRaii.Table("textureDataTable", 9,
                    ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Sortable,
                    new Vector2(-1, 0)))
@@ -3835,7 +3848,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     continue;
                 }
 
-                _modelDecimationService.ScheduleBatchDecimation(entry.Hash, sourcePath, settings);
+                _modelDecimationService.ScheduleBatchDecimation(entry.Hash, sourcePath, settings, token);
                 await _modelDecimationService.WaitForPendingJobsAsync(new[] { entry.Hash }, token).ConfigureAwait(false);
 
                 affectedPaths.Add(sourcePath);
@@ -5028,7 +5041,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             if (isModel)
             {
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.IsComputed
+                ImGui.TextUnformatted(item.Triangles > 0
                     ? item.Triangles.ToString("N0", CultureInfo.InvariantCulture)
                     : "Pending");
 
@@ -5041,10 +5054,17 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             else
             {
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
+                var hasOriginal = item.OriginalSize > 0;
+                var hasCompressed = item.CompressedSize > 0;
+                ImGui.TextUnformatted(hasOriginal ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
 
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.CompressedSize) : "Pending");
+                var compressedLabel = hasCompressed
+                    ? UiSharedService.ByteToString(item.CompressedSize)
+                    : hasOriginal
+                        ? UiSharedService.ByteToString(item.OriginalSize)
+                        : "Pending";
+                ImGui.TextUnformatted(compressedLabel);
 
                 ImGui.TableNextColumn();
                 ImGui.TextUnformatted(item.FilePaths.Count.ToString(CultureInfo.InvariantCulture));

@@ -1,27 +1,41 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq;
+﻿using System.Diagnostics;
 
 namespace Nanomesh
 {
     public partial class DecimateModifier
     {
         // Heuristics
-        internal static bool UpdateFarNeighbors = false;
-        internal static bool UpdateMinsOnCollapse = true;
-        internal static float MergeNormalsThresholdDegrees = 90;
-        internal static float NormalSimilarityThresholdDegrees = 60;
-        internal static float CollapseToMidpointPenalty = 0.4716252f;
-        internal static bool CollapseToEndpointsOnly = false;
-        internal static float UvSimilarityThreshold = 0.02f;
-        internal static float UvSeamAngleCos = 0.99f;
-        internal static bool BlockUvSeamVertices = true;
-        internal static float BoneWeightSimilarityThreshold = 0.85f;
-        internal static bool LimitCollapseEdgeLength = false;
-        internal static float MaxCollapseEdgeLength = float.PositiveInfinity;
-        internal static bool AllowBoundaryCollapses = false;
-        internal static float BodyCollisionPenetrationFactor = 0.75f;
+        public readonly record struct DecimationSettings(
+            bool UpdateFarNeighbors,
+            bool UpdateMinsOnCollapse,
+            float MergeNormalsThresholdDegrees,
+            float NormalSimilarityThresholdDegrees,
+            float CollapseToMidpointPenalty,
+            bool CollapseToEndpointsOnly,
+            float UvSimilarityThreshold,
+            float UvSeamAngleCos,
+            bool BlockUvSeamVertices,
+            float BoneWeightSimilarityThreshold,
+            bool LimitCollapseEdgeLength,
+            float MaxCollapseEdgeLength,
+            bool AllowBoundaryCollapses,
+            float BodyCollisionPenetrationFactor);
+
+        private static readonly DecimationSettings _defaultSettings = new(
+            UpdateFarNeighbors: false,
+            UpdateMinsOnCollapse: true,
+            MergeNormalsThresholdDegrees: 90f,
+            NormalSimilarityThresholdDegrees: 60f,
+            CollapseToMidpointPenalty: 0.4716252f,
+            CollapseToEndpointsOnly: false,
+            UvSimilarityThreshold: 0.02f,
+            UvSeamAngleCos: 0.99f,
+            BlockUvSeamVertices: true,
+            BoneWeightSimilarityThreshold: 0.85f,
+            LimitCollapseEdgeLength: false,
+            MaxCollapseEdgeLength: float.PositiveInfinity,
+            AllowBoundaryCollapses: false,
+            BodyCollisionPenetrationFactor: 0.75f);
 
         // Constants
         private const double _DeterminantEpsilon = 0.001f;
@@ -37,8 +51,9 @@ namespace Nanomesh
         private LinkedHashSet<EdgeCollapse> _mins;
         private int _lastProgress = int.MinValue;
         private int _initialTriangleCount;
-        private float _mergeNormalsThresholdCos = MathF.Cos(MergeNormalsThresholdDegrees * MathF.PI / 180f);
-        private float _normalSimilarityThresholdCos = MathF.Cos(NormalSimilarityThresholdDegrees * MathF.PI / 180f);
+        private DecimationSettings _settings;
+        private float _mergeNormalsThresholdCos;
+        private float _normalSimilarityThresholdCos;
         private int _evaluatedEdges;
         private int _collapsedEdges;
         private int _rejectedBoneWeights;
@@ -54,6 +69,28 @@ namespace Nanomesh
         private bool[]? _protectedVertices;
 
         public ConnectedMesh Mesh => _mesh;
+        public DecimationSettings Settings => _settings;
+
+        public DecimateModifier()
+        {
+            _mesh = default!;
+            _matrices = default!;
+            _pairs = default!;
+            _mins = default!;
+            SetSettings(_defaultSettings);
+        }
+
+        public static DecimationSettings CreateDefaultSettings()
+        {
+            return _defaultSettings;
+        }
+
+        public void SetSettings(DecimationSettings settings)
+        {
+            _settings = settings;
+            _mergeNormalsThresholdCos = MathF.Cos(_settings.MergeNormalsThresholdDegrees * MathF.PI / 180f);
+            _normalSimilarityThresholdCos = MathF.Cos(_settings.NormalSimilarityThresholdDegrees * MathF.PI / 180f);
+        }
 
         public DecimationStats GetStats()
             => new DecimationStats(
@@ -177,7 +214,21 @@ namespace Nanomesh
 
         private void ComputeMins()
         {
-            _mins = new LinkedHashSet<EdgeCollapse>(_pairs.OrderBy(x => x).Take(MinsCount));
+            var nullCount = 0;
+            foreach (var pair in _pairs)
+            {
+                if (pair is null)
+                {
+                    nullCount++;
+                }
+            }
+
+            if (nullCount > 0)
+            {
+                Trace.TraceWarning($"Nanomesh.DecimateModifier: _pairs contained {nullCount} null edge(s) in ComputeMins; skipping nulls.");
+            }
+
+            _mins = new LinkedHashSet<EdgeCollapse>(_pairs.Where(pair => pair != null).OrderBy(x => x).Take(MinsCount));
         }
 
         private void InitializePairs()
@@ -339,7 +390,7 @@ namespace Nanomesh
             }
 
             var edgeTopo = GetEdgeTopo(pair);
-            if (edgeTopo > 0d && !AllowBoundaryCollapses)
+            if (edgeTopo > 0d && !_settings.AllowBoundaryCollapses)
             {
                 _rejectedTopology++;
                 pair.error = _OFFSET_NOCOLLAPSE;
@@ -355,7 +406,7 @@ namespace Nanomesh
                 pair.error = _OFFSET_NOCOLLAPSE;
                 return;
             }
-            if (!AllowBoundaryCollapses && (IsBoundaryVertex(nodeA) || IsBoundaryVertex(nodeB)))
+            if (!_settings.AllowBoundaryCollapses && (IsBoundaryVertex(nodeA) || IsBoundaryVertex(nodeB)))
             {
                 _rejectedTopology++;
                 pair.error = _OFFSET_NOCOLLAPSE;
@@ -396,7 +447,7 @@ namespace Nanomesh
             // We multiply by edge length to be agnotics with quadrics error.
             // Otherwise it becomes too scale dependent
             double length = (posB - posA).Length;
-            if (LimitCollapseEdgeLength && length > MaxCollapseEdgeLength)
+            if (_settings.LimitCollapseEdgeLength && length > _settings.MaxCollapseEdgeLength)
             {
                 _rejectedTopology++;
                 pair.error = _OFFSET_NOCOLLAPSE;
@@ -427,15 +478,15 @@ namespace Nanomesh
                 }
             }
 
-            errorCollapseToC *= CollapseToMidpointPenalty;
+            errorCollapseToC *= _settings.CollapseToMidpointPenalty;
 
-            if (CollapseToEndpointsOnly)
+            if (_settings.CollapseToEndpointsOnly)
             {
                 errorCollapseToO = _OFFSET_NOCOLLAPSE;
                 errorCollapseToC = _OFFSET_NOCOLLAPSE;
             }
 
-            if (CollapseToEndpointsOnly && _bodyDistanceSq != null && _bodyDistanceThresholdSq > 0f)
+            if (_settings.CollapseToEndpointsOnly && _bodyDistanceSq != null && _bodyDistanceThresholdSq > 0f)
             {
                 var hasA = TryGetBodyDistanceSq(pair.posA, out var distASq);
                 var hasB = TryGetBodyDistanceSq(pair.posB, out var distBSq);
@@ -491,7 +542,7 @@ namespace Nanomesh
                 }
             }
 
-            if (!CollapseToEndpointsOnly && IsPointNearBody((posA + posB) * 0.5))
+            if (!_settings.CollapseToEndpointsOnly && IsPointNearBody((posA + posB) * 0.5))
             {
                 _rejectedBodyCollision++;
                 pair.error = _OFFSET_NOCOLLAPSE;
@@ -538,7 +589,7 @@ namespace Nanomesh
                 }
             }
 
-            return AllowBoundaryCollapses ? shared >= 1 : shared == 2;
+            return _settings.AllowBoundaryCollapses ? shared >= 1 : shared == 2;
         }
 
         private bool IsBoundaryVertex(int nodeIndex)
@@ -591,7 +642,7 @@ namespace Nanomesh
                         var attrB = (MetaAttribute<FfxivVertexAttribute>)attrList[_mesh.nodes[siblingB].attribute];
                         if ((attrB.attr0.flags & FfxivAttributeFlags.BoneWeights) != 0
                             && HasMatchingDominantBone(attrA.attr0.boneWeight, attrB.attr0.boneWeight)
-                            && GetBoneWeightOverlapNormalized(attrA.attr0.boneWeight, attrB.attr0.boneWeight) >= BoneWeightSimilarityThreshold)
+                            && GetBoneWeightOverlapNormalized(attrA.attr0.boneWeight, attrB.attr0.boneWeight) >= _settings.BoneWeightSimilarityThreshold)
                         {
                             return false;
                         }
@@ -620,7 +671,7 @@ namespace Nanomesh
             var isSeam = IsUvSeamEdge(attrA.uv0, attrB.uv0);
             if (!isSeam)
             {
-                if (BlockUvSeamVertices && (HasUvSeamAtVertex(posA, posB, attrList, attrA) || HasUvSeamAtVertex(posB, posA, attrList, attrB)))
+                if (_settings.BlockUvSeamVertices && (HasUvSeamAtVertex(posA, posB, attrList, attrA) || HasUvSeamAtVertex(posB, posA, attrList, attrB)))
                 {
                     return true;
                 }
@@ -666,9 +717,9 @@ namespace Nanomesh
             return (dx * dx) + (dy * dy);
         }
 
-        private static bool IsUvSeamEdge(in Vector2F uvA, in Vector2F uvB)
+        private bool IsUvSeamEdge(in Vector2F uvA, in Vector2F uvB)
         {
-            var thresholdSq = UvSimilarityThreshold * UvSimilarityThreshold;
+            var thresholdSq = _settings.UvSimilarityThreshold * _settings.UvSimilarityThreshold;
             return UvDistanceSq(uvA, uvB) > thresholdSq;
         }
 
@@ -743,7 +794,7 @@ namespace Nanomesh
             }
 
             var dot = (dir1.x * dir2.x) + (dir1.y * dir2.y);
-            return dot >= UvSeamAngleCos;
+            return dot >= _settings.UvSeamAngleCos;
         }
 
         private static bool TryNormalizeUvDirection(in Vector2F from, in Vector2F to, out Vector2F direction)
@@ -872,108 +923,146 @@ namespace Nanomesh
             }
         }
 
-        // TODO : Fix this (doesn't seems to work properly
         public bool CollapseWillInvert(EdgeCollapse edge)
         {
             int nodeIndexA = _mesh.PositionToNode[edge.posA];
             int nodeIndexB = _mesh.PositionToNode[edge.posB];
+            if ((uint)nodeIndexA >= (uint)_mesh.nodes.Length || (uint)nodeIndexB >= (uint)_mesh.nodes.Length)
+            {
+                _rejectedTopology++;
+                _rejectedInversion++;
+                return false;
+            }
+
             Vector3 positionA = _mesh.positions[edge.posA];
             Vector3 positionB = _mesh.positions[edge.posB];
             var minAreaRatioSq = _MinTriangleAreaRatio * _MinTriangleAreaRatio;
 
-            int sibling = nodeIndexA;
+            if (!ValidateCollapsedNodeRing(nodeIndexA, edge.posB, positionA, edge.result, minAreaRatioSq))
+            {
+                return false;
+            }
+
+            if (!ValidateCollapsedNodeRing(nodeIndexB, edge.posA, positionB, edge.result, minAreaRatioSq))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private bool ValidateCollapsedNodeRing(int startNodeIndex, int oppositePosition, in Vector3 collapseSourcePosition, in Vector3 collapseResult, float minAreaRatioSq)
+        {
+            int sibling = startNodeIndex;
+            int guard = 0;
+            int maxIterations = _mesh.nodes.Length;
             do
             {
-                int posC = _mesh.nodes[_mesh.nodes[sibling].relative].position;
-                int posD = _mesh.nodes[_mesh.nodes[_mesh.nodes[sibling].relative].relative].position;
-
-                if (posC == edge.posB || posD == edge.posB)
+                if ((uint)sibling >= (uint)_mesh.nodes.Length || _mesh.nodes[sibling].IsRemoved)
                 {
-                    continue;
-                }
-
-                Vector3F edgeAC = _mesh.positions[posC] - positionA;
-                Vector3F edgeAD = _mesh.positions[posD] - positionA;
-                Vector3F edgeCD = _mesh.positions[posD] - _mesh.positions[posC];
-                var normalBefore = Vector3F.Cross(edgeAC, edgeAD);
-
-                Vector3F edgeRC = _mesh.positions[posC] - edge.result;
-                Vector3F edgeRD = _mesh.positions[posD] - edge.result;
-                var normalAfter = Vector3F.Cross(edgeRC, edgeRD);
-                if (ShouldRejectBodyTriangle(edge.result, _mesh.positions[posC], _mesh.positions[posD]))
-                {
-                    _rejectedBodyCollision++;
-                    return false;
-                }
-                if (IsDegenerateTriangle(edgeAC, edgeAD, edgeCD, normalBefore)
-                    || IsDegenerateTriangle(edgeRC, edgeRD, edgeCD, normalAfter))
-                {
-                    _rejectedDegenerate++;
-                    _rejectedInversion++;
-                    return false;
-                }
-                if (normalAfter.SqrMagnitude < normalBefore.SqrMagnitude * minAreaRatioSq)
-                {
-                    _rejectedArea++;
+                    _rejectedTopology++;
                     _rejectedInversion++;
                     return false;
                 }
 
-                var dot = Vector3F.Dot(normalBefore, normalAfter);
-                if (dot <= 0f)
+                if (!TryGetFaceVerticesForSibling(sibling, out int posC, out int posD))
                 {
-                    _rejectedFlip++;
+                    _rejectedTopology++;
                     _rejectedInversion++;
                     return false;
                 }
-            } while ((sibling = _mesh.nodes[sibling].sibling) != nodeIndexA);
 
-            sibling = nodeIndexB;
-            do
+                if (posC != oppositePosition && posD != oppositePosition
+                    && !ValidateCollapsedTriangle(collapseSourcePosition, collapseResult, posC, posD, minAreaRatioSq))
+                {
+                    return false;
+                }
+
+                sibling = _mesh.nodes[sibling].sibling;
+                guard++;
+                if (guard > maxIterations)
+                {
+                    _rejectedTopology++;
+                    _rejectedInversion++;
+                    return false;
+                }
+            } while (sibling != startNodeIndex);
+
+            return true;
+        }
+
+        private bool TryGetFaceVerticesForSibling(int siblingIndex, out int posC, out int posD)
+        {
+            posC = -1;
+            posD = -1;
+
+            if ((uint)siblingIndex >= (uint)_mesh.nodes.Length)
             {
-                int posC = _mesh.nodes[_mesh.nodes[sibling].relative].position;
-                int posD = _mesh.nodes[_mesh.nodes[_mesh.nodes[sibling].relative].relative].position;
+                return false;
+            }
 
-                if (posC == edge.posA || posD == edge.posA)
-                {
-                    continue;
-                }
+            int relativeA = _mesh.nodes[siblingIndex].relative;
+            if ((uint)relativeA >= (uint)_mesh.nodes.Length || _mesh.nodes[relativeA].IsRemoved)
+            {
+                return false;
+            }
 
-                Vector3F edgeAC = _mesh.positions[posC] - positionB;
-                Vector3F edgeAD = _mesh.positions[posD] - positionB;
-                Vector3F edgeCD = _mesh.positions[posD] - _mesh.positions[posC];
-                var normalBefore = Vector3F.Cross(edgeAC, edgeAD);
+            int relativeB = _mesh.nodes[relativeA].relative;
+            if ((uint)relativeB >= (uint)_mesh.nodes.Length || _mesh.nodes[relativeB].IsRemoved)
+            {
+                return false;
+            }
 
-                Vector3F edgeRC = _mesh.positions[posC] - edge.result;
-                Vector3F edgeRD = _mesh.positions[posD] - edge.result;
-                var normalAfter = Vector3F.Cross(edgeRC, edgeRD);
-                if (ShouldRejectBodyTriangle(edge.result, _mesh.positions[posC], _mesh.positions[posD]))
-                {
-                    _rejectedBodyCollision++;
-                    return false;
-                }
-                if (IsDegenerateTriangle(edgeAC, edgeAD, edgeCD, normalBefore)
-                    || IsDegenerateTriangle(edgeRC, edgeRD, edgeCD, normalAfter))
-                {
-                    _rejectedDegenerate++;
-                    _rejectedInversion++;
-                    return false;
-                }
-                if (normalAfter.SqrMagnitude < normalBefore.SqrMagnitude * minAreaRatioSq)
-                {
-                    _rejectedArea++;
-                    _rejectedInversion++;
-                    return false;
-                }
+            int relativeC = _mesh.nodes[relativeB].relative;
+            if (relativeC != siblingIndex)
+            {
+                return false;
+            }
 
-                var dot = Vector3F.Dot(normalBefore, normalAfter);
-                if (dot <= 0f)
-                {
-                    _rejectedFlip++;
-                    _rejectedInversion++;
-                    return false;
-                }
-            } while ((sibling = _mesh.nodes[sibling].sibling) != nodeIndexB);
+            posC = _mesh.nodes[relativeA].position;
+            posD = _mesh.nodes[relativeB].position;
+
+            return (uint)posC < (uint)_mesh.positions.Length && (uint)posD < (uint)_mesh.positions.Length;
+        }
+
+        private bool ValidateCollapsedTriangle(in Vector3 collapseSourcePosition, in Vector3 collapseResult, int posC, int posD, float minAreaRatioSq)
+        {
+            Vector3F edgeAC = _mesh.positions[posC] - collapseSourcePosition;
+            Vector3F edgeAD = _mesh.positions[posD] - collapseSourcePosition;
+            Vector3F edgeCD = _mesh.positions[posD] - _mesh.positions[posC];
+            var normalBefore = Vector3F.Cross(edgeAC, edgeAD);
+
+            Vector3F edgeRC = _mesh.positions[posC] - collapseResult;
+            Vector3F edgeRD = _mesh.positions[posD] - collapseResult;
+            var normalAfter = Vector3F.Cross(edgeRC, edgeRD);
+            if (ShouldRejectBodyTriangle(collapseResult, _mesh.positions[posC], _mesh.positions[posD]))
+            {
+                _rejectedBodyCollision++;
+                return false;
+            }
+
+            if (IsDegenerateTriangle(edgeAC, edgeAD, edgeCD, normalBefore)
+                || IsDegenerateTriangle(edgeRC, edgeRD, edgeCD, normalAfter))
+            {
+                _rejectedDegenerate++;
+                _rejectedInversion++;
+                return false;
+            }
+
+            if (normalAfter.SqrMagnitude < normalBefore.SqrMagnitude * minAreaRatioSq)
+            {
+                _rejectedArea++;
+                _rejectedInversion++;
+                return false;
+            }
+
+            var dot = Vector3F.Dot(normalBefore, normalAfter);
+            if (dot <= 0f)
+            {
+                _rejectedFlip++;
+                _rejectedInversion++;
+                return false;
+            }
 
             return true;
         }
@@ -1115,6 +1204,7 @@ namespace Nanomesh
         }
 
         private readonly HashSet<EdgeCollapse> _edgeToRefresh = new HashSet<EdgeCollapse>();
+        private readonly HashSet<int> _positionsToRemove = new HashSet<int>();
 
         private void CollapseEdge(EdgeCollapse pair)
         {
@@ -1129,13 +1219,18 @@ namespace Nanomesh
             int sibling = nodeIndexA;
             //for (relative = sibling; relative != sibling; relative = _mesh.nodes[relative].relative)
             //for (sibling = nodeIndexA; sibling != nodeIndexA; sibling = _mesh.nodes[sibling].sibling)
+            _positionsToRemove.Clear();
             do
             {
                 for (int relative = sibling; (relative = _mesh.nodes[relative].relative) != sibling;)
                 {
                     int posC = _mesh.nodes[relative].position;
+                    if (!_positionsToRemove.Add(posC))
+                    {
+                        continue;
+                    }
                     EdgeCollapse pairAC = new EdgeCollapse(posA, posC);
-                    // Todo : Optimization by only removing first pair (first edge)
+                    // Deduplicate neighbor positions to avoid repeated edge removals :D
                     if (_pairs.Remove(pairAC))
                     {
                         _mins.Remove(pairAC);
@@ -1145,11 +1240,16 @@ namespace Nanomesh
 
             // Remove all edges around B
             sibling = nodeIndexB;
+            _positionsToRemove.Clear();
             do
             {
                 for (int relative = sibling; (relative = _mesh.nodes[relative].relative) != sibling;)
                 {
                     int posC = _mesh.nodes[relative].position;
+                    if (!_positionsToRemove.Add(posC))
+                    {
+                        continue;
+                    }
                     EdgeCollapse pairBC = new EdgeCollapse(posB, posC);
                     if (_pairs.Remove(pairBC))
                     {
@@ -1188,7 +1288,7 @@ namespace Nanomesh
                     int posC = _mesh.nodes[relative].position;
                     _edgeToRefresh.Add(new EdgeCollapse(posA, posC));
 
-                    if (UpdateFarNeighbors)
+                    if (_settings.UpdateFarNeighbors)
                     {
                         int sibling2 = relative;
                         while ((sibling2 = _mesh.nodes[sibling2].sibling) != relative)
@@ -1219,7 +1319,7 @@ namespace Nanomesh
             {
                 CalculateError(edge);
                 _mins.Remove(edge);
-                if (UpdateMinsOnCollapse)
+                if (_settings.UpdateMinsOnCollapse)
                 {
                     _mins.AddMin(edge);
                 }
@@ -1269,12 +1369,12 @@ namespace Nanomesh
             }
 
             var centroid = (a + b + c) / 3d;
-            if (!CollapseToEndpointsOnly)
+            if (!_settings.CollapseToEndpointsOnly)
             {
                 return IsPointNearBody(centroid);
             }
 
-            var penetrationFactor = MathF.Max(0f, BodyCollisionPenetrationFactor);
+            var penetrationFactor = MathF.Max(0f, _settings.BodyCollisionPenetrationFactor);
             var penetrationThresholdSq = _bodyDistanceThresholdSq * penetrationFactor * penetrationFactor;
             if (IsPointNearBody(centroid, penetrationThresholdSq))
             {

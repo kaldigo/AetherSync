@@ -62,9 +62,10 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly FileCompactor _fileCompactor;
     private readonly FileUploadManager _fileTransferManager;
     private readonly FileTransferOrchestrator _fileTransferOrchestrator;
+    private readonly ShardHealthTracker _shardHealthTracker;
     private readonly IpcManager _ipcManager;
-    private readonly ActorObjectService _actorObjectService;
     private readonly PairUiService _pairUiService;
+    private readonly BlacklistService _blacklistService;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly OptimizationSettingsPanel _optimizationSettingsPanel;
@@ -74,6 +75,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly UiSharedService _uiShared;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
     private readonly NameplateService _nameplateService;
+    private readonly ActorObjectService _actorObjectService;
     private readonly AnimatedHeader _animatedHeader = new();
 
     private (int, int, FileCacheEntity) _currentProgress;
@@ -87,6 +89,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private string _uidToAddForIgnore = string.Empty;
     private bool _selectGeneralTabOnNextDraw = false;
     private string _pairDebugFilter = string.Empty;
+    private string _blacklistUidInput = string.Empty;
     private bool _pairDebugVisibleOnly = true;
     private bool _pairDiagnosticsEnabled;
     private string? _selectedPairDebugUid = null;
@@ -119,11 +122,13 @@ public class SettingsUi : WindowMediatorSubscriberBase
         "Behavior",
         "Lightfinder",
         "Pair List",
+        "Blacklist",
         "Profiles",
         "Colors",
         "Server Info Bar",
         "Nameplate",
-        "Animation & Bones"
+        "Animation & Bones",
+        "Shaders"
     ];
     private static readonly HashSet<string> _generalNavSeparatorAfter = new(StringComparer.Ordinal)
     {
@@ -137,6 +142,9 @@ public class SettingsUi : WindowMediatorSubscriberBase
     private readonly SeluneBrush _generalSeluneBrush = new();
     private string? _performanceScrollTarget = null;
     private string? _performanceOpenTreeTarget = null;
+    private DateTime _nextTrackingUiStatsAt = DateTime.MinValue;
+    private ActorObjectService.TrackingStats _trackingUiStats = default;
+    private PairUiStats _pairUiStats = default;
     private const string PerformanceWarningsLabel = "Warnings";
     private const string PerformanceAutoPauseLabel = "Auto Pause";
     private const string PerformanceTextureOptimizationLabel = "Texture Optimization";
@@ -177,12 +185,14 @@ public class SettingsUi : WindowMediatorSubscriberBase
     }
 
     private CancellationTokenSource? _validationCts;
-    private Task<List<FileCacheEntity>>? _validationTask;
+    private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
     private bool _wasOpen = false;
+    private bool _blacklistAddInFlight;
 
     public SettingsUi(ILogger<SettingsUi> logger,
         UiSharedService uiShared, LightlessConfigService configService, UiThemeConfigService themeConfigService,
         PairUiService pairUiService,
+        BlacklistService blacklistService,
         ServerConfigurationManager serverConfigurationManager,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PairProcessingLimiter pairProcessingLimiter,
@@ -190,6 +200,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         LightlessMediator mediator, PerformanceCollectorService performanceCollector,
         FileUploadManager fileTransferManager,
         FileTransferOrchestrator fileTransferOrchestrator,
+        ShardHealthTracker shardHealthTracker,
         FileCacheManager fileCacheManager,
         FileCompactor fileCompactor, ApiController apiController,
         IpcManager ipcManager, CacheMonitor cacheMonitor,
@@ -201,6 +212,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _configService = configService;
         _themeConfigService = themeConfigService;
         _pairUiService = pairUiService;
+        _blacklistService = blacklistService;
         _serverConfigurationManager = serverConfigurationManager;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _pairProcessingLimiter = pairProcessingLimiter;
@@ -208,6 +220,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         _performanceCollector = performanceCollector;
         _fileTransferManager = fileTransferManager;
         _fileTransferOrchestrator = fileTransferOrchestrator;
+        _shardHealthTracker = shardHealthTracker;
         _fileCacheManager = fileCacheManager;
         _apiController = apiController;
         _ipcManager = ipcManager;
@@ -250,6 +263,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<DownloadStartedMessage>(this,
             (msg) => _currentDownloads[msg.DownloadId] = msg.DownloadStatus);
         Mediator.Subscribe<DownloadFinishedMessage>(this, (msg) => _currentDownloads.TryRemove(msg.DownloadId, out _));
+        Mediator.Subscribe<DownloadClearedMessage>(this, _ => _currentDownloads.Clear());
         _nameplateService = nameplateService;
     }
 
@@ -688,13 +702,44 @@ public class SettingsUi : WindowMediatorSubscriberBase
         bool limitPairApplications = _configService.Current.EnablePairProcessingLimiter;
         bool useAlternativeUpload = _configService.Current.UseAlternativeFileUpload;
         int downloadSpeedLimit = _configService.Current.DownloadSpeedLimitInBytes;
+        int uploadSpeedLimit = _configService.Current.UploadSpeedLimitInBytes;
         bool enableDirectDownloads = _configService.Current.EnableDirectDownloads;
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Global Upload Speed Limit");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
+        if (ImGui.InputInt("###upload_speedlimit", ref uploadSpeedLimit))
+        {
+            _configService.Current.UploadSpeedLimitInBytes = uploadSpeedLimit;
+            _configService.Save();
+            Mediator.Publish(new DownloadLimitChangedMessage());
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
+        _uiShared.DrawCombo("###upload_speed", [DownloadSpeeds.Bps, DownloadSpeeds.KBps, DownloadSpeeds.MBps],
+            (s) => s switch
+            {
+                DownloadSpeeds.Bps => "Byte/s",
+                DownloadSpeeds.KBps => "KB/s",
+                DownloadSpeeds.MBps => "MB/s",
+                _ => throw new NotSupportedException()
+            }, (s) =>
+            {
+                _configService.Current.UploadSpeedType = s;
+                _configService.Save();
+                Mediator.Publish(new DownloadLimitChangedMessage());
+            }, _configService.Current.UploadSpeedType);
+        ImGui.SameLine();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("0 = No limit/infinite");
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("Global Download Speed Limit");
         ImGui.SameLine();
         ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        if (ImGui.InputInt("###speedlimit", ref downloadSpeedLimit))
+        if (ImGui.InputInt("###donwload_speedlimit", ref downloadSpeedLimit))
         {
             _configService.Current.DownloadSpeedLimitInBytes = downloadSpeedLimit;
             _configService.Save();
@@ -703,7 +748,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         ImGui.SameLine();
         ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        _uiShared.DrawCombo("###speed", [DownloadSpeeds.Bps, DownloadSpeeds.KBps, DownloadSpeeds.MBps],
+        _uiShared.DrawCombo("###download_speed", [DownloadSpeeds.Bps, DownloadSpeeds.KBps, DownloadSpeeds.MBps],
             (s) => s switch
             {
                 DownloadSpeeds.Bps => "Byte/s",
@@ -839,7 +884,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
             _configService.Current.ShowPlayerLinesTransferWindow = showPlayerLinesTransferWindow;
             _configService.Save();
         }
-        
+
         if (!showPlayerLinesTransferWindow)
         {
             _configService.Current.ShowPlayerSpeedBarsTransferWindow = false;
@@ -1014,6 +1059,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
         {
             case TransferSettingsTab.Transfers when _apiController.ServerState is ServerState.Connected:
                 {
+                    PruneInvalidDownloads();
                     var uploadsSnapshot = _fileTransferManager.GetCurrentUploadsSnapshot();
                     var activeUploads = uploadsSnapshot.Count(c => !c.IsTransferred);
                     var uploadSlotLimit = Math.Clamp(_configService.Current.ParallelUploads, 1, 8);
@@ -1089,6 +1135,24 @@ public class SettingsUi : WindowMediatorSubscriberBase
             case TransferSettingsTab.BlockedTransfers:
                 DrawBlockedTransfers();
                 break;
+        }
+    }
+
+    private void PruneInvalidDownloads()
+    {
+        if (_currentDownloads.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var handler in _currentDownloads.Keys.ToList())
+        {
+            if (handler.Address != IntPtr.Zero && handler.GetGameObject() != null)
+            {
+                continue;
+            }
+
+            _currentDownloads.TryRemove(handler, out _);
         }
     }
 
@@ -1276,6 +1340,22 @@ public class SettingsUi : WindowMediatorSubscriberBase
             {
                 _performanceCollector.PrintPerformanceStats(60);
             }
+
+            if (_uiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats to Clipboard"))
+            {
+                ImGui.SetClipboardText(_performanceCollector.GetPerformanceStatsText());
+            }
+
+            ImGui.SameLine();
+            if (_uiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats (last 60s) to Clipboard"))
+            {
+                ImGui.SetClipboardText(_performanceCollector.GetPerformanceStatsText(60));
+            }
+
+            if (_uiShared.IconTextButton(FontAwesomeIcon.ChartLine, "Open Performance Graph"))
+            {
+                Mediator.Publish(new UiToggleMessage(typeof(PerformanceGraphUi)));
+            }
         }
 
         bool stopWhining = _configService.Current.DebugStopWhining;
@@ -1290,10 +1370,268 @@ public class SettingsUi : WindowMediatorSubscriberBase
             UiSharedService.TooltipSeparator
             + "Keeping LOD enabled can lead to more crashes. Use at your own risk.");
 
+        DrawTrackingStatsPanel();
+
         ImGuiHelpers.ScaledDummy(10f);
+        if (ImGui.CollapsingHeader("Shard Health", ImGuiTreeNodeFlags.CollapsingHeader))
+        {
+            DrawShardHealthPanel();
+            ImGuiHelpers.ScaledDummy(10f);
+        }
         DrawPairDebugPanel();
 
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 2f);
+    }
+
+    private void DrawTrackingStatsPanel()
+    {
+        if (!ImGui.CollapsingHeader("Tracking Stats", ImGuiTreeNodeFlags.CollapsingHeader))
+        {
+            return;
+        }
+
+        RefreshTrackingUiStatsIfNeeded();
+
+        if (ImGui.BeginTable("##trackingStats", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            ImGui.TableNextRow();
+
+            ImGui.TableNextColumn();
+            DrawActorTrackingStats();
+
+            ImGui.TableNextColumn();
+            DrawPairTrackingStats();
+
+            ImGui.EndTable();
+        }
+
+        ImGuiHelpers.ScaledDummy(6f);
+    }
+
+    private void DrawActorTrackingStats()
+    {
+        ImGui.TextUnformatted("Actor Tracking");
+        ImGui.Separator();
+
+        var stats = _trackingUiStats;
+        ImGui.TextUnformatted($"Active: {stats.Active}");
+        ImGui.TextUnformatted($"Players: {stats.Players}");
+        ImGui.TextUnformatted($"GPose: {stats.Gpose}");
+        ImGui.TextUnformatted($"Visible: {stats.Visible}");
+        ImGui.TextUnformatted($"Hashes: {stats.Hashes}");
+        ImGui.TextUnformatted($"Pending Hash: {stats.PendingHash}");
+        ImGui.TextUnformatted($"Rendered Players: {stats.RenderedPlayers}");
+        ImGui.TextUnformatted($"Rendered Companions: {stats.RenderedCompanions}");
+        ImGui.TextUnformatted($"Hooks: {(stats.HooksActive ? "On" : "Off")}");
+        ImGui.TextUnformatted($"In GPose: {(stats.IsGpose ? "Yes" : "No")}");
+    }
+
+    private void DrawPairTrackingStats()
+    {
+        ImGui.TextUnformatted("Pairs / Handlers");
+        ImGui.Separator();
+
+        var stats = _pairUiStats;
+        ImGui.TextUnformatted($"Pairs: {stats.Total}");
+        ImGui.TextUnformatted($"Online: {stats.Online}");
+        ImGui.TextUnformatted($"Paused: {stats.Paused}");
+        ImGui.TextUnformatted($"Direct: {stats.Direct}");
+        ImGui.TextUnformatted($"Visible: {stats.Visible}");
+        ImGui.TextUnformatted($"Groups: {stats.Groups}");
+        ImGui.TextUnformatted($"Handlers: {stats.Handlers}");
+        ImGui.TextUnformatted($"Handlers Visible: {stats.VisibleHandlers}");
+        ImGui.TextUnformatted($"Handlers Deleting: {stats.DeletingHandlers}");
+        ImGui.TextUnformatted($"Handlers Applying: {stats.ApplyingHandlers}");
+        ImGui.TextUnformatted($"Handlers Downloading: {stats.DownloadingHandlers}");
+    }
+
+    private void RefreshTrackingUiStatsIfNeeded()
+    {
+        var now = DateTime.UtcNow;
+        if (now < _nextTrackingUiStatsAt)
+        {
+            return;
+        }
+
+        _nextTrackingUiStatsAt = now + TimeSpan.FromSeconds(1);
+        _trackingUiStats = _actorObjectService.GetTrackingStatsSnapshot();
+        _pairUiStats = BuildPairUiStats();
+    }
+
+    private PairUiStats BuildPairUiStats()
+    {
+        var snapshot = _pairUiService.GetSnapshot();
+        var total = snapshot.PairsByUid.Count;
+        var groups = snapshot.Groups.Count;
+        var online = 0;
+        var paused = 0;
+        var direct = 0;
+        var visible = 0;
+
+        var handlers = new HashSet<string>(StringComparer.Ordinal);
+        var visibleHandlers = new HashSet<string>(StringComparer.Ordinal);
+        var deletingHandlers = new HashSet<string>(StringComparer.Ordinal);
+        var applyingHandlers = new HashSet<string>(StringComparer.Ordinal);
+        var downloadingHandlers = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var pair in snapshot.PairsByUid.Values)
+        {
+            if (pair.IsOnline)
+            {
+                online++;
+            }
+
+            if (pair.IsPaused)
+            {
+                paused++;
+            }
+
+            if (pair.IsDirectlyPaired)
+            {
+                direct++;
+            }
+
+            if (pair.IsVisible)
+            {
+                visible++;
+            }
+
+            var debug = pair.GetDebugInfo();
+            if (!debug.HasHandler)
+            {
+                continue;
+            }
+
+            var ident = pair.Ident;
+            if (string.IsNullOrEmpty(ident))
+            {
+                continue;
+            }
+
+            handlers.Add(ident);
+
+            if (debug.HandlerVisible)
+            {
+                visibleHandlers.Add(ident);
+            }
+
+            if (debug.HandlerScheduledForDeletion)
+            {
+                deletingHandlers.Add(ident);
+            }
+
+            if (debug.IsApplying)
+            {
+                applyingHandlers.Add(ident);
+            }
+
+            if (debug.IsDownloading)
+            {
+                downloadingHandlers.Add(ident);
+            }
+        }
+
+        return new PairUiStats(
+            total,
+            online,
+            paused,
+            direct,
+            visible,
+            groups,
+            handlers.Count,
+            visibleHandlers.Count,
+            deletingHandlers.Count,
+            applyingHandlers.Count,
+            downloadingHandlers.Count);
+    }
+
+    private readonly record struct PairUiStats(
+        int Total,
+        int Online,
+        int Paused,
+        int Direct,
+        int Visible,
+        int Groups,
+        int Handlers,
+        int VisibleHandlers,
+        int DeletingHandlers,
+        int ApplyingHandlers,
+        int DownloadingHandlers);
+
+    private void DrawShardHealthPanel()
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+        ImGui.TextUnformatted("Shard Health");
+        ImGui.PopStyleColor();
+        ImGuiHelpers.ScaledDummy(3f);
+
+        var snapshot = _shardHealthTracker.GetSnapshot()
+            .OrderByDescending(s => s.Score)
+            .ThenBy(s => s.Host, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (snapshot.Count == 0)
+        {
+            UiSharedService.ColorTextWrapped("No shard health data collected yet.", UIColors.Get("LightlessYellow"));
+            return;
+        }
+
+        var tuning = FileDownloadManager.BuildDirectDownloadDebugSnapshot(_configService.Current);
+        ImGui.TextUnformatted($"Entries: {snapshot.Count}");
+        ImGui.TextUnformatted($"Blacklist window: {ShardHealthTracker.HostBlacklistDuration.TotalMinutes:0} min");
+        ImGui.TextUnformatted(
+            $"Stall detection: {tuning.NoProgressTimeout.TotalSeconds:0}s no-progress, {tuning.ThroughputWindow.TotalSeconds:0}s window");
+        ImGui.TextUnformatted(
+            $"Min throughput: {FormatBytesPerSecond(tuning.MinBytesPerSecond)} (files >= {FormatBytes(tuning.MinTrackedBytes)})");
+        ImGui.TextUnformatted(
+            $"Seeding: {tuning.MinSeedPercent}-{tuning.MaxSeedPercent}% based on pull/(has+pull)");
+
+        if (ImGui.BeginTable("##shardHealthTable", 6, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
+        {
+            ImGui.TableSetupColumn("Host");
+            ImGui.TableSetupColumn("Score");
+            ImGui.TableSetupColumn("Smoothed B/s");
+            ImGui.TableSetupColumn("Failures");
+            ImGui.TableSetupColumn("Last Failure");
+            ImGui.TableSetupColumn("Blacklisted");
+            ImGui.TableHeadersRow();
+
+            foreach (var entry in snapshot)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(entry.Host);
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(FormatBytesPerSecond(entry.Score));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(FormatBytesPerSecond(entry.SmoothedBytesPerSecond));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(entry.FailureCount.ToString(CultureInfo.InvariantCulture));
+
+                ImGui.TableNextColumn();
+                if (entry.LastFailureUtc == default)
+                {
+                    ImGui.TextUnformatted("never");
+                }
+                else
+                {
+                    var age = DateTime.UtcNow - entry.LastFailureUtc;
+                    ImGui.TextUnformatted($"{age.TotalSeconds:0}s ago");
+                }
+                if (!string.IsNullOrWhiteSpace(entry.LastFailureReason) && ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(entry.LastFailureReason);
+                }
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(entry.IsBlacklisted ? "yes" : "no");
+            }
+
+            ImGui.EndTable();
+        }
     }
 
     private void DrawPairDebugPanel()
@@ -1530,6 +1868,32 @@ public class SettingsUi : WindowMediatorSubscriberBase
             DrawPairPropertyRow("Last Data Received", FormatTimestamp(debugInfo.LastDataReceivedAt));
             DrawPairPropertyRow("Last Apply Attempt", FormatTimestamp(debugInfo.LastApplyAttemptAt));
             DrawPairPropertyRow("Last Successful Apply", FormatTimestamp(debugInfo.LastSuccessfulApplyAt));
+            DrawPairPropertyRow("Last Download Cancel", FormatTimestamp(debugInfo.LastDownloadCancelAt));
+            if (!string.IsNullOrEmpty(debugInfo.LastDownloadCancelReason))
+            {
+                DrawPairPropertyRow("Cancel Reason", debugInfo.LastDownloadCancelReason);
+            }
+            ImGui.EndTable();
+        }
+
+        ImGui.Separator();
+        ImGui.TextUnformatted("Visibility Debug");
+        if (ImGui.BeginTable("##pairDebugVisibility", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            var visibility = debugInfo.Visibility;
+            DrawPairPropertyRow("Hooks Active", FormatBool(visibility.HooksActive));
+            DrawPairPropertyRow("Handler Address", FormatAddress(visibility.HandlerAddress));
+            DrawPairPropertyRow("Current Tracked Address", FormatAddress(visibility.CurrentTrackedAddress));
+            DrawPairPropertyRow("Last Known Address", FormatAddress(visibility.LastKnownAddress));
+            DrawPairPropertyRow("Last Known Name", string.IsNullOrEmpty(visibility.LastKnownName) ? "(none)" : visibility.LastKnownName);
+            DrawPairPropertyRow("Actor Tracked", FormatBool(visibility.IsTracked));
+            DrawPairPropertyRow("Tracked Address (by Hash)", FormatAddress(visibility.TrackedAddressByHash));
+            DrawPairPropertyRow("Resolved Hash", string.IsNullOrEmpty(visibility.ResolvedHash) ? "(none)" : visibility.ResolvedHash);
+            DrawPairPropertyRow("Last Visibility Loss", FormatTimestamp(visibility.LastVisibilityLossAt));
+            if (!string.IsNullOrEmpty(visibility.LastVisibilityLossReason))
+            {
+                DrawPairPropertyRow("Visibility Loss Reason", visibility.LastVisibilityLossReason);
+            }
             ImGui.EndTable();
         }
 
@@ -1652,6 +2016,28 @@ public class SettingsUi : WindowMediatorSubscriberBase
         sb.AppendLine($"Last Data Received: {FormatTimestamp(debugInfo.LastDataReceivedAt)}");
         sb.AppendLine($"Last Apply Attempt: {FormatTimestamp(debugInfo.LastApplyAttemptAt)}");
         sb.AppendLine($"Last Successful Apply: {FormatTimestamp(debugInfo.LastSuccessfulApplyAt)}");
+        sb.AppendLine($"Last Download Cancel: {FormatTimestamp(debugInfo.LastDownloadCancelAt)}");
+        if (!string.IsNullOrEmpty(debugInfo.LastDownloadCancelReason))
+        {
+            sb.AppendLine($"Cancel Reason: {debugInfo.LastDownloadCancelReason}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Visibility Debug");
+        var visibility = debugInfo.Visibility;
+        sb.AppendLine($"Hooks Active: {FormatBool(visibility.HooksActive)}");
+        sb.AppendLine($"Handler Address: {FormatAddress(visibility.HandlerAddress)}");
+        sb.AppendLine($"Current Tracked Address: {FormatAddress(visibility.CurrentTrackedAddress)}");
+        sb.AppendLine($"Last Known Address: {FormatAddress(visibility.LastKnownAddress)}");
+        sb.AppendLine($"Last Known Name: {(string.IsNullOrEmpty(visibility.LastKnownName) ? "(none)" : visibility.LastKnownName)}");
+        sb.AppendLine($"Actor Tracked: {FormatBool(visibility.IsTracked)}");
+        sb.AppendLine($"Tracked Address (by Hash): {FormatAddress(visibility.TrackedAddressByHash)}");
+        sb.AppendLine($"Resolved Hash: {(string.IsNullOrEmpty(visibility.ResolvedHash) ? "(none)" : visibility.ResolvedHash)}");
+        sb.AppendLine($"Last Visibility Loss: {FormatTimestamp(visibility.LastVisibilityLossAt)}");
+        if (!string.IsNullOrEmpty(visibility.LastVisibilityLossReason))
+        {
+            sb.AppendLine($"Visibility Loss Reason: {visibility.LastVisibilityLossReason}");
+        }
 
         if (!string.IsNullOrEmpty(debugInfo.LastFailureReason))
         {
@@ -1880,10 +2266,35 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
     private static string FormatBytes(long value) => value < 0 ? "n/a" : UiSharedService.ByteToString(value);
 
+    private static string FormatBytesPerSecond(double value)
+    {
+        if (value <= 0)
+            return "0 B/s";
+
+        return $"{UiSharedService.ByteToString((long)Math.Round(value))}/s";
+    }
+
     private static string FormatCharacterId(uint id) => id == uint.MaxValue ? "n/a" : $"{id} (0x{id:X8})";
+
+    private static string FormatAddress(nint address) => address == nint.Zero ? "0" : $"0x{address:X}";
 
     private static string FormatBool(bool value) => value ? "Yes" : "No";
 
+    private static string FormatValidationResults(List<FileCacheManager.ValidationFailure> failures)
+    {
+        static string ReasonToString(int count, FileCacheManager.ValidationFailure.Reason reason) => reason switch
+            {
+                FileCacheManager.ValidationFailure.Reason.HashMismatch => count > 1 ? "hash mismatches" : "hash mismatch",
+                FileCacheManager.ValidationFailure.Reason.Missing => "missing",
+                FileCacheManager.ValidationFailure.Reason.Error => count > 1 ? "errors" : "error",
+                _ => reason.ToString(),
+            };
+
+        return string.Join(", ", failures
+            .CountBy(f => f.FailureReason)
+            .Select(f => $"{f.Value} {ReasonToString(f.Value, f.Key)}")
+        );
+    }
 
     private void DrawFileStorageSettings()
     {
@@ -2071,8 +2482,9 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 {
                     if (_validationTask.IsCompletedSuccessfully)
                     {
-                        UiSharedService.TextWrapped(
-                            $"The storage validation has completed and removed {_validationTask.Result.Count} invalid files from storage.");
+                        UiSharedService.TextWrapped(_validationTask.Result.Count > 0
+                            ? $"Storage validation complete: removed {_validationTask.Result.Count} invalid files ({FormatValidationResults(_validationTask.Result)})."
+                            : "Storage validation complete. No issues found.");
                     }
                     else if (_validationTask.IsCanceled)
                     {
@@ -2244,7 +2656,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
         ImGui.Separator();
         var openPopupOnAddition = _configService.Current.OpenPopupOnAdd;
-        
+
         using (var popupTree = BeginGeneralTree("Popup & Auto Fill", UIColors.Get("LightlessPurple")))
         {
             if (popupTree.Visible)
@@ -2327,12 +2739,12 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
                 if (ImGui.Checkbox("Enable Particle Effects", ref enableParticleEffects))
                 {
-                    _configService.Current.EnableParticleEffects = enableParticleEffects; 
+                    _configService.Current.EnableParticleEffects = enableParticleEffects;
                     _configService.Save();
                 }
-                
+
                 _uiShared.DrawHelpText("This will enable particle effects in the UI.");
-                
+
                 if (ImGui.Checkbox("Enable Game Right Click Menu Entries", ref enableRightClickMenu))
                 {
                     _configService.Current.EnableRightClickMenus = enableRightClickMenu;
@@ -2982,6 +3394,89 @@ public class SettingsUi : WindowMediatorSubscriberBase
 
             ImGui.Separator();
 
+            using (var blacklistTree = BeginGeneralTree("Blacklist", UIColors.Get("LightlessPurple")))
+            {
+                if (blacklistTree.Visible)
+                {
+                    ImGui.TextUnformatted("Blacklisted UIDs cannot be paired with you and are ignored by pairing requests.");
+                    _uiShared.DrawHelpText("Use the pair menu or type UID below to blacklist someone. Use the buttons in list to unblock.");
+
+                    ImGui.Separator();
+
+                    ImGui.TextUnformatted("Manually blacklist a UID:");
+                    ImGui.SetNextItemWidth(260f * ImGuiHelpers.GlobalScale);
+
+                    // Pressing Enter submits too
+                    var submitViaEnter = ImGui.InputTextWithHint(
+                        "##blacklist_uid_add",
+                        "Enter UID...",
+                        ref _blacklistUidInput,
+                        64,
+                        ImGuiInputTextFlags.EnterReturnsTrue);
+
+                    ImGui.SameLine();
+
+                    var submitViaButton = _uiShared.IconTextButton(
+                        FontAwesomeIcon.Ban,
+                        "Blacklist",
+                        120f * ImGuiHelpers.GlobalScale,
+                        true);
+
+                    if (submitViaEnter || submitViaButton)
+                    {
+                        var uid = (_blacklistUidInput ?? string.Empty).Trim();
+                        if (uid.Length > 0)
+                        {
+                            _blacklistUidInput = string.Empty;
+
+                            using var _ = UserBlacklist(uid);
+
+                            Mediator.Publish(new RefreshUiMessage());
+                        }
+                    }
+
+                    ImGui.Spacing();
+
+                    var uids = _blacklistService.GetAll();
+                    if (uids.Length == 0)
+                    {
+                        ImGui.TextDisabled("No blacklisted UIDs.");
+                    }
+                    else if (ImGui.BeginTable("##blacklistTable", 2,
+                        ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp))
+                    {
+                        ImGui.TableSetupColumn("UID", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 120f * ImGuiHelpers.GlobalScale);
+                        ImGui.TableHeadersRow();
+
+                        foreach (var uid in uids)
+                        {
+                            ImGui.TableNextRow();
+
+                            ImGui.TableSetColumnIndex(0);
+                            ImGui.TextUnformatted(uid);
+
+                            ImGui.TableSetColumnIndex(1);
+                            ImGui.PushID(uid);
+
+                            if (_uiShared.IconTextButton(FontAwesomeIcon.Undo, "Unblock"))
+                            {
+                                _ = _blacklistService.UnblockAsync(uid);
+                                Mediator.Publish(new RefreshUiMessage());
+                            }
+
+                            ImGui.PopID();
+                        }
+
+                        ImGui.EndTable();
+                    }
+
+                    ImGui.TreePop();
+                    blacklistTree.MarkContentEnd();
+                }
+            }
+            ImGui.Separator();
+
             using (var profilesTree = BeginGeneralTree("Profiles", UIColors.Get("LightlessPurple")))
             {
                 if (profilesTree.Visible)
@@ -3049,7 +3544,7 @@ public class SettingsUi : WindowMediatorSubscriberBase
                         ("LightlessYellow", "Warning Yellow", "Warning colors"),
                         ("LightlessOrange", "Performance Orange", "Performance notifications and warnings"),
                         ("PairBlue", "Syncshell Blue", "Syncshell headers, toggle highlights, and moderator actions"),
-                        ("DimRed", "Error Red", "Error and offline colors"),    
+                        ("DimRed", "Error Red", "Error and offline colors"),
                         ("HeaderGradientTop", "Header Gradient (Top)", "Top color of the animated header background"),
                         ("HeaderGradientBottom", "Header Gradient (Bottom)", "Bottom color of the animated header background"),
                         ("HeaderStaticStar", "Header Stars", "Tint color for the static background stars in the header"),
@@ -3353,6 +3848,31 @@ public class SettingsUi : WindowMediatorSubscriberBase
                 }
             }
 
+            ImGui.Separator();
+
+            using (var shadersTree = BeginGeneralTree("Shaders", UIColors.Get("LightlessPurple")))
+            {
+                if (shadersTree.Visible)
+                {
+                    ImGui.TextUnformatted("Shader File Options");
+
+                    bool blockCharacterLegacy = _configService.Current.BlockCharacterLegacyShpk;
+                    if (ImGui.Checkbox("Block characterlegacy.shpk", ref blockCharacterLegacy))
+                    {
+                        _configService.Current.BlockCharacterLegacyShpk = blockCharacterLegacy;
+                        _configService.Save();
+                    }
+
+                    _uiShared.DrawHelpText(
+                        "characterlegacy.shpk is a highly experimental shader file used by advanced mod makers. " +
+                        "If you are getting ReshadeEffectShadderToggler crashes, enable this to block that file from syncing.");
+
+                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
+                    ImGui.TreePop();
+                    shadersTree.MarkContentEnd();
+                }
+            }
+
             ImGui.EndChild();
             ImGui.EndGroup();
 
@@ -3466,6 +3986,35 @@ public class SettingsUi : WindowMediatorSubscriberBase
         }
 
         return open;
+    }
+
+    private async Task UserBlacklist(string uid)
+    {
+        if (_blacklistAddInFlight)
+            return;
+
+        _blacklistAddInFlight = true;
+        try
+        {
+            await _apiController.UserBlacklist(uid).ConfigureAwait(false);
+
+            await _blacklistService.RefreshFromServerAsync().ConfigureAwait(false);
+
+            Mediator.Publish(new RefreshUiMessage());
+            Mediator.Publish(new VisibilityChange());
+        }
+        catch (Exception ex)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Failed to blacklist user",
+                ex.Message,
+                NotificationType.Error,
+                TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            _blacklistAddInFlight = false;
+        }
     }
 
     private float GetGeneralTreeHighlightAlpha(string label)

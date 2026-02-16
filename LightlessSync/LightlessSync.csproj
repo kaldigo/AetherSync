@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -81,6 +81,8 @@
 
   <ItemGroup>
     <None Include="..\.editorconfig" Link=".editorconfig" />
+    <None Include="ThirdParty\.editorconfig" />
+    <None Include="ThirdParty\Directory.Build.props" />
   </ItemGroup>
 
   <ItemGroup>

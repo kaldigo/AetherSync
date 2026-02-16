@@ -33,7 +33,7 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
             }
         });
 
-        mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, (_) => HandleCutsceneFrameworkUpdate());
+        mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, (_) => Task.Run(HandleCutsceneFrameworkUpdate));
     }
 
     private void HandleCutsceneFrameworkUpdate()

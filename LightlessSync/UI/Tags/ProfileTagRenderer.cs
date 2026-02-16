@@ -16,11 +16,12 @@ internal static class ProfileTagRenderer
         ImGuiStylePtr style,
         Vector4 fallbackBackground,
         Vector4 fallbackBorder,
-        uint defaultTextColorU32,
+        Vector4 fallbackTextColor,
+        uint fallbackTextColorU32,
         List<SeStringUtils.SeStringSegment> segmentBuffer,
         Func<uint, IDalamudTextureWrap?> iconResolver,
         ILogger? logger)
-        => RenderTagInternal(tag, Vector2.Zero, scale, default, style, fallbackBackground, fallbackBorder, defaultTextColorU32, segmentBuffer, iconResolver, logger, draw: false);
+        => RenderTagInternal(tag, Vector2.Zero, scale, default, style, fallbackBackground, fallbackBorder, fallbackTextColor, fallbackTextColorU32, segmentBuffer, iconResolver, logger, draw: false);
 
     public static Vector2 RenderTag(
         ProfileTagDefinition tag,
@@ -30,11 +31,12 @@ internal static class ProfileTagRenderer
         ImGuiStylePtr style,
         Vector4 fallbackBackground,
         Vector4 fallbackBorder,
-        uint defaultTextColorU32,
+        Vector4 fallbackTextColor,
+        uint fallbackTextColorU32,
         List<SeStringUtils.SeStringSegment> segmentBuffer,
         Func<uint, IDalamudTextureWrap?> iconResolver,
         ILogger? logger)
-        => RenderTagInternal(tag, screenMin, scale, drawList, style, fallbackBackground, fallbackBorder, defaultTextColorU32, segmentBuffer, iconResolver, logger, draw: true);
+        => RenderTagInternal(tag, screenMin, scale, drawList, style, fallbackBackground, fallbackBorder, fallbackTextColor, fallbackTextColorU32, segmentBuffer, iconResolver, logger, draw: true);
 
     private static Vector2 RenderTagInternal(
         ProfileTagDefinition tag,
@@ -44,7 +46,8 @@ internal static class ProfileTagRenderer
         ImGuiStylePtr style,
         Vector4 fallbackBackground,
         Vector4 fallbackBorder,
-        uint defaultTextColorU32,
+        Vector4 fallbackTextColor,
+        uint fallbackTextColorU32,
         List<SeStringUtils.SeStringSegment> segmentBuffer,
         Func<uint, IDalamudTextureWrap?> iconResolver,
         ILogger? logger,
@@ -57,8 +60,7 @@ internal static class ProfileTagRenderer
 
         var backgroundColor = tag.BackgroundColor ?? fallbackBackground;
         var borderColor = tag.BorderColor ?? fallbackBorder;
-        var textColor = tag.TextColor ?? style.Colors[(int)ImGuiCol.Text];
-        var textColorU32 = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : defaultTextColorU32;
+        var textColorU32 = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : fallbackTextColorU32;
 
         string? textContent = tag.Text;
         Vector2 textSize = string.IsNullOrWhiteSpace(textContent) ? Vector2.Zero : ImGui.CalcTextSize(textContent);
@@ -76,10 +78,13 @@ internal static class ProfileTagRenderer
             {
                 try
                 {
+                    var fallbackTextColorU32Resolved = ImGui.ColorConvertFloat4ToU32(fallbackTextColor);
+                    var seColor = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : fallbackTextColorU32Resolved;
                     var drawParams = new SeStringDrawParams
                     {
                         TargetDrawList = draw ? drawList : default,
                         ScreenOffset = draw ? screenMin + padding : Vector2.Zero,
+                        Color = seColor,
                         WrapWidth = float.MaxValue
                     };
 

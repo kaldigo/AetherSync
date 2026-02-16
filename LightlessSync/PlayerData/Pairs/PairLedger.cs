@@ -1,6 +1,9 @@
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.User;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Models;
+using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -12,19 +15,22 @@ public sealed class PairLedger : DisposableMediatorSubscriberBase
 {
     private readonly PairManager _pairManager;
     private readonly PairHandlerRegistry _registry;
+    private readonly BlacklistService _blacklist;
     private readonly ILogger<PairLedger> _logger;
-    private readonly object _metricsGate = new();
+    private readonly Lock _metricsGate = new();
     private CancellationTokenSource? _ensureMetricsCts;
 
     public PairLedger(
         ILogger<PairLedger> logger,
         LightlessMediator mediator,
         PairManager pairManager,
-        PairHandlerRegistry registry) : base(logger, mediator)
+        PairHandlerRegistry registry,
+        BlacklistService blacklist) : base(logger, mediator)
     {
         _pairManager = pairManager;
         _registry = registry;
         _logger = logger;
+        _blacklist = blacklist;
 
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => ReapplyAll(forced: true));
         Mediator.Subscribe<GposeEndMessage>(this, _ => ReapplyAll());
