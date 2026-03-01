@@ -105,7 +105,6 @@ public sealed class PenumbraCollections : PenumbraBase
 
         await DalamudUtil.RunOnFrameworkThread(() =>
         {
-            logger.LogTrace("[{ApplicationId}] Manip: {Data}", applicationId, manipulationData);
             var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
             logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
         }).ConfigureAwait(false);

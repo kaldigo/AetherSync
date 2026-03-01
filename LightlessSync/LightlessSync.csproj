@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -77,6 +77,30 @@
     </None>
     <EmbeddedResource Include="Changelog\changelog.yaml" />
     <EmbeddedResource Include="Changelog\credits.yaml" />
+    <EmbeddedResource Include="Services\TextureCompression\Shaders\IndexDownscale.hlsl">
+      <LogicalName>LightlessSync.Services.TextureCompression.Shaders.IndexDownscale.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\TextureCompression\Shaders\BgraConvert.hlsl">
+      <LogicalName>LightlessSync.Services.TextureCompression.Shaders.BgraConvert.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\BodyDistance.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.BodyDistance.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\ProtectedSeed.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.ProtectedSeed.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\ProtectedExpand.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.ProtectedExpand.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AttributeProtection.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AttributeProtection.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AverageEdgeLength.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLength.hlsl</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AverageEdgeLengthReduce.hlsl">
+      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLengthReduce.hlsl</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup>

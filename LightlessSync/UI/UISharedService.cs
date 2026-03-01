@@ -1,4 +1,4 @@
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
@@ -161,28 +161,110 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public Dictionary<ushort, uint> WorldDataCenters => _dalamudUtil.WorldDataCenters.Value;
     public uint WorldId => _dalamudUtil.GetHomeWorldId();
 
-    public static void AttachToolTip(string text)
+
+    private static void RenderTooltipText(
+        string text,
+        float wrapEms,
+        bool useColoredSeparator,
+        Vector4? separatorColor = null)
     {
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        if (wrapEms > 0)
+            ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
+
+        if (!string.IsNullOrEmpty(TooltipSeparator) &&
+            text.Contains(TooltipSeparator, StringComparison.Ordinal))
         {
-            ImGui.BeginTooltip();
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
-            if (text.Contains(TooltipSeparator, StringComparison.Ordinal))
+            var parts = text.Split([TooltipSeparator], StringSplitOptions.RemoveEmptyEntries);
+
+            for (int i = 0; i < parts.Length; i++)
             {
-                var splitText = text.Split(TooltipSeparator, StringSplitOptions.RemoveEmptyEntries);
-                for (int i = 0; i < splitText.Length; i++)
+                var part = parts[i]?.Trim();
+                if (!string.IsNullOrEmpty(part))
+                    ImGui.TextUnformatted(part);
+
+                if (i < parts.Length - 1)
                 {
-                    ImGui.TextUnformatted(splitText[i]);
-                    if (i != splitText.Length - 1) ImGui.Separator();
+                    if (useColoredSeparator)
+                        ColoredSeparator(separatorColor ?? UIColors.Get("LightlessPurple"), 2f);
+                    else
+                        ImGui.Separator();
                 }
             }
-            else
-            {
-                ImGui.TextUnformatted(text);
-            }
-            ImGui.PopTextWrapPos();
-            ImGui.EndTooltip();
         }
+        else
+        {
+            ImGui.TextUnformatted(text);
+        }
+
+        if (wrapEms > 0)
+            ImGui.PopTextWrapPos();
+    }
+
+    private static void DrawLightlessTooltipCore(Action body)
+    {
+        float scale = ImGuiHelpers.GlobalScale;
+        var accent = UIColors.Get("LightlessPurple");
+
+        using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
+        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale);
+        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
+        using var _border = ImRaii.PushStyle(ImGuiStyleVar.WindowBorderSize, 1f * scale);
+        using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
+
+        ImGui.BeginTooltip();
+
+        var dl = ImGui.GetWindowDrawList();
+        var pos = ImGui.GetWindowPos();
+        var sz = ImGui.GetWindowSize();
+        dl.AddRectFilled(pos, new Vector2(pos.X + sz.X, pos.Y + 2f * scale), ImGui.GetColorU32(accent));
+
+        body();
+
+        ImGui.EndTooltip();
+    }
+
+    public static void DrawLightlessTooltip(Action Body)
+        => DrawLightlessTooltipCore(Body);
+
+    public static void AttachToolTip(string text)
+    {
+        if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            return;
+
+        DrawLightlessTooltipCore(() =>
+        {
+            RenderTooltipText(
+                text: text,
+                wrapEms: 35f,
+                useColoredSeparator: true,
+                separatorColor: UIColors.Get("LightlessPurple"));
+        });
+    }
+
+    public void AttachLightlessTextTooltip(
+        string stableId,
+        bool hoveredThisFrame,
+        string text,
+        float delaySeconds = 0.15f,
+        float wrapEms = 42f,
+        bool useColoredSeparator = true)
+    {
+        uint id = ImGui.GetID(stableId);
+
+        if (!TooltipReady(id, hoveredThisFrame, delaySeconds))
+            return;
+
+        DrawLightlessTooltip(() =>
+        {
+            RenderTooltipText(
+                text: text,
+                wrapEms: wrapEms,
+                useColoredSeparator: useColoredSeparator,
+                separatorColor: UIColors.Get("LightlessPurple"));
+        });
     }
 
     public static string ByteToString(long bytes, bool addSuffix = true)
@@ -239,29 +321,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         return _ltTooltipHoverTime >= delaySeconds;
     }
 
-    public void DrawLightlessTooltip(Action Body)
-    {
-        float scale = ImGuiHelpers.GlobalScale;
-        var accent = UIColors.Get("LightlessPurple");
-
-        using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
-        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale);
-        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
-        using var _border = ImRaii.PushStyle(ImGuiStyleVar.WindowBorderSize, 1f * scale);
-        using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
-
-        ImGui.BeginTooltip();
-
-        var dl = ImGui.GetWindowDrawList();
-        var pos = ImGui.GetWindowPos();
-        var sz = ImGui.GetWindowSize();
-        dl.AddRectFilled(pos, new Vector2(pos.X + sz.X, pos.Y + 2f * scale), ImGui.GetColorU32(accent));
-
-        Body();
-
-        ImGui.EndTooltip();
-    }
-
     public bool LightlessTooltipReady(string stableId, bool hoveredThisFrame, float delaySeconds = 0.15f)
     {
         uint id = ImGui.GetID(stableId);
@@ -292,54 +351,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
             if (wrapEms > 0)
                 ImGui.PopTextWrapPos();
-        });
-    }
-
-    public void AttachLightlessTextTooltip(
-        string stableId,
-        bool hoveredThisFrame,
-        string text,
-        float delaySeconds = 0.15f,
-        float wrapEms = 42f,
-        bool useColoredSeparator = true)
-    {
-        uint id = ImGui.GetID(stableId);
-
-        if (!TooltipReady(id, hoveredThisFrame, delaySeconds))
-            return;
-
-        DrawLightlessTooltip(() =>
-        {
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
-
-            if (!string.IsNullOrEmpty(text) &&
-                !string.IsNullOrEmpty(TooltipSeparator) &&
-                text.Contains(TooltipSeparator, StringComparison.Ordinal))
-            {
-                var parts = text.Split([TooltipSeparator], StringSplitOptions.None);
-
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    var part = parts[i]?.Trim();
-                    if (!string.IsNullOrEmpty(part))
-                        ImGui.TextWrapped(part);
-
-                    if (i < parts.Length - 1)
-                    {
-                        if (useColoredSeparator)
-                            ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-                        else
-                            ImGui.Separator();
-                    }
-                }
-            }
-            else
-            {
-                if (!string.IsNullOrEmpty(text))
-                    ImGui.TextWrapped(text);
-            }
-
-            ImGui.PopTextWrapPos();
         });
     }
 
@@ -1716,4 +1727,5 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     public sealed record IconScaleData(Vector2 IconSize, Vector2 NormalizedIconScale, float OffsetX, float IconScaling);
     private sealed record UidAliasPair(string? UID, string? Alias);
+
 }

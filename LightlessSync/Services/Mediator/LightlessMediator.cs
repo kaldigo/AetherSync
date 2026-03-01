@@ -136,12 +136,13 @@ public sealed class LightlessMediator : IHostedService
     {
         lock (_addRemoveLock)
         {
+
+            _logger.LogDebug("unsubscribed from {num}", _subscriberDict.Count);
             foreach (Type kvp in _subscriberDict.Select(k => k.Key))
             {
                 int unSubbed = _subscriberDict[kvp]?.RemoveWhere(p => p.Subscriber == subscriber) ?? 0;
                 if (unSubbed > 0)
                 {
-                    _logger.LogDebug("{sub} unsubscribed from {msg}", subscriber.GetType().Name, kvp.Name);
                     _subscriberCache.TryRemove(kvp, out _);
                 }
             }

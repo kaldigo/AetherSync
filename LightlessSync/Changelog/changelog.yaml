@@ -1,11 +1,57 @@
-tagline: "Lightless Sync v2.2.0"
-subline: "Profile Locations, Tooltip Overhaul, Download Improvements, User Blacklisting, and More!"
+tagline: "Lightless Sync v2.3.0"
+subline: "Sync Changes, Optimizations, Diagnostics"
 changelog:
+  - name: "v2.3.0"
+    tagline: "Sync Changes, Optimizations, Diagnostics"
+    date: "March 1st 2026"
+   # be sure to set this every new version
+    isCurrent: true
+    versions:
+      - number: "Sync changes"
+        icon: ""
+        items:
+          - "Revert syncing back to original code."
+          - "Revert pair handling back to original code."
+          - "Temporary Collections have been removed. If you are experience problems delete the temporaryCollections.json from pluginConfigs."
+          - "Reworked how file cache updates are saved so the cache no longer needs to be fully rewritten after every optimized asset, improving performance during it." 
+      - number: "Chat"
+        icon: ""
+        items:
+          - "Chat can now be minimized right into the Lightless UI or expanded as a separate window."
+      - number: "Optimizations + Compression Settings"
+        icon: ""
+        items:
+          - "Texture Optimization now supports GPU acceleration for downscaling and compression work. This massively improves processing speed and supports more format conversions which means more textures can be optimized, increasing VRAM savings. You can toggle this off in the Texture Optimization Settings."
+          - "Model Decimation now supports GPU acceleration for major decimation related processing steps. This improves model processing speed and reduces the CPU load during it. This can be toggled off in the Model Decimation Settings."
+          - "Added shared GPU processing infrastructure, dedicated shaders, and backend improvements to make the overall optimization process faster, more stable and more reliable."
+          - "Improved handling of preserved original assets and processed copies so original and optimized files can be swapped more cleanly depending on the selected state. This makes switching between optimized assets and original assets more reliable, especially when shared cache files are involved."
+          - "Performance metrics have been improved for better accuracy and consistency when using optimized assets. VRAM usage and triangle counts now more reliably reflect both the original asset cost and the effective cost after optimization.  From this patch onward, Keep originals no longer needs to be enabled for either optimization option for performance metrics to display savings correctly."
+          - "Implemented btrfs compression support for linux users"
+      - number: "Diagnostics UI"
+        icon: ""
+        items:
+          - "Located in Settings, a UI has been added to help us debug your issues."
+          - "First table will show basic information you can send to a mod/dev"
+          - "Next section can generate a report you can send to a mod/dev"
+          - "A \"doctor\" function has been added to the menu that will do the basic things and generate a report for mod/dev."
+          - "Storage Validation can also be found in this screen"
+      - number: "Notifications + UI"
+        icon: ""
+        items:
+          - "Fixed some notification designs to match the new LLS design"
+          - "Added new tooltip design on all UI"
+          - "Added notes column to the blacklist"
+      - number: "Bug/QOL fixes"
+        icon: ""
+        items:
+          - "Removed many unnecessary log lines"
+          - "Fixes to server list management within the server settings for beta users"
+          - "Handle shared character data set button when clicked"
+          - "Fixed animation swaps not correctly syncing"
+          - "Add storage validation on update. You can skip it, but support will not be available or limited to you."
   - name: "v2.2.0"
     tagline: "Profile Updates, Tooltip Changes, Download Changes, QOL, and More!"
     date: "February 15 2026"
-   # be sure to set this every new version
-    isCurrent: true
     versions:
       - number: "Profile Changes"
         icon: ""

@@ -19,38 +19,23 @@ public sealed class PairPauseService
         _pairManager = pairManager;
     }
 
-    public bool IsPaused(PairConnection connection)
+    public bool IsPaused(Pair pair)
     {
-        return connection.SelfToOtherPermissions.IsPaused() || connection.OtherToSelfPermissions.IsPaused();
+        return pair.UserPair.OwnPermissions.IsPaused() || pair.UserPair.OtherPermissions.IsPaused();
     }
 
     public bool IsPaused(PairUniqueIdentifier ident)
     {
-        var pairResult = _pairManager.GetPair(ident.UserId);
-        return pairResult.Success && IsPaused(pairResult.Value);
+        var pair = _pairManager.GetPairByUID(ident.UserId);
+        return pair is not null && IsPaused(pair);
     }
 
-    public bool IsEffectivelyPaused(PairConnection connection) => IsPaused(connection);
+    public bool IsEffectivelyPaused(Pair pair) => IsPaused(pair);
 
     public bool IsEffectivelyPaused(PairUniqueIdentifier ident)
     {
-        var pairResult = _pairManager.GetPair(ident.UserId);
-        return pairResult.Success && IsPaused(pairResult.Value);
-    }
-
-    public PairOperationResult ApplyPauseStateForConnection(PairHandlerRegistry registry, PairConnection connection)
-    {
-        if (connection.Ident is null)
-        {
-            return PairOperationResult.Fail($"Cannot apply pause state for {connection.User.UID}: ident missing.");
-        }
-
-        return ApplyPauseStateForIdent(registry, new PairUniqueIdentifier(connection.User.UID), connection.Ident);
-    }
-
-    public PairOperationResult ApplyPauseStateForIdent(PairHandlerRegistry registry, PairUniqueIdentifier pairIdent, string ident)
-    {
-        return registry.ApplyPauseStateForIdent(pairIdent, ident);
+        var pair = _pairManager.GetPairByUID(ident.UserId);
+        return pair is not null && IsPaused(pair);
     }
 
     public void MarkPauseRequested(string uid, bool paused)

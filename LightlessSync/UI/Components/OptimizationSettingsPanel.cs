@@ -77,6 +77,12 @@ public sealed class OptimizationSettingsPanel
     private void DrawTextureSection(bool showTitle)
     {
         var scale = ImGuiHelpers.GlobalScale;
+        const string trimMipsDesc = "Removes high-resolution mip levels from oversized non-index textures.";
+        const string downscaleIndexDesc = "Downscales oversized index textures to the configured dimension.";
+        const string maxDimensionDesc = "Textures above this size are reduced to the limit.";
+        const string onlyUncompressedDesc = "When disabled, block-compressed textures can be downscaled too.";
+        const string keepOriginalDesc = "Keeps the original texture alongside the downscaled copy.";
+        const string skipPreferredDesc = "Leaves textures untouched for preferred/direct pairs.";
         DrawSectionIntro(
             FontAwesomeIcon.Images,
             UIColors.Get("LightlessYellow"),
@@ -110,10 +116,10 @@ public sealed class OptimizationSettingsPanel
 
         DrawCallout("texture-opt-info", UIColors.Get("LightlessGrey"), () =>
         {
-            _uiSharedService.DrawNoteLine("i ", UIColors.Get("LightlessGrey"),
+            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessGrey"),
                 new SeStringUtils.RichTextEntry("Compression, downscale, and mip trimming only apply to "),
                 new SeStringUtils.RichTextEntry("newly downloaded pairs", UIColors.Get("LightlessYellow"), true),
-                new SeStringUtils.RichTextEntry(". Existing downloads are not reprocessed; re-download to apply."));
+                new SeStringUtils.RichTextEntry(". Existing downloads are not reprocessed, re-download or use manual reprocess to apply."));
         });
 
         ImGui.Dummy(new Vector2(0f, 2f * scale));
@@ -138,7 +144,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.EnableNonIndexTextureMipTrim = trimNonIndex;
                         _performanceConfigService.Save();
                     }
-                }, "Removes high-resolution mip levels from oversized non-index textures.", UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.EnableNonIndexTextureMipTrim = TextureOptimizationDefaults.EnableNonIndexTextureMipTrim;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{trimMipsDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableNonIndexTextureMipTrim ? "On" : "Off")}).");
+                }, trimMipsDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
 
                 DrawControlRow("Downscale index textures", () =>
                 {
@@ -149,7 +161,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.EnableIndexTextureDownscale = downscaleIndex;
                         _performanceConfigService.Save();
                     }
-                }, "Downscales oversized index textures to the configured dimension.", UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.EnableIndexTextureDownscale = TextureOptimizationDefaults.EnableIndexTextureDownscale;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{downscaleIndexDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableIndexTextureDownscale ? "On" : "Off")}).");
+                }, downscaleIndexDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
 
                 DrawControlRow("Max texture dimension", () =>
                 {
@@ -168,7 +186,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.TextureDownscaleMaxDimension = dimensionOptions[selectedIndex];
                         _performanceConfigService.Save();
                     }
-                }, "Textures above this size are reduced to the limit. Default: 2048.");
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.TextureDownscaleMaxDimension = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{maxDimensionDesc}\nRight-click to reset to default ({TextureOptimizationDefaults.TextureDownscaleMaxDimension:N0}).");
+                }, maxDimensionDesc);
             }
         }
 
@@ -201,7 +225,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.OnlyDownscaleUncompressedTextures = onlyUncompressed;
                         _performanceConfigService.Save();
                     }
-                }, "When disabled, block-compressed textures can be downscaled too.");
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.OnlyDownscaleUncompressedTextures = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{onlyUncompressedDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures ? "On" : "Off")}).");
+                }, onlyUncompressedDesc);
             }
         }
 
@@ -225,7 +255,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.KeepOriginalTextureFiles = keepOriginalTextures;
                         _performanceConfigService.Save();
                     }
-                }, "Keeps the original texture alongside the downscaled copy.");
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.KeepOriginalTextureFiles = TextureOptimizationDefaults.KeepOriginalTextureFiles;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{keepOriginalDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.KeepOriginalTextureFiles ? "On" : "Off")}).");
+                }, keepOriginalDesc);
 
                 DrawControlRow("Skip preferred/direct pairs", () =>
                 {
@@ -235,13 +271,15 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.SkipTextureDownscaleForPreferredPairs = skipPreferredDownscale;
                         _performanceConfigService.Save();
                     }
-                }, "Leaves textures untouched for preferred/direct pairs.");
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.SkipTextureDownscaleForPreferredPairs = TextureOptimizationDefaults.SkipPreferredPairs;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{skipPreferredDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.SkipPreferredPairs ? "On" : "Off")}).");
+                }, skipPreferredDesc);
             }
         }
-
-        UiSharedService.ColorTextWrapped(
-            "Note: Disabling \"Keep original texture files\" prevents saved/effective VRAM usage information.",
-            UIColors.Get("LightlessYellow"));
 
         ImGui.Dummy(new Vector2(0f, 4f * scale));
         DrawSummaryPanel("Usage Summary", UIColors.Get("LightlessPurple"), DrawTextureDownscaleCounters);
@@ -294,7 +332,7 @@ public sealed class OptimizationSettingsPanel
             _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessGreen"),
                 new SeStringUtils.RichTextEntry("Decimation only applies to "),
                 new SeStringUtils.RichTextEntry("newly downloaded pairs", UIColors.Get("LightlessYellow"), true),
-                new SeStringUtils.RichTextEntry(". Existing downloads are not reprocessed; re-download to apply."));
+                new SeStringUtils.RichTextEntry(". Existing downloads are not reprocessed, re-download or use manual reprocess to apply."));
         });
 
         DrawGroupHeader("Core Controls", UIColors.Get("LightlessOrange"));
@@ -305,10 +343,6 @@ public sealed class OptimizationSettingsPanel
         DrawGroupHeader("Behavior & Exceptions", UIColors.Get("LightlessOrange"));
 
         DrawModelBehaviorCard(performanceConfig);
-
-        UiSharedService.ColorTextWrapped(
-            "Note: Disabling \"Keep original model files\" prevents saved/effective triangle usage information.",
-            UIColors.Get("LightlessYellow"));
 
         ImGui.Dummy(new Vector2(0f, 2f * scale));
         DrawGroupHeader("Decimation Targets", UIColors.Get("LightlessGrey"), "Hair mods are always excluded from decimation.");
@@ -495,6 +529,9 @@ public sealed class OptimizationSettingsPanel
         var baseColor = UIColors.Get("LightlessGrey");
         var bg = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.12f);
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
+        const string autoCompressDesc = "Converts uncompressed textures to BC formats based on map type. Runs after downscale/mip trim.";
+        const string gpuTextureDesc = "Uses the GPU for compression and downscaling on textures when available. May improve processing speed and reduce the performance loss during it.";
+        const string skipMipsDesc = "Skips mipmap generation to speed up compression, but can cause shimmering.";
 
         DrawPanelBox("texture-compression-card", bg, border, 6f * scale, new Vector2(10f * scale, 6f * scale), () =>
         {
@@ -517,11 +554,38 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.EnableUncompressedTextureCompression = autoCompress;
                         _performanceConfigService.Save();
                     }
-                }, "Converts uncompressed textures to BC formats based on map type (heavy). Runs after downscale/mip trim.",
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.EnableUncompressedTextureCompression = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{autoCompressDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableUncompressedTextureCompression ? "On" : "Off")}).");
+                }, autoCompressDesc,
                 drawLabelSuffix: () =>
                 {
                     _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
                     UiSharedService.AttachToolTip("This feature can be demanding and will increase character load times.");
+                });
+
+                DrawInlineDescriptionRow("Use GPU texture processing", () =>
+                {
+                    var gpuCompression = textureConfig.EnableGpuTextureCompression;
+                    if (UiSharedService.CheckboxWithBorder("##texture-gpu-compress", ref gpuCompression, baseColor))
+                    {
+                        textureConfig.EnableGpuTextureCompression = gpuCompression;
+                        _performanceConfigService.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.EnableGpuTextureCompression = TextureOptimizationDefaults.EnableGpuTextureCompression;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{gpuTextureDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableGpuTextureCompression ? "On" : "Off")}).");
+                }, gpuTextureDesc,
+                drawLabelSuffix: () =>
+                {
+                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+                    UiSharedService.AttachToolTip("Experimental.");
                 });
 
                 DrawInlineDescriptionRow("Skip mipmaps for auto-compress", () =>
@@ -532,7 +596,13 @@ public sealed class OptimizationSettingsPanel
                         textureConfig.SkipUncompressedTextureCompressionMipMaps = skipMipMaps;
                         _performanceConfigService.Save();
                     }
-                }, "Skips mipmap generation to speed up compression, but can cause shimmering.",
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.SkipUncompressedTextureCompressionMipMaps = TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{skipMipsDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps ? "On" : "Off")}).");
+                }, skipMipsDesc,
                 disableControl: !textureConfig.EnableUncompressedTextureCompression);
             }
         });
@@ -545,8 +615,8 @@ public sealed class OptimizationSettingsPanel
         var bg = new Vector4(accent.X, accent.Y, accent.Z, 0.12f);
         var border = new Vector4(accent.X, accent.Y, accent.Z, 0.32f);
         const string enableDesc = "Generates a decimated copy of models after download.";
-        const string thresholdDesc = "Models below this triangle count are left untouched. Default: 15,000.";
-        const string ratioDesc = "Ratio relative to original triangle count (80% keeps 80%). Default: 80%.";
+        const string thresholdDesc = "Models below this triangle count are left untouched.";
+        const string ratioDesc = "Ratio relative to original triangle count (80% keeps 80%).";
 
         DrawPanelBox("model-decimation-card", bg, border, 6f * scale, new Vector2(10f * scale, 6f * scale), () =>
         {
@@ -630,6 +700,7 @@ public sealed class OptimizationSettingsPanel
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
         const string normalizeDesc = "Normalizes tangents to reduce shading artifacts.";
         const string avoidBodyDesc = "Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation.";
+        const string gpuProcessingDesc = "Uses the GPU for model processing during decimation. May improve processing speed and reduce the performance loss during it.";
         const string keepOriginalDesc = "Keeps the original model alongside the decimated copy.";
         const string skipPreferredDesc = "Leaves models untouched for preferred/direct pairs.";
 
@@ -677,6 +748,26 @@ public sealed class OptimizationSettingsPanel
                     }
                     UiSharedService.AttachToolTip($"{avoidBodyDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AvoidBodyIntersection ? "On" : "Off")}).");
                 }, avoidBodyDesc);
+
+                DrawInlineDescriptionRow("Use GPU model processing", () =>
+                {
+                    var gpuAssist = performanceConfig.EnableGpuModelProcessing;
+                    if (UiSharedService.CheckboxWithBorder("##model-gpu-assist", ref gpuAssist, baseColor))
+                    {
+                        performanceConfig.EnableGpuModelProcessing = gpuAssist;
+                        _performanceConfigService.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        performanceConfig.EnableGpuModelProcessing = ModelDecimationDefaults.EnableGpuProcessing;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{gpuProcessingDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.EnableGpuProcessing ? "On" : "Off")}).");
+                }, gpuProcessingDesc, drawLabelSuffix: () =>
+                {
+                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+                    UiSharedService.AttachToolTip("Experimental.");
+                });
 
                 DrawInlineDescriptionRow("Keep original model files", () =>
                 {

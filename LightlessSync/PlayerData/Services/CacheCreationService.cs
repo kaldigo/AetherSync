@@ -202,7 +202,6 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
         if (_playerRelatedObjects.Any(p => p.Value.CurrentDrawCondition is
             not (GameObjectHandler.DrawCondition.None or GameObjectHandler.DrawCondition.DrawObjectZero or GameObjectHandler.DrawCondition.ObjectZero)))
         {
-            Logger.LogDebug("Waiting for draw to finish before executing cache creation");
             return;
         }
 

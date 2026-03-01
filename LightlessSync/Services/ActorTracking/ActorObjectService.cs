@@ -40,9 +40,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _activePlayers = new();
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _gposePlayers = new();
-    private readonly ConcurrentDictionary<string, nint> _playersByHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, nint> _playersByHash = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<nint, byte> _pendingHashBackfill = new();
-    private IReadOnlyDictionary<string, ActorDescriptor> _visiblePlayersByHash = new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, ActorDescriptor> _visiblePlayersByHash = new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase);
     private int _visibilityGeneration;
     private readonly ConcurrentDictionary<nint, byte> _renderedPlayers = new();
     private readonly ConcurrentDictionary<nint, byte> _renderedCompanions = new();
@@ -471,7 +471,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 continue;
 
             var foundHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)obj);
-            if (!string.Equals(foundHash, hash, StringComparison.Ordinal))
+            if (!string.Equals(foundHash, hash, StringComparison.OrdinalIgnoreCase))
                 continue;
 
             if (BuildDescriptor(obj, DalamudObjectKind.Player) is not { } built)
@@ -496,7 +496,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 continue;
 
             var foundHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)obj);
-            if (!string.Equals(foundHash, hash, StringComparison.Ordinal))
+            if (!string.Equals(foundHash, hash, StringComparison.OrdinalIgnoreCase))
                 continue;
 
             if (BuildDescriptor(obj, DalamudObjectKind.Player) is not { } built)
@@ -720,20 +720,20 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         {
             if (TryGetHashedCidFromPointerInternal(tracked.Address, out var liveHash))
             {
-                if (!string.Equals(liveHash, tracked.HashedContentId, StringComparison.Ordinal))
+                if (!string.Equals(liveHash, tracked.HashedContentId, StringComparison.OrdinalIgnoreCase))
                 {
                     UpdateTrackedDescriptorHash(tracked, liveHash);
                     tracked = tracked with { HashedContentId = liveHash };
                 }
 
-                if (string.Equals(liveHash, hash, StringComparison.Ordinal))
+                if (string.Equals(liveHash, hash, StringComparison.OrdinalIgnoreCase))
                 {
                     descriptor = tracked;
                     return true;
                 }
             }
             else if (!string.IsNullOrEmpty(tracked.HashedContentId)
-                && string.Equals(tracked.HashedContentId, hash, StringComparison.Ordinal))
+                && string.Equals(tracked.HashedContentId, hash, StringComparison.OrdinalIgnoreCase))
             {
                 descriptor = tracked;
                 return true;
@@ -760,14 +760,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 UpdateTrackedDescriptorHash(candidate, candidateHash);
                 candidate = candidate with { HashedContentId = candidateHash };
             }
-            else if (hasUpdatedHash && !string.Equals(updatedHash, candidateHash, StringComparison.Ordinal))
+            else if (hasUpdatedHash && !string.Equals(updatedHash, candidateHash, StringComparison.OrdinalIgnoreCase))
             {
                 candidateHash = updatedHash;
                 UpdateTrackedDescriptorHash(candidate, candidateHash);
                 candidate = candidate with { HashedContentId = candidateHash };
             }
 
-            if (string.Equals(candidateHash, hash, StringComparison.Ordinal))
+            if (string.Equals(candidateHash, hash, StringComparison.OrdinalIgnoreCase))
             {
                 descriptor = candidate;
                 return true;
@@ -780,7 +780,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private void UpdateTrackedDescriptorHash(ActorDescriptor existing, string hashedCid)
     {
         if (string.IsNullOrEmpty(hashedCid)
-            || string.Equals(existing.HashedContentId, hashedCid, StringComparison.Ordinal))
+            || string.Equals(existing.HashedContentId, hashedCid, StringComparison.OrdinalIgnoreCase))
             return;
 
         if (!string.IsNullOrEmpty(existing.HashedContentId))
@@ -820,11 +820,11 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var players = Snapshot.PlayerDescriptors;
         if (players.Count == 0)
         {
-            UpdateVisiblePlayersSnapshot(new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal));
+            UpdateVisiblePlayersSnapshot(new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase));
             return;
         }
 
-        var visible = new Dictionary<string, ActorDescriptor>(players.Count, StringComparer.Ordinal);
+        var visible = new Dictionary<string, ActorDescriptor>(players.Count, StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < players.Count; i++)
         {
             var descriptor = players[i];
@@ -848,7 +848,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 descriptor = descriptor with { HashedContentId = resolved };
             }
             else if (TryGetHashedCidFromPointerInternal(descriptor.Address, out var liveHash)
-                && !string.Equals(liveHash, hash, StringComparison.Ordinal))
+                && !string.Equals(liveHash, hash, StringComparison.OrdinalIgnoreCase))
             {
                 UpdateTrackedDescriptorHash(descriptor, liveHash);
                 hash = liveHash;
@@ -1221,8 +1221,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 return true;
 
             if (!string.IsNullOrEmpty(existing.HashedContentId)
-                && !string.IsNullOrEmpty(updated.HashedContentId)
-                && !string.Equals(existing.HashedContentId, updated.HashedContentId, StringComparison.Ordinal))
+                && (string.IsNullOrEmpty(updated.HashedContentId)
+                    || !string.Equals(existing.HashedContentId, updated.HashedContentId, StringComparison.OrdinalIgnoreCase)))
                 return true;
         }
 
@@ -1520,7 +1520,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _pendingHashBackfill.Clear();
         _renderedPlayers.Clear();
         _renderedCompanions.Clear();
-        Volatile.Write(ref _visiblePlayersByHash, new Dictionary<string, ActorDescriptor>(StringComparer.Ordinal));
+        Volatile.Write(ref _visiblePlayersByHash, new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase));
         Volatile.Write(ref _visibilityGeneration, 0);
         Volatile.Write(ref _snapshot, ActorSnapshot.Empty);
         Volatile.Write(ref _gposeSnapshot, GposeSnapshot.Empty);

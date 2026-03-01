@@ -1,8 +1,8 @@
 using System.Collections.Immutable;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -10,6 +10,7 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Models;
+using LightlessSync.UI.Services;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using LightlessSync.Interop.Ipc;
@@ -37,8 +38,7 @@ public class DrawEntityFactory
     private readonly SelectSyncshellForTagUi _selectSyncshellForTagUi;
     private readonly TagHandler _tagHandler;
     private readonly IdDisplayHandler _uidDisplayHandler;
-    private readonly PairLedger _pairLedger;
-    private readonly PairFactory _pairFactory;
+    private readonly PairUiService _pairUiService;
     private readonly IpcCallerLifestream _lifestreamIpc;
 
     public DrawEntityFactory(
@@ -60,8 +60,7 @@ public class DrawEntityFactory
         SelectTagForSyncshellUi selectTagForSyncshellUi,
         RenameSyncshellTagUi renameSyncshellTagUi,
         SelectSyncshellForTagUi selectSyncshellForTagUi,
-        PairLedger pairLedger,
-        PairFactory pairFactory,
+        PairUiService pairUiService,
         IpcCallerLifestream lifestreamIpc,
         BlacklistService blacklistService)
     {
@@ -83,8 +82,7 @@ public class DrawEntityFactory
         _selectTagForSyncshellUi = selectTagForSyncshellUi;
         _renameSyncshellTagUi = renameSyncshellTagUi;
         _selectSyncshellForTagUi = selectSyncshellForTagUi;
-        _pairLedger = pairLedger;
-        _pairFactory = pairFactory;
+        _pairUiService = pairUiService;
         _lifestreamIpc = lifestreamIpc;
         _blacklistService = blacklistService;
     }
@@ -148,15 +146,7 @@ public class DrawEntityFactory
         PairUiEntry entry,
         GroupFullInfoDto? currentGroup = null)
     {
-        var pair = _pairFactory.Create(entry.DisplayEntry);
-        if (pair is null)
-        {
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                _logger.LogDebug("Skipping draw pair for {UserId}: legacy pair not found.", entry.DisplayEntry.Ident.UserId);
-            }
-            return null;
-        }
+        var pair = entry.DisplayEntry.Pair;
 
         return new DrawUserPair(
             id,
@@ -182,8 +172,15 @@ public class DrawEntityFactory
     {
         try
         {
-            return _pairLedger.GetAllEntries()
-                .Select(BuildUiEntry)
+            var snapshot = _pairUiService.GetSnapshot();
+            return snapshot.PairsByUid.Values
+                .Select(pair =>
+                {
+                    var groups = snapshot.PairsWithGroups.TryGetValue(pair, out var value)
+                        ? value
+                        : Array.Empty<GroupFullInfoDto>();
+                    return BuildUiEntry(pair, groups);
+                })
                 .ToList();
         }
         catch (Exception ex)
@@ -193,9 +190,11 @@ public class DrawEntityFactory
         }
     }
 
-    private PairUiEntry BuildUiEntry(PairDisplayEntry entry)
+    private PairUiEntry BuildUiEntry(Pair pair, IReadOnlyList<GroupFullInfoDto> groups)
     {
-        var handler = entry.Handler;
+        var handler = pair.Handler;
+        var entry = new PairDisplayEntry(pair, groups, handler);
+
         var alias = entry.User.AliasOrUID;
         if (string.IsNullOrWhiteSpace(alias))
         {

@@ -15,6 +15,7 @@ internal sealed class WorkerCompactorContext : ICompactorContext
     public bool UseCompactor => true;
     public string CacheFolder { get; }
     public bool IsWine { get; }
+    public IAssetMutationLeaseCoordinator? MutationLeaseCoordinator => null;
 }
 
 internal sealed class WorkerOptions

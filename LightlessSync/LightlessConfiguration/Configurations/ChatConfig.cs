@@ -19,6 +19,7 @@ public sealed class ChatConfig : ILightlessConfiguration
     public bool FadeWhenUnfocused { get; set; } = false;
     public float UnfocusedWindowOpacity { get; set; } = 0.6f;
     public bool IsWindowPinned { get; set; } = false;
+    public bool UseCompactUiChat { get; set; } = false;
     public bool AutoOpenChatOnPluginLoad { get; set; } = false;
     public float ChatFontScale { get; set; } = 1.0f;
     public bool HideInCombat { get; set; } = false;

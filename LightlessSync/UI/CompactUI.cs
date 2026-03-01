@@ -49,14 +49,15 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly BlacklistService _blacklistService;
     private readonly IpcManager _ipcManager;
     private readonly LightFinderService _broadcastService;
+    private readonly ChatConfigService _chatConfigService;
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
-    private readonly PairLedger _pairLedger;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TagHandler _tagHandler;
     private readonly UiSharedService _uiSharedService;
+    private readonly ZoneChatUi _zoneChatUi;
     
     #endregion
     
@@ -89,6 +90,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private bool _showModalForUserAddition;
     private float _footerPartHeight;
     private bool _hasFooterPartHeight;
+    private bool _showCompactChat;
     private bool _wasOpen;
     private float _windowContentWidth;
     
@@ -118,9 +120,19 @@ public class CompactUi : WindowMediatorSubscriberBase
         IpcManager ipcManager,
         LightFinderService broadcastService,
         CharacterAnalyzer characterAnalyzer,
-        PlayerPerformanceConfigService playerPerformanceConfig, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, PairLedger pairLedger, LightFinderScannerService lightFinderScannerService) : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
+        PlayerPerformanceConfigService playerPerformanceConfig,
+        PairRequestService pairRequestService,
+        DalamudUtilService dalamudUtilService,
+        NotificationService lightlessNotificationService,
+        LightFinderScannerService lightFinderScannerService,
+        ChatConfigService chatConfigService,
+        ZoneChatUi zoneChatUi,
+        TextureProcessingQueue textureProcessingQueue,
+        ModelProcessingQueue modelProcessingQueue)
+        : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
+        _chatConfigService = chatConfigService;
         _configService = configService;
         _apiController = apiController;
         _pairUiService = pairUiService;
@@ -136,10 +148,22 @@ public class CompactUi : WindowMediatorSubscriberBase
         _renamePairTagUi = renameTagUi;
         _ipcManager = ipcManager;
         _broadcastService = broadcastService;
-        _pairLedger = pairLedger;
         _dalamudUtilService = dalamudUtilService;
         _blacklistService = blacklistService;
-        _tabMenu = new TopTabMenu(Mediator, _apiController, _uiSharedService, pairRequestService, dalamudUtilService, lightlessNotificationService, broadcastService, lightFinderScannerService, blacklistService);
+        _zoneChatUi = zoneChatUi;
+        _tabMenu = new TopTabMenu(
+            Mediator,
+            _apiController,
+            _uiSharedService,
+            pairRequestService,
+            dalamudUtilService,
+            lightlessNotificationService,
+            broadcastService,
+            lightFinderScannerService,
+            blacklistService,
+            chatConfigService,
+            ToggleCompactChat,
+            IsCompactChatOpen);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
         WindowBuilder.For(this)
@@ -171,6 +195,17 @@ public class CompactUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
         Mediator.Subscribe<CutsceneEndMessage>(this, (_) => UiSharedService_GposeEnd());
+        Mediator.Subscribe<OpenCompactChatPanelMessage>(this, _ =>
+        {
+            if (!_chatConfigService.Current.UseCompactUiChat)
+            {
+                return;
+            }
+
+            IsOpen = true;
+            _showCompactChat = true;
+            _zoneChatUi.IsOpen = false;
+        });
         Mediator.Subscribe<DownloadStartedMessage>(this, msg =>
         {
             _currentDownloads[msg.DownloadId] = new Dictionary<string, FileDownloadStatus>(msg.DownloadStatus, StringComparer.Ordinal);
@@ -182,7 +217,14 @@ public class CompactUi : WindowMediatorSubscriberBase
         _characterAnalyzer = characterAnalyzer;
         _playerPerformanceConfig = playerPerformanceConfig;
         _lightlessMediator = mediator;
-        _optimizationSummaryCard = new OptimizationSummaryCard(_uiSharedService, _pairUiService, _playerPerformanceConfig, _fileTransferManager, _lightlessMediator);
+        _optimizationSummaryCard = new OptimizationSummaryCard(
+            _uiSharedService,
+            _pairUiService,
+            _playerPerformanceConfig,
+            _fileTransferManager,
+            _lightlessMediator,
+            textureProcessingQueue,
+            modelProcessingQueue);
     }
 
     #endregion
@@ -266,22 +308,39 @@ public class CompactUi : WindowMediatorSubscriberBase
 
         if (_apiController.ServerState is ServerState.Connected)
         {
+            if (!_chatConfigService.Current.UseCompactUiChat)
+            {
+                _showCompactChat = false;
+            }
+
             var pairSnapshot = _pairUiService.GetSnapshot();
 
             using (ImRaii.PushId("global-topmenu")) _tabMenu.Draw(pairSnapshot);
-            using (ImRaii.PushId("pairlist")) DrawPairs();
-            var footerTop = ImGui.GetCursorScreenPos().Y;
-            var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
-            selune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
-            float pairlistEnd = ImGui.GetCursorPosY();
-            bool drewFooter;
-            using (ImRaii.PushId("optimization-summary"))
+            if (_showCompactChat)
             {
-                var downloadSummary = GetDownloadSummary();
-                drewFooter = _optimizationSummaryCard.Draw(_currentDownloads.Count, downloadSummary);
+                using (ImRaii.PushId("compact-chat-panel")) DrawCompactChatPanel();
+                var chatBottom = ImGui.GetCursorScreenPos().Y;
+                var gradientBottom = MathF.Max(gradientTop, chatBottom - style.ItemSpacing.Y - gradientInset);
+                selune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
+                _footerPartHeight = 0f;
+                _hasFooterPartHeight = true;
             }
-            _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
-            _hasFooterPartHeight = true;
+            else
+            {
+                using (ImRaii.PushId("pairlist")) DrawPairs();
+                var footerTop = ImGui.GetCursorScreenPos().Y;
+                var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
+                selune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
+                float pairlistEnd = ImGui.GetCursorPosY();
+                bool drewFooter;
+                using (ImRaii.PushId("optimization-summary"))
+                {
+                    var downloadSummary = GetDownloadSummary();
+                    drewFooter = _optimizationSummaryCard.Draw(_currentDownloads.Count, downloadSummary);
+                }
+                _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
+                _hasFooterPartHeight = true;
+            }
             using (ImRaii.PushId("group-pair-popup")) _selectPairsForGroupUi.Draw(pairSnapshot.DirectPairs);
             using (ImRaii.PushId("group-syncshell-popup")) _selectSyncshellForTagUi.Draw(pairSnapshot.Groups);
             using (ImRaii.PushId("group-pair-edit")) _renamePairTagUi.Draw();
@@ -378,6 +437,34 @@ public class CompactUi : WindowMediatorSubscriberBase
         ImGui.EndChild();
     }
 
+    private void DrawCompactChatPanel()
+    {
+        float availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
+        if (ImGui.BeginChild("compact_chat_content", new Vector2(-1f, availableHeight), false))
+        {
+            _zoneChatUi.DrawEmbedded();
+        }
+
+        ImGui.EndChild();
+    }
+
+    private bool IsCompactChatOpen()
+        => _showCompactChat;
+
+    private void ToggleCompactChat()
+    {
+        if (!_chatConfigService.Current.UseCompactUiChat)
+        {
+            return;
+        }
+
+        _showCompactChat = !_showCompactChat;
+        if (_showCompactChat)
+        {
+            _zoneChatUi.IsOpen = false;
+        }
+    }
+
     private OptimizationSummaryCard.DownloadSummary GetDownloadSummary()
     {
         long totalBytes = 0;
@@ -428,7 +515,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         var analysisSummary = _characterAnalyzer.LatestSummary;
         if (_apiController.ServerState is not ServerState.Connected || !analysisSummary.HasData)
         {
-            _uiSharedService.DrawLightlessTooltip(() =>
+            UiSharedService.DrawLightlessTooltip(() =>
             {
                 if (showCopyHint) DrawCopyHintLine();
             });
@@ -438,7 +525,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         var obj = analysisSummary.Objects.Values.FirstOrDefault(s => s.HasEntries);
         if (!obj.HasEntries)
         {
-            _uiSharedService.DrawLightlessTooltip(() =>
+            UiSharedService.DrawLightlessTooltip(() =>
             {
                 if (showCopyHint) DrawCopyHintLine();
             });
@@ -465,7 +552,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         float scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessPurple");
 
-        _uiSharedService.DrawLightlessTooltip(() =>
+        UiSharedService.DrawLightlessTooltip(() =>
         {
             ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
             ImGui.TextUnformatted("Your own player load");
@@ -622,7 +709,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
                 if (_uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() =>
+                    UiSharedService.DrawLightlessTooltip(() =>
                     {
                         ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
 
@@ -803,7 +890,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
                 if (_uiSharedService.LightlessTooltipReady("self-footer-uid", uidFooterHovered, 0.15f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() =>
+                    UiSharedService.DrawLightlessTooltip(() =>
                     {
                         DrawCopyHintLine();
                     });
@@ -911,9 +998,8 @@ public class CompactUi : WindowMediatorSubscriberBase
                 ? allEntries
                 : allEntries.Where(e => PassesFilter(e, filter)).ToList();
 
-            var syncshells = _pairLedger.GetAllSyncshells();
-            var groupInfos = syncshells.Values
-                .Select(s => s.GroupFullInfo)
+            var pairSnapshot = _pairUiService.GetSnapshot();
+            var groupInfos = pairSnapshot.Groups
                 .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
@@ -940,8 +1026,8 @@ public class CompactUi : WindowMediatorSubscriberBase
                     continue;
                 }
 
-                var allGroupEntries = ResolveGroupEntries(entryLookup, syncshells, group, applyFilters: false);
-                var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, syncshells, group, applyFilters: true);
+                var allGroupEntries = ResolveGroupEntries(entryLookup, group, applyFilters: false);
+                var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, group, applyFilters: true);
                 // Always create the folder so empty syncshells remain visible in the UI.
                 var drawGroupFolder = _drawEntityFactory.CreateGroupFolder(group.Group.GID, group, filteredGroupEntries, allGroupEntries);
                 groupFolders.Add(new GroupFolder(group, drawGroupFolder));
@@ -976,8 +1062,8 @@ public class CompactUi : WindowMediatorSubscriberBase
                         continue;
                     }
 
-                    var allGroupEntries = ResolveGroupEntries(entryLookup, syncshells, group, applyFilters: false);
-                    var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, syncshells, group, applyFilters: true);
+                    var allGroupEntries = ResolveGroupEntries(entryLookup, group, applyFilters: false);
+                    var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, group, applyFilters: true);
                     // Keep tagged syncshells rendered regardless of whether membership info has loaded.
                     var taggedGroupFolder = _drawEntityFactory.CreateGroupFolder($"tag_{group.Group.GID}", group, filteredGroupEntries, allGroupEntries);
                     syncshellFolderTags.Add(new GroupFolder(group, taggedGroupFolder));
@@ -1155,19 +1241,11 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private ImmutableList<PairUiEntry> ResolveGroupEntries(
         IReadOnlyDictionary<string, PairUiEntry> entryLookup,
-        IReadOnlyDictionary<string, Syncshell> syncshells,
         GroupFullInfoDto group,
         bool applyFilters)
     {
-        if (!syncshells.TryGetValue(group.Group.GID, out var shell))
-        {
-            return ImmutableList<PairUiEntry>.Empty;
-        }
-
-        var entries = shell.Users.Keys
-            .Select(id => entryLookup.TryGetValue(id, out var entry) ? entry : null)
-            .Where(entry => entry is not null)
-            .Cast<PairUiEntry>();
+        var entries = entryLookup.Values
+            .Where(entry => entry.DisplayEntry.Groups.Any(g => string.Equals(g.Group.GID, group.Group.GID, StringComparison.Ordinal)));
 
         if (applyFilters && _configService.Current.ShowOfflineUsersSeparately)
         {

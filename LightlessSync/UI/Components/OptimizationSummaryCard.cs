@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -22,6 +23,8 @@ public sealed class OptimizationSummaryCard
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly FileUploadManager _fileTransferManager;
     private readonly LightlessMediator _lightlessMediator;
+    private readonly TextureProcessingQueue _textureProcessingQueue;
+    private readonly ModelProcessingQueue _modelProcessingQueue;
     private readonly OptimizationSettingsPanel _optimizationSettingsPanel;
     private readonly SeluneBrush _optimizationBrush = new();
     private const string OptimizationPopupId = "Optimization Settings##LightlessOptimization";
@@ -34,13 +37,17 @@ public sealed class OptimizationSummaryCard
         PairUiService pairUiService,
         PlayerPerformanceConfigService playerPerformanceConfig,
         FileUploadManager fileTransferManager,
-        LightlessMediator lightlessMediator)
+        LightlessMediator lightlessMediator,
+        TextureProcessingQueue textureProcessingQueue,
+        ModelProcessingQueue modelProcessingQueue)
     {
         _uiSharedService = uiSharedService;
         _pairUiService = pairUiService;
         _playerPerformanceConfig = playerPerformanceConfig;
         _fileTransferManager = fileTransferManager;
         _lightlessMediator = lightlessMediator;
+        _textureProcessingQueue = textureProcessingQueue;
+        _modelProcessingQueue = modelProcessingQueue;
         _optimizationSettingsPanel = new OptimizationSettingsPanel(uiSharedService, playerPerformanceConfig, pairUiService);
     }
 
@@ -49,6 +56,7 @@ public sealed class OptimizationSummaryCard
 
     public bool Draw(int activeDownloads, DownloadSummary downloadSummary)
     {
+        _ = activeDownloads;
         var totals = GetPerformanceTotals();
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessPurple");
@@ -59,10 +67,10 @@ public sealed class OptimizationSummaryCard
         var cellPadding = new Vector2(6f * scale, 2f * scale);
         var lineHeight = ImGui.GetFrameHeight();
         var lineSpacing = summaryItemSpacing.Y;
-        var statsContentHeight = (lineHeight * 2f) + lineSpacing;
-        var summaryHeight = MathF.Max(56f * scale, statsContentHeight + (summaryPadding.Y * 2f) + (cellPadding.Y * 2f));
+        var secondLineRowDownShift = 1.5f * scale;
+        var coreStatsContentHeight = (lineHeight * 2f) + lineSpacing;
+        var transferContentHeight = (lineHeight * 2f) + lineSpacing;
         var uploadSummary = GetUploadSummary();
-        var activeUploads = uploadSummary.ActiveUploads;
         var uploadValue = BuildUploadValue(uploadSummary);
         var downloadValue = BuildDownloadValue(downloadSummary);
         var uploadTooltip = BuildUploadTooltip(uploadSummary);
@@ -91,6 +99,17 @@ public sealed class OptimizationSummaryCard
             ? FormatTriangleCount(totals.DisplayTriangleCount)
             : "n/a";
         var triangleTooltip = BuildTriangleTooltipData(totals, UIColors.Get("LightlessPurple"));
+        var textureQueueMetrics = _textureProcessingQueue.GetMetrics();
+        var modelQueueMetrics = _modelProcessingQueue.GetMetrics();
+        var textureQueueIcon = FontAwesomeIcon.LayerGroup;
+        var modelQueueIcon = FontAwesomeIcon.Cube;
+        var queueContentHeight = (lineHeight * 2f) + lineSpacing;
+        var statsContentHeight = MathF.Max(coreStatsContentHeight, MathF.Max(transferContentHeight, queueContentHeight));
+        var summaryHeight = MathF.Max(56f * scale, statsContentHeight + (summaryPadding.Y * 2f) + (cellPadding.Y * 2f));
+        var textureQueueValue = FormatQueueInlineStatus(textureQueueMetrics);
+        var modelQueueValue = FormatQueueInlineStatus(modelQueueMetrics);
+        var textureQueueTooltip = BuildQueueTooltipData("Texture Queue", UIColors.Get("LightlessBlue"), textureQueueMetrics);
+        var modelQueueTooltip = BuildQueueTooltipData("Model Queue", UIColors.Get("LightlessPurple"), modelQueueMetrics);
 
         var windowPos = ImGui.GetWindowPos();
         var windowSize = ImGui.GetWindowSize();
@@ -127,7 +146,8 @@ public sealed class OptimizationSummaryCard
                         ImGui.TableNextRow();
                         ImGui.TableNextColumn();
                         var availableHeight = summaryHeight - (summaryPadding.Y * 2f) - (cellPadding.Y * 2f);
-                        var verticalPad = MathF.Max(0f, (availableHeight - statsContentHeight) * 0.5f);
+                        var coreVerticalPad = MathF.Max(0f, (availableHeight - coreStatsContentHeight) * 0.5f);
+                        var transferVerticalPad = MathF.Max(0f, (availableHeight - transferContentHeight) * 0.5f);
                         var separatorTop = ImGui.GetWindowPos().Y + summaryPadding.Y;
                         var separatorBottom = ImGui.GetWindowPos().Y + summaryHeight - summaryPadding.Y;
                         var uploadTextWidth = string.IsNullOrEmpty(uploadLabel) ? 0f : ImGui.CalcTextSize(uploadLabel).X;
@@ -137,28 +157,66 @@ public sealed class OptimizationSummaryCard
                         var transferIconWidth = GetIconWidth(FontAwesomeIcon.ArrowUp);
                         var transferRightPadding = summaryItemSpacing.X * 0.25f;
                         var transferWidth = transferTextWidth + transferTextSpacing + transferIconWidth + transferRightPadding;
-                        if (ImGui.BeginTable("optimizationSummaryStats", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoSavedSettings))
+                        var queueTextWidth = MathF.Max(
+                            string.IsNullOrEmpty(textureQueueValue) ? 0f : ImGui.CalcTextSize(textureQueueValue).X,
+                            string.IsNullOrEmpty(modelQueueValue) ? 0f : ImGui.CalcTextSize(modelQueueValue).X);
+                        var queueIconWidth = MathF.Max(GetIconWidth(textureQueueIcon), GetIconWidth(modelQueueIcon));
+                        var queueHasInlineText = !string.IsNullOrEmpty(textureQueueValue) || !string.IsNullOrEmpty(modelQueueValue);
+                        var queueTextSpacing = queueHasInlineText ? 6f * scale : 0f;
+                        var queueRightPadding = summaryItemSpacing.X * 0.25f;
+                        var queueWidth = queueTextWidth + queueIconWidth + queueTextSpacing + queueRightPadding;
+                        if (ImGui.BeginTable("optimizationSummaryStats", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoSavedSettings))
                         {
                             ImGui.TableSetupColumn("CoreStats", ImGuiTableColumnFlags.WidthStretch, 1f);
+                            ImGui.TableSetupColumn("Queues", ImGuiTableColumnFlags.WidthFixed, queueWidth);
                             ImGui.TableSetupColumn("Transfers", ImGuiTableColumnFlags.WidthFixed, transferWidth);
                             ImGui.TableNextRow();
 
                             ImGui.TableNextColumn();
                             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
                             {
-                                if (verticalPad > 0f)
+                                if (coreVerticalPad > 0f)
                                 {
-                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                    ImGui.Dummy(new Vector2(0f, coreVerticalPad));
                                 }
-                                DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM usage", vramValue, vramTooltip, scale);
+                                DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM", vramValue, vramTooltip, scale);
                                 if (lineSpacing > 0f)
                                 {
                                     ImGui.Dummy(new Vector2(0f, lineSpacing));
                                 }
                                 DrawOptimizationStatLine(FontAwesomeIcon.ProjectDiagram, UIColors.Get("LightlessPurple"), "Triangles", triangleValue, triangleTooltip, scale);
-                                if (verticalPad > 0f)
+                                if (coreVerticalPad > 0f)
                                 {
-                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                    ImGui.Dummy(new Vector2(0f, coreVerticalPad));
+                                }
+                            }
+
+                            ImGui.TableNextColumn();
+                            var queueVerticalPad = MathF.Max(0f, (availableHeight - queueContentHeight) * 0.5f);
+                            var queueSeparatorX = ImGui.GetCursorScreenPos().X - (summaryItemSpacing.X * 0.5f);
+                            ImGui.GetWindowDrawList().AddLine(
+                                new Vector2(queueSeparatorX, separatorTop),
+                                new Vector2(queueSeparatorX, separatorBottom),
+                                ImGui.ColorConvertFloat4ToU32(accentBorder),
+                                MathF.Max(1f, 1f * scale));
+
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
+                            {
+                                var queueLineWidth = queueTextWidth + queueTextSpacing + queueIconWidth;
+                                var queueHorizontalPad = MathF.Max(0f, (ImGui.GetContentRegionAvail().X - queueLineWidth) * 0.5f);
+                                if (queueVerticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, queueVerticalPad));
+                                }
+                                DrawOptimizationQueueLine(textureQueueIcon, UIColors.Get("LightlessBlue"), textureQueueTooltip, textureQueueValue, queueTextWidth, queueTextSpacing, queueHorizontalPad);
+                                if (lineSpacing > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, lineSpacing));
+                                }
+                                DrawOptimizationQueueLine(modelQueueIcon, UIColors.Get("LightlessPurple"), modelQueueTooltip, modelQueueValue, queueTextWidth, queueTextSpacing, queueHorizontalPad, secondLineRowDownShift);
+                                if (queueVerticalPad > 0f)
+                                {
+                                    ImGui.Dummy(new Vector2(0f, queueVerticalPad));
                                 }
                             }
 
@@ -172,19 +230,19 @@ public sealed class OptimizationSummaryCard
 
                             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(summaryItemSpacing.X, 0f)))
                             {
-                                if (verticalPad > 0f)
+                                if (transferVerticalPad > 0f)
                                 {
-                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                    ImGui.Dummy(new Vector2(0f, transferVerticalPad));
                                 }
                                 DrawOptimizationTransferLine(FontAwesomeIcon.ArrowUp, UIColors.Get("LightlessGreen"), uploadTooltip, uploadValue, transferTextWidth, transferTextSpacing, scale);
                                 if (lineSpacing > 0f)
                                 {
                                     ImGui.Dummy(new Vector2(0f, lineSpacing));
                                 }
-                                DrawOptimizationTransferLine(FontAwesomeIcon.ArrowDown, UIColors.Get("LightlessYellow"), downloadTooltip, downloadValue, transferTextWidth, transferTextSpacing, scale);
-                                if (verticalPad > 0f)
+                                DrawOptimizationTransferLine(FontAwesomeIcon.ArrowDown, UIColors.Get("LightlessYellow"), downloadTooltip, downloadValue, transferTextWidth, transferTextSpacing, scale, secondLineRowDownShift);
+                                if (transferVerticalPad > 0f)
                                 {
-                                    ImGui.Dummy(new Vector2(0f, verticalPad));
+                                    ImGui.Dummy(new Vector2(0f, transferVerticalPad));
                                 }
                             }
 
@@ -217,8 +275,6 @@ public sealed class OptimizationSummaryCard
                                 FontAwesomeIcon.Images,
                                 textureButtonSize,
                                 "Texture Optimization",
-                                activeUploads,
-                                activeDownloads,
                                 () => OpenOptimizationPopup(OptimizationPanelSection.Texture),
                                 alignedX,
                                 statusIconSpacing,
@@ -234,8 +290,6 @@ public sealed class OptimizationSummaryCard
                                 FontAwesomeIcon.ProjectDiagram,
                                 modelButtonSize,
                                 "Model Optimization",
-                                activeUploads,
-                                activeDownloads,
                                 () => OpenOptimizationPopup(OptimizationPanelSection.Model),
                                 alignedX,
                                 statusIconSpacing,
@@ -367,9 +421,27 @@ public sealed class OptimizationSummaryCard
         ImGui.AlignTextToFramePadding();
         _uiSharedService.IconText(icon, iconColor);
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
-        ImGui.SameLine(0f, 6f * scale);
-        ImGui.TextUnformatted($"{label}: {value}");
-        hovered |= ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        string lineText;
+        if (string.IsNullOrEmpty(label))
+        {
+            lineText = value;
+        }
+        else if (string.IsNullOrEmpty(value))
+        {
+            lineText = label;
+        }
+        else
+        {
+            lineText = $"{label} {value}";
+        }
+
+        if (!string.IsNullOrEmpty(lineText))
+        {
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.TextUnformatted(lineText);
+            hovered |= ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        }
+
         if (hovered && tooltip.HasValue)
         {
             DrawOptimizationStatTooltip(tooltip.Value);
@@ -484,6 +556,35 @@ public sealed class OptimizationSummaryCard
         return triangleCount.ToString(CultureInfo.InvariantCulture);
     }
 
+    private static bool IsQueueBusy(AssetProcessingQueueMetrics metrics)
+        => metrics.PendingCount > 0 || metrics.ActiveCount > 0;
+
+    private static string FormatQueueInlineStatus(AssetProcessingQueueMetrics metrics)
+    {
+        if (!IsQueueBusy(metrics))
+        {
+            return string.Empty;
+        }
+
+        return FormattableString.Invariant($"{metrics.ActiveCount:N0}/{metrics.PendingCount:N0}");
+    }
+
+    private static OptimizationStatTooltip BuildQueueTooltipData(string title, Vector4 titleColor, AssetProcessingQueueMetrics metrics)
+    {
+        var lines = new List<OptimizationTooltipLine>
+        {
+            new OptimizationTooltipLine("Pending", metrics.PendingCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessYellow")),
+            new OptimizationTooltipLine("Running", metrics.ActiveCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessGreen")),
+            new OptimizationTooltipLine("Workers", metrics.WorkerCount.ToString(CultureInfo.InvariantCulture), UIColors.Get("LightlessBlue")),
+        };
+
+        return new OptimizationStatTooltip(
+            title,
+            "Current optimization queue state.",
+            titleColor,
+            lines);
+    }
+
     private enum OptimizationStatus
     {
         Off,
@@ -543,6 +644,7 @@ public sealed class OptimizationSummaryCard
             new OptimizationTooltipLine("Max dimension", config.TextureDownscaleMaxDimension.ToString(CultureInfo.InvariantCulture)),
             new OptimizationTooltipLine("Only downscale uncompressed", FormatOnOff(config.OnlyDownscaleUncompressedTextures), GetOnOffColor(config.OnlyDownscaleUncompressedTextures)),
             new OptimizationTooltipLine("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), GetOnOffColor(config.EnableUncompressedTextureCompression)),
+            new OptimizationTooltipLine("Use GPU texture processing", FormatOnOff(config.EnableGpuTextureCompression), GetOnOffColor(config.EnableGpuTextureCompression)),
             new OptimizationTooltipLine("Skip auto-compress mipmaps", FormatOnOff(config.SkipUncompressedTextureCompressionMipMaps), GetOnOffColor(config.SkipUncompressedTextureCompressionMipMaps)),
             new OptimizationTooltipLine("Keep original textures", FormatOnOff(config.KeepOriginalTextureFiles), GetOnOffColor(config.KeepOriginalTextureFiles)),
             new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipTextureDownscaleForPreferredPairs), GetOnOffColor(config.SkipTextureDownscaleForPreferredPairs)),
@@ -581,6 +683,7 @@ public sealed class OptimizationSummaryCard
         var targetColor = targets.Count > 0 ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed");
         var threshold = config.ModelDecimationTriangleThreshold.ToString("N0", CultureInfo.InvariantCulture);
         var targetRatio = FormatPercent(config.ModelDecimationTargetRatio);
+        var gpuModelProcessing = config.EnableGpuModelProcessing;
 
         return
         [
@@ -589,6 +692,7 @@ public sealed class OptimizationSummaryCard
             new OptimizationTooltipLine("Target ratio", targetRatio),
             new OptimizationTooltipLine("Normalize tangents", FormatOnOff(config.ModelDecimationNormalizeTangents), GetOnOffColor(config.ModelDecimationNormalizeTangents)),
             new OptimizationTooltipLine("Avoid body intersection", FormatOnOff(config.ModelDecimationAvoidBodyIntersection), GetOnOffColor(config.ModelDecimationAvoidBodyIntersection)),
+            new OptimizationTooltipLine("GPU model processing", FormatOnOff(gpuModelProcessing), GetOnOffColor(gpuModelProcessing)),
             new OptimizationTooltipLine("Keep original models", FormatOnOff(config.KeepOriginalModelFiles), GetOnOffColor(config.KeepOriginalModelFiles)),
             new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipModelDecimationForPreferredPairs), GetOnOffColor(config.SkipModelDecimationForPreferredPairs)),
             new OptimizationTooltipLine("Targets", targetLabel, targetColor),
@@ -705,13 +809,15 @@ public sealed class OptimizationSummaryCard
         string value,
         float reservedTextWidth,
         float textSpacing,
-        float scale)
+        float scale,
+        float rowYOffset = 0f)
     {
         ImGui.AlignTextToFramePadding();
         float startX = ImGui.GetCursorPosX();
-        float startY = ImGui.GetCursorPosY();
+        float startY = ImGui.GetCursorPosY() + rowYOffset;
         bool hovered = false;
         Vector2 afterTextPos;
+        ImGui.SetCursorPos(new Vector2(startX, startY));
         if (!string.IsNullOrEmpty(value))
         {
             ImGui.TextUnformatted(value);
@@ -731,6 +837,44 @@ public sealed class OptimizationSummaryCard
         if (hovered)
         {
             DrawTransferTooltip(tooltip);
+        }
+    }
+
+    private void DrawOptimizationQueueLine(
+        FontAwesomeIcon icon,
+        Vector4 iconColor,
+        OptimizationStatTooltip? tooltip,
+        string value,
+        float reservedTextWidth,
+        float textSpacing,
+        float horizontalPad,
+        float rowYOffset = 0f)
+    {
+        ImGui.AlignTextToFramePadding();
+        float startX = ImGui.GetCursorPosX() + horizontalPad;
+        float startY = ImGui.GetCursorPosY() + rowYOffset;
+        bool hovered = false;
+        Vector2 afterTextPos;
+        ImGui.SetCursorPos(new Vector2(startX, startY));
+        if (!string.IsNullOrEmpty(value))
+        {
+            ImGui.TextUnformatted(value);
+            hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+            afterTextPos = ImGui.GetCursorPos();
+        }
+        else
+        {
+            ImGui.Dummy(new Vector2(reservedTextWidth, ImGui.GetTextLineHeight()));
+            afterTextPos = ImGui.GetCursorPos();
+        }
+
+        ImGui.SetCursorPos(new Vector2(startX + reservedTextWidth + textSpacing, startY));
+        _uiSharedService.IconText(icon, iconColor);
+        hovered |= ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        ImGui.SetCursorPos(afterTextPos);
+        if (hovered && tooltip.HasValue)
+        {
+            DrawOptimizationStatTooltip(tooltip.Value);
         }
     }
 
@@ -786,20 +930,13 @@ public sealed class OptimizationSummaryCard
         ImGui.EndTooltip();
     }
 
-    private static void DrawOptimizationButtonTooltip(string title, int activeUploads, int activeDownloads)
+    private static void DrawOptimizationButtonTooltip(string title)
     {
         ImGui.BeginTooltip();
         ImGui.PushTextWrapPos(ImGui.GetFontSize() * 32f);
 
         ImGui.TextColored(UIColors.Get("LightlessPurple"), title);
         ImGui.TextColored(UIColors.Get("LightlessGrey"), "Open optimization settings.");
-
-        if (activeUploads > 0 || activeDownloads > 0)
-        {
-            ImGui.Separator();
-            ImGui.TextUnformatted($"Active uploads: {activeUploads}");
-            ImGui.TextUnformatted($"Active downloads: {activeDownloads}");
-        }
 
         ImGui.PopTextWrapPos();
         ImGui.EndTooltip();
@@ -844,8 +981,6 @@ public sealed class OptimizationSummaryCard
         FontAwesomeIcon buttonIcon,
         Vector2 buttonSize,
         string tooltipTitle,
-        int activeUploads,
-        int activeDownloads,
         Action openPopup,
         float alignedX,
         float iconSpacing,
@@ -876,7 +1011,7 @@ public sealed class OptimizationSummaryCard
 
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {
-            DrawOptimizationButtonTooltip(tooltipTitle, activeUploads, activeDownloads);
+            DrawOptimizationButtonTooltip(tooltipTitle);
         }
     }
 

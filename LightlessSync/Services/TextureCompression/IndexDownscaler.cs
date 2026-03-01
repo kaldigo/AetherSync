@@ -2,10 +2,10 @@ using System.Numerics;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 
-/* 
- * Index upscaler code (converted/reversed for downscaling purposes) provided by Ny
- * thank you!!
-*/
+// 
+// Index upscaler code (converted/reversed for downscaling purposes) provided by Ny
+// thank you!!
+//
 
 namespace LightlessSync.Services.TextureCompression;
 

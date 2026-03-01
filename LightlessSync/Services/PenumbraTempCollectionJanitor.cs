@@ -1,6 +1,6 @@
-﻿using System.Linq;
-using LightlessSync.Interop.Ipc;
+﻿using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -34,12 +34,13 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         if (id == Guid.Empty) return;
         var changed = false;
         var config = _config.Current;
+        var entries = EnsureEntriesList(config, ref changed);
 
         var now = DateTime.UtcNow;
-        var existing = config.OrphanableTempCollectionEntries.FirstOrDefault(entry => entry.Id == id);
+        var existing = entries.FirstOrDefault(entry => entry.Id == id);
         if (existing is null)
         {
-            config.OrphanableTempCollectionEntries.Add(new OrphanableTempCollectionEntry
+            entries.Add(new OrphanableTempCollectionEntry
             {
                 Id = id,
                 RegisteredAtUtc = now
@@ -61,8 +62,10 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     public void Unregister(Guid id)
     {
         if (id == Guid.Empty) return;
+        var changed = false;
         var config = _config.Current;
-        var changed = RemoveEntry(config.OrphanableTempCollectionEntries, id) > 0;
+        var entries = EnsureEntriesList(config, ref changed);
+        changed |= RemoveEntry(entries, id) > 0;
         if (changed)
         {
             _config.Save();
@@ -96,12 +99,19 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     private async Task CleanupOrphansOnBootAsync(CancellationToken token)
     {
         var config = _config.Current;
-        var entries = config.OrphanableTempCollectionEntries;
+        var changed = false;
+        var entries = EnsureEntriesList(config, ref changed);
         if (entries.Count == 0)
+        {
+            if (changed)
+            {
+                _config.Save();
+            }
             return;
+        }
 
         var now = DateTime.UtcNow;
-        var changed = EnsureEntryTimes(entries, now);
+        changed |= EnsureEntryTimes(entries, now);
         var cutoff = now - OrphanCleanupDelay;
         var expired = entries
             .Where(entry => entry.Id != Guid.Empty && entry.RegisteredAtUtc != DateTime.MinValue && entry.RegisteredAtUtc <= cutoff)
@@ -184,7 +194,15 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         var removed = 0;
         for (var i = entries.Count - 1; i >= 0; i--)
         {
-            if (entries[i].Id != id)
+            var entry = entries[i];
+            if (entry is null)
+            {
+                entries.RemoveAt(i);
+                removed++;
+                continue;
+            }
+
+            if (entry.Id != id)
             {
                 continue;
             }
@@ -199,8 +217,16 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     private static bool EnsureEntryTimes(List<OrphanableTempCollectionEntry> entries, DateTime now)
     {
         var changed = false;
-        foreach (var entry in entries)
+        for (var i = entries.Count - 1; i >= 0; i--)
         {
+            var entry = entries[i];
+            if (entry is null)
+            {
+                entries.RemoveAt(i);
+                changed = true;
+                continue;
+            }
+
             if (entry.Id == Guid.Empty || entry.RegisteredAtUtc != DateTime.MinValue)
             {
                 continue;
@@ -211,5 +237,29 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
 
         return changed;
+    }
+
+    private static List<OrphanableTempCollectionEntry> EnsureEntriesList(TempCollectionConfig config, ref bool changed)
+    {
+        var entries = config.OrphanableTempCollectionEntries;
+        if (entries is null)
+        {
+            entries = [];
+            config.OrphanableTempCollectionEntries = entries;
+            changed = true;
+            return entries;
+        }
+
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            var entry = entries[i];
+            if (entry is null || entry.Id == Guid.Empty)
+            {
+                entries.RemoveAt(i);
+                changed = true;
+            }
+        }
+
+        return entries;
     }
 }

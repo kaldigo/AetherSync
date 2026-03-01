@@ -21,6 +21,7 @@ public class FileDownloadManagerFactory
     private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
+    private readonly AssetReadinessService _assetReadinessService;
     private readonly BlacklistService _blacklistService;
     private readonly ShardHealthTracker _shardHealthTracker;
 
@@ -35,6 +36,7 @@ public class FileDownloadManagerFactory
         ModelDecimationService modelDecimationService,
         TextureMetadataHelper textureMetadataHelper,
         FileDownloadDeduplicator downloadDeduplicator,
+        AssetReadinessService assetReadinessService,
         BlacklistService blacklistService,
         ShardHealthTracker shardHealthTracker)
     {
@@ -48,6 +50,7 @@ public class FileDownloadManagerFactory
         _modelDecimationService = modelDecimationService;
         _textureMetadataHelper = textureMetadataHelper;
         _downloadDeduplicator = downloadDeduplicator;
+        _assetReadinessService = assetReadinessService;
         _blacklistService = blacklistService;
         _shardHealthTracker = shardHealthTracker;
     }
@@ -66,6 +69,7 @@ public class FileDownloadManagerFactory
             _textureMetadataHelper,
             _shardHealthTracker,
             _downloadDeduplicator,
+            _assetReadinessService,
             _blacklistService
             );
     }

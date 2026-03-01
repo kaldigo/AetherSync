@@ -4,7 +4,6 @@ using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
@@ -29,7 +28,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly PairRequestService _pairRequestService;
     private readonly HashSet<string> _shownPairRequestNotifications = [];
     private readonly PairUiService _pairUiService;
-    private readonly PairFactory _pairFactory;
 
     public NotificationService(
         ILogger<NotificationService> logger,
@@ -40,7 +38,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         LightlessMediator mediator,
         PairRequestService pairRequestService,
         PairUiService pairUiService,
-        PairFactory pairFactory,
         BlacklistService blacklistService) : base(logger, mediator)
     {
         _logger = logger;
@@ -50,7 +47,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         _chatGui = chatGui;
         _pairRequestService = pairRequestService;
         _pairUiService = pairUiService;
-        _pairFactory = pairFactory;
         _blacklistService = blacklistService;
     }
 
@@ -431,13 +427,9 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private Pair? ResolvePair(UserData userData)
     {
         var snapshot = _pairUiService.GetSnapshot();
-        if (snapshot.PairsByUid.TryGetValue(userData.UID, out var pair))
-        {
-            return pair;
-        }
-
-        var ident = new PairUniqueIdentifier(userData.UID);
-        return _pairFactory.Create(ident);
+        return snapshot.PairsByUid.TryGetValue(userData.UID, out var pair)
+            ? pair
+            : null;
     }
 
     private void HandleNotificationMessage(NotificationMessage msg)
@@ -735,14 +727,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 {
                     try
                     {
-                        var pair = ResolvePair(userData);
-                        if (pair == null)
-                        {
-                            _logger.LogWarning("Cannot cycle pause {uid} because pair is missing", userData.UID);
-                            throw new InvalidOperationException("Pair not available");
-                        }
-
-                        Mediator.Publish(new CyclePauseMessage(pair));
+                        Mediator.Publish(new CyclePauseMessage(userData));
                         DismissNotification(notification);
                         
                         var displayName = GetUserDisplayName(userData, playerName);

@@ -1,3 +1,4 @@
+using Blake3;
 using K4os.Compression.LZ4.Legacy;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
@@ -5,16 +6,21 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using Lz4Codec = K4os.Compression.LZ4.LZ4Codec;
 
 namespace LightlessSync.FileCache;
 
 public sealed class FileCacheManager : IHostedService
 {
+    public readonly record struct ClearLocalCacheResult(int RemovedEntries, int DeletedFiles, int DeletedDirectories);
+
     public const string CachePrefix = "{cache}";
     public const string CsvSplit = "|";
     public const string PenumbraPrefix = "{penumbra}";
@@ -28,25 +34,39 @@ public sealed class FileCacheManager : IHostedService
     private readonly ConcurrentDictionary<string, FileCacheEntity> _fileCachesByPrefixedPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _getCachesByPathsSemaphore = new(1, 1);
     private readonly SemaphoreSlim _evictSemaphore = new(1, 1);
-    private readonly Lock _fileWriteLock = new();
+    private readonly object _fileWriteLock = new();
+    private readonly object _mutationSync = new();
     private readonly IpcManager _ipcManager;
+    private readonly FileCacheMutationService _mutationPersistenceService;
     private readonly ILogger<FileCacheManager> _logger;
-    private bool _csvHeaderEnsured;
-    
-    private readonly ConcurrentQueue<string> _pendingCsvEntries = new();
-    private readonly Timer _flushTimer;
-    private const int FlushIntervalMs = 2000;
-    private volatile bool _flushInProgress;
+    private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
+    private readonly Timer _checkpointTimer;
+    private long _mutationCountSinceCheckpoint;
+    private long _mutationVersion;
+    private DateTime _lastCheckpointUtc = DateTime.UtcNow;
+    private DateTime _lastCheckpointAttemptUtc = DateTime.MinValue;
+    private volatile bool _checkpointDirty;
+
+    private const int CheckpointIntervalMs = 5000;
+    private const int CheckpointMutationThreshold = 128;
+    private static readonly TimeSpan CheckpointAttemptInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CheckpointStaleness = TimeSpan.FromSeconds(30);
     
     public string CacheFolder => _configService.Current.CacheFolder;
 
     private const string _compressedCacheExtension = ".llz4";
+    private const int WrappedLz4HeaderSize = 8;
+    private const int ValidationReadBufferSize = 81920;
+    private const int MaxValidationDecompressionParallelism = 2;
+
     private static bool IsCompressedCacheEntry(FileCacheEntity entity)
         => entity.ResolvedFilepath?.EndsWith(_compressedCacheExtension, StringComparison.OrdinalIgnoreCase) ?? false;
 
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _compressLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SizeInfo> _sizeCache =
         new(StringComparer.OrdinalIgnoreCase);
+
+    public event Action<string>? HashRemoved;
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct SizeInfo(long Original, long Compressed);
@@ -55,71 +75,32 @@ public sealed class FileCacheManager : IHostedService
         public enum Reason { Missing, HashMismatch, Error }
     }
 
-    public FileCacheManager(ILogger<FileCacheManager> logger, IpcManager ipcManager, LightlessConfigService configService, LightlessMediator lightlessMediator)
+    public FileCacheManager(
+        ILogger<FileCacheManager> logger,
+        IpcManager ipcManager,
+        LightlessConfigService configService,
+        LightlessMediator lightlessMediator,
+        FileCacheMutationService mutationPersistenceService)
     {
         _logger = logger;
         _ipcManager = ipcManager;
         _configService = configService;
         _lightlessMediator = lightlessMediator;
+        _mutationPersistenceService = mutationPersistenceService;
         _csvPath = Path.Combine(configService.ConfigurationDirectory, "FileCache.csv");
-        _flushTimer = new Timer(FlushTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
+        _checkpointTimer = new Timer(CheckpointTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
     }
-    
-    private void FlushTimerCallback(object? state)
+
+    private void CheckpointTimerCallback(object? state)
     {
-        try
-        {
-            FlushPendingCsvEntries();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error during periodic CSV flush");
-        }
+        _ = TryCheckpointAsync(CancellationToken.None, force: false);
     }
-    
-    private void FlushPendingCsvEntries()
+
+    private void MarkMutationPersisted()
     {
-        if (_pendingCsvEntries.IsEmpty || _flushInProgress)
-            return;
-            
-        _flushInProgress = true;
-        try
-        {
-            var entries = new List<string>();
-            while (_pendingCsvEntries.TryDequeue(out var entry))
-            {
-                entries.Add(entry);
-            }
-            
-            if (entries.Count == 0)
-                return;
-                
-            lock (_fileWriteLock)
-            {
-                if (!File.Exists(_csvPath))
-                {
-                    entries.Insert(0, BuildVersionHeader());
-                    File.WriteAllLines(_csvPath, entries);
-                    _csvHeaderEnsured = true;
-                }
-                else
-                {
-                    EnsureCsvHeaderLockedCached();
-                    File.AppendAllLines(_csvPath, entries);
-                }
-            }
-            
-            _logger.LogDebug("Flushed {count} CSV entries to disk", entries.Count);
-        }
-        finally
-        {
-            _flushInProgress = false;
-        }
-    }
-    
-    private void QueueCsvEntry(string csvEntry)
-    {
-        _pendingCsvEntries.Enqueue(csvEntry);
+        Interlocked.Increment(ref _mutationVersion);
+        Interlocked.Increment(ref _mutationCountSinceCheckpoint);
+        _checkpointDirty = true;
     }
 
     private string CsvBakPath => _csvPath + ".bak";
@@ -413,7 +394,6 @@ public sealed class FileCacheManager : IHostedService
     {
         FileInfo fi = new(path);
         if (!fi.Exists) return null;
-        _logger.LogTrace("Creating cache entry for {path}", path);
         var cacheFolder = _configService.Current.CacheFolder;
         if (string.IsNullOrEmpty(cacheFolder)) return null;
 
@@ -428,6 +408,18 @@ public sealed class FileCacheManager : IHostedService
             {
                 var contentAlgo = Crypto.DetectAlgo(sourceHash);
                 var contentHash = NormalizeHash(Crypto.ComputeFileHash(fi.FullName, contentAlgo));
+                return CreateFileCacheEntity(fi, prefixedPath, sourceHash, contentHash);
+            }
+
+            if (fi.Extension.Equals(".bin", StringComparison.OrdinalIgnoreCase))
+            {
+                var contentAlgo = Crypto.DetectAlgo(sourceHash);
+                var contentHash = NormalizeHash(Crypto.ComputeFileHash(fi.FullName, contentAlgo));
+                if (!string.Equals(contentHash, sourceHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+
                 return CreateFileCacheEntity(fi, prefixedPath, sourceHash, contentHash);
             }
 
@@ -466,7 +458,6 @@ public sealed class FileCacheManager : IHostedService
 
         FileInfo fi = new(path);
         if (!fi.Exists) return null;
-        _logger.LogTrace("Creating cache entry for {path} using provided hash", path);
         var cacheFolder = _configService.Current.CacheFolder;
         if (string.IsNullOrEmpty(cacheFolder)) return null;
         if (!TryBuildPrefixedPath(fi.FullName, cacheFolder, CachePrefix, out var prefixedPath, out _))
@@ -481,7 +472,6 @@ public sealed class FileCacheManager : IHostedService
     {
         FileInfo fi = new(path);
         if (!fi.Exists) return null;
-        _logger.LogTrace("Creating file entry for {path}", path);
         var modDirectory = _ipcManager.Penumbra.ModDirectory;
         if (string.IsNullOrEmpty(modDirectory)) return null;
         return CreateFileEntity(modDirectory, PenumbraPrefix, fi);
@@ -574,10 +564,9 @@ public sealed class FileCacheManager : IHostedService
 
         _logger.LogInformation("Checking {count} cache entries...", total);
 
-        // used to block the number of parallel decompressions we're doing,
-        // to avoid loading a ton of data into memory all at the same time.
-        // note: most cache entries are not compressed (with lz4).
-        var decompressionSem = new SemaphoreSlim(1);
+        // keep this bounded so parallel validation does not spike memory usage
+        var maxParallelDecompression = Math.Min(MaxValidationDecompressionParallelism, Math.Max(2, Environment.ProcessorCount / 4));
+        using var decompressionSem = new SemaphoreSlim(maxParallelDecompression, maxParallelDecompression);
 
         await Parallel.ForEachAsync(cacheEntries, new ParallelOptions
         {
@@ -618,9 +607,7 @@ public sealed class FileCacheManager : IHostedService
                         await decompressionSem.WaitAsync(token).ConfigureAwait(false);
                         try
                         {
-                            var compressed = await File.ReadAllBytesAsync(fileCache.ResolvedFilepath, token).ConfigureAwait(false);
-                            var decompressed = LZ4Wrapper.Unwrap(compressed);
-                            computedHash = Crypto.ComputeHash(decompressed, algo);
+                            computedHash = await ComputeWrappedLz4FileHashAsync(fileCache.ResolvedFilepath, algo, token).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -665,6 +652,12 @@ public sealed class FileCacheManager : IHostedService
 
             try
             {
+                if (!CanMutateCacheFilePath(failure.Entity.ResolvedFilepath))
+                {
+                    _logger.LogError("Refusing to delete invalid cache file outside managed cache roots: {file}", failure.Entity.ResolvedFilepath);
+                    continue;
+                }
+
                 File.Delete(failure.Entity.ResolvedFilepath);
             }
             catch (Exception ex)
@@ -677,6 +670,171 @@ public sealed class FileCacheManager : IHostedService
         _logger.LogInformation("Validation complete. Found {count} invalid entries.", failures.Count);
 
         return [.. failures];
+    }
+
+    private static async Task<string> ComputeWrappedLz4FileHashAsync(string compressedFilePath, Crypto.HashAlgo algo, CancellationToken token)
+    {
+        await using var stream = new FileStream(
+            compressedFilePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            ValidationReadBufferSize,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        var header = new byte[WrappedLz4HeaderSize];
+        await ReadExactlyAsync(stream, header.AsMemory(0, header.Length), token).ConfigureAwait(false);
+
+        var outputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(0, 4));
+        var inputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
+        if (outputLength < 0 || inputLength < 0)
+        {
+            throw new InvalidDataException("LZ4 header contained a negative length.");
+        }
+
+        var remainingLength = stream.Length - WrappedLz4HeaderSize;
+        if (inputLength > remainingLength)
+        {
+            throw new InvalidDataException("LZ4 header length exceeds file size.");
+        }
+
+        if (outputLength == 0)
+        {
+            return ComputeHashFromBuffer(ReadOnlySpan<byte>.Empty, algo);
+        }
+
+        if (inputLength == 0)
+        {
+            throw new InvalidDataException("LZ4 header contained a zero compressed length for non-empty data.");
+        }
+
+        if (inputLength >= outputLength)
+        {
+            return await ComputeHashFromStreamAsync(stream, outputLength, algo, token).ConfigureAwait(false);
+        }
+
+        var compressedBuffer = ArrayPool<byte>.Shared.Rent(inputLength);
+        var decodedBuffer = ArrayPool<byte>.Shared.Rent(outputLength);
+        try
+        {
+            await ReadExactlyAsync(stream, compressedBuffer.AsMemory(0, inputLength), token).ConfigureAwait(false);
+            var decodedLength = DecodeLz4Block(compressedBuffer, inputLength, decodedBuffer, outputLength);
+            if (decodedLength != outputLength)
+            {
+                throw new InvalidDataException($"LZ4 decode length mismatch (expected {outputLength}, got {decodedLength}).");
+            }
+
+            return ComputeHashFromBuffer(decodedBuffer.AsSpan(0, outputLength), algo);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(decodedBuffer);
+            ArrayPool<byte>.Shared.Return(compressedBuffer);
+        }
+    }
+
+    private static async Task ReadExactlyAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.Slice(offset), token).ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new EndOfStreamException();
+            }
+
+            offset += read;
+        }
+    }
+
+    private static async Task<string> ComputeHashFromStreamAsync(Stream stream, long bytesToRead, Crypto.HashAlgo algo, CancellationToken token)
+    {
+        if (bytesToRead <= 0)
+        {
+            return ComputeHashFromBuffer(ReadOnlySpan<byte>.Empty, algo);
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(ValidationReadBufferSize);
+        try
+        {
+            var remaining = bytesToRead;
+            return algo switch
+            {
+                Crypto.HashAlgo.Blake3 => await ComputeBlake3FromStreamAsync(stream, buffer, remaining, token).ConfigureAwait(false),
+                Crypto.HashAlgo.Sha1 => await ComputeSha1FromStreamAsync(stream, buffer, remaining, token).ConfigureAwait(false),
+                _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
+            };
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task<string> ComputeBlake3FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)
+    {
+        using var hasher = Hasher.New();
+        while (remaining > 0)
+        {
+            var toRead = (int)Math.Min(buffer.Length, remaining);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new EndOfStreamException();
+            }
+
+            hasher.Update(buffer.AsSpan(0, read));
+            remaining -= read;
+        }
+
+        return hasher.Finalize().ToString();
+    }
+
+    private static async Task<string> ComputeSha1FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)
+    {
+        using var sha1 = SHA1.Create();
+        while (remaining > 0)
+        {
+            var toRead = (int)Math.Min(buffer.Length, remaining);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new EndOfStreamException();
+            }
+
+            sha1.TransformBlock(buffer, 0, read, outputBuffer: null, 0);
+            remaining -= read;
+        }
+
+        sha1.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        return Convert.ToHexString(sha1.Hash!);
+    }
+
+    private static string ComputeHashFromBuffer(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
+    {
+        switch (algo)
+        {
+            case Crypto.HashAlgo.Blake3:
+                using (var hasher = Hasher.New())
+                {
+                    hasher.Update(data);
+                    return hasher.Finalize().ToString();
+                }
+            case Crypto.HashAlgo.Sha1:
+                return Convert.ToHexString(SHA1.HashData(data));
+            default:
+                throw new ArgumentOutOfRangeException(nameof(algo), algo, null);
+        }
+    }
+
+    private static unsafe int DecodeLz4Block(byte[] compressedBuffer, int compressedLength, byte[] decodedBuffer, int decodedLength)
+    {
+        fixed (byte* inputPtr = compressedBuffer)
+        fixed (byte* outputPtr = decodedBuffer)
+        {
+            return Lz4Codec.Decode(inputPtr, compressedLength, outputPtr, decodedLength);
+        }
     }
 
     public string GetCacheFilePath(string hash, string extension)
@@ -711,15 +869,52 @@ public sealed class FileCacheManager : IHostedService
 
         if (_fileCaches.TryGetValue(hash, out var entries))
         {
-            var item = entries.Values
+            var orderedEntries = entries.Values
                 .OrderBy(p => p.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal) ? 0 : 1)
-                .FirstOrDefault();
-            if (item != null)
+                .ThenBy(p => IsDerivedCachePath(p.PrefixedFilePath) ? 1 : 0)
+                .ToArray();
+
+            foreach (var item in orderedEntries)
             {
-                return GetValidatedFileCache(item);
+                var validated = GetValidatedFileCache(item);
+                if (validated != null)
+                {
+                    return validated;
+                }
             }
         }
+
         return null;
+    }
+
+    public bool HasValidCacheEntryByHash(string hash)
+    {
+        hash = NormalizeHash(hash);
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return false;
+        }
+
+        if (!_fileCaches.TryGetValue(hash, out var entries))
+        {
+            return false;
+        }
+
+        var orderedEntries = entries.Values
+            .Where(static entry => entry.IsCacheEntry)
+            .OrderBy(p => IsDerivedCachePath(p.PrefixedFilePath) ? 1 : 0)
+            .ToArray();
+
+        foreach (var entry in orderedEntries)
+        {
+            var validated = GetValidatedFileCache(entry);
+            if (validated != null && validated.IsCacheEntry)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private FileCacheEntity? GetFileCacheByPath(string path)
@@ -735,7 +930,7 @@ public sealed class FileCacheManager : IHostedService
             return GetValidatedFileCache(entry);
         }
 
-        _logger.LogDebug("Found no entries for {path}", normalizedPrefixedPath);
+
 
         if (normalizedPrefixedPath.Contains(CachePrefix, StringComparison.Ordinal))
         {
@@ -763,14 +958,7 @@ public sealed class FileCacheManager : IHostedService
                 }
 
                 var normalized = NormalizeToPrefixedPath(originalPath);
-                if (seenNormalized.Add(normalized))
-                {
-                    if (!string.IsNullOrEmpty(normalized))
-                    {
-                        //_logger.LogTrace("Normalized path {cleaned}", normalized);
-                    }
-                }
-                else if (!string.IsNullOrEmpty(normalized))
+                if (!seenNormalized.Add(normalized) && !string.IsNullOrEmpty(normalized))
                 {
                     _logger.LogWarning("Duplicate normalized path detected: {cleaned}", normalized);
                 }
@@ -809,45 +997,86 @@ public sealed class FileCacheManager : IHostedService
 
     public void RemoveHashedFile(string hash, string prefixedFilePath, bool removeDerivedFiles = true)
     {
+        lock (_mutationSync)
+        {
+            RemoveHashedFileInternal(hash, prefixedFilePath, removeDerivedFiles, persistMutation: true);
+        }
+    }
+
+    private void RemoveHashedFileInternal(string hash, string prefixedFilePath, bool removeDerivedFiles, bool persistMutation)
+    {
         hash = NormalizeHash(hash);
         var normalizedPath = NormalizePrefixedPathKey(prefixedFilePath);
+        var effectiveHash = hash;
+        var effectivePath = prefixedFilePath;
         var removedHash = false;
+        var removedEntry = false;
 
-        if (_fileCaches.TryGetValue(hash, out var caches))
+        if (_fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var existingByPath))
         {
-            _logger.LogTrace("Removing from DB: {hash} => {path}", hash, prefixedFilePath);
+            effectiveHash = NormalizeHash(existingByPath.Hash);
+            effectivePath = existingByPath.PrefixedFilePath;
+        }
 
-            if (caches.TryRemove(normalizedPath, out var removedEntity))
-            {
-                _logger.LogTrace("Removed from DB: {hash} => {path}", hash, removedEntity.PrefixedFilePath);
-            }
+        if (_fileCaches.TryGetValue(effectiveHash, out var caches))
+        {
+            removedEntry = caches.TryRemove(normalizedPath, out _);
 
             if (caches.IsEmpty)
             {
-                removedHash = _fileCaches.TryRemove(hash, out _);
+                removedHash = _fileCaches.TryRemove(effectiveHash, out _);
+            }
+
+            if (removedEntry)
+            {
+                _logger.LogTrace("Removed {count} entry from DB for hash {hash}", 1, effectiveHash);
             }
         }
 
         _fileCachesByPrefixedPath.TryRemove(normalizedPath, out _);
 
+        if (removedEntry && persistMutation)
+        {
+            _mutationPersistenceService.AppendDelete(effectiveHash, effectivePath);
+            MarkMutationPersisted();
+        }
+
         if (removeDerivedFiles && removedHash)
         {
-            RemoveDerivedCacheFiles(hash);
+            RemoveDerivedCacheFiles(effectiveHash);
+        }
+
+        if (removedHash)
+        {
+            NotifyHashRemoved(effectiveHash);
         }
     }
 
-    public void UpdateHashedFile(FileCacheEntity fileCache, bool computeProperties = true)
+    private void NotifyHashRemoved(string hash)
     {
-        _logger.LogTrace("Updating hash for {path}", fileCache.ResolvedFilepath);
+        try
+        {
+            HashRemoved?.Invoke(hash);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed notifying hash removal for {hash}", hash);
+        }
+    }
+
+    public bool UpdateHashedFile(FileCacheEntity fileCache, bool computeProperties = true)
+    {
         var oldHash = fileCache.Hash;
         var oldContentHash = string.IsNullOrWhiteSpace(fileCache.ContentHash) ? fileCache.Hash : fileCache.ContentHash;
         var prefixedPath = fileCache.PrefixedFilePath;
+        var contentChanged = false;
         if (computeProperties)
         {
             var fi = new FileInfo(fileCache.ResolvedFilepath);
             var referenceHash = string.IsNullOrWhiteSpace(oldContentHash) ? oldHash : oldContentHash;
             var algo = Crypto.DetectAlgo(referenceHash);
             var computedHash = Crypto.ComputeFileHash(fileCache.ResolvedFilepath, algo);
+            contentChanged = !string.Equals(oldContentHash, computedHash, StringComparison.OrdinalIgnoreCase);
             fileCache.Size = fi.Length;
             fileCache.CompressedSize = null;
             fileCache.ContentHash = computedHash;
@@ -857,9 +1086,17 @@ public sealed class FileCacheManager : IHostedService
             }
             fileCache.LastModifiedDateTicks = fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
         }
-        var removeDerivedFiles = !string.Equals(oldHash, fileCache.Hash, StringComparison.OrdinalIgnoreCase);
-        RemoveHashedFile(oldHash, prefixedPath, removeDerivedFiles);
-        AddHashedFile(fileCache);
+
+        lock (_mutationSync)
+        {
+            var removeDerivedFiles = !string.Equals(oldHash, fileCache.Hash, StringComparison.OrdinalIgnoreCase);
+            RemoveHashedFileInternal(oldHash, prefixedPath, removeDerivedFiles, persistMutation: false);
+            AddHashedFileInternal(fileCache, persistMutation: false);
+            _mutationPersistenceService.AppendUpsert(fileCache);
+            MarkMutationPersisted();
+        }
+
+        return contentChanged;
     }
 
     public (FileState State, FileCacheEntity FileCache) ValidateFileCacheEntity(FileCacheEntity fileCache)
@@ -880,14 +1117,10 @@ public sealed class FileCacheManager : IHostedService
 
     public void WriteOutFullCsv()
     {
-        lock (_fileWriteLock)
+        _fileWriteSemaphore.Wait();
+        try
         {
-            StringBuilder sb = new();
-            sb.AppendLine(BuildVersionHeader());
-            foreach (var entry in _fileCaches.Values.SelectMany(k => k.Values).OrderBy(f => f.PrefixedFilePath, StringComparer.OrdinalIgnoreCase))
-            {
-                sb.AppendLine(entry.CsvEntry);
-            }
+            var (csvContent, snapshotMutationVersion) = BuildCsvSnapshot();
 
             if (File.Exists(_csvPath))
             {
@@ -896,13 +1129,18 @@ public sealed class FileCacheManager : IHostedService
 
             try
             {
-                File.WriteAllText(_csvPath, sb.ToString());
+                File.WriteAllText(_csvPath, csvContent);
                 File.Delete(CsvBakPath);
+                TryFinalizeCheckpoint(snapshotMutationVersion);
             }
             catch
             {
-                File.WriteAllText(CsvBakPath, sb.ToString());
+                File.WriteAllText(CsvBakPath, csvContent);
             }
+        }
+        finally
+        {
+            _fileWriteSemaphore.Release();
         }
     }
 
@@ -912,15 +1150,7 @@ public sealed class FileCacheManager : IHostedService
 
         try
         {
-            var sb = new StringBuilder();
-            sb.AppendLine(BuildVersionHeader());
-
-            foreach (var entry in _fileCaches.Values
-                         .SelectMany(k => k.Values)
-                         .OrderBy(f => f.PrefixedFilePath, StringComparer.OrdinalIgnoreCase))
-            {
-                sb.AppendLine(entry.CsvEntry);
-            }
+            var (csvContent, snapshotMutationVersion) = BuildCsvSnapshot();
 
             if (File.Exists(_csvPath))
             {
@@ -929,13 +1159,14 @@ public sealed class FileCacheManager : IHostedService
 
             try
             {
-                await File.WriteAllTextAsync(_csvPath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+                await File.WriteAllTextAsync(_csvPath, csvContent, cancellationToken).ConfigureAwait(false);
 
                 File.Delete(CsvBakPath);
+                TryFinalizeCheckpoint(snapshotMutationVersion);
             }
             catch
             {
-                await File.WriteAllTextAsync(CsvBakPath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+                await File.WriteAllTextAsync(CsvBakPath, csvContent, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -944,48 +1175,314 @@ public sealed class FileCacheManager : IHostedService
         }
     }
 
-    private void EnsureCsvHeaderLocked()
+    private (string CsvContent, long MutationVersion) BuildCsvSnapshot()
     {
-        if (!File.Exists(_csvPath))
+        lock (_mutationSync)
         {
-            return;
-        }
-
-        string[] existingLines = File.ReadAllLines(_csvPath);
-        if (existingLines.Length > 0 && TryParseVersionHeader(existingLines[0], out var existingVersion) && existingVersion == FileCacheVersion)
-        {
-            _csvHeaderEnsured = true;
-            return;
-        }
-
-        StringBuilder rebuilt = new();
-        rebuilt.AppendLine(BuildVersionHeader());
-        foreach (var line in existingLines)
-        {
-            if (TryParseVersionHeader(line, out _))
+            StringBuilder sb = new();
+            sb.AppendLine(BuildVersionHeader());
+            foreach (var entry in _fileCaches.Values
+                         .SelectMany(k => k.Values)
+                         .OrderBy(f => f.PrefixedFilePath, StringComparer.OrdinalIgnoreCase))
             {
-                continue;
+                sb.AppendLine(entry.CsvEntry);
             }
 
-            if (!string.IsNullOrEmpty(line))
-            {
-                rebuilt.AppendLine(line);
-            }
+            return (sb.ToString(), _mutationVersion);
         }
-
-        File.WriteAllText(_csvPath, rebuilt.ToString());
-        _csvHeaderEnsured = true;
     }
 
-    private void EnsureCsvHeaderLockedCached()
+    private void TryFinalizeCheckpoint(long snapshotMutationVersion)
     {
-        if (_csvHeaderEnsured)
+        lock (_mutationSync)
+        {
+            if (_mutationVersion != snapshotMutationVersion)
+            {
+                _checkpointDirty = true;
+                return;
+            }
+
+            _mutationPersistenceService.Clear();
+            Interlocked.Exchange(ref _mutationCountSinceCheckpoint, 0);
+            _checkpointDirty = false;
+            _lastCheckpointUtc = DateTime.UtcNow;
+        }
+    }
+
+    public void RequestCsvCheckpoint()
+    {
+        _checkpointDirty = true;
+    }
+
+    public Task ForceCsvCheckpointAsync(CancellationToken cancellationToken = default)
+        => TryCheckpointAsync(cancellationToken, force: true);
+
+    private async Task TryCheckpointAsync(CancellationToken cancellationToken, bool force)
+    {
+        if (!force && !ShouldCheckpoint())
         {
             return;
         }
 
-        EnsureCsvHeaderLocked();
-        _csvHeaderEnsured = true;
+        var entered = await _checkpointSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!force && !ShouldCheckpoint())
+            {
+                return;
+            }
+
+            _lastCheckpointAttemptUtc = DateTime.UtcNow;
+            await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to checkpoint file cache csv");
+        }
+        finally
+        {
+            _checkpointSemaphore.Release();
+        }
+    }
+
+    private bool ShouldCheckpoint()
+    {
+        if (!_checkpointDirty)
+        {
+            return false;
+        }
+
+        var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
+        if (mutationCount >= CheckpointMutationThreshold)
+        {
+            return DateTime.UtcNow - _lastCheckpointAttemptUtc >= CheckpointAttemptInterval;
+        }
+
+        return DateTime.UtcNow - _lastCheckpointUtc >= CheckpointStaleness;
+    }
+
+    public readonly record struct CacheRebuildResult(
+        bool Success,
+        string? Error,
+        long OldFileSize,
+        int OldEntryCount);
+
+    public async Task<CacheRebuildResult> RebuildFromCacheFolderAsync(
+        IProgress<(int current, int total, string? currentFile)>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        long oldFileSize = 0;
+        int oldEntryCount = 0;
+
+        try
+        {
+            await _fileWriteSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (File.Exists(_csvPath))
+                {
+                    try
+                    {
+                        var oldFileInfo = new FileInfo(_csvPath);
+                        oldFileSize = oldFileInfo.Length;
+                        var oldLines = await File.ReadAllLinesAsync(_csvPath, cancellationToken).ConfigureAwait(false);
+                        oldEntryCount = oldLines.Count(line =>
+                            !string.IsNullOrWhiteSpace(line) &&
+                            !line.StartsWith(FileCacheVersionHeaderPrefix, StringComparison.OrdinalIgnoreCase));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Failed to read old CSV stats before rebuild");
+                    }
+
+                    File.Delete(_csvPath);
+                    if (File.Exists(CsvBakPath))
+                        File.Delete(CsvBakPath);
+                }
+
+                _fileCaches.Clear();
+                _fileCachesByPrefixedPath.Clear();
+                _sizeCache.Clear();
+                _mutationPersistenceService.Clear();
+                Interlocked.Exchange(ref _mutationCountSinceCheckpoint, 0);
+                _checkpointDirty = false;
+
+                if (!string.IsNullOrWhiteSpace(CacheFolder) && Directory.Exists(CacheFolder))
+                {
+                    var compressedFiles = Directory.EnumerateFiles(CacheFolder, "*" + _compressedCacheExtension, SearchOption.TopDirectoryOnly)
+                        .ToList();
+
+                    var total = compressedFiles.Count;
+                    var current = 0;
+
+                    foreach (var filePath in compressedFiles)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        current++;
+                        progress?.Report((current, total, Path.GetFileName(filePath)));
+
+                        try
+                        {
+                            var fi = new FileInfo(filePath);
+                            if (!fi.Exists)
+                                continue;
+
+                            if (!TryGetHashFromFileName(fi, out var hash))
+                            {
+                                _logger.LogWarning("Skipping file with invalid hash name: {file}", filePath);
+                                continue;
+                            }
+
+                            var prefixedPath = CachePrefix + "\\" + fi.Name;
+                            var entity = new FileCacheEntity(
+                                hash,
+                                prefixedPath,
+                                fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                                size: null,
+                                compressedSize: fi.Length,
+                                contentHash: hash);
+
+                            entity.SetResolvedFilePath(filePath);
+                            AddHashedFileInternal(entity, persistMutation: false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to process cache file during rebuild: {file}", filePath);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _fileWriteSemaphore.Release();
+            }
+
+            await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
+
+            _logger.LogInformation(
+                "Cache rebuild complete. Deleted old CSV: {oldSize} bytes/{oldCount} entries.",
+                oldFileSize, oldEntryCount);
+
+            return new CacheRebuildResult(
+                Success: true,
+                Error: null,
+                OldFileSize: oldFileSize,
+                OldEntryCount: oldEntryCount);
+        }
+        catch (OperationCanceledException)
+        {
+            return new CacheRebuildResult(
+                Success: false,
+                Error: "Operation was cancelled",
+                OldFileSize: oldFileSize,
+                OldEntryCount: oldEntryCount);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to rebuild file cache from folder");
+            return new CacheRebuildResult(
+                Success: false,
+                Error: ex.Message,
+                OldFileSize: oldFileSize,
+                OldEntryCount: oldEntryCount);
+        }
+    }
+
+    public async Task<ClearLocalCacheResult> ClearLocalCacheStorageAsync(CancellationToken cancellationToken = default)
+    {
+        var removedEntries = 0;
+        var deletedFiles = 0;
+        var deletedDirectories = 0;
+        var cacheFolder = CacheFolder;
+
+        List<FileCacheEntity> cacheEntries;
+        lock (_mutationSync)
+        {
+            cacheEntries = _fileCachesByPrefixedPath.Values
+                .Where(static entry => entry.IsCacheEntry)
+                .DistinctBy(static entry => entry.PrefixedFilePath, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var entry in cacheEntries)
+            {
+                RemoveHashedFileInternal(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false);
+                removedEntries++;
+            }
+
+            if (removedEntries > 0)
+            {
+                _sizeCache.Clear();
+                Interlocked.Increment(ref _mutationVersion);
+                Interlocked.Increment(ref _mutationCountSinceCheckpoint);
+                _checkpointDirty = true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
+        {
+            foreach (var file in Directory.GetFiles(cacheFolder))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (!CanMutateCacheFilePath(file))
+                {
+                    _logger.LogWarning("Refusing to delete file outside managed cache roots: {path}", file);
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(file);
+                    deletedFiles++;
+                }
+                catch (IOException ex)
+                {
+                    _logger.LogWarning(ex, "Could not delete file {file} because it is in use.", file);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    _logger.LogWarning(ex, "Could not delete file {file} due to access restrictions.", file);
+                }
+            }
+
+            foreach (var directory in Directory.GetDirectories(cacheFolder))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (!CanMutateCacheFilePath(directory))
+                {
+                    _logger.LogWarning("Refusing to delete directory outside managed cache roots: {path}", directory);
+                    continue;
+                }
+
+                try
+                {
+                    Directory.Delete(directory, recursive: true);
+                    deletedDirectories++;
+                }
+                catch (IOException ex)
+                {
+                    _logger.LogWarning(ex, "Could not delete directory {directory} because it is in use.", directory);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    _logger.LogWarning(ex, "Could not delete directory {directory} due to access restrictions.", directory);
+                }
+            }
+        }
+
+        await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
+        return new ClearLocalCacheResult(removedEntries, deletedFiles, deletedDirectories);
     }
 
     private void BackupUnsupportedCache(string suffix)
@@ -1008,18 +1505,35 @@ public sealed class FileCacheManager : IHostedService
     {
         try
         {
-            RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath, removeDerivedFiles: false);
+            if (!fileCache.IsCacheEntry || !CanMutateCacheFilePath(fileCache.ResolvedFilepath))
+            {
+                _logger.LogWarning("Skipping hash migration for unmanaged file path {path}", fileCache.ResolvedFilepath);
+                return fileCache;
+            }
+
             var extensionPath = fileCache.ResolvedFilepath.ToUpper(CultureInfo.InvariantCulture) + "." + ext;
-            File.Move(fileCache.ResolvedFilepath, extensionPath, overwrite: true);
-            var newHashedEntity = new FileCacheEntity(fileCache.Hash, fileCache.PrefixedFilePath + "." + ext, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture), contentHash: fileCache.ContentHash);
-            newHashedEntity.SetResolvedFilePath(extensionPath);
-            AddHashedFile(newHashedEntity);
-            _logger.LogTrace("Migrated from {oldPath} to {newPath}", fileCache.ResolvedFilepath, newHashedEntity.ResolvedFilepath);
-            return newHashedEntity;
+            if (!CanMutateCacheFilePath(extensionPath))
+            {
+                _logger.LogWarning("Skipping hash migration for unmanaged destination path {path}", extensionPath);
+                return fileCache;
+            }
+
+            lock (_mutationSync)
+            {
+                RemoveHashedFileInternal(fileCache.Hash, fileCache.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false);
+                File.Move(fileCache.ResolvedFilepath, extensionPath, overwrite: true);
+                var newHashedEntity = new FileCacheEntity(fileCache.Hash, fileCache.PrefixedFilePath + "." + ext, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture), contentHash: fileCache.ContentHash);
+                newHashedEntity.SetResolvedFilePath(extensionPath);
+                AddHashedFileInternal(newHashedEntity, persistMutation: true);
+                return newHashedEntity;
+            }
         }
         catch (Exception ex)
         {
-            AddHashedFile(fileCache);
+            lock (_mutationSync)
+            {
+                AddHashedFileInternal(fileCache, persistMutation: false);
+            }
             _logger.LogWarning(ex, "Failed to migrate entity {entity}", fileCache.PrefixedFilePath);
             return fileCache;
         }
@@ -1039,6 +1553,12 @@ public sealed class FileCacheManager : IHostedService
 
     private void TryDeleteDerivedCacheFile(string path)
     {
+        if (!CanMutateCacheFilePath(path))
+        {
+            _logger.LogWarning("Refusing to delete derived cache file outside managed cache roots: {path}", path);
+            return;
+        }
+
         try
         {
             if (File.Exists(path))
@@ -1052,7 +1572,32 @@ public sealed class FileCacheManager : IHostedService
         }
     }
 
-    private void AddHashedFile(FileCacheEntity fileCache)
+    public bool CanMutateCacheFilePath(string? path)
+        => CachePathUtils.IsCacheMutationAllowed(
+            path,
+            _configService.Current.CacheFolder,
+            _ipcManager.Penumbra.ModDirectory);
+
+    public bool CanMutateManagedFilePath(string? path, bool allowPenumbraMutations = false)
+    {
+        if (CanMutateCacheFilePath(path))
+        {
+            return true;
+        }
+
+        if (!allowPenumbraMutations)
+        {
+            return false;
+        }
+
+        return CachePathUtils.TryResolveMutationPath(
+            path,
+            _ipcManager.Penumbra.ModDirectory,
+            out _,
+            out _);
+    }
+
+    private void AddHashedFileInternal(FileCacheEntity fileCache, bool persistMutation)
     {
         fileCache.Hash = NormalizeHash(fileCache.Hash);
         fileCache.ContentHash = string.IsNullOrWhiteSpace(fileCache.ContentHash)
@@ -1064,6 +1609,12 @@ public sealed class FileCacheManager : IHostedService
 
         entries[normalizedPath] = fileCache;
         _fileCachesByPrefixedPath[normalizedPath] = fileCache;
+
+        if (persistMutation)
+        {
+            _mutationPersistenceService.AppendUpsert(fileCache);
+            MarkMutationPersisted();
+        }
     }
 
     private FileCacheEntity? CreateFileCacheEntity(FileInfo fileInfo, string prefixedPath, string? hash = null, string? contentHash = null)
@@ -1074,29 +1625,28 @@ public sealed class FileCacheManager : IHostedService
         contentHash = string.IsNullOrWhiteSpace(contentHash) ? hash : NormalizeHash(contentHash);
         var entity = new FileCacheEntity(hash, prefixedPath, fileInfo.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture), fileInfo.Length, contentHash: contentHash);
         entity = ReplacePathPrefixes(entity);
-        AddHashedFile(entity);
-        
-        QueueCsvEntry(entity.CsvEntry);
+        lock (_mutationSync)
+        {
+            AddHashedFileInternal(entity, persistMutation: true);
+        }
         
         var result = GetFileCacheByPath(fileInfo.FullName);
-        
-        _logger.LogTrace("Creating cache entity for {name} success: {success}", fileInfo.FullName, (result != null));
         
         return result;
     }
 
     private FileCacheEntity? GetValidatedFileCache(FileCacheEntity fileCache)
     {
-        var resultingFileCache = ReplacePathPrefixes(fileCache);
-        resultingFileCache = Validate(resultingFileCache);
-        return resultingFileCache;
+        if (string.IsNullOrEmpty(fileCache.ResolvedFilepath))
+            fileCache = ReplacePathPrefixes(fileCache);
+        return Validate(fileCache);
     }
 
-    private async Task<FileCacheEntity?> GetValidatedFileCacheAsync(FileCacheEntity fileCache, CancellationToken token = default)
+    private Task<FileCacheEntity?> GetValidatedFileCacheAsync(FileCacheEntity fileCache, CancellationToken token = default)
     {
-        var resultingFileCache = ReplacePathPrefixes(fileCache);
-        resultingFileCache = await ValidateAsync(resultingFileCache, token).ConfigureAwait(false);
-        return resultingFileCache;
+        if (string.IsNullOrEmpty(fileCache.ResolvedFilepath))
+            fileCache = ReplacePathPrefixes(fileCache);
+        return Task.FromResult(Validate(fileCache));
     }
 
     private FileCacheEntity ReplacePathPrefixes(FileCacheEntity fileCache)
@@ -1117,52 +1667,32 @@ public sealed class FileCacheManager : IHostedService
     {
         if (string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath))
         {
-            _logger.LogWarning("FileCacheEntity has empty ResolvedFilepath for hash {hash}, prefixed path {prefixed}", fileCache.Hash, fileCache.PrefixedFilePath);
             RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
             return null;
         }
 
-        var file = new FileInfo(fileCache.ResolvedFilepath);
-        if (!file.Exists)
+        if (!File.Exists(fileCache.ResolvedFilepath))
         {
             RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
             return null;
         }
 
-        var lastWriteTicks = file.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+        var lastWriteTicks = File.GetLastWriteTimeUtc(fileCache.ResolvedFilepath).Ticks.ToString(CultureInfo.InvariantCulture);
         if (!string.Equals(lastWriteTicks, fileCache.LastModifiedDateTicks, StringComparison.Ordinal))
         {
-            UpdateHashedFile(fileCache);
+            var contentChanged = UpdateHashedFile(fileCache);
+            if (contentChanged)
+                return null;
         }
 
         return fileCache;
     }
 
-    private async Task<FileCacheEntity?> ValidateAsync(FileCacheEntity fileCache, CancellationToken token)
+    private FileCacheEntity? ValidateAsync_Sync(FileCacheEntity fileCache)
     {
-        if (string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath))
-        {
-            _logger.LogWarning("FileCacheEntity has empty ResolvedFilepath for hash {hash}, prefixed path {prefixed}", fileCache.Hash, fileCache.PrefixedFilePath);
-            RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
-            return null;
-        }
-
-        return await Task.Run(() =>
-        {
-            var file = new FileInfo(fileCache.ResolvedFilepath);
-            if (!file.Exists)
-            {
-                RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
-                return null;
-            }
-
-            if (!string.Equals(file.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture), fileCache.LastModifiedDateTicks, StringComparison.Ordinal))
-            {
-                UpdateHashedFile(fileCache);
-            }
-
-            return fileCache;
-        }, token).ConfigureAwait(false);
+        // Kept as a separate method for callers that still need async signature;
+        // delegates to Validate directly to avoid Task.Run overhead.
+        return Validate(fileCache);
     }
 
     private async Task EnforceCacheLimitAsync(long maxBytes, CancellationToken token)
@@ -1236,10 +1766,72 @@ public sealed class FileCacheManager : IHostedService
             var hash = Path.GetFileNameWithoutExtension(path);
             if (!_fileCaches.ContainsKey(hash))
             {
+                if (!CanMutateCacheFilePath(path))
+                {
+                    _logger.LogWarning("Refusing to delete orphan compressed cache file outside managed cache roots: {file}", path);
+                    continue;
+                }
+
                 try { File.Delete(path); }
                 catch (Exception ex) { _logger.LogWarning(ex, "Failed deleting orphan {file}", path); }
             }
         }
+    }
+
+    private int ReplayMutationLog()
+    {
+        List<FileCacheMutationOperation> operations;
+        try
+        {
+            operations = _mutationPersistenceService.ReadAll();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to read file cache mutation log");
+            return 0;
+        }
+
+        if (operations.Count == 0)
+        {
+            return 0;
+        }
+
+        var applied = 0;
+        foreach (var operation in operations)
+        {
+            switch (operation.Type)
+            {
+                case FileCacheMutationType.Upsert:
+                {
+                    var entity = operation.Entity;
+                    if (entity is null)
+                    {
+                        continue;
+                    }
+
+                    var normalizedPath = NormalizePrefixedPathKey(entity.PrefixedFilePath);
+                    if (_fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var existingByPath))
+                    {
+                        RemoveHashedFileInternal(existingByPath.Hash, existingByPath.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false);
+                    }
+
+                    AddHashedFileInternal(ReplacePathPrefixes(entity), persistMutation: false);
+                    applied++;
+                    break;
+                }
+                case FileCacheMutationType.Delete:
+                    RemoveHashedFileInternal(operation.Hash, operation.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false);
+                    applied++;
+                    break;
+            }
+        }
+
+        if (applied > 0)
+        {
+            _logger.LogInformation("Applied {Count} file cache mutation operations", applied);
+        }
+
+        return applied;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -1450,7 +2042,7 @@ public sealed class FileCacheManager : IHostedService
                             }
                         }
 
-                        AddHashedFile(parsedEntity);
+                        AddHashedFileInternal(parsedEntity, persistMutation: false);
                     }
                     catch (Exception ex)
                     {
@@ -1476,20 +2068,24 @@ public sealed class FileCacheManager : IHostedService
             CleanupOrphanCompressedCache();
         }
 
+        var replayedMutations = ReplayMutationLog();
+        if (replayedMutations > 0)
+        {
+            await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         _logger.LogInformation("Started FileCacheManager");
         
-        _flushTimer.Change(FlushIntervalMs, FlushIntervalMs);
+        _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
         
-		_lightlessMediator.Publish(new FileCacheInitializedMessage());
-		await Task.CompletedTask.ConfigureAwait(false);
+			_lightlessMediator.Publish(new FileCacheInitializedMessage());
+			await Task.CompletedTask.ConfigureAwait(false);
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        await _flushTimer.DisposeAsync().ConfigureAwait(false);
+        await _checkpointTimer.DisposeAsync().ConfigureAwait(false);
         
-        FlushPendingCsvEntries();
-        
-        await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
+        await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
     }
 }

@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Utility;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
@@ -33,6 +34,9 @@ public class TopTabMenu
     private int _lastRequestCount;
     private readonly UiSharedService _uiSharedService;
     private readonly NotificationService _lightlessNotificationService;
+    private readonly ChatConfigService _chatConfigService;
+    private readonly Action _toggleCompactChat;
+    private readonly Func<bool> _isCompactChatOpen;
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
@@ -44,7 +48,7 @@ public class TopTabMenu
     private SelectedTab _selectedTab = SelectedTab.None;
     private PairUiSnapshot? _currentSnapshot;
 
-    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService)
+    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, Action toggleCompactChat, Func<bool> isCompactChatOpen)
     {
         _lightlessMediator = lightlessMediator;
         _apiController = apiController;
@@ -55,6 +59,9 @@ public class TopTabMenu
         _lightFinderService = lightFinderService;
         _lightFinderScannerService = lightFinderScannerService;
         _blacklistService = blacklistService;
+        _chatConfigService = chatConfigService;
+        _toggleCompactChat = toggleCompactChat;
+        _isCompactChatOpen = isCompactChatOpen;
     }
 
     private enum SelectedTab
@@ -150,18 +157,37 @@ public class TopTabMenu
 
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
+                var x = ImGui.GetCursorScreenPos();
                 if (ImGui.Button(FontAwesomeIcon.Comments.ToIconString(), buttonSize))
                 {
-                    _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
+                    if (_chatConfigService.Current.UseCompactUiChat)
+                    {
+                        _toggleCompactChat();
+                    }
+                    else
+                    {
+                        _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
+                    }
                 }
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
                 {
                     Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, buttonBorderThickness, exactSize: true, clipToElement: true, roundingOverride: buttonRounding);
                 }
+                ImGui.SameLine();
+                var xAfter = ImGui.GetCursorScreenPos();
+                bool highlightCompactChat = _chatConfigService.Current.UseCompactUiChat && _isCompactChatOpen();
+                if (highlightCompactChat)
+                {
+                    drawList.AddLine(
+                        x with { Y = x.Y + buttonSize.Y + spacing.Y },
+                        xAfter with { Y = xAfter.Y + buttonSize.Y + spacing.Y, X = xAfter.X - spacing.X },
+                        underlineColor,
+                        2);
+                }
             }
-            _uiSharedService.AttachLightlessToolTip("Lightless Chat", "zone_chat_menu_item");
-
-            ImGui.SameLine();
+            _uiSharedService.AttachLightlessToolTip(
+                _chatConfigService.Current.UseCompactUiChat ? "Lightless Chat (Compact)" : "Lightless Chat",
+                "zone_chat_menu_item");
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
                 if (ImGui.Button(FontAwesomeIcon.Compass.ToIconString(), buttonSize))

@@ -122,13 +122,11 @@ public class LightlessProfileManager : MediatorSubscriberBase
         {
             if (msg.UserData != null)
             {
-                _logger.LogTrace("Received Clear Profile for User profile {data}", msg.UserData.AliasOrUID);
                 _lightlessUserProfiles.Remove(msg.UserData, out _);
                 _lightlessProfiles.Remove(msg.UserData, out _);
             }
             else
             {
-                _logger.LogTrace("Received Clear Profile for all User profiles");
                 _lightlessUserProfiles.Clear();
                 _lightlessProfiles.Clear();
             }
@@ -138,12 +136,10 @@ public class LightlessProfileManager : MediatorSubscriberBase
         {
             if (msg.GroupData != null)
             {
-                _logger.LogTrace("Received Clear Profile for Group profile {data}", msg.GroupData.AliasOrGID);
                 _lightlessGroupProfiles.Remove(msg.GroupData, out _);
             }
             else
             {
-                _logger.LogTrace("Received Clear Profile for all Group profiles");
                 _lightlessGroupProfiles.Clear();
             }
 
@@ -168,7 +164,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         if (!_lightlessUserProfiles.TryGetValue(data, out var profile))
         {
-            _logger.LogTrace("Requesting User profile for {data}", data);
             _ = Task.Run(() => GetLightlessProfileFromService(data));
             return (_loadingProfileUserData);
         }
@@ -180,7 +175,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         if (!_lightlessProfiles.TryGetValue(data, out var profile))
         {
-            _logger.LogTrace("Requesting Lightless profile for {data}", data);
             _ = Task.Run(() => GetLightlessProfileFromService(data));
             return _loadingProfileData;
         }
@@ -198,7 +192,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         if (!_lightlessGroupProfiles.TryGetValue(data, out var profile))
         {
-            _logger.LogTrace("Requesting group profile for {data}", data);
             _ = Task.Run(() => GetLightlessProfileFromService(data));
             return (_loadingProfileGroupData);
         }
@@ -234,7 +227,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
                     existingTime = existingProfile.TimeInfo;
             }
 
-            _logger.LogTrace("Inputting loading data in _lightlessUserProfiles for User {data}", data.AliasOrUID);
             _lightlessUserProfiles[data] = _loadingProfileUserData;
             _lightlessProfiles[data] = _loadingProfileData;
             var profile = await _apiController.UserGetProfile(new API.Dto.User.UserDto(data)).ConfigureAwait(false);
@@ -268,7 +260,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 WorldInfo: worldFromServer ?? existingWorld,
                 TimeInfo: timeFromServer ?? existingTime);
 
-            _logger.LogTrace("Replacing data in _lightlessUserProfiles for User {data}", data.AliasOrUID);
             if (profileUserData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
             {
                 _lightlessUserProfiles[data] = _nsfwProfileUserData;
@@ -283,7 +274,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
         catch (Exception ex)
         {
             // if fails save DefaultProfileData to dict
-            Logger.LogWarning(ex, "Failed to get Profile from service for user {user}", data);
             _lightlessUserProfiles[data] = _defaultProfileUserData;
             _lightlessProfiles[data] = _defaultProfileData;
         }
@@ -308,7 +298,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 existingTime = existingGroupProfile.TimeInfo;
             }
 
-            _logger.LogTrace("Inputting loading data in _lightlessGroupProfiles for Group {data}", data.AliasOrGID);
             _lightlessGroupProfiles[data] = _loadingProfileGroupData;
             var profile = await _apiController.GroupGetProfile(new API.Dto.Group.GroupDto(data)).ConfigureAwait(false);
             var tags = profile.Tags ?? _emptyTagSet;
@@ -331,7 +320,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 WorldInfo: worldFromServer ?? existingWorld,
                 TimeInfo: timeFromServer ?? existingTime);
 
-            _logger.LogTrace("Replacing data in _lightlessGroupProfiles for Group {data}", data.AliasOrGID);
             if (profileGroupData.IsNsfw && !_lightlessConfigService.Current.ProfilesAllowNsfw)
             {
                 _lightlessGroupProfiles[data] = _nsfwProfileGroupData;
@@ -344,7 +332,6 @@ public class LightlessProfileManager : MediatorSubscriberBase
         catch (Exception ex)
         {
             // if fails save DefaultProfileData to dict
-            Logger.LogWarning(ex, "Failed to get Profile from service for syncshell {group}", data);
             _lightlessGroupProfiles[data] = _defaultProfileGroupData;
         }
     }

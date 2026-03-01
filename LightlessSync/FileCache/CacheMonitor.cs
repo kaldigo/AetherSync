@@ -3,6 +3,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
@@ -10,23 +11,34 @@ using System.IO;
 
 namespace LightlessSync.FileCache;
 
-public sealed class CacheMonitor : DisposableMediatorSubscriberBase
+public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedService
 {
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCompactor _fileCompactor;
+    private readonly BtrfsCompressionManager _btrfsCompressionManager;
     private readonly FileCacheManager _fileDbManager;
     private readonly IpcManager _ipcManager;
     private readonly PerformanceCollectorService _performanceCollector;
     private long _currentFileProgress = 0;
     private CancellationTokenSource _scanCancellationTokenSource = new();
     private readonly CancellationTokenSource _periodicCalculationTokenSource = new();
+    private readonly object _scanGate = new();
+    private bool _scanWorkerRunning;
+    private bool _scanRerunPending;
+    private DateTime _scanStartedUtc = DateTime.MinValue;
+    private DateTime _startupDuplicateSuppressUntilUtc = DateTime.MinValue;
+    private string? _lightlessWatcherPath;
+    private string? _penumbraWatcherPath;
+    private bool _startupInitialized;
+    private static readonly TimeSpan ScanDuplicateSuppressWindow = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan StartupDuplicateSuppressDuration = TimeSpan.FromSeconds(10);
     public static readonly IImmutableList<string> AllowedFileExtensions = [".mdl", ".tex", ".mtrl", ".tmb", ".pap", ".avfx", ".atex", ".sklb", ".eid", ".phyb", ".pbd", ".scd", ".skp", ".shpk", ".kdb"];
     private static readonly HashSet<string> AllowedFileExtensionSet = new(AllowedFileExtensions, StringComparer.OrdinalIgnoreCase);
 
     public CacheMonitor(ILogger<CacheMonitor> logger, IpcManager ipcManager, LightlessConfigService configService,
         FileCacheManager fileDbManager, LightlessMediator mediator, PerformanceCollectorService performanceCollector, DalamudUtilService dalamudUtil,
-        FileCompactor fileCompactor) : base(logger, mediator)
+        FileCompactor fileCompactor, BtrfsCompressionManager btrfsCompressionManager) : base(logger, mediator)
     {
         _ipcManager = ipcManager;
         _configService = configService;
@@ -34,6 +46,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         _performanceCollector = performanceCollector;
         _dalamudUtil = dalamudUtil;
         _fileCompactor = fileCompactor;
+        _btrfsCompressionManager = btrfsCompressionManager;
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
             StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
@@ -48,20 +61,15 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
             StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
             InvokeScan();
         });
+        Mediator.Subscribe<DalamudLogoutMessage>(this, (_) =>
+        {
+            StopMonitoring();
+        });
         Mediator.Subscribe<PenumbraDirectoryChangedMessage>(this, (msg) =>
         {
             StartPenumbraWatcher(msg.ModDirectory);
             InvokeScan();
         });
-        if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(_ipcManager.Penumbra.ModDirectory))
-        {
-            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
-        }
-        if (configService.Current.HasValidSetup())
-        {
-            StartLightlessWatcher(configService.Current.CacheFolder);
-            InvokeScan();
-        }
 
         var token = _periodicCalculationTokenSource.Token;
         _ = Task.Run(async () =>
@@ -88,6 +96,36 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         }, token);
     }
 
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (_startupInitialized)
+        {
+            return Task.CompletedTask;
+        }
+
+        _startupInitialized = true;
+        _startupDuplicateSuppressUntilUtc = DateTime.UtcNow + StartupDuplicateSuppressDuration;
+
+        if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(_ipcManager.Penumbra.ModDirectory))
+        {
+            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
+        }
+
+        if (_configService.Current.HasValidSetup())
+        {
+            StartLightlessWatcher(_configService.Current.CacheFolder);
+            InvokeScan();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        StopMonitoring();
+        return Task.CompletedTask;
+    }
+
     public long CurrentFileProgress => _currentFileProgress;
     public long FileCacheSize { get; set; }
     public long FileCacheDriveFree { get; set; }
@@ -104,8 +142,18 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
 
     record WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null, bool IsDirectory = false);  
     private readonly record struct CacheEvictionCandidate(string FullPath, long Size, DateTime LastAccessTime);
+    private enum CacheEvictionState
+    {
+        Deleted,
+        AlreadyMissing,
+        Locked,
+        Failed
+    }
+
+    private readonly record struct CacheEvictionOutcome(CacheEvictionState State, Exception? Exception = null);
     private readonly Dictionary<string, WatcherChange> _watcherChanges = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, WatcherChange> _lightlessChanges = new(StringComparer.OrdinalIgnoreCase);
+    private const int CacheEvictionDeleteAttempts = 3;
 
     public void StopMonitoring()
     {
@@ -114,39 +162,74 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         PenumbraWatcher?.Dispose();
         LightlessWatcher = null;
         PenumbraWatcher = null;
+        _lightlessWatcherPath = null;
+        _penumbraWatcherPath = null;
     }
 
     public bool StorageisNTFS { get; private set; } = false;
 
     public bool StorageIsBtrfs { get ; private set; } = false;
 
+    private static string? NormalizeWatcherPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(path)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
     public void StartLightlessWatcher(string? lightlessPath)
     {
-        LightlessWatcher?.Dispose();
-        if (string.IsNullOrEmpty(lightlessPath) || !Directory.Exists(lightlessPath))
+        var normalizedPath = NormalizeWatcherPath(lightlessPath);
+        if (string.IsNullOrEmpty(normalizedPath) || !Directory.Exists(normalizedPath))
         {
+            LightlessWatcher?.Dispose();
             LightlessWatcher = null;
+            _lightlessWatcherPath = null;
             Logger.LogWarning("Lightless file path is not set, cannot start the FSW for Lightless.");
             return;
         }
+
+        if (LightlessWatcher != null
+            && string.Equals(_lightlessWatcherPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!LightlessWatcher.EnableRaisingEvents)
+            {
+                LightlessWatcher.EnableRaisingEvents = true;
+            }
+
+            return;
+        }
+
+        LightlessWatcher?.Dispose();
         var fsType = FileSystemHelper.GetFilesystemType(_configService.Current.CacheFolder, _dalamudUtil.IsWine);
 
-        if (fsType == FileSystemHelper.FilesystemType.NTFS && !_dalamudUtil.IsWine)
+        StorageisNTFS = fsType == FileSystemHelper.FilesystemType.NTFS && !_dalamudUtil.IsWine;
+        StorageIsBtrfs = fsType == FileSystemHelper.FilesystemType.Btrfs;
+
+        if (StorageisNTFS)
+            Logger.LogInformation("Lightless Storage is on NTFS drive");
+
+        if (StorageIsBtrfs)
         {
-            StorageisNTFS = true;
-            Logger.LogInformation("Lightless Storage is on NTFS drive: {isNtfs}", StorageisNTFS);
+            Logger.LogInformation("Lightless Storage is on BTRFS drive");
+            _btrfsCompressionManager.Initialize(normalizedPath);
         }
 
-        if (fsType == FileSystemHelper.FilesystemType.Btrfs)
-        {
-            StorageIsBtrfs = true;
-            Logger.LogInformation("Lightless Storage is on BTRFS drive: {isBtrfs}", StorageIsBtrfs);
-        }
-
-        Logger.LogDebug("Initializing Lightless FSW on {path}", lightlessPath);
+        Logger.LogDebug("Initializing Lightless FSW on {path}", normalizedPath);
         LightlessWatcher = new()
         {
-            Path = lightlessPath,
+            Path = normalizedPath,
             InternalBufferSize = 8388608,
             NotifyFilter = NotifyFilters.CreationTime
                 | NotifyFilters.LastWrite
@@ -160,6 +243,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         LightlessWatcher.Deleted += LightlessWatcher_FileChanged;
         LightlessWatcher.Created += LightlessWatcher_FileChanged;
         LightlessWatcher.EnableRaisingEvents = true;
+        _lightlessWatcherPath = normalizedPath;
     }
 
     private void LightlessWatcher_FileChanged(object sender, FileSystemEventArgs e)
@@ -176,18 +260,32 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
 
     public void StartPenumbraWatcher(string? penumbraPath)
     {
-        PenumbraWatcher?.Dispose();
-        if (string.IsNullOrEmpty(penumbraPath))
+        var normalizedPath = NormalizeWatcherPath(penumbraPath);
+        if (string.IsNullOrEmpty(normalizedPath) || !Directory.Exists(normalizedPath))
         {
+            PenumbraWatcher?.Dispose();
             PenumbraWatcher = null;
+            _penumbraWatcherPath = null;
             Logger.LogWarning("Penumbra is not connected or the path is not set, cannot start FSW for Penumbra.");
             return;
         }
 
-        Logger.LogDebug("Initializing Penumbra FSW on {path}", penumbraPath);
+        if (PenumbraWatcher != null
+            && string.Equals(_penumbraWatcherPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!PenumbraWatcher.EnableRaisingEvents)
+            {
+                PenumbraWatcher.EnableRaisingEvents = true;
+            }
+
+            return;
+        }
+
+        PenumbraWatcher?.Dispose();
+        Logger.LogDebug("Initializing Penumbra FSW on {path}", normalizedPath);
         PenumbraWatcher = new()
         {
-            Path = penumbraPath,
+            Path = normalizedPath,
             InternalBufferSize = 8388608,
             NotifyFilter = NotifyFilters.CreationTime
                 | NotifyFilters.LastWrite
@@ -203,6 +301,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         PenumbraWatcher.Changed += Fs_Changed;
         PenumbraWatcher.Renamed += Fs_Renamed;
         PenumbraWatcher.EnableRaisingEvents = true;
+        _penumbraWatcherPath = normalizedPath;
     }
 
     private void Fs_Changed(object sender, FileSystemEventArgs e)
@@ -376,7 +475,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
             }
 
             if (anyCsvChange)
-                _fileDbManager.WriteOutFullCsv();
+                _fileDbManager.RequestCsvCheckpoint();
         }
     }
 
@@ -483,44 +582,104 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
 
     public void InvokeScan()
     {
-        TotalFiles = 0;
-        _currentFileProgress = 0;
-        _scanCancellationTokenSource = _scanCancellationTokenSource?.CancelRecreate() ?? new CancellationTokenSource();
-        var token = _scanCancellationTokenSource.Token;
-        _ = Task.Run(async () =>
+        lock (_scanGate)
         {
-            Logger.LogDebug("Starting Full File Scan");
-            TotalFiles = 0;
-            _currentFileProgress = 0;
-            while (_dalamudUtil.IsOnFrameworkThread)
+            var now = DateTime.UtcNow;
+            if (_scanWorkerRunning)
             {
-                Logger.LogWarning("Scanner is on framework, waiting for leaving thread before continuing");
-                await Task.Delay(250, token).ConfigureAwait(false);
+                if (now <= _startupDuplicateSuppressUntilUtc
+                    && now - _scanStartedUtc < ScanDuplicateSuppressWindow)
+                {
+                    Logger.LogTrace("Ignoring duplicate full scan request inside startup suppress window");
+                }
+                else
+                {
+                    _scanRerunPending = true;
+                }
+
+                return;
             }
 
-            Thread scanThread = new(() =>
+            _scanWorkerRunning = true;
+            _scanRerunPending = false;
+            _scanStartedUtc = now;
+        }
+
+        _ = Task.Run(RunQueuedScansAsync);
+    }
+
+    private async Task RunQueuedScansAsync()
+    {
+        try
+        {
+            while (true)
             {
-                try
+                _scanCancellationTokenSource = _scanCancellationTokenSource?.CancelRecreate() ?? new CancellationTokenSource();
+                await RunSingleFullScanAsync(_scanCancellationTokenSource.Token).ConfigureAwait(false);
+
+                lock (_scanGate)
                 {
-                    _performanceCollector.LogPerformance(this, $"FullFileScan", () => FullFileScan(token));
+                    if (!_scanRerunPending)
+                    {
+                        _scanWorkerRunning = false;
+                        return;
+                    }
+
+                    _scanRerunPending = false;
+                    _scanStartedUtc = DateTime.UtcNow;
+                    Logger.LogDebug("Running coalesced full scan request");
                 }
-                catch (Exception ex)
-                {
-                    Logger.LogError(ex, "Error during Full File Scan");
-                }
-            })
-            {
-                Priority = ThreadPriority.Lowest,
-                IsBackground = true
-            };
-            scanThread.Start();
-            while (scanThread.IsAlive)
-            {
-                await Task.Delay(250, token).ConfigureAwait(false);
             }
-            TotalFiles = 0;
-            _currentFileProgress = 0;
-        }, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // ignore cancellation during dispose
+        }
+        finally
+        {
+            lock (_scanGate)
+            {
+                _scanWorkerRunning = false;
+                _scanRerunPending = false;
+            }
+        }
+    }
+
+    private async Task RunSingleFullScanAsync(CancellationToken token)
+    {
+        Logger.LogDebug("Starting Full File Scan");
+        TotalFiles = 0;
+        _currentFileProgress = 0;
+
+        while (_dalamudUtil.IsOnFrameworkThread)
+        {
+            Logger.LogWarning("Scanner is on framework, waiting for leaving thread before continuing");
+            await Task.Delay(250, token).ConfigureAwait(false);
+        }
+
+        Thread scanThread = new(() =>
+        {
+            try
+            {
+                _performanceCollector.LogPerformance(this, $"FullFileScan", () => FullFileScan(token));
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Error during Full File Scan");
+            }
+        })
+        {
+            Priority = ThreadPriority.Lowest,
+            IsBackground = true
+        };
+        scanThread.Start();
+        while (scanThread.IsAlive)
+        {
+            await Task.Delay(250, token).ConfigureAwait(false);
+        }
+
+        TotalFiles = 0;
+        _currentFileProgress = 0;
     }
 
     public void RecalculateFileCacheSize(CancellationToken token)
@@ -572,14 +731,18 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         {
             var oldestFile = candidates[index];
 
-            try
+            var eviction = EvictCacheCandidate(oldestFile, cacheFolder, token);
+            if (eviction.State is CacheEvictionState.Deleted or CacheEvictionState.AlreadyMissing)
             {
-                EvictCacheCandidate(oldestFile, cacheFolder);
                 FileCacheSize -= oldestFile.Size;
             }
-            catch (Exception ex)
+            else if (eviction.State == CacheEvictionState.Locked)
             {
-                Logger.LogTrace(ex, "Failed to delete old file {file}", oldestFile.FullPath);
+                Logger.LogTrace(eviction.Exception, "Deferred cache eviction for locked file {file}", oldestFile.FullPath);
+            }
+            else if (eviction.State == CacheEvictionState.Failed)
+            {
+                Logger.LogTrace(eviction.Exception, "Failed to delete old file {file}", oldestFile.FullPath);
             }
 
             index++;
@@ -637,24 +800,88 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
         }
     }
 
-    private void EvictCacheCandidate(CacheEvictionCandidate candidate, string cacheFolder)
+    private CacheEvictionOutcome EvictCacheCandidate(CacheEvictionCandidate candidate, string cacheFolder, CancellationToken token)
     {
-        if (TryGetCacheHashAndPrefixedPath(candidate.FullPath, cacheFolder, out var hash, out var prefixedPath))
+        if (!CanDeleteEvictionCandidate(candidate.FullPath))
         {
-            _fileDbManager.RemoveHashedFile(hash, prefixedPath);
+            return new CacheEvictionOutcome(
+                CacheEvictionState.Failed,
+                new InvalidOperationException($"Refusing to evict unmanaged cache path: {candidate.FullPath}"));
+        }
+
+        var deleteResult = TryDeleteFileWithRetry(candidate.FullPath, token);
+        if (deleteResult.State is not (CacheEvictionState.Deleted or CacheEvictionState.AlreadyMissing))
+        {
+            return deleteResult;
         }
 
         try
         {
-            if (File.Exists(candidate.FullPath))
+            if (TryGetCacheHashAndPrefixedPath(candidate.FullPath, cacheFolder, out var hash, out var prefixedPath))
             {
-                File.Delete(candidate.FullPath);
+                _fileDbManager.RemoveHashedFile(hash, prefixedPath);
             }
         }
         catch (Exception ex)
         {
-            Logger.LogTrace(ex, "Failed to delete old file {file}", candidate.FullPath);
+            Logger.LogTrace(ex, "Failed to remove cache DB entry for evicted file {file}", candidate.FullPath);
         }
+
+        return deleteResult;
+    }
+
+    private bool CanDeleteEvictionCandidate(string fullPath)
+    {
+        return _fileDbManager.CanMutateCacheFilePath(fullPath);
+    }
+
+    private static CacheEvictionOutcome TryDeleteFileWithRetry(string fullPath, CancellationToken token)
+    {
+        Exception? lastError = null;
+        for (var attempt = 0; attempt < CacheEvictionDeleteAttempts; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+
+            try
+            {
+                if (!File.Exists(fullPath))
+                {
+                    return new CacheEvictionOutcome(CacheEvictionState.AlreadyMissing);
+                }
+
+                var attributes = File.GetAttributes(fullPath);
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(fullPath, attributes & ~FileAttributes.ReadOnly);
+                }
+
+                File.Delete(fullPath);
+                return new CacheEvictionOutcome(CacheEvictionState.Deleted);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (Exception ex)
+            {
+                return new CacheEvictionOutcome(CacheEvictionState.Failed, ex);
+            }
+
+            if (attempt < CacheEvictionDeleteAttempts - 1)
+            {
+                var retryDelay = TimeSpan.FromMilliseconds(75 * (attempt + 1));
+                if (token.WaitHandle.WaitOne(retryDelay))
+                {
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+        }
+
+        return new CacheEvictionOutcome(CacheEvictionState.Locked, lastError);
     }
 
     private static bool TryGetCacheHashAndPrefixedPath(string filePath, string cacheFolder, out string hash, out string prefixedPath)
@@ -777,6 +1004,23 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
                                 .AsParallel()
                                 .Where(f =>
                                 {
+                                    var extension = Path.GetExtension(f);
+                                    if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        return false;
+                                    }
+
+                                    if (extension.Equals(".bin", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        var baseName = Path.GetFileNameWithoutExtension(f);
+                                        var isHashNamedBin = !string.IsNullOrWhiteSpace(baseName)
+                                            && (baseName.Length == 40 || baseName.Length == 64);
+                                        if (isHashNamedBin && File.Exists(f + ".etag"))
+                                        {
+                                            return false;
+                                        }
+                                    }
+
                                     var val = f.Split('\\')[^1];
                                     return val.Length == 40 || (val.Split('.').FirstOrDefault()?.Length ?? 0) == 40;
                                 });
@@ -892,7 +1136,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase
                 _fileDbManager.RemoveHashedFile(entity.Hash, entity.PrefixedFilePath);
             }
 
-            _fileDbManager.WriteOutFullCsv();
+            _fileDbManager.RequestCsvCheckpoint();
         }
 
         Logger.LogTrace("Scanner validated existing db files");

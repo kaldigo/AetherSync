@@ -1,0 +1,126 @@
+using Dalamud.Plugin.Services;
+using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Services.PairProcessing;
+using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Services.TextureCompression;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace LightlessSync.PlayerData.Factories;
+
+public sealed class PairHandlerFactory
+{
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly LightlessMediator _mediator;
+    private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
+    private readonly IpcManager _ipcManager;
+    private readonly FileDownloadManagerFactory _fileDownloadManagerFactory;
+    private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
+    private readonly DalamudUtilService _dalamudUtilService;
+    private readonly ActorObjectService _actorObjectService;
+    private readonly IFramework _framework;
+    private readonly IHostApplicationLifetime _lifetime;
+    private readonly FileCacheManager _fileCacheManager;
+    private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
+    private readonly PlayerPerformanceService _playerPerformanceService;
+    private readonly PairProcessingLimiter _pairProcessingLimiter;
+    private readonly ServerConfigurationManager _serverConfigManager;
+    private readonly TextureDownscaleService _textureDownscaleService;
+    private readonly ModelDecimationService _modelDecimationService;
+    private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
+    private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
+    private readonly XivDataAnalyzer _modelAnalyzer;
+    private readonly LightlessConfigService _configService;
+    private readonly BlacklistService _blacklistService;
+
+    public PairHandlerFactory(
+        ILoggerFactory loggerFactory,
+        LightlessMediator mediator,
+        GameObjectHandlerFactory gameObjectHandlerFactory,
+        IpcManager ipcManager,
+        FileDownloadManagerFactory fileDownloadManagerFactory,
+        PluginWarningNotificationService pluginWarningNotificationManager,
+        DalamudUtilService dalamudUtilService,
+        ActorObjectService actorObjectService,
+        IFramework framework,
+        IHostApplicationLifetime lifetime,
+        FileCacheManager fileCacheManager,
+        PlayerPerformanceConfigService playerPerformanceConfigService,
+        PlayerPerformanceService playerPerformanceService,
+        PairProcessingLimiter pairProcessingLimiter,
+        ServerConfigurationManager serverConfigManager,
+        TextureDownscaleService textureDownscaleService,
+        ModelDecimationService modelDecimationService,
+        PairPerformanceMetricsCache pairPerformanceMetricsCache,
+        PenumbraTempCollectionJanitor tempCollectionJanitor,
+        XivDataAnalyzer modelAnalyzer,
+        LightlessConfigService configService,
+        BlacklistService blacklistService)
+    {
+        _loggerFactory = loggerFactory;
+        _mediator = mediator;
+        _gameObjectHandlerFactory = gameObjectHandlerFactory;
+        _ipcManager = ipcManager;
+        _fileDownloadManagerFactory = fileDownloadManagerFactory;
+        _pluginWarningNotificationManager = pluginWarningNotificationManager;
+        _dalamudUtilService = dalamudUtilService;
+        _actorObjectService = actorObjectService;
+        _framework = framework;
+        _lifetime = lifetime;
+        _fileCacheManager = fileCacheManager;
+        _playerPerformanceConfigService = playerPerformanceConfigService;
+        _playerPerformanceService = playerPerformanceService;
+        _pairProcessingLimiter = pairProcessingLimiter;
+        _serverConfigManager = serverConfigManager;
+        _textureDownscaleService = textureDownscaleService;
+        _modelDecimationService = modelDecimationService;
+        _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
+        _tempCollectionJanitor = tempCollectionJanitor;
+        _modelAnalyzer = modelAnalyzer;
+        _configService = configService;
+        _blacklistService = blacklistService;
+    }
+
+    public IPairHandler Create(Pair pair)
+    {
+        ArgumentNullException.ThrowIfNull(pair);
+
+        if (string.IsNullOrWhiteSpace(pair.Ident))
+        {
+            throw new InvalidOperationException($"Cannot create handler for pair {pair.UserData.UID}: ident is missing.");
+        }
+
+        var downloadManager = _fileDownloadManagerFactory.Create();
+        return new PairHandler(
+            _loggerFactory.CreateLogger<PairHandler>(),
+            _mediator,
+            pair,
+            _gameObjectHandlerFactory,
+            _ipcManager,
+            downloadManager,
+            _pluginWarningNotificationManager,
+            _dalamudUtilService,
+            _framework,
+            _actorObjectService,
+            _lifetime,
+            _fileCacheManager,
+            _playerPerformanceConfigService,
+            _playerPerformanceService,
+            _pairProcessingLimiter,
+            _serverConfigManager,
+            _textureDownscaleService,
+            _modelDecimationService,
+            _pairPerformanceMetricsCache,
+            _tempCollectionJanitor,
+            _modelAnalyzer,
+            _configService,
+            _blacklistService);
+    }
+}

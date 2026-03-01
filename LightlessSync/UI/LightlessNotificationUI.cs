@@ -21,10 +21,14 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private const float _windowPaddingOffset = 6f;
     private const float _slideAnimationDistance = 100f;
     private const float _outAnimationSpeedMultiplier = 0.7f;
-    private const float _contentPaddingX = 10f;
-    private const float _contentPaddingY = 6f;
-    private const float _titleMessageSpacing = 4f;
-    private const float _actionButtonSpacing = 8f;
+    private const float _contentPaddingX = 12f;
+    private const float _contentPaddingY = 10f;
+    private const float _titleMessageSpacing = 8f;
+    private const float _notificationRounding = 7f;
+    private const float _borderSize = 1f;
+    private const float _borderAlpha = 0.55f;
+    private const float _actionButtonSpacing = 6f;
+    private const float _bottomPadding = 2f;
 
     private readonly List<LightlessNotification> _notifications = [];
     private readonly Lock _notificationLock = new();
@@ -322,7 +326,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         
         using var child = ImRaii.Child($"notification_{notification.Id}", 
             new Vector2(notificationWidth, notificationHeight), 
-            false, ImGuiWindowFlags.NoScrollbar);
+            false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoBackground);
             
         if (child.Success)
         {
@@ -342,12 +346,12 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var bgColor = CalculateBackgroundColor(notification, alpha, ImGui.IsWindowHovered(), accentColor);
         var accentColorWithAlpha = accentColor;
         accentColorWithAlpha.W *= alpha;
+        
+        var cornerFlags = GetEdgeAwareCornerFlags();
 
-        DrawShadow(drawList, windowPos, windowSize, alpha);
         HandleClickToDismiss(notification);
-        DrawBackground(drawList, windowPos, windowSize, bgColor);
-        DrawAccentBar(drawList, windowPos, windowSize, accentColorWithAlpha);
-        DrawDurationProgressBar(notification, alpha, windowPos, windowSize, drawList);
+        DrawBackground(drawList, windowPos, windowSize, bgColor, cornerFlags);
+        DrawDurationProgressBar(notification, alpha, windowPos, windowSize, drawList, accentColorWithAlpha);
         
         // Draw download progress bar above duration bar for download notifications
         if (notification.Type == NotificationType.Download && notification.ShowProgress)
@@ -355,7 +359,9 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             DrawDownloadProgressBar(notification, alpha, windowPos, windowSize, drawList);
         }
         
-        DrawNotificationText(notification, alpha);
+        // Draw border last so it's always on top
+        DrawBorder(drawList, windowPos, windowSize, accentColor, alpha, cornerFlags);
+        DrawNotificationText(notification, alpha, accentColorWithAlpha);
     }
     
     private Vector4 CalculateBackgroundColor(LightlessNotification notification, float alpha, bool isHovered, Vector4 accentColor)
@@ -395,18 +401,6 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         return bgColor;
     }
     
-    private static void DrawShadow(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, float alpha)
-    {
-        var shadowOffset = new Vector2(1f, 1f);
-        var shadowColor = new Vector4(0f, 0f, 0f, 0.4f * alpha);
-        drawList.AddRectFilled(
-            windowPos + shadowOffset,
-            windowPos + windowSize + shadowOffset,
-            ImGui.ColorConvertFloat4ToU32(shadowColor),
-            3f
-        );
-    }
-    
     private void HandleClickToDismiss(LightlessNotification notification)
     {
         var pos = ImGui.GetWindowPos();
@@ -423,69 +417,81 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
     }
     
-    private static void DrawBackground(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 bgColor)
+    private static void DrawBackground(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 bgColor, ImDrawFlags cornerFlags)
     {
+        var scale = ImGuiHelpers.GlobalScale;
+        var rounding = _notificationRounding * scale;
         drawList.AddRectFilled(
             windowPos,
             windowPos + windowSize,
             ImGui.ColorConvertFloat4ToU32(bgColor),
-            3f
+            rounding,
+            cornerFlags
         );
     }
     
-    private void DrawAccentBar(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 accentColor)
+    private static void DrawBorder(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 accentColor, float alpha, ImDrawFlags cornerFlags)
     {
-        var accentWidth = _configService.Current.NotificationAccentBarWidth;
-        if (accentWidth <= 0f) return;
-        
-        var corner = _configService.Current.NotificationCorner;
-        Vector2 accentStart, accentEnd;
-        
-        if (corner == NotificationCorner.Left)
-        {
-            accentStart = windowPos + new Vector2(windowSize.X - accentWidth, 0);
-            accentEnd = windowPos + windowSize;
-        }
-        else
-        {
-            accentStart = windowPos;
-            accentEnd = windowPos + new Vector2(accentWidth, windowSize.Y);
-        }
-        
-        drawList.AddRectFilled(
-            accentStart,
-            accentEnd,
-            ImGui.ColorConvertFloat4ToU32(accentColor),
-            3f
+        var scale = ImGuiHelpers.GlobalScale;
+        var rounding = _notificationRounding * scale;
+        var borderThickness = _borderSize * scale;
+        var borderColor = new Vector4(accentColor.X, accentColor.Y, accentColor.Z, _borderAlpha * alpha);
+        drawList.AddRect(
+            windowPos,
+            windowPos + windowSize,
+            ImGui.ColorConvertFloat4ToU32(borderColor),
+            rounding,
+            cornerFlags,
+            borderThickness
         );
     }
-
-    private static void DrawDurationProgressBar(LightlessNotification notification, float alpha, Vector2 windowPos, Vector2 windowSize, ImDrawListPtr drawList)
+    
+    private void DrawDurationProgressBar(LightlessNotification notification, float alpha, Vector2 windowPos, Vector2 windowSize, ImDrawListPtr drawList, Vector4 accentColor)
     {
+        var scale = ImGuiHelpers.GlobalScale;
         var progress = CalculateDurationProgress(notification);
-        var progressBarColor = UIColors.Get("LightlessBlue");
-        var progressHeight = 2f;
-        var progressY = windowPos.Y + windowSize.Y - progressHeight;
-        var progressWidth = windowSize.X * progress;
-
-        DrawProgressBackground(drawList, windowPos, windowSize, progressY, progressHeight, progressBarColor, alpha);
+        var progressWidth = _configService.Current.NotificationDurationBarWidth * scale;
         
-        if (progress > 0)
+        var corner = _configService.Current.NotificationCorner;
+        var isLeft = corner == NotificationCorner.Left;
+        
+        // Vertical bar on the edge side (non-rounded side)
+        float barX = isLeft ? windowPos.X : windowPos.X + windowSize.X - progressWidth;
+        float progressHeight = windowSize.Y * (1f - progress);
+
+        // Draw accent-colored background for duration bar (full height, dimmed)
+        var bgColor = accentColor;
+        bgColor.W *= 0.3f * alpha;
+        drawList.AddRectFilled(
+            new Vector2(barX, windowPos.Y),
+            new Vector2(barX + progressWidth, windowPos.Y + windowSize.Y),
+            ImGui.ColorConvertFloat4ToU32(bgColor)
+        );
+        
+        // Draw remaining duration (fills from bottom to top as time passes)
+        if (progress < 1f)
         {
-            DrawProgressForeground(drawList, windowPos, progressY, progressHeight, progressWidth, progressBarColor, alpha);
+            var progressColor = accentColor;
+            progressColor.W *= alpha;
+            
+            drawList.AddRectFilled(
+                new Vector2(barX, windowPos.Y + progressHeight),
+                new Vector2(barX + progressWidth, windowPos.Y + windowSize.Y),
+                ImGui.ColorConvertFloat4ToU32(progressColor)
+            );
         }
     }
     
     private static void DrawDownloadProgressBar(LightlessNotification notification, float alpha, Vector2 windowPos, Vector2 windowSize, ImDrawListPtr drawList)
     {
+        var scale = ImGuiHelpers.GlobalScale;
         var progress = Math.Clamp(notification.Progress, 0f, 1f);
         var progressBarColor = UIColors.Get("LightlessGreen");
-        var progressHeight = 3f;
-        // Position above the duration bar (2px duration bar + 1px spacing)
-        var progressY = windowPos.Y + windowSize.Y - progressHeight - 3f;
+        var progressHeight = 3f * scale;
+        var progressY = windowPos.Y + windowSize.Y - progressHeight;
         var progressWidth = windowSize.X * progress;
 
-        DrawProgressBackground(drawList, windowPos, windowSize, progressY, progressHeight, progressBarColor, alpha);
+        DrawProgressBackground(drawList, windowPos, progressY, progressHeight, windowSize.X, progressBarColor, alpha);
         
         if (progress > 0)
         {
@@ -500,14 +506,13 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         return Math.Min(1.0f, (float)(elapsed.TotalSeconds / notification.Duration.TotalSeconds));
     }
     
-    private static void DrawProgressBackground(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, float progressY, float progressHeight, Vector4 progressBarColor, float alpha)
+    private static void DrawProgressBackground(ImDrawListPtr drawList, Vector2 windowPos, float progressY, float progressHeight, float windowWidth, Vector4 progressBarColor, float alpha)
     {
-        var bgProgressColor = new Vector4(progressBarColor.X * 0.3f, progressBarColor.Y * 0.3f, progressBarColor.Z * 0.3f, 0.5f * alpha);
+        var bgProgressColor = new Vector4(progressBarColor.X * 0.3f, progressBarColor.Y * 0.3f, progressBarColor.Z * 0.3f, 0.3f * alpha);
         drawList.AddRectFilled(
             new Vector2(windowPos.X, progressY),
-            new Vector2(windowPos.X + windowSize.X, progressY + progressHeight),
-            ImGui.ColorConvertFloat4ToU32(bgProgressColor),
-            0f
+            new Vector2(windowPos.X + windowWidth, progressY + progressHeight),
+            ImGui.ColorConvertFloat4ToU32(bgProgressColor)
         );
     }
     
@@ -515,23 +520,29 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     {
         var progressColor = progressBarColor;
         progressColor.W *= alpha;
+        
         drawList.AddRectFilled(
             new Vector2(windowPos.X, progressY),
             new Vector2(windowPos.X + progressWidth, progressY + progressHeight),
-            ImGui.ColorConvertFloat4ToU32(progressColor),
-            0f
+            ImGui.ColorConvertFloat4ToU32(progressColor)
         );
     }
 
-    private void DrawNotificationText(LightlessNotification notification, float alpha)
+    private void DrawNotificationText(LightlessNotification notification, float alpha, Vector4 accentColor)
     {
+        var scale = ImGuiHelpers.GlobalScale;
         var contentPos = new Vector2(_contentPaddingX, _contentPaddingY);
         var windowSize = ImGui.GetWindowSize();
         var contentWidth = CalculateContentWidth(windowSize.X);
         
+        using var _ = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
+        
         ImGui.SetCursorPos(contentPos);
         
         var titleHeight = DrawTitle(notification, contentWidth, alpha);
+        
+        DrawTitleSeparator(contentPos, contentWidth, titleHeight, accentColor);
+        
         DrawMessage(notification, contentPos, contentWidth, titleHeight, alpha);
         
         if (HasActions(notification))
@@ -539,6 +550,21 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             PositionActionsAtBottom(windowSize.Y);
             DrawNotificationActions(notification, contentWidth, alpha);
         }
+    }
+    
+    private static void DrawTitleSeparator(Vector2 contentPos, float contentWidth, float titleHeight, Vector4 accentColor)
+    {
+        var drawList = ImGui.GetWindowDrawList();
+        var windowPos = ImGui.GetWindowPos();
+        var scale = ImGuiHelpers.GlobalScale;
+        var separatorY = windowPos.Y + contentPos.Y + titleHeight + (2f * scale);
+        var separatorHeight = 2f * scale;
+        
+        drawList.AddRectFilled(
+            new Vector2(windowPos.X + contentPos.X, separatorY),
+            new Vector2(windowPos.X + contentPos.X + contentWidth, separatorY + separatorHeight),
+            ImGui.ColorConvertFloat4ToU32(accentColor)
+        );
     }
     
     private static float CalculateContentWidth(float windowWidth) => 
@@ -707,7 +733,8 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         if (ImGui.IsItemActive())
             buttonColor = ImGui.GetColorU32(ImGuiCol.ButtonActive);
         
-        drawList.AddRectFilled(buttonMin, buttonMax, buttonColor, 3f);
+        var scale = ImGuiHelpers.GlobalScale;
+        drawList.AddRectFilled(buttonMin, buttonMax, buttonColor, _notificationRounding * scale * 0.5f);
         
         var iconPos = buttonMin + new Vector2((buttonSize.X - totalTextWidth) / 2f, (buttonSize.Y - iconSize.Y) / 2f);
         var textPos = iconPos + new Vector2(iconSize.X + spacing, (iconSize.Y - textSize.Y) / 2f);
@@ -729,9 +756,11 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private float CalculateNotificationHeight(LightlessNotification notification)
     {
         var contentWidth = CalculateContentWidth(_configService.Current.NotificationWidth);
-        var height = 12f;
+        var scale = ImGuiHelpers.GlobalScale;
+        var height = _contentPaddingY;
         
         height += CalculateTitleHeight(notification, contentWidth);
+        height += _titleMessageSpacing;
         height += CalculateMessageHeight(notification, contentWidth);
         
         if (notification.ShowProgress)
@@ -741,9 +770,13 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         
         if (notification.Actions.Count > 0)
         {
-            height += ImGui.GetStyle().ItemSpacing.Y;
+            height += 8f * scale;
             height += ImGui.GetFrameHeight();
-            height += 12f;
+            height += _contentPaddingY;
+        }
+        else
+        {
+            height += _bottomPadding;
         }
         
         return Math.Clamp(height, _notificationMinHeight, _notificationMaxHeight);
@@ -779,5 +812,21 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
             _ => UIColors.Get("LightlessPurple")
         };
+    }
+    
+    private ImDrawFlags GetEdgeAwareCornerFlags()
+    {
+        var corner = _configService.Current.NotificationCorner;
+        return corner == NotificationCorner.Left
+            ? ImDrawFlags.RoundCornersRight
+            : ImDrawFlags.RoundCornersLeft;
+    }
+    
+    private ImDrawFlags GetEdgeAwareBottomCornerFlags()
+    {
+        var corner = _configService.Current.NotificationCorner;
+        return corner == NotificationCorner.Left
+            ? ImDrawFlags.RoundCornersBottomRight
+            : ImDrawFlags.RoundCornersBottomLeft;
     }
 }

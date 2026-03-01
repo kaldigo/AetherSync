@@ -8,12 +8,14 @@ public sealed class AssetProcessingQueue : IDisposable
 {
     private const int LogThresholdMs = 500;
     private const int WarnThresholdMs = 5000;
+    private static readonly TimeSpan WorkerRestartDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan WorkerJoinTimeout = TimeSpan.FromSeconds(2);
 
     private readonly BlockingCollection<WorkItem> _queue = new();
     private readonly Thread[] _workers;
     private readonly ILogger _logger;
     private readonly string _name;
+    private int _activeWorkers;
     private int _disposeState;
 
     public AssetProcessingQueue(ILogger logger, string name, int workerCount = 2)
@@ -26,7 +28,7 @@ public sealed class AssetProcessingQueue : IDisposable
         for (var i = 0; i < resolvedWorkerCount; i++)
         {
             var workerIndex = i + 1;
-            var worker = new Thread(Run)
+            var worker = new Thread(() => RunSupervisedWorker(workerIndex))
             {
                 IsBackground = true,
                 Name = $"{_name}#{workerIndex}"
@@ -72,11 +74,28 @@ public sealed class AssetProcessingQueue : IDisposable
         return completion.Task;
     }
 
-    private void Run()
+    public AssetProcessingQueueMetrics GetMetrics()
+        => new(_queue.Count, Volatile.Read(ref _activeWorkers), _workers.Length);
+
+    private void RunSupervisedWorker(int workerIndex)
+    {
+        QueueWorkerSupervisor.RunSupervisedWorkerAsync(
+                _logger,
+                _name,
+                workerIndex,
+                WorkerRestartDelay,
+                CancellationToken.None,
+                (_, token) => RunWorkerAsync(token),
+                ShouldStopWorkers)
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    private Task RunWorkerAsync(CancellationToken token)
     {
         try
         {
-            foreach (var item in _queue.GetConsumingEnumerable())
+            foreach (var item in _queue.GetConsumingEnumerable(token))
             {
                 if (item.Token.IsCancellationRequested)
                 {
@@ -95,6 +114,7 @@ public sealed class AssetProcessingQueue : IDisposable
                 }
 
                 var startTimestamp = Stopwatch.GetTimestamp();
+                Interlocked.Increment(ref _activeWorkers);
                 try
                 {
                     item.Work(item.Token).GetAwaiter().GetResult();
@@ -102,8 +122,8 @@ public sealed class AssetProcessingQueue : IDisposable
                 }
                 catch (OperationCanceledException ex)
                 {
-                    var token = ex.CancellationToken.IsCancellationRequested ? ex.CancellationToken : item.Token;
-                    item.Completion.TrySetCanceled(token);
+                    var canceledToken = ex.CancellationToken.IsCancellationRequested ? ex.CancellationToken : item.Token;
+                    item.Completion.TrySetCanceled(canceledToken);
                 }
                 catch (Exception ex)
                 {
@@ -112,6 +132,7 @@ public sealed class AssetProcessingQueue : IDisposable
                 }
                 finally
                 {
+                    Interlocked.Decrement(ref _activeWorkers);
                     var durationMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
                     if (durationMs >= WarnThresholdMs)
                     {
@@ -124,19 +145,24 @@ public sealed class AssetProcessingQueue : IDisposable
                 }
             }
         }
-        catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) != 0)
+        catch (OperationCanceledException) when (token.IsCancellationRequested || ShouldStopWorkers())
         {
             // stop the q
         }
-        catch (InvalidOperationException) when (Volatile.Read(ref _disposeState) != 0)
+        catch (ObjectDisposedException) when (ShouldStopWorkers())
         {
             // stop the q
         }
-        catch (Exception ex)
+        catch (InvalidOperationException) when (ShouldStopWorkers())
         {
-            _logger.LogWarning(ex, "Asset queue {Queue} worker terminated unexpectedly.", _name);
+            // stop the q
         }
+
+        return Task.CompletedTask;
     }
+
+    private bool ShouldStopWorkers()
+        => Volatile.Read(ref _disposeState) != 0 || _queue.IsAddingCompleted;
 
     public void Dispose()
     {
@@ -180,3 +206,8 @@ public sealed class AssetProcessingQueue : IDisposable
         string Label,
         long EnqueuedAt);
 }
+
+public readonly record struct AssetProcessingQueueMetrics(
+    int PendingCount,
+    int ActiveCount,
+    int WorkerCount);

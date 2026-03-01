@@ -14,7 +14,6 @@ using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
@@ -53,7 +52,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly LightlessConfigService _configService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
-    private readonly Lazy<PairFactory> _pairFactory;
     private PairUniqueIdentifier? _FocusPairIdent;
     private IGameObject? _FocusOriginalTarget;
     private uint? _classJobId = 0;
@@ -69,7 +67,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public DalamudUtilService(ILogger<DalamudUtilService> logger, IClientState clientState, IObjectTable objectTable, IFramework framework,
         IGameGui gameGui, ICondition condition, IDataManager gameData, ITargetManager targetManager, IGameConfig gameConfig, IPlayerState playerState,
         ActorObjectService actorObjectService, DrawObjectTrackingService drawObjectTracking, BlockedCharacterHandler blockedCharacterHandler, LightlessMediator mediator, PerformanceCollectorService performanceCollector,
-        LightlessConfigService configService, PlayerPerformanceConfigService playerPerformanceConfigService, Lazy<PairFactory> pairFactory)
+        LightlessConfigService configService, PlayerPerformanceConfigService playerPerformanceConfigService)
     {
         _logger = logger;
         _clientState = clientState;
@@ -88,7 +86,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _performanceCollector = performanceCollector;
         _configService = configService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
-        _pairFactory = pairFactory;
         var clientLanguage = _clientState.ClientLanguage;
         WorldData = new(() =>
         {
@@ -221,7 +218,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
     private bool ResolvePairAddress(Pair pair, out Pair resolvedPair, out nint address)
     {
-        resolvedPair = _pairFactory.Value.Create(pair.UniqueIdent) ?? pair;
+        resolvedPair = pair;
         address = nint.Zero;
         var ident = resolvedPair.Ident;
         if (resolvedPair.PlayerCharacter != nint.Zero
@@ -930,37 +927,64 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         if (!_clientState.IsLoggedIn) return;
 
-        if (ct == null)
-            ct = CancellationToken.None;
+        var token = ct ?? CancellationToken.None;
+        const int drawWaitGlobalBlockRetryLimit = 2;
+        const int drawWaitGlobalBlockRetryDelayMs = 750;
+        var maxAttempts = drawWaitGlobalBlockRetryLimit + 1;
 
         if (_drawObjectTracking.HooksActive && handler.Address != IntPtr.Zero && !_drawObjectTracking.HasDrawObjectLinked(handler.Address))
         {
             var linkTimeout = Math.Clamp(timeOut / 4, 250, 3000);
-            await _drawObjectTracking.WaitForDrawObjectLinkedAsync(handler.Address, linkTimeout, ct.Value).ConfigureAwait(false);
+            await _drawObjectTracking.WaitForDrawObjectLinkedAsync(handler.Address, linkTimeout, token).ConfigureAwait(false);
         }
 
-        const int tick = 250;
-        int curWaitTime = 0;
-        try
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            logger.LogTrace("[{redrawId}] Starting wait for {handler} to draw", redrawId, handler);
-            await Task.Delay(tick, ct.Value).ConfigureAwait(true);
-            curWaitTime += tick;
-
-            while ((!ct.Value.IsCancellationRequested)
-                   && curWaitTime < timeOut
-                   && await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false)) // 0b100000000000 is "still rendering" or something
+            const int tick = 250;
+            int curWaitTime = 0;
+            var stillDrawing = false;
+            try
             {
-                logger.LogTrace("[{redrawId}] Waiting for {handler} to finish drawing", redrawId, handler);
+                logger.LogTrace("[{redrawId}] Starting wait for {handler} to draw (attempt {attempt}/{maxAttempts})", redrawId, handler, attempt, maxAttempts);
+                await Task.Delay(tick, token).ConfigureAwait(true);
                 curWaitTime += tick;
-                await Task.Delay(tick, ct.Value).ConfigureAwait(true);
-            }
 
-            logger.LogTrace("[{redrawId}] Finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
-        }
-        catch (AccessViolationException ex)
-        {
-            logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
+                while (!token.IsCancellationRequested && curWaitTime < timeOut)
+                {
+                    stillDrawing = await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false); // 0b100000000000 is "still rendering" or something
+                    if (!stillDrawing)
+                    {
+                        break;
+                    }
+
+                    logger.LogTrace("[{redrawId}] Waiting for {handler} to finish drawing", redrawId, handler);
+                    curWaitTime += tick;
+                    await Task.Delay(tick, token).ConfigureAwait(true);
+                }
+
+                if (!stillDrawing || token.IsCancellationRequested)
+                {
+                    logger.LogTrace("[{redrawId}] Finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
+                    return;
+                }
+
+                var globalBlockActive = IsAnythingDrawing;
+                if (!globalBlockActive || attempt >= maxAttempts)
+                {
+                    logger.LogDebug("[{redrawId}] Draw wait timeout for {handler} after {curWaitTime}ms (globalBlock={globalBlock}, attempts={attempt}/{maxAttempts})",
+                        redrawId, handler, curWaitTime, globalBlockActive, attempt, maxAttempts);
+                    return;
+                }
+
+                logger.LogDebug("[{redrawId}] Draw wait timed out for {handler} with global draw block active; retrying in {delayMs}ms ({attempt}/{maxAttempts})",
+                    redrawId, handler, drawWaitGlobalBlockRetryDelayMs, attempt, maxAttempts);
+                await Task.Delay(drawWaitGlobalBlockRetryDelayMs, token).ConfigureAwait(true);
+            }
+            catch (AccessViolationException ex)
+            {
+                logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
+                return;
+            }
         }
     }
 

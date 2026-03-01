@@ -36,6 +36,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
+    private readonly AssetReadinessService _assetReadinessService;
 
     private readonly ConcurrentDictionary<GameObjectHandler, DownloadSession> _activeSessions = new();
     private readonly ConcurrentDictionary<GameObjectHandler, ConcurrentQueue<DownloadRequest>> _downloadQueues = new();
@@ -44,6 +45,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly SemaphoreSlim _decompressGate =
     new(Math.Max(1, Environment.ProcessorCount / 2), Math.Max(1, Environment.ProcessorCount / 2));
     private readonly ShardHealthTracker _shardHealthTracker;
+    private long _downloadFinishedEventId;
 
     private volatile bool _disableDirectDownloads;
     private int _consecutiveDirectDownloadFailures;
@@ -68,6 +70,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         TextureMetadataHelper textureMetadataHelper,
         ShardHealthTracker shardHealthTracker,
         FileDownloadDeduplicator downloadDeduplicator,
+        AssetReadinessService assetReadinessService,
         BlacklistService? blacklist) : base(logger, mediator)
     {
         _orchestrator = orchestrator;
@@ -78,6 +81,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _modelDecimationService = modelDecimationService;
         _textureMetadataHelper = textureMetadataHelper;
         _downloadDeduplicator = downloadDeduplicator;
+        _assetReadinessService = assetReadinessService;
         _shardHealthTracker = shardHealthTracker;
         _blacklist = blacklist;
         _activeDownloadStreams = new();
@@ -161,6 +165,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         session.Status.Clear();
         session.OwnedDownloads.Clear();
+        session.OwnedDownloadExtensions.Clear();
         session.Downloads.Clear();
 
         if (session.Handler is not null)
@@ -257,7 +262,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             if (session.Handler is not null)
             {
-                Mediator.Publish(new DownloadFinishedMessage(session.Handler));
+                Mediator.Publish(new DownloadFinishedMessage(session.Handler, Interlocked.Increment(ref _downloadFinishedEventId)));
                 _activeSessions.TryRemove(session.Handler, out _);
             }
 
@@ -298,6 +303,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         public string? OwnerUid { get; }
         public ConcurrentDictionary<string, FileDownloadStatus> Status { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, byte> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, string> OwnedDownloadExtensions { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private sealed record SlowDownloadSettings(
@@ -370,23 +376,26 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private static void TryDeleteDownloadArtifacts(string path)
+    private void TryDeleteDownloadArtifacts(string path)
+    {
+        TryDeleteCacheFile(path);
+        TryDeleteCacheFile(path + ".etag");
+    }
+
+    private void TryDeleteCacheFile(string path)
     {
         try
         {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch
-        {
-            // ignore
-        }
+            if (!_fileDbManager.CanMutateCacheFilePath(path))
+            {
+                Logger.LogWarning("Refusing to delete file outside managed cache roots: {path}", path);
+                return;
+            }
 
-        try
-        {
-            var etagPath = path + ".etag";
-            if (File.Exists(etagPath))
-                File.Delete(etagPath);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
         }
         catch
         {
@@ -610,6 +619,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     {
         if (session.OwnedDownloads.TryRemove(hash, out _))
         {
+            if (session.OwnedDownloadExtensions.TryRemove(hash, out var extension))
+            {
+                _assetReadinessService.MarkReady(hash, extension, success);
+            }
+
             _downloadDeduplicator.Complete(hash, success);
         }
     }
@@ -1296,7 +1310,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var missingHashes = new List<string>(hashes.Count);
         foreach (var hash in hashes)
         {
-            if (_fileDbManager.GetFileCacheByHash(hash) is null)
+            if (!_fileDbManager.HasValidCacheEntryByHash(hash))
             {
                 missingHashes.Add(hash);
             }
@@ -1455,6 +1469,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 if (claim.IsOwner)
                 {
                     session.OwnedDownloads.TryAdd(download.Hash, 0);
+                    if (replacementLookup.TryGetValue(download.Hash, out var replacement)
+                        && !string.IsNullOrWhiteSpace(replacement.Extension)
+                        && session.OwnedDownloadExtensions.TryAdd(download.Hash, replacement.Extension))
+                    {
+                        _assetReadinessService.MarkInFlight(download.Hash, replacement.Extension);
+                    }
+
                     owned.Add(download);
                 }
                 else if (waitingHashes.Add(download.Hash))
@@ -1626,7 +1647,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
                     finally
                     {
-                        try { File.Delete(blockFile); } catch {}
+                        TryDeleteCacheFile(blockFile);
                         foreach (var item in chunk.Items)
                         {
                             if (!string.IsNullOrWhiteSpace(item.Hash))
@@ -1652,7 +1673,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             if (!decompressionQueued)
             {
-                try { File.Delete(blockFile); } catch { /* ignore */ }
+                TryDeleteCacheFile(blockFile);
                 foreach (var item in chunk.Items)
                 {
                     if (!string.IsNullOrWhiteSpace(item.Hash))
@@ -2076,7 +2097,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
                     finally
                     {
-                        try { File.Delete(blockFile); } catch {}
+                        TryDeleteCacheFile(blockFile);
                         CompleteOwnedDownload(session, directDownload.Hash, false);
                     }
                 },
@@ -2087,7 +2108,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             if (!decompressionQueued)
             {
-                try { File.Delete(blockFile); } catch {}
+                TryDeleteCacheFile(blockFile);
                 CompleteOwnedDownload(session, directDownload.Hash, false);
             }
         }
@@ -2219,7 +2240,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             catch (Exception ex)
             {
                 Logger.LogWarning(ex, "Error hashing downloaded file {file}", filePath);
-                File.Delete(filePath);
+                TryDeleteCacheFile(filePath);
                 return false;
             }
 
@@ -2227,7 +2248,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             {
                 Logger.LogError("Hash mismatch after download, got {hash}, expected {expectedHash}, deleting file",
                     computedHash, fileHash);
-                File.Delete(filePath);
+                TryDeleteCacheFile(filePath);
                 return false;
             }
 

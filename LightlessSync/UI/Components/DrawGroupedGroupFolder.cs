@@ -92,7 +92,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
 
                 if (_uiSharedService.LightlessTooltipReady("syncshell-folder-counts", countsHovered, 0.15f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() =>
+                    UiSharedService.DrawLightlessTooltip(() =>
                     {
                         ImGui.TextUnformatted($"{onlinePairs} online in all of your joined syncshells");
                         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);

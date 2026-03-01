@@ -3776,7 +3776,9 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     {
         try
         {
-            await _textureCompressionService.ConvertTexturesAsync(requests, _conversionProgress, token).ConfigureAwait(false);
+            await _textureCompressionService
+                .ConvertTexturesAsync(requests, _conversionProgress, token, allowPenumbraMutation: true)
+                .ConfigureAwait(false);
 
             if (!token.IsCancellationRequested)
             {
@@ -3848,7 +3850,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     continue;
                 }
 
-                _modelDecimationService.ScheduleBatchDecimation(entry.Hash, sourcePath, settings, token);
+                _modelDecimationService.ScheduleBatchDecimation(entry.Hash, sourcePath, settings, allowPenumbraMutation: true, cancellationToken: token);
                 await _modelDecimationService.WaitForPendingJobsAsync(new[] { entry.Hash }, token).ConfigureAwait(false);
 
                 affectedPaths.Add(sourcePath);

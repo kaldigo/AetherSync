@@ -255,13 +255,21 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
     private static bool MergeTempCollectionData(TempCollectionConfig config, HashSet<Guid> ids, List<OrphanableTempCollectionEntry> entries, DateTime now)
     {
         bool changed = false;
-        Dictionary<Guid, OrphanableTempCollectionEntry> entryLookup = new();
-        for (var i = config.OrphanableTempCollectionEntries.Count - 1; i >= 0; i--)
+        List<OrphanableTempCollectionEntry> configEntries = config.OrphanableTempCollectionEntries;
+        if (configEntries == null)
         {
-            var entry = config.OrphanableTempCollectionEntries[i];
-            if (entry.Id == Guid.Empty)
+            configEntries = [];
+            config.OrphanableTempCollectionEntries = configEntries;
+            changed = true;
+        }
+
+        Dictionary<Guid, OrphanableTempCollectionEntry> entryLookup = new();
+        for (var i = configEntries.Count - 1; i >= 0; i--)
+        {
+            OrphanableTempCollectionEntry? entry = configEntries[i];
+            if (entry == null || entry.Id == Guid.Empty)
             {
-                config.OrphanableTempCollectionEntries.RemoveAt(i);
+                configEntries.RemoveAt(i);
                 changed = true;
                 continue;
             }
@@ -275,7 +283,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
                     changed = true;
                 }
 
-                config.OrphanableTempCollectionEntries.RemoveAt(i);
+                configEntries.RemoveAt(i);
                 changed = true;
                 continue;
             }
@@ -283,9 +291,9 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             entryLookup[entry.Id] = entry;
         }
 
-        foreach (OrphanableTempCollectionEntry entry in entries)
+        foreach (OrphanableTempCollectionEntry? entry in entries)
         {
-            if (entry.Id == Guid.Empty)
+            if (entry == null || entry.Id == Guid.Empty)
             {
                 continue;
             }
@@ -297,7 +305,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
                     Id = entry.Id,
                     RegisteredAtUtc = entry.RegisteredAtUtc
                 };
-                config.OrphanableTempCollectionEntries.Add(added);
+                configEntries.Add(added);
                 entryLookup[entry.Id] = added;
                 changed = true;
                 continue;
@@ -325,7 +333,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
                     Id = id,
                     RegisteredAtUtc = now
                 };
-                config.OrphanableTempCollectionEntries.Add(added);
+                configEntries.Add(added);
                 entryLookup[id] = added;
                 changed = true;
                 continue;

@@ -12,21 +12,24 @@ namespace LightlessSync.WebAPI;
 #pragma warning disable MA0040
 public partial class ApiController
 {
-    public async Task PushCharacterData(CharacterData data, List<UserData> visibleCharacters)
+    public async Task<bool> PushCharacterData(CharacterData data, List<UserData> visibleCharacters)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
             await PushCharacterDataInternal(data, [.. visibleCharacters]).ConfigureAwait(false);
+            return true;
         }
         catch (OperationCanceledException)
         {
             Logger.LogDebug("Upload operation was cancelled");
+            return false;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Error during upload of files");
+            return false;
         }
     }
 

@@ -27,7 +27,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
-    private readonly PairCoordinator _pairCoordinator;
+    private readonly PairManager _pairManager;
     private readonly PairPauseService _pauseService;
     private readonly PairRequestService _pairRequestService;
     private readonly ServerConfigurationManager _serverManager;
@@ -47,12 +47,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairCoordinator pairCoordinator, PairPauseService pauseService, PairRequestService pairRequestService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        PairManager pairManager, PairPauseService pauseService, PairRequestService pairRequestService, ServerConfigurationManager serverManager, LightlessMediator mediator,
         TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
-        _pairCoordinator = pairCoordinator;
+        _pairManager = pairManager;
         _pauseService = pauseService;
         _pairRequestService = pairRequestService;
         _serverManager = serverManager;
@@ -65,7 +65,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<HubClosedMessage>(this, (msg) => LightlessHubOnClosed(msg.Exception));
         Mediator.Subscribe<HubReconnectedMessage>(this, (msg) => _ = LightlessHubOnReconnectedAsync());
         Mediator.Subscribe<HubReconnectingMessage>(this, (msg) => LightlessHubOnReconnecting(msg.Exception));
-        Mediator.Subscribe<CyclePauseMessage>(this, (msg) => _ = CyclePauseAsync(msg.Pair));
+        Mediator.Subscribe<CyclePauseMessage>(this, (msg) => _ = CyclePauseAsync(new PairUniqueIdentifier(msg.UserData.UID)));
         Mediator.Subscribe<CensusUpdateMessage>(this, (msg) => _lastCensus = msg);
         Mediator.Subscribe<PauseMessage>(this, (msg) => _ = PauseAsync(msg.UserData));
 
@@ -426,27 +426,29 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             var token = timeoutCts.Token;
             try
             {
-                if (!_pairCoordinator.Ledger.TryGetEntry(ident, out var entry) || entry is null)
+                var pair = _pairManager.GetPairByUID(ident.UserId);
+                if (pair is null)
                 {
-                    Logger.LogWarning("CyclePauseAsync: pair {uid} not found in ledger", ident.UserId);
+                    Logger.LogWarning("CyclePauseAsync: pair {uid} not found", ident.UserId);
                     return;
                 }
 
-                var targetPermissions = entry.SelfPermissions;
+                var targetPermissions = pair.UserPair.OwnPermissions;
                 targetPermissions.SetPaused(paused: true);
-                _pauseService.MarkPauseRequested(entry.User.UID, paused: true);
+                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: true);
 
-                await UserSetPairPermissions(new UserPermissionsDto(entry.User, targetPermissions)).ConfigureAwait(false);
+                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
 
                 var pauseApplied = false;
                 while (!token.IsCancellationRequested)
                 {
-                    if (_pairCoordinator.Ledger.TryGetEntry(ident, out var updated) && updated is not null)
+                    var updated = _pairManager.GetPairByUID(ident.UserId);
+                    if (updated is not null)
                     {
-                        if (updated.SelfPermissions == targetPermissions)
+                        if (updated.UserPair.OwnPermissions == targetPermissions)
                         {
                             pauseApplied = true;
-                            entry = updated;
+                            pair = updated;
                             break;
                         }
                     }
@@ -462,8 +464,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 }
 
                 targetPermissions.SetPaused(paused: false);
-                _pauseService.MarkPauseRequested(entry.User.UID, paused: false);
-                await UserSetPairPermissions(new UserPermissionsDto(entry.User, targetPermissions)).ConfigureAwait(false);
+                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: false);
+                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
 
                 Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
             }
@@ -496,14 +498,14 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private async Task SetPausedStateAsync(UserData userData, bool paused)
     {
-        var pairIdent = new PairUniqueIdentifier(userData.UID);
-        if (!_pairCoordinator.Ledger.TryGetEntry(pairIdent, out var entry) || entry is null)
+        var pair = _pairManager.GetPairByUID(userData.UID);
+        if (pair is null)
         {
-            Logger.LogWarning("SetPausedStateAsync: pair {uid} not found in ledger", userData.UID);
+            Logger.LogWarning("SetPausedStateAsync: pair {uid} not found", userData.UID);
             return;
         }
 
-        var permissions = entry.SelfPermissions;
+        var permissions = pair.UserPair.OwnPermissions;
         permissions.SetPaused(paused);
         _pauseService.MarkPauseRequested(userData.UID, paused);
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
@@ -641,16 +643,18 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private async Task LoadIninitialPairsAsync()
     {
-        foreach (var entry in await GroupsGetAll().ConfigureAwait(false))
+        var groups = await GroupsGetAll().ConfigureAwait(false);
+        Logger.LogDebug("Loaded {groupCount} groups", groups.Count);
+        foreach (var entry in groups)
         {
-            Logger.LogDebug("Group: {entry}", entry);
-            _pairCoordinator.HandleGroupFullInfo(entry);
+            _pairManager.AddGroup(entry);
         }
 
-        foreach (var userPair in await UserGetPairedClients().ConfigureAwait(false))
+        var pairedClients = await UserGetPairedClients().ConfigureAwait(false);
+        Logger.LogDebug("Loaded {pairCount} paired clients", pairedClients.Count);
+        foreach (var userPair in pairedClients)
         {
-            Logger.LogDebug("Individual Pair: {userPair}", userPair);
-            _pairCoordinator.HandleUserAddPair(userPair);
+            _pairManager.AddUserPair(userPair);
         }
     }
 
@@ -664,11 +668,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             Logger.LogDebug("Attaching Census Data: {data}", dto);
         }
 
-        foreach (var entry in await UserGetOnlinePairs(dto).ConfigureAwait(false))
+        var onlinePairs = await UserGetOnlinePairs(dto).ConfigureAwait(false);
+        Logger.LogDebug("Loaded {onlinePairCount} online pairs", onlinePairs.Count);
+        foreach (var entry in onlinePairs)
         {
-            Logger.LogDebug("Pair online: {pair}", entry);
-            _pairCoordinator.HandleUserOnline(entry, sendNotification: false);
+            _pairManager.MarkPairOnline(entry);
         }
+
     }
 
     private void LightlessHubOnClosed(Exception? arg)

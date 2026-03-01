@@ -2,7 +2,6 @@ using Dalamud.Interface;
 using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Windowing;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Style;
@@ -22,14 +21,13 @@ public sealed class UiService : DisposableMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly WindowSystem _windowSystem;
     private readonly UiFactory _uiFactory;
-    private readonly PairFactory _pairFactory;
     private bool _uiHideActive;
 
     public UiService(ILogger<UiService> logger, IUiBuilder uiBuilder,
         LightlessConfigService lightlessConfigService, DalamudUtilService dalamudUtilService, WindowSystem windowSystem,
         IEnumerable<WindowMediatorSubscriberBase> windows,
         UiFactory uiFactory, FileDialogManager fileDialogManager,
-        LightlessMediator lightlessMediator, PairFactory pairFactory) : base(logger, lightlessMediator)
+        LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
     {
         _logger = logger;
         _logger.LogTrace("Creating {type}", GetType().Name);
@@ -38,7 +36,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         _dalamudUtilService = dalamudUtilService;
         _windowSystem = windowSystem;
         _uiFactory = uiFactory;
-        _pairFactory = pairFactory;
         _fileDialogManager = fileDialogManager;
 
         _uiBuilder.DisableGposeUiHide = true;
@@ -54,7 +51,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
         Mediator.Subscribe<ProfileOpenStandaloneMessage>(this, (msg) =>
         {
-            var resolvedPair = _pairFactory.Create(msg.Pair.UniqueIdent) ?? msg.Pair;
+            var resolvedPair = msg.Pair;
             if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
                 && ui.Pair != null
                 && ui.Pair.UniqueIdent == resolvedPair.UniqueIdent))
@@ -167,7 +164,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
         Mediator.Subscribe<OpenPermissionWindow>(this, (msg) =>
         {
-            var resolvedPair = _pairFactory.Create(msg.Pair.UniqueIdent) ?? msg.Pair;
+            var resolvedPair = msg.Pair;
             if (!_createdWindows.Exists(p => p is PermissionWindowUI ui
                 && ui.Pair is not null
                 && ui.Pair.UniqueIdent == resolvedPair.UniqueIdent))

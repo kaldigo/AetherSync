@@ -386,7 +386,7 @@ public class ServerConfigurationManager
 
     internal void DeleteServer(ServerStorage selectedServer)
     {
-        if (Array.IndexOf(_configService.Current.ServerStorage.ToArray(), selectedServer) <
+        if (Array.IndexOf(_configService.Current.ServerStorage.ToArray(), selectedServer) <=
             _configService.Current.CurrentServer)
         {
             _configService.Current.CurrentServer--;
@@ -577,9 +577,24 @@ public class ServerConfigurationManager
 
     private void EnsureMainExists()
     {
-        if (_configService.Current.ServerStorage.Count == 0 || !string.Equals(_configService.Current.ServerStorage[0].ServerUri, ApiController.MainServiceUri, StringComparison.OrdinalIgnoreCase))
+        bool exists = _configService.Current.ServerStorage
+            .Exists(s => string.Equals(s.ServerUri, ApiController.MainServiceUri,
+                StringComparison.OrdinalIgnoreCase));
+        if (!exists)
         {
-            _configService.Current.ServerStorage.Insert(0, new ServerStorage() { ServerUri = ApiController.MainServiceUri, ServerName = ApiController.MainServer, UseOAuth2 = true });
+            _configService.Current.ServerStorage.Insert(0, new ServerStorage()
+            {
+                ServerUri = ApiController.MainServiceUri,
+                ServerName = ApiController.MainServer,
+                UseOAuth2 = true
+            });
+
+            // We inserted a new element at 0; if we had existing entries,
+            // increment the selection to keep the user's current intact
+            if (_configService.Current.ServerStorage.Count > 1)
+                _configService.Current.CurrentServer++;
+            else
+                _configService.Current.CurrentServer = 0; // our new main
         }
         Save();
     }

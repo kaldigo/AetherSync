@@ -146,7 +146,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_open_profile_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Opens the profile for this syncshell in a new window."));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Opens the profile for this syncshell in a new window."));
             }
         }
 
@@ -159,7 +159,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_copy_id_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() =>
+                UiSharedService.DrawLightlessTooltip(() =>
                 {
                     ImGui.TextUnformatted("Copy Syncshell ID to clipboard");
                 });
@@ -175,7 +175,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_copy_notes_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() =>
+                UiSharedService.DrawLightlessTooltip(() =>
                 {
                     ImGui.TextUnformatted("Copies all your notes for all users in this Syncshell to the clipboard.");
                     UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -193,7 +193,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_tags_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Choose syncshell groups for " + _groupFullInfoDto.GID));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Choose syncshell groups for " + _groupFullInfoDto.GID));
             }
         }
 
@@ -208,7 +208,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_leave_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() =>
+                UiSharedService.DrawLightlessTooltip(() =>
                 {
                     ImGui.TextUnformatted("Hold CTRL and click to leave this Syncshell.");
                     if (string.Equals(_groupFullInfoDto.OwnerUID, _apiController.UID, StringComparison.Ordinal))
@@ -248,7 +248,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_align_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Sets your permissions to match this syncshell’s suggested permissions."));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Sets your permissions to match this syncshell’s suggested permissions."));
             }
         }
 
@@ -263,7 +263,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_sound_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableSounds ? "Enable sound sync for this syncshell." : "Disable sound sync for this syncshell."));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableSounds ? "Enable sound sync for this syncshell." : "Disable sound sync for this syncshell."));
             }
         }
         
@@ -278,7 +278,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_anim_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableAnims ? "Enable animation sync for this syncshell." : "Disable animation sync for this syncshell."));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableAnims ? "Enable animation sync for this syncshell." : "Disable animation sync for this syncshell."));
             }
         }
 
@@ -293,7 +293,7 @@ public class DrawFolderGroup : DrawFolderBase
             bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
             if (_uiSharedService.LightlessTooltipReady($"tt_group_vfx_{_groupFullInfoDto.GID}", hovered, 0.15f))
             {
-                _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableVfx ? "Enable VFX sync for this syncshell." : "Disable VFX sync for this syncshell."));
+                UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted(disableVfx ? "Enable VFX sync for this syncshell." : "Disable VFX sync for this syncshell."));
             }
         }
 
@@ -311,7 +311,7 @@ public class DrawFolderGroup : DrawFolderBase
                 bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
                 if (_uiSharedService.LightlessTooltipReady($"tt_group_editor_{_groupFullInfoDto.GID}", hovered, 0.15f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Open the syncshell profile editor."));
+                    UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Open the syncshell profile editor."));
                 }
             }
 
@@ -324,7 +324,7 @@ public class DrawFolderGroup : DrawFolderBase
                 bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
                 if (_uiSharedService.LightlessTooltipReady($"tt_group_adminpanel_{_groupFullInfoDto.GID}", hovered, 0.15f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Open the syncshell admin panel."));
+                    UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Open the syncshell admin panel."));
                 }
             }
         }
@@ -362,7 +362,7 @@ public class DrawFolderGroup : DrawFolderBase
 
         if (_uiSharedService.LightlessTooltipReady($"rightside_menu_{_groupFullInfoDto.Group.GID}", isHovered))
         {
-            _uiSharedService.DrawLightlessTooltip(() =>
+            UiSharedService.DrawLightlessTooltip(() =>
             {
                 ImGui.TextUnformatted("Syncshell Permissions");
                 ImGuiHelpers.ScaledDummy(2f);

@@ -289,7 +289,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             var classJob = charaSnap.CharacterData.ClassJob;
             if (classJob != _classJob)
             {
-                Logger.LogTrace("[{this}] classjob changed from {old} to {new}", this, _classJob, classJob);
                 _classJob = classJob;
                 Mediator.Publish(new ClassJobChangedMessage(this));
             }
@@ -311,7 +310,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             if (equipDiff && !_isOwnedObject)
             {
-                Logger.LogTrace("[{this}] Changed", this);
                 return;
             }
 
@@ -323,14 +321,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             if ((addrDiff || drawObjDiff || equipDiff || customizeDiff || nameChange) && _isOwnedObject)
             {
-                Logger.LogDebug("[{this}] Changed, Sending CreateCacheObjectMessage", this);
                 Mediator.Publish(new CreateCacheForObjectMessage(this));
             }
         }
         else if (addrDiff || drawObjDiff)
         {
             CurrentDrawCondition = DrawCondition.DrawObjectZero;
-            Logger.LogTrace("[{this}] Changed", this);
 
             if (_isOwnedObject && ObjectKind != ObjectKind.Player)
                 Mediator.Publish(new ClearCacheForObjectMessage(this));
@@ -390,15 +386,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private bool IsBeingDrawn()
     {
         EnsureLatestObjectState();
-
-        if (_dalamudUtil.IsAnythingDrawing)
-        {
-            Logger.LogTrace("[{this}] IsBeingDrawn, Global draw block", this);
-            return true;
-        }
-
-        Logger.LogTrace("[{this}] IsBeingDrawn, Condition: {cond}", this, CurrentDrawCondition);
-        return CurrentDrawCondition != DrawCondition.None;
+        return _dalamudUtil.IsAnythingDrawing || CurrentDrawCondition != DrawCondition.None;
     }
 
     private void EnsureLatestObjectState()
@@ -464,7 +452,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         if (!_isOwnedObject) return;
 
         _zoningCts = new();
-        Logger.LogDebug("[{obj}] Starting Delay After Zoning", this);
         _delayedZoningTask = Task.Run(async () =>
         {
             try
@@ -477,7 +464,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             }
             finally
             {
-                Logger.LogDebug("[{this}] Delay after zoning complete", this);
                 _zoningCts.Dispose();
             }
         }, _zoningCts.Token);

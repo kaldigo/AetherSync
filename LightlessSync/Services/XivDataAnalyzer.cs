@@ -31,6 +31,8 @@ public sealed partial class XivDataAnalyzer
     private const int TransientReadRetryDelayMs = 150;
     private const int SharingViolationHResult = unchecked((int)0x80070020);
     private const int LockViolationHResult = unchecked((int)0x80070021);
+    private const int PapMagic = 0x20706170;
+    private const int PapHeaderSize = 26;
 
     public XivDataAnalyzer(ILogger<XivDataAnalyzer> logger, FileCacheManager fileCacheManager,
         XivDataStorageService configService)
@@ -140,35 +142,83 @@ public sealed partial class XivDataAnalyzer
 
     public static byte[]? ReadHavokBytesFromPap(string papPath)
     {
+        return TryReadHavokBytesFromPap(papPath, out var bytes, out _)
+            ? bytes
+            : null;
+    }
+
+    public static bool TryReadHavokBytesFromPap(string papPath, out byte[]? havokBytes, out string failureReason)
+    {
+        havokBytes = null;
+        failureReason = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(papPath))
+        {
+            failureReason = "PAP path was empty";
+            return false;
+        }
+
+        if (!File.Exists(papPath))
+        {
+            failureReason = "PAP file missing on disk";
+            return false;
+        }
+
         using var fs = File.Open(papPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (fs.Length < PapHeaderSize)
+        {
+            failureReason = $"PAP header is truncated ({fs.Length} bytes)";
+            return false;
+        }
+
         using var reader = new BinaryReader(fs);
 
-        _ = reader.ReadInt32();
-        _ = reader.ReadInt32();
-        _ = reader.ReadInt16();
-        _ = reader.ReadInt16();
+        var magic = reader.ReadInt32();
+        if (magic != PapMagic)
+        {
+            failureReason = $"Invalid PAP magic 0x{magic:X8}";
+            return false;
+        }
 
-        var type = reader.ReadByte();
-        if (type != 0) return null;
-
-        _ = reader.ReadByte();
-        _ = reader.ReadInt32();
+        _ = reader.ReadInt32(); // version
+        _ = reader.ReadInt16(); // animation count
+        _ = reader.ReadInt16(); // model id
+        _ = reader.ReadByte();  // skeleton type
+        _ = reader.ReadByte();  // variant
+        _ = reader.ReadInt32(); // info offset
 
         var havokPosition = reader.ReadInt32();
         var footerPosition = reader.ReadInt32();
 
-        if (havokPosition <= 0 || footerPosition <= havokPosition || footerPosition > fs.Length)
-            return null;
+        if (havokPosition <= 0 || havokPosition >= fs.Length)
+        {
+            failureReason = $"Invalid HKX offset {havokPosition}";
+            return false;
+        }
+
+        if (footerPosition <= havokPosition || footerPosition > fs.Length)
+        {
+            failureReason = $"Invalid footer offset {footerPosition}";
+            return false;
+        }
 
         var sizeLong = (long)footerPosition - havokPosition;
         if (sizeLong <= 8 || sizeLong > int.MaxValue)
-            return null;
-
-        var size = (int)sizeLong;
+        {
+            failureReason = $"Invalid HKX size {sizeLong}";
+            return false;
+        }
 
         fs.Position = havokPosition;
-        var bytes = reader.ReadBytes(size);
-        return bytes.Length > 8 ? bytes : null;
+        var bytes = reader.ReadBytes((int)sizeLong);
+        if (bytes.Length <= 8)
+        {
+            failureReason = "HKX payload is empty";
+            return false;
+        }
+
+        havokBytes = bytes;
+        return true;
     }
 
     public unsafe Dictionary<string, List<ushort>>? ParseHavokBytesOnFrameworkThread(
@@ -177,6 +227,7 @@ public sealed partial class XivDataAnalyzer
     bool persistToConfig)
     {
         var tempSets = new Dictionary<string, HashSet<ushort>>(StringComparer.OrdinalIgnoreCase);
+        var rejectedTrackIndices = 0;
 
         var tempHkxPath = Path.Combine(Path.GetTempPath(), $"lightless_{Guid.NewGuid():N}.hkx");
         IntPtr pathAnsi = IntPtr.Zero;
@@ -230,11 +281,29 @@ public sealed partial class XivDataAnalyzer
                         if (!tempSets.TryGetValue(skeletonKey, out var set))
                             tempSets[skeletonKey] = set = [];
 
+                        var rejectedForBinding = 0;
                         for (int boneIdx = 0; boneIdx < boneTransform.Length; boneIdx++)
                         {
-                            var v = boneTransform[boneIdx];
-                            if (v < 0) continue;
-                            set.Add((ushort)v);
+                            var rawIndex = (int)boneTransform[boneIdx];
+
+                            // reject malformed hkx indices before any cast
+                            if ((uint)rawIndex > ushort.MaxValue)
+                            {
+                                rejectedForBinding++;
+                                continue;
+                            }
+
+                            set.Add((ushort)rawIndex);
+                        }
+
+                        if (rejectedForBinding > 0)
+                        {
+                            rejectedTrackIndices += rejectedForBinding;
+                            _logger.LogDebug(
+                                "Rejected {count} malformed PAP track indices for hash {hash}, skeleton {skeleton}",
+                                rejectedForBinding,
+                                hash,
+                                skeletonKey);
                         }
                     }
                 }
@@ -261,6 +330,13 @@ public sealed partial class XivDataAnalyzer
         }
 
         if (output.Count == 0) return null;
+
+        if (rejectedTrackIndices > 0)
+        {
+            _logger.LogDebug("Rejected {count} malformed PAP track indices while parsing hash {hash}",
+                rejectedTrackIndices,
+                hash);
+        }
 
         _configService.Current.BonesDictionary[hash] = output;
         if (persistToConfig) _configService.Save();
@@ -706,12 +782,12 @@ public sealed partial class XivDataAnalyzer
     private static readonly Regex _bucketLooseRegex =
         LooseBucketRegex();
 
-    [GeneratedRegex(@"(?i)(?:^|/)(?<bucket>c\d{4})(?:/|$)", RegexOptions.Compiled, "en-NL")]
+    [GeneratedRegex(@"(?i)(?:^|/)(?<bucket>[cdmw]\d{4})(?:/|$)", RegexOptions.Compiled, "en-NL")]
     private static partial Regex BucketRegex();
 
-    [GeneratedRegex(@"(?i)\bskl_(?<bucket>c\d{4})[a-z]\d{4}\b", RegexOptions.Compiled, "en-NL")]
+    [GeneratedRegex(@"(?i)\bskl_(?<bucket>[cdmw]\d{4})[a-z]\d{4}\b", RegexOptions.Compiled, "en-NL")]
     private static partial Regex SklRegex();
 
-    [GeneratedRegex(@"(?i)(?<![a-z0-9])(?<bucket>c\d{4})(?!\d)", RegexOptions.Compiled, "en-NL")]
+    [GeneratedRegex(@"(?i)(?<![a-z0-9])(?<bucket>[cdmw]\d{4})(?!\d)", RegexOptions.Compiled, "en-NL")]
     private static partial Regex LooseBucketRegex();
 }

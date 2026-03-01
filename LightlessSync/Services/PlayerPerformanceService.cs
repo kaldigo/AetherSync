@@ -9,11 +9,14 @@ using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.Services;
 
 public class PlayerPerformanceService
 {
+    private const int HashListCacheLimit = 2048;
+
     private readonly FileCacheManager _fileCacheManager;
     private readonly XivDataAnalyzer _xivDataAnalyzer;
     private readonly ILogger<PlayerPerformanceService> _logger;
@@ -21,12 +24,15 @@ public class PlayerPerformanceService
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureDownscaleService _textureDownscaleService;
-    private readonly Dictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
+    private readonly PairPerformanceMetricsCache _performanceMetricsCache;
+    private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string[]> _playerTextureHashesByDataHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string[]> _playerModelHashesByDataHash = new(StringComparer.Ordinal);
 
     public PlayerPerformanceService(ILogger<PlayerPerformanceService> logger, LightlessMediator mediator,
         PlayerPerformanceConfigService playerPerformanceConfigService, FileCacheManager fileCacheManager,
         XivDataAnalyzer xivDataAnalyzer, TextureDownscaleService textureDownscaleService,
-        ModelDecimationService modelDecimationService)
+        ModelDecimationService modelDecimationService, PairPerformanceMetricsCache performanceMetricsCache)
     {
         _logger = logger;
         _mediator = mediator;
@@ -35,6 +41,7 @@ public class PlayerPerformanceService
         _xivDataAnalyzer = xivDataAnalyzer;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
+        _performanceMetricsCache = performanceMetricsCache;
     }
 
     public async Task<bool> CheckBothThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
@@ -124,39 +131,18 @@ public class PlayerPerformanceService
             return true;
         }
 
-        var moddedModelHashes = playerReplacements.Where(p => string.IsNullOrEmpty(p.FileSwapPath) && p.GamePaths.Any(g => g.EndsWith("mdl", StringComparison.OrdinalIgnoreCase)))
-            .Select(p => p.Hash)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var skipDecimation = config.SkipModelDecimationForPreferredPairs && pairHandler.IsDirectlyPaired && pairHandler.HasStickyPermissions;
+        var moddedModelHashes = GetPlayerModelHashes(charaData, playerReplacements);
 
         foreach (var hash in moddedModelHashes)
         {
-            var tris = await _xivDataAnalyzer.GetTrianglesByHash(hash).ConfigureAwait(false);
-            triUsage += tris;
-
-            long effectiveTris = tris;
-            var fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
-            if (fileEntry != null)
+            var (originalTris, effectiveTris) = await ResolveModelTriangleMetricsAsync(hash).ConfigureAwait(false);
+            if (originalTris < 0)
             {
-                var preferredPath = fileEntry.ResolvedFilepath;
-                if (!skipDecimation)
-                {
-                    preferredPath = _modelDecimationService.GetPreferredPath(hash, fileEntry.ResolvedFilepath);
-                }
-
-                if (!string.Equals(preferredPath, fileEntry.ResolvedFilepath, StringComparison.OrdinalIgnoreCase))
-                {
-                    var decimatedTris = await _xivDataAnalyzer.GetEffectiveTrianglesByHash(hash, preferredPath).ConfigureAwait(false);
-                    if (decimatedTris > 0)
-                    {
-                        effectiveTris = decimatedTris;
-                    }
-                }
+                continue;
             }
 
-            effectiveTriUsage += effectiveTris;
+            triUsage += originalTris;
+            effectiveTriUsage += pairHandler.ShouldUseOriginalModel(hash) ? originalTris : effectiveTris;
         }
 
         pairHandler.LastAppliedDataTris = triUsage;
@@ -196,83 +182,37 @@ public class PlayerPerformanceService
         return true;
     }
 
-    public bool ComputeAndAutoPauseOnVRAMUsageThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData, List<DownloadFileTransfer> toDownloadFiles)
+    public bool ComputeAndAutoPauseOnVRAMUsageThresholds(
+        IPairPerformanceSubject pairHandler,
+        CharacterData charaData,
+        List<DownloadFileTransfer> toDownloadFiles,
+        bool commitMetrics = true)
     {
         var config = _playerPerformanceConfigService.Current;
-        bool skipDownscale = config.SkipTextureDownscaleForPreferredPairs
-            && pairHandler.IsDirectlyPaired
-            && pairHandler.HasStickyPermissions;
-
-        long vramUsage = 0;
-        long effectiveVramUsage = 0;
 
         if (!charaData.FileReplacements.TryGetValue(API.Data.Enum.ObjectKind.Player, out List<FileReplacementData>? playerReplacements))
         {
-            pairHandler.LastAppliedApproximateVRAMBytes = 0;
-            pairHandler.LastAppliedApproximateEffectiveVRAMBytes = 0;
+            if (commitMetrics)
+            {
+                pairHandler.LastAppliedApproximateVRAMBytes = 0;
+                pairHandler.LastAppliedApproximateEffectiveVRAMBytes = 0;
+            }
+
             return true;
         }
 
-        var moddedTextureHashes = playerReplacements.Where(p => string.IsNullOrEmpty(p.FileSwapPath) && p.GamePaths.Any(g => g.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
-            .Select(p => p.Hash)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var moddedTextureHashes = GetPlayerTextureHashes(charaData, playerReplacements);
 
-        foreach (var hash in moddedTextureHashes)
+        var pendingRawSizes = BuildDownloadRawSizeLookup(toDownloadFiles);
+        var (vramUsage, effectiveVramUsage) = CalculateVramUsage(pairHandler, moddedTextureHashes, pendingRawSizes, allowDiskFallback: commitMetrics);
+
+        if (commitMetrics)
         {
-            long fileSize = 0;
-            long effectiveSize = 0;
-
-            var download = toDownloadFiles.Find(f => string.Equals(hash, f.Hash, StringComparison.OrdinalIgnoreCase));
-            if (download != null)
-            {
-                fileSize = download.TotalRaw;
-                effectiveSize = fileSize;
-            }
-            else
-            {
-                var fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
-                if (fileEntry == null) continue;
-
-                if (fileEntry.Size == null)
-                {
-                    fileEntry.Size = new FileInfo(fileEntry.ResolvedFilepath).Length;
-                    _fileCacheManager.UpdateHashedFile(fileEntry, computeProperties: true);
-                }
-
-                fileSize = fileEntry.Size.Value;
-                effectiveSize = fileSize;
-
-                if (!skipDownscale)
-                {
-                    var preferredPath = _textureDownscaleService.GetPreferredPath(hash, fileEntry.ResolvedFilepath);
-                    if (!string.IsNullOrEmpty(preferredPath) && File.Exists(preferredPath))
-                    {
-                        try
-                        {
-                            effectiveSize = new FileInfo(preferredPath).Length;
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogTrace(ex, "Failed to read size for preferred texture path {Path}", preferredPath);
-                            effectiveSize = fileSize;
-                        }
-                    }
-                    else
-                    {
-                        effectiveSize = fileSize;
-                    }
-                }
-            }
-
-            vramUsage += fileSize;
-            effectiveVramUsage += effectiveSize;
+            pairHandler.LastAppliedApproximateVRAMBytes = vramUsage;
+            pairHandler.LastAppliedApproximateEffectiveVRAMBytes = effectiveVramUsage;
         }
 
-        pairHandler.LastAppliedApproximateVRAMBytes = vramUsage;
-        pairHandler.LastAppliedApproximateEffectiveVRAMBytes = effectiveVramUsage;
-
-        _logger.LogDebug("Calculated VRAM usage for {p}", pairHandler);
+        _logger.LogDebug("{mode} VRAM usage for {p}", commitMetrics ? "Calculated" : "Estimated", pairHandler);
 
         // no warning of any kind on ignored pairs
         if (config.UIDsToIgnore
@@ -304,6 +244,298 @@ public class PlayerPerformanceService
         }
 
         return true;
+    }
+
+    private static Dictionary<string, long> BuildDownloadRawSizeLookup(List<DownloadFileTransfer> toDownloadFiles)
+    {
+        var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var download in toDownloadFiles)
+        {
+            if (string.IsNullOrWhiteSpace(download.Hash))
+            {
+                continue;
+            }
+
+            if (download.TotalRaw > 0)
+            {
+                result[download.Hash] = download.TotalRaw;
+            }
+        }
+
+        return result;
+    }
+
+    public void InvalidateEffectiveTextureSizes(IEnumerable<string> hashes)
+    {
+        _performanceMetricsCache.InvalidateTextureMetrics(hashes);
+    }
+
+    public void InvalidateEffectiveModelMetrics(IEnumerable<string> hashes)
+    {
+        _performanceMetricsCache.InvalidateModelMetrics(hashes);
+    }
+
+    private static string? TryGetDataHash(CharacterData charaData)
+    {
+        try
+        {
+            return charaData.DataHash.Value;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void StoreHashListCache(ConcurrentDictionary<string, string[]> cache, string key, string[] values)
+    {
+        if (cache.Count >= HashListCacheLimit)
+        {
+            cache.Clear();
+        }
+
+        cache[key] = values;
+    }
+
+    private string[] GetPlayerTextureHashes(CharacterData charaData, List<FileReplacementData> playerReplacements)
+    {
+        var dataHash = TryGetDataHash(charaData);
+        if (!string.IsNullOrWhiteSpace(dataHash) && _playerTextureHashesByDataHash.TryGetValue(dataHash, out var cached))
+        {
+            return cached;
+        }
+
+        var computed = playerReplacements
+            .Where(static replacement => string.IsNullOrEmpty(replacement.FileSwapPath) && replacement.GamePaths.Any(path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
+            .Select(static replacement => replacement.Hash)
+            .Where(static hash => !string.IsNullOrWhiteSpace(hash))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (!string.IsNullOrWhiteSpace(dataHash))
+        {
+            StoreHashListCache(_playerTextureHashesByDataHash, dataHash, computed);
+        }
+
+        return computed;
+    }
+
+    private string[] GetPlayerModelHashes(CharacterData charaData, List<FileReplacementData> playerReplacements)
+    {
+        var dataHash = TryGetDataHash(charaData);
+        if (!string.IsNullOrWhiteSpace(dataHash) && _playerModelHashesByDataHash.TryGetValue(dataHash, out var cached))
+        {
+            return cached;
+        }
+
+        var computed = playerReplacements
+            .Where(static replacement => string.IsNullOrEmpty(replacement.FileSwapPath) && replacement.GamePaths.Any(path => path.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)))
+            .Select(static replacement => replacement.Hash)
+            .Where(static hash => !string.IsNullOrWhiteSpace(hash))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (!string.IsNullOrWhiteSpace(dataHash))
+        {
+            StoreHashListCache(_playerModelHashesByDataHash, dataHash, computed);
+        }
+
+        return computed;
+    }
+
+    private (long Original, long Effective) CalculateVramUsage(
+        IPairPerformanceSubject pairHandler,
+        IReadOnlyList<string> textureHashes,
+        IReadOnlyDictionary<string, long> pendingRawSizes,
+        bool allowDiskFallback)
+    {
+        long originalTotal = 0;
+        long effectiveTotal = 0;
+
+        foreach (var hash in textureHashes)
+        {
+            var (fileSize, effectiveSize) = ResolveTextureSizeMetrics(
+                pairHandler,
+                hash,
+                pendingRawSizes,
+                allowDiskFallback);
+
+            if (fileSize <= 0)
+            {
+                continue;
+            }
+
+            originalTotal += fileSize;
+            effectiveTotal += effectiveSize;
+        }
+
+        return (originalTotal, effectiveTotal);
+    }
+
+    private (long Original, long Effective) ResolveTextureSizeMetrics(
+        IPairPerformanceSubject pairHandler,
+        string hash,
+        IReadOnlyDictionary<string, long> pendingRawSizes,
+        bool allowDiskFallback)
+    {
+        long originalSize = 0;
+        if (pendingRawSizes.TryGetValue(hash, out var rawSize) && rawSize > 0)
+        {
+            originalSize = rawSize;
+        }
+
+        if (_fileCacheManager.TryGetSizeInfo(hash, out var sizeInfo) && sizeInfo.Original > 0)
+        {
+            originalSize = sizeInfo.Original;
+        }
+
+        var fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
+        if (fileEntry is null)
+        {
+            return (originalSize, originalSize);
+        }
+
+        if (originalSize <= 0 && fileEntry.Size > 0)
+        {
+            originalSize = fileEntry.Size.Value;
+        }
+
+        if (originalSize <= 0 && allowDiskFallback && File.Exists(fileEntry.ResolvedFilepath))
+        {
+            originalSize = new FileInfo(fileEntry.ResolvedFilepath).Length;
+            _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
+        }
+
+        if (originalSize <= 0)
+        {
+            return (0, 0);
+        }
+
+        var preferredPath = _textureDownscaleService.GetPreferredPath(hash, fileEntry.ResolvedFilepath);
+        var effectiveStamp = BuildPathStamp(fileEntry, preferredPath, allowDiskFallback);
+
+        long effectiveSize;
+        if (_performanceMetricsCache.TryGetTextureMetrics(hash, effectiveStamp, out var cachedOriginal, out var cachedEffective))
+        {
+            if (cachedOriginal > 0)
+            {
+                originalSize = cachedOriginal;
+            }
+
+            effectiveSize = cachedEffective > 0 ? cachedEffective : originalSize;
+        }
+        else
+        {
+            effectiveSize = ResolveEffectiveTextureSize(preferredPath, originalSize, allowDiskFallback);
+            var canPersistTextureMetrics = allowDiskFallback
+                || string.Equals(preferredPath, fileEntry.ResolvedFilepath, StringComparison.OrdinalIgnoreCase);
+            if (canPersistTextureMetrics)
+            {
+                _performanceMetricsCache.StoreTextureMetrics(hash, effectiveStamp, originalSize, effectiveSize);
+            }
+        }
+
+        if (pairHandler.ShouldUseOriginalTexture(hash))
+        {
+            effectiveSize = originalSize;
+        }
+
+        if (effectiveSize <= 0)
+        {
+            effectiveSize = originalSize;
+        }
+
+        return (originalSize, effectiveSize);
+    }
+
+    private async Task<(long Original, long Effective)> ResolveModelTriangleMetricsAsync(string hash)
+    {
+        var fileEntry = _fileCacheManager.GetFileCacheByHash(hash);
+        if (fileEntry is null)
+        {
+            var triangles = await _xivDataAnalyzer.GetTrianglesByHash(hash).ConfigureAwait(false);
+            _performanceMetricsCache.StoreModelMetrics(hash, string.Empty, triangles, triangles);
+            return (triangles, triangles);
+        }
+
+        var preferredPath = _modelDecimationService.GetPreferredPath(hash, fileEntry.ResolvedFilepath);
+        var effectiveStamp = BuildPathStamp(fileEntry, preferredPath, allowDiskProbe: true);
+        if (_performanceMetricsCache.TryGetModelMetrics(hash, effectiveStamp, out var cachedOriginal, out var cachedEffective))
+        {
+            var original = cachedOriginal < 0 ? 0 : cachedOriginal;
+            var effective = cachedEffective < 0 ? original : cachedEffective;
+            return (original, effective);
+        }
+
+        var tris = await _xivDataAnalyzer.GetTrianglesByHash(hash).ConfigureAwait(false);
+        var effectiveTris = tris;
+        if (!string.IsNullOrWhiteSpace(preferredPath)
+            && !string.Equals(preferredPath, fileEntry.ResolvedFilepath, StringComparison.OrdinalIgnoreCase))
+        {
+            var decimatedTris = await _xivDataAnalyzer.GetEffectiveTrianglesByHash(hash, preferredPath).ConfigureAwait(false);
+            if (decimatedTris > 0)
+            {
+                effectiveTris = decimatedTris;
+            }
+        }
+
+        _performanceMetricsCache.StoreModelMetrics(hash, effectiveStamp, tris, effectiveTris);
+        return (tris, effectiveTris);
+    }
+
+    private long ResolveEffectiveTextureSize(string preferredPath, long fallbackSize, bool allowDiskProbe)
+    {
+        if (string.IsNullOrWhiteSpace(preferredPath))
+        {
+            return fallbackSize;
+        }
+
+        if (!allowDiskProbe || !File.Exists(preferredPath))
+        {
+            return fallbackSize;
+        }
+
+        try
+        {
+            var size = new FileInfo(preferredPath).Length;
+            return size > 0 ? size : fallbackSize;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogTrace(ex, "Failed to read size for preferred texture path {Path}", preferredPath);
+        }
+
+        return fallbackSize;
+    }
+
+    private static string BuildPathStamp(FileCacheEntity fileEntry, string preferredPath, bool allowDiskProbe)
+    {
+        if (string.IsNullOrWhiteSpace(preferredPath))
+        {
+            return string.Empty;
+        }
+
+        var normalizedPath = preferredPath.ToUpperInvariant();
+        if (string.Equals(preferredPath, fileEntry.ResolvedFilepath, StringComparison.OrdinalIgnoreCase))
+        {
+            var contentHash = string.IsNullOrWhiteSpace(fileEntry.ContentHash) ? fileEntry.Hash : fileEntry.ContentHash;
+            return $"{normalizedPath}|{contentHash}|{fileEntry.LastModifiedDateTicks}";
+        }
+
+        if (!allowDiskProbe || !File.Exists(preferredPath))
+        {
+            return normalizedPath;
+        }
+
+        try
+        {
+            var info = new FileInfo(preferredPath);
+            return $"{normalizedPath}|{info.LastWriteTimeUtc.Ticks}|{info.Length}";
+        }
+        catch
+        {
+            return normalizedPath;
+        }
     }
 
     private static bool CheckForThreshold(bool thresholdEnabled, long threshold, long value, bool checkForPrefPerm, bool isPrefPerm) =>

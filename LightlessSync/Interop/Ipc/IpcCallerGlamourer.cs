@@ -1,5 +1,6 @@
 ﻿using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
+using Glamourer.Api.Enums;
 using Glamourer.Api.Helpers;
 using Glamourer.Api.IpcSubscribers;
 using LightlessSync.Interop.Ipc.Framework;
@@ -23,6 +24,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
     private readonly ApiVersion _glamourerApiVersions;
     private readonly ApplyState? _glamourerApplyAll;
     private readonly GetStateBase64? _glamourerGetAllCustomization;
+    private readonly ReapplyState _glamourerReapply;
     private readonly RevertState _glamourerRevert;
     private readonly RevertStateName _glamourerRevertByName;
     private readonly UnlockState _glamourerUnlock;
@@ -38,6 +40,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         _glamourerApiVersions = new ApiVersion(pi);
         _glamourerGetAllCustomization = new GetStateBase64(pi);
         _glamourerApplyAll = new ApplyState(pi);
+        _glamourerReapply = new ReapplyState(pi);
         _glamourerRevert = new RevertState(pi);
         _glamourerRevertByName = new RevertStateName(pi);
         _glamourerUnlock = new UnlockState(pi);
@@ -110,6 +113,32 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         catch
         {
             return string.Empty;
+        }
+    }
+
+    public async Task ReapplyAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable || _dalamudUtil.IsZoning) return;
+
+        await _redrawManager.RedrawSemaphore.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
+            {
+                try
+                {
+                    logger.LogDebug("[{appid}] Calling on IPC: GlamourerReapply", applicationId);
+                    _glamourerReapply.Invoke(chara.ObjectIndex, LockCode, ApplyFlag.Once);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "[{appid}] Error during GlamourerReapply", applicationId);
+                }
+            }, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _redrawManager.RedrawSemaphore.Release();
         }
     }
 

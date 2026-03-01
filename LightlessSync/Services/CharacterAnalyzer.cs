@@ -91,7 +91,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 CurrentFile++;
             }
 
-            await _fileCacheManager.WriteOutFullCsvAsync(cancelToken).ConfigureAwait(false);
+            await _fileCacheManager.ForceCsvCheckpointAsync(cancelToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -454,8 +454,19 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 return;
 
             var original = new FileInfo(path).Length;
-
-            var compressedLen = await fileCacheManager.GetCompressedSizeAsync(Hash, token).ConfigureAwait(false);
+            long compressedLen;
+            var cacheEntry = fileCacheManager.GetFileCacheByHash(Hash);
+            var hasLocalCachePath = cacheEntry is not null
+                && !string.IsNullOrWhiteSpace(cacheEntry.ResolvedFilepath)
+                && File.Exists(cacheEntry.ResolvedFilepath);
+            if (!hasLocalCachePath)
+            {
+                compressedLen = CompressedSize > 0 ? CompressedSize : original;
+            }
+            else
+            {
+                compressedLen = await fileCacheManager.GetCompressedSizeAsync(Hash, token).ConfigureAwait(false);
+            }
             if (compressedLen <= 0 && !string.Equals(FileType, "tex", StringComparison.OrdinalIgnoreCase))
             {
                 compressedLen = original;

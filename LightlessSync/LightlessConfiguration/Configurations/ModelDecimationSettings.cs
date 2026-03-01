@@ -7,6 +7,7 @@ public static class ModelDecimationDefaults
     public const double TargetRatio = 0.8;
     public const bool NormalizeTangents = true;
     public const bool AvoidBodyIntersection = true;
+    public const bool EnableGpuProcessing = true;
 
     /// <summary>Default triangle threshold for batch decimation (0 = no threshold).</summary>
     public const int BatchTriangleThreshold = 0;

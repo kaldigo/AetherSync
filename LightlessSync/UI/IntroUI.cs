@@ -21,6 +21,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
 {
     private readonly LightlessConfigService _configService;
     private readonly CacheMonitor _cacheMonitor;
+    private readonly BtrfsCompressionManager _btrfsCompressionManager;
     private readonly Dictionary<string, string> _languages = new(StringComparer.Ordinal) { { "English", "en" }, { "Deutsch", "de" }, { "Français", "fr" }, { "中文", "zh"} };
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly DalamudUtilService _dalamudUtilService;
@@ -34,12 +35,14 @@ public partial class IntroUi : WindowMediatorSubscriberBase
     private bool _useLegacyLogin = false;
 
     public IntroUi(ILogger<IntroUi> logger, UiSharedService uiShared, LightlessConfigService configService,
-        CacheMonitor fileCacheManager, ServerConfigurationManager serverConfigurationManager, LightlessMediator lightlessMediator,
+        CacheMonitor fileCacheManager, BtrfsCompressionManager btrfsCompressionManager,
+        ServerConfigurationManager serverConfigurationManager, LightlessMediator lightlessMediator,
         PerformanceCollectorService performanceCollectorService, DalamudUtilService dalamudUtilService) : base(logger, lightlessMediator, "Lightless Sync Setup", performanceCollectorService)
     {
         _uiShared = uiShared;
         _configService = configService;
         _cacheMonitor = fileCacheManager;
+        _btrfsCompressionManager = btrfsCompressionManager;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtilService = dalamudUtilService;
         IsOpen = false;
@@ -55,6 +58,11 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) =>
         {
             _configService.Current.UseCompactor = !dalamudUtilService.IsWine;
+            // Auto-enable btrfs compression for Linux users
+            if (_btrfsCompressionManager.IsAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
+            {
+                _btrfsCompressionManager.SetEnabled(true);
+            }
             IsOpen = true;
         });
     }
@@ -187,7 +195,17 @@ public partial class IntroUi : WindowMediatorSubscriberBase
             {
                 _uiShared.DrawFileScanState();
             }
-            if (!_dalamudUtilService.IsWine)
+            if (_btrfsCompressionManager.IsAvailable)
+            {
+                bool enableCompression = _btrfsCompressionManager.IsCompressionEnabled;
+                if (ImGui.Checkbox("Enable btrfs Compression", ref enableCompression))
+                {
+                    _btrfsCompressionManager.SetEnabled(enableCompression);
+                }
+                UiSharedService.ColorTextWrapped("Btrfs compression can save a tremendous amount of space on disk for downloads through Lightless. " +
+                    "For most users, we strongly recommend enabling it. You can change this setting later anytime in the Lightless settings.", UIColors.Get("LightlessYellow"));
+            }
+            else if (!_dalamudUtilService.IsWine)
             {
                 var useFileCompactor = _configService.Current.UseCompactor;
                 if (ImGui.Checkbox("Use File Compactor", ref useFileCompactor))

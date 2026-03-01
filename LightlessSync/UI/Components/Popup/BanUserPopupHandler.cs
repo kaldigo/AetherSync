@@ -1,7 +1,6 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
@@ -13,16 +12,14 @@ public class BanUserPopupHandler : IPopupHandler
 {
     private readonly ApiController _apiController;
     private readonly UiSharedService _uiSharedService;
-    private readonly PairFactory _pairFactory;
     private string _banReason = string.Empty;
     private GroupFullInfoDto _group = null!;
     private Pair _reportedPair = null!;
 
-    public BanUserPopupHandler(ApiController apiController, UiSharedService uiSharedService, PairFactory pairFactory)
+    public BanUserPopupHandler(ApiController apiController, UiSharedService uiSharedService)
     {
         _apiController = apiController;
         _uiSharedService = uiSharedService;
-        _pairFactory = pairFactory;
     }
 
     public Vector2 PopupSize => new(500, 250);
@@ -46,7 +43,7 @@ public class BanUserPopupHandler : IPopupHandler
 
     public void Open(OpenBanUserPopupMessage message)
     {
-        _reportedPair = _pairFactory.Create(message.PairToBan.UniqueIdent) ?? message.PairToBan;
+        _reportedPair = message.PairToBan;
         _group = message.GroupFullInfoDto;
         _banReason = string.Empty;
     }

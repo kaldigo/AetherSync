@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
@@ -30,8 +30,11 @@ namespace LightlessSync.Utils
             try
             {
                 string rootPath;
+                var isWindows = OperatingSystem.IsWindows();
+                var probablyWine = IsProbablyWine();
+                var useWindowsPath = isWindows && (!probablyWine || !isWine);
 
-                if (OperatingSystem.IsWindows() && (!IsProbablyWine() || !isWine))
+                if (useWindowsPath)
                 {
                     var info = new FileInfo(filePath);
                     var dir = info.Directory ?? new DirectoryInfo(filePath);
@@ -49,7 +52,7 @@ namespace LightlessSync.Utils
 
                 FilesystemType detected;
 
-                if (OperatingSystem.IsWindows() && (!IsProbablyWine() || !isWine))
+                if (useWindowsPath)
                 {
                     var root = new DriveInfo(rootPath);
                     var format = root.DriveFormat?.ToUpperInvariant() ?? string.Empty;
@@ -67,7 +70,7 @@ namespace LightlessSync.Utils
                     detected = GetLinuxFilesystemType(filePath);
                 }
 
-                if (isWine || IsProbablyWine())
+                if (isWine || probablyWine)
                 {
                     switch (detected)
                     {
@@ -94,11 +97,11 @@ namespace LightlessSync.Utils
             }
         }
 
-        private static string GetMountPoint(string filePath)
+        private static string GetMountPoint(string filePath, bool rawMatch = false)
         {
             try
             {
-                var path = Path.GetFullPath(filePath);
+                var path = rawMatch ? filePath : Path.GetFullPath(filePath);
                 if (!File.Exists(_mountPath)) return "/";
                 var mounts = File.ReadAllLines(_mountPath);
 
@@ -110,8 +113,11 @@ namespace LightlessSync.Utils
                     var mountPoint = parts[1].Replace("\\040", " ", StringComparison.Ordinal);
 
                     string normalizedMount;
-                    try { normalizedMount = Path.GetFullPath(mountPoint); }
-                    catch { normalizedMount = mountPoint; }
+                    if (rawMatch)
+                        normalizedMount = mountPoint;
+                    else
+                        try { normalizedMount = Path.GetFullPath(mountPoint); }
+                        catch { normalizedMount = mountPoint; }
 
                     if (path.StartsWith(normalizedMount, StringComparison.Ordinal) &&
                         normalizedMount.Length > bestMount.Length)
@@ -166,7 +172,12 @@ namespace LightlessSync.Utils
         {
             try
             {
-                var mountPoint = GetMountPoint(filePath);
+                // Under Wine, convert drive letter paths (e.g. Z:\data\...) to Linux
+                // paths before matching against /proc/mounts. Use rawMatch to skip
+                // Path.GetFullPath which would convert them back to Wine paths.
+                var isWinePath = filePath.Length >= 2 && filePath[1] == ':';
+                var linuxPath = isWinePath ? LinuxProcessHelper.WineToLinuxPath(filePath) : filePath;
+                var mountPoint = GetMountPoint(linuxPath, rawMatch: isWinePath);
                 var mounts = File.ReadAllLines(_mountPath);
 
                 foreach (var line in mounts)

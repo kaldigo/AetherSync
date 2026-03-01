@@ -145,9 +145,6 @@ internal class ContextMenuService : IHostedService
 
         if (pair is not null)
         {
-            _logger.LogTrace("Target player {TargetName}@{World} is already paired, adding existing pair context menu.", target.TargetName, target.TargetHomeWorld.RowId);
-
-            pair.AddContextMenu(args);
             if (!pair.IsDirectlyPaired)
             {
                 _logger.LogTrace("Target player {TargetName}@{World} is not directly paired, add direct pair menu item", target.TargetName, target.TargetHomeWorld.RowId);

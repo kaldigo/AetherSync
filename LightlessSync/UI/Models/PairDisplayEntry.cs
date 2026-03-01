@@ -7,19 +7,19 @@ using LightlessSync.PlayerData.Pairs;
 namespace LightlessSync.UI.Models;
 
 public sealed record PairDisplayEntry(
-    PairUniqueIdentifier Ident,
-    PairConnection Connection,
+    Pair Pair,
     IReadOnlyList<GroupFullInfoDto> Groups,
-    IPairHandlerAdapter? Handler)
+    IPairHandler? Handler)
 {
-    public UserData User => Connection.User;
-    public bool IsOnline => Connection.IsOnline;
+    public PairUniqueIdentifier Ident => new(Pair.UserData.UID);
+    public UserData User => Pair.UserData;
+    public bool IsOnline => Pair.IsOnline;
     public bool IsVisible => Handler?.IsVisible ?? false;
-    public bool IsDirectlyPaired => Connection.IsDirectlyPaired;
-    public bool IsOneSided => Connection.IsOneSided;
-    public bool HasAnyConnection => Connection.HasAnyConnection;
-    public string? IdentString => Connection.Ident;
-    public UserPermissions SelfPermissions => Connection.SelfToOtherPermissions;
-    public UserPermissions OtherPermissions => Connection.OtherToSelfPermissions;
-    public IndividualPairStatus? PairStatus => Connection.IndividualPairStatus;
+    public bool IsDirectlyPaired => Pair.IsDirectlyPaired;
+    public bool IsOneSided => Pair.IsOneSidedPair;
+    public bool HasAnyConnection => Pair.HasAnyConnection();
+    public string? IdentString => string.IsNullOrEmpty(Pair.Ident) ? null : Pair.Ident;
+    public UserPermissions SelfPermissions => Pair.UserPair.OwnPermissions;
+    public UserPermissions OtherPermissions => Pair.UserPair.OtherPermissions;
+    public IndividualPairStatus? PairStatus => Pair.UserPair.IndividualPairStatus;
 }

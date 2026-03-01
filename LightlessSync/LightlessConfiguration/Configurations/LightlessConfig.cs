@@ -118,8 +118,7 @@ public class LightlessConfig : ILightlessConfiguration
     // Animation & Effects
     public float NotificationAnimationSpeed { get; set; } = 10f;
     public float NotificationSlideSpeed { get; set; } = 10f;
-    public float NotificationAccentBarWidth { get; set; } = 3f;
-    
+    public float NotificationDurationBarWidth { get; set; } = 3f;    
     // Duration per Type
     public int InfoNotificationDurationSeconds { get; set; } = 10;
     public int WarningNotificationDurationSeconds { get; set; } = 15;
@@ -161,6 +160,8 @@ public class LightlessConfig : ILightlessConfiguration
     public bool SyncshellFinderEnabled { get; set; } = false;
     public string? SelectedFinderSyncshell { get; set; } = null;
     public string LastSeenVersion { get; set; } = string.Empty;
+    public string LastValidatedVersion { get; set; } = string.Empty;
+    public bool SkippedInitialValidation { get; set; } = false;
     public bool EnableParticleEffects { get; set; } = true;
     public AnimationValidationMode AnimationValidationMode { get; set; } = AnimationValidationMode.Unsafe;
     public bool AnimationAllowOneBasedShift { get; set; } = false;

@@ -146,7 +146,7 @@ public abstract class DrawFolderBase : IDrawFolder
         var onlineCount = 0;
         foreach (var drawPair in DrawPairs)
         {
-            if (drawPair.DisplayEntry.Connection.IsOnline)
+            if (drawPair.DisplayEntry.IsOnline)
             {
                 onlineCount++;
             }

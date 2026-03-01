@@ -1,12 +1,15 @@
 using System;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -26,21 +29,21 @@ public partial class ApiController
     public Task Client_GroupChangePermissions(GroupPermissionDto groupPermission)
     {
         Logger.LogTrace("Client_GroupChangePermissions: {perm}", groupPermission);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupChangePermissions(groupPermission));
+        ExecuteSafely(() => _pairManager.SetGroupPermissions(groupPermission));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupChangeUserPairPermissions(GroupPairUserPermissionDto dto)
     {
         Logger.LogDebug("Client_GroupChangeUserPairPermissions: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupPairPermissions(dto));
+        ExecuteSafely(() => _pairManager.UpdateGroupPairPermissions(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupDelete(GroupDto groupDto)
     {
         Logger.LogTrace("Client_GroupDelete: {dto}", groupDto);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupRemoved(groupDto));
+        ExecuteSafely(() => _pairManager.RemoveGroup(groupDto.Group));
         return Task.CompletedTask;
     }
 
@@ -49,8 +52,14 @@ public partial class ApiController
         Logger.LogTrace("Client_GroupPairChangeUserInfo: {dto}", userInfo);
         ExecuteSafely(() =>
         {
-            var isSelf = string.Equals(userInfo.UID, UID, StringComparison.Ordinal);
-            _pairCoordinator.HandleGroupPairStatus(userInfo, isSelf);
+            if (string.Equals(userInfo.UID, UID, StringComparison.Ordinal))
+            {
+                _pairManager.SetGroupStatusInfo(userInfo);
+            }
+            else
+            {
+                _pairManager.SetGroupPairStatusInfo(userInfo);
+            }
         });
         return Task.CompletedTask;
     }
@@ -58,28 +67,28 @@ public partial class ApiController
     public Task Client_GroupPairJoined(GroupPairFullInfoDto groupPairInfoDto)
     {
         Logger.LogTrace("Client_GroupPairJoined: {dto}", groupPairInfoDto);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupPairJoined(groupPairInfoDto));
+        ExecuteSafely(() => _pairManager.AddGroupPair(groupPairInfoDto));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupPairLeft(GroupPairDto groupPairDto)
     {
         Logger.LogTrace("Client_GroupPairLeft: {dto}", groupPairDto);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupPairLeft(groupPairDto));
+        ExecuteSafely(() => _pairManager.RemoveGroupPair(groupPairDto));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupSendFullInfo(GroupFullInfoDto groupInfo)
     {
         Logger.LogTrace("Client_GroupSendFullInfo: {dto}", groupInfo);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupFullInfo(groupInfo));
+        ExecuteSafely(() => _pairManager.AddGroup(groupInfo));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupSendInfo(GroupInfoDto groupInfo)
     {
         Logger.LogTrace("Client_GroupSendInfo: {dto}", groupInfo);
-        ExecuteSafely(() => _pairCoordinator.HandleGroupInfoUpdate(groupInfo));
+        ExecuteSafely(() => _pairManager.SetGroupInfo(groupInfo));
         return Task.CompletedTask;
     }
 
@@ -141,52 +150,49 @@ public partial class ApiController
     public Task Client_UpdateUserIndividualPairStatusDto(UserIndividualPairStatusDto dto)
     {
         Logger.LogDebug("Client_UpdateUserIndividualPairStatusDto: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserStatus(dto));
+        ExecuteSafely(() => _pairManager.UpdateIndividualPairStatus(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserAddClientPair(UserPairDto dto)
     {
         Logger.LogDebug("Client_UserAddClientPair: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserAddPair(dto, addToLastAddedUser: true));
+        ExecuteSafely(() => _pairManager.AddUserPair(dto, addToLastAddedUser: true));
         return Task.CompletedTask;
     }
 
     public Task Client_UserReceiveCharacterData(OnlineUserCharaDataDto dataDto)
     {
         Logger.LogTrace("Client_UserReceiveCharacterData: {user}", dataDto.User);
-        ExecuteSafely(() => _pairCoordinator.HandleCharacterData(dataDto));
+        ExecuteSafely(() => _pairManager.ReceiveCharaData(dataDto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserReceiveUploadStatus(UserDto dto)
     {
         Logger.LogTrace("Client_UserReceiveUploadStatus: {dto}", dto);
-        ExecuteSafely(() =>
-        {
-            _pairCoordinator.HandleUploadStatus(dto);
-        });
+        ExecuteSafely(() => _pairManager.ReceiveUploadStatus(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserRemoveClientPair(UserDto dto)
     {
         Logger.LogDebug("Client_UserRemoveClientPair: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserRemovePair(dto));
+        ExecuteSafely(() => _pairManager.RemoveUserPair(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserSendOffline(UserDto dto)
     {
         Logger.LogDebug("Client_UserSendOffline: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserOffline(dto.User));
+        ExecuteSafely(() => _pairManager.MarkPairOffline(dto.User));
         return Task.CompletedTask;
     }
 
     public Task Client_UserSendOnline(OnlineUserIdentDto dto)
     {
         Logger.LogDebug("Client_UserSendOnline: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserOnline(dto, sendNotification: true));
+        ExecuteSafely(() => _pairManager.MarkPairOnline(dto));
         return Task.CompletedTask;
     }
 
@@ -200,7 +206,7 @@ public partial class ApiController
     public Task Client_UserUpdateOtherPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateOtherPairPermissions: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleUserPermissions(dto));
+        ExecuteSafely(() => _pairManager.UpdatePairPermissions(dto));
         return Task.CompletedTask;
     }
 
@@ -221,7 +227,23 @@ public partial class ApiController
     public Task Client_UserUpdateSelfPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateSelfPairPermissions: {dto}", dto);
-        ExecuteSafely(() => _pairCoordinator.HandleSelfPermissions(dto));
+        ExecuteSafely(() =>
+        {
+            var pair = _pairManager.GetPairByUID(dto.User.UID);
+            if (pair is null)
+            {
+                return;
+            }
+
+            var permissions = dto.Permissions;
+            if (_pauseService.ShouldIgnorePauseUpdate(dto.User.UID, permissions.IsPaused(), out _))
+            {
+                permissions.SetPaused(pair.UserPair.OwnPermissions.IsPaused());
+                dto = dto with { Permissions = permissions };
+            }
+
+            _pairManager.UpdateSelfPairPermissions(dto);
+        });
         return Task.CompletedTask;
     }
 

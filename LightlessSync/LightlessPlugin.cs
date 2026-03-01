@@ -74,9 +74,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
-    private readonly PairHandlerRegistry _pairHandlerRegistry;
     private readonly IServiceScopeFactory _serviceScopeFactory;
-    private readonly PairStateCache _pairStateCache;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
@@ -84,18 +82,14 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     public LightlessPlugin(ILogger<LightlessPlugin> logger, LightlessConfigService lightlessConfigService,
         ServerConfigurationManager serverConfigurationManager,
         DalamudUtilService dalamudUtil,
-        PairHandlerRegistry pairHandlerRegistry,
         IServiceScopeFactory serviceScopeFactory,
-        PairStateCache pairStateCache,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         LightlessMediator mediator) : base(logger, mediator)
     {
         _lightlessConfigService = lightlessConfigService;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtil = dalamudUtil;
-        _pairHandlerRegistry = pairHandlerRegistry;
         _serviceScopeFactory = serviceScopeFactory;
-        _pairStateCache = pairStateCache;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
     }
 
@@ -119,14 +113,6 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     public Task StopAsync(CancellationToken cancellationToken)
     {
         Logger.LogDebug("Halting LightlessPlugin");
-        try
-        {
-            _pairHandlerRegistry.ResetAllHandlers();
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Failed to reset pair handlers on shutdown");
-        }
 
         UnsubscribeAll();
 
@@ -140,14 +126,23 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
         var currentVersion = ver == null ? string.Empty : $"{ver.Major}.{ver.Minor}.{ver.Build}";
         var lastSeen = _lightlessConfigService.Current.LastSeenVersion ?? string.Empty;
+        var lastValidated = _lightlessConfigService.Current.LastValidatedVersion ?? string.Empty;
         Logger.LogInformation("Last seen version: {lastSeen}, current version: {currentVersion}", lastSeen, currentVersion);
+        Logger.LogInformation("Last validated version: {lastValidated}", lastValidated);
         Logger.LogInformation("User has valid setup: {hasValidSetup}", _lightlessConfigService.Current.HasValidSetup());
         Logger.LogInformation("Server has valid config: {hasValidConfig}", _serverConfigurationManager.HasValidConfig());
+
+        if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())
+            return;
+
+        if (!string.Equals(lastValidated, currentVersion, StringComparison.Ordinal))
+        {
+            Logger.LogInformation("Version changed since last validation, triggering storage validation");
+            Mediator.Publish(new StartStorageValidationMessage());
+        }
+
         // Show update notes if version has changed and user has valid setup
-        
-        if (!string.Equals(lastSeen, currentVersion, StringComparison.Ordinal) &&
-            _lightlessConfigService.Current.HasValidSetup() && 
-            _serverConfigurationManager.HasValidConfig())
+        if (!string.Equals(lastSeen, currentVersion, StringComparison.Ordinal))
         {
             Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi)));
         }
@@ -163,7 +158,6 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     {
         Logger?.LogDebug("Client logout");
 
-        _pairStateCache.ClearAll();
         _pairPerformanceMetricsCache.ClearAll();
         _runtimeServiceScope?.Dispose();
     }

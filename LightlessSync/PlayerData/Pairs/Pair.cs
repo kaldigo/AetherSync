@@ -1,135 +1,137 @@
 using Dalamud.Game.Gui.ContextMenu;
-using Dalamud.Game.Text.SeStringHandling;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
+using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
-using LightlessSync.WebAPI;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary>
-///     ui wrapper around a pair connection
+///     runtime pair model that owns its handler
 /// </summary>
 public class Pair
 {
-    private readonly PairLedger _pairLedger;
+    private readonly PairHandlerFactory _cachedPlayerFactory;
+    private readonly SemaphoreSlim _creationSemaphore = new(1, 1);
     private readonly ILogger<Pair> _logger;
     private readonly LightlessMediator _mediator;
     private readonly ServerConfigurationManager _serverConfigurationManager;
-    private readonly PairPauseService _pauseService;
-    private readonly Lazy<ApiController> _apiController;
-    private UserFullPairDto _userPair;
+    private readonly ConcurrentDictionary<string, byte> _forceOriginalTextureHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _forceOriginalModelHashes = new(StringComparer.OrdinalIgnoreCase);
+    private long _originalAssetOverrideVersion;
+
+    private CancellationTokenSource _applicationCts = new();
+    private OnlineUserIdentDto? _onlineUserIdentDto;
+    private IPairHandler? _cachedPlayer;
 
     private const int _lightlessPrefixColor = 708;
 
     public Pair(
         ILogger<Pair> logger,
         UserFullPairDto userPair,
-        PairLedger pairLedger,
+        PairHandlerFactory cachedPlayerFactory,
         LightlessMediator mediator,
-        ServerConfigurationManager serverConfigurationManager,
-        PairPauseService pauseService,
-        Lazy<ApiController> apiController)
+        ServerConfigurationManager serverConfigurationManager)
     {
         _logger = logger;
-        _userPair = userPair;
-        _pairLedger = pairLedger;
+        UserPair = userPair;
+        _cachedPlayerFactory = cachedPlayerFactory;
         _mediator = mediator;
         _serverConfigurationManager = serverConfigurationManager;
-        _pauseService = pauseService;
-        _apiController = apiController;
     }
 
-    private PairUniqueIdentifier PairIdent => UniqueIdent;
-
-    private IPairHandlerAdapter? TryGetHandler()
-    {
-        return _pairLedger.GetHandler(PairIdent);
-    }
-
-    private PairConnection? TryGetConnection()
-    {
-        return _pairLedger.TryGetEntry(PairIdent, out var entry) && entry is not null
-            ? entry.Connection
-            : null;
-    }
-
-    public bool HasCachedPlayer => TryGetHandler() is not null;
+    public bool HasCachedPlayer => _cachedPlayer != null && !string.IsNullOrEmpty(_cachedPlayer.PlayerName) && _onlineUserIdentDto != null;
     public IndividualPairStatus IndividualPairStatus => UserPair.IndividualPairStatus;
     public bool IsDirectlyPaired => IndividualPairStatus != IndividualPairStatus.None;
     public bool IsOneSidedPair => IndividualPairStatus == IndividualPairStatus.OneSided;
-
-    public bool IsOnline => TryGetConnection()?.IsOnline ?? false;
-
+    public bool IsOnline => _cachedPlayer != null;
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
-    public bool IsPaused => _pauseService.IsEffectivelyPaused(UniqueIdent);
-    public bool IsVisible => _pairLedger.IsPairVisible(PairIdent);
-    public CharacterData? LastReceivedCharacterData => TryGetHandler()?.LastReceivedCharacterData;
-    public string? PlayerName => TryGetHandler()?.PlayerName ?? _userPair.User.AliasOrUID;
-    public nint PlayerCharacter => TryGetHandler()?.PlayerCharacter ?? nint.Zero;
-    public long LastAppliedDataBytes => TryGetHandler()?.LastAppliedDataBytes ?? -1;
-    public long LastAppliedDataTris => TryGetHandler()?.LastAppliedDataTris ?? -1;
-    public long LastAppliedApproximateEffectiveTris => TryGetHandler()?.LastAppliedApproximateEffectiveTris ?? -1;
-    public long LastAppliedApproximateVRAMBytes => TryGetHandler()?.LastAppliedApproximateVRAMBytes ?? -1;
-    public long LastAppliedApproximateEffectiveVRAMBytes => TryGetHandler()?.LastAppliedApproximateEffectiveVRAMBytes ?? -1;
-    public string Ident => TryGetHandler()?.Ident ?? TryGetConnection()?.Ident ?? string.Empty;
-    public uint PlayerCharacterId => TryGetHandler()?.PlayerCharacterId ?? uint.MaxValue;
+    public bool IsPaused => UserPair.OwnPermissions.IsPaused();
+    public bool IsVisible => _cachedPlayer?.IsVisible ?? false;
+    public CharacterData? LastReceivedCharacterData { get; private set; }
+    public string? PlayerName => _cachedPlayer?.PlayerName ?? string.Empty;
+    public nint PlayerCharacter => _cachedPlayer?.PlayerCharacter ?? nint.Zero;
+    public long LastAppliedDataBytes => _cachedPlayer?.LastAppliedDataBytes ?? -1;
+    public long LastAppliedDataTris => _cachedPlayer?.LastAppliedDataTris ?? -1;
+    public long LastAppliedApproximateEffectiveTris => _cachedPlayer?.LastAppliedApproximateEffectiveTris ?? -1;
+    public long LastAppliedApproximateVRAMBytes => _cachedPlayer?.LastAppliedApproximateVRAMBytes ?? -1;
+    public long LastAppliedApproximateEffectiveVRAMBytes => _cachedPlayer?.LastAppliedApproximateEffectiveVRAMBytes ?? -1;
+    public string Ident => _onlineUserIdentDto?.Ident ?? string.Empty;
+    public uint PlayerCharacterId => _cachedPlayer?.PlayerCharacterId ?? uint.MaxValue;
     public PairUniqueIdentifier UniqueIdent => new(UserData.UID);
+    public UserData UserData => UserPair.User;
+    public UserFullPairDto UserPair { get; set; }
+    internal IPairHandler? Handler => _cachedPlayer;
+    public long OriginalAssetOverrideVersion => Interlocked.Read(ref _originalAssetOverrideVersion);
 
-    public UserData UserData => _userPair.User;
-
-    public UserFullPairDto UserPair
+    public bool ShouldUseOriginalAsset(string hash, string gamePath)
     {
-        get
+        if (string.IsNullOrWhiteSpace(hash) || string.IsNullOrWhiteSpace(gamePath))
         {
-            SyncUserPairFromConnection();
-            return _userPair;
+            return false;
         }
-        set => _userPair = value;
+
+        if (AssetPathClassifier.IsTexturePath(gamePath))
+        {
+            return ShouldUseOriginalTexture(hash);
+        }
+
+        if (AssetPathClassifier.IsModelPath(gamePath))
+        {
+            return ShouldUseOriginalModel(hash);
+        }
+
+        return false;
     }
 
-    private void SyncUserPairFromConnection()
+    public bool ShouldUseOriginalTexture(string hash)
+        => !string.IsNullOrWhiteSpace(hash) && _forceOriginalTextureHashes.ContainsKey(hash);
+
+    public bool ShouldUseOriginalModel(string hash)
+        => !string.IsNullOrWhiteSpace(hash) && _forceOriginalModelHashes.ContainsKey(hash);
+
+    public void SetUseOriginalTextureOverrides(IEnumerable<string> hashes, bool useOriginal)
+        => SetUseOriginalOverrides(_forceOriginalTextureHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+
+    public void SetUseOriginalModelOverrides(IEnumerable<string> hashes, bool useOriginal)
+        => SetUseOriginalOverrides(_forceOriginalModelHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+
+    private static void SetUseOriginalOverrides(ConcurrentDictionary<string, byte> store, IEnumerable<string> hashes, bool useOriginal, ref long overrideVersion)
     {
-        var connection = TryGetConnection();
-        if (connection is null)
+        var changed = false;
+        foreach (var hash in hashes)
         {
-            return;
+            if (string.IsNullOrWhiteSpace(hash))
+            {
+                continue;
+            }
+
+            if (useOriginal)
+            {
+                changed |= store.TryAdd(hash, 1);
+            }
+            else
+            {
+                changed |= store.TryRemove(hash, out _);
+            }
         }
 
-        var ownPermissions = connection.SelfToOtherPermissions;
-        var otherPermissions = connection.OtherToSelfPermissions;
-        var status = connection.IndividualPairStatus ?? IndividualPairStatus.None;
-
-        if (_userPair.OwnPermissions != ownPermissions)
+        if (changed)
         {
-            _userPair.OwnPermissions = ownPermissions;
-        }
-
-        if (_userPair.OtherPermissions != otherPermissions)
-        {
-            _userPair.OtherPermissions = otherPermissions;
-        }
-
-        if (_userPair.IndividualPairStatus != status)
-        {
-            _userPair.IndividualPairStatus = status;
+            Interlocked.Increment(ref overrideVersion);
         }
     }
 
     public void AddContextMenu(IMenuOpenedArgs args)
     {
-        var handler = TryGetHandler();
-        if (handler is null)
-        {
-            return;
-        }
-
-        if (args.Target is not MenuTargetDefault target || target.TargetObjectId != handler.PlayerCharacterId)
+        if (_cachedPlayer == null || (args.Target is not MenuTargetDefault target) || target.TargetObjectId != _cachedPlayer.PlayerCharacterId || IsPaused)
         {
             return;
         }
@@ -155,64 +157,102 @@ public class Pair
             return Task.CompletedTask;
         });
 
-        if (IsPaused)
-        {
-            UiSharedService.AddContextMenuItem(args, name: "Toggle Unpause State", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
-            {
-                _ = _apiController.Value.UnpauseAsync(UserData);
-                return Task.CompletedTask;
-            });
-        }
-        else
-        {
-            UiSharedService.AddContextMenuItem(args, name: "Toggle Pause State", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
-            {
-                _ = _apiController.Value.PauseAsync(UserData);
-                return Task.CompletedTask;
-            });
-        }
-
         UiSharedService.AddContextMenuItem(args, name: "Cycle Pause State", prefixChar: 'L', colorMenuItem: _lightlessPrefixColor, onClick: () =>
         {
-            TriggerCyclePause();
+            _mediator.Publish(new CyclePauseMessage(UserData));
             return Task.CompletedTask;
         });
     }
 
     public void ApplyData(OnlineUserCharaDataDto data)
     {
-        _logger.LogTrace("Character data received for {Uid}; handler will process via registry.", UserData.UID);
-    }
+        _applicationCts = _applicationCts.CancelRecreate();
+        LastReceivedCharacterData = data.CharaData;
 
-    private void TriggerCyclePause()
-    {
-        _ = _apiController.Value.CyclePauseAsync(this);
+        if (_cachedPlayer == null)
+        {
+            _logger.LogDebug("Received Data for {uid} but CachedPlayer does not exist, waiting", data.User.UID);
+            _ = Task.Run(async () =>
+            {
+                using var timeoutCts = new CancellationTokenSource();
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
+                var appToken = _applicationCts.Token;
+                using var combined = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, appToken);
+                while (_cachedPlayer == null && !combined.Token.IsCancellationRequested)
+                {
+                    await Task.Delay(250, combined.Token).ConfigureAwait(false);
+                }
+
+                if (!combined.IsCancellationRequested)
+                {
+                    _logger.LogDebug("Applying delayed data for {uid}", data.User.UID);
+                    if (_cachedPlayer != null && LastReceivedCharacterData is not null)
+                    {
+                        _cachedPlayer.ApplyData(LastReceivedCharacterData.DeepClone());
+                    }
+                }
+            });
+            return;
+        }
+
+        _cachedPlayer.ApplyData(data.CharaData);
     }
 
     public void ApplyLastReceivedData(bool forced = false)
     {
-        var handler = TryGetHandler();
-        if (handler is null)
+        if (_cachedPlayer == null)
         {
-            _logger.LogTrace("ApplyLastReceivedData skipped for {Uid}: handler missing.", UserData.UID);
             return;
         }
 
-        handler.ApplyLastReceivedData(forced);
+        if (_cachedPlayer.LastReceivedCharacterData is null && LastReceivedCharacterData is not null)
+        {
+            if (!forced)
+            {
+                _cachedPlayer.ApplyData(LastReceivedCharacterData.DeepClone());
+                return;
+            }
+
+            _cachedPlayer.LoadCachedCharacterData(LastReceivedCharacterData.DeepClone());
+        }
+
+        _cachedPlayer.ApplyLastReceivedData(forced);
     }
 
     public void CreateCachedPlayer(OnlineUserIdentDto? dto = null)
     {
-        var handler = TryGetHandler();
-        if (handler is null)
+        try
         {
-            _logger.LogTrace("CreateCachedPlayer skipped for {Uid}: handler unavailable.", UserData.UID);
-            return;
-        }
+            _creationSemaphore.Wait();
 
-        if (!handler.Initialized)
+            if (_cachedPlayer != null)
+            {
+                return;
+            }
+
+            if (dto == null && _onlineUserIdentDto == null)
+            {
+                _cachedPlayer?.Dispose();
+                _cachedPlayer = null;
+                return;
+            }
+
+            if (dto != null)
+            {
+                _onlineUserIdentDto = dto;
+            }
+
+            if (string.IsNullOrWhiteSpace(_onlineUserIdentDto?.Ident))
+            {
+                return;
+            }
+
+            _cachedPlayer?.Dispose();
+            _cachedPlayer = _cachedPlayerFactory.Create(this);
+        }
+        finally
         {
-            handler.Initialize();
+            _creationSemaphore.Release();
         }
     }
 
@@ -223,7 +263,7 @@ public class Pair
 
     public string GetPlayerNameHash()
     {
-        return TryGetHandler()?.PlayerNameHash ?? string.Empty;
+        return _cachedPlayer?.PlayerNameHash ?? string.Empty;
     }
 
     public bool HasAnyConnection()
@@ -233,7 +273,25 @@ public class Pair
 
     public void MarkOffline(bool wait = true)
     {
-        _logger.LogTrace("MarkOffline invoked for {Uid} (wait: {Wait}). New registry handles handler disposal.", UserData.UID, wait);
+        try
+        {
+            if (wait)
+            {
+                _creationSemaphore.Wait();
+            }
+
+            var player = _cachedPlayer;
+            _cachedPlayer = null;
+            player?.Dispose();
+            _onlineUserIdentDto = null;
+        }
+        finally
+        {
+            if (wait)
+            {
+                _creationSemaphore.Release();
+            }
+        }
     }
 
     public void SetNote(string note)
@@ -243,20 +301,16 @@ public class Pair
 
     internal void SetIsUploading()
     {
-        var handler = TryGetHandler();
-        if (handler is null)
-        {
-            return;
-        }
-
-        handler.SetUploading(true);
+        _cachedPlayer?.SetUploading(uploading: true);
     }
 
     public PairDebugInfo GetDebugInfo()
     {
-        var handler = TryGetHandler();
+        var handler = _cachedPlayer;
         if (handler is null)
+        {
             return PairDebugInfo.Empty;
+        }
 
         return new PairDebugInfo(
             true,
@@ -274,11 +328,10 @@ public class Pair
             handler.IsDownloading,
             handler.PendingDownloadCount,
             handler.ForbiddenDownloadCount,
-            handler.PendingModReapply,
-            handler.ModApplyDeferred,
             handler.MissingCriticalMods,
             handler.MissingNonCriticalMods,
             handler.MissingForbiddenMods,
             handler.GetVisibilityDebugInfo());
     }
+
 }

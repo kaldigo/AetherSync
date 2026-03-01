@@ -393,7 +393,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         Mediator.Subscribe<HubReconnectedMessage>(this, _ => HandleConnected());
         Mediator.Subscribe<HubReconnectingMessage>(this, _ => HandleReconnecting());
         Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleReconnecting());
-        Mediator.Subscribe<PairUiUpdatedMessage>(this, _ => RefreshGroupsFromPairManager());
+        Mediator.Subscribe<GroupCollectionChangedMessage>(this, _ => RefreshGroupsFromPairManager());
         Mediator.Subscribe<BroadcastStatusChangedMessage>(this, _ => ScheduleZonePresenceUpdate(force: true));
 
         if (_chatEnabled)

@@ -1,7 +1,9 @@
 using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.Services.GpuProcessing;
 using Lumina.Data.Parsing;
 using Lumina.Extensions;
 using Microsoft.Extensions.Logging;
+using SharpDX.Direct3D11;
 using Nano = Nanomesh;
 using Penumbra.GameData.Files.ModelStructs;
 using System.Buffers.Binary;
@@ -16,13 +18,120 @@ using Vector4 = Nanomesh.Vector4F;
 
 namespace LightlessSync.Services.ModelDecimation;
                                                                                                                                                                                                                                                                                                                                                                                                                 // if you're coming from another sync service, then kindly fuck off. lightless ftw lil bro
-internal static class MdlDecimator
+internal static partial class MdlDecimator
 {
     private const int MaxStreams = 3;
     private const int MaxUvChannels = 4;
     private const int ReadRetryCount = 8;
     private const int ReadRetryDelayMs = 250;
     private const int MaxDecimationComponentsPerSubMesh = 100;
+
+    private sealed class DecimationGpuContext : IDisposable
+    {
+        private readonly object _shaderSync = new();
+        private bool _disposed;
+        private ComputeShader? _bodyDistanceShader;
+        private ComputeShader? _protectedSeedShader;
+        private ComputeShader? _protectedExpandShader;
+        private ComputeShader? _attributeProtectionUvOnlyShader;
+        private ComputeShader? _attributeProtectionBonesOnlyShader;
+        private ComputeShader? _attributeProtectionUvBonesShader;
+        private ComputeShader? _averageEdgeLengthShader;
+        private ComputeShader? _averageEdgeLengthReduceShader;
+
+        public DecimationGpuContext(
+            GpuProcessingService gpuProcessingService,
+            CancellationToken cancellationToken,
+            GpuJobContext gpuJobContext)
+        {
+            GpuProcessingService = gpuProcessingService;
+            CancellationToken = cancellationToken;
+            GpuJobContext = gpuJobContext;
+        }
+
+        public GpuProcessingService GpuProcessingService { get; }
+        public CancellationToken CancellationToken { get; }
+        public GpuJobContext GpuJobContext { get; }
+
+        public ComputeShader GetBodyDistanceShader()
+            => GetOrCreateShader(ref _bodyDistanceShader, GpuBodyDistanceShaderBytecode.Value);
+
+        public ComputeShader GetProtectedSeedShader()
+            => GetOrCreateShader(ref _protectedSeedShader, GpuProtectedSeedShaderBytecode.Value);
+
+        public ComputeShader GetProtectedExpandShader()
+            => GetOrCreateShader(ref _protectedExpandShader, GpuProtectedExpandShaderBytecode.Value);
+
+        public ComputeShader GetAttributeProtectionShader(bool hasUv, bool hasBones)
+        {
+            if (hasUv && hasBones)
+            {
+                return GetOrCreateShader(ref _attributeProtectionUvBonesShader, GpuAttributeProtectionUvBonesShaderBytecode.Value);
+            }
+
+            if (hasUv)
+            {
+                return GetOrCreateShader(ref _attributeProtectionUvOnlyShader, GpuAttributeProtectionUvOnlyShaderBytecode.Value);
+            }
+
+            if (hasBones)
+            {
+                return GetOrCreateShader(ref _attributeProtectionBonesOnlyShader, GpuAttributeProtectionBonesOnlyShaderBytecode.Value);
+            }
+
+            throw new InvalidOperationException("Attribute protection shader requires UV and/or bone data.");
+        }
+
+        public ComputeShader GetAverageEdgeLengthShader()
+            => GetOrCreateShader(ref _averageEdgeLengthShader, GpuAverageEdgeLengthShaderBytecode.Value);
+
+        public ComputeShader GetAverageEdgeLengthReduceShader()
+            => GetOrCreateShader(ref _averageEdgeLengthReduceShader, GpuAverageEdgeLengthReduceShaderBytecode.Value);
+
+        public void Dispose()
+        {
+            lock (_shaderSync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _bodyDistanceShader?.Dispose();
+                _bodyDistanceShader = null;
+                _protectedSeedShader?.Dispose();
+                _protectedSeedShader = null;
+                _protectedExpandShader?.Dispose();
+                _protectedExpandShader = null;
+                _attributeProtectionUvOnlyShader?.Dispose();
+                _attributeProtectionUvOnlyShader = null;
+                _attributeProtectionBonesOnlyShader?.Dispose();
+                _attributeProtectionBonesOnlyShader = null;
+                _attributeProtectionUvBonesShader?.Dispose();
+                _attributeProtectionUvBonesShader = null;
+                _averageEdgeLengthShader?.Dispose();
+                _averageEdgeLengthShader = null;
+                _averageEdgeLengthReduceShader?.Dispose();
+                _averageEdgeLengthReduceShader = null;
+                GpuJobContext.Dispose();
+            }
+        }
+
+        private ComputeShader GetOrCreateShader(ref ComputeShader? shader, byte[] bytecode)
+        {
+            lock (_shaderSync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (shader is null)
+                {
+                    shader = new ComputeShader(GpuJobContext.Device, bytecode);
+                }
+
+                return shader;
+            }
+        }
+    }
 
     private static readonly HashSet<MdlFile.VertexUsage> SupportedUsages =
     [
@@ -54,7 +163,33 @@ internal static class MdlDecimator
         MdlFile.VertexType.UShort4,
     ];
 
-    public static bool TryDecimate(string sourcePath, string destinationPath, ModelDecimationSettings settings, MsLogger logger)
+    public static bool TryDecimate(
+        string sourcePath,
+        string destinationPath,
+        ModelDecimationSettings settings,
+        MsLogger logger,
+        GpuProcessingService? gpuProcessingService = null,
+        bool enableGpuAssist = false,
+        CancellationToken cancellationToken = default)
+        => TryDecimateAsync(
+                sourcePath,
+                destinationPath,
+                settings,
+                logger,
+                gpuProcessingService,
+                enableGpuAssist,
+                cancellationToken)
+            .GetAwaiter()
+            .GetResult();
+
+    public static async Task<bool> TryDecimateAsync(
+        string sourcePath,
+        string destinationPath,
+        ModelDecimationSettings settings,
+        MsLogger logger,
+        GpuProcessingService? gpuProcessingService = null,
+        bool enableGpuAssist = false,
+        CancellationToken cancellationToken = default)
     {
         var modelHash = Path.GetFileNameWithoutExtension(sourcePath);
         if (string.IsNullOrWhiteSpace(modelHash))
@@ -62,13 +197,37 @@ internal static class MdlDecimator
             modelHash = sourcePath;
         }
 
+        DecimationGpuContext? gpuContext = null;
+        if (enableGpuAssist && gpuProcessingService != null && OperatingSystem.IsWindows())
+        {
+            if (GpuJobContextFactory.TryCreate(
+                    gpuProcessingService,
+                    logger,
+                    cancellationToken,
+                    GpuJobFlags.ModelProcessing,
+                    out var gpuJobContext)
+                && gpuJobContext != null)
+            {
+                gpuContext = new DecimationGpuContext(gpuProcessingService, cancellationToken, gpuJobContext);
+            }
+            else
+            {
+                logger.LogDebug(
+                    "GPU model processing unavailable for {Hash}; using CPU assist paths for this decimation run.",
+                    modelHash);
+            }
+        }
+
+        using var gpuScope = gpuContext;
+
         var totalStopwatch = Stopwatch.StartNew();
         var succeeded = false;
         logger.LogDebug("Model decimation START hash {Hash} source {SourcePath}", modelHash, sourcePath);
         try
         {
             var tuning = settings.Advanced;
-            if (!TryReadModelBytes(sourcePath, logger, out var data))
+            var data = await TryReadModelBytesAsync(sourcePath, logger, cancellationToken).ConfigureAwait(false);
+            if (data is null)
             {
                 logger.LogDebug("Skipping model decimation; source file locked or unreadable: {Path}", sourcePath);
                 return false;
@@ -126,6 +285,7 @@ internal static class MdlDecimator
                         lodMeshEnd,
                         settings,
                         tuning,
+                        gpuContext,
                         out bodyCollision,
                         out bodyMeshOverrides,
                         logger,
@@ -172,7 +332,7 @@ internal static class MdlDecimator
                     updatedSubMeshes = OffsetSubMeshes(updatedSubMeshes, meshIndexBase);
                 }
                 else if (meshIndex >= lodMeshStart && meshIndex < lodMeshEnd
-                    && TryProcessMesh(mdl, lodIndex, meshIndex, mesh, meshSubMeshes, settings, tuning, bodyCollision,
+                    && TryProcessMesh(mdl, lodIndex, meshIndex, mesh, meshSubMeshes, settings, tuning, bodyCollision, gpuContext,
                         out updatedMesh,
                         out updatedSubMeshes,
                         out vertexStreams,
@@ -345,15 +505,15 @@ internal static class MdlDecimator
         }
     }
 
-    private static bool TryReadModelBytes(string sourcePath, MsLogger logger, out byte[] data)
+    private static async Task<byte[]?> TryReadModelBytesAsync(string sourcePath, MsLogger logger, CancellationToken cancellationToken)
     {
         Exception? lastError = null;
         for (var attempt = 0; attempt < ReadRetryCount; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                data = ReadAllBytesShared(sourcePath);
-                return true;
+                return ReadAllBytesShared(sourcePath);
             }
             catch (IOException ex)
             {
@@ -366,7 +526,7 @@ internal static class MdlDecimator
 
             if (attempt < ReadRetryCount - 1)
             {
-                Thread.Sleep(ReadRetryDelayMs);
+                await Task.Delay(ReadRetryDelayMs, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -375,8 +535,7 @@ internal static class MdlDecimator
             logger.LogDebug(lastError, "Failed to read model for decimation after {Attempts} attempts: {Path}", ReadRetryCount, sourcePath);
         }
 
-        data = [];
-        return false;
+        return null;
     }
 
     private static byte[] ReadAllBytesShared(string sourcePath)
@@ -423,6 +582,7 @@ internal static class MdlDecimator
         ModelDecimationSettings settings,
         ModelDecimationAdvancedSettings tuning,
         BodyCollisionData? bodyCollision,
+        DecimationGpuContext? gpuContext,
         out MeshStruct updatedMesh,
         out MdlStructs.SubmeshStruct[] updatedSubMeshes,
         out byte[][] vertexStreams,
@@ -489,6 +649,7 @@ internal static class MdlDecimator
                 targetTriangles,
                 tuning,
                 collisionData,
+                gpuContext,
                 logger,
                 modelHash,
                 meshIndex,
@@ -554,6 +715,7 @@ internal static class MdlDecimator
         int targetTriangles,
         ModelDecimationAdvancedSettings tuning,
         BodyCollisionData? bodyCollision,
+        DecimationGpuContext? gpuContext,
         MsLogger logger,
         string modelHash,
         int meshIndex,
@@ -671,7 +833,7 @@ internal static class MdlDecimator
 
                 if (componentTarget < componentTriangles)
                 {
-                    var attributeProtectedVertices = BuildAttributeProtectedVertices(componentDecoded, format, tuning);
+                    var attributeProtectedVertices = BuildAttributeProtectedVertices(componentDecoded, format, tuning, gpuContext, logger);
                     if (TryDecimateComponent(
                             componentDecoded,
                             format,
@@ -680,6 +842,7 @@ internal static class MdlDecimator
                             decoded.BlendWeightEncoding,
                             tuning,
                             bodyCollision,
+                            gpuContext,
                             attributeProtectedVertices,
                             logger,
                             modelHash,
@@ -774,6 +937,7 @@ internal static class MdlDecimator
                             decoded.BlendWeightEncoding,
                             tuning,
                             bodyCollision,
+                            gpuContext,
                             null,
                             logger,
                             modelHash,
@@ -1115,6 +1279,7 @@ internal static class MdlDecimator
         BlendWeightEncoding blendWeightEncoding,
         ModelDecimationAdvancedSettings tuning,
         BodyCollisionData? bodyCollision,
+        DecimationGpuContext? gpuContext,
         bool[]? attributeProtectedVertices,
         MsLogger logger,
         string modelHash,
@@ -1132,7 +1297,7 @@ internal static class MdlDecimator
         reason = null;
 
         var componentTriangles = componentIndices.Length / 3;
-        var avgEdgeLength = ComputeAverageEdgeLength(componentDecoded.Positions, componentIndices);
+        var avgEdgeLength = ComputeAverageEdgeLength(componentDecoded.Positions, componentIndices, gpuContext, logger);
         bool RunDecimation(
             float bodyCollisionDistanceFactor,
             bool allowProtectedVertices,
@@ -1161,14 +1326,14 @@ internal static class MdlDecimator
             if (bodyCollision != null)
             {
                 var threshold = MathF.Max(avgEdgeLength * bodyCollisionDistanceFactor + tuning.BodyCollisionProxyInflate, tuning.MinBodyCollisionDistance);
-                var bodyDistanceSq = bodyCollision.ComputeDistanceSq(componentDecoded.Positions, threshold);
+                var bodyDistanceSq = bodyCollision.ComputeDistanceSq(componentDecoded.Positions, threshold, gpuContext, logger);
                 if (bodyDistanceSq != null)
                 {
                     var thresholdSq = threshold * threshold;
                     var protectionThreshold = MathF.Max(threshold * tuning.BodyCollisionProtectionFactor, threshold);
                     var protectionThresholdSq = protectionThreshold * protectionThreshold;
                     var protectedDistanceSq = allowProtectedVertices
-                        ? bodyCollision.ComputeDistanceSq(componentDecoded.Positions, protectionThreshold)
+                        ? bodyCollision.ComputeDistanceSq(componentDecoded.Positions, protectionThreshold, gpuContext, logger)
                         : null;
                     var relaxedBodyGuard = forceRelaxTopology;
                     if (!forceRelaxTopology && IsNearBodyDominant(bodyDistanceSq, thresholdSq, componentDecoded.Positions.Length, tuning.BodyCollisionAdaptiveNearRatio))
@@ -1182,7 +1347,7 @@ internal static class MdlDecimator
                         protectionThresholdSq = protectionThreshold * protectionThreshold;
                         if (allowProtectedVertices)
                         {
-                            protectedDistanceSq = bodyCollision.ComputeDistanceSq(componentDecoded.Positions, protectionThreshold);
+                            protectedDistanceSq = bodyCollision.ComputeDistanceSq(componentDecoded.Positions, protectionThreshold, gpuContext, logger);
                         }
                     }
 
@@ -1191,7 +1356,14 @@ internal static class MdlDecimator
                     {
                         var useExpandedProtection = expandProtectedVertices && !relaxTopology;
                         var protectedVertices = protectedDistanceSq != null
-                            ? BuildProtectedVertices(componentDecoded.Positions.Length, componentIndices, protectedDistanceSq, protectionThresholdSq, useExpandedProtection)
+                            ? BuildProtectedVertices(
+                                componentDecoded.Positions.Length,
+                                componentIndices,
+                                protectedDistanceSq,
+                                protectionThresholdSq,
+                                useExpandedProtection,
+                                gpuContext,
+                                logger)
                             : null;
                         var mergedProtected = MergeProtectedVertices(protectedVertices, attributeProtectedVertices, componentDecoded.Positions.Length);
                         if (mergedProtected != null)
@@ -1336,8 +1508,18 @@ internal static class MdlDecimator
         return true;
     }
 
-    private static float ComputeAverageEdgeLength(Vector3d[] positions, int[] indices)
+    private static float ComputeAverageEdgeLength(
+        Vector3d[] positions,
+        int[] indices,
+        DecimationGpuContext? gpuContext,
+        MsLogger logger)
     {
+        if (gpuContext != null
+            && TryComputeAverageEdgeLengthWithGpu(positions, indices, gpuContext, logger, out var gpuAverageEdgeLength))
+        {
+            return gpuAverageEdgeLength;
+        }
+
         if (positions.Length == 0 || indices.Length < 3)
         {
             return 0f;
@@ -1364,8 +1546,29 @@ internal static class MdlDecimator
         return count > 0 ? (float)(sum / count) : 0f;
     }
 
-    private static bool[]? BuildProtectedVertices(int vertexCount, int[] indices, float[] distanceSq, float thresholdSq, bool expand)
+    private static bool[]? BuildProtectedVertices(
+        int vertexCount,
+        int[] indices,
+        float[] distanceSq,
+        float thresholdSq,
+        bool expand,
+        DecimationGpuContext? gpuContext,
+        MsLogger logger)
     {
+        if (gpuContext != null
+            && TryBuildProtectedVerticesWithGpu(
+                vertexCount,
+                indices,
+                distanceSq,
+                thresholdSq,
+                expand,
+                gpuContext,
+                logger,
+                out var gpuProtectedVertices))
+        {
+            return gpuProtectedVertices;
+        }
+
         if (vertexCount <= 0 || distanceSq.Length == 0)
         {
             return null;
@@ -1440,7 +1643,12 @@ internal static class MdlDecimator
         return merged;
     }
 
-    private static bool[]? BuildAttributeProtectedVertices(DecodedMeshData decoded, VertexFormat format, ModelDecimationAdvancedSettings tuning)
+    private static bool[]? BuildAttributeProtectedVertices(
+        DecodedMeshData decoded,
+        VertexFormat format,
+        ModelDecimationAdvancedSettings tuning,
+        DecimationGpuContext? gpuContext,
+        MsLogger logger)
     {
         var positions = decoded.Positions;
         if (positions.Length == 0)
@@ -1477,10 +1685,7 @@ internal static class MdlDecimator
             list.Add(i);
         }
 
-        bool[]? protectedVertices = null;
-        var uvThresholdSq = tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold;
-        var boneThreshold = tuning.BoneWeightSimilarityThreshold;
-
+        var pairs = new List<AttributePair>();
         foreach (var bucket in buckets.Values)
         {
             if (bucket.Count <= 1)
@@ -1491,19 +1696,46 @@ internal static class MdlDecimator
             var first = bucket[0];
             for (var i = 1; i < bucket.Count; i++)
             {
-                var current = bucket[i];
-                if (hasUv && !AreUvsSimilar(uvChannels!, format.UvChannelCount, first, current, uvThresholdSq))
-                {
-                    protectedVertices ??= new bool[positions.Length];
-                    protectedVertices[current] = true;
-                    continue;
-                }
+                pairs.Add(new AttributePair(first, bucket[i]));
+            }
+        }
 
-                if (hasBones && !AreBoneWeightsSimilar(boneWeights!, first, current, boneThreshold))
-                {
-                    protectedVertices ??= new bool[positions.Length];
-                    protectedVertices[current] = true;
-                }
+        if (pairs.Count == 0)
+        {
+            return null;
+        }
+
+        var pairArray = pairs.ToArray();
+        if (gpuContext != null
+            && TryBuildAttributeProtectedVerticesWithGpu(
+                decoded,
+                format,
+                tuning,
+                pairArray,
+                gpuContext,
+                logger,
+                out var gpuProtectedVertices))
+        {
+            return gpuProtectedVertices;
+        }
+
+        bool[]? protectedVertices = null;
+        var uvThresholdSq = tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold;
+        var boneThreshold = tuning.BoneWeightSimilarityThreshold;
+        for (var i = 0; i < pairArray.Length; i++)
+        {
+            var pair = pairArray[i];
+            if (hasUv && !AreUvsSimilar(uvChannels!, format.UvChannelCount, pair.First, pair.Current, uvThresholdSq))
+            {
+                protectedVertices ??= new bool[positions.Length];
+                protectedVertices[pair.Current] = true;
+                continue;
+            }
+
+            if (hasBones && !AreBoneWeightsSimilar(boneWeights!, pair.First, pair.Current, boneThreshold))
+            {
+                protectedVertices ??= new bool[positions.Length];
+                protectedVertices[pair.Current] = true;
             }
         }
 
@@ -1597,6 +1829,8 @@ internal static class MdlDecimator
         return overlap;
     }
 
+    private readonly record struct AttributePair(int First, int Current);
+
     private readonly record struct PositionKey(long X, long Y, long Z);
 
     private static bool IsNearBodyDominant(float[] distanceSq, float thresholdSq, int vertexCount, float adaptiveNearRatio)
@@ -1679,6 +1913,7 @@ internal static class MdlDecimator
         int lodMeshEnd,
         ModelDecimationSettings settings,
         ModelDecimationAdvancedSettings tuning,
+        DecimationGpuContext? gpuContext,
         out BodyCollisionData? bodyCollision,
         out Dictionary<int, PreprocessedMeshOutput> bodyMeshOverrides,
         MsLogger logger,
@@ -1758,6 +1993,7 @@ internal static class MdlDecimator
                             targetTriangles,
                             tuning,
                             null,
+                            null,
                             logger,
                             modelHash,
                             meshIndex,
@@ -1811,7 +2047,7 @@ internal static class MdlDecimator
 
         var positionArray = bodyPositions.ToArray();
         var indexArray = bodyIndices.ToArray();
-        var avgEdgeLength = ComputeAverageEdgeLength(positionArray, indexArray);
+        var avgEdgeLength = ComputeAverageEdgeLength(positionArray, indexArray, gpuContext, logger);
         var cellSize = MathF.Max(avgEdgeLength, tuning.MinBodyCollisionCellSize);
         var bodyTriangleCount = indexArray.Length / 3;
         var estimatedCellInserts = EstimateBodyCollisionCellInserts(positionArray, indexArray, cellSize);
@@ -1838,7 +2074,7 @@ internal static class MdlDecimator
     private static bool IsBodyMaterial(string materialPath)
         => ModelDecimationFilters.IsBodyMaterial(materialPath);
 
-    private sealed class BodyCollisionData
+    private sealed partial class BodyCollisionData
     {
         private readonly Vector3d[] _positions;
         private readonly BodyTriangle[] _triangles;
@@ -1897,6 +2133,21 @@ internal static class MdlDecimator
                     }
                 }
             }
+        }
+
+        public float[]? ComputeDistanceSq(
+            Vector3d[] queryPositions,
+            float maxDistance,
+            DecimationGpuContext? gpuContext,
+            MsLogger logger)
+        {
+            if (gpuContext != null
+                && TryComputeDistanceSqWithGpu(this, queryPositions, maxDistance, gpuContext, logger, out var gpuDistances))
+            {
+                return gpuDistances;
+            }
+
+            return ComputeDistanceSq(queryPositions, maxDistance);
         }
 
         public float[]? ComputeDistanceSq(Vector3d[] queryPositions, float maxDistance)

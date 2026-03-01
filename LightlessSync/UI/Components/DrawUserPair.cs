@@ -192,7 +192,6 @@ public class DrawUserPair
         var textureOptimizationsEnabled = PairOptimizationService.IsTextureOptimizationEnabled(performanceConfig);
         var modelOptimizationsEnabled = performanceConfig.EnableModelDecimation;
         var optimizationsEnabled = textureOptimizationsEnabled || modelOptimizationsEnabled;
-        ImGui.Separator();
         ImGui.TextUnformatted("Optimization Functions");
 
         var hasCachedData = _pair.LastReceivedCharacterData is not null;
@@ -236,10 +235,7 @@ public class DrawUserPair
             }
         }
 
-        var canRestoreTextures = !textureOptimizationsEnabled || performanceConfig.KeepOriginalTextureFiles;
-        var canRestoreModels = !modelOptimizationsEnabled || performanceConfig.KeepOriginalModelFiles;
-        var canRestore = canRestoreTextures && canRestoreModels;
-        var restoreDisabled = !hasCachedData || !canRestore || !optimizationsEnabled;
+        var restoreDisabled = !hasCachedData || !optimizationsEnabled;
         using (ImRaii.Disabled(restoreDisabled))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Undo, "Use original assets", _menuWidth, true))
@@ -250,16 +246,6 @@ public class DrawUserPair
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            var missing = new List<string>();
-            if (textureOptimizationsEnabled && !performanceConfig.KeepOriginalTextureFiles)
-            {
-                missing.Add("textures");
-            }
-            if (modelOptimizationsEnabled && !performanceConfig.KeepOriginalModelFiles)
-            {
-                missing.Add("models");
-            }
-            var missingLabel = missing.Count == 0 ? "assets" : string.Join(" and ", missing);
             using var tooltip = ImRaii.Tooltip();
             if (!optimizationsEnabled)
             {
@@ -275,20 +261,18 @@ public class DrawUserPair
                 ImGui.TextColored(UIColors.Get("DimRed"), "Requires cached data for this pair.");
                 ImGui.Separator();
             }
-            if (canRestore)
-            {
-                ImGui.TextUnformatted("Stops using processed copies for this pair and reapplies the original assets.");
-            }
-            else
-            {
-                ImGui.TextUnformatted($"Original {missingLabel} were not kept. Enable \"Keep original\" to restore.");
-            }
+            ImGui.TextUnformatted("Stops using processed copies for this pair and reapplies the original assets.");
             ImGui.Separator();
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+            _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
             ImGui.SameLine();
-            ImGui.TextColored(UIColors.Get("LightlessYellow"),
-                "Processed copies are deleted only when originals were kept.");
+            ImGui.TextColored(UIColors.Get("LightlessGreen"), "Missing originals are redownloaded automatically.");
+            ImGui.Separator();
+            _uiSharedService.IconText(FontAwesomeIcon.InfoCircle, UIColors.Get("LightlessGreen"));
+            ImGui.SameLine();
+            ImGui.TextColored(UIColors.Get("LightlessGreen"), "Shared processed files are kept when another pair still uses them.");
         }
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
         ImGui.TextUnformatted("Pair Permission Functions");
 
@@ -537,7 +521,7 @@ public class DrawUserPair
             var roleHovered = ImGui.IsItemHovered();
             if (roleHovered && _uiSharedService.LightlessTooltipReady("tt_role", true, 0.05f))
             {
-                _uiSharedService.DrawLightlessTooltip(() =>
+                UiSharedService.DrawLightlessTooltip(() =>
                 {
                     using (ImRaii.PushColor(ImGuiCol.Text, roleColor))
                     {
@@ -831,7 +815,7 @@ public class DrawUserPair
 
                 if (_uiSharedService.LightlessTooltipReady($"tt_loc_{_pair.UserData.UID}", locationHovered, 0.08f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() =>
+                    UiSharedService.DrawLightlessTooltip(() =>
                     {
                         if (_pair.IsOnline)
                         {
@@ -943,7 +927,7 @@ public class DrawUserPair
 
                 if (_uiSharedService.LightlessTooltipReady($"permissions_indiv_{_pair.UserData.UID}", indivualPermHovered, 0.08f))
                 {
-                    _uiSharedService.DrawLightlessTooltip(() =>
+                    UiSharedService.DrawLightlessTooltip(() =>
                     {
                         ImGui.TextUnformatted("Individual User permissions");
                         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -1021,6 +1005,10 @@ public class DrawUserPair
             currentRightSide -= (_uiSharedService.GetIconSize(FontAwesomeIcon.Running).X + (spacingX / 2f));
             ImGui.SameLine(currentRightSide);
             _uiSharedService.IconText(FontAwesomeIcon.Running);
+            if (ImGui.IsItemClicked())
+            {
+                _mediator.Publish(new OpenCharaDataHubWithFilterMessage(_pair.UserData));
+            }
             var managerHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             var managerTip = $"This user has shared {sharedData.Count} Character Data Sets with you."
                       + UiSharedService.TooltipSeparator
