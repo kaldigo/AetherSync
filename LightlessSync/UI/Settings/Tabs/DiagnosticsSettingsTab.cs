@@ -624,7 +624,6 @@ public sealed class DiagnosticsSettingsTab
                     ["enableModelDecimation"] = _ctx.PlayerPerformanceConfigService.Current.EnableModelDecimation,
                     ["modelDecimationTriangleThreshold"] = _ctx.PlayerPerformanceConfigService.Current.ModelDecimationTriangleThreshold,
                     ["modelDecimationTargetRatio"] = _ctx.PlayerPerformanceConfigService.Current.ModelDecimationTargetRatio,
-                    ["modelDecimationNormalizeTangents"] = _ctx.PlayerPerformanceConfigService.Current.ModelDecimationNormalizeTangents,
                     ["modelDecimationAvoidBodyIntersection"] = _ctx.PlayerPerformanceConfigService.Current.ModelDecimationAvoidBodyIntersection,
                     ["keepOriginalModelFiles"] = _ctx.PlayerPerformanceConfigService.Current.KeepOriginalModelFiles,
                     ["skipModelDecimationForPreferredPairs"] = _ctx.PlayerPerformanceConfigService.Current.SkipModelDecimationForPreferredPairs

@@ -1,11 +1,29 @@
-tagline: "Lightless Sync v2.3.0"
-subline: "Sync Changes, Optimizations, Diagnostics"
+tagline: "Lightless Sync v2.3.1"
+subline: ""
 changelog:
+  - name: "v2.3.1"
+    tagline: "Sync Changes, Optimizations, Diagnostics"
+    date: "March 5th 2026"
+    isCurrent: true
+    versions:
+      - number: "Optimization/Decimation"
+        icon: ""
+        items:
+          - "Add a decimation summary after completion"
+          - "Improve decimation validation and vertex support"
+      - number: "Fixes"
+        icon: ""
+        items:
+          - "Don't send notifications for people already online"
+          - "Sometimes an llz4 file enters the cache, they will not be considered now. Files should be decompressed."
+          - "Fix census reporting"
+      - number: "Refactors"
+        icon: ""
+        items:
+          - "Refactored DownloadUI for better code readability"
   - name: "v2.3.0"
     tagline: "Sync Changes, Optimizations, Diagnostics"
     date: "March 1st 2026"
-   # be sure to set this every new version
-    isCurrent: true
     versions:
       - number: "Sync changes"
         icon: ""

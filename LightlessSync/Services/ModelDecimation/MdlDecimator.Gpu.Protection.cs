@@ -6,6 +6,7 @@ using SharpDX.Mathematics.Interop;
 using D3D11Buffer = SharpDX.Direct3D11.Buffer;
 using MsLogger = Microsoft.Extensions.Logging.ILogger;
 using Vector2 = Nanomesh.Vector2F;
+using Vector3 = Nanomesh.Vector3F;
 using Vector3d = Nanomesh.Vector3;
 using BoneWeight = Nanomesh.BoneWeight;
 using System.Runtime.InteropServices;
@@ -26,9 +27,7 @@ internal static partial class MdlDecimator
 
     private static readonly Lazy<byte[]> GpuProtectedSeedShaderBytecode = new(CreateGpuProtectedSeedShaderBytecode);
     private static readonly Lazy<byte[]> GpuProtectedExpandShaderBytecode = new(CreateGpuProtectedExpandShaderBytecode);
-    private static readonly Lazy<byte[]> GpuAttributeProtectionUvOnlyShaderBytecode = new(CreateGpuAttributeProtectionUvOnlyShaderBytecode);
-    private static readonly Lazy<byte[]> GpuAttributeProtectionBonesOnlyShaderBytecode = new(CreateGpuAttributeProtectionBonesOnlyShaderBytecode);
-    private static readonly Lazy<byte[]> GpuAttributeProtectionUvBonesShaderBytecode = new(CreateGpuAttributeProtectionUvBonesShaderBytecode);
+    private static readonly Lazy<byte[]> GpuAttributeProtectionShaderBytecode = new(CreateGpuAttributeProtectionShaderBytecode);
     private static readonly Lazy<byte[]> GpuAverageEdgeLengthShaderBytecode = new(CreateGpuAverageEdgeLengthShaderBytecode);
     private static readonly Lazy<byte[]> GpuAverageEdgeLengthReduceShaderBytecode = new(CreateGpuAverageEdgeLengthReduceShaderBytecode);
 
@@ -213,12 +212,16 @@ internal static partial class MdlDecimator
             && uvChannels != null
             && uvChannels.Length > 0
             && tuning.UvSimilarityThreshold >= 0f;
+        var normals = decoded.Normals;
+        var hasNormals = format.HasNormals
+            && normals != null
+            && normals.Length == vertexCount;
         var boneWeights = decoded.BoneWeights;
         var hasBones = format.HasSkinning
             && boneWeights != null
             && boneWeights.Length == vertexCount
             && tuning.BoneWeightSimilarityThreshold > 0f;
-        if (!hasUv && !hasBones)
+        if (!hasUv && !hasBones && !hasNormals)
         {
             return false;
         }
@@ -230,8 +233,10 @@ internal static partial class MdlDecimator
         }
 
         var uvChannelCount = Math.Min(Math.Min(format.UvChannelCount, 4), uvChannels?.Length ?? 0);
+        var uvScalarMask = BuildGpuUvScalarMask(format, uvChannelCount);
         var gpuUv01 = BuildGpuUvPack01(vertexCount, uvChannels, uvChannelCount);
         var gpuUv23 = BuildGpuUvPack23(vertexCount, uvChannels, uvChannelCount);
+        var gpuNormals = BuildGpuNormals(vertexCount, normals, hasNormals);
         var gpuBoneWeights = BuildGpuBoneWeights(vertexCount, boneWeights, hasBones);
 
         bool[]? computedProtectedVertices = null;
@@ -241,13 +246,14 @@ internal static partial class MdlDecimator
                 gpuContext.CancellationToken.ThrowIfCancellationRequested();
 
                 var gpuJob = gpuContext.GpuJobContext;
-                var shader = gpuContext.GetAttributeProtectionShader(hasUv, hasBones);
+                var shader = gpuContext.GetAttributeProtectionShader();
                 var totalStart = GpuTelemetry.BeginStage();
                 GCHandle constantsHandle = default;
                 var constantsPinned = false;
                 PooledStructuredBuffer? pairBuffer = null;
                 PooledStructuredBuffer? uv01Buffer = null;
                 PooledStructuredBuffer? uv23Buffer = null;
+                PooledStructuredBuffer? normalBuffer = null;
                 PooledStructuredBuffer? boneBuffer = null;
                 PooledStructuredBuffer? outputBuffer = null;
                 try
@@ -256,6 +262,7 @@ internal static partial class MdlDecimator
                     pairBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuPairs);
                     uv01Buffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuUv01);
                     uv23Buffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuUv23);
+                    normalBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuNormals);
                     boneBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuBoneWeights);
                     outputBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, vertexCount);
                     var pairView = pairBuffer.ShaderResourceView
@@ -264,11 +271,29 @@ internal static partial class MdlDecimator
                         ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
                     var uv23View = uv23Buffer.ShaderResourceView
                         ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
+                    var normalView = normalBuffer.ShaderResourceView
+                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
                     var boneView = boneBuffer.ShaderResourceView
                         ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
                     var outputView = outputBuffer.UnorderedAccessView
                         ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
                     gpuJob.Context.ClearUnorderedAccessView(outputView, new RawInt4());
+
+                    uint flags = 0u;
+                    if (hasUv)
+                    {
+                        flags |= 1u;
+                    }
+
+                    if (hasBones)
+                    {
+                        flags |= 2u;
+                    }
+
+                    if (hasNormals)
+                    {
+                        flags |= 4u;
+                    }
 
                     var constants =
                         new[]
@@ -277,13 +302,13 @@ internal static partial class MdlDecimator
                                 (uint)gpuPairs.Length,
                                 (uint)vertexCount,
                                 (uint)uvChannelCount,
-                                0u,
+                                flags,
                                 tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold,
                                 tuning.BoneWeightSimilarityThreshold,
-                                0u,
-                                0u),
+                                MathF.Cos(MathF.Max(0f, tuning.NormalSimilarityThresholdDegrees) * (MathF.PI / 180f)),
+                                uvScalarMask),
                         };
-                    _ = constants[0].UvChannelCount;
+                    _ = constants[0].Flags;
                     using var constantsBuffer = CreateConstantBuffer(gpuJob.Device, constants, out constantsHandle);
                     constantsPinned = true;
                     GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Upload, uploadStart);
@@ -297,6 +322,7 @@ internal static partial class MdlDecimator
                         dispatch.SetShaderResource(1, uv01View);
                         dispatch.SetShaderResource(2, uv23View);
                         dispatch.SetShaderResource(3, boneView);
+                        dispatch.SetShaderResource(4, normalView);
                         dispatch.SetUnorderedAccessView(0, outputView);
                         dispatch.Dispatch(groupCount, 1, 1);
                     }
@@ -319,6 +345,7 @@ internal static partial class MdlDecimator
 
                     ReturnStructuredBuffer(gpuJob.ResourcePool, outputBuffer);
                     ReturnStructuredBuffer(gpuJob.ResourcePool, boneBuffer);
+                    ReturnStructuredBuffer(gpuJob.ResourcePool, normalBuffer);
                     ReturnStructuredBuffer(gpuJob.ResourcePool, uv23Buffer);
                     ReturnStructuredBuffer(gpuJob.ResourcePool, uv01Buffer);
                     ReturnStructuredBuffer(gpuJob.ResourcePool, pairBuffer);
@@ -585,6 +612,39 @@ internal static partial class MdlDecimator
         return output;
     }
 
+    private static uint BuildGpuUvScalarMask(VertexFormat format, int uvChannelCount)
+    {
+        var mask = 0u;
+        var channels = Math.Min(uvChannelCount, format.UvChannelDimensions.Length);
+        for (var channel = 0; channel < channels; channel++)
+        {
+            if (format.UvChannelDimensions[channel] <= 1)
+            {
+                mask |= 1u << channel;
+            }
+        }
+
+        return mask;
+    }
+
+    private static GpuFloat4[] BuildGpuNormals(int vertexCount, Vector3[]? normals, bool hasNormals)
+    {
+        var output = new GpuFloat4[vertexCount];
+        for (var i = 0; i < vertexCount; i++)
+        {
+            if (!hasNormals || normals == null || i >= normals.Length)
+            {
+                output[i] = new GpuFloat4(0f, 0f, 0f, 0f);
+                continue;
+            }
+
+            var normal = normals[i];
+            output[i] = new GpuFloat4(normal.x, normal.y, normal.z, 0f);
+        }
+
+        return output;
+    }
+
     private static Vector2 ReadUv(Vector2[][]? uvChannels, int uvChannelCount, int channel, int index)
     {
         if (uvChannels == null
@@ -644,14 +704,8 @@ internal static partial class MdlDecimator
     private static byte[] CreateGpuProtectedExpandShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuProtectedExpandShaderResourceName, "gpu protected expand shader");
 
-    private static byte[] CreateGpuAttributeProtectionUvOnlyShaderBytecode()
-        => CreateGpuComputeShaderBytecode(GpuAttributeProtectionShaderResourceName, "gpu attribute protection uv shader", entryPoint: "CSUvOnly");
-
-    private static byte[] CreateGpuAttributeProtectionBonesOnlyShaderBytecode()
-        => CreateGpuComputeShaderBytecode(GpuAttributeProtectionShaderResourceName, "gpu attribute protection bones shader", entryPoint: "CSBonesOnly");
-
-    private static byte[] CreateGpuAttributeProtectionUvBonesShaderBytecode()
-        => CreateGpuComputeShaderBytecode(GpuAttributeProtectionShaderResourceName, "gpu attribute protection uv bones shader", entryPoint: "CSUvBones");
+    private static byte[] CreateGpuAttributeProtectionShaderBytecode()
+        => CreateGpuComputeShaderBytecode(GpuAttributeProtectionShaderResourceName, "gpu attribute protection shader", entryPoint: "CSMain");
 
     private static byte[] CreateGpuAverageEdgeLengthShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuAverageEdgeLengthShaderResourceName, "gpu average edge length shader");
@@ -682,20 +736,20 @@ internal static partial class MdlDecimator
         uint pairCount,
         uint vertexCount,
         uint uvChannelCount,
-        uint padding0,
+        uint flags,
         float uvThresholdSq,
         float boneThreshold,
-        uint padding1,
-        uint padding2)
+        float normalThresholdCos,
+        uint uvScalarMask)
     {
         public readonly uint PairCount = pairCount;
         public readonly uint VertexCount = vertexCount;
         public readonly uint UvChannelCount = uvChannelCount;
-        public readonly uint Padding0 = padding0;
+        public readonly uint Flags = flags;
         public readonly float UvThresholdSq = uvThresholdSq;
         public readonly float BoneThreshold = boneThreshold;
-        public readonly uint Padding1 = padding1;
-        public readonly uint Padding2 = padding2;
+        public readonly float NormalThresholdCos = normalThresholdCos;
+        public readonly uint UvScalarMask = uvScalarMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]

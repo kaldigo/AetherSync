@@ -107,12 +107,14 @@ public sealed class Plugin : IDalamudPlugin
         services.AddSingleton<FileDialogManager>();
         services.AddSingleton(new Dalamud.Localization("LightlessSync.Localization.", string.Empty, useEmbedded: true));
         services.AddSingleton(framework);
+        services.AddSingleton(gameData);
         services.AddSingleton(gameGui);
         services.AddSingleton(gameInteropProvider);
         services.AddSingleton(addonLifecycle);
         services.AddSingleton(contextMenu);
         services.AddSingleton(pluginInterface);
         services.AddSingleton<IUiBuilder>(pluginInterface.UiBuilder);
+        services.AddSingleton(textureProvider);
 
         // Core singletons
         services.AddSingleton<LightlessMediator>();
@@ -259,6 +261,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddSingleton<PairPauseService>();
         services.AddSingleton<PairPerformanceMetricsCache>();
         services.AddSingleton<PairUiService>();
+        services.AddSingleton<TextureIconService>();
         services.AddSingleton<PairHandlerFactory>();
 
         services.AddSingleton(sp => new DtrEntry(
@@ -468,6 +471,9 @@ public sealed class Plugin : IDalamudPlugin
         services.AddScoped<UiFactory>();
         services.AddScoped<SelectTagForPairUi>();
         services.AddScoped<SelectTagForSyncshellUi>();
+        services.AddScoped<DownloadUiNotificationController>();
+        services.AddScoped<DownloadUiState>();
+        services.AddScoped<TransferUiSnapshotBuilder>();
         services.AddScoped<WindowMediatorSubscriberBase, SettingsUi>();
         services.AddScoped<WindowMediatorSubscriberBase, CompactUi>();
         services.AddScoped<WindowMediatorSubscriberBase, IntroUi>();

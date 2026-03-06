@@ -101,12 +101,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public IntPtr Address { get; private set; }
     public DrawCondition CurrentDrawCondition { get; set; } = DrawCondition.None;
-    public byte Gender { get; }
+    public byte Gender { get; private set; }
     public string Name { get; private set; }
     public uint EntityId { get; private set; } = uint.MaxValue;
     public ObjectKind ObjectKind { get; }
-    public byte RaceId { get; }
-    public byte TribeId { get; }
+    public byte RaceId { get; private set; }
+    public byte TribeId { get; private set; }
     private byte[] CustomizeData { get; set; } = new byte[26];
     private IntPtr DrawObjectAddress { get; set; }
     private byte[] EquipSlotData { get; set; } = new byte[40];
@@ -318,6 +318,21 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 cust[i] = charaSnap.DrawData.CustomizeData.Data[i];
 
             customizeDiff = CompareAndUpdateCustomizeData(cust);
+
+            if (_isOwnedObject && ObjectKind == ObjectKind.Player)
+            {
+                var gender = charaSnap.DrawData.CustomizeData.Sex;
+                var raceId = charaSnap.DrawData.CustomizeData.Race;
+                var tribeId = charaSnap.DrawData.CustomizeData.Tribe;
+
+                if (gender != Gender || raceId != RaceId || tribeId != TribeId)
+                {
+                    Mediator.Publish(new CensusUpdateMessage(gender, raceId, tribeId));
+                    Gender = gender;
+                    RaceId = raceId;
+                    TribeId = tribeId;
+                }
+            }
 
             if ((addrDiff || drawObjDiff || equipDiff || customizeDiff || nameChange) && _isOwnedObject)
             {

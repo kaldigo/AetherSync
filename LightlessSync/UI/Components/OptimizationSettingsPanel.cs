@@ -698,7 +698,6 @@ public sealed class OptimizationSettingsPanel
         var baseColor = UIColors.Get("LightlessGrey");
         var bg = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.12f);
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
-        const string normalizeDesc = "Normalizes tangents to reduce shading artifacts.";
         const string avoidBodyDesc = "Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation.";
         const string gpuProcessingDesc = "Uses the GPU for model processing during decimation. May improve processing speed and reduce the performance loss during it.";
         const string keepOriginalDesc = "Keeps the original model alongside the decimated copy.";
@@ -716,22 +715,6 @@ public sealed class OptimizationSettingsPanel
 
                 ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, 220f * scale);
                 ImGui.TableSetupColumn("Control", ImGuiTableColumnFlags.WidthStretch);
-
-                DrawInlineDescriptionRow("Normalize tangents", () =>
-                {
-                    var normalizeTangents = performanceConfig.ModelDecimationNormalizeTangents;
-                    if (UiSharedService.CheckboxWithBorder("##model-normalize-tangents", ref normalizeTangents, baseColor))
-                    {
-                        performanceConfig.ModelDecimationNormalizeTangents = normalizeTangents;
-                        _performanceConfigService.Save();
-                    }
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-                    {
-                        performanceConfig.ModelDecimationNormalizeTangents = ModelDecimationDefaults.NormalizeTangents;
-                        _performanceConfigService.Save();
-                    }
-                    UiSharedService.AttachToolTip($"{normalizeDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.NormalizeTangents ? "On" : "Off")}).");
-                }, normalizeDesc);
 
                 DrawInlineDescriptionRow("Avoid body intersection", () =>
                 {

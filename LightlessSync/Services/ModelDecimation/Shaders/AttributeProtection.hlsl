@@ -9,20 +9,24 @@ cbuffer AttributeProtectionConstants : register(b0)
     uint PairCount;
     uint VertexCount;
     uint UvChannelCount;
-    uint Padding0;
+    uint Flags;
     float UvThresholdSq;
     float BoneThreshold;
-    uint Padding1;
-    uint Padding2;
+    float NormalThresholdCos;
+    uint UvScalarMask;
 };
 
 StructuredBuffer<uint2> AttributePairs : register(t0);
 StructuredBuffer<float4> Uv01 : register(t1);
 StructuredBuffer<float4> Uv23 : register(t2);
 StructuredBuffer<BoneWeightData> BoneWeights : register(t3);
+StructuredBuffer<float4> Normals : register(t4);
 RWStructuredBuffer<uint> OutputMask : register(u0);
 
 static const uint InvalidBoneIndex = 0xFFFFFFFFu;
+static const uint AttributeProtectionUv = 1u;
+static const uint AttributeProtectionBones = 2u;
+static const uint AttributeProtectionNormals = 4u;
 
 float2 GetUvFromPair(float4 uv01, float4 uv23, uint channel)
 {
@@ -60,8 +64,14 @@ bool AreUvsSimilar(uint firstVertex, uint currentVertex)
     {
         float2 uvA = GetUvFromPair(uvA01, uvA23, channel);
         float2 uvB = GetUvFromPair(uvB01, uvB23, channel);
-        float2 delta = uvA - uvB;
-        float distanceSq = dot(delta, delta);
+        float deltaX = uvA.x - uvB.x;
+        float distanceSq = deltaX * deltaX;
+        if ((UvScalarMask & (1u << channel)) == 0u)
+        {
+            float deltaY = uvA.y - uvB.y;
+            distanceSq += deltaY * deltaY;
+        }
+
         if (distanceSq > UvThresholdSq)
         {
             return false;
@@ -118,6 +128,23 @@ bool AreBoneWeightsSimilar(uint firstVertex, uint currentVertex)
     return (overlap / denom) >= BoneThreshold;
 }
 
+bool AreNormalsSimilar(uint firstVertex, uint currentVertex)
+{
+    float3 normalA = Normals[firstVertex].xyz;
+    float3 normalB = Normals[currentVertex].xyz;
+
+    float lengthSqA = dot(normalA, normalA);
+    float lengthSqB = dot(normalB, normalB);
+    if (lengthSqA <= 1e-10f || lengthSqB <= 1e-10f)
+    {
+        return true;
+    }
+
+    normalA *= rsqrt(lengthSqA);
+    normalB *= rsqrt(lengthSqB);
+    return dot(normalA, normalB) >= NormalThresholdCos;
+}
+
 bool TryGetPair(uint pairIndex, out uint2 pair)
 {
     if (pairIndex >= PairCount)
@@ -136,7 +163,7 @@ bool TryGetPair(uint pairIndex, out uint2 pair)
 }
 
 [numthreads(64, 1, 1)]
-void CSUvOnly(uint3 dispatchThreadId : SV_DispatchThreadID)
+void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
     uint2 pair;
     if (!TryGetPair(dispatchThreadId.x, pair))
@@ -144,44 +171,23 @@ void CSUvOnly(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    if (!AreUvsSimilar(pair.x, pair.y))
+    bool protect = false;
+    if ((Flags & AttributeProtectionUv) != 0u)
     {
-        OutputMask[pair.y] = 1u;
+        protect = !AreUvsSimilar(pair.x, pair.y);
     }
-}
-
-[numthreads(64, 1, 1)]
-void CSBonesOnly(uint3 dispatchThreadId : SV_DispatchThreadID)
-{
-    uint2 pair;
-    if (!TryGetPair(dispatchThreadId.x, pair))
+    if (!protect && (Flags & AttributeProtectionNormals) != 0u)
     {
-        return;
+        protect = !AreNormalsSimilar(pair.x, pair.y);
     }
-
-    if (!AreBoneWeightsSimilar(pair.x, pair.y))
-    {
-        OutputMask[pair.y] = 1u;
-    }
-}
-
-[numthreads(64, 1, 1)]
-void CSUvBones(uint3 dispatchThreadId : SV_DispatchThreadID)
-{
-    uint2 pair;
-    if (!TryGetPair(dispatchThreadId.x, pair))
-    {
-        return;
-    }
-
-    bool protect = !AreUvsSimilar(pair.x, pair.y);
-    if (!protect)
+    if (!protect && (Flags & AttributeProtectionBones) != 0u)
     {
         protect = !AreBoneWeightsSimilar(pair.x, pair.y);
     }
 
     if (protect)
     {
+        OutputMask[pair.x] = 1u;
         OutputMask[pair.y] = 1u;
     }
 }

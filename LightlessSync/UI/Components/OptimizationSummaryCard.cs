@@ -690,7 +690,6 @@ public sealed class OptimizationSummaryCard
             new OptimizationTooltipLine("Decimation enabled", FormatOnOff(config.EnableModelDecimation), GetOnOffColor(config.EnableModelDecimation)),
             new OptimizationTooltipLine("Triangle threshold", threshold),
             new OptimizationTooltipLine("Target ratio", targetRatio),
-            new OptimizationTooltipLine("Normalize tangents", FormatOnOff(config.ModelDecimationNormalizeTangents), GetOnOffColor(config.ModelDecimationNormalizeTangents)),
             new OptimizationTooltipLine("Avoid body intersection", FormatOnOff(config.ModelDecimationAvoidBodyIntersection), GetOnOffColor(config.ModelDecimationAvoidBodyIntersection)),
             new OptimizationTooltipLine("GPU model processing", FormatOnOff(gpuModelProcessing), GetOnOffColor(gpuModelProcessing)),
             new OptimizationTooltipLine("Keep original models", FormatOnOff(config.KeepOriginalModelFiles), GetOnOffColor(config.KeepOriginalModelFiles)),

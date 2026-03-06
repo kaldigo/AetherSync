@@ -289,7 +289,17 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 var extWithDot = Path.GetExtension(resolved);
                 var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
 
-                var tris = await _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash).ConfigureAwait(false);
+                long tris;
+                if (string.Equals(ext, "mdl", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(resolved)
+                    && File.Exists(resolved))
+                {
+                    tris = _xivDataAnalyzer.RefreshTrianglesForPath(fileEntry.Hash, resolved);
+                }
+                else
+                {
+                    tris = await _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash).ConfigureAwait(false);
+                }
 
                 var distinctFilePaths = fileCacheEntries
                     .Select(c => c.ResolvedFilepath)

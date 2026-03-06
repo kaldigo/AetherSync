@@ -18,6 +18,7 @@ namespace Nanomesh
         Uv1 = 1u << 8,
         Uv2 = 1u << 9,
         Uv3 = 1u << 10,
+        Color1 = 1u << 11,
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -31,6 +32,7 @@ namespace Nanomesh
         public readonly Vector2F uv2;
         public readonly Vector2F uv3;
         public readonly Vector4F color;
+        public readonly Vector4F color1;
         public readonly BoneWeight boneWeight;
         public readonly float positionW;
         public readonly float normalW;
@@ -46,6 +48,7 @@ namespace Nanomesh
             Vector2F uv2,
             Vector2F uv3,
             Vector4F color,
+            Vector4F color1,
             BoneWeight boneWeight,
             float positionW,
             float normalW)
@@ -59,6 +62,7 @@ namespace Nanomesh
             this.uv2 = uv2;
             this.uv3 = uv3;
             this.color = color;
+            this.color1 = color1;
             this.boneWeight = boneWeight;
             this.positionW = positionW;
             this.normalW = normalW;
@@ -109,6 +113,14 @@ namespace Nanomesh
                     (this.color.w * inv) + (other.color.w * t))
                 : default;
 
+            var color1 = (combinedFlags & FfxivAttributeFlags.Color1) != 0
+                ? new Vector4F(
+                    (this.color1.x * inv) + (other.color1.x * t),
+                    (this.color1.y * inv) + (other.color1.y * t),
+                    (this.color1.z * inv) + (other.color1.z * t),
+                    (this.color1.w * inv) + (other.color1.w * t))
+                : default;
+
             var boneWeight = (combinedFlags & FfxivAttributeFlags.BoneWeights) != 0
                 ? BlendBoneWeights(this.boneWeight, other.boneWeight, t)
                 : default;
@@ -131,6 +143,7 @@ namespace Nanomesh
                 uv2,
                 uv3,
                 color,
+                color1,
                 boneWeight,
                 positionW,
                 normalW);
@@ -183,6 +196,11 @@ namespace Nanomesh
                 return false;
             }
 
+            if ((flags & FfxivAttributeFlags.Color1) != 0 && !color1.Equals(other.color1))
+            {
+                return false;
+            }
+
             if ((flags & FfxivAttributeFlags.BoneWeights) != 0 && !boneWeight.Equals(other.boneWeight))
             {
                 return false;
@@ -215,6 +233,7 @@ namespace Nanomesh
             hash.Add(uv2);
             hash.Add(uv3);
             hash.Add(color);
+            hash.Add(color1);
             hash.Add(boneWeight);
             hash.Add(positionW);
             hash.Add(normalW);

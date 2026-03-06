@@ -331,6 +331,9 @@ public sealed class ModelDecimationService
         return Task.WhenAll(pending).WaitAsync(token);
     }
 
+    public bool HasFailed(string hash)
+        => !string.IsNullOrWhiteSpace(hash) && _failedHashes.ContainsKey(hash);
+
     private async Task DecimateInternalAsync(
         string hash,
         string sourcePath,
@@ -408,11 +411,10 @@ public sealed class ModelDecimationService
         }
 
         _logger.LogDebug(
-            "Starting model decimation for {Hash} (threshold {Threshold}, ratio {Ratio:0.##}, normalize tangents {NormalizeTangents}, avoid body intersection {AvoidBodyIntersection})",
+            "Starting model decimation for {Hash} (threshold {Threshold}, ratio {Ratio:0.##}, avoid body intersection {AvoidBodyIntersection})",
             hash,
             normalized.TriangleThreshold,
             normalized.TargetRatio,
-            normalized.NormalizeTangents,
             normalized.AvoidBodyIntersection);
 
         var destination = destinationOverride ?? Path.Combine(GetDecimatedDirectory(), $"{hash}.mdl");
@@ -643,7 +645,6 @@ public sealed class ModelDecimationService
         settings = new ModelDecimationSettings(
             ModelDecimationDefaults.TriangleThreshold,
             ModelDecimationDefaults.TargetRatio,
-            ModelDecimationDefaults.NormalizeTangents,
             ModelDecimationDefaults.AvoidBodyIntersection,
             new ModelDecimationAdvancedSettings());
 
@@ -657,7 +658,6 @@ public sealed class ModelDecimationService
         settings = new ModelDecimationSettings(
             Math.Max(0, config.ModelDecimationTriangleThreshold),
             config.ModelDecimationTargetRatio,
-            config.ModelDecimationNormalizeTangents,
             config.ModelDecimationAvoidBodyIntersection,
             advanced);
 
@@ -678,7 +678,6 @@ public sealed class ModelDecimationService
         normalized = new ModelDecimationSettings(
             Math.Max(0, settings.TriangleThreshold),
             ratio,
-            settings.NormalizeTangents,
             settings.AvoidBodyIntersection,
             advanced);
         return true;

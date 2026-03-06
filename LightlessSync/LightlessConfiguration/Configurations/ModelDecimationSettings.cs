@@ -5,6 +5,7 @@ public static class ModelDecimationDefaults
     public const bool EnableAutoDecimation = false;
     public const int TriangleThreshold = 8_000;
     public const double TargetRatio = 0.8;
+    // legacy default kept for backward compatibility
     public const bool NormalizeTangents = true;
     public const bool AvoidBodyIntersection = true;
     public const bool EnableGpuProcessing = true;
@@ -15,7 +16,7 @@ public static class ModelDecimationDefaults
     /// <summary>Default target triangle ratio for batch decimation.</summary>
     public const double BatchTargetRatio = 0.8;
 
-    /// <summary>Default tangent normalization toggle for batch decimation.</summary>
+    /// <summary>legacy default kept for backward compatibility</summary>
     public const bool BatchNormalizeTangents = true;
 
     /// <summary>Default body collision guard toggle for batch decimation.</summary>

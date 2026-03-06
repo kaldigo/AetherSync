@@ -672,7 +672,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Logger.LogDebug("Loaded {onlinePairCount} online pairs", onlinePairs.Count);
         foreach (var entry in onlinePairs)
         {
-            _pairManager.MarkPairOnline(entry);
+            _pairManager.MarkPairOnline(entry, sendNotification: false);
         }
 
     }

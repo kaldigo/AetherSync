@@ -33,9 +33,7 @@ internal static partial class MdlDecimator
         private ComputeShader? _bodyDistanceShader;
         private ComputeShader? _protectedSeedShader;
         private ComputeShader? _protectedExpandShader;
-        private ComputeShader? _attributeProtectionUvOnlyShader;
-        private ComputeShader? _attributeProtectionBonesOnlyShader;
-        private ComputeShader? _attributeProtectionUvBonesShader;
+        private ComputeShader? _attributeProtectionShader;
         private ComputeShader? _averageEdgeLengthShader;
         private ComputeShader? _averageEdgeLengthReduceShader;
 
@@ -62,25 +60,8 @@ internal static partial class MdlDecimator
         public ComputeShader GetProtectedExpandShader()
             => GetOrCreateShader(ref _protectedExpandShader, GpuProtectedExpandShaderBytecode.Value);
 
-        public ComputeShader GetAttributeProtectionShader(bool hasUv, bool hasBones)
-        {
-            if (hasUv && hasBones)
-            {
-                return GetOrCreateShader(ref _attributeProtectionUvBonesShader, GpuAttributeProtectionUvBonesShaderBytecode.Value);
-            }
-
-            if (hasUv)
-            {
-                return GetOrCreateShader(ref _attributeProtectionUvOnlyShader, GpuAttributeProtectionUvOnlyShaderBytecode.Value);
-            }
-
-            if (hasBones)
-            {
-                return GetOrCreateShader(ref _attributeProtectionBonesOnlyShader, GpuAttributeProtectionBonesOnlyShaderBytecode.Value);
-            }
-
-            throw new InvalidOperationException("Attribute protection shader requires UV and/or bone data.");
-        }
+        public ComputeShader GetAttributeProtectionShader()
+            => GetOrCreateShader(ref _attributeProtectionShader, GpuAttributeProtectionShaderBytecode.Value);
 
         public ComputeShader GetAverageEdgeLengthShader()
             => GetOrCreateShader(ref _averageEdgeLengthShader, GpuAverageEdgeLengthShaderBytecode.Value);
@@ -104,12 +85,8 @@ internal static partial class MdlDecimator
                 _protectedSeedShader = null;
                 _protectedExpandShader?.Dispose();
                 _protectedExpandShader = null;
-                _attributeProtectionUvOnlyShader?.Dispose();
-                _attributeProtectionUvOnlyShader = null;
-                _attributeProtectionBonesOnlyShader?.Dispose();
-                _attributeProtectionBonesOnlyShader = null;
-                _attributeProtectionUvBonesShader?.Dispose();
-                _attributeProtectionUvBonesShader = null;
+                _attributeProtectionShader?.Dispose();
+                _attributeProtectionShader = null;
                 _averageEdgeLengthShader?.Dispose();
                 _averageEdgeLengthShader = null;
                 _averageEdgeLengthReduceShader?.Dispose();
@@ -698,7 +675,7 @@ internal static partial class MdlDecimator
             return false;
         }
 
-        if (!TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, settings.NormalizeTangents, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
+        if (!TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
         {
             logger.LogWarning("Mesh {MeshIndex} encode failed: {Reason}", meshIndex, encodeReason);
             return false;
@@ -752,7 +729,15 @@ internal static partial class MdlDecimator
         var normals = format.HasNormals ? new List<Vector3>() : null;
         var tangents = format.HasTangent1 ? new List<Vector4>() : null;
         var tangents2 = format.HasTangent2 ? new List<Vector4>() : null;
-        var colors = format.HasColors ? new List<Vector4>() : null;
+        List<Vector4>[]? colorChannels = null;
+        if (format.ColorChannelCount > 0)
+        {
+            colorChannels = new List<Vector4>[format.ColorChannelCount];
+            for (var channel = 0; channel < format.ColorChannelCount; channel++)
+            {
+                colorChannels[channel] = new List<Vector4>();
+            }
+        }
         var boneWeights = format.HasSkinning ? new List<BoneWeight>() : null;
         var positionWs = format.HasPositionW ? new List<float>() : null;
         var normalWs = format.HasNormalW ? new List<float>() : null;
@@ -876,7 +861,7 @@ internal static partial class MdlDecimator
                         normals,
                         tangents,
                         tangents2,
-                        colors,
+                        colorChannels,
                         boneWeights,
                         uvChannels,
                         positionWs,
@@ -971,7 +956,7 @@ internal static partial class MdlDecimator
                         normals,
                         tangents,
                         tangents2,
-                        colors,
+                        colorChannels,
                         boneWeights,
                         uvChannels,
                         positionWs,
@@ -1011,7 +996,7 @@ internal static partial class MdlDecimator
             normals?.ToArray(),
             tangents?.ToArray(),
             tangents2?.ToArray(),
-            colors?.ToArray(),
+            colorChannels?.Select(channel => channel.ToArray()).ToArray(),
             boneWeights?.ToArray(),
             uvChannels?.Select(channel => channel.ToArray()).ToArray(),
             positionWs?.ToArray(),
@@ -1183,7 +1168,15 @@ internal static partial class MdlDecimator
         var normals = format.HasNormals ? new List<Vector3>() : null;
         var tangents = format.HasTangent1 ? new List<Vector4>() : null;
         var tangents2 = format.HasTangent2 ? new List<Vector4>() : null;
-        var colors = format.HasColors ? new List<Vector4>() : null;
+        List<Vector4>[]? colorChannels = null;
+        if (format.ColorChannelCount > 0)
+        {
+            colorChannels = new List<Vector4>[format.ColorChannelCount];
+            for (var channel = 0; channel < format.ColorChannelCount; channel++)
+            {
+                colorChannels[channel] = new List<Vector4>();
+            }
+        }
         var boneWeights = format.HasSkinning ? new List<BoneWeight>() : null;
         var positionWs = format.HasPositionW ? new List<float>() : null;
         var normalWs = format.HasNormalW ? new List<float>() : null;
@@ -1225,9 +1218,15 @@ internal static partial class MdlDecimator
                 {
                     tangents2.Add(decoded.Tangents2 != null ? decoded.Tangents2[globalIndex] : default);
                 }
-                if (colors != null)
+                if (colorChannels != null)
                 {
-                    colors.Add(decoded.Colors != null ? decoded.Colors[globalIndex] : default);
+                    for (var channel = 0; channel < colorChannels.Length; channel++)
+                    {
+                        var source = decoded.ColorChannels != null && channel < decoded.ColorChannels.Length
+                            ? decoded.ColorChannels[channel]
+                            : null;
+                        colorChannels[channel].Add(source != null ? source[globalIndex] : default);
+                    }
                 }
                 if (boneWeights != null)
                 {
@@ -1261,7 +1260,7 @@ internal static partial class MdlDecimator
             normals?.ToArray(),
             tangents?.ToArray(),
             tangents2?.ToArray(),
-            colors?.ToArray(),
+            colorChannels?.Select(channel => channel.ToArray()).ToArray(),
             boneWeights?.ToArray(),
             uvChannels?.Select(channel => channel.ToArray()).ToArray(),
             positionWs?.ToArray(),
@@ -1658,9 +1657,11 @@ internal static partial class MdlDecimator
 
         var uvChannels = decoded.UvChannels;
         var hasUv = format.UvChannelCount > 0 && uvChannels != null && uvChannels.Length > 0;
+        var normals = decoded.Normals;
+        var hasNormals = format.HasNormals && normals != null && normals.Length == positions.Length;
         var boneWeights = decoded.BoneWeights;
         var hasBones = format.HasSkinning && boneWeights != null && boneWeights.Length == positions.Length;
-        if (!hasUv && !hasBones)
+        if (!hasUv && !hasBones && !hasNormals)
         {
             return null;
         }
@@ -1693,10 +1694,13 @@ internal static partial class MdlDecimator
                 continue;
             }
 
-            var first = bucket[0];
-            for (var i = 1; i < bucket.Count; i++)
+            for (var i = 0; i < bucket.Count; i++)
             {
-                pairs.Add(new AttributePair(first, bucket[i]));
+                var first = bucket[i];
+                for (var j = i + 1; j < bucket.Count; j++)
+                {
+                    pairs.Add(new AttributePair(first, bucket[j]));
+                }
             }
         }
 
@@ -1722,12 +1726,22 @@ internal static partial class MdlDecimator
         bool[]? protectedVertices = null;
         var uvThresholdSq = tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold;
         var boneThreshold = tuning.BoneWeightSimilarityThreshold;
+        var normalThresholdCos = MathF.Cos(MathF.Max(0f, tuning.NormalSimilarityThresholdDegrees) * (MathF.PI / 180f));
         for (var i = 0; i < pairArray.Length; i++)
         {
             var pair = pairArray[i];
-            if (hasUv && !AreUvsSimilar(uvChannels!, format.UvChannelCount, pair.First, pair.Current, uvThresholdSq))
+            if (hasUv && !AreUvsSimilar(uvChannels!, format.UvChannelDimensions, format.UvChannelCount, pair.First, pair.Current, uvThresholdSq))
             {
                 protectedVertices ??= new bool[positions.Length];
+                protectedVertices[pair.First] = true;
+                protectedVertices[pair.Current] = true;
+                continue;
+            }
+
+            if (hasNormals && !AreNormalsSimilar(normals!, pair.First, pair.Current, normalThresholdCos))
+            {
+                protectedVertices ??= new bool[positions.Length];
+                protectedVertices[pair.First] = true;
                 protectedVertices[pair.Current] = true;
                 continue;
             }
@@ -1735,6 +1749,7 @@ internal static partial class MdlDecimator
             if (hasBones && !AreBoneWeightsSimilar(boneWeights!, pair.First, pair.Current, boneThreshold))
             {
                 protectedVertices ??= new bool[positions.Length];
+                protectedVertices[pair.First] = true;
                 protectedVertices[pair.Current] = true;
             }
         }
@@ -1742,9 +1757,9 @@ internal static partial class MdlDecimator
         return protectedVertices;
     }
 
-    private static bool AreUvsSimilar(Vector2[][] uvChannels, int channelCount, int indexA, int indexB, float thresholdSq)
+    private static bool AreUvsSimilar(Vector2[][] uvChannels, int[] uvChannelDimensions, int channelCount, int indexA, int indexB, float thresholdSq)
     {
-        var channels = Math.Min(channelCount, uvChannels.Length);
+        var channels = Math.Min(channelCount, Math.Min(uvChannels.Length, uvChannelDimensions.Length));
         for (var channel = 0; channel < channels; channel++)
         {
             var uvs = uvChannels[channel];
@@ -1756,6 +1771,16 @@ internal static partial class MdlDecimator
             var uvA = uvs[indexA];
             var uvB = uvs[indexB];
             var dx = uvA.x - uvB.x;
+            if (uvChannelDimensions[channel] <= 1)
+            {
+                if (dx * dx > thresholdSq)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
             var dy = uvA.y - uvB.y;
             if ((dx * dx) + (dy * dy) > thresholdSq)
             {
@@ -1764,6 +1789,22 @@ internal static partial class MdlDecimator
         }
 
         return true;
+    }
+
+    private static bool AreNormalsSimilar(Vector3[] normals, int indexA, int indexB, float thresholdCos)
+    {
+        if ((uint)indexA >= (uint)normals.Length || (uint)indexB >= (uint)normals.Length)
+        {
+            return true;
+        }
+
+        if (!TryNormalizeVector3(normals[indexA], out var normalA)
+            || !TryNormalizeVector3(normals[indexB], out var normalB))
+        {
+            return true;
+        }
+
+        return Vector3.Dot(normalA, normalB) >= thresholdCos;
     }
 
     private static bool AreBoneWeightsSimilar(BoneWeight[] boneWeights, int indexA, int indexB, float threshold)
@@ -2002,7 +2043,7 @@ internal static partial class MdlDecimator
                             out _,
                             out var decimationReason))
                     {
-                        if (TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, settings.NormalizeTangents, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
+                        if (TryEncodeMeshData(decimatedData, decimatedSubMeshIndices, format, mesh, meshSubMeshes, out updatedMesh, out updatedSubMeshes, out vertexStreams, out indices, out var encodeReason))
                         {
                             decimated = true;
                             collisionDecoded = decimatedData;
@@ -2332,7 +2373,7 @@ internal static partial class MdlDecimator
         List<Vector3>? normals,
         List<Vector4>? tangents,
         List<Vector4>? tangents2,
-        List<Vector4>? colors,
+        List<Vector4>[]? colorChannels,
         List<BoneWeight>? boneWeights,
         List<Vector2>[]? uvChannels,
         List<float>? positionWs,
@@ -2362,9 +2403,18 @@ internal static partial class MdlDecimator
         {
             tangents2.AddRange(component.Tangents2);
         }
-        if (colors != null && component.Colors != null)
+        if (colorChannels != null && component.ColorChannels != null)
         {
-            colors.AddRange(component.Colors);
+            if (colorChannels.Length != component.ColorChannels.Length)
+            {
+                reason = "Color channel mismatch while merging components.";
+                return false;
+            }
+
+            for (var channel = 0; channel < colorChannels.Length; channel++)
+            {
+                colorChannels[channel].AddRange(component.ColorChannels[channel]);
+            }
         }
         if (boneWeights != null && component.BoneWeights != null)
         {
@@ -2499,7 +2549,8 @@ internal static partial class MdlDecimator
                 format.UvChannelCount > 1 && decoded.UvChannels != null ? decoded.UvChannels[1][i] : default,
                 format.UvChannelCount > 2 && decoded.UvChannels != null ? decoded.UvChannels[2][i] : default,
                 format.UvChannelCount > 3 && decoded.UvChannels != null ? decoded.UvChannels[3][i] : default,
-                format.HasColors && decoded.Colors != null ? decoded.Colors[i] : default,
+                format.ColorChannelCount > 0 && decoded.ColorChannels != null ? decoded.ColorChannels[0][i] : default,
+                format.ColorChannelCount > 1 && decoded.ColorChannels != null ? decoded.ColorChannels[1][i] : default,
                 format.HasSkinning && decoded.BoneWeights != null ? decoded.BoneWeights[i] : default,
                 format.HasPositionW && decoded.PositionWs != null ? decoded.PositionWs[i] : 0f,
                 format.HasNormalW && decoded.NormalWs != null ? decoded.NormalWs[i] : 0f);
@@ -2585,7 +2636,15 @@ internal static partial class MdlDecimator
         Vector3[]? normals = format.HasNormals ? new Vector3[vertexCount] : null;
         Vector4[]? tangents = format.HasTangent1 ? new Vector4[vertexCount] : null;
         Vector4[]? tangents2 = format.HasTangent2 ? new Vector4[vertexCount] : null;
-        Vector4[]? colors = format.HasColors ? new Vector4[vertexCount] : null;
+        Vector4[][]? colorChannels = null;
+        if (format.ColorChannelCount > 0)
+        {
+            colorChannels = new Vector4[format.ColorChannelCount][];
+            for (var channel = 0; channel < format.ColorChannelCount; channel++)
+            {
+                colorChannels[channel] = new Vector4[vertexCount];
+            }
+        }
         BoneWeight[]? boneWeights = format.HasSkinning ? new BoneWeight[vertexCount] : null;
         float[]? positionWs = format.HasPositionW ? new float[vertexCount] : null;
         float[]? normalWs = format.HasNormalW ? new float[vertexCount] : null;
@@ -2620,9 +2679,17 @@ internal static partial class MdlDecimator
                 tangents2[i] = data.tangent2;
             }
 
-            if (colors != null)
+            if (colorChannels != null)
             {
-                colors[i] = data.color;
+                if (colorChannels.Length > 0)
+                {
+                    colorChannels[0][i] = data.color;
+                }
+
+                if (colorChannels.Length > 1)
+                {
+                    colorChannels[1][i] = data.color1;
+                }
             }
 
             if (boneWeights != null)
@@ -2661,7 +2728,7 @@ internal static partial class MdlDecimator
             }
         }
 
-        decimated = new DecodedMeshData(positions, normals, tangents, tangents2, colors, boneWeights, uvChannels, positionWs, normalWs, blendWeightEncoding);
+        decimated = new DecodedMeshData(positions, normals, tangents, tangents2, colorChannels, boneWeights, uvChannels, positionWs, normalWs, blendWeightEncoding);
         decimatedSubMeshIndices = subMeshIndices;
         return true;
     }
@@ -2681,9 +2748,13 @@ internal static partial class MdlDecimator
         {
             flags |= Nano.FfxivAttributeFlags.Tangent2;
         }
-        if (format.HasColors)
+        if (format.ColorChannelCount > 0)
         {
             flags |= Nano.FfxivAttributeFlags.Color;
+        }
+        if (format.ColorChannelCount > 1)
+        {
+            flags |= Nano.FfxivAttributeFlags.Color1;
         }
         if (format.HasSkinning)
         {
@@ -2740,7 +2811,15 @@ internal static partial class MdlDecimator
         Vector3[]? normals = format.HasNormals ? new Vector3[vertexCount] : null;
         Vector4[]? tangents = format.HasTangent1 ? new Vector4[vertexCount] : null;
         Vector4[]? tangents2 = format.HasTangent2 ? new Vector4[vertexCount] : null;
-        Vector4[]? colors = format.HasColors ? new Vector4[vertexCount] : null;
+        Vector4[][]? colorChannels = null;
+        if (format.ColorChannelCount > 0)
+        {
+            colorChannels = new Vector4[format.ColorChannelCount][];
+            for (var channel = 0; channel < format.ColorChannelCount; channel++)
+            {
+                colorChannels[channel] = new Vector4[vertexCount];
+            }
+        }
         BoneWeight[]? boneWeights = format.HasSkinning ? new BoneWeight[vertexCount] : null;
         float[]? positionWs = format.HasPositionW ? new float[vertexCount] : null;
         float[]? normalWs = format.HasNormalW ? new float[vertexCount] : null;
@@ -2764,6 +2843,7 @@ internal static partial class MdlDecimator
             streams[streamIndex].BaseStream.Position = mdl.VertexOffset[lodIndex] + mesh.VertexBufferOffset(streamIndex);
         }
 
+        var colorLookup = format.ColorElements.ToDictionary(static element => ElementKey.From(element.Element), static element => element.Channel);
         var uvLookup = format.UvElements.ToDictionary(static element => ElementKey.From(element.Element), static element => element);
         for (var vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++)
         {
@@ -2804,8 +2884,14 @@ internal static partial class MdlDecimator
                     case MdlFile.VertexUsage.Tangent2 when tangents2 != null:
                         tangents2[vertexIndex] = ReadTangent(type, stream);
                         break;
-                    case MdlFile.VertexUsage.Color when colors != null:
-                        colors[vertexIndex] = ReadColor(type, stream);
+                    case MdlFile.VertexUsage.Color when colorChannels != null:
+                        if (!colorLookup.TryGetValue(ElementKey.From(element), out var colorChannel))
+                        {
+                            reason = "Color mapping missing.";
+                            return false;
+                        }
+
+                        colorChannels[colorChannel][vertexIndex] = ReadColor(type, stream);
                         break;
                     case MdlFile.VertexUsage.BlendIndices:
                         indices = ReadIndices(type, stream);
@@ -2844,17 +2930,7 @@ internal static partial class MdlDecimator
             }
         }
 
-        if (boneWeights != null
-            && blendWeightEncoding == BlendWeightEncoding.Default
-            && format.BlendWeightsElement is { } blendWeightsElement
-            && (MdlFile.VertexType)blendWeightsElement.Type == MdlFile.VertexType.UShort4
-            && ShouldTreatWeightsAsByteNormalized(boneWeights))
-        {
-            RescaleUShortAsByteWeights(boneWeights);
-            blendWeightEncoding = BlendWeightEncoding.UShortAsByte;
-        }
-
-        decoded = new DecodedMeshData(positions, normals, tangents, tangents2, colors, boneWeights, uvChannels, positionWs, normalWs, blendWeightEncoding);
+        decoded = new DecodedMeshData(positions, normals, tangents, tangents2, colorChannels, boneWeights, uvChannels, positionWs, normalWs, blendWeightEncoding);
         return true;
     }
 
@@ -2864,7 +2940,6 @@ internal static partial class MdlDecimator
         VertexFormat format,
         MeshStruct originalMesh,
         MdlStructs.SubmeshStruct[] originalSubMeshes,
-        bool normalizeTangents,
         out MeshStruct updatedMesh,
         out MdlStructs.SubmeshStruct[] updatedSubMeshes,
         out byte[][] vertexStreams,
@@ -2893,7 +2968,7 @@ internal static partial class MdlDecimator
         var normals = decimated.Normals;
         var tangents = decimated.Tangents;
         var tangents2 = decimated.Tangents2;
-        var colors = decimated.Colors;
+        var colorChannels = decimated.ColorChannels;
         var boneWeights = decimated.BoneWeights;
         var positionWs = decimated.PositionWs;
         var normalWs = decimated.NormalWs;
@@ -2916,13 +2991,13 @@ internal static partial class MdlDecimator
             return false;
         }
 
-        if (normalizeTangents)
+        if (format.HasTangent1
+            && TryRebuildStoredBitangents(decimated, decimatedSubMeshIndices, format, out var rebuiltTangents))
         {
-            NormalizeTangents(tangents, clampW: true);
-            NormalizeTangents(tangents2, clampW: true);
+            tangents = rebuiltTangents;
         }
 
-        if (format.HasColors && colors == null)
+        if (format.HasColors && colorChannels == null)
         {
             reason = "Missing colors after decimation.";
             return false;
@@ -2958,6 +3033,28 @@ internal static partial class MdlDecimator
             uvChannels = decimated.UvChannels;
         }
 
+        if (!TryValidateVertexPayloads(
+                decimated.Positions,
+                normals,
+                tangents,
+                tangents2,
+                colorChannels,
+                boneWeights,
+                uvChannels,
+                positionWs,
+                normalWs,
+                decimatedSubMeshIndices,
+                format,
+                out reason))
+        {
+            return false;
+        }
+
+        if (!TryBuildDeclaredVertexElements(format, originalMesh, out var declaredElements, out reason))
+        {
+            return false;
+        }
+
         var streamBuffers = new byte[MaxStreams][];
         for (var stream = 0; stream < MaxStreams; stream++)
         {
@@ -2971,72 +3068,29 @@ internal static partial class MdlDecimator
             streamBuffers[stream] = new byte[stride * vertexCount];
         }
 
-        var uvLookup = format.UvElements.ToDictionary(static element => ElementKey.From(element.Element), static element => element);
-
-        foreach (var element in format.SortedElements)
-        {
-            var stride = originalMesh.VertexBufferStride(element.Stream);
-            if (stride == 0)
-            {
-                continue;
-            }
-
-            var elementSize = GetElementSize((MdlFile.VertexType)element.Type);
-            if (element.Offset + elementSize > stride)
-            {
-                reason = "Vertex element stride overflow.";
-                return false;
-            }
-        }
-
         for (var vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++)
         {
-            foreach (var element in format.SortedElements)
+            var state = new VertexWriteState(
+                decimated.Positions[vertexIndex],
+                normals != null ? normals[vertexIndex] : null,
+                tangents != null ? tangents[vertexIndex] : null,
+                tangents2 != null ? tangents2[vertexIndex] : null,
+                colorChannels != null && colorChannels.Length > 0 ? colorChannels[0][vertexIndex] : null,
+                colorChannels != null && colorChannels.Length > 1 ? colorChannels[1][vertexIndex] : null,
+                boneWeights != null ? boneWeights[vertexIndex] : null,
+                positionWs != null ? positionWs[vertexIndex] : null,
+                normalWs != null ? normalWs[vertexIndex] : null);
+
+            if (!TryWriteDeclaredVertex(
+                    declaredElements,
+                    streamBuffers,
+                    uvChannels,
+                    decimated.BlendWeightEncoding,
+                    vertexIndex,
+                    state,
+                    out reason))
             {
-                var usage = (MdlFile.VertexUsage)element.Usage;
-                var type = (MdlFile.VertexType)element.Type;
-                var stream = element.Stream;
-                var stride = originalMesh.VertexBufferStride(stream);
-                if (stride == 0)
-                {
-                    continue;
-                }
-
-                var baseOffset = vertexIndex * stride + element.Offset;
-                var target = streamBuffers[stream].AsSpan(baseOffset, GetElementSize(type));
-
-                switch (usage)
-                {
-                    case MdlFile.VertexUsage.Position:
-                        WritePosition(type, decimated.Positions[vertexIndex], target, positionWs != null ? positionWs[vertexIndex] : null);
-                        break;
-                    case MdlFile.VertexUsage.Normal when normals != null:
-                        WriteNormal(type, normals[vertexIndex], target, normalWs != null ? normalWs[vertexIndex] : null);
-                        break;
-                    case MdlFile.VertexUsage.Tangent1 when tangents != null:
-                        WriteTangent(type, tangents[vertexIndex], target);
-                        break;
-                    case MdlFile.VertexUsage.Tangent2 when tangents2 != null:
-                        WriteTangent(type, tangents2[vertexIndex], target);
-                        break;
-                    case MdlFile.VertexUsage.Color when colors != null:
-                        WriteColor(type, colors[vertexIndex], target);
-                        break;
-                    case MdlFile.VertexUsage.BlendIndices when boneWeights != null:
-                        WriteBlendIndices(type, boneWeights[vertexIndex], target);
-                        break;
-                    case MdlFile.VertexUsage.BlendWeights when boneWeights != null:
-                        WriteBlendWeights(type, boneWeights[vertexIndex], decimated.BlendWeightEncoding, target);
-                        break;
-                    case MdlFile.VertexUsage.UV when format.UvChannelCount > 0:
-                        if (!uvLookup.TryGetValue(ElementKey.From(element), out var uvElement))
-                        {
-                            reason = "UV mapping missing.";
-                            return false;
-                        }
-                        WriteUv(type, uvElement, uvChannels, vertexIndex, target);
-                        break;
-                }
+                return false;
             }
         }
 
@@ -3070,6 +3124,563 @@ internal static partial class MdlDecimator
         vertexStreams = streamBuffers;
         return true;
     }
+
+    private static bool TryValidateVertexPayloads(
+        Vector3d[] positions,
+        Vector3[]? normals,
+        Vector4[]? tangents,
+        Vector4[]? tangents2,
+        Vector4[][]? colorChannels,
+        BoneWeight[]? boneWeights,
+        Vector2[][] uvChannels,
+        float[]? positionWs,
+        float[]? normalWs,
+        int[][] subMeshIndices,
+        VertexFormat format,
+        out string? reason)
+    {
+        reason = null;
+
+        var vertexCount = positions.Length;
+        if (vertexCount == 0)
+        {
+            reason = "No vertices after decimation.";
+            return false;
+        }
+
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var position = positions[i];
+            if (!double.IsFinite(position.x) || !double.IsFinite(position.y) || !double.IsFinite(position.z))
+            {
+                reason = $"Vertex {i}: invalid position.";
+                return false;
+            }
+        }
+
+        if (format.HasNormals)
+        {
+            if (normals == null || normals.Length != vertexCount)
+            {
+                reason = "Normals do not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < normals.Length; i++)
+            {
+                if (!IsFinite(normals[i]))
+                {
+                    reason = $"Vertex {i}: invalid normal.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.HasTangent1)
+        {
+            if (tangents == null || tangents.Length != vertexCount)
+            {
+                reason = "Tangent1 data does not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < tangents.Length; i++)
+            {
+                if (!IsFinite(tangents[i]))
+                {
+                    reason = $"Vertex {i}: invalid tangent1.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.HasTangent2)
+        {
+            if (tangents2 == null || tangents2.Length != vertexCount)
+            {
+                reason = "Tangent2 data does not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < tangents2.Length; i++)
+            {
+                if (!IsFinite(tangents2[i]))
+                {
+                    reason = $"Vertex {i}: invalid tangent2.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.HasColors)
+        {
+            if (colorChannels == null || colorChannels.Length < format.ColorChannelCount)
+            {
+                reason = "Color data does not match vertex count.";
+                return false;
+            }
+
+            for (var channel = 0; channel < format.ColorChannelCount; channel++)
+            {
+                var channelValues = colorChannels[channel];
+                if (channelValues == null || channelValues.Length != vertexCount)
+                {
+                    reason = $"Color channel {channel} does not match vertex count.";
+                    return false;
+                }
+
+                for (var i = 0; i < channelValues.Length; i++)
+                {
+                    if (!IsFinite(channelValues[i]))
+                    {
+                        reason = $"Vertex {i}: invalid color channel {channel}.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (format.HasSkinning)
+        {
+            if (boneWeights == null || boneWeights.Length != vertexCount)
+            {
+                reason = "Bone weights do not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < boneWeights.Length; i++)
+            {
+                var weight = boneWeights[i];
+                if (!float.IsFinite(weight.weight0)
+                    || !float.IsFinite(weight.weight1)
+                    || !float.IsFinite(weight.weight2)
+                    || !float.IsFinite(weight.weight3))
+                {
+                    reason = $"Vertex {i}: invalid bone weights.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.HasPositionW)
+        {
+            if (positionWs == null || positionWs.Length != vertexCount)
+            {
+                reason = "Position W data does not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < positionWs.Length; i++)
+            {
+                if (!float.IsFinite(positionWs[i]))
+                {
+                    reason = $"Vertex {i}: invalid position W.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.HasNormalW)
+        {
+            if (normalWs == null || normalWs.Length != vertexCount)
+            {
+                reason = "Normal W data does not match vertex count.";
+                return false;
+            }
+
+            for (var i = 0; i < normalWs.Length; i++)
+            {
+                if (!float.IsFinite(normalWs[i]))
+                {
+                    reason = $"Vertex {i}: invalid normal W.";
+                    return false;
+                }
+            }
+        }
+
+        if (format.UvChannelCount > 0)
+        {
+            if (uvChannels.Length < format.UvChannelCount)
+            {
+                reason = "UV channel count does not match the vertex declaration.";
+                return false;
+            }
+
+            for (var channel = 0; channel < format.UvChannelCount; channel++)
+            {
+                var channelValues = uvChannels[channel];
+                if (channelValues == null || channelValues.Length != vertexCount)
+                {
+                    reason = $"UV channel {channel} does not match vertex count.";
+                    return false;
+                }
+
+                for (var i = 0; i < channelValues.Length; i++)
+                {
+                    if (!IsFinite(channelValues[i]))
+                    {
+                        reason = $"Vertex {i}: invalid UV channel {channel}.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        for (var subMeshIndex = 0; subMeshIndex < subMeshIndices.Length; subMeshIndex++)
+        {
+            var subMesh = subMeshIndices[subMeshIndex];
+            if ((subMesh.Length % 3) != 0)
+            {
+                reason = $"Submesh {subMeshIndex}: triangle index count is not divisible by 3.";
+                return false;
+            }
+
+            for (var i = 0; i < subMesh.Length; i++)
+            {
+                var index = subMesh[i];
+                if ((uint)index >= (uint)vertexCount)
+                {
+                    reason = $"Submesh {subMeshIndex}: index {index} exceeds vertex count {vertexCount}.";
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryBuildDeclaredVertexElements(
+        VertexFormat format,
+        MeshStruct originalMesh,
+        out DeclaredVertexElement[] declaredElements,
+        out string? reason)
+    {
+        declaredElements = [];
+        reason = null;
+
+        var colorLookup = format.ColorElements.ToDictionary(static element => ElementKey.From(element.Element), static element => element.Channel);
+        var uvLookup = format.UvElements.ToDictionary(static element => ElementKey.From(element.Element), static element => element);
+        var elements = new List<DeclaredVertexElement>(format.SortedElements.Count);
+        foreach (var element in format.SortedElements)
+        {
+            var usage = (MdlFile.VertexUsage)element.Usage;
+            var type = (MdlFile.VertexType)element.Type;
+            var stride = originalMesh.VertexBufferStride(element.Stream);
+            if (stride == 0)
+            {
+                continue;
+            }
+
+            var elementSize = GetElementSize(type);
+            if (element.Offset + elementSize > stride)
+            {
+                reason = "Vertex element stride overflow.";
+                return false;
+            }
+
+            int? colorChannel = null;
+            UvElementPacking? uvElement = null;
+            if (usage == MdlFile.VertexUsage.Color)
+            {
+                if (!colorLookup.TryGetValue(ElementKey.From(element), out var resolvedColorChannel))
+                {
+                    reason = "Color mapping missing.";
+                    return false;
+                }
+
+                colorChannel = resolvedColorChannel;
+            }
+            else if (usage == MdlFile.VertexUsage.UV)
+            {
+                if (!uvLookup.TryGetValue(ElementKey.From(element), out var resolvedUv))
+                {
+                    reason = "UV mapping missing.";
+                    return false;
+                }
+
+                uvElement = resolvedUv;
+            }
+
+            elements.Add(new DeclaredVertexElement(element, usage, type, stride, elementSize, uvElement, colorChannel));
+        }
+
+        declaredElements = elements.ToArray();
+        return true;
+    }
+
+    private static bool TryWriteDeclaredVertex(
+        DeclaredVertexElement[] declaredElements,
+        byte[][] streamBuffers,
+        Vector2[][] uvChannels,
+        BlendWeightEncoding blendWeightEncoding,
+        int vertexIndex,
+        VertexWriteState state,
+        out string? reason)
+    {
+        reason = null;
+
+        for (var i = 0; i < declaredElements.Length; i++)
+        {
+            var declaredElement = declaredElements[i];
+            var stream = declaredElement.Element.Stream;
+            var stride = declaredElement.Stride;
+            if (stride == 0)
+            {
+                continue;
+            }
+
+            var baseOffset = vertexIndex * stride + declaredElement.Element.Offset;
+            var target = streamBuffers[stream].AsSpan(baseOffset, declaredElement.Size);
+
+            switch (declaredElement.Usage)
+            {
+                case MdlFile.VertexUsage.Position:
+                    WritePosition(declaredElement.Type, state.Position, target, state.PositionW);
+                    break;
+                case MdlFile.VertexUsage.Normal when state.Normal.HasValue:
+                    WriteNormal(declaredElement.Type, state.Normal.Value, target, state.NormalW);
+                    break;
+                case MdlFile.VertexUsage.Tangent1 when state.Tangent1.HasValue:
+                    WriteTangent(declaredElement.Type, SanitizeStoredBitangent(state.Tangent1.Value), target);
+                    break;
+                case MdlFile.VertexUsage.Tangent2 when state.Tangent2.HasValue:
+                    WriteTangent(declaredElement.Type, state.Tangent2.Value, target);
+                    break;
+                case MdlFile.VertexUsage.Color:
+                    if (!declaredElement.ColorChannel.HasValue)
+                    {
+                        reason = "Color mapping missing.";
+                        return false;
+                    }
+
+                    var colorValue = declaredElement.ColorChannel.Value switch
+                    {
+                        0 when state.Color0.HasValue => state.Color0.Value,
+                        1 when state.Color1.HasValue => state.Color1.Value,
+                        _ => (Vector4?)null,
+                    };
+                    if (!colorValue.HasValue)
+                    {
+                        reason = $"Missing color channel {declaredElement.ColorChannel.Value} for vertex write.";
+                        return false;
+                    }
+
+                    WriteColor(declaredElement.Type, colorValue.Value, target);
+                    break;
+                case MdlFile.VertexUsage.BlendIndices when state.BoneWeights.HasValue:
+                    WriteBlendIndices(declaredElement.Type, state.BoneWeights.Value, target);
+                    break;
+                case MdlFile.VertexUsage.BlendWeights when state.BoneWeights.HasValue:
+                    WriteBlendWeights(declaredElement.Type, state.BoneWeights.Value, blendWeightEncoding, target);
+                    break;
+                case MdlFile.VertexUsage.UV:
+                    if (!declaredElement.UvElement.HasValue)
+                    {
+                        reason = "UV mapping missing.";
+                        return false;
+                    }
+
+                    WriteUv(declaredElement.Type, declaredElement.UvElement.Value, uvChannels, vertexIndex, target);
+                    break;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryRebuildStoredBitangents(
+        DecodedMeshData decimated,
+        int[][] decimatedSubMeshIndices,
+        VertexFormat format,
+        out Vector4[] rebuiltTangents)
+    {
+        rebuiltTangents = [];
+
+        if (!format.HasTangent1
+            || !format.HasNormals
+            || decimated.Normals == null
+            || decimated.Tangents == null
+            || decimated.UvChannels == null
+            || decimated.UvChannels.Length == 0)
+        {
+            return false;
+        }
+
+        var positions = decimated.Positions;
+        var normals = decimated.Normals;
+        var sourceTangents = decimated.Tangents;
+        var vertexCount = positions.Length;
+        if (vertexCount == 0
+            || normals.Length != vertexCount
+            || sourceTangents.Length != vertexCount)
+        {
+            return false;
+        }
+
+        if (!TryGetTangentUvChannel(format, decimated.UvChannels, vertexCount, out var tangentUvs))
+        {
+            return false;
+        }
+
+        var tangentSums = new Vector3[vertexCount];
+        var bitangentSums = new Vector3[vertexCount];
+        var hasContribution = new bool[vertexCount];
+        var hasAnyContribution = false;
+
+        for (var subMeshIndex = 0; subMeshIndex < decimatedSubMeshIndices.Length; subMeshIndex++)
+        {
+            var indices = decimatedSubMeshIndices[subMeshIndex];
+            for (var i = 0; i + 2 < indices.Length; i += 3)
+            {
+                var index0 = indices[i];
+                var index1 = indices[i + 1];
+                var index2 = indices[i + 2];
+                if ((uint)index0 >= (uint)vertexCount
+                    || (uint)index1 >= (uint)vertexCount
+                    || (uint)index2 >= (uint)vertexCount)
+                {
+                    continue;
+                }
+
+                var p0 = ToVector3(positions[index0]);
+                var p1 = ToVector3(positions[index1]);
+                var p2 = ToVector3(positions[index2]);
+                var uvA = tangentUvs[index0];
+                var uvB = tangentUvs[index1];
+                var uvC = tangentUvs[index2];
+
+                var edge1 = p1 - p0;
+                var edge2 = p2 - p0;
+                var uvEdge1 = uvB - uvA;
+                var uvEdge2 = uvC - uvA;
+                var determinant = (uvEdge1.x * uvEdge2.y) - (uvEdge2.x * uvEdge1.y);
+                if (MathF.Abs(determinant) <= 1e-6f)
+                {
+                    continue;
+                }
+
+                var invDeterminant = 1f / determinant;
+                var triangleTangent = (((uvEdge2.y * edge1) - (uvEdge1.y * edge2)) * invDeterminant);
+                var triangleBitangent = (((uvEdge1.x * edge2) - (uvEdge2.x * edge1)) * invDeterminant);
+                if (!IsFinite(triangleTangent) || !IsFinite(triangleBitangent))
+                {
+                    continue;
+                }
+
+                tangentSums[index0] += triangleTangent;
+                tangentSums[index1] += triangleTangent;
+                tangentSums[index2] += triangleTangent;
+                bitangentSums[index0] += triangleBitangent;
+                bitangentSums[index1] += triangleBitangent;
+                bitangentSums[index2] += triangleBitangent;
+                hasContribution[index0] = true;
+                hasContribution[index1] = true;
+                hasContribution[index2] = true;
+                hasAnyContribution = true;
+            }
+        }
+
+        if (!hasAnyContribution)
+        {
+            return false;
+        }
+
+        rebuiltTangents = new Vector4[vertexCount];
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var existing = sourceTangents[i];
+            if (!hasContribution[i]
+                || !TryNormalizeVector3(normals[i], out var normal))
+            {
+                rebuiltTangents[i] = SanitizeStoredBitangent(existing);
+                continue;
+            }
+
+            var tangent = tangentSums[i] - (normal * Vector3.Dot(normal, tangentSums[i]));
+            var bitangent = bitangentSums[i] - (normal * Vector3.Dot(normal, bitangentSums[i]));
+            if (!TryNormalizeVector3(tangent, out tangent)
+                || !TryNormalizeVector3(bitangent, out bitangent))
+            {
+                rebuiltTangents[i] = SanitizeStoredBitangent(existing);
+                continue;
+            }
+
+            var sign = ComputeBitangentSign(tangent, bitangent, normal);
+            var storedBitangent = bitangent * sign;
+            rebuiltTangents[i] = SanitizeStoredBitangent(new Vector4(storedBitangent.x, storedBitangent.y, storedBitangent.z, sign));
+        }
+
+        return true;
+    }
+
+    private static bool TryGetTangentUvChannel(VertexFormat format, Vector2[][] uvChannels, int vertexCount, out Vector2[] tangentUvs)
+    {
+        tangentUvs = [];
+        var channelCount = Math.Min(Math.Min(format.UvChannelCount, format.UvChannelDimensions.Length), uvChannels.Length);
+        for (var channel = 0; channel < channelCount; channel++)
+        {
+            if (format.UvChannelDimensions[channel] <= 1)
+            {
+                continue;
+            }
+
+            var candidate = uvChannels[channel];
+            if (candidate == null || candidate.Length != vertexCount)
+            {
+                continue;
+            }
+
+            tangentUvs = candidate;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static Vector4 SanitizeStoredBitangent(Vector4 value)
+    {
+        var stored = new Vector3(value.x, value.y, value.z);
+        if (TryNormalizeVector3(stored, out var normalized))
+        {
+            stored = normalized;
+        }
+
+        var sign = float.IsFinite(value.w) && value.w < 0f ? -1f : 1f;
+        return new Vector4(stored.x, stored.y, stored.z, sign);
+    }
+
+    private static float ComputeBitangentSign(Vector3 tangent, Vector3 bitangent, Vector3 normal)
+        => Vector3.Dot(tangent, Vector3.Cross(normal, bitangent)) >= 0f ? -1f : 1f;
+
+    private static bool TryNormalizeVector3(Vector3 value, out Vector3 normalized)
+    {
+        normalized = value;
+        if (!IsFinite(value))
+        {
+            return false;
+        }
+
+        var magnitudeSq = value.SqrMagnitude;
+        if (magnitudeSq <= 1e-12f)
+        {
+            return false;
+        }
+
+        normalized = value / MathF.Sqrt(magnitudeSq);
+        return true;
+    }
+
+    private static bool IsFinite(Vector2 value)
+        => float.IsFinite(value.x) && float.IsFinite(value.y);
+
+    private static bool IsFinite(Vector3 value)
+        => float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
+
+    private static bool IsFinite(Vector4 value)
+        => float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z) && float.IsFinite(value.w);
+
+    private static Vector3 ToVector3(Vector3d value)
+        => new((float)value.x, (float)value.y, (float)value.z);
 
     private static bool TryBuildSubMeshIndices(
         MdlFile mdl,
@@ -3491,17 +4102,20 @@ internal static partial class MdlDecimator
             }
         }
 
-        var colorElements = elements.Where(static e => (MdlFile.VertexUsage)e.Usage == MdlFile.VertexUsage.Color).ToArray();
-        if (colorElements.Length > 1)
+        var colorElements = elements
+            .Where(static e => (MdlFile.VertexUsage)e.Usage == MdlFile.VertexUsage.Color)
+            .OrderBy(static e => e.UsageIndex)
+            .ToArray();
+        if (colorElements.Length > 2)
         {
-            reason = "Multiple color elements unsupported.";
+            reason = "More than two color elements unsupported.";
             return false;
         }
 
-        MdlStructs.VertexElement? colorElement = null;
-        if (colorElements.Length == 1)
+        var colorMappings = new List<ColorElementPacking>(colorElements.Length);
+        for (var colorIndex = 0; colorIndex < colorElements.Length; colorIndex++)
         {
-            var colorType = (MdlFile.VertexType)colorElements[0].Type;
+            var colorType = (MdlFile.VertexType)colorElements[colorIndex].Type;
             if (colorType != MdlFile.VertexType.UByte4
                 && colorType != MdlFile.VertexType.NByte4
                 && colorType != MdlFile.VertexType.Single4
@@ -3513,7 +4127,7 @@ internal static partial class MdlDecimator
                 return false;
             }
 
-            colorElement = colorElements[0];
+            colorMappings.Add(new ColorElementPacking(colorElements[colorIndex], colorIndex));
         }
 
         var blendIndicesElements = elements.Where(static e => (MdlFile.VertexUsage)e.Usage == MdlFile.VertexUsage.BlendIndices).ToArray();
@@ -3551,7 +4165,7 @@ internal static partial class MdlDecimator
             }
         }
 
-        if (!TryBuildUvElements(elements, out var uvElements, out var uvChannelCount, out reason))
+        if (!TryBuildUvElements(elements, out var uvElements, out var uvChannelCount, out var uvChannelDimensions, out reason))
         {
             return false;
         }
@@ -3564,11 +4178,12 @@ internal static partial class MdlDecimator
             normalElements.Length == 1 ? normalElements[0] : (MdlStructs.VertexElement?)null,
             tangent1Elements.Length == 1 ? tangent1Elements[0] : (MdlStructs.VertexElement?)null,
             tangent2Elements.Length == 1 ? tangent2Elements[0] : (MdlStructs.VertexElement?)null,
-            colorElement,
+            colorMappings,
             blendIndicesElements.Length == 1 ? blendIndicesElements[0] : (MdlStructs.VertexElement?)null,
             blendWeightsElements.Length == 1 ? blendWeightsElements[0] : (MdlStructs.VertexElement?)null,
             uvElements,
-            uvChannelCount);
+            uvChannelCount,
+            uvChannelDimensions);
         return true;
     }
 
@@ -3576,11 +4191,14 @@ internal static partial class MdlDecimator
         IReadOnlyList<MdlStructs.VertexElement> elements,
         out List<UvElementPacking> uvElements,
         out int uvChannelCount,
+        out int[] uvChannelDimensions,
         out string? reason)
     {
         uvElements = [];
         uvChannelCount = 0;
+        uvChannelDimensions = [];
         reason = null;
+        var channelDimensions = new List<int>();
 
         var uvList = elements
             .Where(static e => (MdlFile.VertexUsage)e.Usage == MdlFile.VertexUsage.UV)
@@ -3590,12 +4208,7 @@ internal static partial class MdlDecimator
         foreach (var element in uvList)
         {
             var type = (MdlFile.VertexType)element.Type;
-            if (type == MdlFile.VertexType.Half2
-                || type == MdlFile.VertexType.Single2
-                || type == MdlFile.VertexType.Short2
-                || type == MdlFile.VertexType.NShort2
-                || type == MdlFile.VertexType.UShort2
-                || type == MdlFile.VertexType.Single1)
+            if (type == MdlFile.VertexType.Single1)
             {
                 if (uvChannelCount + 1 > MaxUvChannels)
                 {
@@ -3604,6 +4217,23 @@ internal static partial class MdlDecimator
                 }
 
                 uvElements.Add(new UvElementPacking(element, uvChannelCount, null));
+                channelDimensions.Add(1);
+                uvChannelCount += 1;
+            }
+            else if (type == MdlFile.VertexType.Half2
+                || type == MdlFile.VertexType.Single2
+                || type == MdlFile.VertexType.Short2
+                || type == MdlFile.VertexType.NShort2
+                || type == MdlFile.VertexType.UShort2)
+            {
+                if (uvChannelCount + 1 > MaxUvChannels)
+                {
+                    reason = "Too many UV channels.";
+                    return false;
+                }
+
+                uvElements.Add(new UvElementPacking(element, uvChannelCount, null));
+                channelDimensions.Add(2);
                 uvChannelCount += 1;
             }
             else if (type == MdlFile.VertexType.Half4
@@ -3619,6 +4249,8 @@ internal static partial class MdlDecimator
                 }
 
                 uvElements.Add(new UvElementPacking(element, uvChannelCount, uvChannelCount + 1));
+                channelDimensions.Add(2);
+                channelDimensions.Add(2);
                 uvChannelCount += 2;
             }
             else
@@ -3628,6 +4260,7 @@ internal static partial class MdlDecimator
             }
         }
 
+        uvChannelDimensions = channelDimensions.ToArray();
         return true;
     }
 
@@ -3709,63 +4342,36 @@ internal static partial class MdlDecimator
         return type switch
         {
             MdlFile.VertexType.UByte4 => ReadUByte4(reader),
-            MdlFile.VertexType.NByte4 => ReadUByte4(reader),
+            MdlFile.VertexType.NByte4 => ReadNByte4(reader),
             MdlFile.VertexType.Single4 => new Vector4(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
             MdlFile.VertexType.Short4 => ReadShort4(reader),
-            MdlFile.VertexType.NShort4 => ReadUShort4Normalized(reader),
-            MdlFile.VertexType.UShort4 => ReadUShort4Normalized(reader),
+            MdlFile.VertexType.NShort4 => ReadNShort4(reader),
+            MdlFile.VertexType.UShort4 => ReadUShort4(reader),
             _ => throw new InvalidOperationException($"Unsupported color type {type}"),
         };
     }
 
-    private static void NormalizeTangents(Vector4[]? tangents, bool clampW)
+    private static void ReadUv(MdlFile.VertexType type, BinaryReader reader, UvElementPacking mapping, Vector2[][] uvChannels, int vertexIndex)
     {
-        if (tangents == null)
+        if (type == MdlFile.VertexType.Single1)
         {
+            uvChannels[mapping.FirstChannel][vertexIndex] = new Vector2(reader.ReadSingle(), 0f);
             return;
         }
 
-        for (var i = 0; i < tangents.Length; i++)
-        {
-            var tangent = tangents[i];
-            var x = tangent.x;
-            var y = tangent.y;
-            var z = tangent.z;
-            var w = tangent.w;
-            var length = MathF.Sqrt((x * x) + (y * y) + (z * z));
-            if (length > 1e-6f)
-            {
-                x /= length;
-                y /= length;
-                z /= length;
-            }
-
-            if (clampW)
-            {
-                w = w >= 0f ? 1f : -1f;
-            }
-
-            tangents[i] = new Vector4(x, y, z, w);
-        }
-    }
-
-    private static void ReadUv(MdlFile.VertexType type, BinaryReader reader, UvElementPacking mapping, Vector2[][] uvChannels, int vertexIndex)
-    {
         if (type == MdlFile.VertexType.Half2
             || type == MdlFile.VertexType.Single2
             || type == MdlFile.VertexType.Short2
             || type == MdlFile.VertexType.NShort2
-            || type == MdlFile.VertexType.UShort2
-            || type == MdlFile.VertexType.Single1)
+            || type == MdlFile.VertexType.UShort2)
         {
             var uv = type switch
             {
                 MdlFile.VertexType.Half2 => new Vector2(ReadHalf(reader), ReadHalf(reader)),
                 MdlFile.VertexType.Single2 => new Vector2(reader.ReadSingle(), reader.ReadSingle()),
                 MdlFile.VertexType.Short2 => ReadShort2(reader),
-                MdlFile.VertexType.NShort2 => ReadUShort2Normalized(reader),
-                MdlFile.VertexType.UShort2 => ReadUShort2Normalized(reader),
-                MdlFile.VertexType.Single1 => new Vector2(reader.ReadSingle(), 0f),
+                MdlFile.VertexType.NShort2 => ReadNShort2(reader),
+                MdlFile.VertexType.UShort2 => ReadUShort2(reader),
                 _ => Vector2.Zero,
             };
 
@@ -3784,8 +4390,8 @@ internal static partial class MdlDecimator
                 MdlFile.VertexType.Half4 => new Vector4(ReadHalf(reader), ReadHalf(reader), ReadHalf(reader), ReadHalf(reader)),
                 MdlFile.VertexType.Single4 => new Vector4(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
                 MdlFile.VertexType.Short4 => ReadShort4(reader),
-                MdlFile.VertexType.NShort4 => ReadUShort4Normalized(reader),
-                MdlFile.VertexType.UShort4 => ReadUShort4Normalized(reader),
+                MdlFile.VertexType.NShort4 => ReadNShort4(reader),
+                MdlFile.VertexType.UShort4 => ReadUShort4(reader),
                 _ => new Vector4(0f, 0f, 0f, 0f),
             };
 
@@ -3852,19 +4458,23 @@ internal static partial class MdlDecimator
     private static Vector4 ReadShort4(BinaryReader reader)
         => new(reader.ReadInt16(), reader.ReadInt16(), reader.ReadInt16(), reader.ReadInt16());
 
-    /* these really don't have a use currently, we don't need to read raw unnormalized ushorts :3
     private static Vector2 ReadUShort2(BinaryReader reader)
-        => new(reader.ReadUInt16(), reader.ReadUInt16());
+        => new((float)reader.ReadUInt16(), (float)reader.ReadUInt16());
 
     private static Vector4 ReadUShort4(BinaryReader reader)
-        => new(reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16());
-    */
+        => new((float)reader.ReadUInt16(), (float)reader.ReadUInt16(), (float)reader.ReadUInt16(), (float)reader.ReadUInt16());
 
     private static Vector2 ReadUShort2Normalized(BinaryReader reader)
         => new(reader.ReadUInt16() / (float)ushort.MaxValue, reader.ReadUInt16() / (float)ushort.MaxValue);
 
     private static Vector4 ReadUShort4Normalized(BinaryReader reader)
         => new(reader.ReadUInt16() / (float)ushort.MaxValue, reader.ReadUInt16() / (float)ushort.MaxValue, reader.ReadUInt16() / (float)ushort.MaxValue, reader.ReadUInt16() / (float)ushort.MaxValue);
+
+    private static Vector2 ReadNShort2(BinaryReader reader)
+    {
+        var value = ReadUShort2Normalized(reader);
+        return (value * 2f) - new Vector2(1f, 1f);
+    }
 
     private static Vector4 ReadNShort4(BinaryReader reader)
     {
@@ -3891,7 +4501,7 @@ internal static partial class MdlDecimator
             case MdlFile.VertexType.UByte4:
                 return ReadUByte4(reader);
             case MdlFile.VertexType.NByte4:
-                return ReadUByte4(reader);
+                return ReadNByte4(reader);
             case MdlFile.VertexType.Short2:
             {
                 var value = ReadShort2(reader);
@@ -3901,18 +4511,18 @@ internal static partial class MdlDecimator
                 return ReadShort4(reader);
             case MdlFile.VertexType.NShort2:
             {
-                var value = ReadUShort2Normalized(reader);
+                var value = ReadNShort2(reader);
                 return new Vector4(value.x, value.y, 0, 0);
             }
             case MdlFile.VertexType.NShort4:
-                return ReadUShort4Normalized(reader);
+                return ReadNShort4(reader);
             case MdlFile.VertexType.UShort2:
             {
-                var value = ReadUShort2Normalized(reader);
+                var value = ReadUShort2(reader);
                 return new Vector4(value.x, value.y, 0, 0);
             }
             case MdlFile.VertexType.UShort4:
-                return ReadUShort4Normalized(reader);
+                return ReadUShort4(reader);
             default:
                 return new Vector4(0f, 0f, 0f, 0f);
         }
@@ -3959,6 +4569,12 @@ internal static partial class MdlDecimator
 
     private static void WriteColor(MdlFile.VertexType type, Vector4 value, Span<byte> target)
     {
+        if (type == MdlFile.VertexType.NByte4)
+        {
+            WriteNByte4(value, target);
+            return;
+        }
+
         if (type == MdlFile.VertexType.Single4
             || type == MdlFile.VertexType.Short4
             || type == MdlFile.VertexType.NShort4
@@ -4015,6 +4631,12 @@ internal static partial class MdlDecimator
         var w2 = Clamp01(weights.weight2);
         var w3 = Clamp01(weights.weight3);
 
+        // preserve original weight scale for default ushort4 data
+        if (type != MdlFile.VertexType.UShort4 || encoding == BlendWeightEncoding.UShortAsByte)
+        {
+            NormalizeWeights(ref w0, ref w1, ref w2, ref w3);
+        }
+
         if (type == MdlFile.VertexType.UShort4 && encoding == BlendWeightEncoding.UShortAsByte)
         {
             WriteUShort4AsByte(w0, w1, w2, w3, target);
@@ -4044,12 +4666,17 @@ internal static partial class MdlDecimator
 
     private static void WriteUv(MdlFile.VertexType type, UvElementPacking mapping, Vector2[][] uvChannels, int vertexIndex, Span<byte> target)
     {
+        if (type == MdlFile.VertexType.Single1)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(target[..4], uvChannels[mapping.FirstChannel][vertexIndex].x);
+            return;
+        }
+
         if (type == MdlFile.VertexType.Half2
             || type == MdlFile.VertexType.Single2
             || type == MdlFile.VertexType.Short2
             || type == MdlFile.VertexType.NShort2
-            || type == MdlFile.VertexType.UShort2
-            || type == MdlFile.VertexType.Single1)
+            || type == MdlFile.VertexType.UShort2)
         {
             var uv = uvChannels[mapping.FirstChannel][vertexIndex];
             WriteVector2(type, uv, target);
@@ -4072,12 +4699,6 @@ internal static partial class MdlDecimator
 
     private static void WriteVector2(MdlFile.VertexType type, Vector2 value, Span<byte> target)
     {
-        if (type == MdlFile.VertexType.Single1)
-        {
-            BinaryPrimitives.WriteSingleLittleEndian(target[..4], value.x);
-            return;
-        }
-
         if (type == MdlFile.VertexType.Single2)
         {
             BinaryPrimitives.WriteSingleLittleEndian(target[..4], value.x);
@@ -4100,13 +4721,13 @@ internal static partial class MdlDecimator
 
         if (type == MdlFile.VertexType.NShort2)
         {
-            WriteUShort2Normalized(value, target);
+            WriteNShort2(value, target);
             return;
         }
 
         if (type == MdlFile.VertexType.UShort2)
         {
-            WriteUShort2Normalized(value, target);
+            WriteUShort2(value, target);
         }
     }
 
@@ -4169,13 +4790,13 @@ internal static partial class MdlDecimator
 
         if (type == MdlFile.VertexType.NShort4)
         {
-            WriteUShort4Normalized(value, target);
+            WriteNShort4(value, target);
             return;
         }
 
         if (type == MdlFile.VertexType.UShort4)
         {
-            WriteUShort4Normalized(value, target);
+            WriteUShort4(value, target);
         }
     }
 
@@ -4207,7 +4828,6 @@ internal static partial class MdlDecimator
         BinaryPrimitives.WriteInt16LittleEndian(target.Slice(6, 2), ToShort(value.w));
     }
 
-    /* same thing as read here, we don't need to write currently either
     private static void WriteUShort2(Vector2 value, Span<byte> target)
     {
         BinaryPrimitives.WriteUInt16LittleEndian(target[..2], ToUShort(value.x));
@@ -4221,12 +4841,17 @@ internal static partial class MdlDecimator
         BinaryPrimitives.WriteUInt16LittleEndian(target.Slice(4, 2), ToUShort(value.z));
         BinaryPrimitives.WriteUInt16LittleEndian(target.Slice(6, 2), ToUShort(value.w));
     }
-    */
 
     private static void WriteUShort2Normalized(Vector2 value, Span<byte> target)
     {
         BinaryPrimitives.WriteUInt16LittleEndian(target[..2], ToUShortNormalized(value.x));
         BinaryPrimitives.WriteUInt16LittleEndian(target.Slice(2, 2), ToUShortNormalized(value.y));
+    }
+
+    private static void WriteNShort2(Vector2 value, Span<byte> target)
+    {
+        BinaryPrimitives.WriteUInt16LittleEndian(target[..2], ToUShortSnorm(value.x));
+        BinaryPrimitives.WriteUInt16LittleEndian(target.Slice(2, 2), ToUShortSnorm(value.y));
     }
 
     private static void WriteUShort4Normalized(Vector4 value, Span<byte> target)
@@ -4364,10 +4989,8 @@ internal static partial class MdlDecimator
     private static ushort ToUShort(int value)
         => (ushort)Math.Clamp(value, ushort.MinValue, ushort.MaxValue);
 
-    /*
     private static ushort ToUShort(float value)
         => (ushort)Math.Clamp((int)Math.Round(value), ushort.MinValue, ushort.MaxValue);
-    */
 
     private static ushort ToUShortNormalized(float value)
         => (ushort)Math.Clamp((int)Math.Round(Clamp01(value) * ushort.MaxValue), ushort.MinValue, ushort.MaxValue);
@@ -4376,44 +4999,6 @@ internal static partial class MdlDecimator
     {
         var normalized = (ClampMinusOneToOne(value) * 0.5f) + 0.5f;
         return ToUShortNormalized(normalized);
-    }
-
-    private static bool ShouldTreatWeightsAsByteNormalized(BoneWeight[] weights)
-    {
-        const float maxByteUnorm = byte.MaxValue / (float)ushort.MaxValue;
-        var maxWeight = 0f;
-        for (var i = 0; i < weights.Length; i++)
-        {
-            var weight = weights[i];
-            maxWeight = Math.Max(maxWeight, weight.weight0);
-            maxWeight = Math.Max(maxWeight, weight.weight1);
-            maxWeight = Math.Max(maxWeight, weight.weight2);
-            maxWeight = Math.Max(maxWeight, weight.weight3);
-            if (maxWeight > maxByteUnorm)
-            {
-                return false;
-            }
-        }
-
-        return maxWeight > 0f;
-    }
-
-    private static void RescaleUShortAsByteWeights(BoneWeight[] weights)
-    {
-        var scale = ushort.MaxValue / (float)byte.MaxValue;
-        for (var i = 0; i < weights.Length; i++)
-        {
-            var weight = weights[i];
-            weights[i] = new BoneWeight(
-                weight.index0,
-                weight.index1,
-                weight.index2,
-                weight.index3,
-                weight.weight0 * scale,
-                weight.weight1 * scale,
-                weight.weight2 * scale,
-                weight.weight3 * scale);
-        }
     }
 
     private static void NormalizeWeights(float[] weights)
@@ -4483,6 +5068,12 @@ internal static partial class MdlDecimator
             {
                 return BlendWeightEncoding.Default;
             }
+
+            var sum = w0 + w1 + w2 + w3;
+            if (sum != 0 && sum != byte.MaxValue)
+            {
+                return BlendWeightEncoding.Default;
+            }
         }
 
         return BlendWeightEncoding.UShortAsByte;
@@ -4528,22 +5119,24 @@ internal static partial class MdlDecimator
             MdlStructs.VertexElement? normalElement,
             MdlStructs.VertexElement? tangent1Element,
             MdlStructs.VertexElement? tangent2Element,
-            MdlStructs.VertexElement? colorElement,
+            List<ColorElementPacking> colorElements,
             MdlStructs.VertexElement? blendIndicesElement,
             MdlStructs.VertexElement? blendWeightsElement,
             List<UvElementPacking> uvElements,
-            int uvChannelCount)
+            int uvChannelCount,
+            int[] uvChannelDimensions)
         {
             SortedElements = sortedElements;
             PositionElement = positionElement;
             NormalElement = normalElement;
             Tangent1Element = tangent1Element;
             Tangent2Element = tangent2Element;
-            ColorElement = colorElement;
+            ColorElements = colorElements;
             BlendIndicesElement = blendIndicesElement;
             BlendWeightsElement = blendWeightsElement;
             UvElements = uvElements;
             UvChannelCount = uvChannelCount;
+            UvChannelDimensions = uvChannelDimensions;
         }
 
         public List<MdlStructs.VertexElement> SortedElements { get; }
@@ -4551,21 +5144,44 @@ internal static partial class MdlDecimator
         public MdlStructs.VertexElement? NormalElement { get; }
         public MdlStructs.VertexElement? Tangent1Element { get; }
         public MdlStructs.VertexElement? Tangent2Element { get; }
-        public MdlStructs.VertexElement? ColorElement { get; }
+        public List<ColorElementPacking> ColorElements { get; }
         public MdlStructs.VertexElement? BlendIndicesElement { get; }
         public MdlStructs.VertexElement? BlendWeightsElement { get; }
         public List<UvElementPacking> UvElements { get; }
         public int UvChannelCount { get; }
+        public int[] UvChannelDimensions { get; }
+        public int ColorChannelCount => ColorElements.Count;
 
         public bool HasNormals => NormalElement.HasValue;
         public bool HasTangent1 => Tangent1Element.HasValue;
         public bool HasTangent2 => Tangent2Element.HasValue;
-        public bool HasColors => ColorElement.HasValue;
+        public bool HasColors => ColorChannelCount > 0;
         public bool HasSkinning => BlendIndicesElement.HasValue && BlendWeightsElement.HasValue;
         public bool HasPositionW => (MdlFile.VertexType)PositionElement.Type == MdlFile.VertexType.Single4;
         public bool HasNormalW => NormalElement.HasValue && (MdlFile.VertexType)NormalElement.Value.Type == MdlFile.VertexType.Single4;
     }
 
+    private readonly record struct DeclaredVertexElement(
+        MdlStructs.VertexElement Element,
+        MdlFile.VertexUsage Usage,
+        MdlFile.VertexType Type,
+        int Stride,
+        int Size,
+        UvElementPacking? UvElement,
+        int? ColorChannel);
+
+    private readonly record struct VertexWriteState(
+        Vector3d Position,
+        Vector3? Normal,
+        Vector4? Tangent1,
+        Vector4? Tangent2,
+        Vector4? Color0,
+        Vector4? Color1,
+        BoneWeight? BoneWeights,
+        float? PositionW,
+        float? NormalW);
+
+    private readonly record struct ColorElementPacking(MdlStructs.VertexElement Element, int Channel);
     private readonly record struct UvElementPacking(MdlStructs.VertexElement Element, int FirstChannel, int? SecondChannel);
 
     private sealed class DecodedMeshData
@@ -4575,7 +5191,7 @@ internal static partial class MdlDecimator
             Vector3[]? normals,
             Vector4[]? tangents,
             Vector4[]? tangents2,
-            Vector4[]? colors,
+            Vector4[][]? colorChannels,
             BoneWeight[]? boneWeights,
             Vector2[][]? uvChannels,
             float[]? positionWs,
@@ -4586,7 +5202,7 @@ internal static partial class MdlDecimator
             Normals = normals;
             Tangents = tangents;
             Tangents2 = tangents2;
-            Colors = colors;
+            ColorChannels = colorChannels;
             BoneWeights = boneWeights;
             UvChannels = uvChannels;
             PositionWs = positionWs;
@@ -4598,7 +5214,7 @@ internal static partial class MdlDecimator
         public Vector3[]? Normals { get; }
         public Vector4[]? Tangents { get; }
         public Vector4[]? Tangents2 { get; }
-        public Vector4[]? Colors { get; }
+        public Vector4[][]? ColorChannels { get; }
         public BoneWeight[]? BoneWeights { get; }
         public Vector2[][]? UvChannels { get; }
         public float[]? PositionWs { get; }

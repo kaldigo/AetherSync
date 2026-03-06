@@ -870,6 +870,7 @@ public sealed class FileCacheManager : IHostedService
         if (_fileCaches.TryGetValue(hash, out var entries))
         {
             var orderedEntries = entries.Values
+                .Where(p => !IsCompressedCacheEntry(p))
                 .OrderBy(p => p.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal) ? 0 : 1)
                 .ThenBy(p => IsDerivedCachePath(p.PrefixedFilePath) ? 1 : 0)
                 .ToArray();
