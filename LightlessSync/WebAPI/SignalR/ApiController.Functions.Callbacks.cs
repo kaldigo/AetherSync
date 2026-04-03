@@ -366,6 +366,13 @@ public partial class ApiController
         return Task.CompletedTask;
     }
 
+    public Task Client_ApplyMoodles(UserData source, string data)
+    {
+        Logger.LogDebug($"{nameof(Client_ApplyMoodles)}: {source.AliasOrUID} {data}");
+        ExecuteSafely(() => Mediator.Publish(new ApplyMoodlesMessage(source, data)));
+        return Task.CompletedTask;
+    }
+
     public void OnDownloadReady(Action<Guid> act)
     {
         if (_initialized) return;
@@ -577,14 +584,10 @@ public partial class ApiController
         _lightlessHub!.On(nameof(Client_SendLocationToClient), act);
     }
 
-    public Task Client_ApplyMoodles(UserData source, string data)
-    {
-        throw new NotImplementedException();
-    }
-
     public void OnApplyMoodles(Action<UserData, string> act)
     {
-        throw new NotImplementedException();
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_ApplyMoodles), act);
     }
 
     private void ExecuteSafely(Action act)

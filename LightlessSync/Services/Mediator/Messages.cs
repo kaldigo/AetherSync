@@ -201,5 +201,7 @@ public record OpenUserProfileMessage(UserData User) : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;
 public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
+public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;
+public record RequestApplyMoodlesMessage(nint target, string data) : MessageBase;
 #pragma warning restore S2094
 #pragma warning restore MA0048 // File name must match type name

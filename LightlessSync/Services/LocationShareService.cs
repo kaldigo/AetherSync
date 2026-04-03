@@ -36,7 +36,7 @@ namespace LightlessSync.Services
                 _ = RequestAllLocation();
             } );
             Mediator.Subscribe<LocationSharingMessage>(this, UpdateLocationList);
-            Mediator.Subscribe<MapChangedMessage>(this,
+            Mediator.Subscribe<ZoneSwitchEndMessage>(this,
                 msg => _ = _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), _dalamudUtilService.GetMapData())));
         }
 
