@@ -153,7 +153,9 @@ public sealed class DebugSettingsTab
                 DrawTrackingStatsSection();
                 break;
             case "PAP Strip Test":
+#if DEBUG
                 DrawPapStripSection();
+#endif
                 break;
             case "Shard Health":
                 DrawShardHealthSection();
