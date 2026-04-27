@@ -11,11 +11,14 @@ public record LightlessUserProfileData(
     ProfileColorsInfo? Colors = null,
     ProfileHousingAddress? HousingAddress = null,
     ProfileWorldInfo? WorldInfo = null,
-    ProfileTimeInfo? TimeInfo = null)
+    ProfileTimeInfo? TimeInfo = null,
+    byte[]? ProfileImageBytes = null,
+    byte[]? SupporterImageBytes = null,
+    byte[]? BannerImageBytes = null)
 {
-    public Lazy<byte[]> ImageData { get; } = new(() => ConvertSafe(Base64ProfilePicture));
-    public Lazy<byte[]> SupporterImageData { get; } = new(() => ConvertSafe(Base64SupporterPicture));
-    public Lazy<byte[]> BannerImageData { get; } = new(() => ConvertSafe(Base64BannerPicture));
+    public Lazy<byte[]> ImageData { get; } = new(() => ProfileImageBytes ?? ConvertSafe(Base64ProfilePicture));
+    public Lazy<byte[]> SupporterImageData { get; } = new(() => SupporterImageBytes ?? ConvertSafe(Base64SupporterPicture));
+    public Lazy<byte[]> BannerImageData { get; } = new(() => BannerImageBytes ?? ConvertSafe(Base64BannerPicture));
 
     private static byte[] ConvertSafe(string value) => string.IsNullOrEmpty(value) ? Array.Empty<byte>() : Convert.FromBase64String(value);
 }

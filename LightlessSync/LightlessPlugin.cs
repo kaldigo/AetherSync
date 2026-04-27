@@ -79,6 +79,8 @@ namespace LightlessSync;
 
 public class LightlessPlugin : MediatorSubscriberBase, IHostedService
 {
+    private static readonly Version MinimumStorageValidationVersion = new(3, 0, 0);
+
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -161,29 +163,63 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private void CheckVersion()
     {
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        var currentVersion = ver == null ? string.Empty : $"{ver.Major}.{ver.Minor}.{ver.Build}";
+        var currentVersion = ver == null ? new Version(0, 0, 0) : NormalizeVersion(ver);
+        var currentVersionText = FormatVersion(currentVersion);
+        var minimumValidationVersionText = FormatVersion(MinimumStorageValidationVersion);
         var lastSeen = _lightlessConfigService.Current.LastSeenVersion ?? string.Empty;
         var lastValidated = _lightlessConfigService.Current.LastValidatedVersion ?? string.Empty;
-        Logger.LogInformation("Last seen version: {lastSeen}, current version: {currentVersion}", lastSeen, currentVersion);
-        Logger.LogInformation("Last validated version: {lastValidated}", lastValidated);
+        var skippedValidation = _lightlessConfigService.Current.SkippedInitialValidation;
+        Logger.LogInformation("Last seen version: {lastSeen}, current version: {currentVersion}", lastSeen, currentVersionText);
+        Logger.LogInformation("Last validated version: {lastValidated}, skipped validation: {skippedValidation}, minimum validation version: {minimumValidationVersion}",
+            lastValidated, skippedValidation, minimumValidationVersionText);
         Logger.LogInformation("User has valid setup: {hasValidSetup}", _lightlessConfigService.Current.HasValidSetup());
         Logger.LogInformation("Server has valid config: {hasValidConfig}", _serverConfigurationManager.HasValidConfig());
 
         if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())
             return;
 
-        if (!string.Equals(lastValidated, currentVersion, StringComparison.Ordinal))
+        if (ShouldPromptStorageValidation(lastValidated, skippedValidation, currentVersion))
         {
-            Logger.LogInformation("Version changed since last validation, triggering storage validation");
+            Logger.LogInformation("Storage validation is required for minimum version {minimumValidationVersion}, triggering storage validation", minimumValidationVersionText);
             Mediator.Publish(new StartStorageValidationMessage());
         }
 
         // Show update notes if version has changed and user has valid setup
-        if (!string.Equals(lastSeen, currentVersion, StringComparison.Ordinal))
+        if (!string.Equals(lastSeen, currentVersionText, StringComparison.Ordinal))
         {
             Mediator.Publish(new UiToggleMessage(typeof(UpdateNotesUi)));
         }
     }
+
+    private static bool ShouldPromptStorageValidation(string lastValidatedVersion, bool skippedValidation, Version currentVersion)
+    {
+        if (currentVersion.CompareTo(MinimumStorageValidationVersion) < 0)
+        {
+            return false;
+        }
+
+        return !TryParseVersion(lastValidatedVersion, out var validatedVersion)
+            || validatedVersion.CompareTo(MinimumStorageValidationVersion) < 0
+            || (skippedValidation && validatedVersion.CompareTo(currentVersion) != 0);
+    }
+
+    private static bool TryParseVersion(string versionText, out Version version)
+    {
+        if (Version.TryParse(versionText, out var parsed) && parsed != null)
+        {
+            version = NormalizeVersion(parsed);
+            return true;
+        }
+
+        version = new Version(0, 0, 0);
+        return false;
+    }
+
+    private static Version NormalizeVersion(Version version)
+        => new(version.Major, version.Minor, Math.Max(version.Build, 0));
+
+    private static string FormatVersion(Version version)
+        => $"{version.Major}.{version.Minor}.{Math.Max(version.Build, 0)}";
 
     private void DalamudUtilOnLogIn()
     {

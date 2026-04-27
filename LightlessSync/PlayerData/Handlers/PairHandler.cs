@@ -341,6 +341,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         // core services
         _pair                             = pair;
         Ident                             = pair.Ident;
+        _isPaused                         = pair.IsEffectivelyPaused;
         _gameObjectHandlerFactory         = gameObjectHandlerFactory;
         _ipcManager                       = ipcManager;
         _downloadManager                  = transferManager;

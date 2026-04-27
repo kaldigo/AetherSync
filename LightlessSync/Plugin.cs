@@ -822,5 +822,6 @@ public sealed class Plugin : IDalamudPlugin
         _host.StopAsync().GetAwaiter().GetResult();
         _host.Dispose();
         PairAnimationPolicy.CleanupAllPapRebuildTempFiles(null);
+        Bc7fNativeModule.Unload();
     }
 }

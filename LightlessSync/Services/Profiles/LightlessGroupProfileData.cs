@@ -10,10 +10,12 @@ public record LightlessGroupProfileData(
     ProfileColorsInfo? Colors = null,
     ProfileHousingAddress? HousingAddress = null,
     ProfileWorldInfo? WorldInfo = null,
-    ProfileTimeInfo? TimeInfo = null)
+    ProfileTimeInfo? TimeInfo = null,
+    byte[]? ProfileImageBytes = null,
+    byte[]? BannerImageBytes = null)
 {
-    public Lazy<byte[]> ProfileImageData { get; } = new(() => ConvertSafe(Base64ProfilePicture));
-    public Lazy<byte[]> BannerImageData { get; } = new(() => ConvertSafe(Base64BannerPicture));
+    public Lazy<byte[]> ProfileImageData { get; } = new(() => ProfileImageBytes ?? ConvertSafe(Base64ProfilePicture));
+    public Lazy<byte[]> BannerImageData { get; } = new(() => BannerImageBytes ?? ConvertSafe(Base64BannerPicture));
 
     private static byte[] ConvertSafe(string value) => string.IsNullOrEmpty(value)
         ? Array.Empty<byte>()
