@@ -65,6 +65,7 @@ public class Pair
     public bool IsOnline => _runtime.IsOnline;
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
+    internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());
     public bool IsVisible => _runtime.GetCachedPlayerValue(static handler => handler.IsVisible, false);
     public CharacterData? LastReceivedCharacterData => GetOrCreateLastReceivedCharacterData();
     public string? PlayerName => _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
@@ -402,6 +403,12 @@ public class Pair
 
         _runtime.TryInvokeCachedPlayer(handler => handler.ApplyCurrentReceivedState(updateType, deltaHints, forced));
     }
+
+    internal bool IsEffectivelyPausedWithOwnPaused(bool ownPaused)
+        => ownPaused || UserPair.OtherPermissions.IsPaused();
+
+    internal void SetRuntimePaused(bool paused)
+        => _runtime.TryInvokeCachedPlayer(handler => handler.SetPaused(paused));
 
     internal void ReplaceReceivedCharacterData(CharacterData data)
     {

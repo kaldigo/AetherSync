@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using LightlessSync.API.Data.Extensions;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -21,7 +20,7 @@ public sealed class PairPauseService
 
     public bool IsPaused(Pair pair)
     {
-        return pair.UserPair.OwnPermissions.IsPaused() || pair.UserPair.OtherPermissions.IsPaused();
+        return pair.IsEffectivelyPaused;
     }
 
     public bool IsPaused(PairUniqueIdentifier ident)
@@ -41,6 +40,12 @@ public sealed class PairPauseService
     public void MarkPauseRequested(string uid, bool paused)
     {
         _pending[uid] = new PendingPause(paused, DateTime.UtcNow.Add(_timeout));
+        var pair = _pairManager.GetPairByUID(uid);
+        if (pair is not null)
+        {
+            pair.SetRuntimePaused(pair.IsEffectivelyPausedWithOwnPaused(paused));
+        }
+
         if (_logger.IsEnabled(LogLevel.Trace))
         {
             _logger.LogTrace("Tracked pause request for {Uid}: {Paused}", uid, paused);
