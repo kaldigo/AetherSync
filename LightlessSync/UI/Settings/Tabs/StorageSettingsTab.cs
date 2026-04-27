@@ -613,16 +613,16 @@ public sealed class StorageSettingsTab
         var layout = BeginSettingsCard(title, style);
 
         SetCardContentStart(layout.ContentStartX);
-        ImGui.TextUnformatted("Accept the disclaimer to enable storage clearing:");
-        
+        ImGui.TextUnformatted("Review the disclaimer before clearing local storage:");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        UiSharedService.TextWrapped("- This puts extra strain on file servers.\n- This is not a fix for sync issues.\n- This can make situations of heavy load worse.");
+
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         DrawNestedToggleRow(layout.ContentStartX, "##readClearCache", "I understand the risks", ref _readClearCache, value => {});
 
         if (_readClearCache)
         {
-            AddSettingsCardSectionSpacing(layout.ContentStartX);
-            UiSharedService.TextWrapped("- This puts extra strain on file servers.\n- This is not a fix for sync issues.\n- This can make situations of heavy load worse.");
-            
             AddSettingsCardSectionSpacing(layout.ContentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear local storage") && UiSharedService.CtrlPressed())
             {

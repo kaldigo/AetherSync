@@ -10,6 +10,7 @@ internal static class Bc7fNativeModule
     private static Bc7fNativeBindings? _bindings;
     private static string? _failureReason;
     private static string? _candidatePath;
+    private static nint _libraryHandle;
     private static bool _initialized;
 
     public static void Initialize(string? pluginBaseDirectory)
@@ -48,6 +49,25 @@ internal static class Bc7fNativeModule
             bindings = _bindings;
             failureReason = null;
             return true;
+        }
+    }
+
+    public static void Unload()
+    {
+        lock (StateLock)
+        {
+            _bindings = null;
+            _failureReason = null;
+            _candidatePath = null;
+            _initialized = false;
+
+            if (_libraryHandle == 0)
+            {
+                return;
+            }
+
+            NativeLibrary.Free(_libraryHandle);
+            _libraryHandle = 0;
         }
     }
 
@@ -97,6 +117,7 @@ internal static class Bc7fNativeModule
                 NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeImage2D"));
 
             _ = getVersion();
+            _libraryHandle = libraryHandle;
             bindings = new Bc7fNativeBindings(encodeImage2D);
             failureReason = null;
             return true;

@@ -232,44 +232,52 @@ public class LightlessProfileManager : MediatorSubscriberBase
             var housingFromServer = BuildHousingAddress(profile.Housing);
             var worldFromServer = BuildWorldInfo(profile.World);
             var timeFromServer = BuildTimeInfo(profile.Time);
+            var isNsfw = profile.IsNSFW ?? false;
+            if (isNsfw && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
+            {
+                _lightlessUserProfiles[data] = _nsfwProfileUserData;
+                _lightlessProfiles[data] = _nsfwProfileData;
+                return;
+            }
+
+            var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, _lightlessLogo).ConfigureAwait(false);
+            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, _lightlessBanner).ConfigureAwait(false);
             var profileData = BuildProfileData(
                 data,
                 profile,
                 tags,
+                profileImageBytes,
+                bannerImageBytes,
                 housingFromServer ?? existingHousing,
                 worldFromServer ?? existingWorld,
                 timeFromServer ?? existingTime);
             var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
                 ? _lightlessSupporter
                 : string.Empty;
+            var supporterImageBytes = DecodeImageData(supporterImage);
             ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
                 profile.Colors.BackgroundColorHex,
                 profile.Colors.AccentColorHex);
             LightlessUserProfileData profileUserData = new(
                 IsFlagged: profile.Disabled,
-                IsNSFW: profile.IsNSFW ?? false,
-                Base64ProfilePicture: string.IsNullOrEmpty(profile.ProfilePictureBase64) ? _lightlessLogo : profile.ProfilePictureBase64,
-                Base64SupporterPicture: supporterImage,
-                Base64BannerPicture: string.IsNullOrEmpty(profile.BannerPictureBase64) ? _lightlessBanner : profile.BannerPictureBase64,
+                IsNSFW: isNsfw,
+                Base64ProfilePicture: string.Empty,
+                Base64SupporterPicture: string.Empty,
+                Base64BannerPicture: string.Empty,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noUserDescription : profile.Description,
                 Tags: tags,
                 Colors: colors,
                 HousingAddress: housingFromServer ?? existingHousing,
                 WorldInfo: worldFromServer ?? existingWorld,
-                TimeInfo: timeFromServer ?? existingTime);
+                TimeInfo: timeFromServer ?? existingTime,
+                ProfileImageBytes: profileImageBytes,
+                SupporterImageBytes: supporterImageBytes,
+                BannerImageBytes: bannerImageBytes);
 
-            if (profileUserData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
-            {
-                _lightlessUserProfiles[data] = _nsfwProfileUserData;
-                _lightlessProfiles[data] = _nsfwProfileData;
-            }
-            else
-            {
-                _lightlessUserProfiles[data] = profileUserData;
-                _lightlessProfiles[data] = profileData;
-            }
+            _lightlessUserProfiles[data] = profileUserData;
+            _lightlessProfiles[data] = profileData;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // if fails save DefaultProfileData to dict
             _lightlessUserProfiles[data] = _defaultProfileUserData;
@@ -299,6 +307,15 @@ public class LightlessProfileManager : MediatorSubscriberBase
             _lightlessGroupProfiles[data] = _loadingProfileGroupData;
             var profile = await _apiController.GroupGetProfile(new API.Dto.Group.GroupDto(data)).ConfigureAwait(false);
             var tags = profile.Tags ?? _emptyTagSet;
+            var isNsfw = profile.IsNsfw ?? false;
+            if (isNsfw && !_lightlessConfigService.Current.ProfilesAllowNsfw)
+            {
+                _lightlessGroupProfiles[data] = _nsfwProfileGroupData;
+                return;
+            }
+
+            var profileImageBytes = await GetProfileImageDataAsync(profile.PictureUrl, _lightlessLogo).ConfigureAwait(false);
+            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerUrl, _lightlessBanner).ConfigureAwait(false);
             var housingFromServer = BuildHousingAddress(profile.Housing);
             var worldFromServer = BuildWorldInfo(profile.World);
             var timeFromServer = BuildTimeInfo(profile.Time);
@@ -308,37 +325,53 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 profile.Colors.AccentColorHex);
             LightlessGroupProfileData profileGroupData = new(
                 IsDisabled: profile.IsDisabled ?? false,
-                IsNsfw: profile.IsNsfw ?? false,
-                Base64ProfilePicture: string.IsNullOrEmpty(profile.PictureBase64) ? _lightlessLogo : profile.PictureBase64,
-                Base64BannerPicture: string.IsNullOrEmpty(profile.BannerBase64) ? _lightlessBanner : profile.BannerBase64,
+                IsNsfw: isNsfw,
+                Base64ProfilePicture: string.Empty,
+                Base64BannerPicture: string.Empty,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noGroupDescription : profile.Description,
                 Tags: tags,
                 Colors: colors,
                 HousingAddress: housingFromServer ?? existingHousing,
                 WorldInfo: worldFromServer ?? existingWorld,
-                TimeInfo: timeFromServer ?? existingTime);
+                TimeInfo: timeFromServer ?? existingTime,
+                ProfileImageBytes: profileImageBytes,
+                BannerImageBytes: bannerImageBytes);
 
-            if (profileGroupData.IsNsfw && !_lightlessConfigService.Current.ProfilesAllowNsfw)
-            {
-                _lightlessGroupProfiles[data] = _nsfwProfileGroupData;
-            }
-            else
-            {
-                _lightlessGroupProfiles[data] = profileGroupData;
-            }
+            _lightlessGroupProfiles.AddOrUpdate(data, profileGroupData, (_, _) => profileGroupData);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // if fails save DefaultProfileData to dict
             _lightlessGroupProfiles[data] = _defaultProfileGroupData;
         }
     }
 
-    private LightlessProfileData BuildProfileData(UserData data, UserProfileDto profile, IReadOnlyList<int> tags, ProfileHousingAddress? existingHousingOverride = null, ProfileWorldInfo? existingWorldOverride = null, ProfileTimeInfo? existingTimeOverride = null)
+    private async Task<byte[]> GetProfileImageDataAsync(string? imageUrl, string defaultImage)
+    {
+        if (string.IsNullOrWhiteSpace(imageUrl))
+            return DecodeImageData(defaultImage);
+
+        return await _apiController.GetProfileImageBytesAsync(imageUrl).ConfigureAwait(false);
+    }
+
+    private static byte[] DecodeImageData(string imageBase64) => string.IsNullOrEmpty(imageBase64)
+        ? Array.Empty<byte>()
+        : Convert.FromBase64String(imageBase64);
+
+    private LightlessProfileData BuildProfileData(
+        UserData data,
+        UserProfileDto profile,
+        IReadOnlyList<int> tags,
+        byte[] profileImageBytes,
+        byte[] bannerImageBytes,
+        ProfileHousingAddress? existingHousingOverride = null,
+        ProfileWorldInfo? existingWorldOverride = null,
+        ProfileTimeInfo? existingTimeOverride = null)
     {
         var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
             ? _lightlessSupporter
             : string.Empty;
+        var supporterImageBytes = DecodeImageData(supporterImage);
         var existingHousing = existingHousingOverride;
         var existingWorld = existingWorldOverride;
         var existingTime = existingTimeOverride;
@@ -360,15 +393,18 @@ public class LightlessProfileManager : MediatorSubscriberBase
         var profileData = new LightlessProfileData(
             IsFlagged: profile.Disabled,
             IsNSFW: profile.IsNSFW ?? false,
-            Base64ProfilePicture: string.IsNullOrEmpty(profile.ProfilePictureBase64) ? _lightlessLogo : profile.ProfilePictureBase64,
-            Base64SupporterPicture: supporterImage,
-            Base64BannerPicture: string.IsNullOrEmpty(profile.BannerPictureBase64) ? _lightlessBanner : profile.BannerPictureBase64,
+            Base64ProfilePicture: string.Empty,
+            Base64SupporterPicture: string.Empty,
+            Base64BannerPicture: string.Empty,
             Description: string.IsNullOrEmpty(profile.Description) ? _noDescription : profile.Description,
             Tags: tags,
             Colors: colors,
             HousingAddress: housingFromServer ?? existingHousing,
             WorldInfo: worldFromServer ?? existingWorld,
-            TimeInfo: timeFromServer ?? existingTime);
+            TimeInfo: timeFromServer ?? existingTime,
+            ProfileImageBytes: profileImageBytes,
+            SupporterImageBytes: supporterImageBytes,
+            BannerImageBytes: bannerImageBytes);
 
         if (profileData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
         {
@@ -525,7 +561,17 @@ public class LightlessProfileManager : MediatorSubscriberBase
 
             var userData = profile.User ?? new UserData(hashedCid, Alias: "Lightfinder User");
             var profileTags = profile.Tags ?? _emptyTagSet;
-            var profileData = BuildProfileData(userData, profile, profileTags);
+            var profileBlocked = (profile.IsNSFW ?? false)
+                && !_lightlessConfigService.Current.ProfilesAllowNsfw
+                && !string.Equals(_apiController.UID, userData.UID, StringComparison.Ordinal);
+            var profileData = _nsfwProfileData;
+            if (!profileBlocked)
+            {
+                var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, _lightlessLogo).ConfigureAwait(false);
+                var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, _lightlessBanner).ConfigureAwait(false);
+                profileData = BuildProfileData(userData, profile, profileTags, profileImageBytes, bannerImageBytes);
+            }
+
             _lightlessProfiles[userData] = profileData;
 
             return (userData, profileData);
