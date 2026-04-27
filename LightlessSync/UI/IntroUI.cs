@@ -59,7 +59,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         {
             _configService.Current.UseCompactor = !dalamudUtilService.IsWine;
             // Auto-enable btrfs compression for Linux users
-            if (_btrfsCompressionManager.IsAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
+            if (_btrfsCompressionManager.IsCliAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
             {
                 _btrfsCompressionManager.SetEnabled(true);
             }
@@ -197,13 +197,23 @@ public partial class IntroUi : WindowMediatorSubscriberBase
             }
             if (_btrfsCompressionManager.IsAvailable)
             {
-                bool enableCompression = _btrfsCompressionManager.IsCompressionEnabled;
-                if (ImGui.Checkbox("Enable btrfs Compression", ref enableCompression))
+                if (_btrfsCompressionManager.IsCliAvailable)
                 {
-                    _btrfsCompressionManager.SetEnabled(enableCompression);
+                    bool enableCompression = _btrfsCompressionManager.IsCompressionEnabled;
+                    if (ImGui.Checkbox("Enable btrfs Compression", ref enableCompression))
+                    {
+                        _btrfsCompressionManager.SetEnabled(enableCompression);
+                    }
+                    UiSharedService.ColorTextWrapped("Btrfs compression can save a tremendous amount of space on disk for downloads through Lightless. " +
+                        "For most users, we strongly recommend enabling it. You can change this setting later anytime in the Lightless settings.", UIColors.Get("LightlessYellow"));
                 }
-                UiSharedService.ColorTextWrapped("Btrfs compression can save a tremendous amount of space on disk for downloads through Lightless. " +
-                    "For most users, we strongly recommend enabling it. You can change this setting later anytime in the Lightless settings.", UIColors.Get("LightlessYellow"));
+                else
+                {
+                    UiSharedService.ColorTextWrapped(
+                        "Btrfs filesystem detected, but the btrfs CLI is not available. " +
+                        "See the Storage settings (after installation is finished) for instructions for how to enable compression manually.",
+                        UIColors.Get("LightlessYellow"));
+                }
             }
             else if (!_dalamudUtilService.IsWine)
             {
@@ -256,7 +266,13 @@ public partial class IntroUi : WindowMediatorSubscriberBase
 
                     if (ImGui.Checkbox("Use Legacy Login with Secret Key", ref _useLegacyLogin))
                     {
-                        _serverConfigurationManager.GetServerByIndex(serverIdx).UseOAuth2 = !_useLegacyLogin;
+                        var server = _serverConfigurationManager.GetServerByIndex(serverIdx);
+                        server.UseOAuth2 = !_useLegacyLogin;
+                        server.AuthProvider = _useLegacyLogin
+                            ? AuthProvider.SecretKey
+                            : server.AuthProvider == AuthProvider.SecretKey
+                                ? AuthProvider.Discord
+                                : server.AuthProvider;
                         _serverConfigurationManager.Save();
                     }
                 }

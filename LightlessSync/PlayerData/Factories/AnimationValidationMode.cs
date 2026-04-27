@@ -1,9 +1,9 @@
-﻿namespace LightlessSync.PlayerData.Factories
+namespace LightlessSync.PlayerData.Factories
 {
     public enum AnimationValidationMode
     {
-        Unsafe = 0,
-        Safe = 1,
-        Safest = 2,
+        Off = 0,
+        Validate = 1,
+        Repair = 2,
     }
 }

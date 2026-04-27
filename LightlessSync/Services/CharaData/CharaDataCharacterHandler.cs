@@ -13,9 +13,20 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly IpcManager _ipcManager;
+    private readonly Lock _handledCharaLock = new();
     private readonly HashSet<HandledCharaDataEntry> _handledCharaData = [];
+    private int _cutsceneUpdateRunning;
 
-    public IEnumerable<HandledCharaDataEntry> HandledCharaData => _handledCharaData;
+    public IEnumerable<HandledCharaDataEntry> HandledCharaData
+    {
+        get
+        {
+            lock (_handledCharaLock)
+            {
+                return _handledCharaData.ToList();
+            }
+        }
+    }
 
     public CharaDataCharacterHandler(ILogger<CharaDataCharacterHandler> logger, LightlessMediator mediator,
         GameObjectHandlerFactory gameObjectHandlerFactory, DalamudUtilService dalamudUtilService,
@@ -27,36 +38,67 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
         _ipcManager = ipcManager;
         mediator.Subscribe<GposeEndMessage>(this, (_) =>
         {
-            foreach (var chara in _handledCharaData)
+            foreach (var chara in GetHandledCharaSnapshot())
             {
-                RevertHandledChara(chara);
+                FireAndForgetRevertHandledChara(chara);
             }
         });
 
-        mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, (_) => Task.Run(HandleCutsceneFrameworkUpdate));
+        mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, (_) => ScheduleCutsceneFrameworkUpdate());
     }
 
-    private void HandleCutsceneFrameworkUpdate()
+    private void ScheduleCutsceneFrameworkUpdate()
     {
-        if (!_dalamudUtilService.IsInGpose) return;
-
-        foreach (var entry in _handledCharaData.ToList())
+        if (Interlocked.Exchange(ref _cutsceneUpdateRunning, 1) != 0)
         {
-            var chara = _dalamudUtilService.GetGposeCharacterFromObjectTableByName(entry.Name, onlyGposeCharacters: true);
-            if (chara is null)
+            return;
+        }
+
+        _ = HandleCutsceneFrameworkUpdateAsync();
+    }
+
+    private async Task HandleCutsceneFrameworkUpdateAsync()
+    {
+        try
+        {
+            if (!_dalamudUtilService.IsInGpose)
             {
-                RevertChara(entry.Name, entry.CustomizePlus).GetAwaiter().GetResult();
-                _handledCharaData.Remove(entry);
+                return;
             }
+
+            foreach (var entry in GetHandledCharaSnapshot())
+            {
+                var chara = await _dalamudUtilService
+                    .GetGposeCharacterFromObjectTableByNameAsync(entry.Name, onlyGposeCharacters: true)
+                    .ConfigureAwait(false);
+                if (chara is not null)
+                {
+                    continue;
+                }
+
+                await RevertChara(entry.Name, entry.CustomizePlus).ConfigureAwait(false);
+                lock (_handledCharaLock)
+                {
+                    _handledCharaData.Remove(entry);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to process cutscene character update");
+        }
+        finally
+        {
+            Volatile.Write(ref _cutsceneUpdateRunning, 0);
         }
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        foreach (var chara in _handledCharaData)
+        foreach (var chara in GetHandledCharaSnapshot())
         {
-            RevertHandledChara(chara);
+            FireAndForgetRevertHandledChara(chara);
         }
     }
 
@@ -77,9 +119,17 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
 
     public async Task<bool> RevertHandledChara(string name)
     {
-        var handled = _handledCharaData.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal));
+        HandledCharaDataEntry? handled;
+        lock (_handledCharaLock)
+        {
+            handled = _handledCharaData.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal));
+            if (handled != null)
+            {
+                _handledCharaData.Remove(handled);
+            }
+        }
+
         if (handled == null) return false;
-        _handledCharaData.Remove(handled);
         await _dalamudUtilService.RunOnFrameworkThread(() => RevertChara(handled.Name, handled.CustomizePlus)).ConfigureAwait(false);
         return true;
     }
@@ -87,22 +137,32 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     public Task RevertHandledChara(HandledCharaDataEntry? handled)
     {
         if (handled == null) return Task.CompletedTask;
-        _handledCharaData.Remove(handled);
+        lock (_handledCharaLock)
+        {
+            _handledCharaData.Remove(handled);
+        }
+
         return _dalamudUtilService.RunOnFrameworkThread(() => RevertChara(handled.Name, handled.CustomizePlus));
     }
 
     internal void AddHandledChara(HandledCharaDataEntry handledCharaDataEntry)
     {
-        _handledCharaData.Add(handledCharaDataEntry);
+        lock (_handledCharaLock)
+        {
+            _handledCharaData.Add(handledCharaDataEntry);
+        }
     }
 
     public void UpdateHandledData(Dictionary<string, CharaDataMetaInfoExtendedDto?> newData)
     {
-        foreach (var handledData in _handledCharaData)
+        lock (_handledCharaLock)
         {
-            if (newData.TryGetValue(handledData.MetaInfo.FullId, out var metaInfo) && metaInfo != null)
+            foreach (var handledData in _handledCharaData)
             {
-                handledData.MetaInfo = metaInfo;
+                if (newData.TryGetValue(handledData.MetaInfo.FullId, out var metaInfo) && metaInfo != null)
+                {
+                    handledData.MetaInfo = metaInfo;
+                }
             }
         }
     }
@@ -123,5 +183,30 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
             .ConfigureAwait(false);
         if (handler.Address == nint.Zero) return null;
         return handler;
+    }
+
+    private List<HandledCharaDataEntry> GetHandledCharaSnapshot()
+    {
+        lock (_handledCharaLock)
+        {
+            return _handledCharaData.ToList();
+        }
+    }
+
+    private void FireAndForgetRevertHandledChara(HandledCharaDataEntry? handled)
+    {
+        _ = FireAndForgetRevertHandledCharaAsync(handled);
+    }
+
+    private async Task FireAndForgetRevertHandledCharaAsync(HandledCharaDataEntry? handled)
+    {
+        try
+        {
+            await RevertHandledChara(handled).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to revert handled character during background cleanup");
+        }
     }
 }

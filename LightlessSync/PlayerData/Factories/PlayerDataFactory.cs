@@ -6,6 +6,7 @@ using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.Animation;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -17,14 +18,14 @@ using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Factories;
 
-public class PlayerDataFactory
+internal class PlayerDataFactory
 {
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileCacheManager;
     private readonly IpcManager _ipcManager;
     private readonly ILogger<PlayerDataFactory> _logger;
     private readonly PerformanceCollectorService _performanceCollector;
-    private readonly XivDataAnalyzer _modelAnalyzer;
+    private readonly PapAnimationService _papAnimationService;
     private readonly TransientResourceManager _transientResourceManager;
     private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly IPairAnimationPolicy _animationPolicy;
@@ -41,7 +42,7 @@ public class PlayerDataFactory
     private static readonly TimeSpan _softReturnIfBusyAfter = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan _hardBuildTimeout = TimeSpan.FromSeconds(30);
 
-    public PlayerDataFactory(
+    internal PlayerDataFactory(
         ILogger<PlayerDataFactory> logger,
         DalamudUtilService dalamudUtil,
         IpcManager ipcManager,
@@ -49,10 +50,10 @@ public class PlayerDataFactory
         DrawObjectTrackingService drawObjectTracking,
         FileCacheManager fileReplacementFactory,
         PerformanceCollectorService performanceCollector,
-        XivDataAnalyzer modelAnalyzer,
+        AnimationRuntimeCacheManager animationRuntimeCacheManager,
+        PapAnimationService papAnimationService,
         LightlessMediator lightlessMediator,
-        LightlessConfigService configService,
-        XivDataStorageService xivDataStorageService)
+        LightlessConfigService configService)
     {
         _logger = logger;
         _dalamudUtil = dalamudUtil;
@@ -61,14 +62,13 @@ public class PlayerDataFactory
         _drawObjectTracking = drawObjectTracking;
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
-        _modelAnalyzer = modelAnalyzer;
+        _papAnimationService = papAnimationService;
         _animationPolicy = new PairAnimationPolicy(
             logger,
-            dalamudUtil,
             fileReplacementFactory,
             configService,
-            xivDataStorageService,
-            modelAnalyzer,
+            animationRuntimeCacheManager,
+            papAnimationService,
             lightlessMediator,
             transientResourceManager);
         _logger.LogTrace("Creating {this}", nameof(PlayerDataFactory));
@@ -126,6 +126,68 @@ public class PlayerDataFactory
         }
 
         return null;
+    }
+
+    public async Task<HashSet<FileReplacement>> BuildCurrentFileReplacementsAsync(GameObjectHandler playerRelatedObject, CancellationToken token)
+    {
+        if (!_ipcManager.Penumbra.APIAvailable)
+            throw new InvalidOperationException("Penumbra is not connected");
+
+        if (playerRelatedObject == null || playerRelatedObject.Address == IntPtr.Zero)
+            return new HashSet<FileReplacement>(FileReplacementComparer.Instance);
+
+        var objectKind = playerRelatedObject.ObjectKind;
+        var waitRecordingTask = _transientResourceManager.WaitForRecording(token);
+        var resolvedPaths = await _ipcManager.Penumbra.GetCharacterData(_logger, playerRelatedObject).ConfigureAwait(false);
+        if (resolvedPaths == null)
+        {
+            if (!_ipcManager.Penumbra.APIAvailable)
+                throw new InvalidOperationException("Penumbra returned null data, couldn't capture mod state");
+
+            return new HashSet<FileReplacement>(FileReplacementComparer.Instance);
+        }
+
+        token.ThrowIfCancellationRequested();
+
+        var fileReplacements = BuildStaticReplacements(resolvedPaths);
+        var (resolvedTransientPaths, clearedForPet) = await ResolveTransientReplacementsAsync(
+                objectKind,
+                fileReplacements,
+                waitRecordingTask,
+                token)
+            .ConfigureAwait(false);
+        if (clearedForPet != null)
+            fileReplacements.Clear();
+
+        foreach (var replacement in resolvedTransientPaths.Select(c => new FileReplacement([.. c.Value], c.Key)))
+            fileReplacements.Add(replacement);
+
+        _transientResourceManager.CleanUpSemiTransientResources(objectKind, [.. fileReplacements]);
+
+        fileReplacements = new HashSet<FileReplacement>(
+            fileReplacements
+                .Where(v => v.HasFileReplacement)
+                .OrderBy(v => v.ResolvedPath, StringComparer.Ordinal),
+            FileReplacementComparer.Instance);
+
+        token.ThrowIfCancellationRequested();
+
+        var toCompute = fileReplacements.Where(f => !f.IsFileSwap).ToArray();
+        var resolvedPathArray = new string[toCompute.Length];
+        for (var i = 0; i < toCompute.Length; i++)
+        {
+            resolvedPathArray[i] = toCompute[i].ResolvedPath;
+        }
+
+        var computedPaths = _fileCacheManager.GetFileHashesByPaths(resolvedPathArray);
+        foreach (var file in toCompute)
+        {
+            token.ThrowIfCancellationRequested();
+            file.Hash = computedPaths.TryGetValue(file.ResolvedPath, out var hash) ? hash : string.Empty;
+        }
+
+        fileReplacements.RemoveWhere(f => !f.IsFileSwap && string.IsNullOrEmpty(f.Hash));
+        return fileReplacements;
     }
 
     private static readonly int _drawObjectOffset =
@@ -272,9 +334,7 @@ public class PlayerDataFactory
             throw new InvalidOperationException("Penumbra returned null data; couldn't proceed with character");
         ct.ThrowIfCancellationRequested();
 
-        var staticBuildTask = Task.Run(() => BuildStaticReplacements(resolvedPaths), ct);
-
-        fragment.FileReplacements = await staticBuildTask.ConfigureAwait(false);
+        fragment.FileReplacements = BuildStaticReplacements(resolvedPaths);
 
         if (logDebug)
         {
@@ -288,11 +348,9 @@ public class PlayerDataFactory
             }
         }
 
-        var staticReplacements = new HashSet<FileReplacement>(fragment.FileReplacements, FileReplacementComparer.Instance);
-
         var transientTask = ResolveTransientReplacementsAsync(
             objectKind,
-            staticReplacements,
+            fragment.FileReplacements,
             waitRecordingTask,
             ct);
 
@@ -319,7 +377,7 @@ public class PlayerDataFactory
                 fragment.FileReplacements.Add(replacement);
         }
 
-        _transientResourceManager.CleanUpSemiTransientResources(objectKind, [.. fragment.FileReplacements]);
+        _transientResourceManager.CleanUpSemiTransientResources(objectKind, fragment.FileReplacements.ToList());
 
         fragment.FileReplacements = new HashSet<FileReplacement>(
             fragment.FileReplacements
@@ -355,15 +413,18 @@ public class PlayerDataFactory
         var toCompute = fragment.FileReplacements.Where(f => !f.IsFileSwap).ToArray();
         _logger.LogDebug("Getting Hashes for {amount} Files", toCompute.Length);
 
-        await Task.Run(() =>
+        var resolvedPathArray = new string[toCompute.Length];
+        for (var i = 0; i < toCompute.Length; i++)
         {
-            var computedPaths = _fileCacheManager.GetFileCachesByPaths([.. toCompute.Select(c => c.ResolvedPath)]);
-            foreach (var file in toCompute)
-            {
-                ct.ThrowIfCancellationRequested();
-                file.Hash = computedPaths[file.ResolvedPath]?.Hash ?? string.Empty;
-            }
-        }, ct).ConfigureAwait(false);
+            resolvedPathArray[i] = toCompute[i].ResolvedPath;
+        }
+
+        Dictionary<string, string> computedPaths = _fileCacheManager.GetFileHashesByPaths(resolvedPathArray);
+        foreach (FileReplacement file in toCompute)
+        {
+            ct.ThrowIfCancellationRequested();
+            file.Hash = computedPaths.TryGetValue(file.ResolvedPath, out var hash) ? hash : string.Empty;
+        }
 
         var removed = fragment.FileReplacements.RemoveWhere(f => !f.IsFileSwap && string.IsNullOrEmpty(f.Hash));
         if (removed > 0)
@@ -371,7 +432,7 @@ public class PlayerDataFactory
 
         ct.ThrowIfCancellationRequested();
 
-        Dictionary<string, List<ushort>>? boneIndices = null;
+        IReadOnlyList<SkeletonDefinition>? activeSkeletons = null;
         var hasPapFiles = false;
 
         if (objectKind == ObjectKind.Player)
@@ -381,21 +442,21 @@ public class PlayerDataFactory
 
             if (hasPapFiles)
             {
-                boneIndices = await _dalamudUtil
-                    .RunOnFrameworkThread(() => _modelAnalyzer.GetSkeletonBoneIndices(playerRelatedObject))
+                activeSkeletons = await _dalamudUtil
+                    .RunOnFrameworkThread(() => _papAnimationService.GetActiveSkeletonDefinitions(playerRelatedObject))
                     .ConfigureAwait(false);
             }
 
             try
             {
 #if DEBUG
-                if (hasPapFiles && boneIndices != null)
-                    _modelAnalyzer.DumpLocalSkeletonIndices(playerRelatedObject);
+                if (hasPapFiles && activeSkeletons != null)
+                    _papAnimationService.DumpLocalSkeletonIndices(playerRelatedObject);
 #endif
 
                 if (hasPapFiles)
                 {
-                    await _animationPolicy.VerifyOutgoingPlayerAnimationBonesAsync(boneIndices, (CharacterDataFragmentPlayer)fragment, ct)
+                    await _animationPolicy.VerifyOutgoingPlayerAnimationBonesAsync(activeSkeletons, (CharacterDataFragmentPlayer)fragment, ct)
                         .ConfigureAwait(false);
                 }
             }

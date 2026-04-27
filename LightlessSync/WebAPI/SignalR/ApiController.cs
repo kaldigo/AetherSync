@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using Dalamud.Utility;
 using LightlessSync.API.Data;
@@ -12,27 +13,81 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
+using System.Threading;
+using System.Threading.Channels;
 
 namespace LightlessSync.WebAPI;
 
 #pragma warning disable MA0040
 public sealed partial class ApiController : DisposableMediatorSubscriberBase, ILightlessHubClient
 {
+    private enum InboundRouteKind
+    {
+        Exclusive,
+        PairShard,
+        GroupShard
+    }
+
+    private sealed record InboundDispatchItem(
+        int Generation,
+        long Sequence,
+        InboundRouteKind RouteKind,
+        string? ShardKey,
+        string Description,
+        Action Action);
+
+    private sealed record ShardedInboundWorkItem(
+        int Generation,
+        InboundRouteKind RouteKind,
+        string ShardKey,
+        string Description,
+        Action Action);
+
+    private sealed class InboundShard
+    {
+        public InboundShard()
+        {
+            Channel = System.Threading.Channels.Channel.CreateUnbounded<ShardedInboundWorkItem>(new UnboundedChannelOptions()
+            {
+                SingleReader = true,
+                SingleWriter = false
+            });
+        }
+
+        public Channel<ShardedInboundWorkItem> Channel { get; }
+    }
+
     public const string MainServer = "Follow the light (Official Central Server)";
     public const string MainServiceUri = "wss://sync.lightless-sync.org";
+    private const int PairInboundShardCount = 8;
+    private const int GroupInboundShardCount = 4;
 
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
     private readonly PairManager _pairManager;
     private readonly PairPauseService _pauseService;
-    private readonly PairRequestService _pairRequestService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
     private readonly LightlessConfigService _lightlessConfigService;
+    private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
+    {
+        SingleReader = true,
+        SingleWriter = false
+    });
+    private readonly InboundShard[] _pairInboundShards = [.. Enumerable.Range(0, PairInboundShardCount).Select(static _ => new InboundShard())];
+    private readonly InboundShard[] _groupInboundShards = [.. Enumerable.Range(0, GroupInboundShardCount).Select(static _ => new InboundShard())];
+    private readonly ConcurrentDictionary<string, long> _groupDeleteSequenceByGid = new(StringComparer.Ordinal);
+    private readonly Lock _inboundDispatchLock = new();
+    private readonly ReaderWriterLockSlim _inboundExecutionLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly Lock _pendingShardedInboundWorkLock = new();
+    private readonly SortedDictionary<long, InboundDispatchItem> _pendingDispatchItems = new();
+    private readonly CancellationTokenSource _inboundWorkCts = new();
+    private readonly ManualResetEventSlim _pendingShardedInboundWorkIdle = new(initialState: true);
     private CancellationTokenSource _connectionCancellationTokenSource;
     private ConnectionDto? _connectionDto;
     private bool _doNotNotifyOnNextInfo = false;
@@ -41,20 +96,24 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private string? _lastUsedToken;
     private HubConnection? _lightlessHub;
     private ServerState _serverState;
+    private long _inboundMessageSequence;
+    private long _nextInboundSequenceToDispatch = 1;
+    private int _pendingShardedInboundWorkCount;
+    private int _pendingShardedInboundWorkGeneration;
+    private int _inboundQueueGeneration;
     private CensusUpdateMessage? _lastCensus;
     private IReadOnlyList<ZoneChatChannelInfoDto> _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();
     private IReadOnlyList<GroupChatChannelInfoDto> _groupChatChannels = Array.Empty<GroupChatChannelInfoDto>();
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairManager pairManager, PairPauseService pauseService, PairRequestService pairRequestService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
         TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
         _pairManager = pairManager;
         _pauseService = pauseService;
-        _pairRequestService = pairRequestService;
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
         _lightlessConfigService = lightlessConfigService;
@@ -68,8 +127,19 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<CyclePauseMessage>(this, (msg) => _ = CyclePauseAsync(new PairUniqueIdentifier(msg.UserData.UID)));
         Mediator.Subscribe<CensusUpdateMessage>(this, (msg) => _lastCensus = msg);
         Mediator.Subscribe<PauseMessage>(this, (msg) => _ = PauseAsync(msg.UserData));
+        Mediator.Subscribe<UnpauseMessage>(this, (msg) => _ = UnpauseAsync(msg.UserData));
 
         ServerState = ServerState.Offline;
+        _ = Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token);
+        foreach (var shard in _pairInboundShards)
+        {
+            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
+        }
+
+        foreach (var shard in _groupInboundShards)
+        {
+            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
+        }
 
         if (_dalamudUtil.IsLoggedIn)
         {
@@ -106,6 +176,20 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             Logger.LogDebug("New ServerState: {value}, prev ServerState: {_serverState}", value, _serverState);
             _serverState = value;
         }
+    }
+
+    public Dictionary<string, object?> GetDiagnosticInfo()
+    {
+        return new Dictionary<string, object?>
+        {
+            ["serverState"] = ServerState.ToString(),
+            ["authFailureMessage"] = string.IsNullOrEmpty(AuthFailureMessage) ? null : AuthFailureMessage,
+            ["onlineUsers"] = OnlineUsers,
+            ["isCurrentVersion"] = IsCurrentVersion,
+            ["serverExpectedVersion"] = CurrentClientVersion.ToString(),
+            ["hasModifiedGameFiles"] = _dalamudUtil.HasModifiedGameFiles,
+            ["isLodEnabled"] = _dalamudUtil.IsLodEnabled,
+        };
     }
 
     public SystemInfoDto SystemInfoDto { get; private set; } = new();
@@ -372,8 +456,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     _naggedAboutLod = false;
                 }
 
-                await LoadIninitialPairsAsync().ConfigureAwait(false);
-                await LoadOnlinePairsAsync().ConfigureAwait(false);
+                await LoadBootstrapPairsAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -513,6 +596,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public Task<ConnectionDto> GetConnectionDto() => GetConnectionDtoAsync(true);
 
+    public Task ShutdownAsync(ServerState state = ServerState.Disconnected)
+        => StopConnectionAsync(state);
+
     public async Task<ConnectionDto> GetConnectionDtoAsync(bool publishConnected)
     {
         var dto = await _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto)).ConfigureAwait(false);
@@ -524,8 +610,24 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         base.Dispose(disposing);
 
+        ResetInboundWork();
+        _inboundDispatchChannel.Writer.TryComplete();
+        _inboundWorkCts.CancelDispose();
+        _pendingShardedInboundWorkIdle.Dispose();
+        _inboundExecutionLock.Dispose();
         _healthCheckTokenSource?.Cancel();
-        _ = Task.Run(async () => await StopConnectionAsync(ServerState.Disconnected).ConfigureAwait(false));
+        if (_lightlessHub != null && ServerState is not ServerState.Disconnected and not ServerState.Offline)
+        {
+            try
+            {
+                Task.Run(async () => await ShutdownAsync(ServerState.Disconnected).ConfigureAwait(false))
+                    .Wait(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Ignoring shutdown error during ApiController dispose");
+            }
+        }
         _connectionCancellationTokenSource?.Cancel();
     }
 
@@ -585,8 +687,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         OnUserSendOffline((dto) => _ = Client_UserSendOffline(dto));
         OnUserAddClientPair((dto) => _ = Client_UserAddClientPair(dto));
         OnUserReceiveCharacterData((dto) => _ = Client_UserReceiveCharacterData(dto));
+        OnPairReceiveVisualSingle((dto) => _ = Client_PairReceiveVisualSingle(dto));
+        OnPairReceiveVisualDelta((dto) => _ = Client_PairReceiveVisualDelta(dto));
+        OnPairReceiveModDelta((dto) => _ = Client_PairReceiveModDelta(dto));
         OnUserRemoveClientPair(dto => _ = Client_UserRemoveClientPair(dto));
         OnUserSendOnline(dto => _ = Client_UserSendOnline(dto));
+        OnUserUpdateDecoration(dto => _ = Client_UserUpdateDecoration(dto));
         OnUserUpdateOtherPairPermissions(dto => _ = Client_UserUpdateOtherPairPermissions(dto));
         OnUserUpdateSelfPairPermissions(dto => _ = Client_UserUpdateSelfPairPermissions(dto));
         OnUserReceiveUploadStatus(dto => _ = Client_UserReceiveUploadStatus(dto));
@@ -641,45 +747,53 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
-    private async Task LoadIninitialPairsAsync()
+    private async Task LoadBootstrapPairsAsync()
     {
-        var groups = await GroupsGetAll().ConfigureAwait(false);
-        Logger.LogDebug("Loaded {groupCount} groups", groups.Count);
-        foreach (var entry in groups)
+        _pairManager.BeginBootstrapOnlineBuffering();
+        try
         {
-            _pairManager.AddGroup(entry);
-        }
+            var censusData = BuildOnlinePairsCensusData();
+            var groupsTask = GroupsGetAll();
+            var pairedClientsTask = UserGetPairedClients();
+            var onlinePairsTask = UserGetOnlinePairs(censusData);
 
-        var pairedClients = await UserGetPairedClients().ConfigureAwait(false);
-        Logger.LogDebug("Loaded {pairCount} paired clients", pairedClients.Count);
-        foreach (var userPair in pairedClients)
+            await Task.WhenAll(groupsTask, pairedClientsTask, onlinePairsTask).ConfigureAwait(false);
+
+            var groups = await groupsTask.ConfigureAwait(false);
+            var pairedClients = await pairedClientsTask.ConfigureAwait(false);
+            var onlinePairs = await onlinePairsTask.ConfigureAwait(false);
+
+            Logger.LogDebug(
+                "Loaded bootstrap snapshot: {groupCount} groups, {pairCount} paired clients, {onlinePairCount} online pairs",
+                groups.Count,
+                pairedClients.Count,
+                onlinePairs.Count);
+
+            _pairManager.ApplyBootstrapSnapshot(groups, pairedClients, onlinePairs);
+        }
+        finally
         {
-            _pairManager.AddUserPair(userPair);
+            _pairManager.EndBootstrapOnlineBuffering();
         }
     }
 
-    private async Task LoadOnlinePairsAsync()
+    private CensusDataDto? BuildOnlinePairsCensusData()
     {
-        CensusDataDto? dto = null;
-        if (_serverManager.SendCensusData && _lastCensus != null)
+        if (!_serverManager.SendCensusData || _lastCensus == null)
         {
-            var world = _dalamudUtil.GetWorldId();
-            dto = new((ushort)world, _lastCensus.RaceId, _lastCensus.TribeId, _lastCensus.Gender);
-            Logger.LogDebug("Attaching Census Data: {data}", dto);
+            return null;
         }
 
-        var onlinePairs = await UserGetOnlinePairs(dto).ConfigureAwait(false);
-        Logger.LogDebug("Loaded {onlinePairCount} online pairs", onlinePairs.Count);
-        foreach (var entry in onlinePairs)
-        {
-            _pairManager.MarkPairOnline(entry, sendNotification: false);
-        }
-
+        var world = _dalamudUtil.GetWorldId();
+        var dto = new CensusDataDto((ushort)world, _lastCensus.RaceId, _lastCensus.TribeId, _lastCensus.Gender);
+        Logger.LogDebug("Attaching Census Data: {data}", dto);
+        return dto;
     }
 
     private void LightlessHubOnClosed(Exception? arg)
     {
         _healthCheckTokenSource?.Cancel();
+        ResetInboundWork();
         Mediator.Publish(new DisconnectedMessage());
         ServerState = ServerState.Offline;
         if (arg != null)
@@ -706,8 +820,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             }
             ServerState = ServerState.Connected;
             OnConnected?.Invoke();
-            await LoadIninitialPairsAsync().ConfigureAwait(false);
-            await LoadOnlinePairsAsync().ConfigureAwait(false);
+            await LoadBootstrapPairsAsync().ConfigureAwait(false);
             Mediator.Publish(new ConnectedMessage(_connectionDto));
         }
         catch (Exception ex)
@@ -777,6 +890,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             {
                 await _healthCheckTokenSource.CancelAsync().ConfigureAwait(false);
             }
+            ResetInboundWork();
             Mediator.Publish(new DisconnectedMessage());
             _lightlessHub = null;
             _connectionDto = null;
@@ -786,5 +900,313 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         ServerState = state;
     }
+
+    private long NextInboundMessageSequence()
+        => Interlocked.Increment(ref _inboundMessageSequence);
+
+    private void DispatchPairInboundWork(string userUid, string description, Action action)
+    {
+        DispatchPairInboundWork(userUid, description, _ => action());
+    }
+
+    private void DispatchPairInboundWork(string userUid, string description, Action<long> action)
+    {
+        var sequence = NextInboundMessageSequence();
+        ExecuteSafely(() => QueueInboundDispatchWork(sequence, InboundRouteKind.PairShard, userUid, description, () => action(sequence)));
+    }
+
+    private void DispatchGroupInboundWork(string groupId, string description, Action action)
+    {
+        DispatchGroupInboundWork(groupId, description, _ => action());
+    }
+
+    private void DispatchGroupInboundWork(string groupId, string description, Action<long> action)
+    {
+        var sequence = NextInboundMessageSequence();
+        ExecuteSafely(() => QueueInboundDispatchWork(sequence, InboundRouteKind.GroupShard, groupId, description, () => action(sequence)));
+    }
+
+    private void QueueInboundDispatchWork(long sequence, InboundRouteKind routeKind, string? shardKey, string description, Action action)
+    {
+        if (_inboundWorkCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var generation = Volatile.Read(ref _inboundQueueGeneration);
+        if (!_inboundDispatchChannel.Writer.TryWrite(new InboundDispatchItem(generation, sequence, routeKind, shardKey, description, action)))
+        {
+            Logger.LogWarning("Failed to queue inbound work {description} with sequence {sequence}", description, sequence);
+        }
+    }
+
+    private void QueueShardedInboundWork(ShardedInboundWorkItem workItem)
+    {
+        if (_inboundWorkCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+        {
+            return;
+        }
+
+        var shard = GetInboundShards(workItem.RouteKind)[GetInboundShardIndex(workItem.ShardKey, workItem.RouteKind)];
+        MarkPendingShardedInboundWorkQueued(workItem.Generation);
+        if (!shard.Channel.Writer.TryWrite(workItem))
+        {
+            MarkPendingShardedInboundWorkCompleted(workItem.Generation);
+            Logger.LogWarning("Failed to queue inbound {route} work {description} for {key}", GetInboundRouteName(workItem.RouteKind), workItem.Description, workItem.ShardKey);
+        }
+    }
+
+    private async Task ProcessInboundDispatchAsync(CancellationToken token)
+    {
+        try
+        {
+            while (await _inboundDispatchChannel.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+            {
+                while (_inboundDispatchChannel.Reader.TryRead(out var workItem))
+                {
+                    List<InboundDispatchItem>? readyWorkItems = null;
+                    lock (_inboundDispatchLock)
+                    {
+                        if (workItem.Generation != _inboundQueueGeneration
+                            || workItem.Sequence < _nextInboundSequenceToDispatch)
+                        {
+                            continue;
+                        }
+
+                        _pendingDispatchItems[workItem.Sequence] = workItem;
+                        readyWorkItems = DrainReadyInboundDispatchUnsafe();
+                    }
+
+                    foreach (var readyWorkItem in readyWorkItems)
+                    {
+                        DispatchInboundWork(readyWorkItem, token);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping inbound dispatcher
+        }
+    }
+
+    private async Task ProcessInboundShardAsync(InboundShard shard, CancellationToken token)
+    {
+        try
+        {
+            while (await shard.Channel.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+            {
+                while (shard.Channel.Reader.TryRead(out var workItem))
+                {
+                    try
+                    {
+                        ExecuteShardedInboundWork(workItem);
+                    }
+                    finally
+                    {
+                        MarkPendingShardedInboundWorkCompleted(workItem.Generation);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping pair inbound shard
+        }
+    }
+
+    private void DispatchInboundWork(InboundDispatchItem workItem, CancellationToken token)
+    {
+        if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+        {
+            return;
+        }
+
+        if (workItem.RouteKind == InboundRouteKind.Exclusive)
+        {
+            WaitForPendingShardedInboundWork(token);
+            ExecuteExclusiveInboundWork(workItem);
+            return;
+        }
+
+        QueueShardedInboundWork(new ShardedInboundWorkItem(workItem.Generation, workItem.RouteKind, workItem.ShardKey!, workItem.Description, workItem.Action));
+    }
+
+    private void ExecuteExclusiveInboundWork(InboundDispatchItem workItem)
+    {
+        if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+        {
+            return;
+        }
+
+        _inboundExecutionLock.EnterReadLock();
+        try
+        {
+            if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+            {
+                return;
+            }
+
+            workItem.Action();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCritical(ex,
+                "Error processing inbound exclusive work {description} with sequence {sequence}",
+                workItem.Description,
+                workItem.Sequence);
+        }
+        finally
+        {
+            _inboundExecutionLock.ExitReadLock();
+        }
+    }
+
+    private void ExecuteShardedInboundWork(ShardedInboundWorkItem workItem)
+    {
+        if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+        {
+            return;
+        }
+
+        _inboundExecutionLock.EnterReadLock();
+        try
+        {
+            if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
+            {
+                return;
+            }
+
+            workItem.Action();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCritical(ex,
+                "Error processing inbound {route} work {description} for {key}",
+                GetInboundRouteName(workItem.RouteKind),
+                workItem.Description,
+                workItem.ShardKey);
+        }
+        finally
+        {
+            _inboundExecutionLock.ExitReadLock();
+        }
+    }
+
+    private List<InboundDispatchItem> DrainReadyInboundDispatchUnsafe()
+    {
+        List<InboundDispatchItem> readyWorkItems = [];
+        while (_pendingDispatchItems.Remove(_nextInboundSequenceToDispatch, out var workItem))
+        {
+            readyWorkItems.Add(workItem);
+            _nextInboundSequenceToDispatch++;
+        }
+
+        return readyWorkItems;
+    }
+
+    private void ResetInboundWork()
+    {
+        _inboundExecutionLock.EnterWriteLock();
+        try
+        {
+            var generation = Interlocked.Increment(ref _inboundQueueGeneration);
+            _groupDeleteSequenceByGid.Clear();
+
+            lock (_inboundDispatchLock)
+            {
+                _pendingDispatchItems.Clear();
+                _nextInboundSequenceToDispatch = Interlocked.Read(ref _inboundMessageSequence) + 1;
+            }
+
+            lock (_pendingShardedInboundWorkLock)
+            {
+                _pendingShardedInboundWorkGeneration = generation;
+                _pendingShardedInboundWorkCount = 0;
+                _pendingShardedInboundWorkIdle.Set();
+            }
+        }
+        finally
+        {
+            _inboundExecutionLock.ExitWriteLock();
+        }
+    }
+
+    private void WaitForPendingShardedInboundWork(CancellationToken token)
+    {
+        _pendingShardedInboundWorkIdle.Wait(token);
+    }
+
+    private void RecordGroupDeleteBarrier(string groupId, long sequence)
+    {
+        _groupDeleteSequenceByGid.AddOrUpdate(
+            groupId,
+            sequence,
+            (_, currentSequence) => Math.Max(currentSequence, sequence));
+    }
+
+    private bool ShouldSkipStaleGroupMembershipWork(string groupId, long sequence)
+        => _groupDeleteSequenceByGid.TryGetValue(groupId, out var deleteSequence)
+            && deleteSequence > sequence;
+
+    private void MarkPendingShardedInboundWorkQueued(int generation)
+    {
+        lock (_pendingShardedInboundWorkLock)
+        {
+            if (generation != _pendingShardedInboundWorkGeneration)
+            {
+                return;
+            }
+
+            if (++_pendingShardedInboundWorkCount == 1)
+            {
+                _pendingShardedInboundWorkIdle.Reset();
+            }
+        }
+    }
+
+    private void MarkPendingShardedInboundWorkCompleted(int generation)
+    {
+        lock (_pendingShardedInboundWorkLock)
+        {
+            if (generation != _pendingShardedInboundWorkGeneration || _pendingShardedInboundWorkCount == 0)
+            {
+                return;
+            }
+
+            if (--_pendingShardedInboundWorkCount == 0)
+            {
+                _pendingShardedInboundWorkIdle.Set();
+            }
+        }
+    }
+
+    private InboundShard[] GetInboundShards(InboundRouteKind routeKind)
+        => routeKind switch
+        {
+            InboundRouteKind.PairShard => _pairInboundShards,
+            InboundRouteKind.GroupShard => _groupInboundShards,
+            _ => throw new InvalidOperationException($"Route {routeKind} is not sharded")
+        };
+
+    private int GetInboundShardIndex(string shardKey, InboundRouteKind routeKind)
+    {
+        var hashCode = StringComparer.Ordinal.GetHashCode(shardKey);
+        var shardCount = routeKind == InboundRouteKind.PairShard ? _pairInboundShards.Length : _groupInboundShards.Length;
+        return (hashCode & int.MaxValue) % shardCount;
+    }
+
+    private static string GetInboundRouteName(InboundRouteKind routeKind)
+        => routeKind switch
+        {
+            InboundRouteKind.PairShard => "pair",
+            InboundRouteKind.GroupShard => "group",
+            _ => "exclusive"
+        };
 }
 #pragma warning restore MA0040

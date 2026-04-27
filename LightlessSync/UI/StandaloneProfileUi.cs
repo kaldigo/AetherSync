@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
@@ -29,7 +30,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private readonly ProfileTagService _profileTagService;
     private readonly ApiController _apiController;
     private readonly UiSharedService _uiSharedService;
-    private readonly UserData? _userData;
+    private UserData? _userData;
     private readonly GroupData? _groupData;
     private readonly bool _isGroupProfile;
     private readonly bool _isLightfinderContext;
@@ -106,17 +107,27 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         Flags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoResize;
 
-        var fixedSize = new Vector2(840f, 525f) * ImGuiHelpers.GlobalScale;
-        Size = fixedSize;
+        var baseSize = new Vector2(840f, 525f);
+        Size = baseSize;
         SizeCondition = ImGuiCond.Always;
         WindowBuilder.For(this)
             .SetSizeConstraints(
-                fixedSize,
-                new Vector2(fixedSize.X, fixedSize.Y * MaxHeightMultiplier))
+                baseSize,
+                new Vector2(baseSize.X, baseSize.Y * MaxHeightMultiplier))
             .Apply();
 
         IsOpen = true;
         _apiController = apiController;
+
+        Mediator.Subscribe<UserDecorationUpdatedMessage>(this, message =>
+        {
+            if (_isGroupProfile || _userData == null || !string.Equals(_userData.UID, message.UserData.UID, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _userData = message.UserData;
+        });
     }
 
     public Pair? Pair { get; }
@@ -415,7 +426,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             ? Math.Clamp(_lastComputedWindowHeight, minHeight, maxAllowedHeight)
             : minHeight;
         var desiredSize = new Vector2(baseWidth, targetHeight);
-        Size = desiredSize;
+        Size = desiredSize / scale;
 
         if (linked)
         {
@@ -508,6 +519,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var style = ImGui.GetStyle();
         var windowPos = ImGui.GetWindowPos();
         var windowSize = ImGui.GetWindowSize();
+        var bannerTexture = context.BannerTexture;
         var bannerHeight = 260f * scale;
         var portraitSize = new Vector2(180f, 180f) * scale;
         var portraitBorder = 1.5f * scale;
@@ -516,7 +528,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var portraitOverlap = portraitSize.Y * 0.35f;
         var portraitOffsetX = 35f * scale;
         var infoOffsetX = portraitOffsetX + portraitFrameSize.X + style.ItemSpacing.X * 2f;
-        var bannerTexture = context.BannerTexture;
 
         if (context.BackgroundColor.HasValue)
             DrawProfileBackground(drawList, windowPos, windowSize, style, context.BackgroundColor.Value);
@@ -1041,25 +1052,27 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         if (!allowScroll)
             childFlags |= ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        if (ImGui.BeginChild(childId, childSize, false, childFlags))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 0f))
+        using (var child = ImRaii.Child(childId, childSize, false, childFlags))
         {
-            using (_uiSharedService.GameFont.Push())
+            if (child)
             {
-                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
-                if (string.IsNullOrWhiteSpace(description))
+                using (_uiSharedService.GameFont.Push())
                 {
-                    ImGui.TextUnformatted(placeholderText);
+                    using (ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X))
+                    {
+                        if (string.IsNullOrWhiteSpace(description))
+                        {
+                            ImGui.TextUnformatted(placeholderText);
+                        }
+                        else if (!SeStringUtils.TryRenderSeStringMarkupAtCursor(description))
+                        {
+                            ImGui.TextUnformatted(description);
+                        }
+                    }
                 }
-                else if (!SeStringUtils.TryRenderSeStringMarkupAtCursor(description))
-                {
-                    ImGui.TextUnformatted(description);
-                }
-                ImGui.PopTextWrapPos();
             }
         }
-        ImGui.EndChild();
-        ImGui.PopStyleVar();
     }
 
     private void RenderProfileTags(IReadOnlyList<ProfileTagDefinition> tags, float scale, Vector4 tagBackgroundColor, Vector4 tagBorderColor)
@@ -1525,12 +1538,22 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return (background, accent);
     }
 
-    private static Vector4 BlendTint(Vector4 baseColor, Vector4 accentColor, float t)
+    internal static Vector4 BlendTint(Vector4 baseColor, Vector4 accentColor, float t)
     {
         var accentTint = new Vector4(accentColor.X, accentColor.Y, accentColor.Z, baseColor.W);
         var blended = Vector4.Lerp(baseColor, accentTint, t);
         blended.W = baseColor.W;
         return blended;
+    }
+
+    internal static float BoostBlend(Vector4 accentColor, float baseT)
+    {
+        var brightness = MathF.Max(accentColor.X, MathF.Max(accentColor.Y, accentColor.Z));
+        if (brightness <= 0.5f)
+            return baseT;
+
+        var weight = Math.Clamp((brightness - 0.5f) / 0.5f, 0f, 1f);
+        return MathF.Min(1f, baseT + (1f - baseT) * weight * weight);
     }
 
     private static Vector4 AdjustBrightness(Vector4 color, float factor)
@@ -1568,24 +1591,14 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         }
 
         var accent = accentColor.Value;
-        float BoostBlend(float baseT)
-        {
-            var brightness = MathF.Max(accent.X, MathF.Max(accent.Y, accent.Z));
-            if (brightness <= 0.5f)
-                return baseT;
 
-            var weight = Math.Clamp((brightness - 0.5f) / 0.5f, 0f, 1f);
-            var boosted = baseT + (1f - baseT) * weight * weight;
-            return MathF.Min(1f, boosted);
-        }
-
-        var tagBackground = BlendTint(tagBackgroundFallback, accent, BoostBlend(0.35f));
-        var tagBorder = BlendTint(tagBorderFallback, accent, BoostBlend(0.6f));
-        var presenceBackground = BlendTint(presenceBase, accent, BoostBlend(0.35f));
-        var presenceBorderTint = BlendTint(presenceBorder, accent, BoostBlend(0.55f));
-        var presenceAlertBackground = BlendTint(presenceAlert, accent, BoostBlend(0.25f));
-        var presenceAlertBorderTint = BlendTint(presenceAlertBorder, accent, BoostBlend(0.5f));
-        var separatorTint = BlendTint(separatorFallback, accent, BoostBlend(0.55f));
+        var tagBackground = BlendTint(tagBackgroundFallback, accent, BoostBlend(accent, 0.35f));
+        var tagBorder = BlendTint(tagBorderFallback, accent, BoostBlend(accent, 0.6f));
+        var presenceBackground = BlendTint(presenceBase, accent, BoostBlend(accent, 0.35f));
+        var presenceBorderTint = BlendTint(presenceBorder, accent, BoostBlend(accent, 0.55f));
+        var presenceAlertBackground = BlendTint(presenceAlert, accent, BoostBlend(accent, 0.25f));
+        var presenceAlertBorderTint = BlendTint(presenceAlertBorder, accent, BoostBlend(accent, 0.5f));
+        var separatorTint = BlendTint(separatorFallback, accent, BoostBlend(accent, 0.55f));
 
         return new ProfileAccentPalette(
             tagBackground,
@@ -1601,7 +1614,38 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     {
         if (bannerTexture != null)
         {
-            drawList.AddImage(bannerTexture.Handle, bannerMin, bannerMax);
+            // Banners can be any aspect ratio with width<=840 and height<=260
+            var areaW = bannerMax.X - bannerMin.X;
+            var areaH = bannerMax.Y - bannerMin.Y;
+            var texW = (float)bannerTexture.Width;
+            var texH = (float)bannerTexture.Height;
+
+            var fitScale = areaW / texW;
+            var renderedH = texH * fitScale;
+
+            if (renderedH >= areaH)
+            {
+                // Image is taller than area: crop top/bottom
+                var visibleH = areaH / fitScale;
+                var uvYMin = (texH - visibleH) * 0.5f / texH;
+                var uvYMax = (texH + visibleH) * 0.5f / texH;
+                drawList.AddImage(bannerTexture.Handle, bannerMin, bannerMax,
+                    new Vector2(0f, uvYMin), new Vector2(1f, uvYMax));
+            }
+            else
+            {
+                // Image is shorter than area: center vertically, fill background behind
+                if (backgroundColor.HasValue)
+                {
+                    var bg = backgroundColor.Value;
+                    drawList.AddRectFilled(bannerMin, bannerMax, ImGui.GetColorU32(bg));
+                }
+
+                var yOffset = (areaH - renderedH) * 0.5f;
+                var imgMin = new Vector2(bannerMin.X, bannerMin.Y + yOffset);
+                var imgMax = new Vector2(bannerMax.X, bannerMin.Y + yOffset + renderedH);
+                drawList.AddImage(bannerTexture.Handle, imgMin, imgMax);
+            }
             return;
         }
 

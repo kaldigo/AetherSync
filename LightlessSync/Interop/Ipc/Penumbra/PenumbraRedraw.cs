@@ -1,3 +1,4 @@
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
@@ -72,6 +73,26 @@ public sealed class PenumbraRedraw : PenumbraBase
                 redrawSemaphore.Release();
             }
         }
+    }
+
+    public async Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    {
+        if (!IsAvailable || DalamudUtil.IsZoning)
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await DalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (handler.GetGameObject() is not ICharacter chara)
+            {
+                return;
+            }
+
+            logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedrawDirect", applicationId);
+            _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
+        }).ConfigureAwait(false);
     }
 
     private void HandlePenumbraRedrawEvent(IntPtr objectAddress, int objectTableIndex)

@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
@@ -22,6 +22,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
@@ -69,6 +70,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private Task<string?>? _discordOAuthGetCode;
     private CancellationTokenSource _discordOAuthGetCts = new();
     private Task<Dictionary<string, string>>? _discordOAuthUIDs;
+    private Task<Uri?>? _xivAuthOAuthCheck;
+    private Task<string?>? _xivAuthOAuthGetCode;
+    private CancellationTokenSource _xivAuthOAuthGetCts = new();
     private bool _glamourerExists = false;
     private bool _heelsExists = false;
     private bool _honorificExists = false;
@@ -174,47 +178,68 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         if (wrapEms > 0)
             ImGui.PushTextWrapPos(ImGui.GetFontSize() * wrapEms);
 
-        if (!string.IsNullOrEmpty(TooltipSeparator) &&
-            text.Contains(TooltipSeparator, StringComparison.Ordinal))
+        var sections = SplitTooltipSections(text);
+        for (var i = 0; i < sections.Length; i++)
         {
-            var parts = text.Split([TooltipSeparator], StringSplitOptions.RemoveEmptyEntries);
-
-            for (int i = 0; i < parts.Length; i++)
+            var section = sections[i];
+            if (string.IsNullOrEmpty(section))
             {
-                var part = parts[i]?.Trim();
-                if (!string.IsNullOrEmpty(part))
-                    ImGui.TextUnformatted(part);
-
-                if (i < parts.Length - 1)
-                {
-                    if (useColoredSeparator)
-                        ColoredSeparator(separatorColor ?? UIColors.Get("LightlessPurple"), 2f);
-                    else
-                        ImGui.Separator();
-                }
+                continue;
             }
-        }
-        else
-        {
-            ImGui.TextUnformatted(text);
+
+            ImGui.TextUnformatted(section);
+
+            if (i < sections.Length - 1)
+            {
+                if (useColoredSeparator)
+                    ColoredSeparator(separatorColor ?? UIColors.Get("LightlessPurple"), 2f);
+                else
+                    ImGui.Separator();
+            }
         }
 
         if (wrapEms > 0)
             ImGui.PopTextWrapPos();
     }
 
-    private static void DrawLightlessTooltipCore(Action body)
+    private static string[] SplitTooltipSections(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return [];
+        }
+
+        if (!string.IsNullOrEmpty(TooltipSeparator) &&
+            text.Contains(TooltipSeparator, StringComparison.Ordinal))
+        {
+            return text.Split([TooltipSeparator], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
+
+        return [text.Trim()];
+    }
+
+    private static void DrawLightlessTooltipCore(
+        Action body,
+        Vector4? accentOverride = null,
+        Vector2? windowPaddingOverride = null,
+        Vector2? itemSpacingOverride = null)
     {
         float scale = ImGuiHelpers.GlobalScale;
-        var accent = UIColors.Get("LightlessPurple");
+        var accent = accentOverride ?? UIColors.Get("LightlessPurple");
+        var windowPadding = windowPaddingOverride ?? new Vector2(12f, 10f);
+        var itemSpacing = itemSpacingOverride ?? new Vector2(8f, 6f);
 
         using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
-        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale);
-        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
+        using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, windowPadding * scale);
+        using var _spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, itemSpacing * scale);
         using var _border = ImRaii.PushStyle(ImGuiStyleVar.WindowBorderSize, 1f * scale);
         using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
 
-        ImGui.BeginTooltip();
+        using var tooltip = ImRaii.Tooltip();
+        if (!tooltip)
+        {
+            return;
+        }
 
         var dl = ImGui.GetWindowDrawList();
         var pos = ImGui.GetWindowPos();
@@ -222,12 +247,17 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         dl.AddRectFilled(pos, new Vector2(pos.X + sz.X, pos.Y + 2f * scale), ImGui.GetColorU32(accent));
 
         body();
-
-        ImGui.EndTooltip();
     }
 
     public static void DrawLightlessTooltip(Action Body)
         => DrawLightlessTooltipCore(Body);
+
+    public static void DrawLightlessTooltip(
+        Action body,
+        Vector4 accent,
+        Vector2? windowPaddingOverride = null,
+        Vector2? itemSpacingOverride = null)
+        => DrawLightlessTooltipCore(body, accent, windowPaddingOverride, itemSpacingOverride);
 
     public static void AttachToolTip(string text)
     {
@@ -711,13 +741,35 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         Vector4? underlineColor = null,
         float underlineThickness = 2f)
     {
-        using var font = UidFont.Push();
+        var resolvedTextColor = textColor ?? ImGuiColors.DalamudWhite;
+        var resolvedLineColor = underlineColor ?? resolvedTextColor;
+
+        if (SettingsPageChromeScope.IsEnabled)
+        {
+            SettingsPageChromeScope.RegisterAccent(resolvedTextColor);
+            PageLineDivider.Draw(
+                text,
+                resolvedTextColor,
+                resolvedLineColor with { W = MathF.Max(0.32f, resolvedLineColor.W * 0.78f) },
+                PageLineDividerAlignment.Start,
+                new PageLineDividerStyle
+                {
+                    TopPadding = 2f,
+                    BottomPadding = 4f,
+                    TextGap = 10f,
+                    LeadingLineWidth = 54f,
+                    LineThickness = underlineThickness,
+                });
+            return;
+        }
+
+        using var bigTextFont = UidFont.Push();
 
         var drawList = ImGui.GetWindowDrawList();
         var textSize = ImGui.CalcTextSize(text);
         var pos = ImGui.GetCursorScreenPos();
-        var text_color = textColor ?? ImGuiColors.DalamudWhite;
-        var line_color = underlineColor ?? text_color;
+        var text_color = resolvedTextColor;
+        var line_color = resolvedLineColor;
 
         ImGui.PushStyleColor(ImGuiCol.Text, text_color);
         ImGui.TextUnformatted(text);
@@ -799,6 +851,364 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.GetWindowDrawList().AddRect(min, max, col, rounding, ImDrawFlags.None, borderThickness);
 
         return changed;
+    }
+
+    public static bool ToggleSwitch(string label, ref bool value, Vector4? accentColor = null)
+    {
+        var accent = accentColor ?? UIColors.Get("LightlessPurple");
+        return SegmentedToggle.Draw(label, ref value, accent);
+    }
+
+    public static bool SliderInt(string label, ref int value, int min, int max, string format = "%d", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
+    {
+        if (!SettingsSliderScope.IsEnabled)
+        {
+            return ImGui.SliderInt(label, ref value, min, max, format, flags);
+        }
+
+        using var styledSlider = BeginStyledSlider();
+        return ImGui.SliderInt(label, ref value, min, max, format, flags);
+    }
+
+    public static bool SliderFloat(string label, ref float value, float min, float max, string format = "%.3f", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
+    {
+        if (!SettingsSliderScope.IsEnabled)
+        {
+            return ImGui.SliderFloat(label, ref value, min, max, format, flags);
+        }
+
+        using var styledSlider = BeginStyledSlider();
+        return ImGui.SliderFloat(label, ref value, min, max, format, flags);
+    }
+
+    public static ComboScope BeginCombo(string label, string previewValue, ImGuiComboFlags flags = ImGuiComboFlags.None)
+    {
+        var style = BeginStyledCombo();
+        var isOpen = ImGui.BeginCombo(label, previewValue, flags);
+        return new ComboScope(style, isOpen);
+    }
+
+    public static bool Combo(string label, ref int currentItem, string[] items, int itemsCount, int popupMaxHeightInItems = -1)
+    {
+        if (itemsCount <= 0 || items.Length == 0)
+        {
+            return false;
+        }
+
+        var clampedCount = Math.Min(itemsCount, items.Length);
+        currentItem = Math.Clamp(currentItem, 0, clampedCount - 1);
+
+        if (popupMaxHeightInItems > 0)
+        {
+            var rowHeight = ImGui.GetTextLineHeightWithSpacing();
+            var popupHeight = (rowHeight * popupMaxHeightInItems) + (ImGui.GetStyle().WindowPadding.Y * 2f);
+            ImGui.SetNextWindowSizeConstraints(new Vector2(0f, 0f), new Vector2(float.MaxValue, popupHeight));
+        }
+
+        var changed = false;
+        using var combo = BeginCombo(label, items[currentItem]);
+        if (!combo)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < clampedCount; i++)
+        {
+            var isSelected = i == currentItem;
+            if (ImGui.Selectable(items[i], isSelected))
+            {
+                currentItem = i;
+                changed = true;
+            }
+
+            if (isSelected)
+            {
+                ImGui.SetItemDefaultFocus();
+            }
+        }
+
+        return changed;
+    }
+
+    private static IDisposable BeginStyledSlider()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var accent = SettingsPageChromeScope.ResolveAccent(UIColors.Get("LightlessPurpleActive"));
+        var accentActive = UIColors.Get("LightlessPurpleActive");
+        var frameBase = Vector4.Lerp(new Vector4(0.09f, 0.09f, 0.12f, 0.98f), UIColors.Get("HeaderGradientTop"), 0.35f);
+        var frameHovered = Vector4.Lerp(frameBase, accent, 0.10f);
+        frameHovered.W = frameBase.W;
+        var frameActive = Vector4.Lerp(frameBase, accentActive, 0.16f);
+        frameActive.W = frameBase.W;
+        var border = accent with { W = 0.34f };
+
+        return new SliderStyleScope(
+            ImRaii.PushColor(ImGuiCol.FrameBg, frameBase),
+            ImRaii.PushColor(ImGuiCol.FrameBgHovered, frameHovered),
+            ImRaii.PushColor(ImGuiCol.FrameBgActive, frameActive),
+            ImRaii.PushColor(ImGuiCol.SliderGrab, UIColors.Get("LightlessPurpleDefault") with { W = 0.96f }),
+            ImRaii.PushColor(ImGuiCol.SliderGrabActive, accentActive with { W = 1.0f }),
+            ImRaii.PushColor(ImGuiCol.Border, border),
+            ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f * scale),
+            ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(8f * scale, 5f * scale)),
+            ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, MathF.Max(ImGui.GetStyle().FrameRounding, 6f * scale)),
+            ImRaii.PushStyle(ImGuiStyleVar.GrabRounding, 999f),
+            ImRaii.PushStyle(ImGuiStyleVar.GrabMinSize, 18f * scale));
+    }
+
+    private static IDisposable BeginStyledCombo()
+    {
+        if (!SettingsComboScope.IsEnabled)
+        {
+            return NoopScope.Instance;
+        }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var accent = SettingsPageChromeScope.ResolveAccent(UIColors.Get("LightlessPurpleActive"));
+        var accentStrong = UIColors.Get("LightlessPurpleActive");
+        var accentSoft = accent with { W = 0.18f };
+        var frameBase = Vector4.Lerp(new Vector4(0.08f, 0.08f, 0.10f, 0.99f), UIColors.Get("HeaderGradientTop"), 0.30f);
+        var frameHovered = Vector4.Lerp(frameBase, accent, 0.12f);
+        frameHovered.W = frameBase.W;
+        var frameActive = Vector4.Lerp(frameBase, accentStrong, 0.18f);
+        frameActive.W = frameBase.W;
+        var arrowBase = Vector4.Lerp(frameBase, accent, 0.62f);
+        arrowBase.W = 0.96f;
+        var arrowHovered = Vector4.Lerp(arrowBase, accentStrong, 0.28f);
+        var arrowActive = Vector4.Lerp(arrowBase, accentStrong, 0.42f);
+        var popupBg = Vector4.Lerp(new Vector4(0.05f, 0.05f, 0.07f, 0.995f), UIColors.Get("HeaderGradientTop"), 0.22f);
+        var header = Vector4.Lerp(frameBase, accent, 0.16f);
+        header.W = 0.92f;
+        var headerHovered = Vector4.Lerp(frameBase, accentStrong, 0.24f);
+        headerHovered.W = 0.96f;
+        var headerActive = Vector4.Lerp(frameBase, accentStrong, 0.31f);
+        headerActive.W = 0.98f;
+        var border = accent with { W = 0.42f };
+        var separator = accent with { W = 0.22f };
+
+        return new ComboStyleScope(
+            ImRaii.PushColor(ImGuiCol.FrameBg, frameBase),
+            ImRaii.PushColor(ImGuiCol.FrameBgHovered, frameHovered),
+            ImRaii.PushColor(ImGuiCol.FrameBgActive, frameActive),
+            ImRaii.PushColor(ImGuiCol.Button, arrowBase),
+            ImRaii.PushColor(ImGuiCol.ButtonHovered, arrowHovered),
+            ImRaii.PushColor(ImGuiCol.ButtonActive, arrowActive),
+            ImRaii.PushColor(ImGuiCol.PopupBg, popupBg),
+            ImRaii.PushColor(ImGuiCol.Border, border),
+            ImRaii.PushColor(ImGuiCol.Header, header),
+            ImRaii.PushColor(ImGuiCol.HeaderHovered, headerHovered),
+            ImRaii.PushColor(ImGuiCol.HeaderActive, headerActive),
+            ImRaii.PushColor(ImGuiCol.Separator, separator),
+            ImRaii.PushColor(ImGuiCol.TextSelectedBg, accentSoft),
+            ImRaii.PushColor(ImGuiCol.ScrollbarBg, popupBg with { W = 0.72f }),
+            ImRaii.PushColor(ImGuiCol.ScrollbarGrab, accent with { W = 0.48f }),
+            ImRaii.PushColor(ImGuiCol.ScrollbarGrabHovered, accentStrong with { W = 0.62f }),
+            ImRaii.PushColor(ImGuiCol.ScrollbarGrabActive, accentStrong with { W = 0.78f }),
+            ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f * scale),
+            ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(9f * scale, 5f * scale)),
+            ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, MathF.Max(ImGui.GetStyle().FrameRounding, 6f * scale)),
+            ImRaii.PushStyle(ImGuiStyleVar.PopupRounding, 6f * scale),
+            ImRaii.PushStyle(ImGuiStyleVar.PopupBorderSize, 1f * scale),
+            ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(6f * scale, 6f * scale)),
+            ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(6f * scale, 4f * scale)));
+    }
+
+    private readonly struct SliderStyleScope : IDisposable
+    {
+        private readonly IDisposable _frameBg;
+        private readonly IDisposable _frameBgHovered;
+        private readonly IDisposable _frameBgActive;
+        private readonly IDisposable _sliderGrab;
+        private readonly IDisposable _sliderGrabActive;
+        private readonly IDisposable _borderColor;
+        private readonly IDisposable _frameBorder;
+        private readonly IDisposable _framePadding;
+        private readonly IDisposable _frameRounding;
+        private readonly IDisposable _grabRounding;
+        private readonly IDisposable _grabMinSize;
+
+        public SliderStyleScope(
+            IDisposable frameBg,
+            IDisposable frameBgHovered,
+            IDisposable frameBgActive,
+            IDisposable sliderGrab,
+            IDisposable sliderGrabActive,
+            IDisposable borderColor,
+            IDisposable frameBorder,
+            IDisposable framePadding,
+            IDisposable frameRounding,
+            IDisposable grabRounding,
+            IDisposable grabMinSize)
+        {
+            _frameBg = frameBg;
+            _frameBgHovered = frameBgHovered;
+            _frameBgActive = frameBgActive;
+            _sliderGrab = sliderGrab;
+            _sliderGrabActive = sliderGrabActive;
+            _borderColor = borderColor;
+            _frameBorder = frameBorder;
+            _framePadding = framePadding;
+            _frameRounding = frameRounding;
+            _grabRounding = grabRounding;
+            _grabMinSize = grabMinSize;
+        }
+
+        public void Dispose()
+        {
+            _grabMinSize.Dispose();
+            _grabRounding.Dispose();
+            _frameRounding.Dispose();
+            _framePadding.Dispose();
+            _frameBorder.Dispose();
+            _borderColor.Dispose();
+            _sliderGrabActive.Dispose();
+            _sliderGrab.Dispose();
+            _frameBgActive.Dispose();
+            _frameBgHovered.Dispose();
+            _frameBg.Dispose();
+        }
+    }
+
+    public readonly struct ComboScope : IDisposable
+    {
+        private readonly IDisposable _style;
+
+        public bool IsOpen { get; }
+
+        public ComboScope(IDisposable style, bool isOpen)
+        {
+            _style = style;
+            IsOpen = isOpen;
+        }
+
+        public static implicit operator bool(ComboScope scope)
+            => scope.IsOpen;
+
+        public void Dispose()
+        {
+            if (IsOpen)
+            {
+                ImGui.EndCombo();
+            }
+
+            _style.Dispose();
+        }
+    }
+
+    private readonly struct ComboStyleScope : IDisposable
+    {
+        private readonly IDisposable _frameBg;
+        private readonly IDisposable _frameBgHovered;
+        private readonly IDisposable _frameBgActive;
+        private readonly IDisposable _button;
+        private readonly IDisposable _buttonHovered;
+        private readonly IDisposable _buttonActive;
+        private readonly IDisposable _popupBg;
+        private readonly IDisposable _border;
+        private readonly IDisposable _header;
+        private readonly IDisposable _headerHovered;
+        private readonly IDisposable _headerActive;
+        private readonly IDisposable _separator;
+        private readonly IDisposable _textSelectedBg;
+        private readonly IDisposable _scrollbarBg;
+        private readonly IDisposable _scrollbarGrab;
+        private readonly IDisposable _scrollbarGrabHovered;
+        private readonly IDisposable _scrollbarGrabActive;
+        private readonly IDisposable _frameBorder;
+        private readonly IDisposable _framePadding;
+        private readonly IDisposable _frameRounding;
+        private readonly IDisposable _popupRounding;
+        private readonly IDisposable _popupBorderSize;
+        private readonly IDisposable _windowPadding;
+        private readonly IDisposable _itemSpacing;
+
+        public ComboStyleScope(
+            IDisposable frameBg,
+            IDisposable frameBgHovered,
+            IDisposable frameBgActive,
+            IDisposable button,
+            IDisposable buttonHovered,
+            IDisposable buttonActive,
+            IDisposable popupBg,
+            IDisposable border,
+            IDisposable header,
+            IDisposable headerHovered,
+            IDisposable headerActive,
+            IDisposable separator,
+            IDisposable textSelectedBg,
+            IDisposable scrollbarBg,
+            IDisposable scrollbarGrab,
+            IDisposable scrollbarGrabHovered,
+            IDisposable scrollbarGrabActive,
+            IDisposable frameBorder,
+            IDisposable framePadding,
+            IDisposable frameRounding,
+            IDisposable popupRounding,
+            IDisposable popupBorderSize,
+            IDisposable windowPadding,
+            IDisposable itemSpacing)
+        {
+            _frameBg = frameBg;
+            _frameBgHovered = frameBgHovered;
+            _frameBgActive = frameBgActive;
+            _button = button;
+            _buttonHovered = buttonHovered;
+            _buttonActive = buttonActive;
+            _popupBg = popupBg;
+            _border = border;
+            _header = header;
+            _headerHovered = headerHovered;
+            _headerActive = headerActive;
+            _separator = separator;
+            _textSelectedBg = textSelectedBg;
+            _scrollbarBg = scrollbarBg;
+            _scrollbarGrab = scrollbarGrab;
+            _scrollbarGrabHovered = scrollbarGrabHovered;
+            _scrollbarGrabActive = scrollbarGrabActive;
+            _frameBorder = frameBorder;
+            _framePadding = framePadding;
+            _frameRounding = frameRounding;
+            _popupRounding = popupRounding;
+            _popupBorderSize = popupBorderSize;
+            _windowPadding = windowPadding;
+            _itemSpacing = itemSpacing;
+        }
+
+        public void Dispose()
+        {
+            _itemSpacing.Dispose();
+            _windowPadding.Dispose();
+            _popupBorderSize.Dispose();
+            _popupRounding.Dispose();
+            _frameRounding.Dispose();
+            _framePadding.Dispose();
+            _frameBorder.Dispose();
+            _scrollbarGrabActive.Dispose();
+            _scrollbarGrabHovered.Dispose();
+            _scrollbarGrab.Dispose();
+            _scrollbarBg.Dispose();
+            _textSelectedBg.Dispose();
+            _separator.Dispose();
+            _headerActive.Dispose();
+            _headerHovered.Dispose();
+            _header.Dispose();
+            _border.Dispose();
+            _popupBg.Dispose();
+            _buttonActive.Dispose();
+            _buttonHovered.Dispose();
+            _button.Dispose();
+            _frameBgActive.Dispose();
+            _frameBgHovered.Dispose();
+            _frameBg.Dispose();
+        }
+    }
+
+    private sealed class NoopScope : IDisposable
+    {
+        public static readonly NoopScope Instance = new();
+
+        public void Dispose()
+        { }
     }
 
     public void MediumText(string text, Vector4? color = null)
@@ -891,10 +1301,14 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
     }
 
-    public void DrawCacheDirectorySetting()
+    public void DrawCacheDirectorySetting(float? contentWidth = null, float? contentStartX = null)
     {
+        if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
         ColorTextWrapped("Note: The storage folder should be somewhere close to root (i.e. C:\\LightlessStorage) in a new empty folder. DO NOT point this to your game folder. DO NOT point this to your Penumbra folder.", UIColors.Get("LightlessYellow"));
         var cacheDirectory = _configService.Current.CacheFolder;
+        
+        if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
+        if (contentWidth.HasValue) ImGui.SetNextItemWidth(contentWidth.Value - (200f * ImGuiHelpers.GlobalScale));
         ImGui.InputText("Storage Folder##cache", ref cacheDirectory, 255, ImGuiInputTextFlags.ReadOnly);
 
         ImGui.SameLine();
@@ -921,7 +1335,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                         }
                     }
                     var dirs = Directory.GetDirectories(path);
-                    if (dirs.Any())
+
+                    if (dirs.Length != 0)
                     {
                         _cacheDirectoryHasOtherFilesThanCache = true;
                         Logger.LogWarning("Found folders in {path} not belonging to Lightless: {dirs}", path, string.Join(", ", dirs));
@@ -953,62 +1368,121 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         if (_isPenumbraDirectory)
         {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("Do not point the storage path directly to the Penumbra directory. If necessary, make a subfolder in it.", ImGuiColors.DalamudRed);
         }
         else if (_isOneDrive)
         {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("Do not point the storage path to a folder in OneDrive. Do not use OneDrive folders for any Mod related functionality.", ImGuiColors.DalamudRed);
         }
         else if (!_isDirectoryWritable)
         {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("The folder you selected does not exist or cannot be written to. Please provide a valid path.", ImGuiColors.DalamudRed);
         }
         else if (_cacheDirectoryHasOtherFilesThanCache)
         {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("Your selected directory has files or directories inside that are not Lightless related. Use an empty directory or a previous Lightless storage directory only.", ImGuiColors.DalamudRed);
         }
         else if (!_cacheDirectoryIsValidPath)
         {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("Your selected directory contains illegal characters unreadable by FFXIV. " +
                              "Restrict yourself to latin letters (A-Z), underscores (_), dashes (-) and arabic numbers (0-9).", ImGuiColors.DalamudRed);
         }
 
         float maxCacheSize = (float)_configService.Current.MaxLocalCacheInGiB;
-        if (ImGui.SliderFloat("Maximum Storage Size in GiB", ref maxCacheSize, 1f, 200f, "%.2f GiB"))
+        var scale = ImGuiHelpers.GlobalScale;
+        if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
+        
+        var totalAvailableWidth = (contentWidth ?? ImGui.GetContentRegionAvail().X);
+        var labelWidth = 200f * scale;
+        var inputWidth = 70f * scale;
+        var sliderWidth = totalAvailableWidth - labelWidth - inputWidth - ImGui.GetStyle().ItemSpacing.X * 2;
+
+        bool changed = false;
+
+        ImGui.SetNextItemWidth(sliderWidth);
+        if (ImGui.SliderFloat("##limitSlider", ref maxCacheSize, 1f, 200f, "%.2f GiB"))
         {
+            changed = true;
+        }
+        AttachToolTip("Slide to adjust the storage limit. Hold CTRL + Click to input manually, or use the input box to the right.");
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(inputWidth);
+        if (ImGui.InputFloat("##limitInput", ref maxCacheSize, 0f, 0f, "%.2f", ImGuiInputTextFlags.EnterReturnsTrue))
+        {
+            changed = true;
+        }
+        AttachToolTip("Enter a precise value in GiB.");
+
+        ImGui.SameLine();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Maximum Storage Size (GiB)");
+
+        if (changed)
+        {
+            maxCacheSize = Math.Clamp(maxCacheSize, 1f, 200f);
             _configService.Current.MaxLocalCacheInGiB = maxCacheSize;
             _configService.Save();
         }
+
+        DrawStorageUsageBar(contentWidth, contentStartX);
+        
+        if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
         DrawHelpText("The storage is automatically governed by Lightless. It will clear itself automatically once it reaches the set capacity by removing the oldest unused files. You typically do not need to clear it yourself.");
     }
+
+    private void DrawStorageUsageBar(float? contentWidth = null, float? contentStartX = null)
+    {
+        var usedBytes = _cacheMonitor.FileCacheSize;
+        if (usedBytes < 0) return;
+
+        var maxSizeGiB = _configService.Current.MaxLocalCacheInGiB;
+        var maxBytes = (double)maxSizeGiB * 1024.0 * 1024.0 * 1024.0;
+        var progress = (float)(usedBytes / maxBytes);
+
+        using (ImRaii.PushColor(ImGuiCol.PlotHistogram, UIColors.Get("LightlessGreen")))
+        {
+            var scale = ImGuiHelpers.GlobalScale;
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
+            var width = (contentWidth ?? ImGui.GetContentRegionAvail().X) - (200f * scale);
+            var size = new Vector2(width, 0);
+            ImGui.ProgressBar(progress, size, $"{progress:P1} used ({ByteToString(usedBytes)} / {maxSizeGiB:F2} GiB)");
+        }
+        AttachToolTip($"Used storage: {ByteToString(usedBytes)} / {maxSizeGiB:F2} GiB ({progress:P1})" + TooltipSeparator + "The storage governs itself by clearing data beyond the set storage size. It is not necessary to manually clear the storage.");
+    }
+
+
 
     public T? DrawCombo<T>(string comboName, IEnumerable<T> comboItems, Func<T?, string> toName,
         Action<T?>? onSelected = null, T? initialSelectedItem = default)
     {
-        if (!comboItems.Any()) return default;
+        var items = comboItems as IReadOnlyCollection<T> ?? [.. comboItems];
+        if (items.Count == 0) return default;
 
-        if (!_selectedComboItems.TryGetValue(comboName, out var selectedItem) && selectedItem == null)
-        {
-            selectedItem = initialSelectedItem;
-            _selectedComboItems[comboName] = selectedItem;
-        }
+        var selectedItem = initialSelectedItem;
+        _selectedComboItems[comboName] = selectedItem;
 
-        if (ImGui.BeginCombo(comboName, selectedItem == null ? "Unset Value" : toName((T?)selectedItem)))
+        using var combo = BeginCombo(comboName, selectedItem == null ? "Unset Value" : toName(selectedItem));
+        if (combo)
         {
-            foreach (var item in comboItems)
+            foreach (var item in items)
             {
-                bool isSelected = EqualityComparer<T>.Default.Equals(item, (T?)selectedItem);
+                bool isSelected = EqualityComparer<T>.Default.Equals(item, selectedItem);
                 if (ImGui.Selectable(toName(item), isSelected))
                 {
-                    _selectedComboItems[comboName] = item!;
+                    selectedItem = item;
+                    _selectedComboItems[comboName] = selectedItem;
                     onSelected?.Invoke(item!);
                 }
             }
-
-            ImGui.EndCombo();
         }
 
-        return (T?)_selectedComboItems[comboName];
+        return selectedItem;
     }
 
     public void DrawFileScanState()
@@ -1055,21 +1529,79 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
     }
 
-    public void DrawHelpText(string helpText)
+    public void DrawHelpText(string helpText, Vector4? accentColor = null)
     {
+        if (InfoCalloutScope.IsEnabled)
+        {
+
+            var helpStartY = ImGui.GetCursorScreenPos().Y;
+            var hasPendingCard = SettingsCardScope.TryConsumePendingCard(helpStartY, out var pendingCard);
+            var sections = SplitTooltipSections(helpText);
+            if (sections.Length > 0)
+            {
+                var cardStyle = new SettingsCardStyle();
+                if (hasPendingCard)
+                {
+                    var contentInsetX = cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale;
+                    ImGui.SetCursorScreenPos(new Vector2(
+                        pendingCard.Min.X + contentInsetX,
+                        helpStartY));
+                }
+
+                var infoAccent = hasPendingCard
+                    ? pendingCard.AccentColor
+                    : accentColor ?? UIColors.Get("LightlessPurpleActive");
+                InfoCalloutStyle? nestedCalloutStyle = hasPendingCard
+                    ? new InfoCalloutStyle
+                    {
+                        TopSpacing = 8f,
+                        BottomSpacing = 0f,
+                        PaddingX = 14f,
+                        PaddingY = 12f,
+                    }
+                    : null;
+                var calloutRect = InfoCallout.Draw(
+                    "INFO",
+                    sections,
+                    infoAccent,
+                    hasPendingCard
+                        ? pendingCard.Width - ((cardStyle.ContentInsetX * ImGuiHelpers.GlobalScale) * 2f)
+                        : null,
+                    nestedCalloutStyle);
+                if (hasPendingCard)
+                {
+                    var scale = ImGuiHelpers.GlobalScale;
+                    var bottomPadding = cardStyle.BottomPadding * scale;
+                    ImGui.Dummy(new Vector2(0f, bottomPadding));
+                    var cardMax = new Vector2(
+                        pendingCard.Min.X + pendingCard.Width,
+                        calloutRect.Max.Y + bottomPadding);
+                    SettingsCardScope.DrawBackgroundCard(
+                        pendingCard.Title,
+                        pendingCard.AccentColor,
+                        pendingCard.Min,
+                        cardMax,
+                        cardStyle);
+                }
+            }
+
+            return;
+        }
+
         ImGui.SameLine();
         IconText(FontAwesomeIcon.QuestionCircle, ImGui.GetColorU32(ImGuiCol.TextDisabled));
         AttachToolTip(helpText);
     }
 
-    public void DrawOAuth(ServerStorage selectedServer)
+    public void DrawOAuth(ServerStorage selectedServer, float? contentStartX = null)
     {
         var oauthToken = selectedServer.OAuthToken;
-        _ = ImRaii.PushIndent(10f);
+        using var indent = ImRaii.PushIndent(contentStartX.HasValue ? 0f : 10f);
         if (oauthToken == null)
         {
             if (_discordOAuthCheck == null)
             {
+                SetOptionalContentStart(contentStartX);
                 if (IconTextButton(FontAwesomeIcon.QuestionCircle, "Check if Server supports Discord OAuth2"))
                 {
                     _discordOAuthCheck = _serverConfigurationManager.CheckDiscordOAuth(selectedServer.ServerUri);
@@ -1079,10 +1611,12 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             {
                 if (!_discordOAuthCheck.IsCompleted)
                 {
+                    SetOptionalContentStart(contentStartX);
                     ColorTextWrapped($"Checking OAuth2 compatibility with {selectedServer.ServerUri}", UIColors.Get("LightlessYellow"));
                 }
                 else
                 {
+                    SetOptionalContentStart(contentStartX);
                     if (_discordOAuthCheck.Result != null)
                     {
                         ColorTextWrapped("Server is compatible with Discord OAuth2", UIColors.Get("LightlessBlue"));
@@ -1098,6 +1632,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             {
                 if (_discordOAuthGetCode == null)
                 {
+                    SetOptionalContentStart(contentStartX);
                     if (IconTextButton(FontAwesomeIcon.ArrowRight, "Authenticate with Server"))
                     {
                         _discordOAuthGetCode = _serverConfigurationManager.GetDiscordOAuthToken(_discordOAuthCheck.Result, selectedServer.ServerUri, _discordOAuthGetCts.Token);
@@ -1105,7 +1640,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 }
                 else if (!_discordOAuthGetCode.IsCompleted)
                 {
+                    SetOptionalContentStart(contentStartX);
                     TextWrapped("A browser window has been opened, follow it to authenticate. Click the button below if you accidentally closed the window and need to restart the authentication.");
+                    SetOptionalContentStart(contentStartX);
                     if (IconTextButton(FontAwesomeIcon.Ban, "Cancel Authentication"))
                     {
                         _discordOAuthGetCts = _discordOAuthGetCts.CancelRecreate();
@@ -1114,6 +1651,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 }
                 else
                 {
+                    SetOptionalContentStart(contentStartX);
                     TextWrapped("Discord OAuth is completed, status: ");
                     ImGui.SameLine();
                     if (_discordOAuthGetCode.Result != null)
@@ -1151,8 +1689,11 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
             if (tokenExpiry > DateTime.UtcNow)
             {
+                SetOptionalContentStart(contentStartX);
                 ColorTextWrapped($"OAuth2 is enabled, linked to: Discord User {_serverConfigurationManager.GetDiscordUserFromToken(selectedServer)}", UIColors.Get("LightlessBlue"));
+                SetOptionalContentStart(contentStartX);
                 TextWrapped($"The OAuth2 token will expire on {tokenExpiry:yyyy-MM-dd} and automatically renew itself during login on or after {(tokenExpiry - TimeSpan.FromDays(7)):yyyy-MM-dd}.");
+                SetOptionalContentStart(contentStartX);
                 using (ImRaii.Disabled(!CtrlPressed()))
                 {
                     if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 token manually") && CtrlPressed())
@@ -1161,9 +1702,11 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                             .ContinueWith((_) => _apiController.CreateConnectionsAsync());
                     }
                 }
+                SetOptionalContentStart(contentStartX);
                 DrawHelpText("Hold CTRL to manually refresh your OAuth2 token. Normally you do not need to do this.");
                 ImGuiHelpers.ScaledDummy(10f);
 
+                SetOptionalContentStart(contentStartX);
                 if ((_discordOAuthUIDs == null || _discordOAuthUIDs.IsCompleted)
                     && IconTextButton(FontAwesomeIcon.Question, "Check Discord Connection"))
                 {
@@ -1173,6 +1716,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 {
                     if (!_discordOAuthUIDs.IsCompleted)
                     {
+                        SetOptionalContentStart(contentStartX);
                         ColorTextWrapped("Checking UIDs on Server", UIColors.Get("LightlessYellow"));
                     }
                     else
@@ -1182,11 +1726,13 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                         var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
                         if (foundUids > 0)
                         {
+                            SetOptionalContentStart(contentStartX);
                             ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
                                 UIColors.Get("LightlessBlue"));
                         }
                         else
                         {
+                            SetOptionalContentStart(contentStartX);
                             ColorTextWrapped($"Found no UIDs associated to this linked OAuth2 account", ImGuiColors.DalamudRed);
                         }
                     }
@@ -1194,7 +1740,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             }
             else
             {
+                SetOptionalContentStart(contentStartX);
                 ColorTextWrapped("The OAuth2 token is stale and expired. Please renew the OAuth2 connection.", ImGuiColors.DalamudRed);
+                SetOptionalContentStart(contentStartX);
                 if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 connection"))
                 {
                     selectedServer.OAuthToken = null;
@@ -1211,7 +1759,177 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 }
             }
 
-            DrawUnlinkOAuthButton(selectedServer);
+            DrawUnlinkOAuthButton(selectedServer, contentStartX);
+        }
+    }
+
+    public void DrawXIVAuthOAuth(ServerStorage selectedServer, float? contentStartX = null)
+    {
+        var oauthToken = selectedServer.OAuthToken;
+        using var indent = ImRaii.PushIndent(contentStartX.HasValue ? 0f : 10f);
+        if (oauthToken == null)
+        {
+            if (_xivAuthOAuthCheck == null)
+            {
+                SetOptionalContentStart(contentStartX);
+                if (IconTextButton(FontAwesomeIcon.QuestionCircle, "Check if Server supports XIVAuth"))
+                {
+                    _xivAuthOAuthCheck = _serverConfigurationManager.CheckXIVAuthOAuth(selectedServer.ServerUri);
+                }
+            }
+            else
+            {
+                if (!_xivAuthOAuthCheck.IsCompleted)
+                {
+                    SetOptionalContentStart(contentStartX);
+                    ColorTextWrapped($"Checking XIVAuth compatibility with {selectedServer.ServerUri}", UIColors.Get("LightlessYellow"));
+                }
+                else
+                {
+                    SetOptionalContentStart(contentStartX);
+                    if (_xivAuthOAuthCheck.Result != null)
+                    {
+                        ColorTextWrapped("Server is compatible with XIVAuth", UIColors.Get("LightlessBlue"));
+                    }
+                    else
+                    {
+                        ColorTextWrapped("Server is not compatible with XIVAuth", ImGuiColors.DalamudRed);
+                    }
+                }
+            }
+
+            if (_xivAuthOAuthCheck != null && _xivAuthOAuthCheck.IsCompleted && _xivAuthOAuthCheck.Result != null)
+            {
+                if (_xivAuthOAuthGetCode == null)
+                {
+                    SetOptionalContentStart(contentStartX);
+                    if (IconTextButton(FontAwesomeIcon.ArrowRight, "Authenticate with XIVAuth"))
+                    {
+                        _xivAuthOAuthGetCode = _serverConfigurationManager.GetXIVAuthOAuthToken(_xivAuthOAuthCheck.Result, selectedServer.ServerUri, _xivAuthOAuthGetCts.Token);
+                    }
+                }
+                else if (!_xivAuthOAuthGetCode.IsCompleted)
+                {
+                    SetOptionalContentStart(contentStartX);
+                    TextWrapped("A browser window has been opened, follow it to authenticate with XIVAuth. Click the button below if you accidentally closed the window and need to restart the authentication.");
+                    SetOptionalContentStart(contentStartX);
+                    if (IconTextButton(FontAwesomeIcon.Ban, "Cancel Authentication"))
+                    {
+                        _xivAuthOAuthGetCts = _xivAuthOAuthGetCts.CancelRecreate();
+                        _xivAuthOAuthGetCode = null;
+                    }
+                }
+                else
+                {
+                    SetOptionalContentStart(contentStartX);
+                    TextWrapped("XIVAuth OAuth is completed, status: ");
+                    ImGui.SameLine();
+                    if (_xivAuthOAuthGetCode.Result != null)
+                    {
+                        selectedServer.OAuthToken = _xivAuthOAuthGetCode.Result;
+                        _xivAuthOAuthGetCode = null;
+                        _serverConfigurationManager.Save();
+                        ColorTextWrapped("Success", UIColors.Get("LightlessBlue"));
+                    }
+                    else
+                    {
+                        ColorTextWrapped("Failed, please check /xllog for more information", ImGuiColors.DalamudRed);
+                    }
+                }
+            }
+        }
+
+        if (oauthToken != null)
+        {
+            if (!_oauthTokenExpiry.TryGetValue(oauthToken, out DateTime tokenExpiry))
+            {
+                try
+                {
+                    var handler = new JwtSecurityTokenHandler();
+                    var jwt = handler.ReadJwtToken(oauthToken);
+                    tokenExpiry = _oauthTokenExpiry[oauthToken] = jwt.ValidTo;
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Could not parse OAuth token, deleting");
+                    selectedServer.OAuthToken = null;
+                    _serverConfigurationManager.Save();
+                }
+            }
+
+            if (tokenExpiry > DateTime.UtcNow)
+            {
+                SetOptionalContentStart(contentStartX);
+                ColorTextWrapped($"XIVAuth is enabled, linked to: {_serverConfigurationManager.GetUserFromOAuthToken(selectedServer)}", UIColors.Get("LightlessBlue"));
+                SetOptionalContentStart(contentStartX);
+                TextWrapped($"The OAuth2 token will expire on {tokenExpiry:yyyy-MM-dd} and automatically renew itself during login on or after {(tokenExpiry - TimeSpan.FromDays(7)):yyyy-MM-dd}.");
+                SetOptionalContentStart(contentStartX);
+                using (ImRaii.Disabled(!CtrlPressed()))
+                {
+                    if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 token manually") && CtrlPressed())
+                    {
+                        _ = _tokenProvider.TryUpdateOAuth2LoginTokenAsync(selectedServer, forced: true)
+                            .ContinueWith((_) => _apiController.CreateConnectionsAsync());
+                    }
+                }
+                SetOptionalContentStart(contentStartX);
+                DrawHelpText("Hold CTRL to manually refresh your OAuth2 token. Normally you do not need to do this.");
+                ImGuiHelpers.ScaledDummy(10f);
+
+                SetOptionalContentStart(contentStartX);
+                if ((_discordOAuthUIDs == null || _discordOAuthUIDs.IsCompleted)
+                    && IconTextButton(FontAwesomeIcon.Question, "Check XIVAuth Connection"))
+                {
+                    _discordOAuthUIDs = _serverConfigurationManager.GetUIDsWithDiscordToken(selectedServer.ServerUri, oauthToken);
+                }
+                else if (_discordOAuthUIDs != null)
+                {
+                    if (!_discordOAuthUIDs.IsCompleted)
+                    {
+                        SetOptionalContentStart(contentStartX);
+                        ColorTextWrapped("Checking UIDs on Server", UIColors.Get("LightlessYellow"));
+                    }
+                    else
+                    {
+                        var foundUids = _discordOAuthUIDs.Result?.Count ?? 0;
+                        var primaryUid = _discordOAuthUIDs.Result?.FirstOrDefault() ?? new KeyValuePair<string, string>(string.Empty, string.Empty);
+                        var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
+                        if (foundUids > 0)
+                        {
+                            SetOptionalContentStart(contentStartX);
+                            ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
+                                UIColors.Get("LightlessBlue"));
+                        }
+                        else
+                        {
+                            SetOptionalContentStart(contentStartX);
+                            ColorTextWrapped($"Found no UIDs associated to this linked XIVAuth account", ImGuiColors.DalamudRed);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                SetOptionalContentStart(contentStartX);
+                ColorTextWrapped("The OAuth2 token is stale and expired. Please renew the XIVAuth connection.", ImGuiColors.DalamudRed);
+                SetOptionalContentStart(contentStartX);
+                if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew XIVAuth connection"))
+                {
+                    selectedServer.OAuthToken = null;
+                    _serverConfigurationManager.Save();
+                    _ = _serverConfigurationManager.CheckXIVAuthOAuth(selectedServer.ServerUri)
+                        .ContinueWith(async (urlTask) =>
+                        {
+                            var url = await urlTask.ConfigureAwait(false);
+                            var token = await _serverConfigurationManager.GetXIVAuthOAuthToken(url!, selectedServer.ServerUri, CancellationToken.None).ConfigureAwait(false);
+                            selectedServer.OAuthToken = token;
+                            _serverConfigurationManager.Save();
+                            await _apiController.CreateConnectionsAsync().ConfigureAwait(false);
+                        });
+                }
+            }
+
+            DrawUnlinkOAuthButton(selectedServer, contentStartX);
         }
     }
 
@@ -1350,7 +2068,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 {
                     ServerName = _customServerName,
                     ServerUri = _customServerUri,
-                    UseOAuth2 = true
+                    UseOAuth2 = true,
+                    AuthProvider = AuthProvider.Discord
                 });
                 _customServerName = string.Empty;
                 _customServerUri = string.Empty;
@@ -1401,8 +2120,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
     }
 
-    public void DrawUnlinkOAuthButton(ServerStorage selectedServer)
+    public void DrawUnlinkOAuthButton(ServerStorage selectedServer, float? contentStartX = null)
     {
+        SetOptionalContentStart(contentStartX);
         using (ImRaii.Disabled(!CtrlPressed()))
         {
             if (IconTextButton(FontAwesomeIcon.Trash, "Unlink OAuth2 Connection") && UiSharedService.CtrlPressed())
@@ -1412,13 +2132,20 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 ResetOAuthTasksState();
             }
         }
+
+        SetOptionalContentStart(contentStartX);
         DrawHelpText("Hold CTRL to unlink the current OAuth2 connection.");
     }
 
-    public void DrawUpdateOAuthUIDsButton(ServerStorage selectedServer)
+    public void DrawUpdateOAuthUIDsButton(ServerStorage selectedServer, float? contentStartX = null)
     {
         if (!selectedServer.UseOAuth2)
             return;
+
+        if (contentStartX.HasValue)
+        {
+            ImGui.SetCursorPosX(contentStartX.Value);
+        }
 
         using (ImRaii.Disabled(string.IsNullOrEmpty(selectedServer.OAuthToken)))
         {
@@ -1448,20 +2175,63 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         }
         if (string.IsNullOrEmpty(selectedServer.OAuthToken) || tokenExpiry < DateTime.UtcNow)
         {
+            if (contentStartX.HasValue)
+            {
+                ImGui.SetCursorPosX(contentStartX.Value);
+            }
+
             ColorTextWrapped("You have no OAuth token or the OAuth token is expired. Please use the Service Configuration to link your OAuth2 account or refresh the token.", ImGuiColors.DalamudRed);
         }
     }
 
+    private static void SetOptionalContentStart(float? contentStartX)
+    {
+        if (contentStartX.HasValue)
+        {
+            ImGui.SetCursorPosX(contentStartX.Value);
+        }
+    }
+
+    private readonly Dictionary<FontAwesomeIcon, Vector2> _iconButtonSizeCache = [];
+    private readonly Dictionary<FontAwesomeIcon, Vector2> _iconSizeCache = [];
+    private float _iconCacheScale;
+
     public Vector2 GetIconButtonSize(FontAwesomeIcon icon)
     {
+        var scale = ImGuiHelpers.GlobalScale;
+        if (MathF.Abs(scale - _iconCacheScale) > 0.0001f)
+        {
+            _iconButtonSizeCache.Clear();
+            _iconSizeCache.Clear();
+            _iconCacheScale = scale;
+        }
+
+        if (_iconButtonSizeCache.TryGetValue(icon, out var cached))
+            return cached;
+
         using var font = IconFont.Push();
-        return ImGuiHelpers.GetButtonSize(icon.ToIconString());
+        var size = ImGuiHelpers.GetButtonSize(icon.ToIconString());
+        _iconButtonSizeCache[icon] = size;
+        return size;
     }
 
     public Vector2 GetIconSize(FontAwesomeIcon icon)
     {
+        var scale = ImGuiHelpers.GlobalScale;
+        if (MathF.Abs(scale - _iconCacheScale) > 0.0001f)
+        {
+            _iconButtonSizeCache.Clear();
+            _iconSizeCache.Clear();
+            _iconCacheScale = scale;
+        }
+
+        if (_iconSizeCache.TryGetValue(icon, out var cached))
+            return cached;
+
         using var font = IconFont.Push();
-        return ImGui.CalcTextSize(icon.ToIconString());
+        var size = ImGui.CalcTextSize(icon.ToIconString());
+        _iconSizeCache[icon] = size;
+        return size;
     }
 
     public float GetIconTextButtonSize(FontAwesomeIcon icon, string text)
@@ -1629,6 +2399,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _discordOAuthGetCts = _discordOAuthGetCts.CancelRecreate();
         _discordOAuthGetCode = null;
         _discordOAuthUIDs = null;
+        _xivAuthOAuthCheck = null;
+        _xivAuthOAuthGetCts = _xivAuthOAuthGetCts.CancelRecreate();
+        _xivAuthOAuthGetCode = null;
     }
 
     protected override void Dispose(bool disposing)
@@ -1641,6 +2414,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         GameFont.Dispose();
         MediumFont.Dispose();
         _discordOAuthGetCts.Dispose();
+        _xivAuthOAuthGetCts.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)
@@ -1666,13 +2440,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     private bool IconTextButtonInternal(FontAwesomeIcon icon, string text, Vector4? defaultColor = null, float? width = null, bool? center = null)
     {
-        int num = 0;
-        if (defaultColor.HasValue)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Button, defaultColor.Value);
-            num++;
-        }
-
         string displayText = text;
         string idText = text;
         int idSeparatorIndex = text.IndexOf("##", StringComparison.Ordinal);
@@ -1682,6 +2449,19 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             idText = text[(idSeparatorIndex + 2)..];
             if (string.IsNullOrEmpty(idText))
                 idText = displayText;
+        }
+
+        if (SettingsActionButtonScope.IsEnabled && !defaultColor.HasValue)
+        {
+            var accentColor = SettingsPageChromeScope.ResolveAccent(UIColors.Get("LightlessPurpleActive"));
+            return ActionButton.Draw($"##action-button-{idText}", icon, displayText, accentColor, width, center == true);
+        }
+
+        int num = 0;
+        if (defaultColor.HasValue)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, defaultColor.Value);
+            num++;
         }
 
         ImGui.PushID(idText);

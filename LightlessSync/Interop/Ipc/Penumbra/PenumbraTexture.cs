@@ -62,7 +62,7 @@ public sealed class PenumbraTexture : PenumbraBase
             await DalamudUtil.RunOnFrameworkThread(async () =>
             {
                 var player = await DalamudUtil.GetPlayerPointerAsync().ConfigureAwait(false);
-                if (player == null)
+                if (player == nint.Zero)
                 {
                     return;
                 }

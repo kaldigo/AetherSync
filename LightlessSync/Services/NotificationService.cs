@@ -203,7 +203,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             {
                 _logger.LogInformation("Pair request blacklisted: {SenderName} ({SenderId})", senderName, senderId);
 
-                using var _ = _blacklistService.BlockAsync(senderId);
+                using var _ = _blacklistService.TryBlockCIDAsync(senderId);
 
                 onDecline();
 

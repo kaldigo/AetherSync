@@ -1,89 +1,140 @@
+using LightlessSync.API.Data;
+using LightlessSync.API.Dto.User;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
-
 namespace LightlessSync.PlayerData.Pairs;
 
-public sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberBase
+/// <summary> distributes outbound updates to visible users and handles full resend requests </summary>
+internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberBase
 {
     private readonly ApiController _apiController;
+    private readonly ActorObjectService _actorObjectService;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly IPairOutboundUpdateIngestor _outboundUpdateIngestor;
-    private readonly IPairOutboundDistributionCoordinator _outboundDistributionCoordinator;
+    private readonly PairManager _pairManager;
+    private readonly PairOutboundUpdateService _pushPump;
+    private readonly Lock _visibleUsersLock = new();
+    private readonly HashSet<string> _previouslyVisibleUids = new(StringComparer.Ordinal);
 
-    internal VisibleUserDataDistributor(
+    public VisibleUserDataDistributor(
         ILogger<VisibleUserDataDistributor> logger,
         ApiController apiController,
+        ActorObjectService actorObjectService,
         DalamudUtilService dalamudUtil,
-        IPairOutboundUpdateIngestor outboundUpdateIngestor,
-        IPairOutboundDistributionCoordinator outboundDistributionCoordinator,
+        PairManager pairManager,
+        PairOutboundUpdateService pushPump,
         LightlessMediator mediator) : base(logger, mediator)
     {
         _apiController = apiController;
+        _actorObjectService = actorObjectService;
         _dalamudUtil = dalamudUtil;
-        _outboundUpdateIngestor = outboundUpdateIngestor;
-        _outboundDistributionCoordinator = outboundDistributionCoordinator;
+        _pairManager = pairManager;
+        _pushPump = pushPump;
 
-        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => FrameworkOnUpdate());
-        Mediator.Subscribe<CharacterDataCreatedMessage>(this, message =>
-        {
-            var newData = message.CharacterData;
-            if (_outboundUpdateIngestor.TryUpdateCreatedCharacterData(newData))
-            {
-                Logger.LogTrace("Storing new data hash {hash}", newData.DataHash.Value);
-                PushToAllVisibleUsers(forced: true);
-            }
-            else
-            {
-                Logger.LogTrace("Data hash {hash} equal to stored data", newData.DataHash.Value);
-            }
-        });
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => HandleDelayedFrameworkUpdate());
+        Mediator.Subscribe<PairOutboundLiveStateDeltaMessage>(this, _pushPump.HandlePairOutboundLiveStateDelta);
+        Mediator.Subscribe<PairOutboundLiveStateReseedMessage>(this, _pushPump.HandlePairOutboundLiveStateReseed);
+        Mediator.Subscribe<PairOutboundRetryRequestedMessage>(this, message => _pushPump.ScheduleQueuedRecipientRetry(message.Delay));
+        Mediator.Subscribe<PairOutboundStateSeedRequestedMessage>(this, message => _pushPump.RequestOutboundStateSeedForQueuedRecipients(message.Delay, message.Reason));
 
-        Mediator.Subscribe<ConnectedMessage>(this, _ => PushToAllVisibleUsers());
-        Mediator.Subscribe<DisconnectedMessage>(this, _ =>
-        {
-            _outboundUpdateIngestor.ResetVisibilitySnapshot();
-            _outboundDistributionCoordinator.ClearPendingUsers();
-        });
+        Mediator.Subscribe<ConnectedMessage>(this, _ => HandleConnected());
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnected());
+        Mediator.Subscribe<PairOnlineMessage>(this, HandlePairOnline);
     }
 
-    private void PushToAllVisibleUsers(bool forced = false)
+    private void HandleConnected()
+    {
+        ResetVisibleUsersSnapshot();
+        _pushPump.HandleConnected(CaptureVisibleUsersSnapshot());
+    }
+
+    private void HandleDelayedFrameworkUpdate()
+    {
+        var playerPresent = _dalamudUtil.GetIsPlayerPresent();
+        var (visibleUsers, newVisibleUsers) = CaptureVisibleUsers(commitSnapshot: playerPresent);
+        _pushPump.HandleFrameworkUpdate(visibleUsers, newVisibleUsers);
+    }
+
+    private void HandleDisconnected()
+    {
+        ResetVisibleUsersSnapshot();
+        _pushPump.HandleDisconnected();
+    }
+
+    private void HandlePairOnline(PairOnlineMessage message)
     {
         if (!_apiController.IsConnected)
         {
             return;
         }
 
-        _outboundDistributionCoordinator.QueueUsers(_outboundUpdateIngestor.CaptureAllVisibleUsers());
-
-        if (_outboundDistributionCoordinator.PendingUserCount > 0)
+        var pair = _pairManager.GetPairByUID(message.PairIdent.UserId);
+        if (pair is null || !_pairManager.IsVisibleOutboundSyncTarget(pair))
         {
-            Logger.LogDebug("Pushing data {hash} for {count} visible players",
-                _outboundUpdateIngestor.LastCreatedData?.DataHash.Value ?? "UNKNOWN",
-                _outboundDistributionCoordinator.PendingUserCount);
-            _outboundDistributionCoordinator.PushCharacterData(forced);
+            return;
+        }
+
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug("Requesting full outbound resend to visible online pair {uid}", message.PairIdent.UserId);
+        }
+
+        _pushPump.RequestFullResend([pair.UserData], $"visible online pair {message.PairIdent.UserId}");
+    }
+
+    private (List<UserData> VisibleUsers, List<UserData> NewVisibleUsers) CaptureVisibleUsers(bool commitSnapshot)
+    {
+        var visibleUsers = CaptureVisibleUsersSnapshot();
+        lock (_visibleUsersLock)
+        {
+            var newVisibleUsers = new List<UserData>(visibleUsers.Count);
+            foreach (var user in visibleUsers)
+            {
+                if (_previouslyVisibleUids.Contains(user.UID))
+                {
+                    continue;
+                }
+
+                newVisibleUsers.Add(user);
+            }
+
+            if (commitSnapshot)
+            {
+                _previouslyVisibleUids.Clear();
+                foreach (var user in visibleUsers)
+                {
+                    _previouslyVisibleUids.Add(user.UID);
+                }
+            }
+
+            return (visibleUsers, newVisibleUsers);
         }
     }
 
-    private void FrameworkOnUpdate()
+    private List<UserData> CaptureVisibleUsersSnapshot()
     {
-        if (!_dalamudUtil.GetIsPlayerPresent() || !_apiController.IsConnected)
+        var visibleUsers = new List<UserData>();
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            return;
+            var generationBefore = _actorObjectService.VisibilityGeneration;
+            visibleUsers = _pairManager.GetVisibleUsers();
+            var generationAfter = _actorObjectService.VisibilityGeneration;
+            if (generationBefore == generationAfter)
+            {
+                return visibleUsers;
+            }
         }
 
-        var newVisibleUsers = _outboundUpdateIngestor.CaptureNewVisibleUsers();
-        if (newVisibleUsers.Count == 0)
+        return visibleUsers;
+    }
+
+    private void ResetVisibleUsersSnapshot()
+    {
+        lock (_visibleUsersLock)
         {
-            return;
+            _previouslyVisibleUids.Clear();
         }
-
-        Logger.LogDebug("Scheduling character data push of {data} to {users}",
-            _outboundUpdateIngestor.LastCreatedData?.DataHash.Value ?? string.Empty,
-            string.Join(", ", newVisibleUsers.Select(k => k.AliasOrUID)));
-
-        _outboundDistributionCoordinator.QueueUsers(newVisibleUsers);
-        _outboundDistributionCoordinator.PushCharacterData();
     }
 }

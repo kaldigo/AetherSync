@@ -41,7 +41,7 @@ public class DrawEntityFactory
     private readonly PairUiService _pairUiService;
     private readonly IpcCallerLifestream _lifestreamIpc;
 
-    public DrawEntityFactory(
+    internal DrawEntityFactory(
         ILogger<DrawEntityFactory> logger,
         ApiController apiController,
         IdDisplayHandler uidDisplayHandler,
@@ -192,8 +192,7 @@ public class DrawEntityFactory
 
     private PairUiEntry BuildUiEntry(Pair pair, IReadOnlyList<GroupFullInfoDto> groups)
     {
-        var handler = pair.Handler;
-        var entry = new PairDisplayEntry(pair, groups, handler);
+        var entry = new PairDisplayEntry(pair, groups);
 
         var alias = entry.User.AliasOrUID;
         if (string.IsNullOrWhiteSpace(alias))
@@ -201,8 +200,8 @@ public class DrawEntityFactory
             alias = entry.Ident.UserId;
         }
 
-        var displayName = !string.IsNullOrWhiteSpace(handler?.PlayerName)
-            ? handler!.PlayerName!
+        var displayName = !string.IsNullOrWhiteSpace(pair.PlayerName)
+            ? pair.PlayerName!
             : alias;
 
         var note = _serverConfigurationManager.GetNoteForUid(entry.Ident.UserId) ?? string.Empty;
@@ -212,6 +211,7 @@ public class DrawEntityFactory
         var isPaused = ownPaused;
         var isOnline = entry.IsOnline && !maskAsOffline;
         var isVisible = entry.IsVisible && !maskAsOffline;
+        var recentSoundActivity = pair.RecentSoundActivity;
 
         return new PairUiEntry(
             entry,
@@ -227,11 +227,11 @@ public class DrawEntityFactory
             entry.SelfPermissions,
             entry.OtherPermissions,
             entry.PairStatus,
-            handler?.LastAppliedDataBytes ?? -1,
-            handler?.LastAppliedDataTris ?? -1,
-            handler?.LastAppliedApproximateEffectiveTris ?? -1,
-            handler?.LastAppliedApproximateVRAMBytes ?? -1,
-            handler?.LastAppliedApproximateEffectiveVRAMBytes ?? -1,
-            handler);
+            pair.LastAppliedDataBytes,
+            pair.LastAppliedDataTris,
+            pair.LastAppliedApproximateEffectiveTris,
+            pair.LastAppliedApproximateVRAMBytes,
+            pair.LastAppliedApproximateEffectiveVRAMBytes,
+            recentSoundActivity?.LastObservedAtUtc);
     }
 }

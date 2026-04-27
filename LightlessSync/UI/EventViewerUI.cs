@@ -164,7 +164,7 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
             ImGui.TableSetupColumn("Source");
             ImGui.TableSetupColumn("UID");
             ImGui.TableSetupColumn("Character");
-            ImGui.TableSetupColumn("Event");
+            ImGui.TableSetupColumn("Event", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableHeadersRow();
             foreach (var ev in _filteredEvents.Value)
             {
@@ -201,40 +201,29 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
                 ImGui.TextUnformatted(string.IsNullOrEmpty(ev.Character) ? "--" : ev.Character);
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
-                var posX = ImGui.GetCursorPosX();
-                var maxTextLength = ImGui.GetWindowContentRegionMax().X - posX;
-                var textSize = ImGui.CalcTextSize(ev.Message).X;
                 var msg = ev.Message ?? string.Empty;
+                var maxWidth = ImGui.GetContentRegionAvail().X;
 
-                var maxEventTextLength = ImGui.GetContentRegionAvail().X;
-
-                if (maxEventTextLength <= 0f)
+                if (maxWidth <= 0f)
                 {
                     ImGui.TextUnformatted(string.Empty);
                     return;
                 }
 
-                var eventTextSize = ImGui.CalcTextSize(msg).X;
-
-                if (eventTextSize > maxEventTextLength)
+                var fullText = msg;
+                if (ImGui.CalcTextSize(msg).X > maxWidth)
                 {
-                    const string ellipsis = "...";
+                    while (msg.Length > 1 && ImGui.CalcTextSize(msg + "...").X > maxWidth)
+                        msg = msg[..^1];
 
-                    while (eventTextSize > maxTextLength && msg.Length > ellipsis.Length)
-                    {
-                        var cut = Math.Min(5, msg.Length - ellipsis.Length);
-                        msg = msg[..^cut] + ellipsis;
-                        eventTextSize = ImGui.CalcTextSize(msg).X;
-                    }
-
-                    if (textSize > maxEventTextLength)
-                        msg = ellipsis;
+                    msg += "...";
                 }
 
                 ImGui.TextUnformatted(msg);
 
-                if (!string.Equals(msg, ev.Message, StringComparison.Ordinal))
-                    UiSharedService.AttachToolTip(ev.Message);
+                // show a tooltip w/ full message if we truncated it
+                if (!string.Equals(msg, fullText, StringComparison.Ordinal))
+                    UiSharedService.AttachToolTip(fullText);
             }
         }
     }

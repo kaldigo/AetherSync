@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.WebAPI.Files.Models;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -39,7 +40,9 @@ internal sealed record DownloadUiTransferSnapshot(
 }
 
 internal sealed record DownloadUiTransferEntry(
-    GameObjectHandler Handler,
+    string DownloadKey,
+    string? OwnerKey,
+    GameObjectHandler? Handler,
     string Name,
     int TotalFiles,
     int TransferredFiles,
@@ -89,6 +92,17 @@ internal sealed record DownloadUiTransferEntry(
         _ => "completed",
     };
 }
+
+internal sealed record DownloadUiTrackedEntry(
+    GameObjectHandler? Handler,
+    string? OwnerKey,
+    string Name,
+    IReadOnlyDictionary<string, FileDownloadStatus> Statuses);
+
+internal sealed record UploadUiTrackedEntry(
+    string UploadKey,
+    string? OwnerKey,
+    GameObjectHandler? Handler);
 
 internal enum DownloadUiTransferState
 {

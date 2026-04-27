@@ -414,6 +414,7 @@ public class DrawFolderGroup : DrawFolderBase
             perm.SetPaused(!perm.IsPaused());
             _ = _apiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(_groupFullInfoDto.Group, new(_apiController.UID), perm));
         }
+        DrawListIconButtonHighlight();
         return currentRightSideX;
     }
 }

@@ -1,12 +1,8 @@
-using System.Buffers;
-using System.Runtime.InteropServices;
 using Lumina.Data.Files;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
 using OtterImage = OtterTex.Image;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 
 // 
 // OtterTex made by Ottermandias
@@ -31,45 +27,9 @@ public sealed partial class TextureDownscaleService
         return (resultWidth, resultHeight);
     }
 
-    private static ScratchImage CreateScratchImage(Image<Rgba32> image, int width, int height)
-    {
-        const int BytesPerPixel = 4;
-        var requiredLength = width * height * BytesPerPixel;
-
-        static ScratchImage Create(ReadOnlySpan<byte> pixels, int sourceWidth, int sourceHeight)
-        {
-            var scratchResult = ScratchImage.FromRGBA(pixels, sourceWidth, sourceHeight, out var creationInfo);
-            return scratchResult.ThrowIfError(creationInfo);
-        }
-
-        if (image.DangerousTryGetSinglePixelMemory(out var pixelMemory))
-        {
-            var byteSpan = MemoryMarshal.AsBytes(pixelMemory.Span);
-            if (byteSpan.Length < requiredLength)
-            {
-                throw new InvalidOperationException($"Image buffer shorter than expected ({byteSpan.Length} < {requiredLength}).");
-            }
-
-            return Create(byteSpan.Slice(0, requiredLength), width, height);
-        }
-
-        var rented = ArrayPool<byte>.Shared.Rent(requiredLength);
-        try
-        {
-            var rentedSpan = rented.AsSpan(0, requiredLength);
-            image.CopyPixelDataTo(rentedSpan);
-            return Create(rentedSpan, width, height);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    private bool TryConvertForSave(
+    private async Task<ScratchImage?> TryConvertForSaveAsync(
         ScratchImage source,
         DXGIFormat sourceFormat,
-        out ScratchImage result,
         CancellationToken cancellationToken,
         bool allowGpuConversion)
     {
@@ -81,17 +41,19 @@ public sealed partial class TextureDownscaleService
             sourceFormat,
             isCompressed);
 
-        if (allowGpuConversion
-            && TryConvertForSaveWithGpu(source, targetFormat, cancellationToken, out result))
+        if (allowGpuConversion)
         {
-            _logger.LogDebug("GPU Downscale convert target {TargetFormat} succeeded.", targetFormat);
-            return true;
+            var gpuResult = await TryConvertForSaveWithGpuAsync(source, targetFormat, cancellationToken).ConfigureAwait(false);
+            if (gpuResult != null)
+            {
+                _logger.LogDebug("GPU Downscale convert target {TargetFormat} succeeded.", targetFormat);
+                return gpuResult;
+            }
         }
 
         try
         {
-            result = source.Convert(targetFormat);
-            return true;
+            return source.Convert(targetFormat);
         }
         catch (Exception ex)
         {
@@ -102,12 +64,10 @@ public sealed partial class TextureDownscaleService
                 isCompressed ? " Skipping downscale." : " Falling back to B8G8R8A8.");
             if (isCompressed)
             {
-                result = default!;
-                return false;
+                return null;
             }
 
-            result = source.Convert(DXGIFormat.B8G8R8A8UNorm);
-            return true;
+            return source.Convert(DXGIFormat.B8G8R8A8UNorm);
         }
     }
 
@@ -225,7 +185,6 @@ public sealed partial class TextureDownscaleService
 
             if (!compressed)
             {
-                TryDelete(destination);
                 return false;
             }
 
@@ -238,7 +197,6 @@ public sealed partial class TextureDownscaleService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to inline compress downscaled texture {Hash} to {Target}.", hash, target);
-            TryDelete(destination);
             return false;
         }
     }
@@ -275,16 +233,16 @@ public sealed partial class TextureDownscaleService
             return;
         }
         texturePath = mutableTexturePath;
-        var originalTexturePath = texturePath;
+        var sourceTexturePath = texturePath;
+        var outputTexturePath = sourceTexturePath;
         var shouldPreserveOriginal = preserveOriginal || performanceConfig.KeepOriginalTextureFiles;
-        var redirectedToDownscaledPath = false;
 
         if (shouldPreserveOriginal
             && !string.IsNullOrWhiteSpace(hash)
-            && !IsManagedDownscaledPath(texturePath))
+            && !IsManagedDownscaledPath(sourceTexturePath))
         {
             var downscaledOutputPath = Path.Combine(GetDownscaledDirectory(), $"{hash}.tex");
-            if (!string.Equals(texturePath, downscaledOutputPath, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(sourceTexturePath, downscaledOutputPath, StringComparison.OrdinalIgnoreCase))
             {
                 if (!_fileCacheManager.CanMutateCacheFilePath(downscaledOutputPath))
                 {
@@ -300,9 +258,7 @@ public sealed partial class TextureDownscaleService
                         Directory.CreateDirectory(outputDirectory);
                     }
 
-                    File.Copy(texturePath, downscaledOutputPath, overwrite: true);
-                    texturePath = downscaledOutputPath;
-                    redirectedToDownscaledPath = true;
+                    outputTexturePath = downscaledOutputPath;
                 }
                 catch (Exception ex)
                 {
@@ -312,7 +268,7 @@ public sealed partial class TextureDownscaleService
             }
         }
 
-        var info = headerInfo ?? (TryReadTexHeader(texturePath, out var header) ? header : (TexHeaderInfo?)null);
+        var info = headerInfo ?? (TryReadTexHeader(sourceTexturePath, out var header) ? header : (TexHeaderInfo?)null);
         if (!info.HasValue)
         {
             _logger.LogTrace("Skipping auto-compress for texture {Hash}; unable to read header.", hash);
@@ -331,7 +287,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        var suggestion = TextureMetadataHelper.GetSuggestedTarget(info.Value.Format.ToString(), mapKind, texturePath);
+        var suggestion = TextureMetadataHelper.GetSuggestedTarget(info.Value.Format.ToString(), mapKind, sourceTexturePath);
         if (suggestion is null)
         {
             return;
@@ -347,27 +303,29 @@ public sealed partial class TextureDownscaleService
         _logger.LogDebug(
             "Auto-compressing texture {Hash} ({Path}) format {Format} map {MapKind} -> {Target}",
             hash,
-            texturePath,
+            sourceTexturePath,
             info.Value.Format,
             mapKind,
             target);
 
         try
         {
-            await RunWithCompressionSemaphoreAsync(
-                async () =>
-                {
-                    var includeMipMaps = !performanceConfig.SkipUncompressedTextureCompressionMipMaps;
-                    var request = new TextureCompressionRequest(texturePath, Array.Empty<string>(), target);
-                    await _textureCompressionService
-                        .ConvertTexturesAsync(new[] { request }, null, cancellationToken, requestRedraw: false, includeMipMaps: includeMipMaps, allowGpuCompression: allowGpuCompression)
-                        .ConfigureAwait(false);
-                },
-                cancellationToken).ConfigureAwait(false);
+            var includeMipMaps = !performanceConfig.SkipUncompressedTextureCompressionMipMaps;
+            var compressed = await RunWithCompressionSemaphoreAsync(
+                    () => _textureCompressionService.TryCompressTextureFileToFileAsync(
+                        sourceTexturePath,
+                        outputTexturePath,
+                        target,
+                        includeMipMaps,
+                        allowGpuCompression,
+                        cancellationToken),
+                    cancellationToken)
+                .ConfigureAwait(false);
 
-            if (redirectedToDownscaledPath)
+            if (compressed
+                && !string.Equals(sourceTexturePath, outputTexturePath, StringComparison.OrdinalIgnoreCase))
             {
-                RegisterDownscaledTexture(hash, originalTexturePath, texturePath, preserveOriginal: true);
+                RegisterDownscaledTexture(hash, sourceTexturePath, outputTexturePath, preserveOriginal: true);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -376,7 +334,7 @@ public sealed partial class TextureDownscaleService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Auto-compress failed for texture {Hash} ({Path})", hash, texturePath);
+            _logger.LogWarning(ex, "Auto-compress failed for texture {Hash} ({Path})", hash, sourceTexturePath);
         }
     }
 
@@ -390,13 +348,129 @@ public sealed partial class TextureDownscaleService
         => kind is TextureMapKind.Mask
             or TextureMapKind.Index;
 
-    private Task<bool> TryDropTopMipAsync(
+    private async Task<bool> TryFinalizeDownscaledScratchAsync(
         string hash,
         string sourcePath,
         string destination,
+        TextureMapKind mapKind,
+        bool preserveOriginal,
+        TexHeaderInfo? headerInfo,
+        DXGIFormat sourceFormat,
+        ScratchImage scratch,
+        CancellationToken cancellationToken,
+        bool allowGpuCompression,
+        TextureCompressionTarget? preferredCompressionTarget = null,
+        bool preferredCompressionIncludeMipMaps = true)
+    {
+        var attemptedInlineAutoCompression = false;
+        var shouldRunAutoCompressFallback = false;
+        var hasPreferredCompressionTarget = preferredCompressionTarget.HasValue;
+
+        try
+        {
+            if (hasPreferredCompressionTarget
+                && await TryCompressDownscaledScratchAsync(
+                        hash,
+                        destination,
+                        scratch,
+                        preferredCompressionTarget!.Value,
+                        preferredCompressionIncludeMipMaps,
+                        cancellationToken,
+                        allowGpuCompression).ConfigureAwait(false))
+            {
+                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
+                return true;
+            }
+
+            var hasInlineAutoCompressionTarget = TryResolveInlineAutoCompressionTarget(
+                sourcePath,
+                mapKind,
+                headerInfo,
+                sourceFormat,
+                out var inlineAutoCompressionTarget,
+                out var inlineAutoCompressMipMaps);
+
+            if (hasInlineAutoCompressionTarget
+                && (!hasPreferredCompressionTarget
+                    || preferredCompressionTarget!.Value != inlineAutoCompressionTarget
+                    || preferredCompressionIncludeMipMaps != inlineAutoCompressMipMaps))
+            {
+                attemptedInlineAutoCompression = true;
+                if (await TryCompressDownscaledScratchAsync(
+                        hash,
+                        destination,
+                        scratch,
+                        inlineAutoCompressionTarget,
+                        inlineAutoCompressMipMaps,
+                        cancellationToken,
+                        allowGpuCompression).ConfigureAwait(false))
+                {
+                    RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
+                    return true;
+                }
+
+                shouldRunAutoCompressFallback = true;
+            }
+
+            var saveScratch = scratch;
+            ScratchImage? convertedScratch = null;
+
+            if (!IsScratchReadyForSave(scratch, sourceFormat))
+            {
+                convertedScratch = await TryConvertForSaveAsync(scratch, sourceFormat, cancellationToken, allowGpuCompression).ConfigureAwait(false);
+                if (convertedScratch == null)
+                {
+                    return false;
+                }
+
+                saveScratch = convertedScratch;
+            }
+
+            try
+            {
+                if (!await _textureCompressionService.TrySaveScratchToFileAsync(saveScratch, destination, cancellationToken).ConfigureAwait(false))
+                {
+                    return false;
+                }
+
+                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
+
+                if (attemptedInlineAutoCompression && shouldRunAutoCompressFallback)
+                {
+                    await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                }
+
+                return true;
+            }
+            finally
+            {
+                convertedScratch?.Dispose();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to finalize downscaled texture {Hash} from {SourcePath} -> {Destination}. MapKind={MapKind}, SourceFormat={SourceFormat}, HeaderFormat={HeaderFormat}",
+                hash,
+                sourcePath,
+                destination,
+                mapKind,
+                sourceFormat,
+                headerInfo?.Format);
+            return false;
+        }
+    }
+
+    private async Task<ScratchImage?> TryCreateTrimmedScratchAsync(
+        string hash,
+        string sourcePath,
         int targetMaxDimension,
         bool onlyDownscaleUncompressed,
-        bool preserveOriginal,
         TexHeaderInfo? headerInfo = null,
         CancellationToken cancellationToken = default)
     {
@@ -411,7 +485,7 @@ public sealed partial class TextureDownscaleService
             if (!File.Exists(sourcePath))
             {
                 _logger.LogWarning("Cannot trim mip levels for texture {Hash}; source path missing: {Path}", hash, sourcePath);
-                return Task.FromResult(false);
+                return null;
             }
 
             if (header is null && TryReadTexHeader(sourcePath, out var discoveredHeader))
@@ -421,22 +495,52 @@ public sealed partial class TextureDownscaleService
 
             if (header is TexHeaderInfo info)
             {
+                originalWidth = info.Width;
+                originalHeight = info.Height;
+                originalMipLevels = info.MipLevels;
+
                 if (onlyDownscaleUncompressed && IsBlockCompressedFormat(info.Format))
                 {
                     _logger.LogTrace("Skipping mip trim for texture {Hash}; block compressed format {Format}.", hash, info.Format);
-                    return Task.FromResult(false);
+                    return null;
                 }
 
                 if (info.MipLevels <= 1)
                 {
-                    return Task.FromResult(false);
+                    return null;
                 }
 
                 var headerDepth = info.Depth == 0 ? 1 : info.Depth;
                 if (!ShouldTrimDimensions(info.Width, info.Height, headerDepth, targetMaxDimension))
                 {
-                    return Task.FromResult(false);
+                    return null;
                 }
+
+                var headerTargetSize = CalculateTargetSize(info.Width, info.Height, targetMaxDimension);
+                dropCount = CalculateDropCount(info.Width, info.Height, info.MipLevels, headerTargetSize.width, headerTargetSize.height);
+                if (dropCount <= 0)
+                {
+                    return null;
+                }
+            }
+
+            var gpuEnabled = _playerPerformanceConfigService.Current.EnableGpuTextureProcessing;
+            if (!gpuEnabled
+                && TexFileHelper.TryLoadMipChain(sourcePath, dropCount, out var partialTrimmed)
+                && partialTrimmed != null)
+            {
+                var partialTrimTelemetry = default(TextureTelemetryData);
+                TextureProcessingTelemetry.SetDimensions(
+                    ref partialTrimTelemetry,
+                    header?.Width ?? 0,
+                    header?.Height ?? 0,
+                    partialTrimmed.Meta.Width,
+                    partialTrimmed.Meta.Height,
+                    partialTrimmed.Meta.MipLevels,
+                    (DXGIFormat)(int)partialTrimmed.Meta.Format);
+                TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "mip trim", partialTrimTelemetry, sourcePath, "partial load");
+                _logger.LogDebug("CPU trimmed {DropCount} top mip level(s) for texture {Hash} with partial mip load.", dropCount, hash);
+                return partialTrimmed;
             }
 
             using var original = TexFileHelper.Load(sourcePath);
@@ -446,32 +550,29 @@ public sealed partial class TextureDownscaleService
             originalMipLevels = meta.MipLevels;
             if (meta.MipLevels <= 1)
             {
-                return Task.FromResult(false);
+                return null;
             }
 
             if (!ShouldTrim(meta, targetMaxDimension))
             {
-                return Task.FromResult(false);
+                return null;
             }
 
             var targetSize = CalculateTargetSize(meta.Width, meta.Height, targetMaxDimension);
             dropCount = CalculateDropCount(meta, targetSize.width, targetSize.height);
             if (dropCount <= 0)
             {
-                return Task.FromResult(false);
+                return null;
             }
 
-            var gpuEnabled = _playerPerformanceConfigService.Current.EnableGpuTextureCompression;
-            if (gpuEnabled && TryTrimMipChainWithGpu(original, dropCount, cancellationToken, out var gpuTrimmed))
+            if (gpuEnabled)
             {
-                using (gpuTrimmed)
+                var gpuTrimmed = await TryTrimMipChainWithGpuAsync(original, dropCount, cancellationToken).ConfigureAwait(false);
+                if (gpuTrimmed != null)
                 {
-                    TexFileHelper.Save(destination, gpuTrimmed);
+                    _logger.LogDebug("GPU trimmed {DropCount} top mip level(s) for texture {Hash}.", dropCount, hash);
+                    return gpuTrimmed;
                 }
-
-                RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
-                _logger.LogDebug("GPU trimmed {DropCount} top mip level(s) for texture {Hash} -> {Path}", dropCount, hash, destination);
-                return Task.FromResult(true);
             }
 
             var cpuTrimTelemetry = default(TextureTelemetryData);
@@ -484,15 +585,11 @@ public sealed partial class TextureDownscaleService
                 meta.MipLevels - dropCount,
                 (DXGIFormat)(int)meta.Format);
             var trimStart = TextureProcessingTelemetry.BeginStage();
-            using var trimmed = TrimMipChain(original, dropCount);
+            var trimmed = TrimMipChain(original, dropCount);
             TextureProcessingTelemetry.EndStage(ref cpuTrimTelemetry, TextureTelemetryStage.Trim, trimStart);
-            var saveStart = TextureProcessingTelemetry.BeginStage();
-            TexFileHelper.Save(destination, trimmed);
-            TextureProcessingTelemetry.EndStage(ref cpuTrimTelemetry, TextureTelemetryStage.Save, saveStart);
-            RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "mip trim", cpuTrimTelemetry, destination);
-            _logger.LogDebug("CPU trimmed {DropCount} top mip level(s) for texture {Hash} -> {Path}", dropCount, hash, destination);
-            return Task.FromResult(true);
+            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "mip trim", cpuTrimTelemetry, sourcePath);
+            _logger.LogDebug("CPU trimmed {DropCount} top mip level(s) for texture {Hash}.", dropCount, hash);
+            return trimmed;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -502,10 +599,9 @@ public sealed partial class TextureDownscaleService
         {
             _logger.LogWarning(
                 ex,
-                "Failed to trim mips for texture {Hash} from {SourcePath} -> {Destination}. TargetMax={TargetMaxDimension}, OnlyUncompressed={OnlyDownscaleUncompressed}, HeaderFormat={HeaderFormat}, OriginalSize={OriginalWidth}x{OriginalHeight}, OriginalMipLevels={OriginalMipLevels}, DropAttempt={DropCount}",
+                "Failed to build trimmed mip chain for texture {Hash} from {SourcePath}. TargetMax={TargetMaxDimension}, OnlyUncompressed={OnlyDownscaleUncompressed}, HeaderFormat={HeaderFormat}, OriginalSize={OriginalWidth}x{OriginalHeight}, OriginalMipLevels={OriginalMipLevels}, DropAttempt={DropCount}",
                 hash,
                 sourcePath,
-                destination,
                 targetMaxDimension,
                 onlyDownscaleUncompressed,
                 header?.Format,
@@ -513,22 +609,24 @@ public sealed partial class TextureDownscaleService
                 originalHeight,
                 originalMipLevels,
                 dropCount);
-            TryDelete(destination);
-            return Task.FromResult(false);
+            return null;
         }
     }
 
     private static int CalculateDropCount(in TexMeta meta, int targetWidth, int targetHeight)
+        => CalculateDropCount(meta.Width, meta.Height, meta.MipLevels, targetWidth, targetHeight);
+
+    private static int CalculateDropCount(int width, int height, int mipLevels, int targetWidth, int targetHeight)
     {
         var drop = 0;
-        var width = meta.Width;
-        var height = meta.Height;
+        var currentWidth = width;
+        var currentHeight = height;
 
-        while ((width > targetWidth || height > targetHeight) && drop + 1 < meta.MipLevels)
+        while ((currentWidth > targetWidth || currentHeight > targetHeight) && drop + 1 < mipLevels)
         {
             drop++;
-            width = ReduceDimension(width);
-            height = ReduceDimension(height);
+            currentWidth = ReduceDimension(currentWidth);
+            currentHeight = ReduceDimension(currentHeight);
         }
 
         return drop;
@@ -611,6 +709,9 @@ public sealed partial class TextureDownscaleService
 
     private static int ReduceDimension(int value)
         => value <= 1 ? 1 : Math.Max(1, value / 2);
+
+    private static bool IsScratchReadyForSave(ScratchImage scratch, DXGIFormat sourceFormat)
+        => scratch.Meta.Format == ResolveDownscaleSaveTargetFormat(sourceFormat);
 
     private static bool ShouldTrim(in TexMeta meta, int targetMaxDimension)
     {

@@ -8,7 +8,6 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -19,6 +18,7 @@ using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 
 namespace LightlessSync.UI.Components;
@@ -49,7 +49,7 @@ public class DrawUserPair
     private TooltipSnapshot _tooltipSnapshot = TooltipSnapshot.Empty;
     private string _cachedTooltip = string.Empty;
 
-    public DrawUserPair(
+    internal DrawUserPair(
         string id,
         PairUiEntry uiEntry,
         Pair? legacyPair,
@@ -741,6 +741,7 @@ public class DrawUserPair
         {
             ImGui.OpenPopup("User Flyout Menu");
         }
+        DrawListIconButtonHighlight();
 
         currentRightSide -= (pauseButtonSize.X + spacingX);
         ImGui.SameLine(currentRightSide);
@@ -755,6 +756,7 @@ public class DrawUserPair
             perm.SetPaused(!perm.IsPaused());
             _ = _apiController.UserSetPairPermissions(new(_pair.UserData, perm));
         }
+        DrawListIconButtonHighlight();
 
         var hovered = ImGui.IsItemHovered(
             ImGuiHoveredFlags.AllowWhenDisabled |
@@ -913,6 +915,33 @@ public class DrawUserPair
                         }
                         ImGui.EndPopup();
                     }
+                }
+            }
+
+            var recentSoundActivity = _configService.Current.ShowRecentSoundActivityInPairList
+                ? _pair.RecentSoundActivity
+                : null;
+            if (recentSoundActivity is not null)
+            {
+                var activityIcon = FontAwesomeIcon.VolumeUp;
+                var activityColor = UIColors.Get("LightlessGreen");
+
+                currentRightSide -= (_uiSharedService.GetIconSize(activityIcon).X + spacingX);
+                ImGui.SameLine(currentRightSide);
+
+                var alpha = recentSoundActivity.IsCurrentlyPlaying ? 1.0f : 0.85f;
+                using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+                    _uiSharedService.IconText(activityIcon, activityColor);
+
+                var soundHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+                if (_uiSharedService.LightlessTooltipReady($"sound_activity_{_pair.UserData.UID}", soundHovered, 0.08f))
+                {
+                    UiSharedService.DrawLightlessTooltip(() => DrawRecentSoundTooltip(recentSoundActivity));
+                }
+
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
+                {
+                    DisableSoundSyncForPair();
                 }
             }
 
@@ -1079,6 +1108,111 @@ public class DrawUserPair
         }
 
         return currentRightSide - spacingX;
+    }
+
+    private void DrawRecentSoundTooltip(PairSoundActivityInfo activity)
+    {
+        if (activity.IsCurrentlyPlaying)
+        {
+            ImGui.TextUnformatted("Currently playing");
+        }
+        else
+        {
+            ImGui.TextUnformatted($"Played {FormatRecentSoundAge(activity.LastObservedAtUtc)}");
+        }
+
+        var displayName = GetSoundActivityDisplayName(activity.GamePath);
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
+        if (!string.IsNullOrEmpty(displayName))
+        {
+            ImGui.TextUnformatted($"Sound: {displayName}");
+        }
+
+        ImGui.TextUnformatted($"Source: {GetSoundActivitySourceLabel(activity.SourceObjectKind)}");
+        ImGui.TextUnformatted($"Played {activity.ObservedLoadCount.ToString(CultureInfo.InvariantCulture)} {(activity.ObservedLoadCount > 1 ? "times" : "time")}");
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        ImGui.TextUnformatted($"CTRL + Click to disable sound sync with {_pair?.UserData.AliasOrUID ?? "unknown"}");
+    }
+
+    private void DisableSoundSyncForPair()
+    {
+        if (_pair is null)
+        {
+            return;
+        }
+
+        var permissions = _pair.UserPair!.OwnPermissions;
+        permissions.SetSticky(true);
+        permissions.SetDisableSounds(true);
+        _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(_pair.UserData, permissions));
+        _pair.ClearRecentSoundActivity();
+    }
+
+    private static string GetSoundActivityDisplayName(string gamePath)
+    {
+        if (string.IsNullOrWhiteSpace(gamePath))
+        {
+            return string.Empty;
+        }
+
+        var separatorIndex = gamePath.LastIndexOf('/');
+        return separatorIndex >= 0 && separatorIndex + 1 < gamePath.Length
+            ? gamePath[(separatorIndex + 1)..]
+            : gamePath;
+    }
+
+    private static string GetSoundActivitySourceLabel(API.Data.Enum.ObjectKind objectKind)
+        => objectKind switch
+        {
+            API.Data.Enum.ObjectKind.Player => "Player",
+            API.Data.Enum.ObjectKind.Companion => "Companion",
+            API.Data.Enum.ObjectKind.MinionOrMount => "Minion or Mount",
+            API.Data.Enum.ObjectKind.Pet => "Pet",
+            _ => objectKind.ToString(),
+        };
+
+    private static string FormatRecentSoundAge(DateTime observedAtUtc)
+    {
+        var delta = DateTime.UtcNow - observedAtUtc;
+        if (delta <= TimeSpan.FromSeconds(2))
+        {
+            return "just now";
+        }
+
+        if (delta.TotalHours >= 1)
+        {
+            return $"{Math.Floor(delta.TotalHours).ToString(CultureInfo.InvariantCulture)}h {delta.Minutes:D2}m ago";
+        }
+
+        if (delta.TotalMinutes >= 1)
+        {
+            return $"{Math.Floor(delta.TotalMinutes).ToString(CultureInfo.InvariantCulture)}m {delta.Seconds:D2}s ago";
+        }
+
+        return $"{Math.Max(delta.Seconds, 1).ToString(CultureInfo.InvariantCulture)}s ago";
+    }
+
+    private void DrawListIconButtonHighlight()
+    {
+        var isActive = ImGui.IsItemActive();
+        var isHovered = isActive || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        if (isHovered)
+        {
+            Selune.RegisterHighlight(
+                ImGui.GetItemRectMin(),
+                ImGui.GetItemRectMax(),
+                SeluneHighlightMode.Both,
+                borderOnly: true,
+                borderThicknessOverride: 4f,
+                exactSize: true,
+                clipToElement: true,
+                roundingOverride: ImGui.GetStyle().FrameRounding,
+                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
+                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+        }
     }
 
     private void StartPairAssetReprocess(bool textureOptimizationsEnabled, bool modelOptimizationsEnabled)

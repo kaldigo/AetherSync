@@ -1,65 +1,48 @@
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> apply state coordinator backed by pair state callbacks </summary>
-internal sealed class PairApplyState : IPairApplyState
+/// <summary> owns transient apply intent and performance metric dirtiness </summary>
+internal sealed class PairApplyState(PairApplyState.Runtime runtime)
 {
-    private readonly Func<bool> _forceApplyCustomization;
-    private readonly Action<bool> _setForceApplyCustomization;
-    private readonly Func<bool> _forceApplyMods;
-    private readonly Action<bool> _setForceApplyMods;
-    private readonly Action _resetTransientApplyState;
-    private readonly Func<long> _lastAppliedApproximateVramBytes;
-    private readonly Func<long> _lastAppliedApproximateEffectiveVramBytes;
-    private readonly Func<long> _lastAppliedDataTris;
-    private readonly Func<long> _lastAppliedApproximateEffectiveTris;
-
     private int _performanceMetricsDirty = 1;
+    public bool ForceApplyCustomization { get; private set; }
+    public bool ForceApplyMods { get; private set; }
 
-    public PairApplyState(
-        Func<bool> forceApplyCustomization,
-        Action<bool> setForceApplyCustomization,
-        Func<bool> forceApplyMods,
-        Action<bool> setForceApplyMods,
-        Action resetTransientApplyState,
-        Func<long> lastAppliedApproximateVramBytes,
-        Func<long> lastAppliedApproximateEffectiveVramBytes,
-        Func<long> lastAppliedDataTris,
-        Func<long> lastAppliedApproximateEffectiveTris)
-    {
-        _forceApplyCustomization = forceApplyCustomization;
-        _setForceApplyCustomization = setForceApplyCustomization;
-        _forceApplyMods = forceApplyMods;
-        _setForceApplyMods = setForceApplyMods;
-        _resetTransientApplyState = resetTransientApplyState;
-        _lastAppliedApproximateVramBytes = lastAppliedApproximateVramBytes;
-        _lastAppliedApproximateEffectiveVramBytes = lastAppliedApproximateEffectiveVramBytes;
-        _lastAppliedDataTris = lastAppliedDataTris;
-        _lastAppliedApproximateEffectiveTris = lastAppliedApproximateEffectiveTris;
-    }
+    internal sealed record Runtime(
+        Action ResetTransientApplyState,
+        Func<long> LastAppliedApproximateVramBytes,
+        Func<long> LastAppliedApproximateEffectiveVramBytes,
+        Func<long> LastAppliedDataTris,
+        Func<long> LastAppliedApproximateEffectiveTris);
 
     public void SetForceApplyCustomization(bool value)
     {
-        if (_forceApplyCustomization() == value)
+        if (ForceApplyCustomization == value)
         {
             return;
         }
 
-        _setForceApplyCustomization(value);
+        ForceApplyCustomization = value;
     }
 
     public void SetForceApplyMods(bool value)
     {
-        if (_forceApplyMods() == value)
+        if (ForceApplyMods == value)
         {
             return;
         }
 
-        _setForceApplyMods(value);
+        ForceApplyMods = value;
+    }
+
+    public void AccumulateRetryIntent(bool forceApplyCustomization, bool forceApplyMods)
+    {
+        SetForceApplyCustomization(ForceApplyCustomization || forceApplyCustomization);
+        SetForceApplyMods(ForceApplyMods || forceApplyMods);
     }
 
     public bool ConsumeForceApplyMods()
     {
-        if (!_forceApplyMods())
+        if (!ForceApplyMods)
         {
             return false;
         }
@@ -70,9 +53,9 @@ internal sealed class PairApplyState : IPairApplyState
 
     public void ResetApplyState()
     {
-        _setForceApplyCustomization(false);
-        _setForceApplyMods(false);
-        _resetTransientApplyState();
+        ForceApplyCustomization = false;
+        ForceApplyMods = false;
+        runtime.ResetTransientApplyState();
     }
 
     public void MarkPerformanceMetricsDirty()
@@ -86,9 +69,7 @@ internal sealed class PairApplyState : IPairApplyState
     }
 
     private bool IsPerformanceMetricsDirty()
-    {
-        return Volatile.Read(ref _performanceMetricsDirty) != 0;
-    }
+        => Volatile.Read(ref _performanceMetricsDirty) != 0;
 
     public bool ShouldRecomputePerformanceMetrics(bool forceRecompute = false)
     {
@@ -102,15 +83,9 @@ internal sealed class PairApplyState : IPairApplyState
             return true;
         }
 
-        return _lastAppliedApproximateVramBytes() < 0
-            || _lastAppliedApproximateEffectiveVramBytes() < 0
-            || _lastAppliedDataTris() < 0
-            || _lastAppliedApproximateEffectiveTris() < 0;
-    }
-
-    public bool ShouldRecomputePerformanceMetrics(string dataHash, bool forceRecompute = false)
-    {
-        _ = dataHash;
-        return ShouldRecomputePerformanceMetrics(forceRecompute);
+        return runtime.LastAppliedApproximateVramBytes() < 0
+            || runtime.LastAppliedApproximateEffectiveVramBytes() < 0
+            || runtime.LastAppliedDataTris() < 0
+            || runtime.LastAppliedApproximateEffectiveTris() < 0;
     }
 }

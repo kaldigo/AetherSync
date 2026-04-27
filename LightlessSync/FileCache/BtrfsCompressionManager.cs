@@ -11,6 +11,15 @@ public enum BtrfsCompressionAlgorithm
     Lzo = 2,
 }
 
+public enum BtrfsCliStatus
+{
+    Unknown = 0,
+    Available = 1,
+    NotFound = 2,
+    NotPermitted = 3,
+    Failed = 4,
+}
+
 public sealed class BtrfsCompressionManager
 {
     private readonly ILogger<BtrfsCompressionManager> _logger;
@@ -53,14 +62,70 @@ public sealed class BtrfsCompressionManager
     public string? LinuxPath { get; private set; }
 
     /// <summary>
-    /// Called by CacheMonitor when btrfs storage is detected. Reads the current
-    /// compression state from the filesystem.
+    /// Whether the btrfs CLI binary is available and working.
+    /// </summary>
+    public BtrfsCliStatus CliStatus { get; private set; } = BtrfsCliStatus.Unknown;
+
+    /// <summary>
+    /// Diagnostic detail when CliStatus is Failed. Null otherwise.
+    /// </summary>
+    public string? FailureDetail { get; private set; }
+
+    /// <summary>
+    /// Whether we can actually run btrfs CLI commands (filesystem is btrfs AND CLI works).
+    /// </summary>
+    public bool IsCliAvailable => CliStatus == BtrfsCliStatus.Available;
+
+    /// <summary>
+    /// Called by CacheMonitor when btrfs storage is detected. Probes for the btrfs CLI
+    /// and reads the current compression state if available.
     /// </summary>
     public void Initialize(string storageDirectory)
     {
         _storageDirectory = storageDirectory;
-        LinuxPath = LinuxProcessHelper.ResolvePaths(storageDirectory).linuxPath;
-        Refresh();
+
+        // This is some hacky stuff. Swallow any exceptions.
+        try
+        {
+            LinuxPath = LinuxProcessHelper.ResolvePaths(storageDirectory).linuxPath;
+
+            // Probe for btrfs CLI availability
+            var (_, stdout, stderr, exitCode) = LinuxProcessHelper.RunShell(
+                "btrfs --version", timeout: TimeSpan.FromSeconds(5));
+
+            // Check stdout regardless of exit code. Wine doesn't seem to reliably report
+            // exit codes for native Linux commands, so ok may be false even on success...
+            if (stdout.Contains("btrfs-progs", StringComparison.OrdinalIgnoreCase))
+            {
+                CliStatus = BtrfsCliStatus.Available;
+                _logger.LogInformation("btrfs CLI available: {version}", stdout.Trim());
+            }
+            else if (LinuxProcessHelper.IsCommandNotFound(stderr, exitCode))
+            {
+                CliStatus = BtrfsCliStatus.NotFound;
+                _logger.LogWarning("btrfs CLI not found (exit {exitCode}): {stderr}", exitCode, stderr.Trim());
+            }
+            else if (LinuxProcessHelper.IsPermissionDenied(stderr))
+            {
+                CliStatus = BtrfsCliStatus.NotPermitted;
+                _logger.LogWarning("btrfs CLI not permitted (exit {exitCode}): {stderr}", exitCode, stderr.Trim());
+            }
+            else
+            {
+                CliStatus = BtrfsCliStatus.Failed;
+                FailureDetail = stderr.Trim();
+                _logger.LogWarning("btrfs CLI probe failed (exit {exitCode}): stdout='{stdout}', stderr='{stderr}'",
+                    exitCode, stdout.Trim(), stderr.Trim());
+            }
+        }
+        catch (Exception ex)
+        {
+            CliStatus = BtrfsCliStatus.Failed;
+            _logger.LogWarning(ex, "btrfs CLI probe failed");
+        }
+
+        if (CliStatus == BtrfsCliStatus.Available)
+            Refresh();
     }
 
     /// <summary>
@@ -75,7 +140,7 @@ public sealed class BtrfsCompressionManager
     /// </summary>
     public Task ApplyCompression(BtrfsCompressionAlgorithm algorithm, Action<string>? onError = null)
     {
-        if (_storageDirectory == null) return Task.CompletedTask;
+        if (_storageDirectory == null || CliStatus != BtrfsCliStatus.Available) return Task.CompletedTask;
 
         // Optimistic update so any settings UIs don't flicker
         CurrentAlgorithm = algorithm;
@@ -104,6 +169,7 @@ public sealed class BtrfsCompressionManager
     public void Refresh()
     {
         if (_storageDirectory == null) return;
+        if (CliStatus != BtrfsCliStatus.Available) return;
 
         try
         {
@@ -127,18 +193,23 @@ public sealed class BtrfsCompressionManager
     {
         if (_storageDirectory == null)
             throw new InvalidOperationException("BtrfsCompressionManager not initialized");
+        if (CliStatus != BtrfsCliStatus.Available)
+            throw new InvalidOperationException("btrfs CLI is not available");
 
         var quotedPath = QuotedLinuxPath(_storageDirectory);
         var algorithm = CurrentAlgorithm ?? _defaultAlgorithm;
         var algoValue = AlgorithmToPropertyValue(algorithm);
-        var (ok, _, stderr, exitCode) = LinuxProcessHelper.RunShell(
+        var (_, _, stderr, exitCode) = LinuxProcessHelper.RunShell(
             $"btrfs filesystem defragment -r -c{algoValue} {quotedPath}",
             token: token, timeout: Timeout.InfiniteTimeSpan);
 
-        if (!ok)
+        // Exit code is unreliable under Wine. Filter out known noise (LD_PRELOAD etc.)
+        // and check if any real errors remain.
+        var filteredStderr = LinuxProcessHelper.FilterStderr(stderr);
+        if (!string.IsNullOrEmpty(filteredStderr))
         {
             throw new InvalidOperationException(
-                $"Failed to btrfs defragment {quotedPath}: exit code {exitCode}, stderr {stderr}");
+                $"Failed to btrfs defragment {quotedPath}: exit code {exitCode}, stderr {filteredStderr}");
         }
     }
 
@@ -176,7 +247,6 @@ public sealed class BtrfsCompressionManager
             quotedPath, ok, exitCode, stdout.Trim(), stderr.Trim());
 
         // Output format: "compression=zstd\n", or empty when unset.
-        // Parse stdout regardless of exit code. Wine can report -1 even on success.
         var value = stdout.Trim();
         const string prefix = "compression=";
         if (value.StartsWith(prefix, StringComparison.Ordinal))
@@ -199,11 +269,13 @@ public sealed class BtrfsCompressionManager
             };
         }
 
-        // Empty stdout: either compression is unset (success) or the command failed
-        if (!ok && !string.IsNullOrWhiteSpace(stderr))
+        // Empty stdout: either compression is unset (success) or the command failed.
+        // Filter out known noise (LD_PRELOAD etc.) and check for real btrfs errors.
+        var filteredStderr = LinuxProcessHelper.FilterStderr(stderr);
+        if (!string.IsNullOrEmpty(filteredStderr))
         {
             _logger.LogWarning("btrfs property get failed for {path}: exit {exitCode}, stderr '{stderr}'",
-                quotedPath, exitCode, stderr);
+                quotedPath, exitCode, filteredStderr);
             return null;
         }
 
@@ -214,13 +286,18 @@ public sealed class BtrfsCompressionManager
     {
         var quotedPath = QuotedLinuxPath(path);
         var algoValue = AlgorithmToPropertyValue(algorithm);
-        var (ok, _, stderr, exitCode) = LinuxProcessHelper.RunShell(
+        var (_, _, stderr, exitCode) = LinuxProcessHelper.RunShell(
             $"btrfs property set {quotedPath} compression {algoValue}");
 
-        if (!ok)
+        // Verify the property was actually set. Exit code is unreliable under Wine,
+        // and stderr may contain unrelated noise (like Steam LD_PRELOAD warnings).
+        var actual = GetDirectoryCompression(path);
+        if (actual != algorithm)
         {
+            var filteredStderr = LinuxProcessHelper.FilterStderr(stderr);
             throw new InvalidOperationException(
-                $"Failed to set btrfs compression on {quotedPath}: exit code {exitCode}, stderr {stderr}");
+                $"Failed to set btrfs compression on {quotedPath}: expected {algorithm}, got {actual}. " +
+                $"exit code {exitCode}, stderr {filteredStderr}");
         }
     }
 }

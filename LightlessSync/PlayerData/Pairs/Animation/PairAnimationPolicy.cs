@@ -1,52 +1,42 @@
+using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services;
+using LightlessSync.Services.Animation;
 using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 using PlayerCharacterDataFragment = LightlessSync.PlayerData.Data.CharacterDataFragmentPlayer;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> thin animation policy backed by delegates </summary>
-internal sealed partial class PairAnimationPolicy : IPairAnimationPolicy
+/// <summary> owns incoming and outgoing pap filtering for a pair </summary>
+internal sealed partial class PairAnimationPolicy : IPairAnimationPolicy, IDisposable
 {
-    private Func<GameObjectHandler, ApiCharacterData, Dictionary<(string GamePath, string? Hash), string>, CancellationToken, Task<int>>? _stripIncompatiblePap;
-    private Func<Dictionary<string, List<ushort>>?, PlayerCharacterDataFragment, CancellationToken, Task>? _verifyOutgoingPlayerAnimationBones;
+    private AnimationValidationSnapshotBuilder? _lastSnapshotBuilder;
 
-    public PairAnimationPolicy(Func<GameObjectHandler, ApiCharacterData, Dictionary<(string GamePath, string? Hash), string>, CancellationToken, Task<int>> stripIncompatiblePap)
-        : this(stripIncompatiblePap, static (_, _, _) => Task.CompletedTask)
-    {
-    }
+    public AnimationValidationSnapshotBuilder? LastSnapshotBuilder => _lastSnapshotBuilder;
 
-    public PairAnimationPolicy(Func<Dictionary<string, List<ushort>>?, PlayerCharacterDataFragment, CancellationToken, Task> verifyOutgoingPlayerAnimationBones)
-        : this(static (_, _, _, _) => Task.FromResult(0), verifyOutgoingPlayerAnimationBones)
-    {
-    }
-
-    public PairAnimationPolicy(
-        Func<GameObjectHandler, ApiCharacterData, Dictionary<(string GamePath, string? Hash), string>, CancellationToken, Task<int>> stripIncompatiblePap,
-        Func<Dictionary<string, List<ushort>>?, PlayerCharacterDataFragment, CancellationToken, Task> verifyOutgoingPlayerAnimationBones)
-    {
-        _stripIncompatiblePap = stripIncompatiblePap;
-        _verifyOutgoingPlayerAnimationBones = verifyOutgoingPlayerAnimationBones;
-    }
 
     public Task<int> StripIncompatiblePapAsync(
         GameObjectHandler handlerForApply,
-        ApiCharacterData charaData,
+        ApiCharacterData desiredData,
+        PairModApplyState modApplyState,
         Dictionary<(string GamePath, string? Hash), string> papOnly,
         CancellationToken token)
-    {
-        return _stripIncompatiblePap?.Invoke(handlerForApply, charaData, papOnly, token) ?? Task.FromResult(0);
-    }
-
-    public bool IsBlockedPapHash(string? hash)
-    {
-        return !string.IsNullOrWhiteSpace(hash) && IsBlockedPapHashInternal(hash);
-    }
+        => _getLogIdentifier != null
+            ? StripIncompatiblePapCoreAsync(handlerForApply, desiredData, modApplyState, papOnly, token)
+            : throw new InvalidOperationException("Incoming animation policy not configured");
 
     public Task VerifyOutgoingPlayerAnimationBonesAsync(
-        Dictionary<string, List<ushort>>? playerBoneIndices,
+        IReadOnlyList<SkeletonDefinition>? playerSkeletons,
         PlayerCharacterDataFragment fragment,
         CancellationToken token)
-    {
-        return _verifyOutgoingPlayerAnimationBones?.Invoke(playerBoneIndices, fragment, token) ?? Task.CompletedTask;
-    }
+        => _fileCacheManager != null
+            ? VerifyOutgoingPlayerAnimationBonesCoreAsync(playerSkeletons, fragment, token)
+            : throw new InvalidOperationException("Outgoing animation policy not configured");
+
+    public bool IsBlockedPapHash(string? hash)
+        => !string.IsNullOrWhiteSpace(hash) && IsBlockedPapHashInternal(hash);
+
+    public void Dispose()
+        => DisposeIncomingPapRebuildCache();
+
 }

@@ -9,6 +9,10 @@ internal interface IPairOutboundDistributionCoordinator
 
     void QueueUsers(IEnumerable<UserData> users);
 
+    void HoldUsersForFullSync(IEnumerable<UserData> users);
+
+    int QueueHeldUsersForFullSync(IEnumerable<UserData> users);
+
     void ClearPendingUsers();
 
     void PushCharacterData(bool forced = false);

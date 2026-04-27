@@ -641,10 +641,11 @@ public static class SeStringUtils
         drawList ??= ImGui.GetWindowDrawList();
 
         var usedFont = font ?? ImGui.GetFont();
+        var scaledFontSize = usedFont.FontSize * ImGuiHelpers.GlobalScale;
         var drawParams = new SeStringDrawParams
         {
             Font = usedFont,
-            FontSize = usedFont.FontSize,
+            FontSize = scaledFontSize,
             Color = ImGui.GetColorU32(ImGuiCol.Text),
             WrapWidth = wrapWidth,
             TargetDrawList = drawList,

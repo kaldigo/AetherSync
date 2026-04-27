@@ -7,12 +7,14 @@ namespace LightlessSync.FileCache;
 
 internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposable
 {
+    private static readonly TimeSpan DisposeConnectTimeout = TimeSpan.FromMilliseconds(250);
+
     private readonly ILogger<ExternalCompactionExecutor> _logger;
     private readonly ICompactorContext _context;
     private readonly TimeSpan _timeout = TimeSpan.FromMinutes(5);
     private readonly string _pipeName;
     private Process? _workerProcess;
-    private bool _disposed;
+    private int _disposeState;
     private readonly Lock _sync = new();
 
     public ExternalCompactionExecutor(ILogger<ExternalCompactionExecutor> logger, ICompactorContext context)
@@ -25,6 +27,9 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
     public bool TryCompact(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return false;
+
+        if (Volatile.Read(ref _disposeState) != 0)
             return false;
 
         if (!EnsureWorkerRunning())
@@ -49,35 +54,44 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
             return;
 
-        _disposed = true;
+        Process? workerProcess;
+        lock (_sync)
+        {
+            workerProcess = _workerProcess;
+            _workerProcess = null;
+        }
+
+        if (workerProcess is null)
+            return;
+
+        _logger.LogTrace("Disposing ExternalCompactionExecutor");
 
         try
         {
-            SendRequest(new CompactorRequest { Type = "shutdown" }, out _);
+            TrySendShutdownRequest();
         }
-        catch
+        catch (Exception ex)
         {
-            // ignore
+            _logger.LogDebug(ex, "External compactor shutdown request failed during dispose.");
         }
 
-        lock (_sync)
-        {
-            if (_workerProcess is null)
-                return;
-
-            TryKill(_workerProcess);
-            _workerProcess.Dispose();
-            _workerProcess = null;
-        }
+        TryKill(workerProcess);
+        workerProcess.Dispose();
     }
 
     private bool EnsureWorkerRunning()
     {
+        if (Volatile.Read(ref _disposeState) != 0)
+            return false;
+
         lock (_sync)
         {
+            if (Volatile.Read(ref _disposeState) != 0)
+                return false;
+
             if (_workerProcess is { HasExited: false })
                 return true;
 
@@ -154,6 +168,23 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             _logger.LogDebug(ex, "Failed to parse compactor response.");
             return false;
         }
+    }
+
+    private void TrySendShutdownRequest()
+    {
+        using var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.Out, PipeOptions.Asynchronous);
+
+        try
+        {
+            pipe.Connect((int)DisposeConnectTimeout.TotalMilliseconds);
+        }
+        catch
+        {
+            return;
+        }
+
+        using var writer = new StreamWriter(pipe) { AutoFlush = true };
+        writer.WriteLine(JsonSerializer.Serialize(new CompactorRequest { Type = "shutdown" }));
     }
 
     private string? ResolveWorkerPath()

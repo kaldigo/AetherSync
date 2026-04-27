@@ -16,9 +16,7 @@ internal sealed partial class PairHandler
         }
 
         if (msg.ObjectKind != DalamudObjectKind.Player)
-        {
             return;
-        }
 
         if (string.IsNullOrEmpty(Ident))
         {
@@ -26,27 +24,31 @@ internal sealed partial class PairHandler
         }
 
         if (!_actorObjectService.TryGetTrackedDescriptor(msg.Address, out var descriptor)
-            && !_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out descriptor))
+            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(msg.Address, out descriptor))
         {
             return;
         }
 
-        if (!TryResolveDescriptorHashFromAddressLive(descriptor, out var hashedCid))
+        var hashedCid = !string.IsNullOrEmpty(msg.HashedContentId)
+            ? msg.HashedContentId
+            : descriptor.HashedContentId;
+        if (string.IsNullOrEmpty(hashedCid)
+            && !TryResolveDescriptorHashFromAddressLive(descriptor, out hashedCid))
         {
             return;
         }
 
         if (!IsIdentHash(hashedCid))
         {
-            if (_charaHandler is not null && _charaHandler.Address == msg.Address)
+            if (_currentTrackedAddress == msg.Address || _lastKnownAddress == msg.Address)
             {
-                HandleVisibilityLoss(logChange: true, cancellationReason: "hash mismatch");
+                HandleVisibilityLoss(cancellationReason: "hash mismatch");
             }
 
             return;
         }
 
-        HandleActorTracked(descriptor);
+        _ = HandleActorTracked(descriptor, trustedHashedCid: hashedCid);
     }
 
     private void HandleActorAddressUntracked(ActorAddressUntrackedMessage msg)
@@ -56,12 +58,57 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (_charaHandler is null || _charaHandler.Address != msg.Address)
+        if (msg.ObjectKind != DalamudObjectKind.Player)
+            return;
+
+        if (_currentTrackedAddress != msg.Address && _lastKnownAddress != msg.Address)
         {
             return;
         }
 
-        HandleVisibilityLoss(logChange: true);
+        if (!string.IsNullOrEmpty(msg.HashedContentId) && !IsIdentHash(msg.HashedContentId))
+        {
+            return;
+        }
+
+        HandleVisibilityLoss(cancellationReason: $"tracked address untracked ({msg.Name} idx={msg.ObjectIndex})");
+    }
+
+    private void HandleActorAddressReplaced(ActorAddressReplacedMessage msg)
+    {
+        if (msg.OldAddress == nint.Zero || msg.NewAddress == nint.Zero || msg.OldAddress == msg.NewAddress)
+        {
+            return;
+        }
+
+        if (msg.ObjectKind != DalamudObjectKind.Player)
+            return;
+
+        if (_currentTrackedAddress != msg.OldAddress && _lastKnownAddress != msg.OldAddress)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(msg.HashedContentId) && !IsIdentHash(msg.HashedContentId))
+        {
+            return;
+        }
+
+        if (!_actorObjectService.TryGetTrackedDescriptor(msg.NewAddress, out var replacement)
+            && !TryResolveActorDescriptorByHash(out replacement))
+        {
+            return;
+        }
+
+        if (replacement.Address == nint.Zero || replacement.Address == msg.OldAddress)
+        {
+            return;
+        }
+
+        var trustedHash = !string.IsNullOrEmpty(msg.HashedContentId)
+            ? msg.HashedContentId
+            : replacement.HashedContentId;
+        _ = HandleActorTracked(replacement, allowVisibleRebind: true, trustedHashedCid: trustedHash);
     }
 
     private void TryAdoptLastKnownAddress()
@@ -76,39 +123,50 @@ internal sealed partial class PairHandler
         if (_lastKnownAddress == nint.Zero)
             return;
 
-        if (!_actorObjectService.TryResolveDescriptorByAddress(_lastKnownAddress, out var descriptor))
+        if (!_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(_lastKnownAddress, out var descriptor))
             return;
 
         // adopt descriptor first so downstream visibility handling can use normal tracked lookup
         _actorObjectService.AdoptDescriptor(descriptor);
-        if (TryResolveDescriptorHash(descriptor, out var hashedCid)
+        if (TryResolveDescriptorHashFromAddressLive(descriptor, out var hashedCid)
             && IsIdentHash(hashedCid))
         {
-            HandleActorTracked(descriptor);
+            _ = HandleActorTracked(descriptor);
         }
     }
 
-    private void HandleActorTracked(ActorObjectService.ActorDescriptor descriptor)
+    private bool HandleActorTracked(
+        ActorObjectService.ActorDescriptor descriptor,
+        bool allowVisibleRebind = false,
+        string? trustedHashedCid = null)
     {
-        if (!TryResolveDescriptorHash(descriptor, out var hashedCid))
-            return;
+        var hashedCid = trustedHashedCid ?? string.Empty;
+        var trustTrackedDescriptor = !string.IsNullOrEmpty(hashedCid);
+        if (!trustTrackedDescriptor
+            && !TryResolveDescriptorHashFromAddressLive(descriptor, out hashedCid))
+        {
+            return false;
+        }
 
         if (!IsIdentHash(hashedCid))
-            return;
+            return false;
 
         if (descriptor.Address == nint.Zero)
-            return;
+            return false;
+
+        if (!allowVisibleRebind
+            && _actorObjectService.HooksActive
+            && IsVisible
+            && _currentTrackedAddress != nint.Zero
+            && _currentTrackedAddress != descriptor.Address)
+        {
+            return false;
+        }
 
         UpdateLastKnownActor(descriptor);
-        RefreshTrackedHandler(descriptor);
-        QueueActorInitialization(descriptor);
-        if (!IsVisible
-            && !IsPaused()
-            && _charaHandler is not null
-            && PlayerCharacter != nint.Zero)
-        {
-            HandleVisibilityGain(Guid.NewGuid());
-        }
+        UpdateResolvedPlayerName(descriptor.Name);
+        InitializeFromTrackedDescriptor(descriptor, trustTrackedDescriptor);
+        return _currentTrackedAddress == descriptor.Address;
     }
 
     public PairVisibilityDebugInfo GetVisibilityDebugInfo()
@@ -144,28 +202,33 @@ internal sealed partial class PairHandler
             isTracked,
             trackedByHash,
             resolvedHash,
-            _runtimeCoordinator.LastVisibilityLossReason,
-            _runtimeCoordinator.LastVisibilityLossAt);
+            _lastVisibilityLossReason,
+            _lastVisibilityLossAt);
     }
 
-    private void SubscribeAddressTracking()
-    {
-        lock (_addressTrackingGate)
-        {
-            if (_addressTrackingSubscribed)
-            {
-                return;
-            }
+    internal void RouteActorAddressTracked(ActorAddressTrackedMessage msg)
+        => HandleActorAddressTracked(msg);
 
-            Mediator.Subscribe<ActorAddressTrackedMessage>(this, msg => HandleActorAddressTracked(msg));
-            _addressTrackingSubscribed = true;
-        }
-    }
+    internal void RouteActorAddressUntracked(ActorAddressUntrackedMessage msg)
+        => HandleActorAddressUntracked(msg);
 
-    private bool TryResolveActorOnDemand()
+    internal void RouteActorAddressReplaced(ActorAddressReplacedMessage msg)
+        => HandleActorAddressReplaced(msg);
+
+    internal void RouteOwnedObjectSlotChanged(OwnedObjectSlotChangedMessage msg)
+        => _ownedObjectSyncCoordinator.HandleOwnedSlotChanged(msg);
+
+    internal void RouteDelayedFrameworkUpdate()
+        => HandleDelayedFrameworkUpdate();
+
+    private bool TryResolveActorOnDemand(bool allowHooksBootstrap = false)
     {
         // prefer hash lookups and known tracked addresses before visibility loss
         if (IsPaused())
+            return false;
+
+        // in hooks mode, allow only explicit bootstrap callers
+        if (_actorObjectService.HooksActive && !allowHooksBootstrap)
             return false;
 
         if (string.IsNullOrEmpty(Ident))
@@ -175,18 +238,52 @@ internal sealed partial class PairHandler
             || TryResolveActorDescriptorByKnownAddress(out descriptor))
         {
             if (IsVisible && _currentTrackedAddress == descriptor.Address)
+            {
                 return true;
+            }
 
-            HandleActorTracked(descriptor);
-            return true;
-        }
-
-        if (IsVisible)
-        {
-            HandleVisibilityLoss(logChange: true, cancellationReason: "not in snapshot");
+            return HandleActorTracked(descriptor);
         }
 
         return false;
+    }
+
+    private void TryBootstrapActorBindingForOnlineInit()
+    {
+        if (_lifecycleState == PairLifecycleState.Reloading || IsPaused())
+            return;
+
+        if (_actorObjectService.HooksActive)
+        {
+            _ = TryBootstrapFromTrackerSnapshot();
+            return;
+        }
+
+        TryAdoptLastKnownAddress();
+        _ = TryResolveActorOnDemand();
+    }
+
+    private bool TryBootstrapFromTrackerSnapshot()
+    {
+        if (IsPaused() || string.IsNullOrEmpty(Ident))
+            return false;
+
+        if (!_actorObjectService.TryGetVisibleActorByHash(Ident, out var descriptor)
+            && !_actorObjectService.TryGetTrackedActorByHashSnapshot(Ident, out descriptor))
+        {
+            return false;
+        }
+
+        if (descriptor.ObjectKind != DalamudObjectKind.Player || descriptor.Address == nint.Zero)
+            return false;
+
+        if (_actorObjectService.DrawHooksActive
+            && !_actorObjectService.HasRenderedPlayerAddress(descriptor.Address))
+        {
+            return false;
+        }
+
+        return HandleActorTracked(descriptor, trustedHashedCid: Ident);
     }
 
     private bool HasTrackedActorCandidate()
@@ -224,10 +321,11 @@ internal sealed partial class PairHandler
         if (_actorObjectService.HooksActive
             && _actorObjectService.TryGetTrackedDescriptor(address, out var descriptor))
         {
-            if (TryResolveDescriptorHashFromAddress(descriptor, out var hash))
+            if (TryResolveDescriptorHashFromAddressLive(descriptor, out var hash))
             {
                 if (IsIdentHash(hash))
                 {
+                    UpdateResolvedPlayerName(descriptor.Name);
                     return address;
                 }
 
@@ -235,15 +333,21 @@ internal sealed partial class PairHandler
             }
             else
             {
-                // keep the tracked address while hash lookup is unavailable
-                return address;
+                LogActorAddressValidationFailure("tracked address hash unavailable", address);
             }
         }
 
         if (TryResolveActorDescriptorByHash(out var trackedByHash))
         {
-            UpdateLastKnownActor(trackedByHash);
-            return trackedByHash.Address;
+            if (TryResolveDescriptorHashFromAddressLive(trackedByHash, out var trackedByHashLive)
+                && IsIdentHash(trackedByHashLive))
+            {
+                UpdateLastKnownActor(trackedByHash);
+                UpdateResolvedPlayerName(trackedByHash.Name);
+                return trackedByHash.Address;
+            }
+
+            LogActorAddressValidationFailure("tracked-by-hash live validation failed", trackedByHash.Address);
         }
 
         if (_dalamudUtil.TryGetHashedCIDFromAddress(address, out var resolvedHash))
@@ -275,8 +379,19 @@ internal sealed partial class PairHandler
             return true;
         }
 
+        if (_actorObjectService.TryGetTrackedActorByHashSnapshot(Ident, out descriptor)
+            && descriptor.Address != nint.Zero)
+        {
+            return true;
+        }
+
+        if (!_framework.IsInFrameworkUpdateThread)
+        {
+            return false;
+        }
+
         return _actorObjectService.TryGetTrackedActorByHash(Ident, out descriptor)
-            && descriptor.Address != nint.Zero;
+               && descriptor.Address != nint.Zero;
     }
 
     private bool TryResolveActorDescriptorByKnownAddress(out ActorObjectService.ActorDescriptor descriptor)
@@ -314,7 +429,7 @@ internal sealed partial class PairHandler
 
         var hasTrackedDescriptor = _actorObjectService.TryGetTrackedDescriptor(address, out descriptor);
         if (!hasTrackedDescriptor
-            && !_actorObjectService.TryResolveDescriptorByAddress(address, out descriptor))
+            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out descriptor))
         {
             return false;
         }
@@ -325,7 +440,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (!TryResolveDescriptorHashFromAddress(descriptor, out var resolvedHash)
+        if (!TryResolveDescriptorHashFromAddressLive(descriptor, out var resolvedHash)
             || !IsIdentHash(resolvedHash))
         {
             return false;
@@ -355,97 +470,41 @@ internal sealed partial class PairHandler
             (long)candidateAddress);
     }
 
-    private void QueueActorInitialization(ActorObjectService.ActorDescriptor descriptor)
+    private void InitializeFromTrackedDescriptor(ActorObjectService.ActorDescriptor descriptor, bool trustTrackedDescriptor = false)
     {
-        lock (_actorInitializationGate)
+        var resolvedDescriptor = descriptor;
+        if (!trustTrackedDescriptor
+            && !TryResolveActorDescriptorForAddress(descriptor.Address, out resolvedDescriptor)
+            && !TryResolveActorDescriptorByHash(out resolvedDescriptor))
         {
-            _pendingActorDescriptor = descriptor;
-            if (_actorInitializationInProgress)
-            {
-                return;
-            }
-
-            _actorInitializationInProgress = true;
-        }
-
-        _ = Task.Run(InitializeFromTrackedAsync);
-    }
-
-    private async Task InitializeFromTrackedAsync()
-    {
-        try
-        {
-            await ActorInitializationLimiter.WaitAsync().ConfigureAwait(false);
-            while (true)
-            {
-                ActorObjectService.ActorDescriptor? descriptor;
-                lock (_actorInitializationGate)
-                {
-                    descriptor = _pendingActorDescriptor;
-                    _pendingActorDescriptor = null;
-                }
-
-                if (!descriptor.HasValue)
-                {
-                    break;
-                }
-
-                if (_frameworkUpdateSubscribed && _actorObjectService.HooksActive)
-                {
-                    Mediator.Unsubscribe<FrameworkUpdateMessage>(this);
-                    _frameworkUpdateSubscribed = false;
-                }
-
-                if (string.IsNullOrEmpty(PlayerName) || _charaHandler is null)
-                {
-                    Logger.LogDebug("Actor tracked for {handler}, initializing from hook", GetLogIdentifier());
-                    Initialize(descriptor.Value.Name, descriptor.Value.Address);
-                    Mediator.Publish(new EventMessage(new Event(PlayerName, GetPrimaryUserData(), nameof(PairHandler), EventSeverity.Informational,
-                        $"Initializing User For Character {descriptor.Value.Name}")));
-                }
-
-                RefreshTrackedHandler(descriptor.Value);
-                TryHandleVisibilityUpdate();
-                if (!IsVisible
-                    && !IsPaused()
-                    && _charaHandler is not null
-                    && _charaHandler.Address != nint.Zero)
-                {
-                    HandleVisibilityGain(Guid.NewGuid());
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to initialize {handler} from tracked actor", GetLogIdentifier());
-        }
-        finally
-        {
-            ActorInitializationLimiter.Release();
-            lock (_actorInitializationGate)
-            {
-                _actorInitializationInProgress = false;
-                if (_pendingActorDescriptor.HasValue)
-                {
-                    _actorInitializationInProgress = true;
-                    _ = Task.Run(InitializeFromTrackedAsync);
-                }
-            }
-        }
-    }
-
-    private void RefreshTrackedHandler(ActorObjectService.ActorDescriptor descriptor)
-    {
-        if (_charaHandler is null)
             return;
+        }
 
-        if (descriptor.Address == nint.Zero)
+        if (resolvedDescriptor.ObjectKind != DalamudObjectKind.Player || resolvedDescriptor.Address == nint.Zero)
+        {
             return;
+        }
 
-        if (_charaHandler.Address == descriptor.Address)
-            return;
+        if (string.IsNullOrEmpty(PlayerName)
+            || _charaHandler is null
+            || _charaHandler.Address == nint.Zero
+            || _charaHandler.Address != resolvedDescriptor.Address)
+        {
+            Logger.LogDebug("Actor tracked for {handler}, initializing from hook", GetLogIdentifier());
+            Initialize(resolvedDescriptor.Name, resolvedDescriptor.Address);
+            Mediator.Publish(new EventMessage(new Event(PlayerName, GetPrimaryUserData(), nameof(PairHandler), EventSeverity.Informational,
+                $"Initializing User For Character {resolvedDescriptor.Name}")));
+        }
 
-        _charaHandler.Refresh();
+        TryHandleVisibilityUpdate();
+        if (!IsVisible
+            && !IsPaused()
+            && _charaHandler is not null
+            && _charaHandler.Address != nint.Zero
+            && CanPromoteToVisible(resolvedDescriptor))
+        {
+            HandleVisibilityGain(Guid.NewGuid());
+        }
     }
 
     private bool TryConstructHandlerFromTracking()
@@ -481,6 +540,16 @@ internal sealed partial class PairHandler
         return _charaHandler is not null && PlayerCharacter != IntPtr.Zero;
     }
 
+    private bool CanPromoteToVisible(ActorObjectService.ActorDescriptor descriptor)
+    {
+        if (!_actorObjectService.DrawHooksActive)
+        {
+            return true;
+        }
+
+        return _actorObjectService.HasRenderedPlayerAddress(descriptor.Address);
+    }
+
     private bool TryResolveDescriptorHashFromAddress(ActorObjectService.ActorDescriptor descriptor, out string hashedCid)
     {
         return TryResolveDescriptorHashCore(
@@ -495,18 +564,10 @@ internal sealed partial class PairHandler
         return TryResolveDescriptorHashCore(
             descriptor,
             out hashedCid,
-            DescriptorHashResolution.AllowActorCacheFallback,
+            DescriptorHashResolution.None,
             requireLiveLookup: true);
     }
 
-    private bool TryResolveDescriptorHash(ActorObjectService.ActorDescriptor descriptor, out string hashedCid)
-    {
-        return TryResolveDescriptorHashCore(
-            descriptor,
-            out hashedCid,
-            DescriptorHashResolution.AllowDescriptorFallback,
-            requireLiveLookup: false);
-    }
 
     private bool TryResolveDescriptorHashCore(
         ActorObjectService.ActorDescriptor descriptor,
@@ -527,18 +588,27 @@ internal sealed partial class PairHandler
             return true;
         }
 
+        if (requireLiveLookup)
+        {
+            return false;
+        }
+
         // actor cache fallback is valid for tracked addresses when lookup misses
         if (options.HasFlag(DescriptorHashResolution.AllowActorCacheFallback)
-            && _actorObjectService.TryGetHashedCidFromAddress(descriptor.Address, out resolved)
+            && _actorObjectService.TryGetHashedCidFromAddressSnapshot(descriptor.Address, out resolved)
             && !string.IsNullOrEmpty(resolved))
         {
             hashedCid = resolved;
             return true;
         }
 
-        if (requireLiveLookup)
+        if (options.HasFlag(DescriptorHashResolution.AllowActorCacheFallback)
+            && _framework.IsInFrameworkUpdateThread
+            && _actorObjectService.TryGetHashedCidFromAddressOnFrameworkThread(descriptor.Address, out resolved)
+            && !string.IsNullOrEmpty(resolved))
         {
-            return false;
+            hashedCid = resolved;
+            return true;
         }
 
         // descriptor fallback is last resort
@@ -560,6 +630,21 @@ internal sealed partial class PairHandler
         {
             _lastKnownName = descriptor.Name;
         }
+    }
+
+    private void UpdateResolvedPlayerName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (string.Equals(PlayerName, name, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        PlayerName = name;
     }
 
     private void UpdateLastKnownActor(nint address, string? name)

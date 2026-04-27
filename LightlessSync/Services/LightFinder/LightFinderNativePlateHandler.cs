@@ -197,10 +197,11 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
         namePlateAddon->DoFullUpdate = 1;
     }
 
-    private HashSet<ulong> VisibleUserIds
-        => [.. _pairUiService.GetSnapshot().PairsByUid.Values
-            .Where(u => u.IsVisible && u.PlayerCharacterId != uint.MaxValue)
-            .Select(u => (ulong)u.PlayerCharacterId)];
+    private HashSet<string> VisibleUserHashes
+        => _pairUiService.GetSnapshot().PairsByUid.Values
+            .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
+            .Select(u => u.Ident)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Creates/updates LightFinder label nodes for active broadcasts.
@@ -258,7 +259,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
             return;
 
         var config = _configService.Current;
-        var visibleUserIdsSnapshot = VisibleUserIds;
+        var visibleUserHashesSnapshot = VisibleUserHashes;
         var labelColor = UIColors.Get("Lightfinder");
         var edgeColor = UIColors.Get("LightfinderEdge");
         var scaleMultiplier = Math.Clamp(config.LightfinderLabelScale, 0.5f, 2.0f);
@@ -318,8 +319,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
                 continue;
 
             var hidePaired = !config.LightfinderLabelShowPaired;
-            var goId = (ulong)gameObject->GetGameObjectId();
-            if (hidePaired && visibleUserIdsSnapshot.Contains(goId))
+            if (hidePaired && visibleUserHashesSnapshot.Contains(cid))
                 continue;
 
             var nameplateObject = namePlateAddon->NamePlateObjectArray[nameplateIndex];

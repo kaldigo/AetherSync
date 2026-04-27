@@ -1,6 +1,4 @@
-﻿using System.Threading;
-
-namespace LightlessSync.WebAPI.Files.Models;
+﻿namespace LightlessSync.WebAPI.Files.Models;
 
 public class FileDownloadStatus
 {

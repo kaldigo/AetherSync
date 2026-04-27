@@ -9,6 +9,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
+using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files;
 using System.Globalization;
 using System.Numerics;
@@ -31,6 +32,9 @@ public sealed class OptimizationSummaryCard
     private bool _optimizationPopupOpen;
     private bool _optimizationPopupRequest;
     private OptimizationPanelSection _optimizationPopupSection = OptimizationPanelSection.Texture;
+    private PerformanceTotals? _cachedTotals;
+    private PairCollectionView? _cachedTotalsSnapshot;
+    private SeluneGradientSettings? _footerSeluneSettings;
 
     public OptimizationSummaryCard(
         UiSharedService uiSharedService,
@@ -116,14 +120,14 @@ public sealed class OptimizationSummaryCard
         var footerTop = ImGui.GetCursorScreenPos().Y;
         var gradientTop = MathF.Max(windowPos.Y, footerTop - (12f * scale));
         var gradientBottom = windowPos.Y + windowSize.Y;
-        var footerSettings = new SeluneGradientSettings
+        _footerSeluneSettings ??= new SeluneGradientSettings
         {
             GradientColor = UIColors.Get("LightlessPurple"),
             GradientPeakOpacity = 0.08f,
             GradientPeakPosition = 0.18f,
             BackgroundMode = SeluneGradientMode.Vertical,
         };
-        using var footerSelune = Selune.Begin(_optimizationBrush, ImGui.GetWindowDrawList(), windowPos, windowSize, footerSettings);
+        using var footerSelune = Selune.Begin(_optimizationBrush, ImGui.GetWindowDrawList(), windowPos, windowSize, _footerSeluneSettings);
         footerSelune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
@@ -310,9 +314,14 @@ public sealed class OptimizationSummaryCard
 
     private PerformanceTotals GetPerformanceTotals()
     {
-        HashSet<Pair> trackedPairs = new();
-
         var snapshot = _pairUiService.GetSnapshot();
+        if (_cachedTotals.HasValue && ReferenceEquals(_cachedTotalsSnapshot, snapshot))
+        {
+            return _cachedTotals.Value;
+        }
+
+        _cachedTotalsSnapshot = snapshot;
+        HashSet<Pair> trackedPairs = new();
 
         foreach (var pair in snapshot.DirectPairs)
         {
@@ -401,7 +410,7 @@ public sealed class OptimizationSummaryCard
             }
         }
 
-        return new PerformanceTotals(
+        _cachedTotals = new PerformanceTotals(
             displayVramBytes,
             originalVramBytes,
             effectiveVramBytes,
@@ -414,6 +423,7 @@ public sealed class OptimizationSummaryCard
             hasTriangleData,
             hasOriginalTriangles,
             hasEffectiveTriangles);
+        return _cachedTotals.Value;
     }
 
     private void DrawOptimizationStatLine(FontAwesomeIcon icon, Vector4 iconColor, string label, string value, OptimizationStatTooltip? tooltip, float scale)
@@ -644,7 +654,7 @@ public sealed class OptimizationSummaryCard
             new OptimizationTooltipLine("Max dimension", config.TextureDownscaleMaxDimension.ToString(CultureInfo.InvariantCulture)),
             new OptimizationTooltipLine("Only downscale uncompressed", FormatOnOff(config.OnlyDownscaleUncompressedTextures), GetOnOffColor(config.OnlyDownscaleUncompressedTextures)),
             new OptimizationTooltipLine("Compress uncompressed textures", FormatOnOff(config.EnableUncompressedTextureCompression), GetOnOffColor(config.EnableUncompressedTextureCompression)),
-            new OptimizationTooltipLine("Use GPU texture processing", FormatOnOff(config.EnableGpuTextureCompression), GetOnOffColor(config.EnableGpuTextureCompression)),
+            new OptimizationTooltipLine("Use GPU texture processing", FormatOnOff(config.EnableGpuTextureProcessing), GetOnOffColor(config.EnableGpuTextureProcessing)),
             new OptimizationTooltipLine("Skip auto-compress mipmaps", FormatOnOff(config.SkipUncompressedTextureCompressionMipMaps), GetOnOffColor(config.SkipUncompressedTextureCompressionMipMaps)),
             new OptimizationTooltipLine("Keep original textures", FormatOnOff(config.KeepOriginalTextureFiles), GetOnOffColor(config.KeepOriginalTextureFiles)),
             new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipTextureDownscaleForPreferredPairs), GetOnOffColor(config.SkipTextureDownscaleForPreferredPairs)),

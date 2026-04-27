@@ -43,34 +43,72 @@ public class CharacterData
 
     public API.Data.CharacterData ToAPI()
     {
-        Dictionary<ObjectKind, List<FileReplacementData>> fileReplacements =
-            FileReplacements.ToDictionary(k => k.Key, k => k.Value.Where(f => f.HasFileReplacement && !f.IsFileSwap)
-            .GroupBy(f => f.Hash, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
+        Dictionary<ObjectKind, List<FileReplacementData>> fileReplacements = new(FileReplacements.Count);
+        foreach (KeyValuePair<ObjectKind, HashSet<FileReplacement>> item in FileReplacements.OrderBy(static item => item.Key))
         {
-            return new FileReplacementData()
-            {
-                GamePaths = g.SelectMany(f => f.GamePaths).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                Hash = g.First().Hash,
-            };
-        }).ToList());
-
-        foreach (var item in FileReplacements)
-        {
-            var fileSwapsToAdd = item.Value.Where(f => f.IsFileSwap).Select(f => f.ToFileReplacementDto());
-            fileReplacements[item.Key].AddRange(fileSwapsToAdd);
+            fileReplacements.Add(item.Key, BuildApiFileReplacementList(item.Value));
         }
 
         return new API.Data.CharacterData()
         {
             FileReplacements = fileReplacements,
-            GlamourerData = GlamourerString.ToDictionary(d => d.Key, d => d.Value),
+            GlamourerData = GlamourerString
+                .OrderBy(static item => item.Key)
+                .ToDictionary(static item => item.Key, static item => item.Value),
             ManipulationData = ManipulationString,
             HeelsData = HeelsData,
-            CustomizePlusData = CustomizePlusScale.ToDictionary(d => d.Key, d => d.Value),
+            CustomizePlusData = CustomizePlusScale
+                .OrderBy(static item => item.Key)
+                .ToDictionary(static item => item.Key, static item => item.Value),
             HonorificData = HonorificData,
             MoodlesData = MoodlesData,
             PetNamesData = PetNamesData
         };
+    }
+
+    public static List<FileReplacementData> BuildApiFileReplacementList(IEnumerable<FileReplacement> replacements)
+    {
+        Dictionary<string, FileReplacementData> groupedReplacements = new(StringComparer.OrdinalIgnoreCase);
+        List<FileReplacementData> fileSwaps = [];
+
+        foreach (FileReplacement replacement in replacements)
+        {
+            if (replacement.IsFileSwap)
+            {
+                fileSwaps.Add(replacement.ToFileReplacementDto());
+                continue;
+            }
+
+            if (!replacement.HasFileReplacement)
+            {
+                continue;
+            }
+
+            if (!groupedReplacements.TryGetValue(replacement.Hash, out FileReplacementData? existing))
+            {
+                HashSet<string> gamePaths = new(replacement.GamePaths, StringComparer.OrdinalIgnoreCase);
+                groupedReplacements[replacement.Hash] = new FileReplacementData
+                {
+                    GamePaths = [.. gamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)],
+                    Hash = replacement.Hash,
+                };
+                continue;
+            }
+
+            HashSet<string> mergedGamePaths = new(existing.GamePaths, StringComparer.OrdinalIgnoreCase);
+            foreach (string gamePath in replacement.GamePaths)
+            {
+                mergedGamePaths.Add(gamePath);
+            }
+
+            existing.GamePaths = [.. mergedGamePaths];
+            Array.Sort(existing.GamePaths, StringComparer.OrdinalIgnoreCase);
+        }
+
+        return
+        [
+            .. groupedReplacements.Values.OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase),
+            .. fileSwaps.OrderBy(static replacement => replacement.FileSwapPath, StringComparer.OrdinalIgnoreCase),
+        ];
     }
 }

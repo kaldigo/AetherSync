@@ -20,7 +20,9 @@ public class AnimatedHeader
         public float MaxLife;
         public float Size;
         public ParticleType Type;
-        public List<Vector2>? Trail;
+        public Vector2[]? TrailBuffer;
+        public int TrailHead;
+        public int TrailCount;
         public float Twinkle;
         public float Depth;
         public float Hue;
@@ -60,8 +62,8 @@ public class AnimatedHeader
     public Vector4 BottomColor { get; set; } = new(0.12f, 0.08f, 0.20f, 1.0f);
     public Vector4 StaticStarColor { get; set; } = new(1f, 1f, 1f, 1f);
     public Vector4 ShootingStarColor { get; set; } = new(0.4f, 0.8f, 1.0f, 1.0f);
-
     public bool EnableParticles { get; set; } = true;
+
     public bool EnableBottomGradient { get; set; } = true;
     
     public float GradientHeight { get; set; } = 60f;
@@ -176,15 +178,17 @@ public class AnimatedHeader
             ImGui.GetColorU32(bottom)
         );
 
-        // Draw static background stars
+        if (!EnableParticles)
+            return;
+
         var starBase = ResolveColor(StaticStarColorKey, StaticStarColor);
         var headerSize = headerEnd - headerStart;
         EnsureStaticStars(headerSize);
+
         foreach (var star in _staticStars)
         {
             var starPos = headerStart + star.RelativePosition;
             var starColor = starBase with { W = starBase.W * star.Brightness };
-
             drawList.AddCircleFilled(starPos, 1f, ImGui.GetColorU32(starColor));
         }
     }
@@ -199,23 +203,33 @@ public class AnimatedHeader
             return;
         }
 
-        for (int i = 0; i < gradientHeight; i++)
+        // 8 gradient bands instead of per-pixel lines
+        const int bands = 8;
+        for (int i = 0; i < bands; i++)
         {
-            var progress = i / gradientHeight;
-            var smoothProgress = progress * progress;
+            var t0 = (float)i / bands;
+            var t1 = (float)(i + 1) / bands;
+            var s0 = t0 * t0;
+            var s1 = t1 * t1;
 
-            var r = bottom.X + (0.0f - bottom.X) * smoothProgress;
-            var g = bottom.Y + (0.0f - bottom.Y) * smoothProgress;
-            var b = bottom.Z + (0.0f - bottom.Z) * smoothProgress;
-            var alpha = 1f - smoothProgress;
+            var color0 = new Vector4(
+                bottom.X * (1f - s0),
+                bottom.Y * (1f - s0),
+                bottom.Z * (1f - s0),
+                1f - s0);
+            var color1 = new Vector4(
+                bottom.X * (1f - s1),
+                bottom.Y * (1f - s1),
+                bottom.Z * (1f - s1),
+                1f - s1);
 
-            var gradientColor = new Vector4(r, g, b, alpha);
-            drawList.AddLine(
-                new Vector2(headerStart.X, headerEnd.Y + i),
-                new Vector2(headerStart.X + width, headerEnd.Y + i),
-                ImGui.GetColorU32(gradientColor),
-                1f
-            );
+            drawList.AddRectFilledMultiColor(
+                new Vector2(headerStart.X, headerEnd.Y + t0 * gradientHeight),
+                new Vector2(headerStart.X + width, headerEnd.Y + t1 * gradientHeight),
+                ImGui.GetColorU32(color0),
+                ImGui.GetColorU32(color0),
+                ImGui.GetColorU32(color1),
+                ImGui.GetColorU32(color1));
         }
     }
 
@@ -307,11 +321,12 @@ public class AnimatedHeader
 
             var screenPos = bannerStart + particle.Position;
 
-            if (particle.Type == ParticleType.ShootingStar && particle.Trail != null)
+            if (particle.Type == ParticleType.ShootingStar && particle.TrailBuffer != null)
             {
-                particle.Trail.Insert(0, particle.Position);
-                if (particle.Trail.Count > _maxTrailLength)
-                    particle.Trail.RemoveAt(particle.Trail.Count - 1);
+                particle.TrailBuffer[particle.TrailHead] = particle.Position;
+                particle.TrailHead = (particle.TrailHead + 1) % _maxTrailLength;
+                if (particle.TrailCount < _maxTrailLength)
+                    particle.TrailCount++;
             }
 
             if (particle.Type == ParticleType.TwinklingStar)
@@ -358,28 +373,32 @@ public class AnimatedHeader
                 ? baseAlpha * (0.6f + 0.4f * MathF.Sin(particle.Twinkle))
                 : baseAlpha;
 
-            if (particle.Type == ParticleType.ShootingStar && particle.Trail != null && particle.Trail.Count > 1)
+            if (particle.Type == ParticleType.ShootingStar && particle.TrailBuffer != null && particle.TrailCount > 1)
             {
                 var baseColor = shootingBase;
 
-                for (int t = 1; t < particle.Trail.Count; t++)
+                // Circular buffer: 0 = newest (head-1), TrailCount-1 = oldest
+                for (int t = 1; t < particle.TrailCount; t++)
                 {
-                    var trailProgress = (float)t / particle.Trail.Count;
+                    var trailProgress = (float)t / particle.TrailCount;
                     var trailAlpha = Math.Min(1f, (1f - trailProgress) * finalAlpha * 1.8f);
                     var trailWidth = (1f - trailProgress) * 3f + 1f;
+
+                    var prevIdx = (particle.TrailHead - t + _maxTrailLength) % _maxTrailLength;
+                    var currIdx = (particle.TrailHead - t - 1 + _maxTrailLength) % _maxTrailLength;
 
                     var glowAlpha = trailAlpha * 0.4f;
 
                     drawList.AddLine(
-                        bannerStart + particle.Trail[t - 1],
-                        bannerStart + particle.Trail[t],
+                        bannerStart + particle.TrailBuffer[prevIdx],
+                        bannerStart + particle.TrailBuffer[currIdx],
                         ImGui.GetColorU32(baseColor with { W = glowAlpha }),
                         trailWidth + 4f
                     );
 
                     drawList.AddLine(
-                        bannerStart + particle.Trail[t - 1],
-                        bannerStart + particle.Trail[t],
+                        bannerStart + particle.TrailBuffer[prevIdx],
+                        bannerStart + particle.TrailBuffer[currIdx],
                         ImGui.GetColorU32(baseColor with { W = trailAlpha }),
                         trailWidth
                     );
@@ -441,6 +460,8 @@ public class AnimatedHeader
         return new Vector4(r + m, g + m, b + m, 1.0f);
     }
 
+    // stars live 2-3 minutes. for ref: velocity=1.0f has them move 20 to 60 pixels over their lifetime
+    private const float _twinklingVelocity = 2.5f;
     private void SpawnParticle(Vector2 bannerSize)
     {
         var position = new Vector2(
@@ -452,8 +473,8 @@ public class AnimatedHeader
         var depth = depthLayers[_random.Next(depthLayers.Length)];
 
         var velocity = new Vector2(
-            ((float)_random.NextDouble() - 0.5f) * 0.05f * depth,
-            ((float)_random.NextDouble() - 0.5f) * 0.05f * depth
+            ((float)_random.NextDouble() - 0.5f) * _twinklingVelocity * depth,
+            ((float)_random.NextDouble() - 0.5f) * _twinklingVelocity * depth
         );
 
         var isBlue = _random.NextDouble() < 0.5;
@@ -469,7 +490,9 @@ public class AnimatedHeader
             MaxLife = maxLife,
             Size = size,
             Type = ParticleType.TwinklingStar,
-            Trail = null,
+            TrailBuffer = null,
+            TrailHead = 0,
+            TrailCount = 0,
             Twinkle = (float)_random.NextDouble() * MathF.PI * 2,
             Depth = depth,
             Hue = hue
@@ -493,7 +516,9 @@ public class AnimatedHeader
             MaxLife = maxLife,
             Size = 2.5f,
             Type = ParticleType.ShootingStar,
-            Trail = new List<Vector2>(),
+            TrailBuffer = new Vector2[_maxTrailLength],
+            TrailHead = 0,
+            TrailCount = 0,
             Twinkle = 0,
             Depth = 1.0f,
             Hue = 270f

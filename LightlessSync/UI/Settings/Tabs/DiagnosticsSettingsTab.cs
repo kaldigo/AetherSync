@@ -4,6 +4,7 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
+using LightlessSync.UI.FreyjaUI;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Globalization;
@@ -15,6 +16,22 @@ namespace LightlessSync.UI.Settings.Tabs;
 
 public sealed class DiagnosticsSettingsTab
 {
+    private static readonly string[] _sectionOrder =
+    [
+        "Basic Information",
+        "Diagnostics Tools",
+        "Storage Operations",
+        "Network Operations",
+    ];
+
+    private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
+    {
+        TopSpacing = 0f,
+        BottomSpacing = 0f,
+        PaddingX = 14f,
+        PaddingY = 12f,
+    };
+
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _diagValidationProgress;
 
@@ -30,13 +47,73 @@ public sealed class DiagnosticsSettingsTab
     private Task<string?>? _doctorTask = null;
     private string? _doctorResult = null;
     private string? _doctorStatus = null;
-    private bool _diagDoctorWarning = false;
+
+    private string _diagnosticsOpenTreeTarget;
+    private string _diagnosticsScrollTarget;
 
     public DiagnosticsSettingsTab(SettingsContext ctx)
     {
         _ctx = ctx;
         _diagValidationProgress = new Progress<(int, int, FileCacheEntity)>(v => _diagCurrentProgress = v);
     }
+
+    internal static string GetSearchSectionKeywords(string sectionKey)
+        => sectionKey switch
+        {
+            "Basic Information" => "diagnostics basic information version uid service environment",
+            "Diagnostics Tools" => "diagnostics tools report copy export logs troubleshoot",
+            "Storage Operations" => "diagnostics storage operations cache validation rebuild",
+            "Network Operations" => "diagnostics network operations service connection",
+            _ => string.Empty,
+        };
+
+    internal static SettingsSearchTarget[] GetSearchTargets(string sectionKey)
+        => sectionKey switch
+        {
+            "Basic Information" =>
+            [
+                SettingsSearchTarget.ForSection("Basic Information", "Plugin Version", "version stable testing diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Server Connection", "connected disconnected server diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "UID", "uid user id diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Penumbra Mod Directory", "penumbra mod directory path diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Lightless Storage", "cache folder storage path diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Storage Size", "cache size storage diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Total Files", "file count storage diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "File Compactor", "compactor compression diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Texture Optimization", "texture optimization diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Model Optimization", "model optimization diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Animation Validation", "animation validation mode diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Initial Validation Skipped", "initial validation skipped support diagnostics"),
+            ],
+            "Diagnostics Tools" =>
+            [
+                SettingsSearchTarget.ForSection("Diagnostics Tools", "Diagnostics Report", "diagnostics report zip"),
+                SettingsSearchTarget.ForSection("Diagnostics Tools", "Generate Diagnostics Report", "generate export diagnostics report"),
+                SettingsSearchTarget.ForSection("Diagnostics Tools", "Open Location", "open report folder location explorer"),
+                SettingsSearchTarget.ForSection("Diagnostics Tools", "Doctor Diag", "doctor diagnostics storage validation speed test report"),
+                SettingsSearchTarget.ForSection("Diagnostics Tools", "Run Doctor Diag", "run doctor troubleshooting report"),
+            ],
+            "Storage Operations" =>
+            [
+                SettingsSearchTarget.ForSection("Storage Operations", "Storage Validation", "validate storage integrity diagnostics"),
+                SettingsSearchTarget.ForSection("Storage Operations", "Start Storage Validation", "start validate storage integrity diagnostics"),
+                SettingsSearchTarget.ForSection("Storage Operations", "Storage Clearing", "clear storage diagnostics"),
+                SettingsSearchTarget.ForSection("Storage Operations", "Clear Local Storage", "delete clear local cache storage diagnostics"),
+            ],
+            "Network Operations" =>
+            [
+                SettingsSearchTarget.ForSection("Network Operations", "Speed Test to Servers", "speed test download servers network diagnostics"),
+                SettingsSearchTarget.ForSection("Network Operations", "Update Download Server List", "update download server list speed test"),
+                SettingsSearchTarget.ForSection("Network Operations", "Start Speed Test", "start speed test network"),
+                SettingsSearchTarget.ForSection("Network Operations", "Cancel Speed Test", "cancel speed test network"),
+            ],
+            _ => [],
+        };
+
+    public void FocusSection(string label)
+    {
+    }
+
 
     public void OnOpen()
     {
@@ -52,54 +129,132 @@ public sealed class DiagnosticsSettingsTab
         _diagSpeedTestCts = null;
     }
 
-    public void Draw(ref string lastTab)
+    public void Draw(ref string lastTab, string? unifiedSection = null)
     {
         lastTab = "Diagnostics";
 
-        _ctx.UiShared.UnderlinedBigText("Diagnostics", UIColors.Get("LightlessPurple"));
-        ImGuiHelpers.ScaledDummy(5);
+        var section = ResolveSection(unifiedSection);
+        var accent = GetSectionColor(section);
+        _ctx.DrawSearchHighlightHeader(section, section, accent);
+        ImGui.Dummy(new Vector2(0f, 8f * ImGuiHelpers.GlobalScale));
+
         UiSharedService.TextWrapped("This tab provides diagnostic information and tools to help troubleshoot issues.");
         ImGuiHelpers.ScaledDummy(10);
 
-        if (_ctx.UiShared.MediumTreeNode("Basic Information", UIColors.Get("LightlessBlue")))
+        switch (section)
         {
-            DrawDiagnosticsBasicInfo();
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessBlue"), 1.5f);
-            ImGui.TreePop();
+            case "Basic Information":
+                DrawBasicInformationSection();
+                break;
+            case "Diagnostics Tools":
+                DrawDiagnosticsToolsSection();
+                break;
+            case "Storage Operations":
+                DrawStorageOperationsSection();
+                break;
+            case "Network Operations":
+                DrawNetworkOperationsSection();
+                break;
         }
+    }
 
-        ImGui.Separator();
+    private static string ResolveSection(string? unifiedSection)
+        => _sectionOrder.Contains(unifiedSection ?? string.Empty, StringComparer.Ordinal)
+            ? unifiedSection!
+            : _sectionOrder[0];
 
-        if (_ctx.UiShared.MediumTreeNode("Diagnostics Tools", UIColors.Get("LightlessPurple")))
+    private static Vector4 GetSectionColor(string section)
+        => section switch
         {
-            DrawDiagnosticsReport();
-            ImGuiHelpers.ScaledDummy(10);
-            DrawDoctorDiag();
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 1.5f);
-            ImGui.TreePop();
-        }
+            "Basic Information" => UIColors.Get("LightlessBlue"),
+            "Diagnostics Tools" => UIColors.Get("LightlessPurple"),
+            "Storage Operations" => UIColors.Get("LightlessYellow"),
+            "Network Operations" => UIColors.Get("LightlessGreen"),
+            _ => UIColors.Get("LightlessPurple")
+        };
 
-        ImGui.Separator();
+    private void DrawBasicInformationSection()
+    {
+        const string title = "Basic Information";
+        var accent = UIColors.Get("LightlessBlue");
+        var layout = BeginSettingsCard(title);
 
-        if (_ctx.UiShared.MediumTreeNode("Storage Operations", UIColors.Get("LightlessYellow")))
+        SetCardContentStart(layout.ContentStartX);
+        DrawDiagnosticsBasicInfo();
+
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, 
+            "General technical information about your plugin installation, connection, and data state.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawDiagnosticsToolsSection()
+    {
+        const string title = "Diagnostics Tools";
+        var accent = UIColors.Get("LightlessPurple");
+
+        var reportLayout = BeginSettingsCard("Diagnostics Report");
+        DrawDiagnosticsReport(reportLayout.ContentStartX);
+        EndSettingsCard("Diagnostics Report", accent, reportLayout);
+
+        var doctorLayout = BeginSettingsCard("Doctor Diag");
+        SetCardContentStart(doctorLayout.ContentStartX);
+        DrawDoctorDiag(doctorLayout.ContentStartX);
+        EndSettingsCard("Doctor Diag", accent, doctorLayout);
+    }
+
+    private void DrawStorageOperationsSection()
+    {
+        var validationTitle = "Storage Validation";
+        var validationAccent = UIColors.Get("LightlessYellow");
+        var validationStyle = new SettingsCardStyle
         {
-            DrawDiagnosticsStorageValidation();
-            ImGuiHelpers.ScaledDummy(10);
-            DrawDiagnosticsStorageClearing();
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 1.5f);
-            ImGui.TreePop();
-        }
+            BackgroundColor = new Vector4(0.12f, 0.11f, 0.06f, 0.97f),
+            HeaderBackgroundColor = new Vector4(0.38f, 0.32f, 0.10f, 0.98f),
+            BorderColor = new Vector4(0.92f, 0.85f, 0.35f, 1.0f),
+            HeaderDividerColor = new Vector4(0.72f, 0.65f, 0.25f, 1.0f),
+        };
+        var vLayout = BeginSettingsCard(validationTitle, validationStyle);
+        SetCardContentStart(vLayout.ContentStartX);
+        DrawDiagnosticsStorageValidation(vLayout.ContentStartX);
+        EndSettingsCard(validationTitle, validationAccent, vLayout);
 
-        ImGui.Separator();
-
-        if (_ctx.UiShared.MediumTreeNode("Network Operations", UIColors.Get("LightlessGreen")))
+        var clearingTitle = "Storage Clearing";
+        var clearingAccent = UIColors.Get("DimRed");
+        var clearingStyle = new SettingsCardStyle
         {
-            DrawDiagnosticsSpeedTest();
-            UiSharedService.ColoredSeparator(UIColors.Get("LightlessGreen"), 1.5f);
-            ImGui.TreePop();
-        }
+            BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
+            HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
+            BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
+            HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
+            BodyThemeBlend = 0f,
+            HeaderThemeBlend = 0f,
+            BorderAlpha = 0.52f,
+            HeaderDividerAlpha = 0.36f,
+        };
+        var cLayout = BeginSettingsCard(clearingTitle, clearingStyle);
+        SetCardContentStart(cLayout.ContentStartX);
+        DrawDiagnosticsStorageClearing(cLayout.ContentStartX);
+        EndSettingsCard(clearingTitle, clearingAccent, cLayout);
+    }
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+    private void DrawNetworkOperationsSection()
+    {
+        const string title = "Network Operations";
+        var accent = UIColors.Get("LightlessGreen");
+        var style = new SettingsCardStyle
+        {
+            BackgroundColor = new Vector4(0.07f, 0.13f, 0.08f, 0.97f),
+            HeaderBackgroundColor = new Vector4(0.10f, 0.38f, 0.15f, 0.98f),
+            BorderColor = new Vector4(0.35f, 0.92f, 0.45f, 1.0f),
+            HeaderDividerColor = new Vector4(0.25f, 0.72f, 0.35f, 1.0f),
+        };
+        var layout = BeginSettingsCard(title, style);
+
+        SetCardContentStart(layout.ContentStartX);
+        DrawDiagnosticsSpeedTest(layout.ContentStartX);
+
+        EndSettingsCard(title, accent, layout);
     }
 
     private void DrawDiagnosticsBasicInfo()
@@ -150,7 +305,7 @@ public sealed class DiagnosticsSettingsTab
             ImGui.TableNextColumn();
             DrawEnabledDisabledText(_ctx.PlayerPerformanceConfigService.Current.EnableModelDecimation);
 
-            DrawTableRow("Animation Validation", _ctx.ConfigService.Current.AnimationValidationMode.ToString());
+            DrawTableRow("Animation Validation", _ctx.ConfigService.Current.AnimationValidationModeV2.ToString());
 
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
@@ -190,10 +345,9 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDiagnosticsStorageValidation()
+    private void DrawDiagnosticsStorageValidation(float contentStartX)
     {
-        ImGui.TextColored(UIColors.Get("LightlessYellow"), "Storage Validation");
-        ImGui.Separator();
+        SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Validates all files in your local Lightless Storage to ensure they are valid. " +
             "Run this before clearing storage. This operation can be CPU and drive intensive.");
@@ -201,29 +355,21 @@ public sealed class DiagnosticsSettingsTab
 
         using (ImRaii.Disabled(_diagValidationTask != null && !_diagValidationTask.IsCompleted))
         {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Check, "Start Storage Validation"))
+            SetCardContentStart(contentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Check, "Start File Storage Validation"))
             {
                 _diagValidationCts?.Cancel();
                 _diagValidationCts?.Dispose();
-                _diagValidationCts = new();
-                var token = _diagValidationCts.Token;
-                _diagValidationTask = Task.Run(async () =>
-                {
-                    var result = await _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, token);
-                    if (!token.IsCancellationRequested)
-                    {
-                        _ctx.ConfigService.Current.SkippedInitialValidation = false;
-                        _ctx.ConfigService.Save();
-                    }
-                    return result;
-                }, token);
+                _diagValidationCts = new CancellationTokenSource();
+                _diagValidationTask = Task.Run(() => _ctx.FileCacheManager.ValidateLocalIntegrity(_diagValidationProgress, _diagValidationCts.Token));
             }
         }
 
         if (_diagValidationTask != null && !_diagValidationTask.IsCompleted)
         {
-            ImGui.SameLine();
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Times, "Cancel##diagvalidation"))
+            ImGuiHelpers.ScaledDummy(5);
+            SetCardContentStart(contentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Times, "Cancel validation"))
             {
                 _diagValidationCts?.Cancel();
             }
@@ -262,24 +408,22 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDiagnosticsStorageClearing()
+    private void DrawDiagnosticsStorageClearing(float contentStartX)
     {
-        ImGui.TextColored(UIColors.Get("DimRed"), "Storage Clearing");
-        ImGui.Separator();
+        SetCardContentStart(contentStartX);
         ImGui.TextUnformatted("To clear the local storage, accept the following disclaimer:");
         ImGui.Indent();
-        ImGui.Checkbox("##diagReadClearCache", ref _diagReadClearCache);
+        SetCardContentStart(contentStartX + 10f * ImGuiHelpers.GlobalScale); // Adjust for indent
+        UiSharedService.ToggleSwitch("##diagReadClearCache", ref _diagReadClearCache);
         ImGui.SameLine();
-        UiSharedService.TextWrapped("I understand that: " + Environment.NewLine +
-                                    "- By clearing storage I put extra strain on file servers by having to redownload all data."
-                                    + Environment.NewLine + "- This is NOT a step to fix sync issues."
-                                    + Environment.NewLine +
-                                    "- This can make the situation worse during heavy server load.");
+        ImGui.TextUnformatted("I understand and want to proceed");
+        ImGui.Unindent();
 
-        using (ImRaii.Disabled(!_diagReadClearCache))
+        if (_diagReadClearCache)
         {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear Local Storage") &&
-                UiSharedService.CtrlPressed() && _diagReadClearCache)
+            ImGuiHelpers.ScaledDummy(5);
+            SetCardContentStart(contentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Clear local storage") && UiSharedService.CtrlPressed())
             {
                 _ = Task.Run(() =>
                 {
@@ -305,22 +449,23 @@ public sealed class DiagnosticsSettingsTab
         ImGui.Unindent();
     }
 
-    private void DrawDiagnosticsSpeedTest()
+    private void DrawDiagnosticsSpeedTest(float contentStartX)
     {
-        ImGui.TextColored(UIColors.Get("LightlessGreen"), "Speed Test to Servers");
-        ImGui.Separator();
-
+        SetCardContentStart(contentStartX);
         if (!_ctx.ApiController.IsConnected)
         {
             UiSharedService.ColorTextWrapped("You must be connected to run speed tests.", UIColors.Get("LightlessYellow"));
             return;
         }
 
-        if ((_diagDownloadServersTask == null || ((_diagDownloadServersTask?.IsCompleted ?? false) &&
-                                                  (!_diagDownloadServersTask?.IsCompletedSuccessfully ?? false))) &&
-            _ctx.UiShared.IconTextButton(FontAwesomeIcon.GroupArrowsRotate, "Update Download Server List##diag"))
+        var available = _diagnosticsReportTask == null || _diagnosticsReportTask.IsCompleted;
+        using (ImRaii.Disabled(!available))
         {
-            _diagDownloadServersTask = GetDownloadServerList();
+            SetCardContentStart(contentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Update Download Server List"))
+            {
+                _diagDownloadServersTask = GetDownloadServerList();
+            }
         }
 
         if (_diagDownloadServersTask != null && _diagDownloadServersTask.IsCompleted && !_diagDownloadServersTask.IsCompletedSuccessfully)
@@ -332,6 +477,7 @@ public sealed class DiagnosticsSettingsTab
         {
             if (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted)
             {
+                SetCardContentStart(contentStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test##diag"))
                 {
                     _diagSpeedTestTask = RunSpeedTest(_diagDownloadServersTask.Result!,
@@ -342,6 +488,7 @@ public sealed class DiagnosticsSettingsTab
             {
                 UiSharedService.ColorTextWrapped("Running speed test to file servers...", UIColors.Get("LightlessYellow"));
                 UiSharedService.ColorTextWrapped("Please be patient, this can take a while depending on load.", UIColors.Get("LightlessYellow"));
+                SetCardContentStart(contentStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel Speed Test##diag"))
                 {
                     _diagSpeedTestCts?.Cancel();
@@ -367,10 +514,9 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDiagnosticsReport()
+    private void DrawDiagnosticsReport(float contentStartX)
     {
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), "Diagnostics Report");
-        ImGui.Separator();
+        SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Generates a comprehensive diagnostics report including plugin settings, configuration, " +
             "performance metrics, and trace logs from today. The report is saved as a zip file.");
@@ -378,6 +524,7 @@ public sealed class DiagnosticsSettingsTab
 
         using (ImRaii.Disabled(_diagnosticsReportTask != null && !_diagnosticsReportTask.IsCompleted))
         {
+            SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileArchive, "Generate Diagnostics Report"))
             {
                 _diagnosticsReportResult = null;
@@ -403,6 +550,7 @@ public sealed class DiagnosticsSettingsTab
                 else
                 {
                     UiSharedService.ColorTextWrapped(_diagnosticsReportResult, UIColors.Get("LightlessGreen"));
+                    SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location"))
                     {
                         try
@@ -418,25 +566,19 @@ public sealed class DiagnosticsSettingsTab
         }
     }
 
-    private void DrawDoctorDiag()
+    private void DrawDoctorDiag(float contentStartX)
     {
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), "Doctor Diag");
-        ImGui.Separator();
+        SetCardContentStart(contentStartX);
         UiSharedService.TextWrapped(
             "Runs storage validation and speed test automatically, then generates a full diagnostics report " +
             "with the results included.");
         ImGuiHelpers.ScaledDummy(5);
 
-        UiSharedService.ColorTextWrapped(
-            "WARNING: This will run storage validation which is CPU/disk intensive, and network speed tests.",
-            UIColors.Get("DimRed"));
-        ImGui.Checkbox("##diagReadDoctorWarning", ref _diagDoctorWarning);
-        ImGui.SameLine();
-        ImGui.TextUnformatted("I understand and want to proceed");
         ImGuiHelpers.ScaledDummy(5);
 
-        using (ImRaii.Disabled(!_diagDoctorWarning || (_doctorTask != null && !_doctorTask.IsCompleted)))
+        using (ImRaii.Disabled(_doctorTask != null && !_doctorTask.IsCompleted))
         {
+            SetCardContentStart(contentStartX);
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.UserMd, "Run Doctor Diag"))
             {
                 _doctorResult = null;
@@ -463,6 +605,7 @@ public sealed class DiagnosticsSettingsTab
                 else
                 {
                     UiSharedService.ColorTextWrapped(_doctorResult, UIColors.Get("LightlessGreen"));
+                    SetCardContentStart(contentStartX);
                     if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Open Location##doctor"))
                     {
                         try
@@ -597,6 +740,10 @@ public sealed class DiagnosticsSettingsTab
                 _ctx.ConfigService.Save();
             }
 
+            var isWine = _ctx.DalamudUtilService.IsWine;
+            var selfPlayerAddress = await _ctx.DalamudUtilService.RunOnFrameworkThread(
+                _ctx.DalamudUtilService.GetPlayerPtr).ConfigureAwait(false);
+
             var report = new Dictionary<string, object?>
             {
                 ["generatedAt"] = DateTime.Now.ToString("O", CultureInfo.InvariantCulture),
@@ -604,10 +751,6 @@ public sealed class DiagnosticsSettingsTab
                 ["pluginVersion"] = versionString,
                 ["pluginVersionType"] = isTesting ? "Testing" : "Stable",
                 ["activeDalamudPlugins"] = GetActiveDalamudPlugins(),
-                ["lightlessFileStorageLocation"] = _ctx.ConfigService.Current.CacheFolder,
-                ["lightlessFileStorageSize"] = UiSharedService.ByteToString(_ctx.CacheMonitor.FileCacheSize),
-                ["lightlessFileStorageSizeBytes"] = _ctx.CacheMonitor.FileCacheSize,
-                ["totalFilesInCache"] = _ctx.CacheMonitor.TotalFilesStorage,
                 ["textureOptimizationSettings"] = new Dictionary<string, object>
                 {
                     ["enableUncompressedTextureCompression"] = _ctx.PlayerPerformanceConfigService.Current.EnableUncompressedTextureCompression,
@@ -630,18 +773,29 @@ public sealed class DiagnosticsSettingsTab
                 },
                 ["storageSettings"] = new Dictionary<string, object>
                 {
+                    ["location"] = _ctx.ConfigService.Current.CacheFolder,
                     ["maxLocalCacheInGiB"] = _ctx.ConfigService.Current.MaxLocalCacheInGiB,
                     ["useCompactor"] = _ctx.ConfigService.Current.UseCompactor,
                     ["storageIsNTFS"] = _ctx.CacheMonitor.StorageisNTFS,
                     ["storageIsBtrfs"] = _ctx.CacheMonitor.StorageIsBtrfs,
                     ["skippedInitialValidation"] = _ctx.ConfigService.Current.SkippedInitialValidation,
-                    ["lastValidatedVersion"] = _ctx.ConfigService.Current.LastValidatedVersion
+                    ["lastValidatedVersion"] = _ctx.ConfigService.Current.LastValidatedVersion,
+                },
+                ["storageState"] = new Dictionary<string, object?>
+                {
+                    ["cacheSizeBytes"] = _ctx.CacheMonitor.FileCacheSize,
+                    ["cacheSize"] = UiSharedService.ByteToString(_ctx.CacheMonitor.FileCacheSize),
+                    ["totalFiles"] = _ctx.CacheMonitor.TotalFilesStorage,
+                    ["cacheEntryCount"] = _ctx.FileCacheManager.GetAllFileCaches().Count,
+                    ["driveFreeBytes"] = _ctx.CacheMonitor.FileCacheDriveFree,
+                    ["isScanRunning"] = _ctx.CacheMonitor.IsScanRunning,
+                    ["haltScanLocks"] = _ctx.CacheMonitor.HaltScanLocks
+                        .Where(kvp => kvp.Value > 0)
+                        .ToDictionary(kvp => kvp.Key, kvp => (object)kvp.Value),
                 },
                 ["animationSettings"] = new Dictionary<string, object>
                 {
-                    ["animationValidationMode"] = _ctx.ConfigService.Current.AnimationValidationMode.ToString(),
-                    ["animationAllowOneBasedShift"] = _ctx.ConfigService.Current.AnimationAllowOneBasedShift,
-                    ["animationAllowNeighborIndexTolerance"] = _ctx.ConfigService.Current.AnimationAllowNeighborIndexTolerance
+                    ["animationValidationMode"] = _ctx.ConfigService.Current.AnimationValidationModeV2.ToString(),
                 },
                 ["pairListSettings"] = new Dictionary<string, object>
                 {
@@ -661,7 +815,15 @@ public sealed class DiagnosticsSettingsTab
                     ["lightfinderLabelShowHidden"] = _ctx.ConfigService.Current.LightfinderLabelShowHidden,
                     ["syncshellFinderEnabled"] = _ctx.ConfigService.Current.SyncshellFinderEnabled
                 },
-                ["performanceMetrics"] = performanceMetrics
+                ["selfPlayerAddress"] = $"0x{selfPlayerAddress:X}",
+                ["isWine"] = isWine,
+                ["ptrGuard"] = Utils.PtrGuard.GetDiagnosticInfo(isWine),
+                ["connectionState"] = _ctx.ApiController.GetDiagnosticInfo(),
+                ["shardHealth"] = _ctx.ShardHealthTracker.GetDiagnosticInfo(),
+                ["downloadSessionStats"] = _ctx.DownloadSessionStats.GetDiagnosticInfo(),
+                ["downloadState"] = _ctx.FileTransferOrchestrator.GetDiagnosticInfo(),
+                ["ipcState"] = _ctx.IpcManager.GetDiagnosticInfo(),
+                ["performanceMetrics"] = performanceMetrics,
             };
 
             if (!string.IsNullOrEmpty(doctorResultsPath) && File.Exists(doctorResultsPath))
@@ -716,6 +878,82 @@ public sealed class DiagnosticsSettingsTab
                                 _ctx.Logger.LogWarning(ex, "Could not include log file {File} in diagnostics", logFile);
                             }
                         }
+                    }
+                }
+
+                var eventLogDir = _ctx.EventAggregator.EventLogFolder;
+                if (Directory.Exists(eventLogDir))
+                {
+                    foreach (var logFile in Directory.GetFiles(eventLogDir, "*.log"))
+                    {
+                        var fileInfo = new FileInfo(logFile);
+                        if (fileInfo.LastWriteTime.Date == today)
+                        {
+                            try
+                            {
+                                var entry = archive.CreateEntry($"eventlog/{fileInfo.Name}");
+                                await using var entryStream = entry.Open();
+                                await using var fileStream = new FileStream(logFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                                await fileStream.CopyToAsync(entryStream).ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                _ctx.Logger.LogWarning(ex, "Could not include event log file {File} in diagnostics", logFile);
+                            }
+                        }
+                    }
+                }
+
+                try
+                {
+                    var pairSnapshot = _ctx.PairUiService.GetSnapshot();
+                    foreach (var (uid, pair) in pairSnapshot.PairsByUid)
+                    {
+                        try
+                        {
+                            var debugInfo = pair.GetDebugInfo();
+                            var penumbraDump = await SettingsHelper.BuildPenumbraCollectionDumpAsync(
+                                pair, debugInfo, _ctx.IpcManager, _ctx.Logger).ConfigureAwait(false);
+                            var pairText = SettingsHelper.BuildPairDiagnosticsText(
+                                pair, pairSnapshot, _ctx.EventAggregator, penumbraDump);
+                            var pairDir = pair.IsVisible ? "pairs/visible" : "pairs/not-visible";
+                            {
+                                var pairEntry = archive.CreateEntry($"{pairDir}/{uid}.txt");
+                                await using var pairEntryStream = pairEntry.Open();
+                                await pairEntryStream.WriteAsync(Encoding.UTF8.GetBytes(pairText)).ConfigureAwait(false);
+                            }
+
+                            if (pair.LastReceivedCharacterData is { } pairCharData)
+                            {
+                                var pairDataJson = JsonSerializer.Serialize(pairCharData, new JsonSerializerOptions { WriteIndented = true });
+                                var pairDataEntry = archive.CreateEntry($"{pairDir}/{uid}_data.json");
+                                await using var pairDataStream = pairDataEntry.Open();
+                                await pairDataStream.WriteAsync(Encoding.UTF8.GetBytes(pairDataJson)).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _ctx.Logger.LogWarning(ex, "Could not include pair diagnostics for {Uid}", uid);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _ctx.Logger.LogWarning(ex, "Could not generate pair diagnostics for report");
+                }
+
+                if (_ctx.CharacterDataSnapshotProvider.CurrentSnapshot is { } lastCharData)
+                {
+                    try
+                    {
+                        var lastDataJson = JsonSerializer.Serialize(lastCharData, new JsonSerializerOptions { WriteIndented = true });
+                        var lastEntry = archive.CreateEntry("last_character_data.json");
+                        await using var lastEntryStream = lastEntry.Open();
+                        await lastEntryStream.WriteAsync(Encoding.UTF8.GetBytes(lastDataJson)).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _ctx.Logger.LogWarning(ex, "Could not include last character data in diagnostics");
                     }
                 }
             }
@@ -883,5 +1121,69 @@ public sealed class DiagnosticsSettingsTab
             _ctx.Logger.LogError(ex, "Failed to run all-in-one doctor");
             return $"Error running doctor: {ex.Message}";
         }
+    }
+    // ─── Card Layout Helpers ─────────────────────────────────────────
+
+    private readonly record struct SettingsCardLayout(
+        SettingsCardStyle Style,
+        Vector2 Min,
+        float Width,
+        float Scale,
+        float ContentStartX,
+        float ContentWidth);
+
+    private static SettingsCardLayout BeginSettingsCard(string title, SettingsCardStyle? styleOverride = null)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = styleOverride ?? new SettingsCardStyle();
+        var min = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        var contentInsetX = style.ContentInsetX * scale;
+        var contentWidth = MathF.Max(1f, width - (contentInsetX * 2f));
+        var contentStartX = ImGui.GetCursorPosX() + contentInsetX;
+
+        ImGui.Dummy(new Vector2(0f, SettingsCard.CalcHeaderReserve(title, style)));
+        ImGui.SetCursorPosX(contentStartX);
+        return new SettingsCardLayout(style, min, width, scale, contentStartX, contentWidth);
+    }
+
+    private void EndSettingsCard(string title, Vector4 accent, in SettingsCardLayout layout)
+    {
+        ImGui.Dummy(new Vector2(0f, layout.Style.BottomPadding * layout.Scale));
+        var cardMax = new Vector2(layout.Min.X + layout.Width, ImGui.GetItemRectMax().Y);
+        _ctx.RegisterSearchHighlight(title, accent, layout.Min, cardMax);
+        SettingsCardScope.DrawBackgroundCard(title, accent, layout.Min, cardMax, layout.Style);
+        ImGui.Dummy(new Vector2(0f, 10f * layout.Scale));
+    }
+
+    private static void AddSettingsCardSectionSpacing(float contentStartX)
+    {
+        ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
+        ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void SetCardContentStart(float contentStartX)
+    {
+        ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
+    {
+        AddSettingsCardSectionSpacing(contentStartX);
+        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
+    }
+
+    private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        ImGui.SetCursorPosX(contentStartX);
+        if (UiSharedService.ToggleSwitch(id, ref value))
+        {
+            onChanged(value);
+        }
+
+        ImGui.SameLine(0f, 10f * scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
     }
 }

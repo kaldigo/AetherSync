@@ -2,13 +2,22 @@
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Threading.Channels;
 
 namespace LightlessSync.Services.Events;
 
 public class EventAggregator : MediatorSubscriberBase, IHostedService
 {
     private readonly RollingList<Event> _events = new(500);
-    private readonly SemaphoreSlim _lock = new(1);
+    private readonly Lock _eventsLock = new();
+    private readonly Channel<Event> _writeQueue = Channel.CreateUnbounded<Event>(new UnboundedChannelOptions
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        AllowSynchronousContinuations = true,
+    });
+    private readonly CancellationTokenSource _writeCts = new();
+    private readonly Task _writeTask;
     private readonly string _configDirectory;
     private readonly ILogger<EventAggregator> _logger;
 
@@ -20,19 +29,17 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
 
     public EventAggregator(string configDirectory, ILogger<EventAggregator> logger, LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
     {
+        _writeTask = Task.Run(() => WriteLoopAsync(_writeCts.Token));
+
         Mediator.Subscribe<EventMessage>(this, (msg) =>
         {
-            _lock.Wait();
-            try
+            lock (_eventsLock)
             {
                 Logger.LogTrace("Received Event: {evt}", msg.Event.ToString());
                 _events.Add(msg.Event);
-                WriteToFile(msg.Event);
             }
-            finally
-            {
-                _lock.Release();
-            }
+
+            _writeQueue.Writer.TryWrite(msg.Event);
 
             RecreateLazy();
         });
@@ -54,16 +61,40 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         return new Lazy<List<Event>>(() =>
         {
-            _lock.Wait();
-            try
+            lock (_eventsLock)
             {
                 return [.. _events];
             }
-            finally
-            {
-                _lock.Release();
-            }
         });
+    }
+
+    private async Task WriteLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (await _writeQueue.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                while (_writeQueue.Reader.TryRead(out var evt))
+                {
+                    try
+                    {
+                        WriteToFile(evt);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Could not write event to file");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // expected on shutdown
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Event log writer failed");
+        }
     }
 
     private void WriteToFile(Event receivedEvent)
@@ -104,8 +135,17 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
-        return Task.CompletedTask;
+        _writeQueue.Writer.TryComplete();
+
+        try
+        {
+            await _writeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _writeCts.Cancel();
+        }
     }
 }

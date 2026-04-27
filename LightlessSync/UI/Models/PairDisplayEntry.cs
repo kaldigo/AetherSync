@@ -8,13 +8,12 @@ namespace LightlessSync.UI.Models;
 
 public sealed record PairDisplayEntry(
     Pair Pair,
-    IReadOnlyList<GroupFullInfoDto> Groups,
-    IPairHandler? Handler)
+    IReadOnlyList<GroupFullInfoDto> Groups)
 {
     public PairUniqueIdentifier Ident => new(Pair.UserData.UID);
     public UserData User => Pair.UserData;
     public bool IsOnline => Pair.IsOnline;
-    public bool IsVisible => Handler?.IsVisible ?? false;
+    public bool IsVisible => Pair.IsVisible;
     public bool IsDirectlyPaired => Pair.IsDirectlyPaired;
     public bool IsOneSided => Pair.IsOneSidedPair;
     public bool HasAnyConnection => Pair.HasAnyConnection();

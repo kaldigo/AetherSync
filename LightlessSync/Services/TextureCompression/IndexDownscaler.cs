@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Numerics;
-using SixLabors.ImageSharp;
+using System.Runtime.InteropServices;
+using OtterTex;
 using SixLabors.ImageSharp.PixelFormats;
 
 // 
@@ -19,37 +21,76 @@ internal static class IndexDownscaler
         new(0.75f, 0.75f),
     };
 
-    public static Image<Rgba32> Downscale(Image<Rgba32> source, int targetWidth, int targetHeight, int blockMultiple)
+    public static ScratchImage DownscaleToScratch(
+        ReadOnlySpan<byte> sourcePixels,
+        int sourceWidth,
+        int sourceHeight,
+        int targetWidth,
+        int targetHeight,
+        int blockMultiple)
     {
-        var current = source.Clone();
-
-        while (current.Width > targetWidth || current.Height > targetHeight)
+        const int bytesPerPixel = 4;
+        var requiredLength = checked(sourceWidth * sourceHeight * bytesPerPixel);
+        if (sourcePixels.Length < requiredLength)
         {
-            var nextWidth = Math.Max(targetWidth, Math.Max(blockMultiple, current.Width / 2));
-            var nextHeight = Math.Max(targetHeight, Math.Max(blockMultiple, current.Height / 2));
-            var next = new Image<Rgba32>(nextWidth, nextHeight);
-
-            for (var y = 0; y < nextHeight; y++)
-            {
-                var srcY = Math.Min(current.Height - 1, y * 2);
-                for (var x = 0; x < nextWidth; x++)
-                {
-                    var srcX = Math.Min(current.Width - 1, x * 2);
-
-                    var topLeft = current[srcX, srcY];
-                    var topRight = current[Math.Min(current.Width - 1, srcX + 1), srcY];
-                    var bottomLeft = current[srcX, Math.Min(current.Height - 1, srcY + 1)];
-                    var bottomRight = current[Math.Min(current.Width - 1, srcX + 1), Math.Min(current.Height - 1, srcY + 1)];
-
-                    next[x, y] = DownscaleIndexBlock(topLeft, topRight, bottomLeft, bottomRight);
-                }
-            }
-
-            current.Dispose();
-            current = next;
+            throw new InvalidOperationException($"Index texture buffer shorter than expected ({sourcePixels.Length} < {requiredLength}).");
         }
 
-        return current;
+        Rgba32[]? currentOwner = null;
+        var current = MemoryMarshal.Cast<byte, Rgba32>(sourcePixels[..requiredLength]);
+        var currentWidth = sourceWidth;
+        var currentHeight = sourceHeight;
+
+        try
+        {
+            while (currentWidth > targetWidth || currentHeight > targetHeight)
+            {
+                var nextWidth = Math.Max(targetWidth, Math.Max(blockMultiple, currentWidth / 2));
+                var nextHeight = Math.Max(targetHeight, Math.Max(blockMultiple, currentHeight / 2));
+                var nextPixelCount = checked(nextWidth * nextHeight);
+                var nextOwner = ArrayPool<Rgba32>.Shared.Rent(nextPixelCount);
+                var next = nextOwner.AsSpan(0, nextPixelCount);
+
+                for (var y = 0; y < nextHeight; y++)
+                {
+                    var srcY = Math.Min(currentHeight - 1, y * 2);
+                    for (var x = 0; x < nextWidth; x++)
+                    {
+                        var srcX = Math.Min(currentWidth - 1, x * 2);
+                        var topLeft = current[(srcY * currentWidth) + srcX];
+                        var topRight = current[(srcY * currentWidth) + Math.Min(currentWidth - 1, srcX + 1)];
+                        var bottomLeft = current[(Math.Min(currentHeight - 1, srcY + 1) * currentWidth) + srcX];
+                        var bottomRight = current[(Math.Min(currentHeight - 1, srcY + 1) * currentWidth) + Math.Min(currentWidth - 1, srcX + 1)];
+                        next[(y * nextWidth) + x] = DownscaleIndexBlock(topLeft, topRight, bottomLeft, bottomRight);
+                    }
+                }
+
+                if (currentOwner != null)
+                {
+                    ArrayPool<Rgba32>.Shared.Return(currentOwner);
+                }
+
+                currentOwner = nextOwner;
+                current = next;
+                currentWidth = nextWidth;
+                currentHeight = nextHeight;
+            }
+
+            return CreateScratchImage(current, currentWidth, currentHeight);
+        }
+        finally
+        {
+            if (currentOwner != null)
+            {
+                ArrayPool<Rgba32>.Shared.Return(currentOwner);
+            }
+        }
+    }
+
+    private static ScratchImage CreateScratchImage(ReadOnlySpan<Rgba32> pixels, int width, int height)
+    {
+        var scratch = ScratchImage.FromRGBA(MemoryMarshal.AsBytes(pixels), width, height, out var creationInfo);
+        return scratch.ThrowIfError(creationInfo);
     }
 
     private static Rgba32 DownscaleIndexBlock(in Rgba32 topLeft, in Rgba32 topRight, in Rgba32 bottomLeft, in Rgba32 bottomRight)

@@ -72,11 +72,12 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
     /// Determine if the player should be colored based on conditions (isFriend, IsInParty)
     /// </summary>
     /// <param name="playerCharacter">Player character that will be checked</param>
-    /// <param name="visibleUserIds">All visible users in the current object table</param>
+    /// <param name="playerHash">Hashed content-id for the target player</param>
+    /// <param name="visibleUserHashes">All visible user hashes in the current snapshot</param>
     /// <returns>PLayer should or shouldnt be colored based on the result. True means colored</returns>
-    private bool ShouldColorPlayer(IPlayerCharacter playerCharacter, HashSet<ulong> visibleUserIds)
+    private bool ShouldColorPlayer(IPlayerCharacter playerCharacter, string playerHash, HashSet<string> visibleUserHashes)
     {
-        if (!visibleUserIds.Contains(playerCharacter.GameObjectId))
+        if (string.IsNullOrEmpty(playerHash) || !visibleUserHashes.Contains(playerHash))
             return false;
 
         var isInParty = playerCharacter.StatusFlags.HasFlag(StatusFlags.PartyMember);
@@ -108,13 +109,15 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
             return;
 
         var snapshot = _pairUiService.GetSnapshot();
-        var visibleUsersIds = snapshot.PairsByUid.Values
-                    .Where(u => u.IsVisible && u.PlayerCharacterId != uint.MaxValue)
-                    .Select(u => (ulong)u.PlayerCharacterId)
-                    .ToHashSet();
+        var visibleUserHashes = snapshot.PairsByUid.Values
+                    .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
+                    .Select(u => u.Ident)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var playerHash = DalamudUtilService.GetHashedCIDFromPlayerPointer(player.Address);
 
         //Check if player should be colored
-        if (!ShouldColorPlayer(player, visibleUsersIds))
+        if (!ShouldColorPlayer(player, playerHash, visibleUserHashes))
             return;
 
         var originalName = player.Name.ToString();

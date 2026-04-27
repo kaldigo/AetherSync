@@ -12,4 +12,5 @@ public class LightlessNotificationAction
     public Action<LightlessNotification> OnClick { get; set; } = _ => { };
     public bool IsPrimary { get; set; } = false;
     public bool IsDestructive { get; set; } = false;
+    public string? Tooltip { get; set; } = null;
 }

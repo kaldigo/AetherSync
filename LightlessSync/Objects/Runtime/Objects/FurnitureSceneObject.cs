@@ -1,0 +1,175 @@
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using LightlessSync.Objects.Interop;
+using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Resources;
+using Microsoft.Extensions.Logging;
+using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
+
+namespace LightlessSync.Objects.Runtime;
+
+internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
+{
+    private readonly FurnitureEmoteGuard _emoteGuard;
+    private readonly delegate* unmanaged<SharedGroupLayoutInstance**, nint, void> _destroySharedGroup;
+    private readonly IObjectResourceTracker _resourceTracker;
+
+    private SharedGroupLayoutInstance* _instance;
+    private DeferredVisualState _deferredVisualState;
+    private string _sharedGroupPath = string.Empty;
+    private ObjectResourceHandleRegistration _rootHandleRegistration;
+
+    public override ObjectKind Kind
+        => ObjectKind.Furniture;
+
+    public override bool NeedsFrameworkUpdates
+        => true;
+
+    protected override ILayoutInstance* LayoutInstance
+        => (ILayoutInstance*)_instance;
+
+    internal FurnitureSceneObject(
+        IFramework framework,
+        ILogger logger,
+        ObjectSnapshot snapshot,
+        SharedGroupLayoutInstance* instance,
+        string sharedGroupPath,
+        IObjectResourceTracker resourceTracker,
+        FurnitureEmoteGuard emoteGuard,
+        delegate* unmanaged<SharedGroupLayoutInstance**, nint, void> destroySharedGroup)
+        : base(framework, logger, snapshot)
+    {
+        _instance = instance;
+        _sharedGroupPath = sharedGroupPath;
+        _resourceTracker = resourceTracker;
+        _emoteGuard = emoteGuard;
+        _destroySharedGroup = destroySharedGroup;
+        UpdateRegisteredRootHandle(snapshot);
+    }
+
+    protected override void FrameworkUpdateUnsafe()
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        // shared group child targets can appear after create, so keep the tracked tree fresh
+        _emoteGuard.RegisterInstanceTree(_instance);
+
+        _deferredVisualState.Replay<FurnitureModel>(
+            Snapshot,
+            ApplyRuntimeStateUnsafe,
+            TryApplyVisualStateUnsafe);
+        UpdateRegisteredRootHandle(Snapshot);
+    }
+
+    public override bool TryGetOrientedBounds(out OrientedBounds bounds)
+        => ObjectLayoutInterop.TryGetSharedGroupOrientedBounds(_instance, out bounds);
+
+    public override void AppendSelectionDraws(ObjectSelectionCollector collector)
+    {
+        if (_instance == null || !Snapshot.Visible)
+        {
+            return;
+        }
+
+        FurnitureSceneInterop.AppendSelectionDraws(_instance, Snapshot, collector);
+    }
+
+    protected override void DisposeUnsafe()
+        => DestroyUnsafe();
+
+    protected override SceneObjectUpdateResult ValidateSnapshotUpdate(ObjectSnapshot snapshot)
+    {
+        var previousModel = (FurnitureModel)Snapshot.Model;
+        var furnitureModel = (FurnitureModel)snapshot.Model;
+
+        if (string.IsNullOrWhiteSpace(furnitureModel.SharedGroupPath))
+        {
+            Logger.LogDebug("skipping furniture update because shared group path is empty");
+            return SceneObjectUpdateResult.Rejected;
+        }
+
+        if (_instance == null)
+        {
+            return SceneObjectUpdateResult.RequiresRecreate;
+        }
+
+        if (!string.Equals(Snapshot.CollectionId, snapshot.CollectionId, StringComparison.OrdinalIgnoreCase))
+        {
+            return SceneObjectUpdateResult.RequiresRecreate;
+        }
+
+        if (!string.Equals(previousModel.SharedGroupPath, furnitureModel.SharedGroupPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return SceneObjectUpdateResult.RequiresRecreate;
+        }
+
+        if (furnitureModel.RequiresRecreateToClearColor(previousModel))
+        {
+            return SceneObjectUpdateResult.RequiresRecreate;
+        }
+
+        return SceneObjectUpdateResult.Applied;
+    }
+
+    protected override SceneObjectUpdateResult ApplySnapshotUnsafe(ObjectSnapshot snapshot, ObjectSnapshot previousSnapshot)
+    {
+        var applyResult = _deferredVisualState.Apply<FurnitureModel>(
+            snapshot,
+            previousSnapshot,
+            ApplyRuntimeStateUnsafe,
+            static (model, previousModel) => model.NeedsVisualState(previousModel),
+            TryApplyVisualStateUnsafe);
+        UpdateRegisteredRootHandle(snapshot);
+        return applyResult;
+    }
+
+    protected override SceneObjectUpdateResult RefreshResourcesUnsafe(ObjectSnapshot snapshot)
+        => SceneObjectUpdateResult.RequiresRecreate;
+
+    private void DestroyUnsafe()
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        Logger.LogInformation(
+            "destroying furniture shared group 0x{Address:X} for path {SharedGroupPath}",
+            (ulong)(nint)_instance,
+            _sharedGroupPath);
+
+        _rootHandleRegistration.Clear(_resourceTracker);
+        _emoteGuard.UnregisterInstanceTree(_instance);
+        var instance = _instance;
+        _destroySharedGroup(&instance, 0);
+
+        _instance = null;
+        _sharedGroupPath = string.Empty;
+        _deferredVisualState.Reset();
+    }
+
+    private void ApplyRuntimeStateUnsafe(ObjectSnapshot snapshot)
+        => FurnitureSceneInterop.ApplyRuntimeState(_instance, snapshot);
+
+    private bool TryApplyVisualStateUnsafe(FurnitureModel model)
+        => FurnitureSceneInterop.TryApplyVisualState(Logger, _instance, model);
+
+    private void UpdateRegisteredRootHandle(ObjectSnapshot snapshot)
+    {
+        if (_instance == null || snapshot.CollectionId.Length == 0)
+        {
+            _rootHandleRegistration.Clear(_resourceTracker);
+            return;
+        }
+
+        var currentRootHandle = (nint)_instance->ResourceHandle;
+        _rootHandleRegistration.Update(
+            _resourceTracker,
+            currentRootHandle,
+            new ObjectResourceScope(snapshot.CollectionId, _sharedGroupPath));
+    }
+}

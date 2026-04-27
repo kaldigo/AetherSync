@@ -25,12 +25,13 @@ public class DrawGroupedGroupFolder : IDrawFolder
     private readonly HashSet<string> _onlinePairBuffer = new(StringComparer.Ordinal);
     private IImmutableList<DrawUserPair>? _drawPairsCache;
     private int? _totalPairsCache;
+    private int? _onlinePairsCache;
     private bool _wasHovered = false;
     private float _menuWidth;
     private bool _rowClickArmed;
 
     public IImmutableList<DrawUserPair> DrawPairs => _drawPairsCache ??= _groups.SelectMany(g => g.GroupDrawFolder.DrawPairs).ToImmutableList();
-    public int OnlinePairs => CountOnlinePairs(DrawPairs);
+    public int OnlinePairs => _onlinePairsCache ??= CountOnlinePairs(DrawPairs);
     public int TotalPairs => _totalPairsCache ??= _groups.Sum(g => g.GroupDrawFolder.TotalPairs);
 
     public DrawGroupedGroupFolder(IEnumerable<GroupFolder> groups, TagHandler tagHandler, ApiController apiController, UiSharedService uiSharedService, SelectSyncshellForTagUi selectSyncshellForTagUi, RenameSyncshellTagUi renameSyncshellTagUi, string tag)

@@ -1,68 +1,53 @@
-using LightlessSync.API.Data;
-using LightlessSync.API.Data.Enum;
-
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> apply dispatch planning with state callbacks </summary>
-internal sealed class PairApplyDispatchPlanner : IPairApplyDispatchPlanner
+internal sealed class PairApplyDispatchPlanner(
+    PairApplyDispatchPlanner.Runtime runtime,
+    PairPlayerDispatchProjection playerDispatchProjection)
 {
-    private readonly Func<bool> _getForceApplyCustomization;
-    private readonly Func<bool> _getForceApplyMods;
-    private readonly Action<bool> _setForceApplyCustomization;
-    private readonly Action<bool> _setForceApplyMods;
-    private readonly Func<bool> _consumeForceApplyMods;
-    private readonly Func<string?> _getCachedDataHash;
-    private readonly Func<bool> _getRedrawOnNextApplication;
-    private readonly Func<Guid, CharacterData, bool, bool, Dictionary<ObjectKind, HashSet<PlayerChanges>>> _resolveUpdatedData;
+    internal sealed record Runtime(
+        Func<bool> GetForceApplyCustomization,
+        Func<bool> GetForceApplyMods,
+        Action<bool> SetForceApplyCustomization,
+        Action<bool> SetForceApplyMods,
+        Func<bool> ConsumeForceApplyMods,
+        Func<string?> GetCurrentDataHash,
+        Func<PairInboundUpdate, string?> GetProjectedDataHash,
+        Func<bool> GetRedrawOnNextApplication,
+        Func<Guid, PairInboundUpdate, IReadOnlyList<PairInboundDeltaHint>?, bool, bool, PairApplyChangeSet> ResolveChangeSet);
 
-    public PairApplyDispatchPlanner(
-        Func<bool> getForceApplyCustomization,
-        Func<bool> getForceApplyMods,
-        Action<bool> setForceApplyCustomization,
-        Action<bool> setForceApplyMods,
-        Func<bool> consumeForceApplyMods,
-        Func<string?> getCachedDataHash,
-        Func<bool> getRedrawOnNextApplication,
-        Func<Guid, CharacterData, bool, bool, Dictionary<ObjectKind, HashSet<PlayerChanges>>> resolveUpdatedData)
+    public bool TryPlanDispatch(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, out PairApplyDispatchPlan plan)
     {
-        _getForceApplyCustomization = getForceApplyCustomization;
-        _getForceApplyMods = getForceApplyMods;
-        _setForceApplyCustomization = setForceApplyCustomization;
-        _setForceApplyMods = setForceApplyMods;
-        _consumeForceApplyMods = consumeForceApplyMods;
-        _getCachedDataHash = getCachedDataHash;
-        _getRedrawOnNextApplication = getRedrawOnNextApplication;
-        _resolveUpdatedData = resolveUpdatedData;
-    }
+        var intent = inboundUpdate.Intent;
+        var effectiveForceApplyCustomization = intent.ForceApplyCustomization || runtime.GetForceApplyCustomization();
+        var effectiveForceApplyMods = intent.ForceApplyMods || runtime.GetForceApplyMods() || effectiveForceApplyCustomization;
 
-    public bool TryPlanDispatch(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization, out PairApplyDispatchPlan plan)
-    {
-        var effectiveForceApplyCustomization = forceApplyCustomization || _getForceApplyCustomization();
-        var effectiveForceApplyMods = _getForceApplyMods() || effectiveForceApplyCustomization;
-
-        if (string.Equals(characterData.DataHash.Value, _getCachedDataHash() ?? string.Empty, StringComparison.Ordinal)
-            && !effectiveForceApplyCustomization
+        if (!effectiveForceApplyCustomization
             && !effectiveForceApplyMods
-            && !_getRedrawOnNextApplication())
+            && !runtime.GetRedrawOnNextApplication())
+        {
+            var projectedHash = runtime.GetProjectedDataHash(inboundUpdate);
+            if (!string.IsNullOrEmpty(projectedHash)
+                && string.Equals(projectedHash, runtime.GetCurrentDataHash() ?? string.Empty, StringComparison.Ordinal))
+            {
+                plan = default;
+                return false;
+            }
+        }
+
+        var changeSet = runtime.ResolveChangeSet(applicationBase, inboundUpdate, deltaHints, effectiveForceApplyCustomization, effectiveForceApplyMods);
+        changeSet = playerDispatchProjection.ProjectForDispatch(changeSet);
+        if (!changeSet.HasChanges)
         {
             plan = default;
             return false;
         }
 
-        var updatedData = _resolveUpdatedData(applicationBase, characterData, effectiveForceApplyCustomization, effectiveForceApplyMods);
-        if (updatedData.Count == 0)
-        {
-            plan = default;
-            return false;
-        }
+        runtime.SetForceApplyCustomization(effectiveForceApplyCustomization);
+        runtime.SetForceApplyMods(effectiveForceApplyMods);
+        var consumedForceApplyMods = runtime.ConsumeForceApplyMods();
 
-        _setForceApplyCustomization(effectiveForceApplyCustomization);
-        _setForceApplyMods(effectiveForceApplyMods);
-        var consumedForceApplyMods = _consumeForceApplyMods();
-
-        var updateModdedPaths = updatedData.Values.Any(v => v.Contains(PlayerChanges.ModFiles));
-        var updateManip = updatedData.Values.Any(v => v.Contains(PlayerChanges.ModManip));
-        plan = new PairApplyDispatchPlan(updatedData, updateModdedPaths, updateManip, consumedForceApplyMods);
+        plan = new PairApplyDispatchPlan(changeSet, consumedForceApplyMods);
         return true;
     }
 }

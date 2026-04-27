@@ -4,96 +4,78 @@ using Microsoft.Extensions.Logging;
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> pre dispatch apply checks with delegate callbacks </summary>
-internal sealed class PairApplyPreconditions : IPairApplyPreconditions
+internal sealed class PairApplyPreconditions(
+    ILogger logger,
+    PairApplyPreconditions.Runtime runtime)
 {
     private const string ApplyCharacterDataOperation = "ApplyCharacterData";
 
-    private readonly Func<UserData> _getPrimaryUserData;
-    private readonly Func<string, Guid, bool> _blockIfBlacklisted;
-    private readonly Action _setLastApplyAttemptAtNow;
-    private readonly Action _clearFailureState;
-    private readonly Func<Guid, CharacterData?, bool> _tryValidateCharacterDataForApply;
-    private readonly Func<Guid, CharacterData, bool, UserData, bool> _tryDeferForRuntimeState;
-    private readonly Func<bool> _hasReadyHandler;
-    private readonly Func<bool> _tryConstructHandlerFromTracking;
-    private readonly Func<bool> _hasTrackedActorCandidate;
-    private readonly ILogger _logger;
-    private readonly Func<string> _getLogIdentifier;
-    private readonly Func<bool> _getForceApplyMods;
-    private readonly Func<string?> _getCachedDataHash;
+    internal sealed record Runtime(
+        Func<UserData> GetPrimaryUserData,
+        Func<string, Guid, bool> BlockIfBlacklisted,
+        Action SetLastApplyAttemptAtNow,
+        Action ClearFailureState,
+        Func<Guid, PairInboundUpdate, bool> TryValidateInboundUpdateForApply,
+        Func<Guid, PairInboundUpdate, IReadOnlyList<PairInboundDeltaHint>?, UserData, bool> TryDeferForRuntimeState,
+        Func<bool> HasReadyHandler,
+        Func<bool> CanConstructHandlerFromTracking,
+        Func<bool> TryConstructHandlerFromTracking,
+        Func<bool> HasTrackedActorCandidate,
+        Func<string> GetLogIdentifier,
+        Func<bool> GetForceApplyMods,
+        Func<string?> GetCachedDataHash);
 
-    public PairApplyPreconditions(
-        Func<UserData> getPrimaryUserData,
-        Func<string, Guid, bool> blockIfBlacklisted,
-        Action setLastApplyAttemptAtNow,
-        Action clearFailureState,
-        Func<Guid, CharacterData?, bool> tryValidateCharacterDataForApply,
-        Func<Guid, CharacterData, bool, UserData, bool> tryDeferForRuntimeState,
-        Func<bool> hasReadyHandler,
-        Func<bool> tryConstructHandlerFromTracking,
-        Func<bool> hasTrackedActorCandidate,
-        ILogger logger,
-        Func<string> getLogIdentifier,
-        Func<bool> getForceApplyMods,
-        Func<string?> getCachedDataHash)
+    public bool TryPrepare(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, out UserData user)
     {
-        _getPrimaryUserData = getPrimaryUserData;
-        _blockIfBlacklisted = blockIfBlacklisted;
-        _setLastApplyAttemptAtNow = setLastApplyAttemptAtNow;
-        _clearFailureState = clearFailureState;
-        _tryValidateCharacterDataForApply = tryValidateCharacterDataForApply;
-        _tryDeferForRuntimeState = tryDeferForRuntimeState;
-        _hasReadyHandler = hasReadyHandler;
-        _tryConstructHandlerFromTracking = tryConstructHandlerFromTracking;
-        _hasTrackedActorCandidate = hasTrackedActorCandidate;
-        _logger = logger;
-        _getLogIdentifier = getLogIdentifier;
-        _getForceApplyMods = getForceApplyMods;
-        _getCachedDataHash = getCachedDataHash;
-    }
+        user = runtime.GetPrimaryUserData();
 
-    public bool TryPrepare(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization, out UserData user)
-    {
-        user = _getPrimaryUserData();
-
-        if (_blockIfBlacklisted(ApplyCharacterDataOperation, applicationBase))
+        if (runtime.BlockIfBlacklisted(ApplyCharacterDataOperation, applicationBase))
         {
             return false;
         }
 
-        _setLastApplyAttemptAtNow();
-        _clearFailureState();
+        runtime.SetLastApplyAttemptAtNow();
+        runtime.ClearFailureState();
 
-        if (!_tryValidateCharacterDataForApply(applicationBase, characterData))
+        if (!runtime.TryValidateInboundUpdateForApply(applicationBase, inboundUpdate))
         {
             return false;
         }
 
-        return !_tryDeferForRuntimeState(applicationBase, characterData, forceApplyCustomization, user);
+        return !runtime.TryDeferForRuntimeState(applicationBase, inboundUpdate, deltaHints, user);
     }
 
     public PairApplyHandlerReadyState EnsureHandlerReady()
     {
-        if (_hasReadyHandler())
+        if (runtime.HasReadyHandler())
         {
             return PairApplyHandlerReadyState.Ready;
         }
 
-        if (_tryConstructHandlerFromTracking())
+        if (runtime.CanConstructHandlerFromTracking() && runtime.TryConstructHandlerFromTracking())
         {
             return PairApplyHandlerReadyState.Ready;
         }
 
-        return _hasTrackedActorCandidate()
+        return runtime.HasTrackedActorCandidate()
             ? PairApplyHandlerReadyState.NotReady
             : PairApplyHandlerReadyState.Invalid;
     }
 
-    public void LogApplyCharacterDataState(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization)
+    public void LogApplyCharacterDataState(Guid applicationBase, PairInboundUpdate inboundUpdate)
     {
-        _logger.LogDebug("[BASE-{appbase}] Applying data for {player}, forceApplyCustomization: {forced}, forceApplyMods: {forceMods}",
-            applicationBase, _getLogIdentifier(), forceApplyCustomization, _getForceApplyMods());
-        _logger.LogDebug("[BASE-{appbase}] Hash for data is {newHash}, cached hash is {oldHash}",
-            applicationBase, characterData.DataHash.Value, _getCachedDataHash() ?? "NODATA");
+        var intent = inboundUpdate.Intent;
+        logger.LogDebug("[BASE-{appbase}] Applying data for {player}, forceApplyCustomization: {forced}, forceApplyMods: {forceMods}",
+            applicationBase, runtime.GetLogIdentifier(), intent.ForceApplyCustomization, runtime.GetForceApplyMods() || intent.ForceApplyMods);
+        if (inboundUpdate.CharacterData is not null)
+        {
+            logger.LogDebug("[BASE-{appbase}] Hash for data is {newHash}, cached hash is {oldHash}, inbound type is {type}",
+                applicationBase, inboundUpdate.CharacterData.DataHash.Value, runtime.GetCachedDataHash() ?? "NODATA", inboundUpdate.Type);
+        }
+        else
+        {
+            logger.LogDebug("[BASE-{appbase}] Using typed delta input, cached hash is {oldHash}, inbound type is {type}",
+                applicationBase, runtime.GetCachedDataHash() ?? "NODATA", inboundUpdate.Type);
+        }
     }
 }

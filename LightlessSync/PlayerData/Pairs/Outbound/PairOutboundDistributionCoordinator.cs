@@ -1,4 +1,8 @@
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Comparer;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.User;
+using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
@@ -13,11 +17,13 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
     private readonly ApiController _apiController;
     private readonly FileUploadManager _fileTransferManager;
     private readonly IPairOutboundUpdateIngestor _outboundUpdateIngestor;
+    private readonly LightlessMediator _mediator;
     private readonly Lock _stateLock = new();
 
-    private CharacterData? _uploadingCharacterData;
-    private Task<CharacterData>? _fileUploadTask;
-    private readonly HashSet<UserData> _usersToPushDataTo = [];
+    private static readonly TimeSpan RetryDispatchDelay = TimeSpan.FromSeconds(1);
+    private readonly HashSet<UserData> _usersToPushDataTo = new(UserDataComparer.Instance);
+    private readonly HashSet<string> _recipientPendingFullSyncState = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _recipientFullSyncState = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _pushDataSemaphore = new(1, 1);
     private readonly CancellationTokenSource _runtimeCts = new();
     private bool _disposed;
@@ -26,12 +32,14 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         ILogger<PairOutboundDistributionCoordinator> logger,
         ApiController apiController,
         FileUploadManager fileTransferManager,
-        IPairOutboundUpdateIngestor outboundUpdateIngestor)
+        IPairOutboundUpdateIngestor outboundUpdateIngestor,
+        LightlessMediator mediator)
     {
         _logger = logger;
         _apiController = apiController;
         _fileTransferManager = fileTransferManager;
         _outboundUpdateIngestor = outboundUpdateIngestor;
+        _mediator = mediator;
     }
 
     public int PendingUserCount
@@ -51,9 +59,51 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         {
             foreach (var user in users)
             {
+                if (_recipientPendingFullSyncState.Contains(user.UID))
+                {
+                    continue;
+                }
+
+                _usersToPushDataTo.Remove(user);
                 _usersToPushDataTo.Add(user);
             }
         }
+    }
+
+    public void HoldUsersForFullSync(IEnumerable<UserData> users)
+    {
+        lock (_stateLock)
+        {
+            foreach (var user in users)
+            {
+                _usersToPushDataTo.Remove(user);
+                _recipientPendingFullSyncState.Add(user.UID);
+                _recipientFullSyncState.Remove(user.UID);
+            }
+        }
+    }
+
+    public int QueueHeldUsersForFullSync(IEnumerable<UserData> users)
+    {
+        var queuedCount = 0;
+        lock (_stateLock)
+        {
+            foreach (var user in users)
+            {
+                if (!_recipientPendingFullSyncState.Contains(user.UID))
+                {
+                    continue;
+                }
+
+                _usersToPushDataTo.Remove(user);
+                if (_usersToPushDataTo.Add(user))
+                {
+                    queuedCount++;
+                }
+            }
+        }
+
+        return queuedCount;
     }
 
     public void ClearPendingUsers()
@@ -61,6 +111,8 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         lock (_stateLock)
         {
             _usersToPushDataTo.Clear();
+            _recipientPendingFullSyncState.Clear();
+            _recipientFullSyncState.Clear();
         }
     }
 
@@ -71,65 +123,48 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             return;
         }
 
-        var currentData = _outboundUpdateIngestor.LastCreatedData;
-        if (currentData is null)
+        if (!_outboundUpdateIngestor.TryCaptureDispatchSnapshot(out var dispatchSnapshot))
         {
+            if (PendingUserCount > 0)
+            {
+                _logger.LogDebug(
+                    "Outbound push requested for {count} queued recipients without current outbound state, requesting state seed",
+                    PendingUserCount);
+                _mediator.Publish(new PairOutboundStateSeedRequestedMessage(RetryDispatchDelay, "queued recipients without outbound state"));
+            }
             return;
         }
 
-        Task<CharacterData>? uploadTask;
-        var capturedSessionVersion = _outboundUpdateIngestor.SessionVersion;
-        lock (_stateLock)
-        {
-            if (_usersToPushDataTo.Count == 0)
-            {
-                return;
-            }
-
-            forced |= _uploadingCharacterData?.DataHash != currentData.DataHash;
-
-            if (_fileUploadTask == null || _fileUploadTask.IsCompleted || forced)
-            {
-                _uploadingCharacterData = currentData.DeepClone();
-                _logger.LogDebug("Starting UploadTask for {hash}, Reason: TaskIsNull: {task}, TaskIsCompleted: {taskCompleted}, Forced: {forced}",
-                    currentData.DataHash,
-                    _fileUploadTask == null,
-                    _fileUploadTask?.IsCompleted ?? false,
-                    forced);
-                _fileUploadTask = _fileTransferManager.UploadFiles(_uploadingCharacterData, [.. _usersToPushDataTo]);
-            }
-
-            uploadTask = _fileUploadTask;
-        }
-
-        if (uploadTask is null)
-        {
-            return;
-        }
-
-        _ = Task.Run(() => PushCharacterDataInternalAsync(uploadTask, capturedSessionVersion));
+        _ = Task.Run(() => PushCharacterDataInternalAsync(dispatchSnapshot, forced));
     }
 
-    private async Task PushCharacterDataInternalAsync(Task<CharacterData> uploadTask, int sessionVersion)
+    private async Task PushCharacterDataInternalAsync(PairOutboundDispatchSnapshot dispatchSnapshot, bool forced)
     {
+        List<UserData>? capturedRecipients = null;
+        var dispatchStarted = false;
         try
         {
-            var dataToSend = await uploadTask.ConfigureAwait(false);
             await _pushDataSemaphore.WaitAsync(_runtimeCts.Token).ConfigureAwait(false);
             try
             {
                 if (!_apiController.IsConnected)
                 {
-                    _logger.LogDebug("Skipping outbound push for {hash} because api is disconnected", dataToSend.DataHash);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        _logger.LogDebug("Skipping outbound push for {hash} because api is disconnected", _outboundUpdateIngestor.CurrentDataHash ?? "UNKNOWN");
+                    }
                     return;
                 }
 
-                if (sessionVersion != _outboundUpdateIngestor.SessionVersion)
+                if (dispatchSnapshot.SessionVersion != _outboundUpdateIngestor.SessionVersion)
                 {
-                    _logger.LogDebug("Skipping outbound push for {hash} due to session version change ({captured}->{current})",
-                        dataToSend.DataHash,
-                        sessionVersion,
-                        _outboundUpdateIngestor.SessionVersion);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        _logger.LogDebug("Skipping outbound push for {hash} due to session version change ({captured}->{current})",
+                            _outboundUpdateIngestor.CurrentDataHash ?? "UNKNOWN",
+                            dispatchSnapshot.SessionVersion,
+                            _outboundUpdateIngestor.SessionVersion);
+                    }
                     return;
                 }
 
@@ -142,11 +177,167 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
                     }
 
                     usersToPushDataTo = [.. _usersToPushDataTo];
+                    capturedRecipients = usersToPushDataTo;
                     _usersToPushDataTo.Clear();
                 }
 
-                _logger.LogDebug("Pushing {data} to {users}", dataToSend.DataHash, string.Join(", ", usersToPushDataTo.Select(k => k.AliasOrUID)));
-                await _apiController.PushCharacterData(dataToSend, usersToPushDataTo).ConfigureAwait(false);
+                var dispatchPlan = PairOutboundDispatchRules.ResolveDispatchPlan(dispatchSnapshot.PendingState);
+                var recipientGroups = PartitionRecipients(
+                    usersToPushDataTo,
+                    dispatchSnapshot.HasDispatchedBaseline,
+                    forced,
+                    dispatchPlan);
+                var payloadPlan = PairOutboundDispatchRules.ResolvePayloadPlan(recipientGroups);
+
+                if (!_outboundUpdateIngestor.TryPrepareDispatch(
+                    dispatchSnapshot,
+                    payloadPlan.IncludeFullData,
+                    payloadPlan.IncludeVisualDelta,
+                    payloadPlan.IncludeSingleVisual,
+                    payloadPlan.IncludeModDelta,
+                    out var preparedDispatch))
+                {
+                    RequeueRecipients(usersToPushDataTo, clearFullSyncState: true);
+                    _logger.LogDebug("Skipping outbound push because dispatch plan became stale before payload preparation");
+                    return;
+                }
+
+                var failedRecipients = new List<UserData>();
+                var fullRecipients = recipientGroups.FullRecipients;
+                var visualSingleRecipients = recipientGroups.VisualSingleRecipients;
+                var visualBatchRecipients = recipientGroups.VisualBatchRecipients;
+                var modRecipients = recipientGroups.ModRecipients;
+                var visualBatchPayload = preparedDispatch.VisualDelta;
+                var singleVisualEntry = preparedDispatch.SingleVisualEntry;
+                var singleVisualPayload = singleVisualEntry is not null
+                    ? CreateSingleVisualPayload(singleVisualEntry)
+                    : null;
+                var modDeltaPayload = preparedDispatch.ModDelta;
+                CharacterData? preparedFullData = preparedDispatch.FullData;
+
+                async Task<CharacterData?> GetOrPrepareFullDataAsync()
+                {
+                    if (preparedFullData is not null)
+                    {
+                        return preparedFullData;
+                    }
+
+                    if (!_outboundUpdateIngestor.TryPrepareDispatch(
+                        dispatchSnapshot,
+                        includeFullData: true,
+                        includeVisualDelta: false,
+                        includeSingleVisual: false,
+                        includeModDelta: false,
+                        out var fullDispatch)
+                        || fullDispatch.FullData is null)
+                    {
+                        _logger.LogDebug("Skipping outbound full push because full payload could not be prepared for the current dispatch snapshot");
+                        return null;
+                    }
+
+                    preparedFullData = fullDispatch.FullData;
+                    return preparedFullData;
+                }
+
+                if (visualSingleRecipients.Count > 0 && singleVisualEntry is null)
+                {
+                    RequeueRecipients(usersToPushDataTo, clearFullSyncState: true);
+                    _logger.LogDebug("Skipping outbound push because single visual payload could not be prepared");
+                    return;
+                }
+
+                if (visualBatchRecipients.Count > 0 && visualBatchPayload?.Entries is not { Count: > 0 })
+                {
+                    RequeueRecipients(usersToPushDataTo, clearFullSyncState: true);
+                    _logger.LogDebug("Skipping outbound push because visual batch payload could not be prepared");
+                    return;
+                }
+
+                if (modRecipients.Count > 0 && modDeltaPayload is not { FileReplacements.Count: > 0 })
+                {
+                    RequeueRecipients(usersToPushDataTo, clearFullSyncState: true);
+                    _logger.LogDebug("Skipping outbound push because mods payload could not be prepared");
+                    return;
+                }
+
+                dispatchStarted = true;
+                var anySuccess = false;
+                var fullSuccess = false;
+                CharacterData? committedFullPayload = null;
+                var visualSuccess = false;
+                var modSuccess = false;
+                PairModDeltaDto? committedModPayload = null;
+
+                var fullDispatch = await DispatchPreparedFullRecipientsAsync(fullRecipients, GetOrPrepareFullDataAsync, failedRecipients).ConfigureAwait(false);
+                fullSuccess = fullDispatch.Sent;
+                committedFullPayload = fullDispatch.Payload;
+                anySuccess |= fullSuccess;
+                var visualSingleDispatch = await DispatchVisualRecipientsAsync(
+                    visualSingleRecipients,
+                    PairOutboundDispatchRoute.VisualSingle,
+                    visualBatchPayload,
+                    singleVisualPayload,
+                    GetOrPrepareFullDataAsync,
+                    failedRecipients).ConfigureAwait(false);
+                visualSuccess |= visualSingleDispatch.Sent;
+                fullSuccess |= visualSingleDispatch.UsedFullFallback;
+                committedFullPayload ??= visualSingleDispatch.FullPayload;
+                var visualBatchDispatch = await DispatchVisualRecipientsAsync(
+                    visualBatchRecipients,
+                    PairOutboundDispatchRoute.VisualBatch,
+                    visualBatchPayload!,
+                    null,
+                    GetOrPrepareFullDataAsync,
+                    failedRecipients).ConfigureAwait(false);
+                visualSuccess |= visualBatchDispatch.Sent;
+                fullSuccess |= visualBatchDispatch.UsedFullFallback;
+                committedFullPayload ??= visualBatchDispatch.FullPayload;
+                anySuccess |= visualSuccess;
+                var modDispatch = await DispatchModRecipientsAsync(
+                    modRecipients,
+                    modDeltaPayload!,
+                    dispatchPlan.HasManipulationChanges,
+                    preparedDispatch.ManipulationData,
+                    GetOrPrepareFullDataAsync,
+                    failedRecipients).ConfigureAwait(false);
+                modSuccess = modDispatch.Sent;
+                fullSuccess |= modDispatch.UsedFullFallback;
+                committedFullPayload ??= modDispatch.FullPayload;
+                committedModPayload = modDispatch.Payload;
+                anySuccess |= modSuccess;
+
+                if (failedRecipients.Count > 0)
+                {
+                    RequeueRecipients(failedRecipients, clearFullSyncState: true);
+                }
+
+                if (!anySuccess)
+                {
+                    if (!payloadPlan.HasDispatchRoutes)
+                    {
+                        _outboundUpdateIngestor.MarkDispatchCommitted(new PairOutboundDispatchCommit(
+                            dispatchSnapshot,
+                            null,
+                            null,
+                            null));
+                    }
+
+                    return;
+                }
+
+                var visualCommitDelta = !fullSuccess && visualSuccess
+                    ? ResolveVisualCommitDelta(visualSingleRecipients.Count > 0, visualBatchPayload, singleVisualPayload)
+                    : null;
+                visualCommitDelta = AppendManipulationCommitDelta(
+                    visualCommitDelta,
+                    !fullSuccess && modSuccess && dispatchPlan.HasManipulationChanges,
+                    preparedDispatch.ManipulationData);
+                var modCommitDelta = !fullSuccess && modSuccess ? committedModPayload : null;
+                _outboundUpdateIngestor.MarkDispatchCommitted(new PairOutboundDispatchCommit(
+                    dispatchSnapshot,
+                    fullSuccess ? committedFullPayload : null,
+                    visualCommitDelta,
+                    modCommitDelta));
             }
             finally
             {
@@ -157,10 +348,45 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         {
             _logger.LogTrace("Stopping outbound push task due to runtime shutdown");
         }
+        catch (OperationCanceledException)
+        {
+            if (!dispatchStarted && capturedRecipients is { Count: > 0 })
+            {
+                RequeueRecipients(capturedRecipients, clearFullSyncState: true);
+            }
+
+            _logger.LogDebug("Outbound character data push cancelled before route dispatch completed");
+        }
         catch (Exception ex)
         {
+            if (!dispatchStarted && capturedRecipients is { Count: > 0 })
+            {
+                RequeueRecipients(capturedRecipients, clearFullSyncState: true);
+            }
+
             _logger.LogWarning(ex, "Error while pushing outbound character data");
         }
+    }
+
+    private async Task<(bool Sent, CharacterData? Payload)> DispatchPreparedFullRecipientsAsync(
+        List<UserData> recipients,
+        Func<Task<CharacterData?>> getPreparedFullDataAsync,
+        List<UserData> failedRecipients)
+    {
+        if (recipients.Count == 0)
+        {
+            return (false, null);
+        }
+
+        var preparedFullData = await getPreparedFullDataAsync().ConfigureAwait(false);
+        if (preparedFullData is null)
+        {
+            _logger.LogDebug("Could not use prepared full data for {count} recipients", recipients.Count);
+            failedRecipients.AddRange(recipients);
+            return (false, null);
+        }
+
+        return await DispatchFullRecipientsAsync(recipients, preparedFullData, failedRecipients).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -174,4 +400,285 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         _runtimeCts.Cancel();
         _runtimeCts.Dispose();
     }
+
+    private async Task<(bool Sent, CharacterData? Payload)> DispatchFullRecipientsAsync(
+        List<UserData> recipients,
+        CharacterData currentData,
+        List<UserData> failedRecipients)
+    {
+        if (recipients.Count == 0)
+        {
+            return (false, null);
+        }
+
+        try
+        {
+            var payload = await _fileTransferManager.UploadFiles(currentData.DeepClone(), recipients).ConfigureAwait(false);
+            _logger.LogDebug(
+                "Pushing full character data {hash} to {count} users",
+                payload.DataHash.Value,
+                recipients.Count);
+            var sent = await _apiController.PushCharacterData(payload, recipients).ConfigureAwait(false);
+            if (!sent)
+            {
+                failedRecipients.AddRange(recipients);
+                return (false, null);
+            }
+
+            MarkRecipientsDispatchSuccess(recipients);
+            return (true, payload);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Full pair dispatch failed for {count} users", recipients.Count);
+            failedRecipients.AddRange(recipients);
+            return (false, null);
+        }
+    }
+
+    private async Task<(bool Sent, bool UsedFullFallback, CharacterData? FullPayload)> DispatchVisualRecipientsAsync(
+        List<UserData> recipients,
+        PairOutboundDispatchRoute route,
+        PairVisualDeltaDto? visualDelta,
+        PairVisualDeltaDto? singleVisualPayload,
+        Func<Task<CharacterData?>> getPreparedFullDataAsync,
+        List<UserData> failedRecipients)
+    {
+        if (recipients.Count == 0)
+        {
+            return (false, false, null);
+        }
+
+        var sent = route switch
+            {
+            PairOutboundDispatchRoute.VisualSingle => await TryPairPushVisualSingleWithDeltaFallbackAsync(
+                recipients,
+                singleVisualPayload,
+                visualDelta).ConfigureAwait(false),
+            PairOutboundDispatchRoute.VisualBatch => await _apiController.TryPairPushVisualDelta(
+                new PairOutboundDto<PairVisualDeltaDto>(recipients, visualDelta!)).ConfigureAwait(false),
+            _ => false,
+        };
+
+        if (sent)
+        {
+            return (true, false, null);
+        }
+
+        _logger.LogDebug(
+            "Visual delta route {route} unavailable or failed for {count} users, falling back to full push",
+            route,
+            recipients.Count);
+        var fallbackDispatch = await DispatchPreparedFullRecipientsAsync(recipients, getPreparedFullDataAsync, failedRecipients).ConfigureAwait(false);
+        return (fallbackDispatch.Sent, fallbackDispatch.Sent, fallbackDispatch.Payload);
+    }
+
+    private async Task<(bool Sent, bool UsedFullFallback, CharacterData? FullPayload, PairModDeltaDto? Payload)> DispatchModRecipientsAsync(
+        List<UserData> recipients,
+        PairModDeltaDto modDelta,
+        bool hasManipulationUpdate,
+        string manipulationData,
+        Func<Task<CharacterData?>> getPreparedFullDataAsync,
+        List<UserData> failedRecipients)
+    {
+        if (recipients.Count == 0)
+        {
+            return (false, false, null, null);
+        }
+
+        try
+        {
+            var payloadModDelta = modDelta;
+            if (modDelta.FileReplacements.Count > 0)
+            {
+                payloadModDelta = await _fileTransferManager.UploadModFiles(modDelta, recipients).ConfigureAwait(false);
+            }
+
+            if (payloadModDelta.FileReplacements.Count == 0 && !hasManipulationUpdate)
+            {
+                _logger.LogDebug(
+                    "Mods delta for {count} users had no sendable file payload, falling back to full push",
+                    recipients.Count);
+                var fullDispatch = await DispatchPreparedFullRecipientsAsync(recipients, getPreparedFullDataAsync, failedRecipients).ConfigureAwait(false);
+                return (fullDispatch.Sent, fullDispatch.Sent, fullDispatch.Payload, null);
+            }
+
+            var sent = await _apiController.TryPairPushModDelta(
+                new UserModDataMessageDto(recipients, payloadModDelta, hasManipulationUpdate, manipulationData)).ConfigureAwait(false);
+            if (sent)
+            {
+                return (true, false, null, payloadModDelta);
+            }
+
+            _logger.LogDebug(
+                "Mods delta route unavailable or failed for {count} users, falling back to full push",
+                recipients.Count);
+            var fallbackDispatch = await DispatchPreparedFullRecipientsAsync(recipients, getPreparedFullDataAsync, failedRecipients).ConfigureAwait(false);
+            return (fallbackDispatch.Sent, fallbackDispatch.Sent, fallbackDispatch.Payload, null);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Mods pair dispatch failed for {count} users", recipients.Count);
+            failedRecipients.AddRange(recipients);
+            return (false, false, null, null);
+        }
+    }
+
+    private async Task<bool> TryPairPushVisualSingleWithDeltaFallbackAsync(
+        List<UserData> recipients,
+        PairVisualDeltaDto? singleVisualPayload,
+        PairVisualDeltaDto? visualBatchFallback)
+    {
+        if (singleVisualPayload is null)
+        {
+            return false;
+        }
+
+        var sentSingle = await _apiController.TryPairPushVisualSingle(
+            new PairOutboundDto<PairVisualDeltaDto>(recipients, singleVisualPayload)).ConfigureAwait(false);
+        if (sentSingle)
+        {
+            return true;
+        }
+
+        var visualBatchPayload = visualBatchFallback ?? singleVisualPayload;
+        return await _apiController.TryPairPushVisualDelta(
+            new PairOutboundDto<PairVisualDeltaDto>(recipients, visualBatchPayload)).ConfigureAwait(false);
+    }
+
+    private PairOutboundRecipientGroups PartitionRecipients(
+        List<UserData> recipients,
+        bool hasPreviousData,
+        bool forced,
+        PairOutboundDispatchPlan dispatchPlan)
+    {
+        List<UserData>? fullRecipients = null;
+        List<UserData>? visualSingleRecipients = null;
+        List<UserData>? visualBatchRecipients = null;
+        List<UserData>? modRecipients = null;
+
+        lock (_stateLock)
+        {
+            foreach (var recipient in recipients)
+            {
+                if (_recipientPendingFullSyncState.Contains(recipient.UID))
+                {
+                    (fullRecipients ??= []).Add(recipient);
+                    continue;
+                }
+
+                var hasFullBaseline = _recipientFullSyncState.Contains(recipient.UID);
+                var route = PairOutboundDispatchRules.ResolveRecipientRoute(
+                    hasPreviousData,
+                    forced,
+                    hasFullBaseline,
+                    dispatchPlan);
+                switch (route)
+                {
+                    case PairOutboundDispatchRoute.Full:
+                        (fullRecipients ??= []).Add(recipient);
+                        break;
+                    case PairOutboundDispatchRoute.VisualSingle:
+                        (visualSingleRecipients ??= []).Add(recipient);
+                        break;
+                    case PairOutboundDispatchRoute.VisualBatch:
+                        (visualBatchRecipients ??= []).Add(recipient);
+                        break;
+                    case PairOutboundDispatchRoute.Mods:
+                        (modRecipients ??= []).Add(recipient);
+                        break;
+                    case PairOutboundDispatchRoute.None:
+                    default:
+                        break;
+                }
+            }
+        }
+
+        return new PairOutboundRecipientGroups(
+            fullRecipients ?? [],
+            visualSingleRecipients ?? [],
+            visualBatchRecipients ?? [],
+            modRecipients ?? []);
+    }
+
+    private void MarkRecipientsDispatchSuccess(IEnumerable<UserData> recipients)
+    {
+        lock (_stateLock)
+        {
+            foreach (var recipient in recipients)
+            {
+                _recipientPendingFullSyncState.Remove(recipient.UID);
+                _recipientFullSyncState.Add(recipient.UID);
+            }
+        }
+    }
+
+    private void RequeueRecipients(IEnumerable<UserData> recipients, bool clearFullSyncState = false)
+    {
+        var queuedAny = false;
+        lock (_stateLock)
+        {
+            foreach (var recipient in recipients)
+            {
+                _usersToPushDataTo.Remove(recipient);
+                if (_usersToPushDataTo.Add(recipient))
+                {
+                    queuedAny = true;
+                }
+
+                if (clearFullSyncState)
+                {
+                    _recipientFullSyncState.Remove(recipient.UID);
+                }
+            }
+        }
+
+        if (queuedAny)
+        {
+            _mediator.Publish(new PairOutboundRetryRequestedMessage(RetryDispatchDelay));
+        }
+    }
+
+    private static PairVisualDeltaDto? ResolveVisualCommitDelta(
+        bool usedSingleRoute,
+        PairVisualDeltaDto? visualBatchPayload,
+        PairVisualDeltaDto? singleVisualPayload)
+    {
+        if (!usedSingleRoute)
+        {
+            return visualBatchPayload;
+        }
+
+        return singleVisualPayload;
+    }
+
+    private static PairVisualDeltaDto CreateSingleVisualPayload(PairVisualDeltaEntryDto singleVisualEntry)
+        => new([singleVisualEntry]);
+
+    private static PairVisualDeltaDto? AppendManipulationCommitDelta(
+        PairVisualDeltaDto? visualCommitDelta,
+        bool includeManipulation,
+        string manipulationData)
+    {
+        if (!includeManipulation)
+        {
+            return visualCommitDelta;
+        }
+
+        var entries = visualCommitDelta?.Entries is { Count: > 0 }
+            ? new List<PairVisualDeltaEntryDto>(visualCommitDelta.Entries)
+            : [];
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Type == PairChangeType.Manipulation)
+            {
+                return visualCommitDelta;
+            }
+        }
+
+        entries.Add(PairChangeTypeRules.CreateVisualEntry(PairChangeType.Manipulation, ObjectKind.Player, manipulationData));
+        return new PairVisualDeltaDto(entries);
+    }
+
 }

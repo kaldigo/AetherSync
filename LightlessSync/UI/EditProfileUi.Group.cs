@@ -149,15 +149,14 @@ public partial class EditProfileUi
 
         using var panelBg = ImRaii.PushColor(ImGuiCol.ChildBg, accentBg);
         using var panelBorder = ImRaii.PushColor(ImGuiCol.ChildBg, accentBorder);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 4f * scale);
-
-        if (ImGui.BeginChild("##GroupProfileEditorCanvas", -Vector2.One, true))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
+        using (var canvas = ImRaii.Child("##GroupProfileEditorCanvas", -Vector2.One, true))
         {
-            DrawGroupMainSectionInterface(profile, scale);
+            if (canvas)
+            {
+                DrawGroupMainSectionInterface(profile, scale);
+            }
         }
-
-        ImGui.EndChild();
-        ImGui.PopStyleVar();
     }
 
     private void DrawGroupMainSectionInterface(LightlessGroupProfileData profile, float scale)
@@ -231,7 +230,8 @@ public partial class EditProfileUi
                 break;
             case ProfileSection.Style:
                 DrawSectionHeader("Profile Colors", scale);
-                DrawGroupProfileColorControls();
+                if (_groupColorsInitialized)
+                    DrawGroupProfileColorControls();
                 break;
             case ProfileSection.Location:
                 DrawSectionHeader("World/Server", scale);
@@ -857,6 +857,9 @@ public partial class EditProfileUi
 
     private void SyncGroupProfileState(LightlessGroupProfileData profile, bool resetSelection)
     {
+        if (ReferenceEquals(profile, _lightlessProfileManager.LoadingProfileGroupData))
+            return;
+
         if (!_profileImage.SequenceEqual(profile.ProfileImageData.Value))
         {
             _profileImage = profile.ProfileImageData.Value;

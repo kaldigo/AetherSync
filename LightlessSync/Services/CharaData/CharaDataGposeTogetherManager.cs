@@ -13,7 +13,7 @@ using System.Text.Json.Nodes;
 
 namespace LightlessSync.Services.CharaData;
 
-public class CharaDataGposeTogetherManager : DisposableMediatorSubscriberBase
+internal class CharaDataGposeTogetherManager : DisposableMediatorSubscriberBase
 {
     private readonly ApiController _apiController;
     private readonly IpcCallerBrio _brio;
@@ -30,7 +30,7 @@ public class CharaDataGposeTogetherManager : DisposableMediatorSubscriberBase
     private CancellationTokenSource _lobbyCts = new();
     private int _poseGenerationExecutions = 0;
 
-    public CharaDataGposeTogetherManager(ILogger<CharaDataGposeTogetherManager> logger, LightlessMediator mediator,
+    internal CharaDataGposeTogetherManager(ILogger<CharaDataGposeTogetherManager> logger, LightlessMediator mediator,
             ApiController apiController, IpcCallerBrio brio, DalamudUtilService dalamudUtil, VfxSpawnManager vfxSpawnManager,
         CharaDataFileHandler charaDataFileHandler, CharaDataManager charaDataManager) : base(logger, mediator)
     {

@@ -1,0 +1,280 @@
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Node;
+using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Utils;
+using System.Numerics;
+using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
+using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
+using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
+
+namespace LightlessSync.Objects.Interop;
+
+/// <summary>
+/// Provides native layout instance helpers shared by the object runtime.
+/// </summary>
+internal static unsafe class ObjectLayoutInterop
+{
+    private const int LayoutGetWorldBoundsVtableSlot = 73;
+
+    /// <summary>
+    /// Creates a native layout transform from one object transform snapshot.
+    /// </summary>
+    /// <param name="transform">The object transform to convert.</param>
+    /// <returns>The native layout transform.</returns>
+    public static Transform CreateTransform(ObjectTransform transform)
+        => new()
+        {
+            Translation = transform.Position,
+            Rotation = CreateRotation(transform.RotationDegrees),
+            Scale = transform.Scale,
+        };
+
+    /// <summary>
+    /// Applies one object transform to a layout instance.
+    /// </summary>
+    /// <param name="instance">The layout instance to update.</param>
+    /// <param name="transform">The object transform to apply.</param>
+    public static void ApplyTransform(ILayoutInstance* instance, ObjectTransform transform)
+    {
+        var layoutTransform = CreateTransform(transform);
+        instance->SetTransformImpl(&layoutTransform);
+    }
+
+    /// <summary>
+    /// Applies one object transform to a shared group layout instance and refreshes child transforms.
+    /// </summary>
+    /// <param name="instance">The shared group layout instance to update.</param>
+    /// <param name="transform">The object transform to apply.</param>
+    public static void ApplyTransform(SharedGroupLayoutInstance* instance, ObjectTransform transform)
+    {
+        var layoutTransform = CreateTransform(transform);
+        instance->SetTransformImpl(&layoutTransform);
+        instance->Instances.ApplyTransforms();
+    }
+
+    /// <summary>
+    /// Applies the active and collider state to one layout instance.
+    /// </summary>
+    /// <param name="instance">The layout instance to update.</param>
+    /// <param name="visible">Whether the instance should be active.</param>
+    /// <param name="collidersActive">Whether layout colliders should stay active.</param>
+    public static void ApplyVisibilityState(ILayoutInstance* instance, bool visible, bool collidersActive = false)
+    {
+        instance->SetActive(visible);
+        instance->SetColliderActive(collidersActive);
+    }
+
+    /// <summary>
+    /// Tries to resolve one layout instance world transform.
+    /// </summary>
+    /// <param name="instance">The layout instance to inspect.</param>
+    /// <param name="worldTransform">The resolved world transform when available.</param>
+    /// <returns>true when the layout instance reported a transform.</returns>
+    public static bool TryGetWorldTransform(ILayoutInstance* instance, out Matrix4x4 worldTransform)
+    {
+        worldTransform = default;
+        if (instance == null)
+        {
+            return false;
+        }
+
+        Transform transform = default;
+        if (instance->GetTransform(&transform) == null)
+        {
+            return false;
+        }
+
+        worldTransform = transform.Compose();
+        return true;
+    }
+
+    /// <summary>
+    /// Tries to resolve world bounds for one layout instance.
+    /// </summary>
+    /// <param name="instance">The layout instance to inspect.</param>
+    /// <param name="bounds">The resolved bounds when available.</param>
+    /// <returns>true when the layout instance reported bounds.</returns>
+    public static bool TryGetBounds(ILayoutInstance* instance, out AxisAlignedBounds bounds)
+    {
+        bounds = default;
+        if (instance == null)
+        {
+            return false;
+        }
+
+        var vtable = *(nint**)instance;
+        if (vtable == null)
+        {
+            return false;
+        }
+
+        var function = (delegate* unmanaged<ILayoutInstance*, AxisAlignedBounds*, AxisAlignedBounds*>)vtable[LayoutGetWorldBoundsVtableSlot];
+        if (function == null)
+        {
+            return false;
+        }
+
+        fixed (AxisAlignedBounds* boundsPtr = &bounds)
+        {
+            return function(instance, boundsPtr) != null;
+        }
+    }
+
+    /// <summary>
+    /// Tries to resolve oriented local bounds for one shared group layout instance.
+    /// </summary>
+    /// <param name="instance">The shared group layout instance to inspect.</param>
+    /// <param name="bounds">The resolved oriented bounds when available.</param>
+    /// <returns>true when bounds were resolved from the shared group children.</returns>
+    public static bool TryGetSharedGroupOrientedBounds(SharedGroupLayoutInstance* instance, out OrientedBounds bounds)
+    {
+        bounds = default;
+        if (instance == null)
+        {
+            return false;
+        }
+
+        var rootTransform = CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
+        if (!Matrix4x4.Invert(rootTransform, out var inverseRootTransform))
+        {
+            return false;
+        }
+
+        var hasLocalBounds = false;
+        var localMin = Vector3.Zero;
+        var localMax = Vector3.Zero;
+        AccumulateSharedGroupLocalBounds(&instance->Instances, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
+        if (!hasLocalBounds)
+        {
+            return false;
+        }
+
+        var localCenter = (localMin + localMax) * 0.5f;
+        bounds = new OrientedBounds
+        {
+            Transform = CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
+            HalfExtents = (localMax - localMin) * 0.5f,
+        };
+        return true;
+    }
+
+    private static Quaternion CreateRotation(Vector3 rotationDegrees)
+        => ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
+
+    private static Matrix4x4 CreateRigidTransform(Vector3 translation, Quaternion rotation)
+    {
+        var transform = Matrix4x4.CreateFromQuaternion(rotation);
+        transform.Translation = translation;
+        return transform;
+    }
+
+    private static void AccumulateSharedGroupLocalBounds(
+        ChildNodeContainer* container,
+        Matrix4x4 inverseRootTransform,
+        ref bool hasLocalBounds,
+        ref Vector3 localMin,
+        ref Vector3 localMax)
+    {
+        foreach (var child in container->Instances)
+        {
+            var node = child.Value;
+            if (node == null || node->Instance == null)
+            {
+                continue;
+            }
+
+            AccumulateInstanceLocalBounds(node->Instance, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
+        }
+    }
+
+    private static void AccumulateInstanceLocalBounds(
+        ILayoutInstance* instance,
+        Matrix4x4 inverseRootTransform,
+        ref bool hasLocalBounds,
+        ref Vector3 localMin,
+        ref Vector3 localMax)
+    {
+        if (ShouldSkipSharedGroupBoundsInstance(instance->Id.Type))
+        {
+            return;
+        }
+
+        var primaryGraphics = instance->GetGraphics();
+        AccumulateGraphicsLocalBounds(primaryGraphics, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
+
+        var secondaryGraphics = instance->GetGraphics2();
+        if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
+        {
+            AccumulateGraphicsLocalBounds(secondaryGraphics, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
+        }
+
+        if (instance->Id.Type == InstanceType.SharedGroup)
+        {
+            var childGroup = (SharedGroupLayoutInstance*)instance;
+            AccumulateSharedGroupLocalBounds(&childGroup->Instances, inverseRootTransform, ref hasLocalBounds, ref localMin, ref localMax);
+        }
+    }
+
+    private static void AccumulateGraphicsLocalBounds(
+        SceneObject* graphics,
+        Matrix4x4 inverseRootTransform,
+        ref bool hasLocalBounds,
+        ref Vector3 localMin,
+        ref Vector3 localMax)
+    {
+        if (!ObjectSceneInterop.TryGetDrawObject(graphics, out var drawObject)
+            || !ObjectSceneInterop.TryGetDrawObjectOrientedBounds(drawObject, out var bounds))
+        {
+            return;
+        }
+
+        Span<Vector3> worldCorners = stackalloc Vector3[8];
+        CopyOrientedBoundsCorners(bounds, worldCorners);
+        foreach (var worldCorner in worldCorners)
+        {
+            ExpandBounds(Vector3.Transform(worldCorner, inverseRootTransform), ref hasLocalBounds, ref localMin, ref localMax);
+        }
+    }
+
+    private static void ExpandBounds(Vector3 point, ref bool hasBounds, ref Vector3 min, ref Vector3 max)
+    {
+        if (!hasBounds)
+        {
+            min = point;
+            max = point;
+            hasBounds = true;
+            return;
+        }
+
+        min = Vector3.Min(min, point);
+        max = Vector3.Max(max, point);
+    }
+
+    private static void CopyOrientedBoundsCorners(OrientedBounds bounds, Span<Vector3> corners)
+    {
+        Span<Vector3> localCorners =
+        [
+            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
+            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
+            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
+            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
+            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
+            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
+            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
+            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
+        ];
+
+        for (var index = 0; index < localCorners.Length; ++index)
+        {
+            corners[index] = Vector3.Transform(localCorners[index], bounds.Transform);
+        }
+    }
+
+    private static bool ShouldSkipSharedGroupBoundsInstance(InstanceType type)
+        => type is InstanceType.Light
+            or InstanceType.Sound
+            or InstanceType.TargetMarker
+            or InstanceType.ChairMarker
+            or InstanceType.SphereCastRange;
+}

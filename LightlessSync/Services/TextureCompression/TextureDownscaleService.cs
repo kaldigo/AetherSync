@@ -1,9 +1,9 @@
 using System.Collections.Concurrent;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.Services;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using OtterTex;
 
 // 
 // OtterTex made by Ottermandias
@@ -12,8 +12,25 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.TextureCompression;
 
-public sealed partial class TextureDownscaleService
+public sealed partial class TextureDownscaleService : IDisposable
 {
+    internal enum TextureScheduleDecisionKind
+    {
+        Schedule,
+        SkipOutsideCache,
+        SkipNoFeatureEnabled,
+        SkipAlreadySuppressed,
+        SkipPathMissing,
+        SkipNoTextureWorkNeeded,
+        ScheduleHeaderUnavailable,
+    }
+
+    internal readonly record struct TextureScheduleDecision(
+        bool ShouldSchedule,
+        TextureMapKind MapKind,
+        TextureScheduleDecisionKind Kind,
+        string Reason);
+
     private const int DefaultTargetMaxDimension = 2048;
     private const int MaxSupportedTargetDimension = 8192;
     private const int BlockMultiple = 4;
@@ -23,14 +40,17 @@ public sealed partial class TextureDownscaleService
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly FileCacheManager _fileCacheManager;
     private readonly TextureCompressionService _textureCompressionService;
+    private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly TextureProcessingQueue _processingQueue;
     private readonly AssetReadinessService _assetReadinessService;
 
     private readonly TaskRegistry<string> _downscaleDeduplicator = new();
     private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _downscaleSemaphore;
-    private readonly SemaphoreSlim _compressionSemaphore;
+    private readonly ConcurrentDictionary<string, long> _scheduleDecisionCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
+    private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
+    private readonly AdjustableConcurrencyLimiter _compressionLimiter;
 
     public TextureDownscaleService(
         ILogger<TextureDownscaleService> logger,
@@ -38,6 +58,7 @@ public sealed partial class TextureDownscaleService
         PlayerPerformanceConfigService playerPerformanceConfigService,
         FileCacheManager fileCacheManager,
         TextureCompressionService textureCompressionService,
+        TextureMetadataHelper textureMetadataHelper,
         TextureProcessingQueue processingQueue,
         AssetReadinessService assetReadinessService,
         OptimizationQueueThresholdService optimizationQueueThresholdService)
@@ -47,12 +68,22 @@ public sealed partial class TextureDownscaleService
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _fileCacheManager = fileCacheManager;
         _textureCompressionService = textureCompressionService;
+        _textureMetadataHelper = textureMetadataHelper;
         _processingQueue = processingQueue;
         _assetReadinessService = assetReadinessService;
+        _optimizationQueueThresholdService = optimizationQueueThresholdService;
 
         var thresholds = optimizationQueueThresholdService.Current;
-        _downscaleSemaphore = new SemaphoreSlim(thresholds.TextureDownscaleConcurrency, thresholds.TextureDownscaleConcurrency);
-        _compressionSemaphore = new SemaphoreSlim(thresholds.TextureCompressionConcurrency, thresholds.TextureCompressionConcurrency);
+        _downscaleLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureDownscale", thresholds.TextureDownscaleConcurrency);
+        _compressionLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureCompression", thresholds.TextureCompressionConcurrency);
+        _optimizationQueueThresholdService.ThresholdsChanged += HandleThresholdsChanged;
+    }
+
+    public void Dispose()
+    {
+        _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
+        _downscaleLimiter.Dispose();
+        _compressionLimiter.Dispose();
     }
 
     public void ScheduleDownscale(
@@ -102,7 +133,125 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        _downscaleDeduplicator.GetOrStart(hash, () => _processingQueue.Enqueue(async token =>
+        _downscaleDeduplicator.GetOrStart(hash, () => ExecuteScheduledDownscaleAsync(
+            hash,
+            filePath,
+            mapKindFactory,
+            preserveOriginal,
+            cancellationToken));
+    }
+
+    public bool ShouldScheduleDownscale(string filePath)
+    {
+        if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
+        {
+            return false;
+        }
+
+        var performanceConfig = _playerPerformanceConfigService.Current;
+        return performanceConfig.EnableNonIndexTextureMipTrim
+            || performanceConfig.EnableIndexTextureDownscale
+            || performanceConfig.EnableUncompressedTextureCompression;
+    }
+
+    public IReadOnlyDictionary<string, long> GetScheduleDecisionCounts()
+        => _scheduleDecisionCounts.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
+
+    internal TextureScheduleDecision EvaluateScheduleDecision(string hash, string filePath, string? gamePath)
+    {
+        if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
+        {
+            return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipOutsideCache, "outside managed cache");
+        }
+
+        var performanceConfig = _playerPerformanceConfigService.Current;
+        if (!performanceConfig.EnableNonIndexTextureMipTrim
+            && !performanceConfig.EnableIndexTextureDownscale
+            && !performanceConfig.EnableUncompressedTextureCompression)
+        {
+            return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipNoFeatureEnabled, "all texture optimization features disabled");
+        }
+
+        if (_suppressedHashes.ContainsKey(hash))
+        {
+            return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipAlreadySuppressed, "hash is suppressed");
+        }
+
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipPathMissing, "source path missing");
+        }
+
+        var mapKind = _textureMetadataHelper.DetermineMapKind(gamePath, filePath);
+
+        if (!TryReadTexHeader(filePath, out var headerInfo))
+        {
+            return RecordScheduleDecision(mapKind, TextureScheduleDecisionKind.ScheduleHeaderUnavailable, "header unavailable");
+        }
+
+        var targetMaxDimension = ResolveTargetMaxDimension();
+        var onlyDownscaleUncompressed = performanceConfig.OnlyDownscaleUncompressedTextures;
+        var isIndexTexture = IsIndexMap(mapKind);
+        var needsMipTrim = !isIndexTexture
+            && performanceConfig.EnableNonIndexTextureMipTrim
+            && headerInfo.MipLevels > 1
+            && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format))
+            && ShouldTrimDimensions(headerInfo.Width, headerInfo.Height, headerInfo.Depth == 0 ? 1 : headerInfo.Depth, targetMaxDimension);
+        var needsIndexDownscale = isIndexTexture
+            && performanceConfig.EnableIndexTextureDownscale
+            && (headerInfo.Width > targetMaxDimension || headerInfo.Height > targetMaxDimension)
+            && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format));
+        var needsAutoCompress = TryResolveInlineAutoCompressionTarget(
+            filePath,
+            mapKind,
+            headerInfo,
+            DXGIFormat.Unknown,
+            out _,
+            out _);
+
+        if (needsMipTrim || needsIndexDownscale || needsAutoCompress)
+        {
+            var reason = needsMipTrim
+                ? "mip trim required"
+                : needsIndexDownscale
+                    ? "index downscale required"
+                    : "auto compression required";
+            return RecordScheduleDecision(mapKind, TextureScheduleDecisionKind.Schedule, reason);
+        }
+
+        return RecordScheduleDecision(mapKind, TextureScheduleDecisionKind.SkipNoTextureWorkNeeded, "no texture work required");
+    }
+
+    private TextureScheduleDecision RecordScheduleDecision(
+        TextureMapKind mapKind,
+        TextureScheduleDecisionKind kind,
+        string reason)
+    {
+        _scheduleDecisionCounts.AddOrUpdate(kind.ToString(), 1, static (_, count) => count + 1);
+        return new TextureScheduleDecision(kind is TextureScheduleDecisionKind.Schedule or TextureScheduleDecisionKind.ScheduleHeaderUnavailable, mapKind, kind, reason);
+    }
+
+    private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
+    {
+        _downscaleLimiter.UpdateLimit(thresholds.TextureDownscaleConcurrency);
+        _compressionLimiter.UpdateLimit(thresholds.TextureCompressionConcurrency);
+    }
+
+    private async Task ExecuteScheduledDownscaleAsync(
+        string hash,
+        string filePath,
+        Func<TextureMapKind> mapKindFactory,
+        bool preserveOriginal,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "tex", cancellationToken).ConfigureAwait(false);
+        if (!readinessResult)
+        {
+            _logger.LogDebug("Downscale readiness completed with failed ownership for texture {Hash}; continuing with current file state.", hash);
+        }
+
+        await _processingQueue.Enqueue(async token =>
         {
             token.ThrowIfCancellationRequested();
 
@@ -122,20 +271,7 @@ public sealed partial class TextureDownscaleService
             }
 
             await DownscaleInternalAsync(hash, filePath, mapKind, preserveOriginal, token).ConfigureAwait(false);
-        }, cancellationToken, $"Downscale {hash}"));
-    }
-
-    public bool ShouldScheduleDownscale(string filePath)
-    {
-        if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
-        {
-            return false;
-        }
-
-        var performanceConfig = _playerPerformanceConfigService.Current;
-        return performanceConfig.EnableNonIndexTextureMipTrim
-            || performanceConfig.EnableIndexTextureDownscale
-            || performanceConfig.EnableUncompressedTextureCompression;
+        }, cancellationToken, $"Downscale {hash}").ConfigureAwait(false);
     }
 
     private bool TryResolveLiveSourcePath(string hash, string sourcePath, out string resolvedPath)
@@ -197,33 +333,10 @@ public sealed partial class TextureDownscaleService
             return false;
         }
 
-        var actualPath = _fileCacheManager.GetCacheFilePath(hash, "tex");
-        if (!string.IsNullOrWhiteSpace(actualPath)
-            && File.Exists(actualPath)
-            && !actualPath.EndsWith(".llz4", StringComparison.OrdinalIgnoreCase))
+        var actualPath = _fileCacheManager.ResolveBestCachePathByHash(hash, ".tex", includeDerivedCacheEntries: false);
+        if (!string.IsNullOrWhiteSpace(actualPath))
         {
             path = actualPath;
-            return true;
-        }
-
-        foreach (var cacheEntry in _fileCacheManager.GetAllFileCachesByHash(hash))
-        {
-            var candidatePath = cacheEntry.ResolvedFilepath;
-            if (string.IsNullOrWhiteSpace(candidatePath)
-                || !cacheEntry.IsCacheEntry
-                || !File.Exists(candidatePath))
-            {
-                continue;
-            }
-
-            if (!candidatePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                || candidatePath.EndsWith(".llz4", StringComparison.OrdinalIgnoreCase)
-                || IsManagedDownscaledPath(candidatePath))
-            {
-                continue;
-            }
-
-            path = candidatePath;
             return true;
         }
 

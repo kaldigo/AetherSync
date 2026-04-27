@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using Microsoft.Extensions.Logging;
+using Penumbra.GameData.Data;
 using Penumbra.GameData.Files;
 
 namespace LightlessSync.Services.TextureCompression;
@@ -239,6 +240,39 @@ public sealed class TextureMetadataHelper
         return GuessMapFromFileName(gamePath ?? localTexturePath ?? string.Empty);
     }
 
+    public static bool TryGetTexturePath(MtrlFile material, TextureMapKind kind, out string texturePath)
+    {
+        texturePath = string.Empty;
+
+        foreach (var sampler in material.ShaderPackage.Samplers)
+        {
+            if (!TryMapSamplerId(sampler.SamplerId, out var candidateKind) || candidateKind != kind)
+                continue;
+
+            if (!TryResolveTexturePath(material, sampler.TextureIndex, out texturePath))
+                continue;
+
+            return true;
+        }
+
+        foreach (var texture in material.Textures)
+        {
+            if (!TryResolveTexturePath(texture, out var candidatePath))
+                continue;
+
+            if (GuessMapFromFileName(candidatePath) == kind)
+            {
+                texturePath = candidatePath;
+                return true;
+            }
+        }
+
+        if (kind == TextureMapKind.Diffuse && material.Textures.Length == 1)
+            return TryResolveTexturePath(material, 0, out texturePath);
+
+        return false;
+    }
+
     private bool TryDetermineFromMaterials(string? gamePath, string? localTexturePath, out TextureMapKind kind)
     {
         kind = TextureMapKind.Unknown;
@@ -384,6 +418,25 @@ public sealed class TextureMetadataHelper
         }
 
         return false;
+    }
+
+    private static bool TryResolveTexturePath(MtrlFile material, int textureIndex, out string texturePath)
+    {
+        texturePath = string.Empty;
+        if (textureIndex < 0 || textureIndex >= material.Textures.Length)
+            return false;
+
+        return TryResolveTexturePath(material.Textures[textureIndex], out texturePath);
+    }
+
+    private static bool TryResolveTexturePath(in MtrlFile.Texture texture, out string texturePath)
+    {
+        var resolvedPath = GamePaths.Tex.HandleDx11Path(texture, out var dx11Path)
+            ? dx11Path
+            : texture.Path;
+
+        texturePath = NormalizeGamePath(resolvedPath);
+        return !string.IsNullOrWhiteSpace(texturePath);
     }
 
     private static TextureMapKind GuessMapFromFileName(string path)
@@ -598,6 +651,14 @@ public sealed class TextureMetadataHelper
             return string.Empty;
 
         return path.Replace('\\', '/').ToLowerInvariant();
+    }
+
+    private static string NormalizeGamePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return string.Empty;
+
+        return path.Replace('\\', '/').TrimStart('/');
     }
 
     private readonly record struct MaterialCandidate(string Path, MaterialSource Source)

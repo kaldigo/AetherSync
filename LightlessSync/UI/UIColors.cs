@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.UI.Style;
 
 namespace LightlessSync.UI
 {
@@ -39,22 +40,45 @@ namespace LightlessSync.UI
             { "HeaderShootingStar", "#66CCFFFF" },
         };
 
+        // Pre-parsed defaults, avoids hex parsing per Get() call
+        private static readonly Dictionary<string, Vector4> _defaultParsedColors = new(StringComparer.OrdinalIgnoreCase);
+
+        // Custom color cache, invalidated on Set/Reset
+        private static readonly Dictionary<string, Vector4> _customParsedCache = new(StringComparer.OrdinalIgnoreCase);
+
         private static LightlessConfigService? _configService;
 
         public static void Initialize(LightlessConfigService configService)
         {
             _configService = configService;
+
+            foreach (var kvp in _defaultHexColors)
+                _defaultParsedColors[kvp.Key] = HexToRgba(kvp.Value);
+
+            _customParsedCache.Clear();
         }
 
         public static Vector4 Get(string name)
         {
             if (_configService?.Current.CustomUIColors.TryGetValue(name, out var customColorHex) == true)
-                return HexToRgba(customColorHex);
+            {
+                if (_customParsedCache.TryGetValue(name, out var cached))
+                    return cached;
+
+                var parsed = HexToRgba(customColorHex);
+                _customParsedCache[name] = parsed;
+                return parsed;
+            }
+
+            if (_defaultParsedColors.TryGetValue(name, out var defaultColor))
+                return defaultColor;
 
             if (!_defaultHexColors.TryGetValue(name, out var hex))
                 throw new ArgumentException($"Color '{name}' not found in UIColors.", nameof(name));
 
-            return HexToRgba(hex);
+            var result = HexToRgba(hex);
+            _defaultParsedColors[name] = result;
+            return result;
         }
 
         public static void Set(string name, Vector4 color)
@@ -66,6 +90,8 @@ namespace LightlessSync.UI
             {
                 _configService.Current.CustomUIColors[name] = RgbaToHex(color);
                 _configService.Save();
+                _customParsedCache[name] = color;
+                SeluneGradientSettings.InvalidateCachedDefault();
             }
         }
 
@@ -75,6 +101,8 @@ namespace LightlessSync.UI
             {
                 _configService.Current.CustomUIColors.Remove(name);
                 _configService.Save();
+                _customParsedCache.Remove(name);
+                SeluneGradientSettings.InvalidateCachedDefault();
             }
         }
 
@@ -84,6 +112,8 @@ namespace LightlessSync.UI
             {
                 _configService.Current.CustomUIColors.Clear();
                 _configService.Save();
+                _customParsedCache.Clear();
+                SeluneGradientSettings.InvalidateCachedDefault();
             }
         }
 

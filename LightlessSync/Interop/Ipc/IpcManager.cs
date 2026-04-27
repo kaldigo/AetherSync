@@ -1,4 +1,5 @@
-﻿using LightlessSync.Services;
+﻿using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
@@ -55,6 +56,26 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     public IpcCallerPetNames PetNames { get; }
     public IpcCallerBrio Brio { get; }
     public IpcCallerLifestream Lifestream { get; }
+
+    public Dictionary<string, object?> GetDiagnosticInfo()
+    {
+        var services = GetType().GetProperties()
+            .Where(p => typeof(IIpcService).IsAssignableFrom(p.PropertyType))
+            .Select(p => (IIpcService)p.GetValue(this)!)
+            .ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["initialized"] = Initialized,
+            ["services"] = services.Select(s => new Dictionary<string, object?>
+            {
+                ["name"] = s.Descriptor.DisplayName,
+                ["minimumVersion"] = s.Descriptor.MinimumVersion.ToString(),
+                ["state"] = s.State.ToString(),
+                ["available"] = s.APIAvailable,
+            }).ToList(),
+        };
+    }
 
     private void PeriodicApiStateCheck()
     {

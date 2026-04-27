@@ -34,6 +34,10 @@ cbuffer BodyDistanceConstants : register(b0)
     float CellSizeInv;
     uint TriangleIndexCount;
     uint CellOffsetCount;
+    uint OutputStartIndex;
+    uint Padding0;
+    uint Padding1;
+    uint Padding2;
 };
 
 float PointTriangleDistanceSq(float3 p, float3 a, float3 b, float3 c)
@@ -216,5 +220,5 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
-    OutputDistances[queryIndex] = minDistanceSq;
+    OutputDistances[OutputStartIndex + queryIndex] = minDistanceSq;
 }

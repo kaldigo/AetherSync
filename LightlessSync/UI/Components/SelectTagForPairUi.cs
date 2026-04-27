@@ -57,20 +57,23 @@ public class SelectTagForPairUi
             _show = false;
         }
 
-        if (ImGui.BeginPopup(popupName))
+        using var popup = ImRaii.Popup(popupName);
+        if (popup)
         {
             var tags = _tagHandler.GetAllPairTagsSorted();
             var childHeight = tags.Count != 0 ? tags.Count * 25 : 1;
             var childSize = new Vector2(0, childHeight > 100 ? 100 : childHeight) * ImGuiHelpers.GlobalScale;
 
             ImGui.TextUnformatted($"Select the groups you want {name} to be in.");
-            if (ImGui.BeginChild(name + "##listGroups", childSize))
+            using (var list = ImRaii.Child(name + "##listGroups", childSize))
             {
-                foreach (var tag in tags)
+                if (list)
                 {
-                    using (ImRaii.PushId($"groups-pair-{_pair.UserData.UID}-{tag}")) DrawGroupName(_pair, tag);
+                    foreach (var tag in tags)
+                    {
+                        using (ImRaii.PushId($"groups-pair-{_pair.UserData.UID}-{tag}")) DrawGroupName(_pair, tag);
+                    }
                 }
-                ImGui.EndChild();
             }
 
             ImGui.Separator();
@@ -85,7 +88,6 @@ public class SelectTagForPairUi
             {
                 HandleAddTag();
             }
-            ImGui.EndPopup();
         }
     }
 

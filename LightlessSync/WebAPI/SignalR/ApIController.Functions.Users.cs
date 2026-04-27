@@ -12,7 +12,9 @@ namespace LightlessSync.WebAPI;
 #pragma warning disable MA0040
 public partial class ApiController
 {
-    public async Task<bool> PushCharacterData(CharacterData data, List<UserData> visibleCharacters)
+    public async Task<bool> PushCharacterData(
+        CharacterData data,
+        List<UserData> visibleCharacters)
     {
         if (!IsConnected) return false;
 
@@ -80,16 +82,22 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<BroadcastStatusInfoDto?>(nameof(IsUserBroadcasting), hashedCid).ConfigureAwait(false);
     }
 
-    public async Task<BroadcastStatusBatchDto> AreUsersBroadcasting(List<string> hashedCids)
+    public async Task<BroadcastStatusBatchDto?> AreUsersBroadcasting(List<string> hashedCids)
     {
         CheckConnection();
-        return await _lightlessHub!.InvokeAsync<BroadcastStatusBatchDto>(nameof(AreUsersBroadcasting), hashedCids).ConfigureAwait(false);
+        return await _lightlessHub!.InvokeAsync<BroadcastStatusBatchDto?>(nameof(AreUsersBroadcasting), hashedCids).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<UserBlacklistDto>> UserGetBlacklistedUsers()
     {
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
+    }
+
+    public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
+    {
+        if (!IsConnected || _lightlessHub is null) return;
+        await _lightlessHub!.InvokeAsync(nameof(TryUserBlacklistByHashedCid), targetHashedCid).ConfigureAwait(false);
     }
 
     public async Task UserBlacklist(string targetUid)
@@ -151,6 +159,110 @@ public partial class ApiController
         }
     }
 
+    public async Task PairPushVisualDelta(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        await _lightlessHub!.InvokeAsync(nameof(PairPushVisualDelta), dto).ConfigureAwait(false);
+    }
+
+    public async Task PairPushVisualSingle(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        await _lightlessHub!.InvokeAsync(nameof(PairPushVisualSingle), dto).ConfigureAwait(false);
+    }
+
+    public async Task PairPushModDelta(UserModDataMessageDto dto)
+    {
+        await _lightlessHub!.InvokeAsync(nameof(PairPushModDelta), dto).ConfigureAwait(false);
+    }
+
+    public async Task<bool> TryPairPushVisualSingle(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        try
+        {
+            await PairPushVisualSingle(dto).ConfigureAwait(false);
+            if (dto.Payload.TryGetSingleEntry(out var entry) && entry is not null)
+            {
+                Logger.LogInformation(
+                    "Pushing pair visual single {type} for {targetObject} to {count} users",
+                    entry.Type,
+                    entry.TargetObject,
+                    dto.Recipients.Count);
+            }
+            else
+            {
+                Logger.LogInformation(
+                    "Pushing pair visual single with {entries} entries to {count} users",
+                    dto.Payload.Entries.Count,
+                    dto.Recipients.Count);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (IsMissingHubRoute(ex))
+        {
+            Logger.LogDebug("PairPushVisualSingle route unavailable on server, falling back to visual batch or full push");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to Push visual data single");
+            return false;
+        }
+    }
+
+    public async Task<bool> TryPairPushVisualDelta(PairOutboundDto<PairVisualDeltaDto> dto)
+    {
+        try
+        {
+            await PairPushVisualDelta(dto).ConfigureAwait(false);
+            Logger.LogInformation(
+                "Pushing pair visual batch with {entries} entries to {count} users",
+                dto.Payload.Entries.Count,
+                dto.Recipients.Count);
+            return true;
+        }
+        catch (Exception ex) when (IsMissingHubRoute(ex))
+        {
+            Logger.LogDebug("PairPushVisualDelta route unavailable on server, falling back to full push");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to Push visual data batch");
+            return false;
+        }
+    }
+
+    public async Task<bool> TryPairPushModDelta(UserModDataMessageDto dto)
+    {
+        try
+        {
+            await PairPushModDelta(dto).ConfigureAwait(false);
+            var replacementCount = 0;
+            foreach (var replacements in dto.ModData.FileReplacements.Values)
+            {
+                replacementCount += replacements.Count;
+            }
+
+            Logger.LogInformation(
+                "Pushing pair mod delta with {objects} objects and {replacements} files to {count} users (manipulation={manipulation})",
+                dto.ModData.FileReplacements.Count,
+                replacementCount,
+                dto.Recipients.Count,
+                dto.HasManipulationUpdate);
+            return true;
+        }
+        catch (Exception ex) when (IsMissingHubRoute(ex))
+        {
+            Logger.LogDebug("PairPushModDelta route unavailable on server, falling back to full push");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to Push mod data");
+            return false;
+        }
+    }
+
     public async Task SetBulkPermissions(BulkPermissionsDto dto)
     {
         CheckConnection();
@@ -197,7 +309,9 @@ public partial class ApiController
         await _lightlessHub!.InvokeAsync(nameof(UserUpdateDefaultPermissions), defaultPermissionsDto).ConfigureAwait(false);
     }
 
-    private async Task PushCharacterDataInternal(CharacterData character, List<UserData> visibleCharacters)
+    private async Task PushCharacterDataInternal(
+        CharacterData character,
+        List<UserData> visibleCharacters)
     {
         Logger.LogInformation("Pushing character data for {hash} to {charas}", character.DataHash.Value, string.Join(", ", visibleCharacters.Select(c => c.AliasOrUID)));
         StringBuilder sb = new();
@@ -219,8 +333,11 @@ public partial class ApiController
             Logger.LogDebug("Attaching Census Data: {data}", censusDto);
         }
 
-        await UserPushData(new(visibleCharacters, character, censusDto)).ConfigureAwait(false);
+        await UserPushData(new UserCharaDataMessageDto(visibleCharacters, character, censusDto)).ConfigureAwait(false);
     }
+
+    private static bool IsMissingHubRoute(Exception ex)
+        => ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
     
     public async Task UpdateLocation(LocationDto locationDto, bool offline = false)
     {
@@ -236,6 +353,11 @@ public partial class ApiController
     {
         if (!IsConnected) return false;
         return await _lightlessHub!.InvokeAsync<bool>(nameof(ToggleLocationSharing), dto).ConfigureAwait(false);
+    }
+
+    public Task ApplyMoodles(UserData target, string data)
+    {
+        throw new NotImplementedException();
     }
 }
 #pragma warning restore MA0040

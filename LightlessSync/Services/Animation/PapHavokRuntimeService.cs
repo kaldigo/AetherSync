@@ -1,0 +1,410 @@
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.Havok.Common.Base.Object;
+using FFXIVClientStructs.Havok.Common.Serialize.Resource;
+using LightlessSync.PlayerData.Factories;
+using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+
+namespace LightlessSync.Services.Animation;
+
+internal sealed partial class PapHavokRuntimeService : IDisposable
+{
+    private readonly ILogger<PapHavokRuntimeService> _logger;
+    private readonly IFramework _framework;
+    private readonly IDataManager _dataManager;
+    private readonly AnimationRuntimeCacheManager _animationRuntimeCacheManager;
+    private readonly IntPtr _havokInterleavedAnimationVtbl;
+    private readonly HavokSplineCtorDelegate? _havokSplineCtor;
+    private readonly HavokInterleavedConversionCtorDelegate? _havokInterleavedConversionCtor;
+    private readonly HavokInterleavedDtorDelegate? _havokInterleavedDtor;
+    private readonly ConcurrentQueue<IHavokWorkerItem> _havokWorkerQueue = new();
+    private readonly ConcurrentDictionary<string, SkeletonDefinition> _skeletonCapabilityCache = new(StringComparer.OrdinalIgnoreCase);
+    private int _havokWorkerDisposed;
+
+#if DEBUG
+    // used by debug UI
+    internal static Func<string, string, int, CancellationToken, Task<string>>? DebugStripPapFunc { get; private set; }
+#endif
+
+    public PapHavokRuntimeService(
+        ILogger<PapHavokRuntimeService> logger,
+        IFramework framework,
+        IDataManager dataManager,
+        AnimationRuntimeCacheManager animationRuntimeCacheManager,
+        ISigScanner sigScanner)
+    {
+        _logger                       = logger;
+        _framework                    = framework;
+        _dataManager                  = dataManager;
+        _animationRuntimeCacheManager = animationRuntimeCacheManager;
+        _havokInterleavedAnimationVtbl = ResolveHavokInterleavedAnimationVtbl(sigScanner);
+        _havokSplineCtor = ResolveHavokSplineCtor(sigScanner);
+        _havokInterleavedConversionCtor = ResolveHavokInterleavedConversionCtor(sigScanner);
+        _havokInterleavedDtor = ResolveHavokInterleavedDtor();
+#if DEBUG
+        DebugStripPapFunc = DebugStripPapToMaxBoneIndexAsync;
+#endif
+        _framework.Update += HavokWorkerFrameworkUpdate;
+    }
+
+    private interface IHavokWorkerItem
+    {
+        void Execute();
+        void Cancel(Exception exception);
+    }
+
+    private sealed class HavokWorkerItem<T>(
+        Func<T> work,
+        TaskCompletionSource<T> completion,
+        CancellationToken cancellationToken,
+        string operationName,
+        ILogger<PapHavokRuntimeService> logger) : IHavokWorkerItem
+    {
+        public void Execute()
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                completion.TrySetCanceled(cancellationToken);
+                return;
+            }
+
+            try
+            {
+                completion.TrySetResult(work());
+            }
+            catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested || ex.CancellationToken == cancellationToken)
+            {
+                completion.TrySetCanceled(cancellationToken.IsCancellationRequested ? cancellationToken : ex.CancellationToken);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Unhandled exception in Havok worker during {operation}", operationName);
+                completion.TrySetException(ex);
+            }
+        }
+
+        public void Cancel(Exception exception)
+        {
+            if (exception is OperationCanceledException canceled)
+            {
+                completion.TrySetCanceled(canceled.CancellationToken);
+                return;
+            }
+
+            completion.TrySetException(exception);
+        }
+    }
+
+    private void HavokWorkerFrameworkUpdate(IFramework framework)
+    {
+        if (Volatile.Read(ref _havokWorkerDisposed) != 0)
+            return;
+
+        if (_havokWorkerQueue.TryDequeue(out var item))
+            item.Execute();
+    }
+
+    private Task<T> RunOnHavokWorkerAsync<T>(Func<T> work, CancellationToken cancellationToken, string operationName)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<T>(cancellationToken);
+
+        if (Volatile.Read(ref _havokWorkerDisposed) != 0)
+            return Task.FromException<T>(new ObjectDisposedException(nameof(PapHavokRuntimeService)));
+
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            _havokWorkerQueue.Enqueue(new HavokWorkerItem<T>(work, completion, cancellationToken, operationName, _logger));
+        }
+        catch (OperationCanceledException ex)
+        {
+            completion.TrySetCanceled(ex.CancellationToken);
+        }
+
+        return completion.Task;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _havokWorkerDisposed, 1) != 0)
+            return;
+
+        _framework.Update -= HavokWorkerFrameworkUpdate;
+
+        var disposedException = new ObjectDisposedException(nameof(PapHavokRuntimeService));
+        while (_havokWorkerQueue.TryDequeue(out var item))
+            item.Cancel(disposedException);
+    }
+
+    internal unsafe PapHavokParseResult ParseHavokBytesOnFrameworkThread(
+        byte[] havokData,
+        string hash,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        List<PapBindingMetadata> bindingMetadata = [];
+        var rejectedTrackIndices = 0;
+        var nullBindings = 0;
+        var missingSkeletonKeys = 0;
+        var emptyTransformTracks = 0;
+        var unusableTransformTracks = 0;
+        var usableBindings = 0;
+        var maxTransformBoneIndex = -1;
+        var hasCompressedBindings = false;
+        var hasAnnotationTracks = false;
+        var hasPartitionIndices = false;
+
+        hkResource* resource = null;
+        var tempHkxPath = string.Empty;
+
+        try
+        {
+            if (!TryLoadHavokResourceFromBytes(havokData, "lightless_parse", out tempHkxPath, out resource, out var loadReason))
+                return new PapHavokParseResult(false, null, loadReason);
+
+            if (!TryGetHavokAnimationContainer(resource, out _, out var animContainer, out var containerReason))
+                return new PapHavokParseResult(false, null, containerReason);
+
+            if (animContainer->Bindings.Length <= 0)
+            {
+                return new PapHavokParseResult(
+                    true,
+                    new PapMetadata([], -1, false, false, false),
+                    string.Empty);
+            }
+
+            for (var i = 0; i < animContainer->Bindings.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var binding = animContainer->Bindings[i].ptr;
+                if (binding == null)
+                {
+                    nullBindings++;
+                    continue;
+                }
+
+                var rawSkeletonName = binding->OriginalSkeletonName.String;
+                var skeletonKey = PapValidationUtility.CanonicalizeSkeletonKey(rawSkeletonName);
+                if (string.IsNullOrEmpty(skeletonKey))
+                    missingSkeletonKeys++;
+
+                var boneTransform = binding->TransformTrackToBoneIndices;
+                if (boneTransform.Length <= 0)
+                {
+                    emptyTransformTracks++;
+                    continue;
+                }
+
+                HashSet<ushort> transformBoneIndices = [];
+                var usableTrackCount = 0;
+                var rejectedForBinding = 0;
+                var bindingMaxIndex = -1;
+                var hasNegativeTransformBoneIndices = false;
+                var animation = binding->Animation.ptr;
+                var animationType = animation != null ? animation->Type.ToString() : "Unknown";
+                var isCompressed = animation != null && IsTrackStrippableCompressedAnimationType(animation->Type);
+                var bindingHasAnnotationTracks = animation != null && animation->AnnotationTracks.Length > 0;
+                var bindingHasPartitionIndices = binding->PartitionIndices.Length > 0;
+
+                for (var boneIdx = 0; boneIdx < boneTransform.Length; boneIdx++)
+                {
+                    var rawIndex = (int)boneTransform[boneIdx];
+                    if (rawIndex < 0)
+                    {
+                        hasNegativeTransformBoneIndices = true;
+                        rejectedForBinding++;
+                        continue;
+                    }
+
+                    if ((uint)rawIndex > ushort.MaxValue)
+                    {
+                        rejectedForBinding++;
+                        continue;
+                    }
+
+                    transformBoneIndices.Add((ushort)rawIndex);
+                    usableTrackCount++;
+                    bindingMaxIndex = Math.Max(bindingMaxIndex, rawIndex);
+                }
+
+                if (usableTrackCount > 0)
+                    usableBindings++;
+                else
+                    unusableTransformTracks++;
+
+                maxTransformBoneIndex = Math.Max(maxTransformBoneIndex, bindingMaxIndex);
+                hasCompressedBindings |= isCompressed;
+                hasAnnotationTracks |= bindingHasAnnotationTracks;
+                hasPartitionIndices |= bindingHasPartitionIndices;
+
+                bindingMetadata.Add(new PapBindingMetadata(
+                    rawSkeletonName ?? string.Empty,
+                    AnimationSkeletonUtility.NormalizeSkeletonName(rawSkeletonName),
+                    boneTransform.Length,
+                    bindingMaxIndex,
+                    [.. transformBoneIndices.Order()],
+                    hasNegativeTransformBoneIndices,
+                    bindingHasPartitionIndices,
+                    bindingHasAnnotationTracks,
+                    animationType,
+                    isCompressed));
+
+                if (rejectedForBinding <= 0)
+                    continue;
+
+                rejectedTrackIndices += rejectedForBinding;
+                _logger.LogDebug(
+                    "Rejected {count} malformed PAP track indices for hash {hash}, skeleton {skeleton}",
+                    rejectedForBinding,
+                    hash,
+                    skeletonKey);
+            }
+        }
+        finally
+        {
+            if (resource != null)
+                ((hkReferencedObject*)resource)->RemoveReference();
+
+            DeleteTempFile(tempHkxPath);
+        }
+
+        if (usableBindings <= 0 && bindingMetadata.Count == 0)
+        {
+            var failureReason = BuildPapParseFailureReason(
+                nullBindings,
+                missingSkeletonKeys,
+                emptyTransformTracks,
+                unusableTransformTracks,
+                rejectedTrackIndices);
+            return new PapHavokParseResult(false, null, failureReason);
+        }
+
+        if (rejectedTrackIndices > 0)
+        {
+            _logger.LogDebug(
+                "Rejected {count} malformed PAP track indices while parsing hash {hash}",
+                rejectedTrackIndices,
+                hash);
+        }
+
+        return new PapHavokParseResult(
+            true,
+            new PapMetadata(bindingMetadata, maxTransformBoneIndex, hasCompressedBindings, hasAnnotationTracks, hasPartitionIndices),
+            string.Empty);
+    }
+
+    public Task<PapHavokParseResult> ParseHavokBytesAsync(
+        byte[] havokData,
+        string hash,
+        CancellationToken cancellationToken)
+        => RunOnHavokWorkerAsync(
+            () => ParseHavokBytesOnFrameworkThread(havokData, hash, cancellationToken),
+            cancellationToken,
+            $"parse PAP HKX {hash}");
+
+    public Task<SkeletonDefinition?> ParseSkeletonDefinitionFromHavokBytesAsync(
+        byte[] havokData,
+        string rawName,
+        string hashTag,
+        string? identity,
+        string? gamePath,
+        string? resolvedPath,
+        CancellationToken cancellationToken)
+        => RunOnHavokWorkerAsync(
+            () => ParseSkeletonDefinitionFromHavokBytesOnFrameworkThread(
+                havokData, rawName, hashTag, identity, gamePath, resolvedPath, out _),
+            cancellationToken,
+            $"parse skeleton definition {hashTag}");
+
+    public Task<PapValidationResult> ValidatePapAgainstTargetSkeletonsAsync(
+        PapMetadata papMetadata,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
+        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        string targetSkeletonSignature,
+        AnimationValidationMode mode,
+        CancellationToken cancellationToken)
+        => RunOnHavokWorkerAsync(
+            () => ValidatePapAgainstTargetSkeletonsOnFrameworkThread(
+                papMetadata,
+                incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths,
+                targetSkeletonSignature,
+                mode),
+            cancellationToken,
+            "validate PAP target skeletons");
+
+    public Task<IReadOnlyList<PapValidationResult>> ValidatePapsAgainstTargetSkeletonsAsync(
+        IReadOnlyList<PapMetadata> papMetadataEntries,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
+        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        string targetSkeletonSignature,
+        AnimationValidationMode mode,
+        CancellationToken cancellationToken)
+        => RunOnHavokWorkerAsync(
+            () => ValidatePapsAgainstTargetSkeletonsOnFrameworkThread(
+                papMetadataEntries,
+                incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths,
+                targetSkeletonSignature,
+                mode),
+            cancellationToken,
+            "validate PAP target skeleton batch");
+
+    public Task<PapTargetFitResult> CheckPapFitsTargetSkeletonsAsync(
+        PapMetadata papMetadata,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
+        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        string targetSkeletonSignature,
+        CancellationToken cancellationToken)
+        => RunOnHavokWorkerAsync(
+            () => CheckPapFitsTargetSkeletonsOnFrameworkThread(
+                papMetadata,
+                incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths,
+                targetSkeletonSignature),
+            cancellationToken,
+            "check PAP target skeleton fit");
+
+    private static string BuildPapParseFailureReason(
+        int nullBindings,
+        int missingSkeletonKeys,
+        int emptyTransformTracks,
+        int unusableTransformTracks,
+        int rejectedTrackIndices)
+    {
+        if (nullBindings > 0
+            && missingSkeletonKeys == 0
+            && emptyTransformTracks == 0
+            && unusableTransformTracks == 0)
+        {
+            return "PAP animation container only contained null bindings";
+        }
+
+        if (missingSkeletonKeys > 0
+            && emptyTransformTracks == 0
+            && unusableTransformTracks == 0)
+        {
+            return "PAP bindings had no recognized skeleton keys";
+        }
+
+        if (emptyTransformTracks > 0
+            && missingSkeletonKeys == 0
+            && unusableTransformTracks == 0)
+        {
+            return "PAP bindings had no transform track indices";
+        }
+
+        if (unusableTransformTracks > 0
+            && missingSkeletonKeys == 0
+            && emptyTransformTracks == 0
+            && rejectedTrackIndices > 0)
+        {
+            return $"PAP bindings only contained malformed transform track indices ({rejectedTrackIndices} rejected)";
+        }
+
+        return $"PAP bindings produced no usable bone indices (nullBindings={nullBindings}, missingSkeletonKeys={missingSkeletonKeys}, emptyTransformTracks={emptyTransformTracks}, unusableTransformTracks={unusableTransformTracks}, rejectedTrackIndices={rejectedTrackIndices})";
+    }
+}

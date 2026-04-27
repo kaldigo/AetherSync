@@ -14,8 +14,10 @@ public sealed class IpcCallerMoodles : IpcServiceBase
     private readonly ICallGateSubscriber<int> _moodlesApiVersion;
     private readonly ICallGateSubscriber<nint, object> _moodlesOnChange;
     private readonly ICallGateSubscriber<nint, string> _moodlesGetStatus;
+    private readonly ICallGateSubscriber<object> _moodlesReady;
     private readonly ICallGateSubscriber<nint, string, object> _moodlesSetStatus;
     private readonly ICallGateSubscriber<nint, object> _moodlesRevertStatus;
+    private readonly ICallGateSubscriber<object> _moodlesUnloading;
     private readonly ILogger<IpcCallerMoodles> _logger;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessMediator _lightlessMediator;
@@ -30,10 +32,14 @@ public sealed class IpcCallerMoodles : IpcServiceBase
         _moodlesApiVersion = pi.GetIpcSubscriber<int>("Moodles.Version");
         _moodlesOnChange = pi.GetIpcSubscriber<nint, object>("Moodles.StatusManagerModified");
         _moodlesGetStatus = pi.GetIpcSubscriber<nint, string>("Moodles.GetStatusManagerByPtrV2");
+        _moodlesReady = pi.GetIpcSubscriber<object>("Moodles.Ready");
         _moodlesSetStatus = pi.GetIpcSubscriber<nint, string, object>("Moodles.SetStatusManagerByPtrV2");
         _moodlesRevertStatus = pi.GetIpcSubscriber<nint, object>("Moodles.ClearStatusManagerByPtrV2");
+        _moodlesUnloading = pi.GetIpcSubscriber<object>("Moodles.Unloading");
 
         _moodlesOnChange.Subscribe(OnMoodlesChange);
+        _moodlesReady.Subscribe(OnMoodlesReady);
+        _moodlesUnloading.Subscribe(OnMoodlesUnloading);
 
         CheckAPI();
     }
@@ -41,6 +47,17 @@ public sealed class IpcCallerMoodles : IpcServiceBase
     private void OnMoodlesChange(nint address)
     {
         _lightlessMediator.Publish(new MoodlesMessage(address));
+    }
+
+    private void OnMoodlesReady()
+    {
+        CheckAPI();
+        _lightlessMediator.Publish(new MoodlesReadyMessage());
+    }
+
+    private void OnMoodlesUnloading()
+    {
+        _lightlessMediator.Publish(new MoodlesClearMessage());
     }
 
     protected override void Dispose(bool disposing)
@@ -52,6 +69,8 @@ public sealed class IpcCallerMoodles : IpcServiceBase
         }
 
         _moodlesOnChange.Unsubscribe(OnMoodlesChange);
+        _moodlesReady.Unsubscribe(OnMoodlesReady);
+        _moodlesUnloading.Unsubscribe(OnMoodlesUnloading);
     }
 
     public async Task<string?> GetStatusAsync(nint address)

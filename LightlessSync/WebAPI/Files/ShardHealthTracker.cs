@@ -131,6 +131,24 @@ public sealed class ShardHealthTracker
         return rate * penalty;
     }
 
+    public Dictionary<string, object?> GetDiagnosticInfo()
+    {
+        var snapshot = GetSnapshot();
+        return new Dictionary<string, object?>
+        {
+            ["shards"] = snapshot.Select(s => new Dictionary<string, object?>
+            {
+                ["host"] = s.Host,
+                ["smoothedBytesPerSecond"] = s.SmoothedBytesPerSecond,
+                ["failureCount"] = s.FailureCount,
+                ["lastFailureUtc"] = s.LastFailureUtc == default ? null : s.LastFailureUtc.ToString("O"),
+                ["lastFailureReason"] = s.LastFailureReason,
+                ["isBlacklisted"] = s.IsBlacklisted,
+                ["score"] = s.Score,
+            }).ToList(),
+        };
+    }
+
     private static string? FormatFailureReason(Exception? ex)
     {
         if (ex == null)

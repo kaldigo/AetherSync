@@ -22,7 +22,7 @@ public class PluginWarningNotificationService
         _mediator = mediator;
     }
 
-    public void NotifyForMissingPlugins(UserData user, string playerName, HashSet<PlayerChanges> changes)
+    internal void NotifyForMissingPlugins(UserData user, string playerName, PairApplyObjectChanges changes)
     {
         if (!_cachedOptionalPluginWarnings.TryGetValue(user, out var warning))
         {
@@ -37,30 +37,30 @@ public class PluginWarningNotificationService
         }
 
         List<string> missingPluginsForData = [];
-        if (changes.Contains(PlayerChanges.Heels) && !warning.ShownHeelsWarning && !_ipcManager.Heels.APIAvailable)
+        if (changes.Has(PlayerChanges.Heels) && !warning.ShownHeelsWarning && !_ipcManager.Heels.APIAvailable)
         {
             missingPluginsForData.Add("SimpleHeels");
             warning.ShownHeelsWarning = true;
         }
-        if (changes.Contains(PlayerChanges.Customize) && !warning.ShownCustomizePlusWarning && !_ipcManager.CustomizePlus.APIAvailable)
+        if (changes.Has(PlayerChanges.Customize) && !warning.ShownCustomizePlusWarning && !_ipcManager.CustomizePlus.APIAvailable)
         {
             missingPluginsForData.Add("Customize+");
             warning.ShownCustomizePlusWarning = true;
         }
 
-        if (changes.Contains(PlayerChanges.Honorific) && !warning.ShownHonorificWarning && !_ipcManager.Honorific.APIAvailable)
+        if (changes.Has(PlayerChanges.Honorific) && !warning.ShownHonorificWarning && !_ipcManager.Honorific.APIAvailable)
         {
             missingPluginsForData.Add("Honorific");
             warning.ShownHonorificWarning = true;
         }
 
-        if (changes.Contains(PlayerChanges.Moodles) && !warning.ShownMoodlesWarning && !_ipcManager.Moodles.APIAvailable)
+        if (changes.Has(PlayerChanges.Moodles) && !warning.ShownMoodlesWarning && !_ipcManager.Moodles.APIAvailable)
         {
             missingPluginsForData.Add("Moodles");
             warning.ShownMoodlesWarning = true;
         }
 
-        if (changes.Contains(PlayerChanges.PetNames) && !warning.ShowPetNicknamesWarning && !_ipcManager.PetNames.APIAvailable)
+        if (changes.Has(PlayerChanges.PetNames) && !warning.ShowPetNicknamesWarning && !_ipcManager.PetNames.APIAvailable)
         {
             missingPluginsForData.Add("PetNicknames");
             warning.ShowPetNicknamesWarning = true;

@@ -25,7 +25,6 @@ public sealed class PairOptimizationService : IDisposable
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly LightlessConfigService _configService;
     private readonly TextureDownscaleService _textureDownscaleService;
-    private readonly TextureMetadataHelper _textureMetadataHelper;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairManager _pairManager;
     private readonly Channel<PairUniqueIdentifier> _optimizationQueue;
@@ -42,7 +41,6 @@ public sealed class PairOptimizationService : IDisposable
         PlayerPerformanceService playerPerformanceService,
         LightlessConfigService configService,
         TextureDownscaleService textureDownscaleService,
-        TextureMetadataHelper textureMetadataHelper,
         ModelDecimationService modelDecimationService,
         PairManager pairManager)
     {
@@ -52,7 +50,6 @@ public sealed class PairOptimizationService : IDisposable
         _playerPerformanceService = playerPerformanceService;
         _configService = configService;
         _textureDownscaleService = textureDownscaleService;
-        _textureMetadataHelper = textureMetadataHelper;
         _modelDecimationService = modelDecimationService;
         _pairManager = pairManager;
 
@@ -156,16 +153,16 @@ public sealed class PairOptimizationService : IDisposable
                         _textureDownscaleService.TryClearDownscaledTexture(hash, deleteFile: true);
                     }
 
-                    if (!_textureDownscaleService.ShouldScheduleDownscale(sourcePath))
+                    var scheduleDecision = _textureDownscaleService.EvaluateScheduleDecision(hash, sourcePath, gamePath);
+                    if (!scheduleDecision.ShouldSchedule)
                     {
                         continue;
                     }
 
-                    var mapKind = _textureMetadataHelper.DetermineMapKind(gamePath, sourcePath);
                     _textureDownscaleService.ScheduleDownscale(
                         hash,
                         sourcePath,
-                        () => mapKind,
+                        () => scheduleDecision.MapKind,
                         preserveOriginal: true,
                         cancellationToken: _optimizationQueueCts.Token);
                     scheduledTextureHashes.Add(hash);
@@ -611,7 +608,7 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
-        pair.Handler?.LoadCachedCharacterData(lastReceivedData.DeepClone());
+        pair.LoadCachedCharacterData(lastReceivedData.DeepClone());
         pair.ApplyLastReceivedData(forced: true);
     }
 
@@ -633,7 +630,7 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
-        var fallbackData = pair.Handler?.LastReceivedCharacterData ?? pair.LastReceivedCharacterData;
+        var fallbackData = pair.LastReceivedCharacterData;
         if (fallbackData is null || ReferenceEquals(fallbackData, data))
         {
             return;
@@ -821,15 +818,14 @@ public sealed class PairOptimizationService : IDisposable
             return false;
         }
 
-        var allPairs = _pairManager.GetAllPairObjects().Values;
-        foreach (var pair in allPairs)
+        foreach (var pair in _pairManager.EnumeratePairs())
         {
             if (string.Equals(pair.UserData.UID, currentPairIdent.UserId, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            var pairData = pair.Handler?.LastReceivedCharacterData ?? pair.LastReceivedCharacterData;
+            var pairData = pair.LastReceivedCharacterData;
             if (!PairReferencesAssetHash(pairData, hash, isTextureAsset))
             {
                 continue;

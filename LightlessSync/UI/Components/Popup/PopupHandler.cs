@@ -42,6 +42,14 @@ public class PopupHandler : WindowMediatorSubscriberBase
             IsOpen = true;
         });
 
+        Mediator.Subscribe<OpenBanGroupUserPopupMessage>(this, (msg) =>
+        {
+            _openPopup = true;
+            _currentHandler = _handlers.OfType<BanUserPopupHandler>().Single();
+            ((BanUserPopupHandler)_currentHandler).Open(msg);
+            IsOpen = true;
+        });
+
         Mediator.Subscribe<OpenCensusPopupMessage>(this, (msg) =>
         {
             _openPopup = true;

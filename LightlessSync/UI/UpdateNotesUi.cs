@@ -40,7 +40,6 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
         logger.LogInformation("UpdateNotesUi constructor called");
         _uiShared = uiShared;
         _configService = configService;
-        _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
 
         RespectCloseHotkey = true;
         ShowCloseButton = true;
@@ -103,6 +102,9 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
             new(FontAwesomeIcon.Code, "View on Git", () => Util.OpenLink("https://git.lightless-sync.org/Lightless-Sync"))
         };
 
+        _animatedHeader.EnableBottomGradient = true;
+
+        // Draw animated header background
         _animatedHeader.DrawWithButtons(headerWidth, "Lightless Sync", "Update Notes", buttons, _uiShared.UidFont);
 
         ImGui.SetCursorPosY(windowPadding.Y + _animatedHeader.Height + 5);

@@ -12,31 +12,20 @@ public sealed class AssetProcessingQueue : IDisposable
     private static readonly TimeSpan WorkerJoinTimeout = TimeSpan.FromSeconds(2);
 
     private readonly BlockingCollection<WorkItem> _queue = new();
-    private readonly Thread[] _workers;
     private readonly ILogger _logger;
     private readonly string _name;
+    private readonly Lock _workerGate = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Dictionary<int, WorkerRegistration> _workers = [];
     private int _activeWorkers;
     private int _disposeState;
+    private int _nextWorkerIndex;
 
     public AssetProcessingQueue(ILogger logger, string name, int workerCount = 2)
     {
         _logger = logger;
         _name = string.IsNullOrWhiteSpace(name) ? "LightlessSync.AssetProcessing" : name;
-
-        var resolvedWorkerCount = Math.Max(1, workerCount);
-        _workers = new Thread[resolvedWorkerCount];
-        for (var i = 0; i < resolvedWorkerCount; i++)
-        {
-            var workerIndex = i + 1;
-            var worker = new Thread(() => RunSupervisedWorker(workerIndex))
-            {
-                IsBackground = true,
-                Name = $"{_name}#{workerIndex}"
-            };
-
-            _workers[i] = worker;
-            worker.Start();
-        }
+        UpdateWorkerCount(workerCount);
     }
 
     public Task Enqueue(Func<CancellationToken, Task> work, CancellationToken token = default, string? label = null)
@@ -75,20 +64,104 @@ public sealed class AssetProcessingQueue : IDisposable
     }
 
     public AssetProcessingQueueMetrics GetMetrics()
-        => new(_queue.Count, Volatile.Read(ref _activeWorkers), _workers.Length);
+        => new(_queue.Count, Volatile.Read(ref _activeWorkers), GetConfiguredWorkerCount());
 
-    private void RunSupervisedWorker(int workerIndex)
+    public void UpdateWorkerCount(int workerCount)
     {
-        QueueWorkerSupervisor.RunSupervisedWorkerAsync(
-                _logger,
-                _name,
-                workerIndex,
-                WorkerRestartDelay,
-                CancellationToken.None,
-                (_, token) => RunWorkerAsync(token),
-                ShouldStopWorkers)
-            .GetAwaiter()
-            .GetResult();
+        var resolvedWorkerCount = Math.Max(1, workerCount);
+        List<WorkerRegistration>? workersToStop = null;
+
+        lock (_workerGate)
+        {
+            if (Volatile.Read(ref _disposeState) != 0)
+            {
+                return;
+            }
+
+            var runningWorkers = _workers.Values
+                .Where(static worker => !worker.StopSource.IsCancellationRequested)
+                .OrderByDescending(static worker => worker.WorkerIndex)
+                .ToList();
+
+            if (resolvedWorkerCount > runningWorkers.Count)
+            {
+                var toAdd = resolvedWorkerCount - runningWorkers.Count;
+                for (var i = 0; i < toAdd; i++)
+                {
+                    StartWorkerUnsafe();
+                }
+
+                return;
+            }
+
+            if (resolvedWorkerCount >= runningWorkers.Count)
+            {
+                return;
+            }
+
+            workersToStop = runningWorkers
+                .Take(runningWorkers.Count - resolvedWorkerCount)
+                .ToList();
+        }
+
+        if (workersToStop is null)
+        {
+            return;
+        }
+
+        foreach (var worker in workersToStop)
+        {
+            worker.StopSource.Cancel();
+        }
+    }
+
+    private int GetConfiguredWorkerCount()
+    {
+        lock (_workerGate)
+        {
+            return _workers.Values.Count(static worker => !worker.StopSource.IsCancellationRequested);
+        }
+    }
+
+    private void StartWorkerUnsafe()
+    {
+        var workerIndex = ++_nextWorkerIndex;
+        var stopSource = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var worker = new Thread(() => RunSupervisedWorker(workerIndex, stopSource.Token))
+        {
+            IsBackground = true,
+            Name = $"{_name}#{workerIndex}"
+        };
+
+        _workers[workerIndex] = new WorkerRegistration(workerIndex, worker, stopSource);
+        worker.Start();
+    }
+
+    private void RunSupervisedWorker(int workerIndex, CancellationToken token)
+    {
+        try
+        {
+            QueueWorkerSupervisor.RunSupervisedWorkerAsync(
+                    _logger,
+                    _name,
+                    workerIndex,
+                    WorkerRestartDelay,
+                    token,
+                    (_, workerToken) => RunWorkerAsync(workerToken),
+                    () => ShouldStopWorkers() || token.IsCancellationRequested)
+                .GetAwaiter()
+                .GetResult();
+        }
+        finally
+        {
+            lock (_workerGate)
+            {
+                if (_workers.Remove(workerIndex, out var registration))
+                {
+                    registration.StopSource.Dispose();
+                }
+            }
+        }
     }
 
     private Task RunWorkerAsync(CancellationToken token)
@@ -171,6 +244,7 @@ public sealed class AssetProcessingQueue : IDisposable
             return; 
         }
 
+        _disposeCts.Cancel();
         try
         {
             _queue.CompleteAdding();
@@ -180,8 +254,14 @@ public sealed class AssetProcessingQueue : IDisposable
             return;
         }
 
+        List<Thread> workers;
+        lock (_workerGate)
+        {
+            workers = _workers.Values.Select(static worker => worker.Thread).ToList();
+        }
+
         var allStopped = true;
-        foreach (var worker in _workers)
+        foreach (var worker in workers)
         {
             if (worker.Join(WorkerJoinTimeout))
             {
@@ -196,8 +276,14 @@ public sealed class AssetProcessingQueue : IDisposable
         if (!allStopped)
             return;
 
+        _disposeCts.Dispose();
         _queue.Dispose();
     }
+
+    private readonly record struct WorkerRegistration(
+        int WorkerIndex,
+        Thread Thread,
+        CancellationTokenSource StopSource);
 
     private readonly record struct WorkItem(
         Func<CancellationToken, Task> Work,

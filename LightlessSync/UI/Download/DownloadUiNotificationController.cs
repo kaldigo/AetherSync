@@ -27,13 +27,18 @@ internal sealed class DownloadUiNotificationController
 
     public void UpdateIfChanged(DownloadUiTransferSnapshot snapshot, PairProcessingLimiterSnapshot limiterSnapshot)
     {
-        var downloadStatus = new List<(string playerName, float progress, string status)>(snapshot.Entries.Count);
+        var orderedEntries = snapshot.Entries
+            .OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(entry => entry.DownloadKey, StringComparer.Ordinal)
+            .ToArray();
+        var downloadStatus = new List<(string playerName, float progress, string status)>(orderedEntries.Length);
         var hashCode = new HashCode();
 
-        foreach (var entry in snapshot.Entries)
+        foreach (var entry in orderedEntries)
         {
             downloadStatus.Add((entry.Name, entry.Progress, entry.NotificationStatus));
             hashCode.Add(entry.Name);
+            hashCode.Add(entry.DownloadKey);
             hashCode.Add(entry.TransferredBytes);
             hashCode.Add(entry.TotalBytes);
             hashCode.Add(entry.NotificationStatus);

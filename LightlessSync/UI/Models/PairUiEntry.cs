@@ -24,7 +24,7 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    IPairHandler? Handler)
+    DateTime? LastSoundActivityAt)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;

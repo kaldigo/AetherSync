@@ -1,11 +1,11 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using ImSharp;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Models;
 using System.Collections.Immutable;
 using LightlessSync.UI.Style;
-using OtterGui.Text;
 
 namespace LightlessSync.UI.Components;
 
@@ -19,6 +19,8 @@ public abstract class DrawFolderBase : IDrawFolder
     private float _menuWidth = -1;
     private int _onlinePairs;
     private int _totalPairs;
+    private IImmutableList<DrawUserPair>? _cachedOnlineCountSource;
+    private int _cachedOnlineCount;
     public int OnlinePairs => _onlinePairs;
     public int TotalPairs => _totalPairs;
     private bool _wasHovered = false;
@@ -118,10 +120,10 @@ public abstract class DrawFolderBase : IDrawFolder
             using var indent = ImRaii.PushIndent(_uiSharedService.GetIconSize(FontAwesomeIcon.EllipsisV).X + ImGui.GetStyle().ItemSpacing.X, false);
             if (drawPairCount > 0)
             {
-                using var clipper = ImUtf8.ListClipper(drawPairCount, ImGui.GetFrameHeightWithSpacing());
+                using var clipper = new Im.ListClipper(drawPairCount, ImGui.GetFrameHeightWithSpacing());
                 while (clipper.Step())
                 {
-                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
                     {
                         DrawPairs[i].DrawPairedClient();
                     }
@@ -143,6 +145,12 @@ public abstract class DrawFolderBase : IDrawFolder
             return 0;
         }
 
+        // Cached; DrawPairs is immutable so ref-equality detects changes
+        if (ReferenceEquals(_cachedOnlineCountSource, DrawPairs))
+        {
+            return _cachedOnlineCount;
+        }
+
         var onlineCount = 0;
         foreach (var drawPair in DrawPairs)
         {
@@ -152,6 +160,8 @@ public abstract class DrawFolderBase : IDrawFolder
             }
         }
 
+        _cachedOnlineCountSource = DrawPairs;
+        _cachedOnlineCount = onlineCount;
         return onlineCount;
     }
 
@@ -180,6 +190,7 @@ public abstract class DrawFolderBase : IDrawFolder
                 SuppressNextRowToggle();
                 ImGui.OpenPopup("User Flyout Menu");
             }
+            DrawListIconButtonHighlight();
             if (ImGui.BeginPopup("User Flyout Menu"))
             {
                 using (ImRaii.PushId($"buttons-{_id}")) DrawMenu(_menuWidth);
@@ -197,6 +208,26 @@ public abstract class DrawFolderBase : IDrawFolder
     protected void SuppressNextRowToggle()
     {
         _suppressNextRowToggle = true;
+    }
+
+    protected void DrawListIconButtonHighlight()
+    {
+        var isActive = ImGui.IsItemActive();
+        var isHovered = isActive || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        if (isHovered)
+        {
+            Selune.RegisterHighlight(
+                ImGui.GetItemRectMin(),
+                ImGui.GetItemRectMax(),
+                SeluneHighlightMode.Both,
+                borderOnly: true,
+                borderThicknessOverride: 4f,
+                exactSize: true,
+                clipToElement: true,
+                roundingOverride: ImGui.GetStyle().FrameRounding,
+                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
+                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+        }
     }
 
     private void ToggleFolderOpen()

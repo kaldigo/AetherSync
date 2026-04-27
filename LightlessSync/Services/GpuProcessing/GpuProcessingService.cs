@@ -72,6 +72,64 @@ public sealed class GpuProcessingService : IDisposable
 
     public IDisposable EnterOperationScope(CancellationToken token, GpuJobFlags flags)
     {
+        return EnterOperationScopeAsync(token, flags).GetAwaiter().GetResult();
+    }
+
+    public bool TryEnterOperationScope(CancellationToken token, GpuJobFlags flags, out IDisposable? scope)
+    {
+        scope = null;
+        if (token.IsCancellationRequested || IsDisposed)
+        {
+            return false;
+        }
+
+        var laneSemaphore = ResolveLaneSemaphore(flags);
+        if (!laneSemaphore.Wait(0))
+        {
+            return false;
+        }
+
+        var laneHeld = true;
+        var globalHeld = false;
+        try
+        {
+            if (token.IsCancellationRequested || IsDisposed)
+            {
+                return false;
+            }
+
+            if (!_globalOperationSemaphore.Wait(0))
+            {
+                return false;
+            }
+
+            globalHeld = true;
+            if (token.IsCancellationRequested || IsDisposed)
+            {
+                return false;
+            }
+
+            scope = new GpuOperationScope(_globalOperationSemaphore, laneSemaphore);
+            globalHeld = false; // scope owns release
+            laneHeld = false;   // scope owns release
+            return true;
+        }
+        finally
+        {
+            if (globalHeld)
+            {
+                _globalOperationSemaphore.Release();
+            }
+
+            if (laneHeld)
+            {
+                laneSemaphore.Release();
+            }
+        }
+    }
+
+    public async Task<IDisposable> EnterOperationScopeAsync(CancellationToken token, GpuJobFlags flags)
+    {
         if (IsDisposed)
         {
             throw new ObjectDisposedException(nameof(GpuProcessingService));
@@ -82,10 +140,12 @@ public sealed class GpuProcessingService : IDisposable
         var globalHeld = false;
         try
         {
-            laneSemaphore.Wait(token);
+            await laneSemaphore.WaitAsync(token).ConfigureAwait(false);
             laneHeld = true;
-            _globalOperationSemaphore.Wait(token);
+
+            await _globalOperationSemaphore.WaitAsync(token).ConfigureAwait(false);
             globalHeld = true;
+
             if (IsDisposed)
             {
                 throw new ObjectDisposedException(nameof(GpuProcessingService));

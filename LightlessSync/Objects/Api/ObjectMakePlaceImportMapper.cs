@@ -1,0 +1,263 @@
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using LightlessSync.Objects.Catalog;
+using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.Utils;
+using System.Text.Json;
+
+namespace LightlessSync.Objects.Api;
+
+internal sealed class ObjectMakePlaceImportMapper(
+    IObjectCatalogService catalogService,
+    IObjectKindService objectKindService)
+{
+    private IndoorFurnitureLookup? _indoorFurnitureLookup;
+    private IReadOnlyList<StainSwatch>? _stainSwatches;
+
+    public bool TryBuildImportPayload(
+        ObjectMakePlaceLayoutDocument document,
+        string sourcePath,
+        ObjectCreationContext currentContext,
+        string currentHouseSize,
+        out ObjectLayoutImportPayload payload,
+        out string errorMessage)
+    {
+        payload = null!;
+
+        var documentHouseSize = ObjectHousingTerritoryUtility.NormalizeHouseSize(document.HouseSize);
+        if (!string.IsNullOrWhiteSpace(documentHouseSize)
+            && !string.Equals(documentHouseSize, currentHouseSize, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = $"This MakePlace design is for a {documentHouseSize} interior, but the current house is {currentHouseSize}.";
+            return false;
+        }
+
+        var interiorFurniture = ObjectMakePlaceLayoutUtility.FlattenFurnitureTree(document.InteriorFurniture ?? []);
+        var ignoredExteriorCount = ObjectMakePlaceLayoutUtility.CountFurnitureTree(document.ExteriorFurniture ?? []);
+        if (interiorFurniture.Count == 0)
+        {
+            errorMessage = ignoredExteriorCount > 0
+                ? "This MakePlace design only contains exterior furniture, which is not supported yet."
+                : "The selected MakePlace design does not contain any interior furniture.";
+            return false;
+        }
+
+        var snapshots = BuildSnapshots(interiorFurniture, document.InteriorScale, currentContext, out var skippedFurnitureCount);
+        if (snapshots.Count == 0)
+        {
+            errorMessage = "The selected MakePlace design did not contain any furniture that could be mapped to the Lightless furniture catalog.";
+            return false;
+        }
+
+        var importedName = ObjectLayoutFileUtility.ResolveImportedLayoutName(Path.GetFileNameWithoutExtension(sourcePath), sourcePath);
+        payload = new ObjectLayoutImportPayload(
+            importedName,
+            snapshots,
+            [],
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            BuildImportStatus(importedName, snapshots.Count, skippedFurnitureCount, ignoredExteriorCount, currentHouseSize));
+        errorMessage = string.Empty;
+        return true;
+    }
+
+    private List<ObjectSnapshot> BuildSnapshots(
+        IReadOnlyList<ObjectMakePlaceFurnitureDocument> furnitureEntries,
+        float interiorScale,
+        ObjectCreationContext currentContext,
+        out int skippedFurnitureCount)
+    {
+        var snapshots = new List<ObjectSnapshot>(furnitureEntries.Count);
+        skippedFurnitureCount = 0;
+
+        foreach (var entry in furnitureEntries)
+        {
+            if (TryCreateSnapshot(entry, interiorScale, currentContext, out var snapshot))
+            {
+                snapshots.Add(snapshot);
+                continue;
+            }
+
+            skippedFurnitureCount++;
+        }
+
+        return snapshots;
+    }
+
+    private bool TryCreateSnapshot(
+        ObjectMakePlaceFurnitureDocument furniture,
+        float interiorScale,
+        ObjectCreationContext currentContext,
+        out ObjectSnapshot snapshot)
+    {
+        snapshot = null!;
+        if (!TryResolveIndoorFurnitureEntry(furniture, out var catalogEntry))
+        {
+            return false;
+        }
+
+        if (!ObjectMakePlaceUtility.TryConvertTransform(furniture.Transform, interiorScale, out var transform))
+        {
+            return false;
+        }
+
+        var stainId = TryResolveStainId(furniture, out var resolvedStainId)
+            ? resolvedStainId
+            : (byte)0;
+
+        var nextSnapshot = new ObjectSnapshot
+        {
+            Id = Guid.NewGuid(),
+            Name = ObjectStringUtility.TrimOrFallback(furniture.Name, catalogEntry.Name),
+            Kind = ObjectKind.Furniture,
+            CreatedAtUtc = DateTime.UtcNow,
+            CreatedIn = currentContext,
+            Transform = transform,
+            Model = new FurnitureModel
+            {
+                SharedGroupPath = catalogEntry.PlacementPath,
+                Color = new FurnitureColorModel
+                {
+                    StainId = stainId,
+                },
+            },
+        };
+
+        if (!objectKindService.TrySanitizeSnapshot(nextSnapshot, out snapshot))
+        {
+            snapshot = null!;
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool TryResolveIndoorFurnitureEntry(ObjectMakePlaceFurnitureDocument furniture, out ObjectCatalogEntry entry)
+    {
+        var lookup = GetIndoorFurnitureLookup();
+
+        entry = null!;
+        if (furniture.ItemId != 0 && lookup.ByItemId.TryGetValue(furniture.ItemId, out entry!))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(furniture.Name)
+            && lookup.ByName.TryGetValue(ObjectStringUtility.TrimOrEmpty(furniture.Name), out entry!))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private IndoorFurnitureLookup GetIndoorFurnitureLookup()
+    {
+        if (_indoorFurnitureLookup is not null)
+        {
+            return _indoorFurnitureLookup;
+        }
+
+        var byItemId = new Dictionary<uint, ObjectCatalogEntry>();
+        var byName = new Dictionary<string, ObjectCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in catalogService.GetCatalog().Furniture.Entries)
+        {
+            if (entry.FurnitureInfo is null
+                || string.IsNullOrWhiteSpace(entry.PlacementPath)
+                || !entry.PlacementPath.StartsWith("bgcommon/hou/indoor/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            byItemId.TryAdd(entry.FurnitureInfo.ItemRowId, entry);
+            if (!string.IsNullOrWhiteSpace(entry.Name))
+            {
+                byName.TryAdd(ObjectStringUtility.TrimOrEmpty(entry.Name), entry);
+            }
+        }
+
+        _indoorFurnitureLookup = new IndoorFurnitureLookup(byItemId, byName);
+        return _indoorFurnitureLookup;
+    }
+
+    private IReadOnlyList<StainSwatch> GetStainSwatches()
+    {
+        if (_stainSwatches is not null)
+        {
+            return _stainSwatches;
+        }
+
+        List<StainSwatch> swatches = [];
+        for (byte objectStainIndex = 1; objectStainIndex < SharedGroupLayoutInstance.ObjectStainCount; objectStainIndex++)
+        {
+            unsafe
+            {
+                var nativeColor = SharedGroupLayoutInstance.GetObjectStainColorByIndex(objectStainIndex);
+                if (nativeColor == null)
+                {
+                    continue;
+                }
+
+                swatches.Add(new StainSwatch(objectStainIndex, nativeColor->R, nativeColor->G, nativeColor->B));
+            }
+        }
+
+        _stainSwatches = swatches;
+        return _stainSwatches;
+    }
+
+    private bool TryResolveStainId(ObjectMakePlaceFurnitureDocument furniture, out byte stainId)
+    {
+        stainId = 0;
+        if (!TryGetImportedFurnitureColor(furniture, out var red, out var green, out var blue))
+        {
+            return false;
+        }
+
+        var bestDistance = int.MaxValue;
+        foreach (var swatch in GetStainSwatches())
+        {
+            var distance = ObjectColorUtility.ComputeRgbDistanceSquared(red, green, blue, swatch.Red, swatch.Green, swatch.Blue);
+            if (distance >= bestDistance)
+            {
+                continue;
+            }
+
+            bestDistance = distance;
+            stainId = swatch.StainId;
+        }
+
+        return stainId != 0;
+    }
+
+    private static bool TryGetImportedFurnitureColor(ObjectMakePlaceFurnitureDocument furniture, out byte red, out byte green, out byte blue)
+    {
+        red = 0;
+        green = 0;
+        blue = 0;
+        return furniture.Properties.TryGetValue("color", out var colorElement)
+               && colorElement.ValueKind == JsonValueKind.String
+               && ObjectColorUtility.TryParseHexBytes(colorElement.GetString(), out red, out green, out blue, out _);
+    }
+
+    private static string BuildImportStatus(string layoutName, int importedCount, int skippedFurnitureCount, int ignoredExteriorCount, string houseSize)
+    {
+        var message = $"Imported MakePlace layout '{layoutName}' with {importedCount} interior furniture for the current {houseSize} house.";
+        if (skippedFurnitureCount > 0)
+        {
+            message += $" Skipped {skippedFurnitureCount} unsupported furniture entries.";
+        }
+
+        if (ignoredExteriorCount > 0)
+        {
+            message += $" Ignored {ignoredExteriorCount} exterior furniture entries.";
+        }
+
+        return message;
+    }
+
+    private sealed record IndoorFurnitureLookup(
+        IReadOnlyDictionary<uint, ObjectCatalogEntry> ByItemId,
+        IReadOnlyDictionary<string, ObjectCatalogEntry> ByName);
+
+    private readonly record struct StainSwatch(byte StainId, byte Red, byte Green, byte Blue);
+}

@@ -1,18 +1,36 @@
 using LightlessSync.API.Data;
-
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.User;
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> captures outbound update state and visible user snapshots </summary>
 internal interface IPairOutboundUpdateIngestor
 {
-    CharacterData? LastCreatedData { get; }
+    string? CurrentDataHash { get; }
+    bool HasCurrentState { get; }
+    bool HasPendingChanges { get; }
+    PairOutboundPendingStateSnapshot PendingState { get; }
     int SessionVersion { get; }
 
-    bool TryUpdateCreatedCharacterData(CharacterData characterData);
+    void RecordPendingUpdates(IEnumerable<PairOutboundPendingUpdate> updates);
 
-    List<UserData> CaptureAllVisibleUsers();
+    bool TryApplyLiveStateDelta(PairVisualDeltaDto visualDelta, PairModDeltaDto modDelta);
 
-    List<UserData> CaptureNewVisibleUsers();
+    bool TryCaptureDispatchSnapshot(out PairOutboundDispatchSnapshot snapshot);
 
-    void ResetVisibilitySnapshot();
+    bool TryPrepareDispatch(
+        PairOutboundDispatchSnapshot dispatchSnapshot,
+        bool includeFullData,
+        bool includeVisualDelta,
+        bool includeSingleVisual,
+        bool includeModDelta,
+        out PairOutboundPreparedDispatch preparedDispatch);
+
+    bool TryCaptureCurrentFullData(out CharacterData characterData);
+
+    void ReseedCurrentState(CharacterData characterData, IReadOnlyCollection<ObjectKind> fullRefreshObjectKinds, bool markPendingFullRefresh = true);
+
+    void MarkDispatchCommitted(PairOutboundDispatchCommit dispatchCommit);
+
+    void ResetSession();
 }

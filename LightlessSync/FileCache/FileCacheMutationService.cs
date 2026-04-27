@@ -43,9 +43,7 @@ public sealed class FileCacheMutationService
         }
 
         var normalizedHash = NormalizeHash(entity.Hash);
-        var normalizedContentHash = string.IsNullOrWhiteSpace(entity.ContentHash)
-            ? normalizedHash
-            : NormalizeHash(entity.ContentHash);
+        var normalizedContentHash = NormalizeHash(entity.EffectiveContentHash);
         var serialized = string.Join(
             FileCacheManager.CsvSplit,
             UpsertOperationToken.ToString(CultureInfo.InvariantCulture),

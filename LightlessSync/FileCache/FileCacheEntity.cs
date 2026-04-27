@@ -28,7 +28,7 @@ public class FileCacheEntity
     {
         get
         {
-            var normalizedContentHash = string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;
+            var normalizedContentHash = EffectiveContentHash;
             var metadata = $"{LastModifiedDateTicks}|{Size ?? -1}|{CompressedSize ?? -1}";
 
             if (string.Equals(normalizedContentHash, Hash, StringComparison.OrdinalIgnoreCase))
@@ -42,13 +42,16 @@ public class FileCacheEntity
     public string ContentHash { get; set; }
     public string Hash { get; set; }
     public bool IsCacheEntry => PrefixedFilePath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase);
+    public bool PreservesLookupHashOnContentChange => IsCacheEntry;
+    public string EffectiveContentHash => string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;
+    public string LookupHash => Hash;
     public string LastModifiedDateTicks { get; set; }
     public string PrefixedFilePath { get; init; }
     public string ResolvedFilepath { get; internal set; } = string.Empty;
     public long? Size { get; set; }
 
     public void SetResolvedFilePath(string filePath)
-        => ResolvedFilepath = filePath.ToLowerInvariant().Replace("\\\\", "\\", StringComparison.Ordinal);
+        => ResolvedFilepath = filePath.Replace("\\\\", "\\", StringComparison.Ordinal);
 
     private static string NormalizeHash(string hash)
     {

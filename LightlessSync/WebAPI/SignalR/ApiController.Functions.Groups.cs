@@ -127,7 +127,11 @@ public partial class ApiController
         CheckConnection();
         await _lightlessHub!.InvokeAsync(nameof(GroupSetProfile), dto).ConfigureAwait(false);
     }
-
+    public async Task<List<GroupUserDto>> GroupGetUsers(GroupDto dto)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<List<GroupUserDto>>(nameof(GroupGetUsers), dto).ConfigureAwait(false);
+    }
     public async Task<List<GroupFullInfoDto>> GroupsGetAll()
     {
         CheckConnection();

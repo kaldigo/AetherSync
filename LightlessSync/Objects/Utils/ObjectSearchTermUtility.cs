@@ -1,0 +1,117 @@
+using System.Text;
+
+namespace LightlessSync.Objects.Utils;
+
+internal static class ObjectSearchTermUtility
+{
+    public static HashSet<string> CreateSet(params string?[] searchTerms)
+    {
+        HashSet<string> normalizedSearchTerms = new(StringComparer.OrdinalIgnoreCase);
+        _ = AddTerms(normalizedSearchTerms, searchTerms);
+        return normalizedSearchTerms;
+    }
+
+    public static HashSet<string> CreateSet(IEnumerable<string?> searchTerms)
+    {
+        HashSet<string> normalizedSearchTerms = new(StringComparer.OrdinalIgnoreCase);
+        _ = AddTerms(normalizedSearchTerms, searchTerms);
+        return normalizedSearchTerms;
+    }
+
+    public static bool AddTerms(HashSet<string> searchTerms, IEnumerable<string?> values)
+    {
+        var changed = false;
+        foreach (string? value in values)
+        {
+            changed |= AddTerm(searchTerms, value);
+        }
+
+        return changed;
+    }
+
+    public static bool AddTerm(HashSet<string> searchTerms, string? value)
+    {
+        string normalizedValue = ObjectStringUtility.TrimOrEmpty(value);
+        return normalizedValue.Length > 0 && searchTerms.Add(normalizedValue);
+    }
+
+    public static bool AddPathSegments(HashSet<string> searchTerms, string? path)
+    {
+        string normalizedPath = ObjectStringUtility.TrimOrEmpty(path);
+        if (normalizedPath.Length == 0)
+        {
+            return false;
+        }
+
+        var changed = false;
+        foreach (string segment in normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            changed |= AddTerm(searchTerms, segment);
+        }
+
+        return changed;
+    }
+
+    public static string[] BuildStableTerms(IEnumerable<string?> searchTerms)
+    {
+        HashSet<string> normalizedSearchTerms = new(StringComparer.OrdinalIgnoreCase);
+        _ = AddTerms(normalizedSearchTerms, searchTerms);
+        return normalizedSearchTerms
+            .OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    public static string[] BuildStableTerms(params string?[] searchTerms)
+        => BuildStableTerms((IEnumerable<string?>)searchTerms);
+
+    public static string[] BuildStableTerms(
+        IEnumerable<string?> seedTerms,
+        params IReadOnlyList<string>?[] relatedTerms)
+    {
+        HashSet<string> normalizedSearchTerms = CreateSet(seedTerms);
+        foreach (IReadOnlyList<string>? terms in relatedTerms)
+        {
+            if (terms is not null)
+            {
+                _ = AddTerms(normalizedSearchTerms, terms);
+            }
+        }
+
+        return BuildStableTerms(normalizedSearchTerms);
+    }
+
+    public static IReadOnlyList<string> MergeTerms(IReadOnlyList<string> primaryTerms, IReadOnlyList<string> secondaryTerms)
+    {
+        if (secondaryTerms.Count == 0)
+        {
+            return primaryTerms;
+        }
+
+        HashSet<string> mergedTerms = CreateSet(primaryTerms);
+        _ = AddTerms(mergedTerms, secondaryTerms);
+        return BuildStableTerms(mergedTerms);
+    }
+
+    public static string BuildSearchText(IEnumerable<string?> searchTerms)
+    {
+        StringBuilder builder = new(128);
+        HashSet<string> seenTerms = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string? searchTerm in searchTerms)
+        {
+            string normalizedSearchTerm = ObjectStringUtility.TrimOrEmpty(searchTerm);
+            if (normalizedSearchTerm.Length == 0 || !seenTerms.Add(normalizedSearchTerm))
+            {
+                continue;
+            }
+
+            if (builder.Length > 0)
+            {
+                builder.Append('\n');
+            }
+
+            builder.Append(normalizedSearchTerm);
+        }
+
+        return builder.ToString();
+    }
+}

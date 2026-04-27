@@ -3,7 +3,6 @@ using LightlessSync.Services.GpuProcessing;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -12,22 +11,23 @@ using System.Diagnostics;
 
 namespace LightlessSync.Services.ModelDecimation;
 
-public sealed class ModelDecimationService
+public sealed class ModelDecimationService : IDisposable
 {
     private const double MinTargetRatio = 0.01;
     private const double MaxTargetRatio = 0.99;
 
-    private readonly ILogger<ModelDecimationService> _logger;
-    private readonly LightlessConfigService _configService;
-    private readonly FileCacheManager _fileCacheManager;
-    private readonly PlayerPerformanceConfigService _performanceConfigService;
-    private readonly XivDataStorageService _xivDataStorageService;
-    private readonly XivDataAnalyzer _xivDataAnalyzer;
-    private readonly LightlessMediator _mediator;
-    private readonly GpuProcessingService _gpuProcessingService;
-    private readonly ModelProcessingQueue _processingQueue;
-    private readonly AssetReadinessService _assetReadinessService;
-    private readonly SemaphoreSlim _decimationSemaphore;
+    private readonly ILogger<ModelDecimationService>   _logger;
+    private readonly LightlessConfigService            _configService;
+    private readonly FileCacheManager                  _fileCacheManager;
+    private readonly PlayerPerformanceConfigService    _performanceConfigService;
+    private readonly XivDataStorageService             _xivDataStorageService;
+    private readonly XivDataAnalyzer                   _xivDataAnalyzer;
+    private readonly LightlessMediator                 _mediator;
+    private readonly GpuProcessingService              _gpuProcessingService;
+    private readonly ModelProcessingQueue              _processingQueue;
+    private readonly AssetReadinessService             _assetReadinessService;
+    private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
+    private readonly AdjustableConcurrencyLimiter      _decimationLimiter;
 
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
     private readonly ProcessedAssetPathTracker _decimatedPaths = new("decimated");
@@ -47,19 +47,27 @@ public sealed class ModelDecimationService
         AssetReadinessService assetReadinessService,
         OptimizationQueueThresholdService optimizationQueueThresholdService)
     {
-        _logger = logger;
-        _configService = configService;
-        _fileCacheManager = fileCacheManager;
-        _performanceConfigService = performanceConfigService;
-        _xivDataStorageService = xivDataStorageService;
-        _xivDataAnalyzer = xivDataAnalyzer;
-        _mediator = mediator;
-        _gpuProcessingService = gpuProcessingService;
-        _processingQueue = processingQueue;
-        _assetReadinessService = assetReadinessService;
+        _logger                            = logger;
+        _configService                     = configService;
+        _fileCacheManager                  = fileCacheManager;
+        _performanceConfigService          = performanceConfigService;
+        _xivDataStorageService             = xivDataStorageService;
+        _xivDataAnalyzer                   = xivDataAnalyzer;
+        _mediator                          = mediator;
+        _gpuProcessingService              = gpuProcessingService;
+        _processingQueue                   = processingQueue;
+        _assetReadinessService             = assetReadinessService;
+        _optimizationQueueThresholdService = optimizationQueueThresholdService;
 
         var thresholds = optimizationQueueThresholdService.Current;
-        _decimationSemaphore = new SemaphoreSlim(thresholds.ModelDecimationConcurrency, thresholds.ModelDecimationConcurrency);
+        _decimationLimiter = new AdjustableConcurrencyLimiter(_logger, "ModelDecimation", thresholds.ModelDecimationConcurrency);
+        _optimizationQueueThresholdService.ThresholdsChanged += HandleThresholdsChanged;
+    }
+
+    public void Dispose()
+    {
+        _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
+        _decimationLimiter.Dispose();
     }
 
     public void ScheduleDecimation(
@@ -118,13 +126,11 @@ public sealed class ModelDecimationService
 
         _logger.LogDebug("Queued model decimation for {Hash}", hash);
 
-        _decimationDeduplicator.GetOrStart(hash, () => _processingQueue.Enqueue(
-            token => ExecuteScheduledDecimationAsync(
-                hash,
-                "Model decimation",
-                "Model decimation failed for {Hash}",
-                ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
-                token),
+        _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
+            hash,
+            "Model decimation",
+            "Model decimation failed for {Hash}",
+            ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
             cancellationToken,
             $"Decimate {hash}"));
     }
@@ -156,24 +162,43 @@ public sealed class ModelDecimationService
 
         _logger.LogInformation("Queued batch model decimation for {Hash}", hash);
 
-        _decimationDeduplicator.GetOrStart(hash, () => _processingQueue.Enqueue(
-            token => ExecuteScheduledDecimationAsync(
+        _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
+            hash,
+            "Batch model decimation",
+            "Batch model decimation failed for {Hash}",
+            ct => DecimateInternalAsync(
                 hash,
-                "Batch model decimation",
-                "Batch model decimation failed for {Hash}",
-                ct => DecimateInternalAsync(
-                    hash,
-                    filePath,
-                    settings,
-                    allowExisting: false,
-                    preserveOriginal: false,
-                    destinationOverride: filePath,
-                    registerDecimatedPath: false,
-                    allowPenumbraMutation: allowPenumbraMutation,
-                    cancellationToken: ct),
-                token),
+                filePath,
+                settings,
+                allowExisting: false,
+                preserveOriginal: false,
+                destinationOverride: filePath,
+                registerDecimatedPath: false,
+                allowPenumbraMutation: allowPenumbraMutation,
+                cancellationToken: ct),
             cancellationToken,
             $"BatchDecimate {hash}"));
+    }
+
+    private async Task StartScheduledDecimationAsync(
+        string hash,
+        string waitLabel,
+        string failureMessage,
+        Func<CancellationToken, Task> work,
+        CancellationToken token,
+        string queueLabel)
+    {
+        token.ThrowIfCancellationRequested();
+        var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "mdl", token).ConfigureAwait(false);
+        if (!readinessResult)
+        {
+            _logger.LogDebug("{WaitLabel} readiness completed with failed ownership for {Hash}; continuing with current file state.", waitLabel, hash);
+        }
+
+        await _processingQueue.Enqueue(
+            queuedToken => ExecuteScheduledDecimationAsync(hash, waitLabel, failureMessage, work, queuedToken),
+            token,
+            queueLabel).ConfigureAwait(false);
     }
 
     private async Task ExecuteScheduledDecimationAsync(
@@ -183,23 +208,15 @@ public sealed class ModelDecimationService
         Func<CancellationToken, Task> work,
         CancellationToken token)
     {
-        var semaphoreHeld = false;
         _logger.LogDebug("{WaitLabel} semaphore wait START for {Hash}", waitLabel, hash);
-        var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "mdl", token).ConfigureAwait(false);
-        if (!readinessResult)
-        {
-            _logger.LogDebug("{WaitLabel} readiness completed with failed ownership for {Hash}; continuing with current file state.", waitLabel, hash);
-        }
-
         var waitStopwatch = Stopwatch.StartNew();
-        await _decimationSemaphore.WaitAsync(token).ConfigureAwait(false);
+        await using var decimationLease = await _decimationLimiter.AcquireAsync(token).ConfigureAwait(false);
         waitStopwatch.Stop();
         _logger.LogDebug(
             "{WaitLabel} semaphore wait END for {Hash} after {WaitMs:0.###}ms",
             waitLabel,
             hash,
             waitStopwatch.Elapsed.TotalMilliseconds);
-        semaphoreHeld = true;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -216,13 +233,6 @@ public sealed class ModelDecimationService
         {
             _failedHashes[hash] = 1;
             _logger.LogWarning(ex, failureMessage, hash);
-        }
-        finally
-        {
-            if (semaphoreHeld)
-            {
-                _decimationSemaphore.Release();
-            }
         }
     }
 
@@ -333,6 +343,9 @@ public sealed class ModelDecimationService
 
     public bool HasFailed(string hash)
         => !string.IsNullOrWhiteSpace(hash) && _failedHashes.ContainsKey(hash);
+
+    private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
+        => _decimationLimiter.UpdateLimit(thresholds.ModelDecimationConcurrency);
 
     private async Task DecimateInternalAsync(
         string hash,
@@ -463,6 +476,7 @@ public sealed class ModelDecimationService
     private void RegisterDecimatedModel(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _decimatedPaths.Track(hash, destination);
+        _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         CaptureOriginalTriangleCount(hash, sourcePath);
 
         if (preserveOriginal)
@@ -546,7 +560,7 @@ public sealed class ModelDecimationService
                 _fileCacheManager.RemoveHashedFile(cacheEntry.Hash, cacheEntry.PrefixedFilePath, removeDerivedFiles: false);
             }
 
-            _fileCacheManager.UpdateHashedFile(replacement, computeProperties: false);
+            _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
             _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
             _fileCacheManager.RequestCsvCheckpoint();
 
@@ -556,6 +570,7 @@ public sealed class ModelDecimationService
         catch (Exception ex)
         {
             _logger.LogTrace(ex, "Failed to replace cache entry for model {Hash}", hash);
+            _fileCacheManager.ReportCacheInventoryDirty();
             return false;
         }
     }
@@ -708,6 +723,7 @@ public sealed class ModelDecimationService
             BodyCollisionPenetrationFactor = ClampFloat(source.BodyCollisionPenetrationFactor, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionPenetrationFactor),
             MinBodyCollisionDistance = ClampFloat(source.MinBodyCollisionDistance, 1e-6f, 1f, ModelDecimationAdvancedSettings.DefaultMinBodyCollisionDistance),
             MinBodyCollisionCellSize = ClampFloat(source.MinBodyCollisionCellSize, 1e-6f, 1f, ModelDecimationAdvancedSettings.DefaultMinBodyCollisionCellSize),
+            EnableOutputOptimization = source.EnableOutputOptimization,
         };
     }
 
@@ -782,11 +798,12 @@ public sealed class ModelDecimationService
             if (File.Exists(path))
             {
                 File.Delete(path);
+                _fileCacheManager.ReportCachePathRemoved(path);
             }
         }
         catch
         {
-            // ignored
+            _fileCacheManager.ReportCacheInventoryDirty();
         }
     }
 }

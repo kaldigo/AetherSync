@@ -1,0 +1,60 @@
+using System.Collections.Immutable;
+using LightlessSync.Objects.Resources;
+
+namespace LightlessSync.Objects.Collections;
+
+internal enum ObjectCollectionResolveState
+{
+    Ready,
+    Resolving,
+    WaitingForPenumbra,
+    Inactive,
+    ModMissing,
+    ResolveFailed,
+}
+
+internal sealed record ObjectCollectionModSettings
+{
+    public string ModDirectory { get; init; } = string.Empty;
+    public string ModName { get; init; } = string.Empty;
+    public bool Enabled { get; init; } = true;
+    public int Priority { get; init; }
+    public Dictionary<string, List<string>> Settings { get; init; } = new(StringComparer.Ordinal);
+}
+
+internal sealed record ObjectCollection
+{
+    public string CollectionId { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public List<ObjectCollectionModSettings> Entries { get; init; } = [];
+}
+
+internal sealed record ObjectCollectionSnapshot
+{
+    public ObjectCollection Record { get; init; } = new();
+    public ObjectCollectionResolveState ResolveState { get; init; } = ObjectCollectionResolveState.Inactive;
+    public string StatusText { get; init; } = string.Empty;
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public bool KeepingLastGoodSnapshot { get; init; }
+    public int RedirectCount { get; init; }
+}
+
+internal sealed record ObjectCollectionsFile
+{
+    public int Version { get; init; } = 2;
+    public List<ObjectCollection> Collections { get; init; } = [];
+}
+
+internal readonly record struct ObjectAvailableMod(
+    string ModDirectory,
+    string ModName);
+
+internal sealed record ObjectModResolveResult
+{
+    public ObjectCollectionResolveState ResolveState { get; init; } = ObjectCollectionResolveState.Inactive;
+    public string StatusText { get; init; } = string.Empty;
+    public bool KeepLastGoodSnapshot { get; init; }
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public IReadOnlyDictionary<string, ObjectResolvedPath> ResolvedPaths { get; init; }
+        = ImmutableDictionary<string, ObjectResolvedPath>.Empty;
+}

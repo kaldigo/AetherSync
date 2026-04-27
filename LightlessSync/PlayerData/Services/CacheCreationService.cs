@@ -1,203 +1,478 @@
-﻿using LightlessSync.API.Data.Enum;
+﻿using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.User;
+using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Services;
 
-public sealed class CacheCreationService : DisposableMediatorSubscriberBase
+internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 {
-    private readonly SemaphoreSlim _cacheCreateLock = new(1);
+    private readonly record struct PairOutboundLiveDelta(
+        PairVisualDeltaDto VisualDelta,
+        PairModDeltaDto ModDelta)
+    {
+        public bool HasChanges
+            => VisualDelta.Entries.Count > 0
+                || ModDelta.FileReplacements.Count > 0;
+    }
+
+    public readonly record struct FullOutboundSnapshot(
+        API.Data.CharacterData CharacterData,
+        IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
+        long Generation);
+
+    private static readonly TimeSpan CacheDebounceDelay = TimeSpan.FromMilliseconds(150);
+    private readonly Lock _cacheCreateLock = new();
+    private readonly SemaphoreSlim _directUpdateLock = new(1, 1);
     private readonly HashSet<ObjectKind> _cachesToCreate = [];
     private readonly PlayerDataFactory _characterDataFactory;
-    private readonly HashSet<ObjectKind> _debouncedObjectCache = [];
+    private readonly IpcManager _ipcManager;
+    private readonly LocalPairModStateCache _localPairModStateCache;
+    private readonly TransientResourceManager _transientResourceManager;
+    private readonly Lock _immediateFragmentRefreshLock = new();
+    private readonly HashSet<ObjectKind> _pendingImmediateFragmentRefreshKinds = [];
+    private readonly HashSet<ObjectKind> _activeImmediateFragmentRefreshKinds = [];
     private readonly CharacterData _playerData = new();
     private readonly Dictionary<ObjectKind, GameObjectHandler> _playerRelatedObjects = [];
     private readonly CancellationTokenSource _runtimeCts = new();
     private CancellationTokenSource _creationCts = new();
-    private CancellationTokenSource _debounceCts = new();
+    private DateTimeOffset? _cacheCreateDueAt;
+    private int _disposeState;
     private bool _haltCharaDataCreation;
+    private bool _immediateFragmentRefreshWorkerQueued;
     private bool _isZoning = false;
     private long _latestRequestedGeneration;
     private long _lastPublishedGeneration;
 
-    public CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator, GameObjectHandlerFactory gameObjectHandlerFactory,
-        PlayerDataFactory characterDataFactory, DalamudUtilService dalamudUtil) : base(logger, mediator)
+    internal CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator, GameObjectHandlerFactory gameObjectHandlerFactory,
+        PlayerDataFactory characterDataFactory, DalamudUtilService dalamudUtil, IpcManager ipcManager,
+        LocalPairModStateCache localPairModStateCache, TransientResourceManager transientResourceManager) : base(logger, mediator)
     {
         _characterDataFactory = characterDataFactory;
+        _ipcManager = ipcManager;
+        _localPairModStateCache = localPairModStateCache;
+        _transientResourceManager = transientResourceManager;
 
-        Mediator.Subscribe<ZoneSwitchStartMessage>(this, (msg) => _isZoning = true);
-        Mediator.Subscribe<ZoneSwitchEndMessage>(this, (msg) => _isZoning = false);
-
-        Mediator.Subscribe<HaltCharaDataCreation>(this, (msg) =>
-        {
-            _haltCharaDataCreation = !msg.Resume;
-        });
-
-        Mediator.Subscribe<CreateCacheForObjectMessage>(this, (msg) =>
-        {
-            Logger.LogDebug("Received CreateCacheForObject for {handler}, updating", msg.ObjectToCreateFor);
-            AddCacheToCreate(msg.ObjectToCreateFor.ObjectKind);
-        });
-
-        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.Create(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isWatched: true)
+        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.Create(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isPlayerRelated: true)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isWatched: true)
+        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isPlayerRelated: true)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isWatched: true)
+        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isWatched: true)
+        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true)
             .GetAwaiter().GetResult();
+    }
 
-        Mediator.Subscribe<ClassJobChangedMessage>(this, (msg) =>
+    public void HandleZoneSwitchStart()
+        => _isZoning = true;
+
+    public void HandleZoneSwitchEnd()
+        => _isZoning = false;
+
+    public void HandleHaltCharaDataCreation(bool resume)
+        => _haltCharaDataCreation = !resume;
+
+    internal void HandleLocalOutboundChangeBatch(LocalOutboundChangeBatch batch)
+    {
+        ApplyObjectKinds(batch.CreateCacheKinds, HandleCreateCacheForObjectKind);
+        ApplyObjectKinds(batch.ClearCacheKinds, HandleClearCacheForObjectKind);
+        ApplyObjectKinds(batch.ClassJobKinds, HandleClassJobChanged);
+
+        if (batch.HasPenumbraModdedPathChange)
         {
-            if (msg.GameObjectHandler == _playerRelatedObjects[ObjectKind.Player])
+            HandlePenumbraModStateChanged();
+        }
+
+        if (batch.HasPenumbraManipulationChange)
+        {
+            HandlePenumbraManipulationChanged();
+        }
+
+        ApplyAddresses(batch.TransientResourceAddresses, HandleTransientResourceChanged);
+
+        if (batch.HasUnknownCustomizePlusAddress)
+        {
+            HandleCustomizePlusChanged(null);
+        }
+        else
+        {
+            ApplyNullableAddresses(batch.CustomizePlusAddresses, HandleCustomizePlusChanged);
+        }
+
+        ApplyIntPtrAddresses(batch.GlamourerAddresses, HandleGlamourerChanged);
+
+        if (batch.HeelsChanged)
+        {
+            HandleHeelsOffsetChanged();
+        }
+
+        if (batch.HonorificChanged)
+        {
+            HandleHonorificChanged(batch.HonorificTitle);
+        }
+
+        if (batch.HasMoodlesClear)
+        {
+            HandleMoodlesCleared();
+        }
+
+        ApplyIntPtrAddresses(batch.MoodlesAddresses, HandleMoodlesChanged);
+
+        if (batch.PetNamesChanged)
+        {
+            HandlePetNamesChanged(batch.PetNamesData);
+        }
+    }
+
+    private void HandleCreateCacheForObjectKind(ObjectKind objectKind)
+    {
+        Logger.LogDebug("Received CreateCacheForObject for {kind}, updating", objectKind);
+        RequestImmediateStateReseed([objectKind], $"create cache for {objectKind}");
+    }
+
+    private void HandleClassJobChanged(ObjectKind objectKind)
+    {
+        if (objectKind == ObjectKind.Player)
+        {
+            RequestImmediateStateReseed([ObjectKind.Player, ObjectKind.Pet], "class job change");
+        }
+    }
+
+    private void HandleClearCacheForObjectKind(ObjectKind objectKind)
+    {
+        if (objectKind == ObjectKind.Pet)
+        {
+            Logger.LogTrace("Received clear cache for {obj}, ignoring", objectKind);
+            return;
+        }
+
+        Logger.LogDebug("Clearing cache for {obj}", objectKind);
+        RequestImmediateStateReseed([objectKind], $"clear cache for {objectKind}");
+    }
+
+    private void HandleCustomizePlusChanged(nint? address)
+    {
+        if (_isZoning) return;
+        if (address is null)
+        {
+            Logger.LogDebug("Received CustomizePlus change without object address, refreshing tracked customize plus state");
+            RequestImmediateTrackedObjectVisualUpdate(
+                "customize plus change without address",
+                PairChangeType.CustomizePlus,
+                _playerRelatedObjects.Keys,
+                async (objectAddress, _) => await _ipcManager.CustomizePlus.GetScaleAsync(objectAddress).ConfigureAwait(false) ?? string.Empty,
+                _playerData.CustomizePlusScale);
+            return;
+        }
+
+        if (!TryGetTrackedObjectKind(address.Value, out var objectKind))
+        {
+            Logger.LogDebug("Received CustomizePlus change for unknown address {address}, refreshing tracked customize plus state", address.Value.ToString("X"));
+            RequestImmediateTrackedObjectVisualUpdate(
+                "customize plus change with unknown address",
+                PairChangeType.CustomizePlus,
+                _playerRelatedObjects.Keys,
+                async (objectAddress, _) => await _ipcManager.CustomizePlus.GetScaleAsync(objectAddress).ConfigureAwait(false) ?? string.Empty,
+                _playerData.CustomizePlusScale);
+            return;
+        }
+
+        Logger.LogDebug("Received CustomizePlus change, updating {obj}", objectKind);
+        RequestImmediateStateUpdate(
+            $"customize plus {objectKind}",
+            async _ =>
             {
-                AddCacheToCreate(ObjectKind.Player);
-                AddCacheToCreate(ObjectKind.Pet);
-            }
-        });
+                var newScale = await _ipcManager.CustomizePlus.GetScaleAsync(address.Value).ConfigureAwait(false) ?? string.Empty;
+                if (_playerData.CustomizePlusScale.TryGetValue(objectKind, out var currentScale)
+                    && string.Equals(currentScale, newScale, StringComparison.Ordinal))
+                {
+                    return null;
+                }
 
-        Mediator.Subscribe<ClearCacheForObjectMessage>(this, (msg) =>
-        {
-            if (msg.ObjectToCreateFor.ObjectKind == ObjectKind.Pet)
+                _playerData.CustomizePlusScale[objectKind] = newScale;
+                return CreateVisualLiveDelta(objectKind, PairChangeType.CustomizePlus, newScale);
+            },
+            [objectKind]);
+    }
+
+    private void HandleHeelsOffsetChanged()
+    {
+        if (_isZoning) return;
+
+        Logger.LogDebug("Received Heels Offset change, updating player");
+        RequestImmediateStateUpdate(
+            "heels offset",
+            async _ =>
             {
-                Logger.LogTrace("Received clear cache for {obj}, ignoring", msg.ObjectToCreateFor);
-                return;
-            }
-            Logger.LogDebug("Clearing cache for {obj}", msg.ObjectToCreateFor);
-            AddCacheToCreate(msg.ObjectToCreateFor.ObjectKind);
-        });
+                var newOffset = await _ipcManager.Heels.GetOffsetAsync().ConfigureAwait(false);
+                if (string.Equals(_playerData.HeelsData, newOffset, StringComparison.Ordinal))
+                {
+                    return null;
+                }
 
-        Mediator.Subscribe<CustomizePlusMessage>(this, (msg) =>
+                _playerData.HeelsData = newOffset;
+                return CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Heels, newOffset);
+            },
+            [ObjectKind.Player]);
+    }
+
+    private void HandleGlamourerChanged(IntPtr address)
+    {
+        if (_isZoning) return;
+        if (!TryGetTrackedObjectKind(address, out var objectKind))
         {
-            if (_isZoning) return;
-            foreach (var item in _playerRelatedObjects
-                .Where(item => msg.Address == null
-                || item.Value.Address == msg.Address).Select(k => k.Key))
+            Logger.LogDebug("Received GlamourerChangedMessage for unknown address {address}, refreshing tracked glamourer state", address.ToString("X"));
+            RequestImmediateTrackedObjectVisualUpdate(
+                "glamourer change with unknown address",
+                PairChangeType.Glamourer,
+                _playerRelatedObjects.Keys,
+                (objectAddress, _) => _ipcManager.Glamourer.GetCharacterCustomizationAsync(objectAddress),
+                _playerData.GlamourerString);
+            return;
+        }
+
+        Logger.LogDebug("Received GlamourerChangedMessage for {kind}", objectKind);
+        RequestImmediateTrackedObjectVisualUpdate(
+            $"glamourer {objectKind}",
+            PairChangeType.Glamourer,
+            [objectKind],
+            (objectAddress, _) => _ipcManager.Glamourer.GetCharacterCustomizationAsync(objectAddress),
+            _playerData.GlamourerString);
+    }
+
+    private void HandleHonorificChanged(string newHonorificTitle)
+    {
+        if (_isZoning) return;
+
+        Logger.LogDebug("Received Honorific change, updating player");
+        RequestImmediateStateUpdate(
+            "honorific",
+            _ =>
             {
-                Logger.LogDebug("Received CustomizePlus change, updating {obj}", item);
-                AddCacheToCreate(item);
-            }
-        });
+                if (string.Equals(newHonorificTitle, _playerData.HonorificData, StringComparison.Ordinal))
+                {
+                    return Task.FromResult<PairOutboundLiveDelta?>(null);
+                }
 
-        Mediator.Subscribe<HeelsOffsetMessage>(this, (msg) =>
-        {
-            if (_isZoning) return;
-            Logger.LogDebug("Received Heels Offset change, updating player");
-            AddCacheToCreate();
-        });
+                _playerData.HonorificData = newHonorificTitle;
+                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Honorific, newHonorificTitle));
+            },
+            [ObjectKind.Player]);
+    }
 
-        Mediator.Subscribe<GlamourerChangedMessage>(this, (msg) =>
+    private void HandleMoodlesChanged(IntPtr address)
+    {
+        if (_isZoning) return;
+
+        var statusAddress = address;
+        if (!TryGetTrackedObjectKind(address, out var objectKind))
         {
-            if (_isZoning) return;
-            var changedType = _playerRelatedObjects.FirstOrDefault(f => f.Value.Address == msg.Address);
-            if (!default(KeyValuePair<ObjectKind, GameObjectHandler>).Equals(changedType))
+            Logger.LogDebug("Received Moodles change for unknown address {address}, refreshing tracked player moodles state", address.ToString("X"));
+            objectKind = ObjectKind.Player;
+            statusAddress = _playerRelatedObjects[ObjectKind.Player].Address;
+        }
+
+        if (objectKind != ObjectKind.Player)
+        {
+            return;
+        }
+
+        Logger.LogDebug("Received Moodles change, updating player");
+        RequestImmediateStateUpdate(
+            "moodles",
+            async _ =>
             {
-                Logger.LogDebug("Received GlamourerChangedMessage for {kind}", changedType);
-                AddCacheToCreate(changedType.Key);
-            }
-        });
+                var newData = statusAddress == IntPtr.Zero
+                    ? string.Empty
+                    : await _ipcManager.Moodles.GetStatusAsync(statusAddress).ConfigureAwait(false) ?? string.Empty;
+                if (string.Equals(_playerData.MoodlesData, newData, StringComparison.Ordinal))
+                {
+                    return null;
+                }
 
-        Mediator.Subscribe<HonorificMessage>(this, (msg) =>
-        {
-            if (_isZoning) return;
-            if (!string.Equals(msg.NewHonorificTitle, _playerData.HonorificData, StringComparison.Ordinal))
+                _playerData.MoodlesData = newData;
+                return CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Moodles, newData);
+            },
+            [ObjectKind.Player]);
+    }
+
+    private void HandleMoodlesCleared()
+    {
+        if (_isZoning) return;
+
+        Logger.LogDebug("Received Moodles clear, updating player");
+        RequestImmediateStateUpdate(
+            "moodles clear",
+            _ =>
             {
-                Logger.LogDebug("Received Honorific change, updating player");
-                AddCacheToCreate(ObjectKind.Player);
-            }
-        });
+                if (string.IsNullOrEmpty(_playerData.MoodlesData))
+                {
+                    return Task.FromResult<PairOutboundLiveDelta?>(null);
+                }
 
-        Mediator.Subscribe<MoodlesMessage>(this, (msg) =>
-        {
-            if (_isZoning) return;
-            var changedType = _playerRelatedObjects.FirstOrDefault(f => f.Value.Address == msg.Address);
-            if (!default(KeyValuePair<ObjectKind, GameObjectHandler>).Equals(changedType) && changedType.Key == ObjectKind.Player)
+                _playerData.MoodlesData = string.Empty;
+                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Moodles, string.Empty));
+            },
+            [ObjectKind.Player]);
+    }
+
+    private void HandlePetNamesChanged(string petNicknamesData)
+    {
+        if (_isZoning) return;
+
+        Logger.LogDebug("Received Pet Nicknames change, updating player");
+        RequestImmediateStateUpdate(
+            "pet names",
+            _ =>
             {
-                Logger.LogDebug("Received Moodles change, updating player");
-                AddCacheToCreate(ObjectKind.Player);
-            }
-        });
+                if (string.Equals(petNicknamesData, _playerData.PetNamesData, StringComparison.Ordinal))
+                {
+                    return Task.FromResult<PairOutboundLiveDelta?>(null);
+                }
 
-        Mediator.Subscribe<PetNamesMessage>(this, (msg) =>
+                _playerData.PetNamesData = petNicknamesData;
+                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.PetNames, petNicknamesData));
+            },
+            [ObjectKind.Player]);
+    }
+
+    private void HandleTransientResourceChanged(IntPtr address)
+    {
+        if (_isZoning) return;
+        if (!TryGetTrackedObjectKind(address, out var objectKind))
         {
-            if (_isZoning) return;
-            if (!string.Equals(msg.PetNicknamesData, _playerData.PetNamesData, StringComparison.Ordinal))
+            return;
+        }
+
+        Logger.LogDebug("Received transient mod resource change for {obj}, refreshing tracked mod state", objectKind);
+        _localPairModStateCache.ReconcileObservedTransientPaths(
+            objectKind,
+            _transientResourceManager.GetActiveTransientResources(objectKind));
+        RequestImmediateTrackedModCacheUpdate(
+            $"transient mod resources {objectKind}",
+            objectKind);
+    }
+
+    private void HandlePenumbraModStateChanged()
+    {
+        Logger.LogDebug("Received Penumbra mod state change, rebuilding outbound mod fragments");
+        RequestImmediateStateUpdate(
+            "penumbra mod state change",
+            RefreshPenumbraModdedPathFragmentsAsync);
+    }
+
+    private void HandlePenumbraManipulationChanged()
+    {
+        Logger.LogDebug("Received Penumbra manipulation change, rebuilding outbound manipulation fragment");
+        RequestImmediateStateUpdate(
+            "penumbra manipulation change",
+            _ =>
             {
-                Logger.LogDebug("Received Pet Nicknames change, updating player");
-                AddCacheToCreate(ObjectKind.Player);
-            }
-        });
+                var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
+                if (string.Equals(_playerData.ManipulationString, nextManipulationData, StringComparison.Ordinal))
+                {
+                    return Task.FromResult<PairOutboundLiveDelta?>(null);
+                }
 
-        Mediator.Subscribe<PenumbraModSettingChangedMessage>(this, (msg) =>
+                _playerData.ManipulationString = nextManipulationData;
+                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Manipulation, nextManipulationData));
+            });
+    }
+
+    public void HandleFrameworkUpdate()
+        => ProcessCacheCreation();
+
+    private static void ApplyObjectKinds(IEnumerable<ObjectKind> objectKinds, Action<ObjectKind> handler)
+    {
+        foreach (var objectKind in objectKinds)
         {
-            Logger.LogDebug("Received Penumbra Mod settings change, updating everything");
-            AddCacheToCreate(ObjectKind.Player);
-            AddCacheToCreate(ObjectKind.Pet);
-            AddCacheToCreate(ObjectKind.MinionOrMount);
-            AddCacheToCreate(ObjectKind.Companion);
-        });
+            handler(objectKind);
+        }
+    }
 
-        Mediator.Subscribe<FrameworkUpdateMessage>(this, (msg) => ProcessCacheCreation());
+    private static void ApplyAddresses(IEnumerable<nint> addresses, Action<nint> handler)
+    {
+        foreach (var address in addresses)
+        {
+            handler(address);
+        }
+    }
+
+    private static void ApplyNullableAddresses(IEnumerable<nint> addresses, Action<nint?> handler)
+    {
+        foreach (var address in addresses)
+        {
+            handler(address);
+        }
+    }
+
+    private static void ApplyIntPtrAddresses(IEnumerable<nint> addresses, Action<IntPtr> handler)
+    {
+        foreach (var address in addresses)
+        {
+            handler((IntPtr)address);
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
 
-        _playerRelatedObjects.Values.ToList().ForEach(p => p.Dispose());
+        if (!disposing || Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
         _runtimeCts.Cancel();
-        _runtimeCts.Dispose();
         _creationCts.Cancel();
+        _playerRelatedObjects.Values.ToList().ForEach(p => p.Dispose());
+        _runtimeCts.Dispose();
         _creationCts.Dispose();
     }
 
     private void AddCacheToCreate(ObjectKind kind = ObjectKind.Player)
     {
-        Interlocked.Increment(ref _latestRequestedGeneration);
-
-        _debounceCts.Cancel();
-        _debounceCts.Dispose();
-        _debounceCts = new();
-        var token = _debounceCts.Token;
-        _cacheCreateLock.Wait();
-        _debouncedObjectCache.Add(kind);
-        _cacheCreateLock.Release();
-
-        _ = Task.Run(async () =>
+        if (IsDisposed)
         {
-            await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
-            Logger.LogTrace("Debounce complete, inserting objects to create for: {obj}", string.Join(", ", _debouncedObjectCache));
-            await _cacheCreateLock.WaitAsync(token).ConfigureAwait(false);
-            foreach (var item in _debouncedObjectCache)
-            {
-                _cachesToCreate.Add(item);
-            }
-            _debouncedObjectCache.Clear();
-            _cacheCreateLock.Release();
-        });
+            return;
+        }
+
+        Interlocked.Increment(ref _latestRequestedGeneration);
+        lock (_cacheCreateLock)
+        {
+            _cachesToCreate.Add(kind);
+            _cacheCreateDueAt = DateTimeOffset.UtcNow.Add(CacheDebounceDelay);
+        }
     }
 
     private void ProcessCacheCreation()
     {
+        if (IsDisposed)
+        {
+            return;
+        }
+
         if (_isZoning || _haltCharaDataCreation) return;
 
         bool hasCaches;
-        _cacheCreateLock.Wait();
-        try
+        DateTimeOffset? cacheCreateDueAt;
+        lock (_cacheCreateLock)
         {
             hasCaches = _cachesToCreate.Count > 0;
-        }
-        finally
-        {
-            _cacheCreateLock.Release();
+            cacheCreateDueAt = _cacheCreateDueAt;
         }
 
         if (!hasCaches) return;
+        if (cacheCreateDueAt is { } dueAt && dueAt > DateTimeOffset.UtcNow) return;
 
         if (_playerRelatedObjects.Any(p => p.Value.CurrentDrawCondition is
             not (GameObjectHandler.DrawCondition.None or GameObjectHandler.DrawCondition.DrawObjectZero or GameObjectHandler.DrawCondition.ObjectZero)))
@@ -209,37 +484,33 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _creationCts.Dispose();
         _creationCts = new();
         var creationCts = _creationCts;
-        _cacheCreateLock.Wait(creationCts.Token);
-        var objectKindsToCreate = _cachesToCreate.ToList();
-        if (objectKindsToCreate.Count == 0)
+        List<ObjectKind> objectKindsToCreate;
+        long buildTargetGeneration;
+        lock (_cacheCreateLock)
         {
-            _cacheCreateLock.Release();
-            return;
+            objectKindsToCreate = _cachesToCreate.ToList();
+            if (objectKindsToCreate.Count == 0)
+            {
+                return;
+            }
+
+            _cachesToCreate.Clear();
+            _cacheCreateDueAt = null;
+            buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
         }
-        _cachesToCreate.Clear();
-        var buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
-        _cacheCreateLock.Release();
 
         _ = Task.Run(async () =>
         {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(creationCts.Token, _runtimeCts.Token);
-
-            await Task.Delay(TimeSpan.FromSeconds(1), linkedCts.Token).ConfigureAwait(false);
+            var lockAcquired = false;
 
             Logger.LogDebug("Creating Caches for {objectKinds}", string.Join(", ", objectKindsToCreate));
 
             try
             {
-                Dictionary<ObjectKind, CharacterDataFragment?> createdData = [];
-                foreach (var objectKind in objectKindsToCreate)
-                {
-                    createdData[objectKind] = await _characterDataFactory.BuildCharacterData(_playerRelatedObjects[objectKind], linkedCts.Token).ConfigureAwait(false);
-                }
-
-                foreach (var kvp in createdData)
-                {
-                    _playerData.SetFragment(kvp.Key, kvp.Value);
-                }
+                await _directUpdateLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                lockAcquired = true;
+                var apiData = await RebuildFullOutboundCharacterDataAsync(objectKindsToCreate, linkedCts.Token).ConfigureAwait(false);
 
                 var latestRequestedGeneration = Volatile.Read(ref _latestRequestedGeneration);
                 if (buildTargetGeneration != latestRequestedGeneration)
@@ -261,9 +532,8 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                var apiData = _playerData.ToAPI();
-                Mediator.Publish(new CharacterDataCreatedMessage(apiData));
-                Interlocked.Exchange(ref _lastPublishedGeneration, buildTargetGeneration);
+                PublishPairOutboundStateReseed(apiData, objectKindsToCreate, buildTargetGeneration, PairOutboundRefreshOrigin.DelayedRebuild);
+                CommitPublishedGeneration(buildTargetGeneration);
             }
             catch (OperationCanceledException)
             {
@@ -275,8 +545,577 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase
             }
             finally
             {
+                if (lockAcquired)
+                {
+                    ReleaseDirectUpdateLock();
+                }
                 Logger.LogDebug("Cache Creation complete");
             }
         });
+    }
+
+    private void RequestImmediateStateUpdate(
+        string reason,
+        Func<CancellationToken, Task<PairOutboundLiveDelta?>> applyUpdate,
+        IReadOnlyCollection<ObjectKind>? fallbackObjectKinds = null)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        var buildTargetGeneration = Interlocked.Increment(ref _latestRequestedGeneration);
+        _ = Task.Run(async () =>
+        {
+            var lockAcquired = false;
+            try
+            {
+                await _directUpdateLock.WaitAsync(_runtimeCts.Token).ConfigureAwait(false);
+                lockAcquired = true;
+
+                var delta = await applyUpdate(_runtimeCts.Token).ConfigureAwait(false);
+                if (delta is not { HasChanges: true })
+                {
+                    return;
+                }
+
+                PublishPairOutboundLiveDelta(delta.Value.VisualDelta, delta.Value.ModDelta, buildTargetGeneration);
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.LogDebug("Immediate source update cancelled for {reason}", reason);
+            }
+            catch (Exception ex)
+            {
+                if (fallbackObjectKinds is not { Count: > 0 })
+                {
+                    Logger.LogWarning(ex, "Immediate source update failed for {reason}", reason);
+                    return;
+                }
+
+                Logger.LogWarning(ex, "Immediate source update failed for {reason}, falling back to delayed cache build", reason);
+                foreach (var objectKind in fallbackObjectKinds)
+                {
+                    AddCacheToCreate(objectKind);
+                }
+            }
+            finally
+            {
+                if (lockAcquired)
+                {
+                    ReleaseDirectUpdateLock();
+                }
+            }
+        }, _runtimeCts.Token);
+    }
+
+    private void RequestImmediateStateReseed(IEnumerable<ObjectKind> objectKinds, string reason)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        var refreshKinds = objectKinds.Distinct().ToArray();
+        if (refreshKinds.Length == 0)
+        {
+            return;
+        }
+
+        var addedKinds = 0;
+        var startWorker = false;
+        lock (_immediateFragmentRefreshLock)
+        {
+            foreach (var objectKind in refreshKinds)
+            {
+                if (_pendingImmediateFragmentRefreshKinds.Contains(objectKind))
+                {
+                    continue;
+                }
+
+                if (_activeImmediateFragmentRefreshKinds.Contains(objectKind))
+                {
+                    Logger.LogTrace("Skipping repeated immediate state reseed for {obj} while rebuild is already running", objectKind);
+                    continue;
+                }
+
+                _pendingImmediateFragmentRefreshKinds.Add(objectKind);
+                addedKinds++;
+            }
+
+            if (addedKinds > 0)
+            {
+                Interlocked.Increment(ref _latestRequestedGeneration);
+
+                if (!_immediateFragmentRefreshWorkerQueued)
+                {
+                    _immediateFragmentRefreshWorkerQueued = true;
+                    startWorker = true;
+                }
+            }
+        }
+
+        if (addedKinds == 0)
+        {
+            Logger.LogTrace("Skipping repeated immediate state reseed for {reason}", reason);
+            return;
+        }
+
+        if (startWorker)
+        {
+            _ = Task.Run(StartImmediateStateReseedWorkerAsync, _runtimeCts.Token);
+        }
+    }
+
+    private async Task StartImmediateStateReseedWorkerAsync()
+    {
+        try
+        {
+            await ProcessImmediateStateReseedQueueAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_immediateFragmentRefreshLock)
+            {
+                _pendingImmediateFragmentRefreshKinds.Clear();
+                _activeImmediateFragmentRefreshKinds.Clear();
+                _immediateFragmentRefreshWorkerQueued = false;
+            }
+        }
+    }
+
+    private async Task ProcessImmediateStateReseedQueueAsync()
+    {
+        while (true)
+        {
+            ObjectKind[] refreshKinds;
+            lock (_immediateFragmentRefreshLock)
+            {
+                if (_pendingImmediateFragmentRefreshKinds.Count == 0)
+                {
+                    _activeImmediateFragmentRefreshKinds.Clear();
+                    _immediateFragmentRefreshWorkerQueued = false;
+                    return;
+                }
+
+                refreshKinds = _pendingImmediateFragmentRefreshKinds.ToArray();
+                _pendingImmediateFragmentRefreshKinds.Clear();
+                _activeImmediateFragmentRefreshKinds.Clear();
+                foreach (var objectKind in refreshKinds)
+                {
+                    _activeImmediateFragmentRefreshKinds.Add(objectKind);
+                }
+            }
+
+            var buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
+            var lockAcquired = false;
+            try
+            {
+                await _directUpdateLock.WaitAsync(_runtimeCts.Token).ConfigureAwait(false);
+                lockAcquired = true;
+                var currentApiData = await RebuildFullOutboundCharacterDataAsync(refreshKinds, _runtimeCts.Token).ConfigureAwait(false);
+                PublishPairOutboundStateReseed(currentApiData, refreshKinds, buildTargetGeneration, PairOutboundRefreshOrigin.ImmediateSource);
+                TryCommitPublishedGeneration(buildTargetGeneration);
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.LogDebug("Immediate state reseed worker cancelled");
+                lock (_immediateFragmentRefreshLock)
+                {
+                    _pendingImmediateFragmentRefreshKinds.Clear();
+                    _activeImmediateFragmentRefreshKinds.Clear();
+                    _immediateFragmentRefreshWorkerQueued = false;
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Immediate state reseed failed, falling back to delayed cache build");
+                foreach (var objectKind in refreshKinds)
+                {
+                    AddCacheToCreate(objectKind);
+                }
+            }
+            finally
+            {
+                if (lockAcquired)
+                {
+                    ReleaseDirectUpdateLock();
+                }
+
+                lock (_immediateFragmentRefreshLock)
+                {
+                    foreach (var objectKind in refreshKinds)
+                    {
+                        _activeImmediateFragmentRefreshKinds.Remove(objectKind);
+                    }
+                }
+            }
+        }
+    }
+
+    private bool TryApplyTrackedModSnapshotFromCache(ObjectKind objectKind, out bool hasChanges)
+    {
+        if (_localPairModStateCache.TryCaptureObjectSnapshot(objectKind, out var cachedSnapshot))
+        {
+            hasChanges = HasTrackedModObjectStateChanged(objectKind, cachedSnapshot);
+            return true;
+        }
+
+        hasChanges = false;
+        return false;
+    }
+
+    private bool IsDisposed
+        => Volatile.Read(ref _disposeState) != 0;
+
+    public async Task<FullOutboundSnapshot> BuildFullOutboundSnapshotAsync(
+        IEnumerable<ObjectKind> objectKinds,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        if (IsDisposed)
+        {
+            throw new OperationCanceledException("cache creation service is disposed", cancellationToken);
+        }
+
+        var refreshKinds = objectKinds.Distinct().ToArray();
+        if (refreshKinds.Length == 0)
+        {
+            throw new ArgumentException("At least one object kind is required", nameof(objectKinds));
+        }
+
+        var generation = Interlocked.Increment(ref _latestRequestedGeneration);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _runtimeCts.Token);
+
+        await _directUpdateLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+        try
+        {
+            Logger.LogDebug(
+                "Building full outbound snapshot for {reason} ({objectKinds})",
+                reason,
+                string.Join(", ", refreshKinds));
+
+            var currentApiData = await RebuildFullOutboundCharacterDataAsync(refreshKinds, linkedCts.Token).ConfigureAwait(false);
+            TryCommitPublishedGeneration(generation);
+            return new FullOutboundSnapshot(currentApiData, refreshKinds, generation);
+        }
+        finally
+        {
+            ReleaseDirectUpdateLock();
+        }
+    }
+
+    private async Task<PairOutboundLiveDelta?> RefreshPenumbraModdedPathFragmentsAsync(CancellationToken token)
+    {
+        Dictionary<ObjectKind, List<ApiFileReplacementData>> modChanges = [];
+
+        foreach (ObjectKind objectKind in Enum.GetValues<ObjectKind>())
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_playerRelatedObjects.TryGetValue(objectKind, out var handler))
+            {
+                continue;
+            }
+
+            HashSet<FileReplacement> nextReplacements = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
+            if (!ApplyCurrentFileReplacementState(objectKind, nextReplacements, out var apiReplacements))
+            {
+                continue;
+            }
+
+            modChanges[objectKind] = apiReplacements;
+        }
+
+        if (modChanges.Count == 0)
+        {
+            return null;
+        }
+
+        return new PairOutboundLiveDelta(
+            new PairVisualDeltaDto(),
+            new PairModDeltaDto
+            {
+                FileReplacements = modChanges,
+            });
+    }
+
+    private void ReleaseDirectUpdateLock()
+    {
+        try
+        {
+            _directUpdateLock.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            Logger.LogDebug("Skipping direct update lock release during service disposal");
+        }
+    }
+
+    private void RequestImmediateTrackedObjectVisualUpdate(
+        string reason,
+        PairChangeType type,
+        IEnumerable<ObjectKind> objectKinds,
+        Func<nint, CancellationToken, Task<string>> resolveValue,
+        Dictionary<ObjectKind, string> currentValues)
+    {
+        var refreshKinds = objectKinds.Distinct().ToArray();
+        if (refreshKinds.Length == 0)
+        {
+            return;
+        }
+
+        RequestImmediateStateUpdate(
+            reason,
+            async token =>
+            {
+                List<PairVisualDeltaEntryDto> entries = [];
+                List<ObjectKind> changedModKinds = [];
+                List<ObjectKind> recoveryKinds = [];
+                foreach (var objectKind in refreshKinds)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    var address = _playerRelatedObjects[objectKind].Address;
+                    var newData = address == IntPtr.Zero
+                        ? string.Empty
+                        : await resolveValue(address, token).ConfigureAwait(false);
+                    currentValues.TryGetValue(objectKind, out var currentData);
+                    currentData ??= string.Empty;
+                    if (string.Equals(currentData, newData, StringComparison.Ordinal))
+                    {
+                        if (ShouldRefreshTrackedModState(type))
+                        {
+                            if (TryApplyTrackedModSnapshotFromCache(objectKind, out var hasChanges))
+                            {
+                                if (hasChanges)
+                                {
+                                    changedModKinds.Add(objectKind);
+                                }
+                            }
+                            else
+                            {
+                                recoveryKinds.Add(objectKind);
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    var requiresImmediateReseed = false;
+                    if (ShouldRefreshTrackedModState(type))
+                    {
+                        if (TryApplyTrackedModSnapshotFromCache(objectKind, out var hasChanges))
+                        {
+                            if (hasChanges)
+                            {
+                                changedModKinds.Add(objectKind);
+                                requiresImmediateReseed = true;
+                            }
+                        }
+                        else
+                        {
+                            recoveryKinds.Add(objectKind);
+                            requiresImmediateReseed = true;
+                        }
+                    }
+
+                    if (requiresImmediateReseed)
+                    {
+                        continue;
+                    }
+
+                    currentValues[objectKind] = newData;
+                    entries.Add(new PairVisualDeltaEntryDto(objectKind, type, newData));
+                }
+
+                HashSet<ObjectKind> immediateReseedKinds = [.. changedModKinds, .. recoveryKinds];
+                if (immediateReseedKinds.Count > 0)
+                {
+                    RequestImmediateStateReseed(immediateReseedKinds, $"{reason} immediate reseed");
+                    entries.RemoveAll(entry => immediateReseedKinds.Contains(entry.TargetObject));
+                }
+
+                if (entries.Count == 0)
+                {
+                    return null;
+                }
+
+                return new PairOutboundLiveDelta(
+                    new PairVisualDeltaDto(entries),
+                    new PairModDeltaDto());
+            },
+            refreshKinds);
+    }
+
+    private static bool ShouldRefreshTrackedModState(PairChangeType type)
+        => type == PairChangeType.Glamourer;
+
+    private void RequestImmediateTrackedModCacheUpdate(string reason, ObjectKind objectKind)
+    {
+        RequestImmediateStateUpdate(
+            reason,
+            _ =>
+            {
+                if (_localPairModStateCache.TryCaptureObjectSnapshot(objectKind, out var cachedSnapshot))
+                {
+                    if (HasTrackedModObjectStateChanged(objectKind, cachedSnapshot))
+                    {
+                        RequestImmediateStateReseed([objectKind], $"{reason} immediate reseed");
+                    }
+
+                    return Task.FromResult<PairOutboundLiveDelta?>(null);
+                }
+
+                RequestImmediateStateReseed([objectKind], $"{reason} immediate reseed");
+                return Task.FromResult<PairOutboundLiveDelta?>(null);
+            },
+            [objectKind]);
+    }
+
+    private bool HasTrackedModObjectStateChanged(
+        ObjectKind objectKind,
+        LocalPairModStateCache.ObjectSnapshot snapshot)
+    {
+        _playerData.FileReplacements.TryGetValue(objectKind, out var currentReplacements);
+        return !AreFileReplacementSetsEqual(currentReplacements, snapshot.LocalReplacements);
+    }
+
+    private void TryCommitPublishedGeneration(long buildTargetGeneration)
+    {
+        var latestRequestedGeneration = Volatile.Read(ref _latestRequestedGeneration);
+        if (buildTargetGeneration != latestRequestedGeneration)
+        {
+            Logger.LogDebug(
+                "Skipping stale immediate publish generation commit (buildGeneration={buildGeneration}, latestGeneration={latestGeneration})",
+                buildTargetGeneration,
+                latestRequestedGeneration);
+            return;
+        }
+        CommitPublishedGeneration(buildTargetGeneration);
+    }
+
+    private void CommitPublishedGeneration(long generation)
+    {
+        Interlocked.Exchange(ref _lastPublishedGeneration, generation);
+    }
+
+    private static PairOutboundLiveDelta CreateVisualLiveDelta(ObjectKind objectKind, PairChangeType type, string data)
+    {
+        return new PairOutboundLiveDelta(
+            new PairVisualDeltaDto(new List<PairVisualDeltaEntryDto>
+            {
+                new(objectKind, type, data),
+            }),
+            new PairModDeltaDto());
+    }
+
+    private bool ApplyCurrentFileReplacementState(
+        ObjectKind objectKind,
+        HashSet<FileReplacement> nextReplacements,
+        out List<ApiFileReplacementData> apiReplacements)
+    {
+        _playerData.FileReplacements.TryGetValue(objectKind, out var currentReplacements);
+        if (AreFileReplacementSetsEqual(currentReplacements, nextReplacements))
+        {
+            apiReplacements = [];
+            return false;
+        }
+
+        if (nextReplacements.Count == 0)
+        {
+            _playerData.FileReplacements.Remove(objectKind);
+        }
+        else
+        {
+            _playerData.FileReplacements[objectKind] = nextReplacements;
+        }
+
+        SyncLocalModStateCache(objectKind);
+        apiReplacements = CharacterData.BuildApiFileReplacementList(nextReplacements);
+        return true;
+    }
+
+    private void SyncLocalModStateCache(ObjectKind objectKind)
+    {
+        if (_playerData.FileReplacements.TryGetValue(objectKind, out var replacements))
+        {
+            _localPairModStateCache.ReplaceObjectState(
+                objectKind,
+                replacements,
+                _transientResourceManager.GetActiveTransientResources(objectKind));
+        }
+        else
+        {
+            _localPairModStateCache.ClearObjectState(objectKind);
+        }
+    }
+
+    private static bool AreFileReplacementSetsEqual(HashSet<FileReplacement>? currentReplacements, HashSet<FileReplacement> newReplacements)
+    {
+        if ((currentReplacements?.Count ?? 0) != newReplacements.Count)
+        {
+            return false;
+        }
+
+        if (currentReplacements is null)
+        {
+            return newReplacements.Count == 0;
+        }
+
+        return currentReplacements.SetEquals(newReplacements);
+    }
+
+    private async Task<API.Data.CharacterData> RebuildFullOutboundCharacterDataAsync(
+        IReadOnlyCollection<ObjectKind> objectKinds,
+        CancellationToken cancellationToken)
+    {
+        foreach (var objectKind in objectKinds)
+        {
+            var fragment = await _characterDataFactory.BuildCharacterData(_playerRelatedObjects[objectKind], cancellationToken).ConfigureAwait(false);
+            _playerData.SetFragment(objectKind, fragment);
+            SyncLocalModStateCache(objectKind);
+        }
+
+        return _playerData.ToAPI();
+    }
+
+    private void PublishPairOutboundLiveDelta(PairVisualDeltaDto visualDelta, PairModDeltaDto modDelta, long generation)
+    {
+        if (visualDelta.Entries.Count == 0 && modDelta.FileReplacements.Count == 0)
+        {
+            return;
+        }
+
+        Mediator.Publish(new PairOutboundLiveStateDeltaMessage(visualDelta, modDelta, generation));
+    }
+
+    private void PublishPairOutboundStateReseed(
+        API.Data.CharacterData currentData,
+        IReadOnlyCollection<ObjectKind> changedObjectKinds,
+        long generation,
+        PairOutboundRefreshOrigin origin)
+    {
+        if (changedObjectKinds.Count == 0)
+        {
+            return;
+        }
+
+        Mediator.Publish(new PairOutboundLiveStateReseedMessage(currentData, changedObjectKinds, generation, origin));
+    }
+
+    private bool TryGetTrackedObjectKind(nint address, out ObjectKind objectKind)
+    {
+        foreach (var (kind, handler) in _playerRelatedObjects)
+        {
+            if (handler.Address == address)
+            {
+                objectKind = kind;
+                return true;
+            }
+        }
+
+        objectKind = ObjectKind.Player;
+        return false;
     }
 }

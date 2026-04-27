@@ -22,9 +22,10 @@ public partial class FileReplacement
 
     public FileReplacementData ToFileReplacementDto()
     {
+        var gamePaths = GamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase).ToArray();
         return new FileReplacementData
         {
-            GamePaths = [.. GamePaths],
+            GamePaths = gamePaths,
             Hash = Hash,
             FileSwapPath = IsFileSwap ? ResolvedPath : string.Empty,
         };

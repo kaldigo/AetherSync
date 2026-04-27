@@ -4,7 +4,6 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
@@ -17,7 +16,7 @@ using System.Text;
 
 namespace LightlessSync.Services;
 
-public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
+internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
 {
     private readonly ApiController _apiController;
     private readonly CharaDataConfigService _configService;
@@ -40,10 +39,9 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
     private CancellationTokenSource _getSharedDataCts = new();
     private CancellationTokenSource _uploadCts = new();
 
-    public CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
+    internal CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
         CharaDataFileHandler charaDataFileHandler,
         LightlessMediator lightlessMediator, IpcManager ipcManager, DalamudUtilService dalamudUtilService,
-        FileDownloadManagerFactory fileDownloadManagerFactory,
         CharaDataConfigService charaDataConfigService, CharaDataNearbyManager charaDataNearbyManager,
         CharaDataCharacterHandler charaDataCharacterHandler, PairUiService pairUiService) : base(logger, lightlessMediator)
     {
@@ -602,14 +600,15 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
         _metaInfoCache[charaData.FullId] = charaData;
     }
 
-    private readonly SemaphoreSlim _distributionSemaphore = new(1, 1);
+    private readonly Lock _distributionLock = new();
 
     private void DistributeMetaInfo()
     {
-        _distributionSemaphore.Wait();
-        _nearbyManager.UpdateSharedData(_metaInfoCache.ToDictionary());
-        _characterHandler.UpdateHandledData(_metaInfoCache.ToDictionary());
-        _distributionSemaphore.Release();
+        lock (_distributionLock)
+        {
+            _nearbyManager.UpdateSharedData(_metaInfoCache.ToDictionary());
+            _characterHandler.UpdateHandledData(_metaInfoCache.ToDictionary());
+        }
     }
 
     public bool TryGetMetaInfo(string key, out CharaDataMetaInfoExtendedDto? metaInfo)

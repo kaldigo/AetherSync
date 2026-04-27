@@ -6,24 +6,31 @@ struct BoneWeightData
 
 cbuffer AttributeProtectionConstants : register(b0)
 {
-    uint PairCount;
     uint VertexCount;
+    uint BucketMask;
     uint UvChannelCount;
     uint Flags;
     float UvThresholdSq;
     float BoneThreshold;
     float NormalThresholdCos;
+    float PositionScale;
     uint UvScalarMask;
+    uint Padding0;
+    uint Padding1;
+    uint Padding2;
 };
 
-StructuredBuffer<uint2> AttributePairs : register(t0);
-StructuredBuffer<float4> Uv01 : register(t1);
-StructuredBuffer<float4> Uv23 : register(t2);
-StructuredBuffer<BoneWeightData> BoneWeights : register(t3);
-StructuredBuffer<float4> Normals : register(t4);
+StructuredBuffer<float3> Positions : register(t0);
+StructuredBuffer<uint> BucketHeads : register(t1);
+StructuredBuffer<uint> BucketNext : register(t2);
+StructuredBuffer<float4> Uv01 : register(t3);
+StructuredBuffer<float4> Uv23 : register(t4);
+StructuredBuffer<BoneWeightData> BoneWeights : register(t5);
+StructuredBuffer<float4> Normals : register(t6);
 RWStructuredBuffer<uint> OutputMask : register(u0);
 
 static const uint InvalidBoneIndex = 0xFFFFFFFFu;
+static const uint InvalidVertexIndex = 0xFFFFFFFFu;
 static const uint AttributeProtectionUv = 1u;
 static const uint AttributeProtectionBones = 2u;
 static const uint AttributeProtectionNormals = 4u;
@@ -145,49 +152,67 @@ bool AreNormalsSimilar(uint firstVertex, uint currentVertex)
     return dot(normalA, normalB) >= NormalThresholdCos;
 }
 
-bool TryGetPair(uint pairIndex, out uint2 pair)
+int3 QuantizePosition(float3 position)
 {
-    if (pairIndex >= PairCount)
-    {
-        pair = uint2(0u, 0u);
-        return false;
-    }
+    return int3(round(position * PositionScale));
+}
 
-    pair = AttributePairs[pairIndex];
-    if (pair.x >= VertexCount || pair.y >= VertexCount)
-    {
-        return false;
-    }
+uint HashPositionKey(int3 key)
+{
+    uint x = asuint(key.x * 73856093);
+    uint y = asuint(key.y * 19349663);
+    uint z = asuint(key.z * 83492791);
+    return (x ^ y ^ z) & BucketMask;
+}
 
-    return true;
+bool ArePositionKeysEqual(int3 left, int3 right)
+{
+    return left.x == right.x
+        && left.y == right.y
+        && left.z == right.z;
 }
 
 [numthreads(64, 1, 1)]
 void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    uint2 pair;
-    if (!TryGetPair(dispatchThreadId.x, pair))
+    uint vertexIndex = dispatchThreadId.x;
+    if (vertexIndex >= VertexCount)
     {
         return;
     }
 
-    bool protect = false;
-    if ((Flags & AttributeProtectionUv) != 0u)
+    int3 positionKey = QuantizePosition(Positions[vertexIndex]);
+    uint otherIndex = BucketHeads[HashPositionKey(positionKey)];
+    [loop]
+    while (otherIndex != InvalidVertexIndex && otherIndex < VertexCount)
     {
-        protect = !AreUvsSimilar(pair.x, pair.y);
-    }
-    if (!protect && (Flags & AttributeProtectionNormals) != 0u)
-    {
-        protect = !AreNormalsSimilar(pair.x, pair.y);
-    }
-    if (!protect && (Flags & AttributeProtectionBones) != 0u)
-    {
-        protect = !AreBoneWeightsSimilar(pair.x, pair.y);
-    }
+        if (otherIndex > vertexIndex)
+        {
+            int3 otherKey = QuantizePosition(Positions[otherIndex]);
+            if (ArePositionKeysEqual(positionKey, otherKey))
+            {
+                bool protect = false;
+                if ((Flags & AttributeProtectionUv) != 0u)
+                {
+                    protect = !AreUvsSimilar(vertexIndex, otherIndex);
+                }
+                if (!protect && (Flags & AttributeProtectionNormals) != 0u)
+                {
+                    protect = !AreNormalsSimilar(vertexIndex, otherIndex);
+                }
+                if (!protect && (Flags & AttributeProtectionBones) != 0u)
+                {
+                    protect = !AreBoneWeightsSimilar(vertexIndex, otherIndex);
+                }
 
-    if (protect)
-    {
-        OutputMask[pair.x] = 1u;
-        OutputMask[pair.y] = 1u;
+                if (protect)
+                {
+                    OutputMask[vertexIndex] = 1u;
+                    OutputMask[otherIndex] = 1u;
+                }
+            }
+        }
+
+        otherIndex = BucketNext[otherIndex];
     }
 }

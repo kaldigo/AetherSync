@@ -4,14 +4,9 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.Mediator;
-using LightlessSync.UI.Services;
-using LightlessSync.UI.Style;
-using LightlessSync.WebAPI;
-using LightlessSync.WebAPI.Files;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.WebAPI.Files.Models;
-using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Numerics;
@@ -22,23 +17,79 @@ namespace LightlessSync.UI.Settings.Tabs;
 public sealed class TransfersSettingsTab
 {
     private readonly SettingsContext _ctx;
+    private string? _scrollTarget = null;
 
-    private Task<List<string>?>? _downloadServersTask = null;
-    private Task<List<string>?>? _speedTestTask = null;
-    private CancellationTokenSource? _speedTestCts;
+    private static readonly string[] SectionOrder =
+    [
+        "Transfer Settings",
+        "Transfer UI",
+        "Speed Test",
+        "Current Transfers",
+        "Blocked Transfers",
+    ];
 
-    private TransferSettingsSubTab _selectedTransferTab = TransferSettingsSubTab.Transfers;
-    private readonly UiSharedService.TabOption<TransferSettingsSubTab>[] _transferTabOptions = new UiSharedService.TabOption<TransferSettingsSubTab>[2];
+    private static readonly DownloadSpeeds[] DownloadSpeedOptions =
+    [
+        DownloadSpeeds.Bps,
+        DownloadSpeeds.KBps,
+        DownloadSpeeds.MBps,
+    ];
 
-    private enum TransferSettingsSubTab
+    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
     {
-        Transfers,
-        BlockedTransfers,
-    }
+        TopSpacing = 0f,
+        BottomSpacing = 0f,
+        PaddingX = 14f,
+        PaddingY = 12f,
+    };
+
+    private Task<List<string>?>? _downloadServersTask;
+    private Task<List<string>?>? _speedTestTask;
+    private CancellationTokenSource? _speedTestCts;
 
     public TransfersSettingsTab(SettingsContext ctx)
     {
         _ctx = ctx;
+    }
+
+    internal static string GetSearchSectionKeywords(string sectionKey)
+        => sectionKey switch
+        {
+            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer",
+            "Transfer UI" => "download upload transfer window progress ui",
+            "Speed Test" => "speed test server download upload",
+            "Current Transfers" => "current active uploads downloads transfers queue",
+            "Blocked Transfers" => "blocked forbidden transfers hashes",
+            _ => string.Empty,
+        };
+
+    internal static SettingsSearchTarget[] GetSearchTargets(string sectionKey)
+        => sectionKey switch
+        {
+            "Transfer Settings" =>
+            [
+                SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
+                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow"),
+                SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
+                SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
+                SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
+            ],
+            "Transfer UI" =>
+            [
+                SettingsSearchTarget.Create("Transfer window", "download progress tracker waiting queued downloading decompressing completed"),
+                SettingsSearchTarget.Create("World transfer bars", "transfer bars feet players download uploading text width height"), // feet xdd
+            ],
+            "Speed Test" =>
+            [
+                SettingsSearchTarget.Create("File server speed test", "download server list speed test throughput update"),
+                SettingsSearchTarget.Create("Results", "speed test results server throughput complete"),
+            ],
+            _ => [],
+        };
+
+    public void FocusSection(string label)
+    {
+        _scrollTarget = label;
     }
 
     public void OnOpen()
@@ -55,152 +106,217 @@ public sealed class TransfersSettingsTab
         _speedTestCts = null;
     }
 
-    public void Draw(ref string lastTab)
+    public void Draw(ref string lastTab, string? unifiedSection = null)
     {
         lastTab = "Transfers";
-        _ctx.UiShared.UnderlinedBigText("Transfer Settings", UIColors.Get("LightlessBlue"));
-        ImGuiHelpers.ScaledDummy(5);
 
-        DrawTransferSettings();
-        DrawTransferUiSettings();
-        DrawSpeedTestSection();
+        var section = ResolveSection(unifiedSection);
+        var accent = UIColors.Get("LightlessPurple");
+        _ctx.DrawSearchHighlightHeader(section, section, accent);
+        MarkAnchor(section);
+        ImGui.Dummy(new Vector2(0f, 8f * ImGuiHelpers.GlobalScale));
 
-        ImGui.Separator();
-        _ctx.UiShared.UnderlinedBigText("Current Transfers", UIColors.Get("LightlessBlue"));
-        ImGuiHelpers.ScaledDummy(5);
-
-        DrawTransferSubTabs();
+        switch (section)
+        {
+            case "Transfer Settings":
+                DrawTransferSettingsPage();
+                break;
+            case "Transfer UI":
+                DrawTransferUiPage();
+                break;
+            case "Speed Test":
+                DrawSpeedTestPage();
+                break;
+            case "Current Transfers":
+                DrawCurrentTransfersPage();
+                break;
+            case "Blocked Transfers":
+                DrawBlockedTransfersPage();
+                break;
+        }
     }
 
-    private void DrawTransferSettings()
+    private void MarkAnchor(string label)
     {
+        if (string.Equals(_scrollTarget, label, StringComparison.Ordinal))
+        {
+            ImGui.SetScrollHereY(0f);
+            _scrollTarget = null;
+        }
+    }
+
+    private static string ResolveSection(string? unifiedSection)
+    {
+        return SectionOrder.Contains(unifiedSection ?? string.Empty, StringComparer.Ordinal)
+            ? unifiedSection!
+            : SectionOrder[0];
+    }
+
+    private void DrawTransferSettingsPage()
+    {
+        DrawBandwidthLimitsCard();
+        DrawLightspeedDownloadsCard();
+        DrawParallelTransferLimitsCard();
+        DrawPairLimiterCard();
+        DrawAlternativeUploadMethodCard();
+    }
+
+    private void DrawBandwidthLimitsCard()
+    {
+        const string title = "Bandwidth limits";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
-        int maxParallelDownloads = cfg.ParallelDownloads;
-        int maxParallelUploads = cfg.ParallelUploads;
-        int maxPairApplications = cfg.MaxConcurrentPairApplications;
-        bool limitPairApplications = cfg.EnablePairProcessingLimiter;
-        bool useAlternativeUpload = cfg.UseAlternativeFileUpload;
-        int downloadSpeedLimit = cfg.DownloadSpeedLimitInBytes;
-        int uploadSpeedLimit = cfg.UploadSpeedLimitInBytes;
-        bool enableDirectDownloads = cfg.EnableDirectDownloads;
+        var uploadSpeedLimit = cfg.UploadSpeedLimitInBytes;
+        var uploadSpeedType = cfg.UploadSpeedType;
+        var downloadSpeedLimit = cfg.DownloadSpeedLimitInBytes;
+        var downloadSpeedType = cfg.DownloadSpeedType;
 
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Global Upload Speed Limit");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        if (ImGui.InputInt("###upload_speedlimit", ref uploadSpeedLimit))
-        {
-            _ctx.ConfigService.Current.UploadSpeedLimitInBytes = uploadSpeedLimit;
-            _ctx.ConfigService.Save();
-            _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
-        }
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        _ctx.UiShared.DrawCombo("###upload_speed", [DownloadSpeeds.Bps, DownloadSpeeds.KBps, DownloadSpeeds.MBps],
-            (s) => s switch
+        DrawSpeedLimitRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Global upload speed limit",
+            "##transfer-upload-speed-limit",
+            "##transfer-upload-speed-type",
+            ref uploadSpeedLimit,
+            ref uploadSpeedType,
+            (limit, speedType) =>
             {
-                DownloadSpeeds.Bps => "Byte/s",
-                DownloadSpeeds.KBps => "KB/s",
-                DownloadSpeeds.MBps => "MB/s",
-                _ => throw new NotSupportedException()
-            }, (s) =>
-            {
-                _ctx.ConfigService.Current.UploadSpeedType = s;
+                cfg.UploadSpeedLimitInBytes = limit;
+                cfg.UploadSpeedType = speedType;
                 _ctx.ConfigService.Save();
                 _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
-            }, _ctx.ConfigService.Current.UploadSpeedType);
-        ImGui.SameLine();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("0 = No limit/infinite");
+            });
 
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Global Download Speed Limit");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        if (ImGui.InputInt("###donwload_speedlimit", ref downloadSpeedLimit))
-        {
-            _ctx.ConfigService.Current.DownloadSpeedLimitInBytes = downloadSpeedLimit;
-            _ctx.ConfigService.Save();
-            _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
-        }
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-        _ctx.UiShared.DrawCombo("###download_speed", [DownloadSpeeds.Bps, DownloadSpeeds.KBps, DownloadSpeeds.MBps],
-            (s) => s switch
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawSpeedLimitRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Global download speed limit",
+            "##transfer-download-speed-limit",
+            "##transfer-download-speed-type",
+            ref downloadSpeedLimit,
+            ref downloadSpeedType,
+            (limit, speedType) =>
             {
-                DownloadSpeeds.Bps => "Byte/s",
-                DownloadSpeeds.KBps => "KB/s",
-                DownloadSpeeds.MBps => "MB/s",
-                _ => throw new NotSupportedException()
-            }, (s) =>
-            {
-                _ctx.ConfigService.Current.DownloadSpeedType = s;
+                cfg.DownloadSpeedLimitInBytes = limit;
+                cfg.DownloadSpeedType = speedType;
                 _ctx.ConfigService.Save();
                 _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
-            }, _ctx.ConfigService.Current.DownloadSpeedType);
-        ImGui.SameLine();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("0 = No limit/infinite");
+            });
 
-        if (ImGui.Checkbox("Enable Lightspeed Downloads", ref enableDirectDownloads))
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Set either limit to 0 for no limit.",
+            "These limits control the global upload and download throughput Lightless is allowed to use.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawLightspeedDownloadsCard()
+    {
+        const string title = "Lightspeed downloads";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var enableDirectDownloads = cfg.EnableDirectDownloads;
+
+        if (UiSharedService.ToggleSwitch("##transfer-enable-direct-downloads", ref enableDirectDownloads))
         {
-            _ctx.ConfigService.Current.EnableDirectDownloads = enableDirectDownloads;
+            cfg.EnableDirectDownloads = enableDirectDownloads;
             _ctx.ConfigService.Save();
         }
-        _ctx.UiShared.DrawHelpText("Uses signed CDN links when available. Disable to force the legacy queued download flow.");
 
-        if (ImGui.SliderInt("Maximum Parallel Downloads", ref maxParallelDownloads, 1, 10))
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            UIColors.Get("LightlessGreen"),
+            "Uses signed CDN links when available.",
+            "Disable this to force the legacy queued download flow.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawParallelTransferLimitsCard()
+    {
+        const string title = "Parallel transfer limits";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var maxParallelDownloads = cfg.ParallelDownloads;
+        var maxParallelUploads = cfg.ParallelUploads;
+
+        SetCardContentStart(layout.ContentStartX);
+        if (UiSharedService.SliderInt("Maximum Parallel Downloads##transfer", ref maxParallelDownloads, 1, 10))
         {
-            _ctx.ConfigService.Current.ParallelDownloads = maxParallelDownloads;
+            cfg.ParallelDownloads = maxParallelDownloads;
             _ctx.ConfigService.Save();
             _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
         }
 
-        _ctx.UiShared.DrawHelpText("Controls how many download slots can be active at once.");
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Controls how many download slots can be active at once.");
 
-        if (ImGui.SliderInt("Maximum Parallel Uploads", ref maxParallelUploads, 1, 8))
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        if (UiSharedService.SliderInt("Maximum Parallel Uploads##transfer", ref maxParallelUploads, 1, 8))
         {
-            _ctx.ConfigService.Current.ParallelUploads = maxParallelUploads;
+            cfg.ParallelUploads = maxParallelUploads;
             _ctx.ConfigService.Save();
         }
 
-        _ctx.UiShared.DrawHelpText("Controls how many uploads can run at once.");
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Controls how many uploads can run at once.");
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        EndSettingsCard(title, accent, layout);
+    }
 
-        if (ImGui.Checkbox("Enable Pair Download Limiter", ref limitPairApplications))
+    private void DrawPairLimiterCard()
+    {
+        const string title = "Pair download limiter";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var enabled = cfg.EnablePairProcessingLimiter;
+        var maxConcurrentPairApplications = cfg.MaxConcurrentPairApplications;
+
+        if (UiSharedService.ToggleSwitch("##transfer-enable-pair-limiter", ref enabled))
         {
-            _ctx.ConfigService.Current.EnablePairProcessingLimiter = limitPairApplications;
+            cfg.EnablePairProcessingLimiter = enabled;
             _ctx.ConfigService.Save();
             _ctx.Mediator.Publish(new PairProcessingLimitChangedMessage());
         }
 
-        _ctx.UiShared.DrawHelpText(
-            "When enabled we stagger pair downloads to avoid large network and game lag caused by attempting to download everyone at once.");
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Staggers pair downloads to avoid large network and game lag caused by attempting to download everyone at once.");
 
-        var limiterDisabledScope = !limitPairApplications;
-        if (limiterDisabledScope)
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        using (ImRaii.Disabled(!enabled))
         {
-            ImGui.BeginDisabled();
+            SetCardContentStart(layout.ContentStartX);
+            if (UiSharedService.SliderInt("Maximum Concurrent Pair Downloads##transfer", ref maxConcurrentPairApplications, 1, 6))
+            {
+                cfg.MaxConcurrentPairApplications = maxConcurrentPairApplications;
+                _ctx.ConfigService.Save();
+                _ctx.Mediator.Publish(new PairProcessingLimitChangedMessage());
+            }
         }
 
-        if (ImGui.SliderInt("Maximum Concurrent Pair Downloads", ref maxPairApplications, 1, 6))
-        {
-            _ctx.ConfigService.Current.MaxConcurrentPairApplications = maxPairApplications;
-            _ctx.ConfigService.Save();
-            _ctx.Mediator.Publish(new PairProcessingLimitChangedMessage());
-        }
-
-        _ctx.UiShared.DrawHelpText("How many pair downloads/applications can run simultaneously when the limit is on.");
-
-        if (limiterDisabledScope)
-        {
-            ImGui.EndDisabled();
-        }
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Controls how many pair downloads and applications can run simultaneously when the limiter is enabled.");
 
         var limiterSnapshot = _ctx.PairProcessingLimiter.GetSnapshot();
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
         if (limiterSnapshot.IsEnabled)
         {
             var queueColor = limiterSnapshot.Waiting > 0 ? ImGuiColors.DalamudYellow : ImGuiColors.DalamudGrey;
@@ -215,399 +331,654 @@ public sealed class TransfersSettingsTab
             ImGui.TextColored(ImGuiColors.DalamudGrey, "Pair apply limiter is disabled.");
         }
 
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-
-        if (ImGui.Checkbox("Use Alternative Upload Method", ref useAlternativeUpload))
-        {
-            _ctx.ConfigService.Current.UseAlternativeFileUpload = useAlternativeUpload;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "This will attempt to upload files in one go instead of a stream. Typically not necessary to enable. Use if you have upload issues.");
+        EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawTransferUiSettings()
+    private void DrawAlternativeUploadMethodCard()
     {
-        ImGui.Separator();
-        _ctx.UiShared.UnderlinedBigText("Transfer UI", UIColors.Get("LightlessBlue"));
-        ImGuiHelpers.ScaledDummy(5);
+        const string title = "Alternative upload method";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var useAlternativeUpload = cfg.UseAlternativeFileUpload;
 
-        _ctx.UiShared.DrawHelpText(
-            "Download progress notification settings have been moved to the 'Enhanced Notifications' tab for better organization.");
-        ImGuiHelpers.ScaledDummy(5);
-
-        bool showTransferWindow = _ctx.ConfigService.Current.ShowTransferWindow;
-        if (ImGui.Checkbox("Show separate transfer window", ref showTransferWindow))
+        if (UiSharedService.ToggleSwitch("##transfer-use-alternative-upload", ref useAlternativeUpload))
         {
-            _ctx.ConfigService.Current.ShowTransferWindow = showTransferWindow;
+            cfg.UseAlternativeFileUpload = useAlternativeUpload;
             _ctx.ConfigService.Save();
         }
 
-        _ctx.UiShared.DrawHelpText(
-            $"The download window will show the current progress of outstanding downloads.{Environment.NewLine}{Environment.NewLine}" +
-            $"What do W/Q/P/D/C stand for?{Environment.NewLine}W = Waiting for Slot (see Maximum Parallel Downloads){Environment.NewLine}" +
-            $"Q = Queued on Server, waiting for queue ready signal{Environment.NewLine}" +
-            $"P = Processing download (aka downloading){Environment.NewLine}" +
-            $"D = Decompressing download{Environment.NewLine}" +
-            $"C = Completed download");
-        if (!_ctx.ConfigService.Current.ShowTransferWindow) ImGui.BeginDisabled();
-        ImGui.Indent();
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            UIColors.Get("LightlessYellow"),
+            "Attempts to upload files in one go instead of as a stream.",
+            "Typically not necessary. Use it only if you have upload issues.");
 
-        bool editTransferWindowPosition = _ctx.UiShared.EditTrackerPosition;
-        if (ImGui.Checkbox("Edit Transfer Window position", ref editTransferWindowPosition))
-        {
-            _ctx.UiShared.EditTrackerPosition = editTransferWindowPosition;
-        }
-        bool showPlayerLinesTransferWindow = _ctx.ConfigService.Current.ShowPlayerLinesTransferWindow;
-
-        if (ImGui.Checkbox("Toggle the player lines in the Transfer Window", ref showPlayerLinesTransferWindow))
-        {
-            _ctx.ConfigService.Current.ShowPlayerLinesTransferWindow = showPlayerLinesTransferWindow;
-            _ctx.ConfigService.Save();
-        }
-
-        if (!showPlayerLinesTransferWindow)
-        {
-            _ctx.ConfigService.Current.ShowPlayerSpeedBarsTransferWindow = false;
-            ImGui.BeginDisabled();
-        }
-
-        bool showPlayerSpeedBarsTransferWindow = _ctx.ConfigService.Current.ShowPlayerSpeedBarsTransferWindow;
-        if (ImGui.Checkbox("Toggle the download bars in player lines in the Transfer Window", ref showPlayerSpeedBarsTransferWindow))
-        {
-            _ctx.ConfigService.Current.ShowPlayerSpeedBarsTransferWindow = showPlayerSpeedBarsTransferWindow;
-            _ctx.ConfigService.Save();
-        }
-
-        if (!showPlayerLinesTransferWindow)
-        {
-            ImGui.EndDisabled();
-        }
-
-        ImGui.Unindent();
-        if (!_ctx.ConfigService.Current.ShowTransferWindow) ImGui.EndDisabled();
-
-        bool showTransferBars = _ctx.ConfigService.Current.ShowTransferBars;
-        if (ImGui.Checkbox("Show transfer bars rendered below players", ref showTransferBars))
-        {
-            _ctx.ConfigService.Current.ShowTransferBars = showTransferBars;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "This will render a progress bar during the download at the feet of the player you are downloading from.");
-
-        if (!showTransferBars) ImGui.BeginDisabled();
-        ImGui.Indent();
-        bool transferBarShowText = _ctx.ConfigService.Current.TransferBarsShowText;
-        if (ImGui.Checkbox("Show Download Text", ref transferBarShowText))
-        {
-            _ctx.ConfigService.Current.TransferBarsShowText = transferBarShowText;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText("Shows download text (amount of MiB downloaded) in the transfer bars");
-        int transferBarWidth = _ctx.ConfigService.Current.TransferBarsWidth;
-        if (ImGui.SliderInt("Transfer Bar Width", ref transferBarWidth, 10, 500))
-        {
-            _ctx.ConfigService.Current.TransferBarsWidth = transferBarWidth;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "Width of the displayed transfer bars (will never be less wide than the displayed text)");
-        int transferBarHeight = _ctx.ConfigService.Current.TransferBarsHeight;
-        if (ImGui.SliderInt("Transfer Bar Height", ref transferBarHeight, 2, 50))
-        {
-            _ctx.ConfigService.Current.TransferBarsHeight = transferBarHeight;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "Height of the displayed transfer bars (will never be less tall than the displayed text)");
-        bool showUploading = _ctx.ConfigService.Current.ShowUploading;
-        if (ImGui.Checkbox("Show 'Uploading' text below players that are currently uploading", ref showUploading))
-        {
-            _ctx.ConfigService.Current.ShowUploading = showUploading;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "This will render an 'Uploading' text at the feet of the player that is in progress of uploading data.");
-
-        ImGui.Unindent();
-        if (!showUploading) ImGui.BeginDisabled();
-        ImGui.Indent();
-        bool showUploadingBigText = _ctx.ConfigService.Current.ShowUploadingBigText;
-        if (ImGui.Checkbox("Large font for 'Uploading' text", ref showUploadingBigText))
-        {
-            _ctx.ConfigService.Current.ShowUploadingBigText = showUploadingBigText;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText("This will render an 'Uploading' text in a larger font.");
-
-        ImGui.Unindent();
-
-        if (!showUploading) ImGui.EndDisabled();
-        if (!showTransferBars) ImGui.EndDisabled();
+        EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawSpeedTestSection()
+    private void DrawTransferUiPage()
     {
-        if (_ctx.ApiController.IsConnected)
+        DrawTransferWindowCard();
+        DrawTransferBarsCard();
+    }
+
+    private void DrawTransferWindowCard()
+    {
+        const string title = "Transfer window";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var showTransferWindow = cfg.ShowTransferWindow;
+        var editTransferWindowPosition = _ctx.UiShared.EditTrackerPosition;
+        var showPlayerLinesTransferWindow = cfg.ShowPlayerLinesTransferWindow;
+        var showPlayerSpeedBarsTransferWindow = cfg.ShowPlayerSpeedBarsTransferWindow;
+
+        if (UiSharedService.ToggleSwitch("##transfer-show-window", ref showTransferWindow))
         {
-            ImGuiHelpers.ScaledDummy(5);
-            ImGui.Separator();
-            ImGuiHelpers.ScaledDummy(10);
-            using var tree = ImRaii.TreeNode("Speed Test to Servers");
-            if (tree)
+            cfg.ShowTransferWindow = showTransferWindow;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Shows a separate transfer window with the current progress of outstanding downloads.",
+            "W = waiting for slot, Q = queued on server, P = downloading, D = decompressing, C = completed.");
+
+        using (ImRaii.Disabled(!showTransferWindow))
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##transfer-edit-window-position",
+                "Edit transfer window position",
+                ref editTransferWindowPosition,
+                value => _ctx.UiShared.EditTrackerPosition = value);
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##transfer-show-player-lines",
+                "Show player lines in the transfer window",
+                ref showPlayerLinesTransferWindow,
+                value =>
+                {
+                    cfg.ShowPlayerLinesTransferWindow = value;
+                    if (!value)
+                    {
+                        cfg.ShowPlayerSpeedBarsTransferWindow = false;
+                        showPlayerSpeedBarsTransferWindow = false;
+                    }
+                    _ctx.ConfigService.Save();
+                });
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            using (ImRaii.Disabled(!showPlayerLinesTransferWindow))
             {
-                if ((_downloadServersTask == null || ((_downloadServersTask?.IsCompleted ?? false) &&
-                                                     (!_downloadServersTask?.IsCompletedSuccessfully ?? false))) && _ctx.UiShared.IconTextButton(FontAwesomeIcon.GroupArrowsRotate, "Update Download Server List"))
-                {
-                    _downloadServersTask = GetDownloadServerList();
-                }
-
-                if (_downloadServersTask != null && _downloadServersTask.IsCompleted &&
-                    !_downloadServersTask.IsCompletedSuccessfully)
-                {
-                    UiSharedService.ColorTextWrapped(
-                        "Failed to get download servers from service, see /xllog for more information",
-                        ImGuiColors.DalamudRed);
-                }
-
-                if (_downloadServersTask != null && _downloadServersTask.IsCompleted &&
-                    _downloadServersTask.IsCompletedSuccessfully)
-                {
-                    if (_speedTestTask == null || _speedTestTask.IsCompleted)
+                DrawNestedToggleRow(
+                    layout.ContentStartX,
+                    "##transfer-show-player-speed-bars",
+                    "Show download bars in player lines",
+                    ref showPlayerSpeedBarsTransferWindow,
+                    value =>
                     {
-                        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speedtest"))
-                        {
-                            _speedTestTask = RunSpeedTest(_downloadServersTask.Result!,
-                                _speedTestCts?.Token ?? CancellationToken.None);
-                        }
-                    }
-                    else if (!_speedTestTask.IsCompleted)
-                    {
-                        UiSharedService.ColorTextWrapped("Running Speedtest to File Servers...",
-                            UIColors.Get("LightlessYellow"));
-                        UiSharedService.ColorTextWrapped(
-                            "Please be patient, depending on usage and load this can take a while.",
-                            UIColors.Get("LightlessYellow"));
-                        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel speedtest"))
-                        {
-                            _speedTestCts?.Cancel();
-                            _speedTestCts?.Dispose();
-                            _speedTestCts = new();
-                        }
-                    }
+                        cfg.ShowPlayerSpeedBarsTransferWindow = value;
+                        _ctx.ConfigService.Save();
+                    });
+            }
+        }
 
-                    if (_speedTestTask != null && _speedTestTask.IsCompleted)
-                    {
-                        if (_speedTestTask.Result != null && _speedTestTask.Result.Count != 0)
-                        {
-                            foreach (var result in _speedTestTask.Result)
-                            {
-                                UiSharedService.TextWrapped(result);
-                            }
-                        }
-                        else
-                        {
-                            UiSharedService.ColorTextWrapped("Speedtest completed with no results",
-                                UIColors.Get("LightlessYellow"));
-                        }
-                    }
-                }
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawTransferBarsCard()
+    {
+        const string title = "World transfer bars";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var cfg = _ctx.ConfigService.Current;
+        var showTransferBars = cfg.ShowTransferBars;
+        var transferBarShowText = cfg.TransferBarsShowText;
+        var transferBarWidth = cfg.TransferBarsWidth;
+        var transferBarHeight = cfg.TransferBarsHeight;
+        var showUploading = cfg.ShowUploading;
+        var showUploadingBigText = cfg.ShowUploadingBigText;
+
+        if (UiSharedService.ToggleSwitch("##transfer-show-world-bars", ref showTransferBars))
+        {
+            cfg.ShowTransferBars = showTransferBars;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Renders transfer progress bars at the feet of players while their data is downloading.",
+            "You can also show uploading state below players that are currently sending data.");
+
+        using (ImRaii.Disabled(!showTransferBars))
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##transfer-bar-show-text",
+                "Show download text",
+                ref transferBarShowText,
+                value =>
+                {
+                    cfg.TransferBarsShowText = value;
+                    _ctx.ConfigService.Save();
+                });
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            if (UiSharedService.SliderInt("Transfer Bar Width##transfer", ref transferBarWidth, 10, 500))
+            {
+                cfg.TransferBarsWidth = transferBarWidth;
+                _ctx.ConfigService.Save();
             }
 
-            ImGuiHelpers.ScaledDummy(10);
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            if (UiSharedService.SliderInt("Transfer Bar Height##transfer", ref transferBarHeight, 2, 50))
+            {
+                cfg.TransferBarsHeight = transferBarHeight;
+                _ctx.ConfigService.Save();
+            }
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##transfer-show-uploading",
+                "Show 'Uploading' text below players that are currently uploading",
+                ref showUploading,
+                value =>
+                {
+                    cfg.ShowUploading = value;
+                    _ctx.ConfigService.Save();
+                });
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            using (ImRaii.Disabled(!showUploading))
+            {
+                DrawNestedToggleRow(
+                    layout.ContentStartX,
+                    "##transfer-show-uploading-big-text",
+                    "Large font for 'Uploading' text",
+                    ref showUploadingBigText,
+                    value =>
+                    {
+                        cfg.ShowUploadingBigText = value;
+                        _ctx.ConfigService.Save();
+                    });
+            }
         }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Width controls how wide the transfer bars can render.",
+            "Height controls the bar thickness. The text option shows downloaded MiB in the bar itself.");
+
+        EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawTransferSubTabs()
+    private void DrawSpeedTestPage()
     {
-        _transferTabOptions[0] = new UiSharedService.TabOption<TransferSettingsSubTab>(
-            "Transfers",
-            TransferSettingsSubTab.Transfers,
-            _ctx.ApiController.ServerState is ServerState.Connected);
-        _transferTabOptions[1] = new UiSharedService.TabOption<TransferSettingsSubTab>(
-            "Blocked Transfers",
-            TransferSettingsSubTab.BlockedTransfers);
-
-        UiSharedService.Tab("TransferSettingsTabs", _transferTabOptions, ref _selectedTransferTab);
-        ImGuiHelpers.ScaledDummy(5);
-
-        switch (_selectedTransferTab)
+        if (!_ctx.ApiController.IsConnected)
         {
-            case TransferSettingsSubTab.Transfers when _ctx.ApiController.ServerState is ServerState.Connected:
-                DrawUploadsTable();
-                ImGui.Separator();
-                DrawDownloadsTable();
-                break;
-            case TransferSettingsSubTab.BlockedTransfers:
-                DrawBlockedTransfers();
-                break;
+            DrawConnectionRequiredCard(
+                "Speed test",
+                "Connect to a Lightless service to fetch the download server list and run file server speed tests.");
+            return;
+        }
+
+        const string title = "File server speed test";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Fetches the current download server list from the service and measures download throughput against those file servers.",
+            "Speed tests can take a while depending on load and network conditions.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        if ((_downloadServersTask == null || (_downloadServersTask.IsCompleted && !_downloadServersTask.IsCompletedSuccessfully))
+            && _ctx.UiShared.IconTextButton(FontAwesomeIcon.GroupArrowsRotate, "Update Download Server List"))
+        {
+            _downloadServersTask = GetDownloadServerList();
+        }
+
+        if (_downloadServersTask != null && _downloadServersTask.IsCompleted && !_downloadServersTask.IsCompletedSuccessfully)
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            ImGui.TextColored(ImGuiColors.DalamudRed, "Failed to get download servers from the service. See /xllog for details.");
+        }
+
+        if (_downloadServersTask != null && _downloadServersTask.IsCompletedSuccessfully)
+        {
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            var serverCount = _downloadServersTask.Result?.Count ?? 0;
+            ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Loaded {serverCount} file server(s).");
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            if (_speedTestTask == null || _speedTestTask.IsCompleted)
+            {
+                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test"))
+                {
+                    _speedTestTask = RunSpeedTest(_downloadServersTask.Result ?? [], _speedTestCts?.Token ?? CancellationToken.None);
+                }
+            }
+            else
+            {
+                ImGui.TextColored(UIColors.Get("LightlessYellow"), "Running speed test to file servers...");
+                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel Speed Test"))
+                {
+                    _speedTestCts?.Cancel();
+                    _speedTestCts?.Dispose();
+                    _speedTestCts = new();
+                }
+            }
+        }
+
+        EndSettingsCard(title, accent, layout);
+
+        if (_speedTestTask != null && _speedTestTask.IsCompleted)
+        {
+            DrawSpeedTestResultsCard(_speedTestTask.Result);
         }
     }
 
-    private void DrawUploadsTable()
+    private void DrawSpeedTestResultsCard(List<string>? results)
+    {
+        const string title = "Results";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+
+        if (results != null && results.Count > 0)
+        {
+            foreach (var result in results)
+            {
+                SetCardContentStart(layout.ContentStartX);
+                UiSharedService.TextWrapped(result);
+            }
+        }
+        else
+        {
+            SetCardContentStart(layout.ContentStartX);
+            ImGui.TextColored(UIColors.Get("LightlessYellow"), "Speed test completed with no results.");
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawCurrentTransfersPage()
     {
         PruneInvalidDownloads();
+
         var uploadsSnapshot = _ctx.FileTransferManager.GetCurrentUploadsSnapshot();
-        var activeUploads = uploadsSnapshot.Count(c => !c.IsTransferred);
+        var hasDownloads = _ctx.CurrentDownloads.Any(kvp => kvp.Value.Statuses.Count > 0);
+        if (uploadsSnapshot.Count == 0 && !hasDownloads)
+        {
+            DrawConnectionRequiredCard(
+                "Transfer queues",
+                "There are no active uploads or downloads right now.");
+            return;
+        }
+
+        DrawUploadsCard(uploadsSnapshot);
+        DrawDownloadsCard();
+    }
+
+    private void DrawUploadsCard(IReadOnlyList<FileTransfer> uploadsSnapshot)
+    {
+        const string title = "Uploads";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var activeUploads = uploadsSnapshot.Count(static transfer => !transfer.IsTransferred);
         var uploadSlotLimit = Math.Clamp(_ctx.ConfigService.Current.ParallelUploads, 1, 8);
-        ImGui.TextUnformatted($"Uploads (slots {activeUploads}/{uploadSlotLimit})");
-        if (ImGui.BeginTable("UploadsTable", 3))
+
+        SetCardContentStart(layout.ContentStartX);
+        ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Slots {activeUploads}/{uploadSlotLimit} active");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (uploadsSnapshot.Count == 0)
         {
-            ImGui.TableSetupColumn("File");
-            ImGui.TableSetupColumn("Uploaded");
-            ImGui.TableSetupColumn("Size");
-            ImGui.TableHeadersRow();
-            foreach (var transfer in uploadsSnapshot)
-            {
-                var color = UiSharedService.UploadColor((transfer.Transferred, transfer.Total));
-                using var col = ImRaii.PushColor(ImGuiCol.Text, color);
-                ImGui.TableNextColumn();
-                if (transfer is UploadFileTransfer uploadTransfer)
-                {
-                    ImGui.TextUnformatted(uploadTransfer.LocalFile);
-                }
-                else
-                {
-                    ImGui.TextUnformatted(transfer.Hash);
-                }
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Transferred));
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Total));
-            }
-
-            ImGui.EndTable();
+            SetCardContentStart(layout.ContentStartX);
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "No active uploads.");
         }
-    }
-
-    private void DrawDownloadsTable()
-    {
-        ImGui.TextUnformatted("Downloads");
-        if (ImGui.BeginTable("DownloadsTable", 4))
+        else
         {
-            ImGui.TableSetupColumn("User");
-            ImGui.TableSetupColumn("Server");
-            ImGui.TableSetupColumn("Files");
-            ImGui.TableSetupColumn("Download");
-            ImGui.TableHeadersRow();
-
-            foreach (var transfer in _ctx.CurrentDownloads.ToArray())
+            DrawTransferTable(3, "UploadsTable", () =>
             {
-                var userName = transfer.Key.Name;
-                foreach (var entry in transfer.Value)
+                ImGui.TableSetupColumn("File", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Uploaded", ImGuiTableColumnFlags.WidthFixed, 120f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, 120f * ImGuiHelpers.GlobalScale);
+                ImGui.TableHeadersRow();
+
+                foreach (var transfer in uploadsSnapshot)
                 {
-                    var color = UiSharedService.UploadColor((entry.Value.TransferredBytes,
-                        entry.Value.TotalBytes));
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(userName);
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(entry.Key);
-                    var col = ImRaii.PushColor(ImGuiCol.Text, color);
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(entry.Value.TransferredFiles + "/" + entry.Value.TotalFiles);
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(
-                        UiSharedService.ByteToString(entry.Value.TransferredBytes) + "/" +
-                        UiSharedService.ByteToString(entry.Value.TotalBytes));
-                    ImGui.TableNextColumn();
-                    col.Dispose();
+                    var color = UiSharedService.UploadColor((transfer.Transferred, transfer.Total));
+                    using var textColor = ImRaii.PushColor(ImGuiCol.Text, color);
                     ImGui.TableNextRow();
-                }
-            }
+                    ImGui.TableSetColumnIndex(0);
+                    if (transfer is UploadFileTransfer uploadTransfer)
+                    {
+                        ImGui.TextUnformatted(uploadTransfer.LocalFile);
+                    }
+                    else
+                    {
+                        ImGui.TextUnformatted(transfer.Hash);
+                    }
 
-            ImGui.EndTable();
+                    ImGui.TableSetColumnIndex(1);
+                    ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Transferred));
+                    ImGui.TableSetColumnIndex(2);
+                    ImGui.TextUnformatted(UiSharedService.ByteToString(transfer.Total));
+                }
+            });
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawDownloadsCard()
+    {
+        const string title = "Downloads";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var hasDownloads = _ctx.CurrentDownloads.Any(kvp => kvp.Value.Statuses.Count > 0);
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (!hasDownloads)
+        {
+            SetCardContentStart(layout.ContentStartX);
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "No active downloads.");
+        }
+        else
+        {
+            DrawTransferTable(4, "DownloadsTable", () =>
+            {
+                ImGui.TableSetupColumn("User", ImGuiTableColumnFlags.WidthFixed, 180f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Server", ImGuiTableColumnFlags.WidthFixed, 160f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Files", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Download", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableHeadersRow();
+
+                foreach (var transfer in _ctx.CurrentDownloads.ToArray())
+                {
+                    var userName = transfer.Value.Name;
+                    foreach (var entry in transfer.Value.Statuses)
+                    {
+                        var color = UiSharedService.UploadColor((entry.Value.TransferredBytes, entry.Value.TotalBytes));
+                        using var textColor = ImRaii.PushColor(ImGuiCol.Text, color);
+
+                        ImGui.TableNextRow();
+                        ImGui.TableSetColumnIndex(0);
+                        ImGui.TextUnformatted(userName);
+                        ImGui.TableSetColumnIndex(1);
+                        ImGui.TextUnformatted(entry.Key);
+                        ImGui.TableSetColumnIndex(2);
+                        ImGui.TextUnformatted($"{entry.Value.TransferredFiles}/{entry.Value.TotalFiles}");
+                        ImGui.TableSetColumnIndex(3);
+                        ImGui.TextUnformatted(
+                            $"{UiSharedService.ByteToString(entry.Value.TransferredBytes)}/{UiSharedService.ByteToString(entry.Value.TotalBytes)}");
+                    }
+                }
+            });
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawBlockedTransfersPage()
+    {
+        const string title = "Forbidden transfers";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var blockedTransfers = _ctx.FileTransferOrchestrator.ForbiddenTransfers;
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Files that creators marked as forbidden for Lightless transfer appear here.",
+            "Local file paths mean uploads were blocked. Hashes mean downloads were blocked. Acquire the mod through other means instead.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (blockedTransfers.Count == 0)
+        {
+            SetCardContentStart(layout.ContentStartX);
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "No forbidden transfers are currently tracked.");
+        }
+        else
+        {
+            DrawTransferTable(2, "BlockedTransfersTable", () =>
+            {
+                ImGui.TableSetupColumn("Hash/Filename", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Forbidden by", ImGuiTableColumnFlags.WidthFixed, 220f * ImGuiHelpers.GlobalScale);
+                ImGui.TableHeadersRow();
+
+                foreach (var item in blockedTransfers)
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    if (item is UploadFileTransfer transfer)
+                    {
+                        ImGui.TextUnformatted(transfer.LocalFile);
+                    }
+                    else
+                    {
+                        ImGui.TextUnformatted(item.Hash);
+                    }
+
+                    ImGui.TableSetColumnIndex(1);
+                    ImGui.TextUnformatted(item.ForbiddenBy);
+                }
+            });
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawTransferTable(int columnCount, string id, Action drawRows)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        using var tableStyle = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * scale, 6f * scale));
+        using var table = ImRaii.Table(id, columnCount, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp);
+        if (table)
+        {
+            drawRows();
         }
     }
 
-    private void DrawBlockedTransfers()
+    private void DrawConnectionRequiredCard(string title, params string[] sections)
     {
-        UiSharedService.ColorTextWrapped(
-            "Files that you attempted to upload or download that were forbidden to be transferred by their creators will appear here. " +
-            "If you see file paths from your drive here, then those files were not allowed to be uploaded. If you see hashes, those files were not allowed to be downloaded. " +
-            "Ask your paired friend to send you the mod in question through other means, acquire the mod yourself or pester the mod creator to allow it to be sent over Lightless.",
-            ImGuiColors.DalamudGrey);
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, sections);
+        EndSettingsCard(title, accent, layout);
+    }
 
-        if (ImGui.BeginTable("TransfersTable", 2, ImGuiTableFlags.SizingStretchProp))
+    private void DrawSpeedLimitRow(
+        float contentStartX,
+        float contentWidth,
+        string label,
+        string inputId,
+        string comboId,
+        ref int limitValue,
+        ref DownloadSpeeds speedType,
+        Action<int, DownloadSpeeds> onChanged)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var comboWidth = 100f * scale;
+        var inputWidth = 110f * scale;
+        var labelWidth = MathF.Max(180f * scale, contentWidth - inputWidth - comboWidth - (18f * scale));
+
+        SetCardContentStart(contentStartX);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+
+        ImGui.SameLine(contentStartX + labelWidth);
+        ImGui.SetNextItemWidth(inputWidth);
+        using (SettingsInput.PushStyle())
+        if (ImGui.InputInt(inputId, ref limitValue))
         {
-            ImGui.TableSetupColumn($"Hash/Filename");
-            ImGui.TableSetupColumn($"Forbidden by");
-
-            ImGui.TableHeadersRow();
-
-            foreach (var item in _ctx.FileTransferOrchestrator.ForbiddenTransfers)
-            {
-                ImGui.TableNextColumn();
-                if (item is UploadFileTransfer transfer)
-                {
-                    ImGui.TextUnformatted(transfer.LocalFile);
-                }
-                else
-                {
-                    ImGui.TextUnformatted(item.Hash);
-                }
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.ForbiddenBy);
-            }
-
-            ImGui.EndTable();
+            onChanged(limitValue, speedType);
         }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(comboWidth);
+        using var combo = UiSharedService.BeginCombo(comboId, GetDownloadSpeedLabel(speedType));
+        if (combo)
+        {
+            foreach (var option in DownloadSpeedOptions)
+            {
+                var isSelected = option == speedType;
+                if (ImGui.Selectable(GetDownloadSpeedLabel(option), isSelected))
+                {
+                    speedType = option;
+                    onChanged(limitValue, speedType);
+                }
+
+                if (isSelected)
+                {
+                    ImGui.SetItemDefaultFocus();
+                }
+            }
+        }
+    }
+
+    private static string GetDownloadSpeedLabel(DownloadSpeeds speed)
+    {
+        return speed switch
+        {
+            DownloadSpeeds.Bps => "Byte/s",
+            DownloadSpeeds.KBps => "KB/s",
+            DownloadSpeeds.MBps => "MB/s",
+            _ => throw new NotSupportedException(),
+        };
+    }
+
+    private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        SetCardContentStart(contentStartX);
+        if (UiSharedService.ToggleSwitch(id, ref value))
+        {
+            onChanged(value);
+        }
+
+        ImGui.SameLine(0f, 10f * scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+    }
+
+    private readonly record struct SettingsCardLayout(
+        SettingsCardStyle Style,
+        Vector2 Min,
+        float Width,
+        float Scale,
+        float ContentStartX,
+        float ContentWidth);
+
+    private static SettingsCardLayout BeginSettingsCard(string title)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = new SettingsCardStyle();
+        var min = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        var contentInsetX = style.ContentInsetX * scale;
+        var contentWidth = MathF.Max(1f, width - (contentInsetX * 2f));
+        var contentStartX = ImGui.GetCursorPosX() + contentInsetX;
+
+        ImGui.Dummy(new Vector2(0f, SettingsCard.CalcHeaderReserve(title, style)));
+        SetCardContentStart(contentStartX);
+        return new SettingsCardLayout(style, min, width, scale, contentStartX, contentWidth);
+    }
+
+    private void EndSettingsCard(string title, Vector4 accent, in SettingsCardLayout layout)
+    {
+        ImGui.Dummy(new Vector2(0f, layout.Style.BottomPadding * layout.Scale));
+        var cardMax = new Vector2(layout.Min.X + layout.Width, ImGui.GetItemRectMax().Y);
+        _ctx.RegisterSearchHighlight(title, accent, layout.Min, cardMax);
+        SettingsCardScope.DrawBackgroundCard(title, accent, layout.Min, cardMax, layout.Style);
+    }
+
+    private static void AddSettingsCardSectionSpacing(float contentStartX)
+    {
+        ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
+        SetCardContentStart(contentStartX);
+    }
+
+    private static void SetCardContentStart(float contentStartX)
+    {
+        ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
+        => DrawSettingsCardInfoCallout(contentStartX, contentWidth, UIColors.Get("LightlessPurpleActive"), sections);
+
+    private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, Vector4 accent, params string[] sections)
+    {
+        AddSettingsCardSectionSpacing(contentStartX);
+        InfoCallout.Draw("INFO", sections, accent, contentWidth, SettingsCardInfoCalloutStyle);
     }
 
     private void PruneInvalidDownloads()
     {
-        if (_ctx.CurrentDownloads.IsEmpty)
+        foreach (var download in _ctx.CurrentDownloads.ToArray())
         {
-            return;
-        }
-
-        foreach (var handler in _ctx.CurrentDownloads.Keys.ToList())
-        {
-            if (handler.Address != IntPtr.Zero && handler.GetGameObject() != null)
+            if (download.Value.Statuses.Count > 0)
             {
                 continue;
             }
 
-            _ctx.CurrentDownloads.TryRemove(handler, out _);
+            _ctx.CurrentDownloads.TryRemove(download.Key, out _);
         }
     }
 
     private async Task<List<string>?> RunSpeedTest(List<string> servers, CancellationToken token)
     {
-        List<string> speedTestResults = [];
+        var speedTestResults = new List<string>();
         foreach (var server in servers)
         {
             HttpResponseMessage? result = null;
-            Stopwatch? st = null;
+            Stopwatch? stopwatch = null;
             try
             {
-                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
-                        new Uri(new Uri(server), "speedtest/run"), token, HttpCompletionOption.ResponseHeadersRead)
+                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
+                        HttpMethod.Get,
+                        new Uri(new Uri(server), "speedtest/run"),
+                        token,
+                        HttpCompletionOption.ResponseHeadersRead)
                     .ConfigureAwait(false);
                 result.EnsureSuccessStatusCode();
-                using CancellationTokenSource speedtestTimeCts = new();
-                speedtestTimeCts.CancelAfter(TimeSpan.FromSeconds(10));
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(speedtestTimeCts.Token, token);
+
+                using CancellationTokenSource speedTestTimeout = new();
+                speedTestTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(speedTestTimeout.Token, token);
+
                 long readBytes = 0;
-                st = Stopwatch.StartNew();
+                stopwatch = Stopwatch.StartNew();
                 try
                 {
-                    var stream = await result.Content.ReadAsStreamAsync(linkedCts.Token).ConfigureAwait(false);
+                    using var stream = await result.Content.ReadAsStreamAsync(linkedCts.Token).ConfigureAwait(false);
                     byte[] buffer = new byte[8192];
-                    while (!speedtestTimeCts.Token.IsCancellationRequested)
+                    while (!speedTestTimeout.Token.IsCancellationRequested)
                     {
                         var currentBytes = await stream.ReadAsync(buffer, linkedCts.Token).ConfigureAwait(false);
                         if (currentBytes == 0)
+                        {
                             break;
+                        }
+
                         readBytes += currentBytes;
                     }
                 }
@@ -616,18 +987,21 @@ public sealed class TransfersSettingsTab
                     _ctx.Logger.LogWarning("Speedtest to {server} cancelled", server);
                 }
 
-                st.Stop();
-                _ctx.Logger.LogInformation("Downloaded {bytes} from {server} in {time}",
-                    UiSharedService.ByteToString(readBytes), server, st.Elapsed);
-                var bps = (long)((readBytes) / st.Elapsed.TotalSeconds);
-                speedTestResults.Add($"{server}: ~{UiSharedService.ByteToString(bps)}/s");
+                stopwatch.Stop();
+                _ctx.Logger.LogInformation(
+                    "Downloaded {bytes} from {server} in {time}",
+                    UiSharedService.ByteToString(readBytes),
+                    server,
+                    stopwatch.Elapsed);
+                var bytesPerSecond = (long)(readBytes / stopwatch.Elapsed.TotalSeconds);
+                speedTestResults.Add($"{server}: ~{UiSharedService.ByteToString(bytesPerSecond)}/s");
             }
             catch (HttpRequestException ex)
             {
                 if (result != null)
                 {
-                    var res = await result!.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    speedTestResults.Add($"{server}: {ex.Message} - {res}");
+                    var responseText = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    speedTestResults.Add($"{server}: {ex.Message} - {responseText}");
                 }
             }
             catch (OperationCanceledException)
@@ -637,11 +1011,11 @@ public sealed class TransfersSettingsTab
             }
             catch (Exception ex)
             {
-                _ctx.Logger.LogWarning(ex, "Some exception");
+                _ctx.Logger.LogWarning(ex, "Unhandled speedtest failure");
             }
             finally
             {
-                st?.Stop();
+                stopwatch?.Stop();
             }
         }
 
@@ -652,13 +1026,14 @@ public sealed class TransfersSettingsTab
     {
         try
         {
-            var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(HttpMethod.Get,
-                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"), CancellationToken.None)
+            var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(
+                    HttpMethod.Get,
+                    new Uri(_ctx.FileTransferOrchestrator.FilesCdnUri!, "files/downloadServers"),
+                    CancellationToken.None)
                 .ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
-            return await JsonSerializer
-                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                .ConfigureAwait(false);
+            using var stream = await result.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            return await JsonSerializer.DeserializeAsync<List<string>>(stream).ConfigureAwait(false);
         }
         catch (Exception)
         {

@@ -84,8 +84,14 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
         => _collections.SetManipulationDataAsync(logger, applicationId, collectionId, manipulationData);
 
+    public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
+        => _collections.GetCollectionForObjectAsync(objectIndex);
+
     public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(ILogger logger, GameObjectHandler handler)
         => _resources.GetCharacterDataAsync(logger, handler);
+
+    public Task<Dictionary<string, HashSet<string>>?> GetGameObjectResourcePathsAsync(ILogger logger, ushort objectIndex)
+        => _resources.GetGameObjectResourcePathsAsync(logger, objectIndex);
 
     public string GetMetaManipulations()
         => _resources.GetMetaManipulations();
@@ -101,6 +107,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
         => _redraw.RedrawAsync(logger, handler, applicationId, token);
+
+    public Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+        => _redraw.RedrawDirectAsync(logger, handler, applicationId, token);
 
     public void RequestImmediateRedraw(int objectIndex, RedrawType redrawType)
         => _redraw.RequestImmediateRedraw(objectIndex, redrawType);
@@ -198,9 +207,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
     {
+        Mediator.Publish(new PenumbraModSettingChangedMessage(change));
         if (change == ModSettingChange.EnableState)
         {
-            Mediator.Publish(new PenumbraModSettingChangedMessage());
             CheckAPI();
         }
     }

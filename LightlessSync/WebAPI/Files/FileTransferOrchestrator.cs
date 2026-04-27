@@ -67,6 +67,20 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// </summary>
     public int ConfiguredParallelDownloads => Math.Max(1, _lightlessConfig.Current.ParallelDownloads);
 
+    public Dictionary<string, object?> GetDiagnosticInfo()
+    {
+        return new Dictionary<string, object?>
+        {
+            ["isInitialized"] = IsInitialized,
+            ["filesCdnUri"] = FilesCdnUri?.ToString(),
+            ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
+            ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
+            ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
+            ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.EnableDirectDownloads,
+            ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
+        };
+    }
+
     /// <summary>
     /// Clears the download request for the given guid
     /// </summary>

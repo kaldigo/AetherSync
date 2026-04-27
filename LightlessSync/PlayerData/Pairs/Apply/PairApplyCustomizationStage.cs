@@ -1,49 +1,63 @@
-using LightlessSync.API.Data;
 using Microsoft.Extensions.Logging;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> applies per object customization batches after penumbra stage </summary>
-internal sealed class PairApplyCustomizationStage : IPairApplyCustomizationStage
+/// <summary> applies player visual batches after penumbra stage </summary>
+internal sealed class PairApplyCustomizationStage(
+    ILogger logger,
+    PairApplyCustomizationStage.Runtime runtime)
 {
-    private readonly ILogger _logger;
-    private readonly Func<string> _getLogIdentifier;
-    private readonly Func<KeyValuePair<ObjectKind, HashSet<PlayerChanges>>, CharacterData, CancellationToken, Guid, Task<bool>> _applyCustomizationBatch;
-
-    public PairApplyCustomizationStage(
-        ILogger logger,
-        Func<string> getLogIdentifier,
-        Func<KeyValuePair<ObjectKind, HashSet<PlayerChanges>>, CharacterData, CancellationToken, Guid, Task<bool>> applyCustomizationBatch)
-    {
-        _logger = logger;
-        _getLogIdentifier = getLogIdentifier;
-        _applyCustomizationBatch = applyCustomizationBatch;
-    }
+    internal sealed record Runtime(
+        Func<string> GetLogIdentifier,
+        Func<PairApplyObjectChangeEntry, PlayerRealizationRequest, CancellationToken, Guid, int?, Task<bool>> ApplyCustomizationBatch);
 
     public async Task<PairApplyCustomizationStageResult> ExecuteAsync(PairApplyCustomizationStageRequest request)
     {
         var applicationId = request.ApplicationId;
-        var updatedData = request.UpdatedData;
-        var charaData = request.CharacterData;
+        var realization = request.Realization;
+        var changeSet = realization.ChangeSet;
         var token = request.Token;
+        var penumbraAssignedObjectIndex = request.PenumbraAssignedObjectIndex;
         var playerApplied = true;
+        var allApplied = true;
 
-        foreach (var kind in updatedData)
+        if (!changeSet.HasCustomizationChanges)
         {
-            var applied = await _applyCustomizationBatch(kind, charaData, token, applicationId).ConfigureAwait(false);
-            if (kind.Key == ObjectKind.Player)
+            return new PairApplyCustomizationStageResult(playerApplied, allApplied);
+        }
+
+        foreach (var kind in changeSet.UpdatedData)
+        {
+            if (kind.ObjectKind is not ObjectKind.Player
+                || !kind.Changes.RequiresCustomizationStage())
+            {
+                continue;
+            }
+
+            var applied = await runtime.ApplyCustomizationBatch(
+                kind,
+                realization,
+                token,
+                applicationId,
+                penumbraAssignedObjectIndex).ConfigureAwait(false);
+            if (!applied)
+            {
+                allApplied = false;
+            }
+
+            if (kind.ObjectKind == ObjectKind.Player)
             {
                 playerApplied = applied;
                 if (!applied)
                 {
-                    _logger.LogDebug("[{applicationId}] Player customization apply failed for {handler}, scheduling reapply", applicationId, _getLogIdentifier());
+                    logger.LogDebug("[{applicationId}] Player customization apply failed for {handler}, scheduling reapply", applicationId, runtime.GetLogIdentifier());
                 }
             }
 
             token.ThrowIfCancellationRequested();
         }
 
-        return new PairApplyCustomizationStageResult(playerApplied);
+        return new PairApplyCustomizationStageResult(playerApplied, allApplied);
     }
 }

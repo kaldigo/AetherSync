@@ -1,4 +1,5 @@
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.UI;
@@ -6,22 +7,24 @@ namespace LightlessSync.UI;
 internal sealed class TransferUiSnapshotBuilder
 {
     private readonly DownloadUiState _downloadUiState;
+    private readonly PairManager _pairManager;
 
-    public TransferUiSnapshotBuilder(DownloadUiState downloadUiState)
+    public TransferUiSnapshotBuilder(DownloadUiState downloadUiState, PairManager pairManager)
     {
         _downloadUiState = downloadUiState;
+        _pairManager = pairManager;
     }
 
     public DownloadUiTransferSnapshot Build(double now)
     {
         if (!_downloadUiState.HasDownloads)
         {
-            _downloadUiState.CleanupStaleSpeedTrackers([]);
+            _downloadUiState.CleanupStaleSpeedTrackers(new HashSet<string>(StringComparer.Ordinal));
             return DownloadUiTransferSnapshot.Empty;
         }
 
         var entries = new List<DownloadUiTransferEntry>();
-        var activeHandlers = new HashSet<GameObjectHandler>();
+        var activeDownloadKeys = new HashSet<string>(StringComparer.Ordinal);
         var totalFiles = 0;
         var transferredFiles = 0;
         long totalBytes = 0;
@@ -42,7 +45,7 @@ internal sealed class TransferUiSnapshotBuilder
             }
 
             entries.Add(entry);
-            activeHandlers.Add(entry.Handler);
+            activeDownloadKeys.Add(entry.DownloadKey);
             totalFiles += entry.TotalFiles;
             transferredFiles += entry.TransferredFiles;
             totalBytes += entry.TotalBytes;
@@ -55,12 +58,20 @@ internal sealed class TransferUiSnapshotBuilder
             totalDlComplete += entry.DlComplete;
         }
 
-        _downloadUiState.CleanupStaleSpeedTrackers(activeHandlers);
+        _downloadUiState.CleanupStaleSpeedTrackers(activeDownloadKeys);
 
         if (entries.Count == 0)
         {
             return DownloadUiTransferSnapshot.Empty;
         }
+
+        entries.Sort(static (left, right) =>
+        {
+            var nameCompare = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
+            return nameCompare != 0
+                ? nameCompare
+                : StringComparer.Ordinal.Compare(left.DownloadKey, right.DownloadKey);
+        });
 
         return new DownloadUiTransferSnapshot(
             entries,
@@ -78,19 +89,13 @@ internal sealed class TransferUiSnapshotBuilder
     }
 
     private DownloadUiTransferEntry? BuildEntry(
-        GameObjectHandler handler,
-        IReadOnlyDictionary<string, FileDownloadStatus> statusMap,
+        string downloadKey,
+        DownloadUiTrackedEntry transfer,
         double now)
     {
-        if (!IsValidHandler(handler))
+        if (transfer.Statuses.Count == 0)
         {
-            _downloadUiState.RemoveTransferTracking(handler);
-            return null;
-        }
-
-        if (statusMap.Count == 0)
-        {
-            _downloadUiState.RemoveTransferTracking(handler);
+            _downloadUiState.RemoveTransferTracking(downloadKey);
             return null;
         }
 
@@ -105,7 +110,7 @@ internal sealed class TransferUiSnapshotBuilder
         var transferredFiles = 0;
         var hasStatus = false;
 
-        foreach (var entry in statusMap)
+        foreach (var entry in transfer.Statuses)
         {
             var fileStatus = entry.Value;
             if (fileStatus == null)
@@ -146,19 +151,22 @@ internal sealed class TransferUiSnapshotBuilder
 
         if (!hasStatus)
         {
-            _downloadUiState.RemoveTransferTracking(handler);
+            _downloadUiState.RemoveTransferTracking(downloadKey);
             return null;
         }
 
-        var (totalFiles, totalBytes) = _downloadUiState.TryGetInitialTotals(handler, out var totals)
+        var (totalFiles, totalBytes) = _downloadUiState.TryGetInitialTotals(downloadKey, out var totals)
             ? totals
             : (fallbackTotalFiles, fallbackTotalBytes);
 
-        var speedBytesPerSecond = _downloadUiState.UpdateSpeed(handler, now, transferredBytes, totalBytes);
+        var speedBytesPerSecond = _downloadUiState.UpdateSpeed(downloadKey, now, transferredBytes, totalBytes);
+        var handler = ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
 
         return new DownloadUiTransferEntry(
+            downloadKey,
+            transfer.OwnerKey,
             handler,
-            handler.Name,
+            transfer.Name,
             totalFiles,
             transferredFiles,
             totalBytes,
@@ -172,6 +180,13 @@ internal sealed class TransferUiSnapshotBuilder
         );
     }
 
-    private static bool IsValidHandler(GameObjectHandler handler)
-        => handler.Address != IntPtr.Zero && handler.GetGameObject() != null;
+    private GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return _pairManager.GetActiveGameObjectHandler(ownerKey) ?? fallback;
+        }
+
+        return fallback;
+    }
 }

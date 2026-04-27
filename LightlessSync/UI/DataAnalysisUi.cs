@@ -83,7 +83,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private float _textureFilterPaneWidth = 320f;
     private float _textureDetailPaneWidth = 360f;
-    private float _textureDetailHeight = 360f;
     private float _texturePreviewSize = 360f;
     private float _modelDetailPaneWidth = 720f;
     private float _modelBatchPanelHeight = 0f;
@@ -931,7 +930,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             bool addTransient = value.AddTransient;
             if (ImGui.Checkbox("##add", ref addTransient))
             {
-                value.AddTransient = addTransient;
+                _transientResourceManager.SetRecordedTransientSelection(value, addTransient);
             }
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(value.Owner.Name);
@@ -1671,7 +1670,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         var rows = filtered.ToList();
 
-        if (!string.IsNullOrEmpty(_selectedTextureKey) && rows.All(r => r.Key != _selectedTextureKey))
+        if (!string.IsNullOrEmpty(_selectedTextureKey)
+            && rows.All(r => !string.Equals(r.Key, _selectedTextureKey, StringComparison.Ordinal)))
         {
             _selectedTextureKey = rows.FirstOrDefault()?.Key ?? string.Empty;
         }
@@ -2522,95 +2522,95 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var bgColor = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
         bgColor.W = 0.9f;
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f * scale);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleColor(ImGuiCol.Border, Vector4.Zero);
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, bgColor);
-
         var overlayFlags = ImGuiWindowFlags.NoScrollbar
                            | ImGuiWindowFlags.NoScrollWithMouse
                            | ImGuiWindowFlags.NoSavedSettings;
 
-        if (ImGui.BeginChild("##model_decimation_warning_overlay", overlaySize, false, overlayFlags))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 0f))
+        using (ImRaii.PushColor(ImGuiCol.Border, Vector4.Zero))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, bgColor))
+        using (var overlay = ImRaii.Child("##model_decimation_warning_overlay", overlaySize, false, overlayFlags))
         {
-            var contentMin = ImGui.GetWindowContentRegionMin();
-            var contentMax = ImGui.GetWindowContentRegionMax();
-            var contentSize = contentMax - contentMin;
-            var text = "Model decimation is a destructive process but the algorithm was built with multiple safety features to avoid damage to the mesh and prevent clipping.\nIt is advised to back up your important mods or models/meshes before running decimation as it's not recoverable.";
-            var cardWidth = MathF.Min(520f * scale, contentSize.X - (32f * scale));
-            cardWidth = MathF.Max(cardWidth, 320f * scale);
-            var cardPadding = new Vector2(12f * scale, 10f * scale);
-            var wrapWidth = cardWidth - (cardPadding.X * 2f);
-            var textSize = ImGui.CalcTextSize(text, false, wrapWidth);
-            var headerHeight = ImGui.GetTextLineHeightWithSpacing();
-            var rowHeight = MathF.Max(ImGui.GetFrameHeight(), headerHeight);
-            var buttonHeight = ImGui.GetFrameHeight();
-            var mediumGap = 6f * scale;
-            var headerGap = 4f * scale;
-            var cardHeight = (cardPadding.Y * 2f)
-                + headerHeight
-                + headerGap
-                + textSize.Y
-                + mediumGap
-                + rowHeight
-                + mediumGap
-                + buttonHeight;
-
-            var cardMin = new Vector2(
-                contentMin.X + Math.Max(0f, (contentSize.X - cardWidth) * 0.5f),
-                contentMin.Y + Math.Max(0f, (contentSize.Y - cardHeight) * 0.5f));
-            var cardMax = cardMin + new Vector2(cardWidth, cardHeight);
-            var cardMinScreen = ImGui.GetWindowPos() + cardMin;
-            var cardMaxScreen = ImGui.GetWindowPos() + cardMax;
-
-            var drawList = ImGui.GetWindowDrawList();
-            var cardBg = new Vector4(accent.X, accent.Y, accent.Z, 0.24f);
-            var cardBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.6f);
-            drawList.AddRectFilled(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBg), 6f * scale);
-            drawList.AddRect(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBorder), 6f * scale);
-
-            var baseX = cardMin.X + cardPadding.X;
-            var currentY = cardMin.Y + cardPadding.Y;
-
-            ImGui.SetCursorPos(new Vector2(baseX, currentY));
-            var warningColor = UIColors.Get("LightlessYellow");
-            _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, warningColor);
-            ImGui.SameLine(0f, 6f * scale);
-            UiSharedService.ColorText("Model Decimation", warningColor);
-
-            currentY += headerHeight + headerGap;
-            ImGui.SetCursorPos(new Vector2(baseX, currentY));
-            ImGui.PushTextWrapPos(baseX + wrapWidth);
-            ImGui.TextUnformatted(text);
-            ImGui.PopTextWrapPos();
-
-            currentY += textSize.Y + mediumGap;
-            ImGui.SetCursorPos(new Vector2(baseX, currentY));
-
-            var neverShowAgain = _modelBatchWarningNeverShowPending;
-            if (UiSharedService.CheckboxWithBorder("##batch-decimation-warning-never", ref neverShowAgain, accent, 1.5f))
+            if (overlay)
             {
-                _modelBatchWarningNeverShowPending = neverShowAgain;
-            }
-            ImGui.SameLine(0f, 6f * scale);
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted("Never show again");
+                var contentMin = ImGui.GetWindowContentRegionMin();
+                var contentMax = ImGui.GetWindowContentRegionMax();
+                var contentSize = contentMax - contentMin;
+                var text = "Model decimation is a destructive process but the algorithm was built with multiple safety features to avoid damage to the mesh and prevent clipping.\nIt is advised to back up your important mods or models/meshes before running decimation as it's not recoverable.";
+                var cardWidth = MathF.Min(520f * scale, contentSize.X - (32f * scale));
+                cardWidth = MathF.Max(cardWidth, 320f * scale);
+                var cardPadding = new Vector2(12f * scale, 10f * scale);
+                var wrapWidth = cardWidth - (cardPadding.X * 2f);
+                var textSize = ImGui.CalcTextSize(text, false, wrapWidth);
+                var headerHeight = ImGui.GetTextLineHeightWithSpacing();
+                var rowHeight = MathF.Max(ImGui.GetFrameHeight(), headerHeight);
+                var buttonHeight = ImGui.GetFrameHeight();
+                var mediumGap = 6f * scale;
+                var headerGap = 4f * scale;
+                var cardHeight = (cardPadding.Y * 2f)
+                    + headerHeight
+                    + headerGap
+                    + textSize.Y
+                    + mediumGap
+                    + rowHeight
+                    + mediumGap
+                    + buttonHeight;
 
-            currentY += rowHeight + mediumGap;
-            var buttonWidth = 200f * scale;
-            var buttonX = cardMin.X + Math.Max(0f, (cardWidth - buttonWidth) * 0.5f);
-            ImGui.SetCursorPos(new Vector2(buttonX, currentY));
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "I understand", buttonWidth, center: true))
-            {
-                config.ShowBatchModelDecimationWarning = !_modelBatchWarningNeverShowPending;
-                _playerPerformanceConfig.Save();
-                _dismissedModelBatchWarning = true;
+                var cardMin = new Vector2(
+                    contentMin.X + Math.Max(0f, (contentSize.X - cardWidth) * 0.5f),
+                    contentMin.Y + Math.Max(0f, (contentSize.Y - cardHeight) * 0.5f));
+                var cardMax = cardMin + new Vector2(cardWidth, cardHeight);
+                var cardMinScreen = ImGui.GetWindowPos() + cardMin;
+                var cardMaxScreen = ImGui.GetWindowPos() + cardMax;
+
+                var drawList = ImGui.GetWindowDrawList();
+                var cardBg = new Vector4(accent.X, accent.Y, accent.Z, 0.24f);
+                var cardBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.6f);
+                drawList.AddRectFilled(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBg), 6f * scale);
+                drawList.AddRect(cardMinScreen, cardMaxScreen, UiSharedService.Color(cardBorder), 6f * scale);
+
+                var baseX = cardMin.X + cardPadding.X;
+                var currentY = cardMin.Y + cardPadding.Y;
+
+                ImGui.SetCursorPos(new Vector2(baseX, currentY));
+                var warningColor = UIColors.Get("LightlessYellow");
+                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, warningColor);
+                ImGui.SameLine(0f, 6f * scale);
+                UiSharedService.ColorText("Model Decimation", warningColor);
+
+                currentY += headerHeight + headerGap;
+                ImGui.SetCursorPos(new Vector2(baseX, currentY));
+                using (ImRaiiScope.TextWrapPos(baseX + wrapWidth))
+                {
+                    ImGui.TextUnformatted(text);
+                }
+
+                currentY += textSize.Y + mediumGap;
+                ImGui.SetCursorPos(new Vector2(baseX, currentY));
+
+                var neverShowAgain = _modelBatchWarningNeverShowPending;
+                if (UiSharedService.CheckboxWithBorder("##batch-decimation-warning-never", ref neverShowAgain, accent, 1.5f))
+                {
+                    _modelBatchWarningNeverShowPending = neverShowAgain;
+                }
+                ImGui.SameLine(0f, 6f * scale);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted("Never show again");
+
+                currentY += rowHeight + mediumGap;
+                var buttonWidth = 200f * scale;
+                var buttonX = cardMin.X + Math.Max(0f, (cardWidth - buttonWidth) * 0.5f);
+                ImGui.SetCursorPos(new Vector2(buttonX, currentY));
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "I understand", buttonWidth, center: true))
+                {
+                    config.ShowBatchModelDecimationWarning = !_modelBatchWarningNeverShowPending;
+                    _playerPerformanceConfig.Save();
+                    _dismissedModelBatchWarning = true;
+                }
             }
         }
 
-        ImGui.EndChild();
-        ImGui.PopStyleColor(2);
-        ImGui.PopStyleVar(2);
         ImGui.SetCursorPos(previousCursor);
     }
 
@@ -2631,50 +2631,51 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var bgColor = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
         bgColor.W = 0.9f;
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f * scale);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleColor(ImGuiCol.Border, Vector4.Zero);
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, bgColor);
-
         var overlayFlags = ImGuiWindowFlags.NoScrollbar
                            | ImGuiWindowFlags.NoScrollWithMouse
                            | ImGuiWindowFlags.NoSavedSettings;
 
-        if (ImGui.BeginChild("##model_decimation_result_overlay", overlaySize, false, overlayFlags))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 0f))
+        using (ImRaii.PushColor(ImGuiCol.Border, Vector4.Zero))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, bgColor))
+        using (var overlay = ImRaii.Child("##model_decimation_result_overlay", overlaySize, false, overlayFlags))
         {
-            var contentMin = ImGui.GetWindowContentRegionMin();
-            var contentMax = ImGui.GetWindowContentRegionMax();
-            var contentSize = contentMax - contentMin;
-            var cardWidth = MathF.Min(560f * scale, contentSize.X - (32f * scale));
-            cardWidth = MathF.Max(cardWidth, 360f * scale);
-
-            var resultRowCount = summary.Entries.Count;
-            var summarySectionHeight = 120f * scale;
-            var preferredResultSectionHeight = resultRowCount > 0 ? 170f * scale : 0f;
-            var baseCardHeight = 154f * scale + summarySectionHeight;
-            var extraHeight = preferredResultSectionHeight > 0f ? preferredResultSectionHeight + (8f * scale) : 0f;
-            var maxCardHeight = MathF.Max(220f * scale, contentSize.Y - (24f * scale));
-            var cardHeight = MathF.Min(maxCardHeight, baseCardHeight + extraHeight);
-
-            var cardPos = new Vector2(
-                contentMin.X + Math.Max(0f, (contentSize.X - cardWidth) * 0.5f),
-                contentMin.Y + Math.Max(0f, (contentSize.Y - cardHeight) * 0.5f));
-
-            var cardBg = new Vector4(accent.X, accent.Y, accent.Z, 0.24f);
-            var cardBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.6f);
-
-            ImGui.SetCursorPos(cardPos);
-            using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
-            using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
-            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * scale, 10f * scale)))
-            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(10f * scale, 6f * scale)))
-            using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(cardBg)))
-            using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(cardBorder)))
-            using (var card = ImRaii.Child("##model_decimation_result_card", new Vector2(cardWidth, cardHeight), true, ImGuiWindowFlags.NoSavedSettings))
+            if (overlay)
             {
-                if (card)
+                var contentMin = ImGui.GetWindowContentRegionMin();
+                var contentMax = ImGui.GetWindowContentRegionMax();
+                var contentSize = contentMax - contentMin;
+                var cardWidth = MathF.Min(560f * scale, contentSize.X - (32f * scale));
+                cardWidth = MathF.Max(cardWidth, 360f * scale);
+
+                var resultRowCount = summary.Entries.Count;
+                var summarySectionHeight = 120f * scale;
+                var preferredResultSectionHeight = resultRowCount > 0 ? 170f * scale : 0f;
+                var baseCardHeight = 154f * scale + summarySectionHeight;
+                var extraHeight = preferredResultSectionHeight > 0f ? preferredResultSectionHeight + (8f * scale) : 0f;
+                var maxCardHeight = MathF.Max(220f * scale, contentSize.Y - (24f * scale));
+                var cardHeight = MathF.Min(maxCardHeight, baseCardHeight + extraHeight);
+
+                var cardPos = new Vector2(
+                    contentMin.X + Math.Max(0f, (contentSize.X - cardWidth) * 0.5f),
+                    contentMin.Y + Math.Max(0f, (contentSize.Y - cardHeight) * 0.5f));
+
+                var cardBg = new Vector4(accent.X, accent.Y, accent.Z, 0.24f);
+                var cardBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.6f);
+
+                ImGui.SetCursorPos(cardPos);
+                using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+                using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+                using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * scale, 10f * scale)))
+                using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(10f * scale, 6f * scale)))
+                using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(cardBg)))
+                using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(cardBorder)))
+                using (var card = ImRaii.Child("##model_decimation_result_card", new Vector2(cardWidth, cardHeight), true, ImGuiWindowFlags.NoSavedSettings))
                 {
-                    var titleColor = summary.BatchFailed || summary.FailedCount > 0
+                    if (card)
+                    {
+                        var titleColor = summary.BatchFailed || summary.FailedCount > 0
                         ? UIColors.Get("DimRed")
                         : summary.ReducedCount > 0
                             ? UIColors.Get("LightlessGreen")
@@ -2812,17 +2813,15 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     var buttonWidth = 180f * scale;
                     var buttonX = Math.Max(0f, (ImGui.GetContentRegionAvail().X - buttonWidth) * 0.5f);
                     ImGui.SetCursorPosX(ImGui.GetCursorPosX() + buttonX);
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Close", buttonWidth, center: true))
-                    {
-                        _showModelBatchResultSummary = false;
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Close", buttonWidth, center: true))
+                        {
+                            _showModelBatchResultSummary = false;
+                        }
                     }
                 }
             }
         }
 
-        ImGui.EndChild();
-        ImGui.PopStyleColor(2);
-        ImGui.PopStyleVar(2);
         ImGui.SetCursorPos(previousCursor);
 
         void DrawModelBatchResultStat(string value, string label, Vector4 valueColor)
@@ -2874,8 +2873,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var triangleThreshold = config.BatchModelDecimationTriangleThreshold;
             DrawBatchAdvancedCategoryRow(
                 "Component limits",
-                "Limits that decide which meshes or components are eligible for batch decimation.",
-                scale);
+                "Limits that decide which meshes or components are eligible for batch decimation.");
             ImGui.TableNextRow();
             if (DrawBatchAdvancedIntCell(
                     "Triangle threshold",
@@ -2911,8 +2909,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var maxEdgeFactor = advanced.MaxCollapseEdgeLengthFactor;
             DrawBatchAdvancedCategoryRow(
                 "Collapse guards",
-                "Quality and topology guards that block unsafe edge collapses.",
-                scale);
+                "Quality and topology guards that block unsafe edge collapses.");
             ImGui.TableNextRow();
             if (DrawBatchAdvancedFloatCell(
                     "Max edge length factor",
@@ -3040,8 +3037,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var bodyNoOpDistance = advanced.BodyCollisionNoOpDistanceFactor;
             DrawBatchAdvancedCategoryRow(
                 "Body collision",
-                "Controls how the body mesh is used as a collision guard to reduce clothing clipping.",
-                scale);
+                "Controls how the body mesh is used as a collision guard to reduce clothing clipping.");
             ImGui.TableNextRow();
             if (DrawBatchAdvancedFloatCell(
                     "Body collision distance",
@@ -3363,7 +3359,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGui.TableNextColumn();
     }
 
-    private void DrawBatchAdvancedCategoryRow(string label, string tooltip, float scale)
+    private void DrawBatchAdvancedCategoryRow(string label, string tooltip)
     {
         ImGui.TableNextRow();
         ImGui.TableSetColumnIndex(0);
@@ -3876,7 +3872,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
 
-        return rows.FirstOrDefault(r => r.Key == _selectedTextureKey);
+        return rows.FirstOrDefault(r => string.Equals(r.Key, _selectedTextureKey, StringComparison.Ordinal));
 
         void DrawSummaryStat(FontAwesomeIcon icon, Vector4 iconColor, string mainText, string subText, Vector4 subColor, string? extraText = null, Vector4? extraColor = null)
         {
@@ -4129,7 +4125,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             {
                 token.ThrowIfCancellationRequested();
 
-                var sourcePath = entry.FilePaths.FirstOrDefault();
+                var sourcePath = await ResolveBatchModelSourcePathAsync(entry, token).ConfigureAwait(false);
                 _modelDecimationCurrentHash = string.IsNullOrWhiteSpace(sourcePath)
                     ? entry.Hash
                     : Path.GetFileName(sourcePath);
@@ -4188,6 +4184,105 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             _modelDecimationCurrentHash = string.Empty;
             _selectedModelKeys.Clear();
         }
+    }
+
+    private async Task<string?> ResolveBatchModelSourcePathAsync(CharacterAnalyzer.FileDataEntry entry, CancellationToken token)
+    {
+        var fallback = entry.FilePaths.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path));
+        if (entry.FilePaths.Count <= 1)
+        {
+            return fallback;
+        }
+
+        if (entry.GamePaths.Count == 0 || !_ipcManager.Penumbra.APIAvailable)
+        {
+            return null;
+        }
+
+        try
+        {
+            var modelGamePaths = entry.GamePaths
+                .Where(static path => !string.IsNullOrWhiteSpace(path) && path.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (modelGamePaths.Length == 0)
+            {
+                return null;
+            }
+
+            var (resolvedPaths, _) = await _ipcManager.Penumbra
+                .ResolvePathsAsync(modelGamePaths, Array.Empty<string>())
+                .ConfigureAwait(false);
+
+            foreach (var resolvedPath in resolvedPaths)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!TryMatchBatchModelPath(resolvedPath, entry.FilePaths, out var matchedPath))
+                {
+                    continue;
+                }
+
+                return matchedPath;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to resolve active model path for batch decimation {Hash}", entry.Hash);
+        }
+
+        return null;
+    }
+
+    private static bool TryMatchBatchModelPath(string? resolvedPath, IReadOnlyCollection<string> candidates, out string matchedPath)
+    {
+        matchedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(resolvedPath))
+        {
+            return false;
+        }
+
+        var normalizedResolvedPath = NormalizeBatchModelPath(resolvedPath);
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+
+            if (!string.Equals(NormalizeBatchModelPath(candidate), normalizedResolvedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            matchedPath = candidate;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string NormalizeBatchModelPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            path = Path.GetFullPath(path);
+        }
+        catch
+        {
+            // ignore invalid paths
+        }
+
+        return path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+            .TrimEnd(Path.DirectorySeparatorChar);
     }
 
     private ModelDecimationSettings GetBatchDecimationSettings()

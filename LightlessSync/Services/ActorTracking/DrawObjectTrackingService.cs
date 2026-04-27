@@ -28,6 +28,10 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     private readonly ThreadLocal<Queue<nint>> _lastGameObject = new(() => new Queue<nint>());
     private readonly ConcurrentDictionary<nint, GameObjectLink> _drawObjectToGameObject = new();
     private readonly ConcurrentDictionary<nint, DrawObjectLink> _gameObjectToDrawObject = new();
+
+    // Monotonic per-gameObject counter incremented on every successful draw-object link.
+    private readonly ConcurrentDictionary<nint, long> _linkGeneration = new();
+
     private readonly Lock _waiterLock = new();
     private readonly Dictionary<nint, List<TaskCompletionSource<bool>>> _drawLinkWaiters = [];
 
@@ -44,6 +48,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
 
         _mediator.Subscribe<ActorAddressUntrackedMessage>(this, msg => HandleActorUntracked(msg.Address));
         _mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorTracked);
+        _mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorReplaced);
         _mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearMappings());
     }
 
@@ -88,6 +93,9 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         drawObject = link.DrawObject;
         return true;
     }
+
+    public long GetLinkGeneration(nint gameObject)
+        => gameObject != nint.Zero && _linkGeneration.TryGetValue(gameObject, out var generation) ? generation : 0L;
 
     public bool HasDrawObjectLinked(nint gameObject)
     {
@@ -200,6 +208,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     {
         _drawObjectToGameObject.Clear();
         _gameObjectToDrawObject.Clear();
+        _linkGeneration.Clear();
         CompleteAllDrawLinkWaiters(false);
         if (_lastGameObject.IsValueCreated)
         {
@@ -226,6 +235,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             PublishUnlinked(address, drawLink.DrawObject);
         }
 
+        _linkGeneration.TryRemove(address, out _);
         CompleteDrawLinkWaiters(address, false);
     }
 
@@ -235,6 +245,36 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             return;
 
         TryLinkExistingDrawObject(msg.Address);
+    }
+
+    private void HandleActorReplaced(ActorAddressReplacedMessage msg)
+    {
+        if (msg.OldAddress == nint.Zero || msg.NewAddress == nint.Zero || msg.OldAddress == msg.NewAddress)
+            return;
+
+        if (!_gameObjectToDrawObject.TryGetValue(msg.OldAddress, out var oldLink))
+        {
+            TryLinkExistingDrawObject(msg.NewAddress);
+            return;
+        }
+
+        _gameObjectToDrawObject.TryRemove(msg.OldAddress, out _);
+        _gameObjectToDrawObject[msg.NewAddress] = new DrawObjectLink(oldLink.DrawObject, msg.ObjectIndex);
+        _drawObjectToGameObject[oldLink.DrawObject] = new GameObjectLink(msg.NewAddress, msg.ObjectIndex);
+
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "[Draw] actor replace migration: oldActor={OldActor:X} newActor={NewActor:X} drawObject={DrawObject:X}",
+                msg.OldAddress,
+                msg.NewAddress,
+                oldLink.DrawObject);
+        }
+
+        PublishUnlinked(msg.OldAddress, oldLink.DrawObject);
+        PublishLinked(msg.NewAddress, oldLink.DrawObject);
+        CompleteDrawLinkWaiters(msg.OldAddress, false);
+        CompleteDrawLinkWaiters(msg.NewAddress, true);
     }
 
     private void LinkDrawObject(nint gameObject, nint drawObject, ushort objectIndex)
@@ -266,9 +306,10 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
 
         _gameObjectToDrawObject[gameObject] = new DrawObjectLink(drawObject, objectIndex);
         _drawObjectToGameObject[drawObject] = new GameObjectLink(gameObject, objectIndex);
+        var newGeneration = _linkGeneration.AddOrUpdate(gameObject, 1L, (_, current) => current + 1L);
         if (_logger.IsEnabled(LogLevel.Debug))
         {
-            _logger.LogDebug("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
+            _logger.LogDebug("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X} gen={Generation}", gameObject, drawObject, newGeneration);
         }
         CompleteDrawLinkWaiters(gameObject, true);
         PublishLinked(gameObject, drawObject);

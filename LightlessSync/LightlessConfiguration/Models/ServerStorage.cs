@@ -2,6 +2,13 @@
 
 namespace LightlessSync.LightlessConfiguration.Models;
 
+public enum AuthProvider
+{
+    SecretKey = 0,
+    Discord = 1,
+    XIVAuth = 2
+}
+
 [Serializable]
 public class ServerStorage
 {
@@ -11,6 +18,7 @@ public class ServerStorage
     public string ServerName { get; set; } = string.Empty;
     public string ServerUri { get; set; } = string.Empty;
     public bool UseOAuth2 { get; set; } = false;
+    public AuthProvider AuthProvider { get; set; } = AuthProvider.SecretKey;
     public string? OAuthToken { get; set; } = null;
     public HttpTransportType HttpTransportType { get; set; } = HttpTransportType.WebSockets;
 }

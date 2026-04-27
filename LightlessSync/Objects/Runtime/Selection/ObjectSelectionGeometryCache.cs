@@ -1,0 +1,173 @@
+using Dalamud.Plugin.Services;
+using LightlessSync.Objects.Assets;
+using LightlessSync.Objects.Catalog;
+using LightlessSync.Services.ModelDecimation;
+using Microsoft.Extensions.Logging;
+using System.Numerics;
+
+namespace LightlessSync.Objects.Runtime;
+
+internal sealed class ObjectSelectionGeometry
+{
+    public ObjectSelectionGeometry(Vector3[] positions, int[] indices)
+    {
+        Positions = positions;
+        Indices = indices;
+    }
+
+    public Vector3[] Positions { get; }
+    public int[] Indices { get; }
+}
+
+internal sealed class ObjectSelectionGeometryCache
+{
+    private static readonly TimeSpan EntryTtl = TimeSpan.FromMinutes(5);
+
+    private sealed class CacheEntry
+    {
+        public ObjectSelectionGeometry? Geometry { get; init; }
+        public DateTime LastTouchedUtc { get; set; }
+    }
+
+    private readonly ILogger<ObjectSelectionGeometryCache> _logger;
+    private readonly IDataManager _gameData;
+    private readonly Lock _cacheLock = new();
+    private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+    public ObjectSelectionGeometryCache(
+        ILogger<ObjectSelectionGeometryCache> logger,
+        IDataManager gameData)
+    {
+        _logger = logger;
+        _gameData = gameData;
+    }
+
+    public bool TryGetGeometry(string modelPath, out ObjectSelectionGeometry geometry)
+    {
+        geometry = null!;
+        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        {
+            return false;
+        }
+
+        if (TryGetCachedEntry(normalizedPath, out var cachedEntry))
+        {
+            geometry = cachedEntry.Geometry!;
+            return geometry != null;
+        }
+
+        var loadedEntry = LoadGeometryEntry(normalizedPath, DateTime.UtcNow);
+        StoreEntry(normalizedPath, loadedEntry);
+        geometry = loadedEntry.Geometry!;
+        return geometry != null;
+    }
+
+    public void Touch(string modelPath)
+    {
+        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        {
+            return;
+        }
+
+        lock (_cacheLock)
+        {
+            var now = DateTime.UtcNow;
+            TrimExpiredUnsafe(now);
+            if (_cache.TryGetValue(normalizedPath, out var entry))
+            {
+                entry.LastTouchedUtc = now;
+            }
+        }
+    }
+
+    private bool TryGetCachedEntry(string normalizedPath, out CacheEntry cacheEntry)
+    {
+        var now = DateTime.UtcNow;
+        lock (_cacheLock)
+        {
+            TrimExpiredUnsafe(now);
+            if (_cache.TryGetValue(normalizedPath, out var cachedEntry))
+            {
+                cacheEntry = cachedEntry;
+                return true;
+            }
+        }
+
+        cacheEntry = null!;
+        return false;
+    }
+
+    private void StoreEntry(string normalizedPath, CacheEntry cacheEntry)
+    {
+        lock (_cacheLock)
+        {
+            _cache[normalizedPath] = cacheEntry;
+        }
+    }
+
+    private CacheEntry LoadGeometryEntry(string normalizedPath, DateTime touchedUtc)
+    {
+        try
+        {
+            var file = _gameData.GetFile(normalizedPath);
+            if (file is null)
+            {
+                _logger.LogDebug("object selection geometry missing file {ModelPath}", normalizedPath);
+                return new CacheEntry
+                {
+                    LastTouchedUtc = touchedUtc,
+                };
+            }
+
+            if (!MdlDecimator.TryLoadPreviewGeometry(file.Data, out var previewGeometry, out var reason))
+            {
+                _logger.LogDebug(
+                    "object selection geometry decode failed for {ModelPath}: {Reason}",
+                    normalizedPath,
+                    reason ?? "unknown reason");
+                return new CacheEntry
+                {
+                    LastTouchedUtc = touchedUtc,
+                };
+            }
+
+            return new CacheEntry
+            {
+                Geometry = new ObjectSelectionGeometry(
+                    previewGeometry.Positions,
+                    previewGeometry.Indices),
+                LastTouchedUtc = touchedUtc,
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "object selection geometry load failed for {ModelPath}", normalizedPath);
+            return new CacheEntry
+            {
+                LastTouchedUtc = touchedUtc,
+            };
+        }
+    }
+
+    private static bool TryNormalizeModelPath(string modelPath, out string normalizedPath)
+    {
+        normalizedPath = ObjectPathRules.NormalizeGamePath(modelPath);
+        return !string.IsNullOrWhiteSpace(normalizedPath);
+    }
+
+    private void TrimExpiredUnsafe(DateTime nowUtc)
+    {
+        if (_cache.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (path, entry) in _cache.ToArray())
+        {
+            if (nowUtc - entry.LastTouchedUtc >= EntryTtl)
+            {
+                _cache.Remove(path);
+            }
+        }
+    }
+}

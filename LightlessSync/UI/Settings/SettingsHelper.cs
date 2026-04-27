@@ -1,11 +1,19 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.Group;
 using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Events;
 using LightlessSync.UI.Style;
+using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
+using System.Text;
+using System.Text.Json;
 
 namespace LightlessSync.UI.Settings;
 
@@ -202,5 +210,353 @@ public static class SettingsHelper
         ImGui.TextColored(UIColors.Get("LightlessPurple"), label);
         ImGui.TableSetColumnIndex(1);
         ImGui.TableSetColumnIndex(2);
+    }
+
+    private static readonly JsonSerializerOptions DiagnosticsJsonOptions = new() { WriteIndented = true };
+
+    public static string BuildPairDiagnosticsText(Pair pair, PairCollectionView snapshot, EventAggregator eventAggregator, string? penumbraDump = null)
+    {
+        var debugInfo = pair.GetDebugInfo();
+        StringBuilder sb = new();
+        sb.AppendLine("Lightless Pair Diagnostics");
+        sb.AppendLine($"Generated: {DateTime.Now.ToString("G", CultureInfo.CurrentCulture)}");
+        sb.AppendLine();
+
+        sb.AppendLine("Pair");
+        sb.AppendLine($"Alias/UID: {pair.UserData.AliasOrUID}");
+        sb.AppendLine($"UID: {pair.UserData.UID}");
+        sb.AppendLine($"Alias: {(string.IsNullOrEmpty(pair.UserData.Alias) ? "(none)" : pair.UserData.Alias)}");
+        sb.AppendLine($"Player Name: {pair.PlayerName ?? "(not cached)"}");
+        sb.AppendLine($"Handler Ident: {(string.IsNullOrEmpty(pair.Ident) ? "(not bound)" : pair.Ident)}");
+        sb.AppendLine($"Character Id: {FormatCharacterId(pair.PlayerCharacterId)}");
+        sb.AppendLine($"Direct Pair: {FormatBool(pair.IsDirectlyPaired)}");
+        sb.AppendLine($"Individual Status: {pair.IndividualPairStatus}");
+        sb.AppendLine($"Any Connection: {FormatBool(pair.HasAnyConnection())}");
+        sb.AppendLine($"Paused: {FormatBool(pair.IsPaused)}");
+        sb.AppendLine($"Visible: {FormatBool(pair.IsVisible)}");
+        sb.AppendLine($"Online: {FormatBool(pair.IsOnline)}");
+        sb.AppendLine($"Has Handler: {FormatBool(debugInfo.HasHandler)}");
+        sb.AppendLine($"Handler Initialized: {FormatBool(debugInfo.HandlerInitialized)}");
+        sb.AppendLine($"Handler Visible: {FormatBool(debugInfo.HandlerVisible)}");
+        sb.AppendLine($"Handler Scheduled For Deletion: {FormatBool(debugInfo.HandlerScheduledForDeletion)}");
+        sb.AppendLine($"Note: {pair.GetNote() ?? "(none)"}");
+
+        sb.AppendLine();
+        sb.AppendLine("Applied Data");
+        sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
+        sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");
+        sb.AppendLine($"Effective VRAM: {FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes)}");
+        sb.AppendLine($"Last Triangles: {(pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture))}");
+        sb.AppendLine($"Effective Triangles: {(pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture))}");
+
+        sb.AppendLine();
+        sb.AppendLine("Last Received Character Data");
+        var lastData = pair.LastReceivedCharacterData;
+        if (lastData is null)
+        {
+            sb.AppendLine("None");
+        }
+        else
+        {
+            var fileReplacementCount = lastData.FileReplacements.Values.Sum(list => list?.Count ?? 0);
+            var totalGamePaths = lastData.FileReplacements.Values.Sum(list => list?.Sum(replacement => replacement.GamePaths.Length) ?? 0);
+            sb.AppendLine($"File replacements: {fileReplacementCount} entries across {totalGamePaths} game paths.");
+            sb.AppendLine($"Customize+: {lastData.CustomizePlusData.Count}, Glamourer entries: {lastData.GlamourerData.Count}");
+            sb.AppendLine($"Manipulation length: {lastData.ManipulationData.Length}, Heels set: {FormatBool(!string.IsNullOrEmpty(lastData.HeelsData))}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Application Timeline");
+        sb.AppendLine($"Last Data Received: {FormatTimestamp(debugInfo.LastDataReceivedAt)}");
+        sb.AppendLine($"Last Apply Attempt: {FormatTimestamp(debugInfo.LastApplyAttemptAt)}");
+        sb.AppendLine($"Last Successful Apply: {FormatTimestamp(debugInfo.LastSuccessfulApplyAt)}");
+        sb.AppendLine($"Last Download Cancel: {FormatTimestamp(debugInfo.LastDownloadCancelAt)}");
+        if (!string.IsNullOrEmpty(debugInfo.LastDownloadCancelReason))
+        {
+            sb.AppendLine($"Cancel Reason: {debugInfo.LastDownloadCancelReason}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Visibility Debug");
+        var visibility = debugInfo.Visibility;
+        sb.AppendLine($"Hooks Active: {FormatBool(visibility.HooksActive)}");
+        sb.AppendLine($"Handler Address: {FormatAddress(visibility.HandlerAddress)}");
+        sb.AppendLine($"Current Tracked Address: {FormatAddress(visibility.CurrentTrackedAddress)}");
+        sb.AppendLine($"Last Known Address: {FormatAddress(visibility.LastKnownAddress)}");
+        sb.AppendLine($"Last Known Name: {(string.IsNullOrEmpty(visibility.LastKnownName) ? "(none)" : visibility.LastKnownName)}");
+        sb.AppendLine($"Actor Tracked: {FormatBool(visibility.IsTracked)}");
+        sb.AppendLine($"Tracked Address (by Hash): {FormatAddress(visibility.TrackedAddressByHash)}");
+        sb.AppendLine($"Resolved Hash: {(string.IsNullOrEmpty(visibility.ResolvedHash) ? "(none)" : visibility.ResolvedHash)}");
+        sb.AppendLine($"Last Visibility Loss: {FormatTimestamp(visibility.LastVisibilityLossAt)}");
+        if (!string.IsNullOrEmpty(visibility.LastVisibilityLossReason))
+        {
+            sb.AppendLine($"Visibility Loss Reason: {visibility.LastVisibilityLossReason}");
+        }
+
+        if (!string.IsNullOrEmpty(debugInfo.LastFailureReason))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"Last failure: {debugInfo.LastFailureReason}");
+            if (debugInfo.BlockingConditions.Count > 0)
+            {
+                sb.AppendLine("Blocking conditions:");
+                foreach (var condition in debugInfo.BlockingConditions)
+                {
+                    sb.AppendLine($"- {condition}");
+                }
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Application & Download State");
+        sb.AppendLine($"Applying Data: {FormatBool(debugInfo.IsApplying)}");
+        sb.AppendLine($"Downloading: {FormatBool(debugInfo.IsDownloading)}");
+        sb.AppendLine($"Pending Downloads: {debugInfo.PendingDownloadCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Forbidden Downloads: {debugInfo.ForbiddenDownloadCount.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Critical Mods: {debugInfo.MissingCriticalMods.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Non-Critical Mods: {debugInfo.MissingNonCriticalMods.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Forbidden Mods: {debugInfo.MissingForbiddenMods.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Missing Invalid Mods: {debugInfo.MissingInvalidMods.ToString(CultureInfo.InvariantCulture)}");
+
+        sb.AppendLine();
+        sb.AppendLine("Apply Lane Metrics");
+        AppendPairApplyMetricsClipboard(sb, debugInfo.ApplyMetrics);
+
+        if (debugInfo.DownloadManagerDiagnostics is { } dlDiag)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Download Manager");
+            foreach (var (key, value) in dlDiag)
+            {
+                sb.AppendLine($"{key}: {value}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Syncshell Memberships");
+        if (snapshot.PairsWithGroups.TryGetValue(pair, out var groups) && groups.Count > 0)
+        {
+            foreach (var group in groups.OrderBy(g => g.Group.AliasOrGID, StringComparer.OrdinalIgnoreCase))
+            {
+                var flags = group.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var info) ? info : GroupPairUserInfo.None;
+                var flagLabel = flags switch
+                {
+                    GroupPairUserInfo.None => string.Empty,
+                    _ => $" ({string.Join(", ", GetGroupInfoFlags(flags))})"
+                };
+                sb.AppendLine($"{group.Group.AliasOrGID} [{group.Group.GID}]{flagLabel}");
+            }
+        }
+        else
+        {
+            sb.AppendLine("Not a member of any syncshells.");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Pair DTO Snapshot");
+        if (pair.UserPair is null)
+        {
+            sb.AppendLine("(unavailable)");
+        }
+        else
+        {
+            sb.AppendLine(JsonSerializer.Serialize(pair.UserPair, DiagnosticsJsonOptions));
+        }
+
+        var relevantEvents = GetRelevantPairEvents(eventAggregator, pair, 40);
+        sb.AppendLine();
+        sb.AppendLine("Recent Events");
+        if (relevantEvents.Count == 0)
+        {
+            sb.AppendLine("No recent events were logged for this pair.");
+        }
+        else
+        {
+            foreach (var ev in relevantEvents)
+            {
+                var timestamp = ev.EventTime.ToString("T", CultureInfo.CurrentCulture);
+                sb.AppendLine($"{timestamp} [{ev.EventSource}] {ev.EventSeverity}: {ev.Message}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Penumbra Collection");
+        sb.AppendLine($"Collection ID: {(debugInfo.PenumbraCollectionId == Guid.Empty ? "(none)" : debugInfo.PenumbraCollectionId.ToString())}");
+        sb.AppendLine($"Object Index: {(debugInfo.LastKnownObjectIndex == ushort.MaxValue ? "(unknown)" : debugInfo.LastKnownObjectIndex.ToString(CultureInfo.InvariantCulture))}");
+        if (penumbraDump is not null)
+        {
+            sb.AppendLine(penumbraDump);
+        }
+
+        return sb.ToString();
+    }
+
+    public static void AppendPairApplyMetricsClipboard(StringBuilder sb, PairApplyMetricsInfo metrics)
+    {
+        if (metrics.Lanes.Count == 0)
+        {
+            sb.AppendLine("No apply metrics available.");
+            return;
+        }
+
+        foreach (var lane in metrics.Lanes)
+        {
+            sb.AppendLine($"{lane.Lane} Lane");
+            sb.AppendLine($"Dispatch Count: {lane.DispatchCount.ToString(CultureInfo.InvariantCulture)}");
+            sb.AppendLine($"Drop Count: {lane.DropCount.ToString(CultureInfo.InvariantCulture)}");
+            sb.AppendLine($"Cancel Count: {lane.CancelCount.ToString(CultureInfo.InvariantCulture)}");
+            if (!string.IsNullOrEmpty(lane.LastDropReason))
+            {
+                sb.AppendLine($"Last Drop Reason: {lane.LastDropReason}");
+            }
+
+            if (!string.IsNullOrEmpty(lane.LastCancelReason))
+            {
+                sb.AppendLine($"Last Cancel Reason: {lane.LastCancelReason}");
+            }
+
+            if (lane.StageDurations.Count > 0)
+            {
+                sb.AppendLine("Stage Totals:");
+                foreach (var stage in lane.StageDurations)
+                {
+                    sb.AppendLine($"- {stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
+                }
+            }
+
+            sb.AppendLine();
+        }
+    }
+
+    public static async Task<string?> BuildPenumbraCollectionDumpAsync(Pair pair, PairDebugInfo debugInfo, IpcManager ipcManager, ILogger logger)
+    {
+        if (debugInfo.LastKnownObjectIndex == ushort.MaxValue)
+        {
+            return null;
+        }
+
+        try
+        {
+            var sb = new StringBuilder();
+            var isVisible = pair.IsVisible;
+            sb.AppendLine($"Lightless Collection ID: {debugInfo.PenumbraCollectionId}");
+            sb.AppendLine($"Object Index: {debugInfo.LastKnownObjectIndex}");
+            sb.AppendLine($"Pair Visible: {isVisible}");
+            sb.AppendLine();
+
+            if (isVisible)
+            {
+                var collectionInfo = await ipcManager.Penumbra.GetCollectionForObjectAsync(debugInfo.LastKnownObjectIndex).ConfigureAwait(false);
+                if (collectionInfo.HasValue)
+                {
+                    var (objectValid, individualSet, collectionId, collectionName) = collectionInfo.Value;
+                    sb.AppendLine("GetCollectionForObject:");
+                    sb.AppendLine($"  Object Valid: {objectValid}");
+                    sb.AppendLine($"  Individual Set: {individualSet}");
+                    sb.AppendLine($"  Effective Collection: {collectionName} ({collectionId})");
+                    sb.AppendLine($"  Matches Lightless Collection: {collectionId == debugInfo.PenumbraCollectionId}");
+                }
+                else
+                {
+                    sb.AppendLine("GetCollectionForObject: Penumbra unavailable");
+                }
+            }
+            else
+            {
+                sb.AppendLine("GetCollectionForObject: skipped (pair not visible)");
+            }
+
+            sb.AppendLine();
+
+            var appliedModPaths = pair.LastAppliedModPaths;
+            if (appliedModPaths is not null)
+            {
+                sb.AppendLine($"Lightless Applied Mod Paths ({appliedModPaths.Count} entries):");
+                foreach (var (gamePath, localPath) in appliedModPaths.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine($"  {gamePath} -> {localPath}");
+                }
+                sb.AppendLine($"  ManipulationData length: {pair.LastAppliedManipulationData?.Length ?? 0}");
+            }
+            else
+            {
+                sb.AppendLine("Lightless Applied Mod Paths: no data has been applied yet");
+            }
+
+            sb.AppendLine();
+
+            if (isVisible)
+            {
+                var resourcePaths = await ipcManager.Penumbra.GetGameObjectResourcePathsAsync(logger, debugInfo.LastKnownObjectIndex).ConfigureAwait(false);
+                if (resourcePaths is not null)
+                {
+                    sb.AppendLine($"Penumbra Effective Paths ({resourcePaths.Count} entries):");
+                    foreach (var (gamePath, resolvedPaths) in resourcePaths.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        foreach (var resolved in resolvedPaths)
+                        {
+                            sb.AppendLine($"  {gamePath} -> {resolved}");
+                        }
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("Penumbra Effective Paths: null (object may not be loaded)");
+                }
+            }
+            else
+            {
+                sb.AppendLine("Penumbra Effective Paths: skipped (pair not visible)");
+            }
+
+            return sb.ToString();
+        }
+        catch (Exception ex)
+        {
+            return $"Error querying Penumbra: {ex.Message}";
+        }
+    }
+
+    public static List<Event> GetRelevantPairEvents(EventAggregator eventAggregator, Pair pair, int maxEvents)
+    {
+        var events = eventAggregator.EventList.Value;
+        var alias = pair.UserData.Alias;
+        var aliasOrUid = pair.UserData.AliasOrUID;
+        var rawUid = pair.UserData.UID;
+        var playerName = pair.PlayerName;
+
+        return events.Where(e =>
+                EventMatchesIdentifier(e, rawUid)
+                || EventMatchesIdentifier(e, aliasOrUid)
+                || EventMatchesIdentifier(e, alias)
+                || (!string.IsNullOrEmpty(playerName) && string.Equals(e.Character, playerName, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(e => e.EventTime)
+            .Take(maxEvents)
+            .ToList();
+    }
+
+    public static IEnumerable<string> GetGroupInfoFlags(GroupPairUserInfo info)
+    {
+        if (info.HasFlag(GroupPairUserInfo.IsModerator))
+        {
+            yield return "Moderator";
+        }
+
+        if (info.HasFlag(GroupPairUserInfo.IsPinned))
+        {
+            yield return "Pinned";
+        }
+    }
+
+    public static bool EventMatchesIdentifier(Event evt, string? identifier)
+    {
+        if (string.IsNullOrWhiteSpace(identifier))
+        {
+            return false;
+        }
+
+        return (!string.IsNullOrEmpty(evt.UserId) && string.Equals(evt.UserId, identifier, StringComparison.OrdinalIgnoreCase))
+               || (!string.IsNullOrEmpty(evt.AliasOrUid) && string.Equals(evt.AliasOrUid, identifier, StringComparison.OrdinalIgnoreCase))
+               || (!string.IsNullOrEmpty(evt.UID) && string.Equals(evt.UID, identifier, StringComparison.OrdinalIgnoreCase));
     }
 }

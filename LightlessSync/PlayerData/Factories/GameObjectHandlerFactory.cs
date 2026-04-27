@@ -1,6 +1,7 @@
 ﻿using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -26,16 +27,18 @@ public class GameObjectHandlerFactory
         _serviceProvider = serviceProvider;
     }
 
-    public async Task<GameObjectHandler> Create(ObjectKind objectKind, Func<nint> getAddressFunc, bool isWatched = false)
+    public async Task<GameObjectHandler> Create(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false)
     {
         var dalamudUtilService = _serviceProvider.GetRequiredService<DalamudUtilService>();
+        var actorObjectService = _serviceProvider.GetRequiredService<ActorObjectService>();
         return await dalamudUtilService.RunOnFrameworkThread(() => new GameObjectHandler(
             _loggerFactory.CreateLogger<GameObjectHandler>(),
             _performanceCollectorService,
             _lightlessMediator,
             dalamudUtilService,
+            actorObjectService,
             objectKind,
             getAddressFunc,
-            isWatched)).ConfigureAwait(false);
+            isPlayerRelated)).ConfigureAwait(false);
     }
 }

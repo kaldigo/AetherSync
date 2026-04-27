@@ -6,122 +6,102 @@ using Microsoft.Extensions.Logging;
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> apply guard decision coordinator backed by runtime callbacks </summary>
-internal sealed class PairApplyGuards : IPairApplyGuards
+internal sealed class PairApplyGuards(
+    ILogger logger,
+    LightlessMediator mediator,
+    PairApplyGuards.Runtime runtime)
 {
-    private readonly ILogger _logger;
-    private readonly LightlessMediator _mediator;
-    private readonly Func<string?> _playerName;
-    private readonly Func<string> _logIdentifier;
-    private readonly Func<bool> _isInCombat;
-    private readonly Func<bool> _isPerforming;
-    private readonly Func<bool> _isInCutscene;
-    private readonly Func<bool> _isInGpose;
-    private readonly Func<bool> _isPenumbraAvailable;
-    private readonly Func<bool> _isGlamourerAvailable;
-    private readonly Action<Guid, CharacterData, bool> _setDowntimeData;
-    private readonly Action<bool> _setUploading;
-    private readonly Action<string, string> _recordFailure;
-    private readonly Func<bool> _isCharaHandlerNull;
-    private readonly Func<bool> _isPlayerPointerZero;
-    private readonly Action<Guid, string> _logApplyCheckState;
-    private readonly Action<Guid, CharacterData, bool, string, string> _captureDeferredApplyState;
+    private const string RuntimeUnavailableReason = "Cannot apply character data: you are in GPose, a Cutscene or Penumbra/Glamourer is not available";
 
-    public PairApplyGuards(
-        ILogger logger,
-        LightlessMediator mediator,
-        Func<string?> playerName,
-        Func<string> logIdentifier,
-        Func<bool> isInCombat,
-        Func<bool> isPerforming,
-        Func<bool> isInCutscene,
-        Func<bool> isInGpose,
-        Func<bool> isPenumbraAvailable,
-        Func<bool> isGlamourerAvailable,
-        Action<Guid, CharacterData, bool> setDowntimeData,
-        Action<bool> setUploading,
-        Action<string, string> recordFailure,
-        Func<bool> isCharaHandlerNull,
-        Func<bool> isPlayerPointerZero,
-        Action<Guid, string> logApplyCheckState,
-        Action<Guid, CharacterData, bool, string, string> captureDeferredApplyState)
-    {
-        _logger = logger;
-        _mediator = mediator;
-        _playerName = playerName;
-        _logIdentifier = logIdentifier;
-        _isInCombat = isInCombat;
-        _isPerforming = isPerforming;
-        _isInCutscene = isInCutscene;
-        _isInGpose = isInGpose;
-        _isPenumbraAvailable = isPenumbraAvailable;
-        _isGlamourerAvailable = isGlamourerAvailable;
-        _setDowntimeData = setDowntimeData;
-        _setUploading = setUploading;
-        _recordFailure = recordFailure;
-        _isCharaHandlerNull = isCharaHandlerNull;
-        _isPlayerPointerZero = isPlayerPointerZero;
-        _logApplyCheckState = logApplyCheckState;
-        _captureDeferredApplyState = captureDeferredApplyState;
-    }
+    internal sealed record Runtime(
+        Func<string?> PlayerName,
+        Func<string> LogIdentifier,
+        Func<bool> IsInCombat,
+        Func<bool> IsPerforming,
+        Func<bool> IsInCutscene,
+        Func<bool> IsInGpose,
+        Func<bool> IsApplyBlockedDuringLoadScreen,
+        Func<bool> IsPenumbraAvailable,
+        Func<bool> IsGlamourerAvailable,
+        Action<Guid, PairInboundUpdate, IReadOnlyList<PairInboundDeltaHint>?> SetDowntimeData,
+        Action<bool> SetUploading,
+        Action<string, string> RecordFailure,
+        Func<bool> IsCharaHandlerNull,
+        Func<bool> IsPlayerPointerZero,
+        Action<Guid, string> LogApplyCheckState,
+        Action<Guid, PairInboundUpdate, IReadOnlyList<PairInboundDeltaHint>?, string, string> CaptureDeferredApplyState);
 
-    public bool TryDeferForRuntimeState(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization, UserData user)
+    public bool TryDeferForRuntimeState(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, UserData user)
     {
-        if (_isInCombat() || _isPerforming())
+        if (runtime.IsInCombat() || runtime.IsPerforming())
         {
             const string reason = "Cannot apply character data: you are in combat or performing music, deferring application";
-            _mediator.Publish(new EventMessage(new Event(_playerName(), user, nameof(PairHandler), EventSeverity.Warning, reason)));
-            _logger.LogDebug("[BASE-{appBase}] Received data but player is in combat or performing", applicationBase);
-            _setDowntimeData(applicationBase, characterData, forceApplyCustomization);
-            _setUploading(false);
-            _logApplyCheckState(applicationBase, "CombatOrPerformance");
+            mediator.Publish(new EventMessage(new Event(runtime.PlayerName(), user, nameof(PairHandler), EventSeverity.Warning, reason)));
+            logger.LogDebug("[BASE-{appBase}] Received data but player is in combat or performing", applicationBase);
+            runtime.SetDowntimeData(applicationBase, inboundUpdate, deltaHints);
+            runtime.SetUploading(false);
+            runtime.LogApplyCheckState(applicationBase, "CombatOrPerformance");
             return true;
         }
 
-        if (_isInCutscene() || _isInGpose())
+        if (runtime.IsInCutscene() || runtime.IsInGpose())
         {
-            const string reason = "Cannot apply character data: you are in GPose, a Cutscene or Penumbra/Glamourer is not available";
-            _mediator.Publish(new EventMessage(new Event(_playerName(), user, nameof(PairHandler), EventSeverity.Warning, reason)));
-            _logger.LogInformation(
+            mediator.Publish(new EventMessage(new Event(runtime.PlayerName(), user, nameof(PairHandler), EventSeverity.Warning, RuntimeUnavailableReason)));
+            logger.LogInformation(
                 "[BASE-{appbase}] Application of data for {player} while in cutscene/gpose or Penumbra/Glamourer unavailable, returning",
                 applicationBase,
-                _logIdentifier());
-            _recordFailure(reason, "CutsceneOrGpose");
-            _setUploading(false);
-            _logApplyCheckState(applicationBase, "CutsceneOrGpose");
+                runtime.LogIdentifier());
+            runtime.RecordFailure(RuntimeUnavailableReason, "CutsceneOrGpose");
+            runtime.SetUploading(false);
+            runtime.LogApplyCheckState(applicationBase, "CutsceneOrGpose");
             return true;
         }
 
-        if (_isPenumbraAvailable() && _isGlamourerAvailable())
+        if (runtime.IsApplyBlockedDuringLoadScreen())
+        {
+            logger.LogDebug("[BASE-{appBase}] Deferring apply for {handler}: load screen still active",
+                applicationBase,
+                runtime.LogIdentifier());
+            runtime.SetUploading(false);
+            runtime.LogApplyCheckState(applicationBase, "LoadScreen");
+            runtime.CaptureDeferredApplyState(applicationBase, inboundUpdate, deltaHints, "LoadScreen", "Load screen active");
+            return true;
+        }
+
+        if (runtime.IsPenumbraAvailable() && runtime.IsGlamourerAvailable())
         {
             return false;
         }
 
-        const string unavailableReason = "Cannot apply character data: you are in GPose, a Cutscene or Penumbra/Glamourer is not available";
-        _mediator.Publish(new EventMessage(new Event(_playerName(), user, nameof(PairHandler), EventSeverity.Warning, unavailableReason)));
-        _logger.Log(LogLevel.Information,
-            "[BASE-{appbase}] Application of data for {player} while in cutscene/gpose or Penumbra/Glamourer unavailable, returning", applicationBase, _logIdentifier());
-        _recordFailure(unavailableReason, "PluginUnavailable");
-        _setUploading(false);
-        _logApplyCheckState(applicationBase, "PluginUnavailable");
+        mediator.Publish(new EventMessage(new Event(runtime.PlayerName(), user, nameof(PairHandler), EventSeverity.Warning, RuntimeUnavailableReason)));
+        logger.LogInformation(
+            "[BASE-{appbase}] Application of data for {player} while in cutscene/gpose or Penumbra/Glamourer unavailable, returning",
+            applicationBase,
+            runtime.LogIdentifier());
+        runtime.RecordFailure(RuntimeUnavailableReason, "PluginUnavailable");
+        runtime.SetUploading(false);
+        runtime.LogApplyCheckState(applicationBase, "PluginUnavailable");
         return true;
     }
 
-    public void HandleInvalidHandlerApply(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization, UserData user)
+    public void HandleInvalidHandlerApply(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, UserData user)
     {
-        _mediator.Publish(new EventMessage(new Event(_playerName(), user, nameof(PairHandler), EventSeverity.Warning,
+        mediator.Publish(new EventMessage(new Event(runtime.PlayerName(), user, nameof(PairHandler), EventSeverity.Warning,
             "Cannot apply character data: Receiving Player is in an invalid state, deferring application")));
-        _logger.LogDebug("[BASE-{appBase}] Received data but player was in invalid state, charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull}",
-            applicationBase, _isCharaHandlerNull(), _isPlayerPointerZero());
-        _logApplyCheckState(applicationBase, "InvalidState");
-        _captureDeferredApplyState(applicationBase, characterData, forceApplyCustomization, "InvalidState", "Invalid state");
+        logger.LogDebug("[BASE-{appBase}] Received data but player was in invalid state, charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull}",
+            applicationBase, runtime.IsCharaHandlerNull(), runtime.IsPlayerPointerZero());
+        runtime.LogApplyCheckState(applicationBase, "InvalidState");
+        runtime.SetUploading(false);
+        runtime.CaptureDeferredApplyState(applicationBase, inboundUpdate, deltaHints, "InvalidState", "Invalid state");
     }
 
-    public void HandleNotReadyHandlerApply(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization, UserData user)
+    public void HandleNotReadyHandlerApply(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, UserData user)
     {
         _ = user;
-        _logger.LogDebug("[BASE-{appBase}] Deferring apply for {handler}: tracked actor is present but handler is not ready yet (charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull})",
-            applicationBase, _logIdentifier(), _isCharaHandlerNull(), _isPlayerPointerZero());
-        _logApplyCheckState(applicationBase, "ActorNotReady");
-        _captureDeferredApplyState(applicationBase, characterData, forceApplyCustomization, "ActorNotReady", "Actor not ready");
+        logger.LogDebug("[BASE-{appBase}] Deferring apply for {handler}: tracked actor is present but handler is not ready yet (charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull})",
+            applicationBase, runtime.LogIdentifier(), runtime.IsCharaHandlerNull(), runtime.IsPlayerPointerZero());
+        runtime.LogApplyCheckState(applicationBase, "ActorNotReady");
+        runtime.SetUploading(false);
+        runtime.CaptureDeferredApplyState(applicationBase, inboundUpdate, deltaHints, "ActorNotReady", "Actor not ready");
     }
 }

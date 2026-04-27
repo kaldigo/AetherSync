@@ -1,7 +1,6 @@
 using Dalamud.Plugin;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using System.Linq;
 
 namespace LightlessSync.Interop.Ipc.Framework;
 

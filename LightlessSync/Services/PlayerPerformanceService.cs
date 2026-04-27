@@ -9,18 +9,21 @@ using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
 using System.Collections.Concurrent;
+using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.Services.Mediator;
 
 namespace LightlessSync.Services;
 
-public class PlayerPerformanceService
+public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHostedService
 {
+    private CancellationTokenSource? _bgTaskCts;
+    private Task? _bgTask;
     private const int HashListCacheLimit = 2048;
 
     private readonly FileCacheManager _fileCacheManager;
     private readonly XivDataAnalyzer _xivDataAnalyzer;
-    private readonly ILogger<PlayerPerformanceService> _logger;
-    private readonly LightlessMediator _mediator;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly TextureDownscaleService _textureDownscaleService;
@@ -33,23 +36,55 @@ public class PlayerPerformanceService
         PlayerPerformanceConfigService playerPerformanceConfigService, FileCacheManager fileCacheManager,
         XivDataAnalyzer xivDataAnalyzer, TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService, PairPerformanceMetricsCache performanceMetricsCache)
+        : base(logger, mediator)
     {
-        _logger = logger;
-        _mediator = mediator;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _fileCacheManager = fileCacheManager;
         _xivDataAnalyzer = xivDataAnalyzer;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _performanceMetricsCache = performanceMetricsCache;
+
+        Mediator.Subscribe<UnpauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
+        Mediator.Subscribe<CyclePauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
+    }
+
+    private void RemoveTrackedPlayer(string uid)
+    {
+        if (_playerPerformanceConfigService.Current.AutoPausedPlayers.Remove(uid))
+        {
+            _playerPerformanceConfigService.Save();
+        }
+    }
+
+    private readonly record struct CharacterDataPerformanceDataView(CharacterData CharacterData) : IPlayerPerformanceDataView
+    {
+        public string? ReplacementSetCacheKey => TryGetDataHash(CharacterData);
+
+        public bool TryGetFileReplacements(API.Data.Enum.ObjectKind objectKind, out IReadOnlyList<FileReplacementData>? replacements)
+        {
+            if (CharacterData.FileReplacements.TryGetValue(objectKind, out var list))
+            {
+                replacements = list;
+                return true;
+            }
+
+            replacements = null;
+            return false;
+        }
     }
 
     public async Task<bool> CheckBothThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
     {
+        return await CheckBothThresholds(pairHandler, new CharacterDataPerformanceDataView(charaData)).ConfigureAwait(false);
+    }
+
+    internal async Task<bool> CheckBothThresholds(IPairPerformanceSubject pairHandler, IPlayerPerformanceDataView dataView)
+    {
         var config = _playerPerformanceConfigService.Current;
-        bool notPausedAfterVram = ComputeAndAutoPauseOnVRAMUsageThresholds(pairHandler, charaData, []);
+        bool notPausedAfterVram = ComputeAndAutoPauseOnVRAMUsageThresholds(pairHandler, dataView, []);
         if (!notPausedAfterVram) return false;
-        bool notPausedAfterTris = await CheckTriangleUsageThresholds(pairHandler, charaData).ConfigureAwait(false);
+        bool notPausedAfterTris = await CheckTriangleUsageThresholds(pairHandler, dataView).ConfigureAwait(false);
         if (!notPausedAfterTris) return false;
 
         if (config.UIDsToIgnore
@@ -77,13 +112,13 @@ public class PlayerPerformanceService
 
         if (exceedsVram)
         {
-            _mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
+            Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
                 $"Exceeds VRAM threshold: ({UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeWarningThresholdMiB} MiB)")));
         }
 
         if (exceedsTris)
         {
-            _mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
+            Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
                 $"Exceeds triangle threshold: ({triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles)")));
         }
 
@@ -106,7 +141,7 @@ public class PlayerPerformanceService
                     $"{UiSharedService.ByteToString(vramUsage, true)}/{config.VRAMSizeWarningThresholdMiB} MiB and {triUsage}/{config.TrisWarningThresholdThousands * 1000} triangles";
             }
 
-            _mediator.Publish(new PerformanceNotificationMessage(
+            Mediator.Publish(new PerformanceNotificationMessage(
                 $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeds performance threshold(s)",
                 warningText,
                 pairHandler.UserData,
@@ -119,19 +154,24 @@ public class PlayerPerformanceService
 
     public async Task<bool> CheckTriangleUsageThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
     {
+        return await CheckTriangleUsageThresholds(pairHandler, new CharacterDataPerformanceDataView(charaData)).ConfigureAwait(false);
+    }
+
+    internal async Task<bool> CheckTriangleUsageThresholds(IPairPerformanceSubject pairHandler, IPlayerPerformanceDataView dataView)
+    {
         var config = _playerPerformanceConfigService.Current;
 
         long triUsage = 0;
         long effectiveTriUsage = 0;
 
-        if (!charaData.FileReplacements.TryGetValue(API.Data.Enum.ObjectKind.Player, out List<FileReplacementData>? playerReplacements))
+        if (!TryGetPlayerReplacements(dataView, out var playerReplacements))
         {
             pairHandler.LastAppliedDataTris = 0;
             pairHandler.LastAppliedApproximateEffectiveTris = 0;
             return true;
         }
 
-        var moddedModelHashes = GetPlayerModelHashes(charaData, playerReplacements);
+        var moddedModelHashes = GetPlayerModelHashes(dataView, playerReplacements);
 
         foreach (var hash in moddedModelHashes)
         {
@@ -148,7 +188,7 @@ public class PlayerPerformanceService
         pairHandler.LastAppliedDataTris = triUsage;
         pairHandler.LastAppliedApproximateEffectiveTris = effectiveTriUsage;
 
-        _logger.LogDebug("Calculated triangle usage for {p}", pairHandler);
+        Logger.LogDebug("Calculated triangle usage for {p}", pairHandler);
 
         // no warning of any kind on ignored pairs
         if (config.UIDsToIgnore
@@ -164,17 +204,22 @@ public class PlayerPerformanceService
             var message = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeded your configured triangle auto pause threshold and has been automatically paused\n" +
                 $"{triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles";
             
-            _mediator.Publish(new PerformanceNotificationMessage(
+            Mediator.Publish(new PerformanceNotificationMessage(
                 $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) automatically paused",
                 message,
                 pairHandler.UserData,
                 true,
                 pairHandler.PlayerName));
 
-            _mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
+            Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
                 $"Exceeds triangle threshold: automatically paused ({triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles)")));
 
-            _mediator.Publish(new PauseMessage(pairHandler.UserData));
+            Mediator.Publish(new PauseMessage(pairHandler.UserData));
+
+            Logger.LogInformation("AUTO-PAUSE: Player {name} ({uid}) exceeded triangle threshold ({tris}/{limit})",
+                pairHandler.PlayerName, pairHandler.UserData.AliasOrUID, triUsage, config.TrisAutoPauseThresholdThousands * 1000);
+
+            RecordAutoPause(pairHandler.PlayerName, pairHandler.UserData, $"Triangle threshold exceeded: {triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles");
 
             return false;
         }
@@ -188,9 +233,22 @@ public class PlayerPerformanceService
         List<DownloadFileTransfer> toDownloadFiles,
         bool commitMetrics = true)
     {
+        return ComputeAndAutoPauseOnVRAMUsageThresholds(
+            pairHandler,
+            new CharacterDataPerformanceDataView(charaData),
+            toDownloadFiles,
+            commitMetrics);
+    }
+
+    internal bool ComputeAndAutoPauseOnVRAMUsageThresholds(
+        IPairPerformanceSubject pairHandler,
+        IPlayerPerformanceDataView dataView,
+        List<DownloadFileTransfer> toDownloadFiles,
+        bool commitMetrics = true)
+    {
         var config = _playerPerformanceConfigService.Current;
 
-        if (!charaData.FileReplacements.TryGetValue(API.Data.Enum.ObjectKind.Player, out List<FileReplacementData>? playerReplacements))
+        if (!TryGetPlayerReplacements(dataView, out var playerReplacements))
         {
             if (commitMetrics)
             {
@@ -201,7 +259,7 @@ public class PlayerPerformanceService
             return true;
         }
 
-        var moddedTextureHashes = GetPlayerTextureHashes(charaData, playerReplacements);
+        var moddedTextureHashes = GetPlayerTextureHashes(dataView, playerReplacements);
 
         var pendingRawSizes = BuildDownloadRawSizeLookup(toDownloadFiles);
         var (vramUsage, effectiveVramUsage) = CalculateVramUsage(pairHandler, moddedTextureHashes, pendingRawSizes, allowDiskFallback: commitMetrics);
@@ -212,7 +270,7 @@ public class PlayerPerformanceService
             pairHandler.LastAppliedApproximateEffectiveVRAMBytes = effectiveVramUsage;
         }
 
-        _logger.LogDebug("{mode} VRAM usage for {p}", commitMetrics ? "Calculated" : "Estimated", pairHandler);
+        Logger.LogDebug("{mode} VRAM usage for {p}", commitMetrics ? "Calculated" : "Estimated", pairHandler);
 
         // no warning of any kind on ignored pairs
         if (config.UIDsToIgnore
@@ -228,17 +286,22 @@ public class PlayerPerformanceService
             var message = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeded your configured VRAM auto pause threshold and has been automatically paused\n" +
                 $"{UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeAutoPauseThresholdMiB}MiB";
 
-            _mediator.Publish(new PerformanceNotificationMessage(
+            Mediator.Publish(new PerformanceNotificationMessage(
                 $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) automatically paused",
                 message,
                 pairHandler.UserData,
                 true,
                 pairHandler.PlayerName));
 
-            _mediator.Publish(new PauseMessage(pairHandler.UserData));
+            Mediator.Publish(new PauseMessage(pairHandler.UserData));
 
-            _mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
+            Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
                 $"Exceeds VRAM threshold: automatically paused ({UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeAutoPauseThresholdMiB} MiB)")));
+
+            Logger.LogInformation("AUTO-PAUSE: Player {name} ({uid}) exceeded VRAM threshold ({vram}/{limit} MiB)",
+                pairHandler.PlayerName, pairHandler.UserData.AliasOrUID, UiSharedService.ByteToString(vramUsage, addSuffix: true), config.VRAMSizeAutoPauseThresholdMiB);
+
+            RecordAutoPause(pairHandler.PlayerName, pairHandler.UserData, $"VRAM threshold exceeded: {UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeAutoPauseThresholdMiB} MiB");
 
             return false;
         }
@@ -297,9 +360,22 @@ public class PlayerPerformanceService
         cache[key] = values;
     }
 
-    private string[] GetPlayerTextureHashes(CharacterData charaData, List<FileReplacementData> playerReplacements)
+    private static bool TryGetPlayerReplacements(IPlayerPerformanceDataView dataView, out IReadOnlyList<FileReplacementData> playerReplacements)
     {
-        var dataHash = TryGetDataHash(charaData);
+        if (dataView.TryGetFileReplacements(API.Data.Enum.ObjectKind.Player, out var replacements)
+            && replacements is not null)
+        {
+            playerReplacements = replacements;
+            return true;
+        }
+
+        playerReplacements = Array.Empty<FileReplacementData>();
+        return false;
+    }
+
+    private string[] GetPlayerTextureHashes(IPlayerPerformanceDataView dataView, IReadOnlyList<FileReplacementData> playerReplacements)
+    {
+        var dataHash = dataView.ReplacementSetCacheKey;
         if (!string.IsNullOrWhiteSpace(dataHash) && _playerTextureHashesByDataHash.TryGetValue(dataHash, out var cached))
         {
             return cached;
@@ -320,9 +396,9 @@ public class PlayerPerformanceService
         return computed;
     }
 
-    private string[] GetPlayerModelHashes(CharacterData charaData, List<FileReplacementData> playerReplacements)
+    private string[] GetPlayerModelHashes(IPlayerPerformanceDataView dataView, IReadOnlyList<FileReplacementData> playerReplacements)
     {
-        var dataHash = TryGetDataHash(charaData);
+        var dataHash = dataView.ReplacementSetCacheKey;
         if (!string.IsNullOrWhiteSpace(dataHash) && _playerModelHashesByDataHash.TryGetValue(dataHash, out var cached))
         {
             return cached;
@@ -502,7 +578,7 @@ public class PlayerPerformanceService
         }
         catch (Exception ex)
         {
-            _logger.LogTrace(ex, "Failed to read size for preferred texture path {Path}", preferredPath);
+            Logger.LogTrace(ex, "Failed to read size for preferred texture path {Path}", preferredPath);
         }
 
         return fallbackSize;
@@ -540,4 +616,98 @@ public class PlayerPerformanceService
 
     private static bool CheckForThreshold(bool thresholdEnabled, long threshold, long value, bool checkForPrefPerm, bool isPrefPerm) =>
         thresholdEnabled && threshold > 0 && threshold < value && ((checkForPrefPerm && isPrefPerm) || !isPrefPerm);
+
+    private void RecordAutoPause(string name, UserData userData, string reason)
+    {
+        var config = _playerPerformanceConfigService.Current;
+        var now = DateTime.UtcNow;
+
+        config.AutoPauseHistory.Insert(0, new AutoPauseHistoryEntry(name, userData.AliasOrUID, reason, now));
+        if (config.AutoPauseHistory.Count > 20)
+        {
+            config.AutoPauseHistory.RemoveAt(20);
+        }
+
+        if (config.AutoPauseExpirationHours > 0)
+        {
+            config.AutoPausedPlayers[userData.UID] = now.AddHours(config.AutoPauseExpirationHours);
+        }
+
+        _playerPerformanceConfigService.Save();
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _bgTaskCts = new CancellationTokenSource();
+        _bgTask = PeriodicExpirationCheckAsync(_bgTaskCts.Token);
+        return Task.CompletedTask;
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_bgTaskCts != null)
+        {
+            await _bgTaskCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (_bgTask != null)
+        {
+            await _bgTask.ConfigureAwait(false);
+        }
+    }
+
+    private async Task PeriodicExpirationCheckAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
+                ProcessExpirations();
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Error during periodic auto-pause expiration check");
+            }
+        }
+    }
+
+    private void ProcessExpirations()
+    {
+        var config = _playerPerformanceConfigService.Current;
+        if (config.AutoPausedPlayers.Count == 0) return;
+
+        var now = DateTime.UtcNow;
+        var toUnpause = new List<string>();
+
+        foreach (var (uid, expiration) in config.AutoPausedPlayers.ToList())
+        {
+            if (now >= expiration)
+            {
+                toUnpause.Add(uid);
+            }
+        }
+
+        if (toUnpause.Count > 0)
+        {
+            foreach (var uid in toUnpause)
+            {
+                Logger.LogInformation("Auto-unpause - Expiration reached for UID {uid}. Sending UnpauseMessage.", uid);
+                Mediator.Publish(new UnpauseMessage(new UserData(uid, Alias: null, IsAdmin: false, IsModerator: false, HasVanity: false, TextColorHex: null, TextGlowColorHex: null)));
+                config.AutoPausedPlayers.Remove(uid);
+            }
+            _playerPerformanceConfigService.Save();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        _bgTaskCts?.Cancel();
+        _bgTaskCts?.Dispose();
+        base.Dispose(disposing);
+    }
 }

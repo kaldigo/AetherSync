@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Reflection;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using Pictomancy;
 
 namespace LightlessSync.Services.Rendering;
@@ -43,10 +44,11 @@ internal static class PctDrawListExtensions
         float calcFontSize;
         if (!fontOverride.IsNull)
         {
-            ImGui.PushFont(font);
-            measured = ImGui.CalcTextSize(text);
-            calcFontSize = ImGui.GetFontSize();
-            ImGui.PopFont();
+            using (ImRaii.PushFont(font))
+            {
+                measured = ImGui.CalcTextSize(text);
+                calcFontSize = ImGui.GetFontSize();
+            }
         }
         else
         {

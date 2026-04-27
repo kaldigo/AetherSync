@@ -8,8 +8,7 @@ cbuffer AverageEdgeLengthReduceConstants : register(b0)
 
 StructuredBuffer<float> InputEdgeSums : register(t0);
 StructuredBuffer<uint> InputEdgeCounts : register(t1);
-RWStructuredBuffer<float> OutputEdgeSums : register(u0);
-RWStructuredBuffer<uint> OutputEdgeCounts : register(u1);
+RWStructuredBuffer<uint> OutputReduceData : register(u0);
 
 groupshared float SharedSums[128];
 groupshared uint SharedCounts[128];
@@ -45,7 +44,7 @@ void CSMain(uint3 groupThreadId : SV_GroupThreadID)
 
     if (localIndex == 0u)
     {
-        OutputEdgeSums[0] = SharedSums[0];
-        OutputEdgeCounts[0] = SharedCounts[0];
+        OutputReduceData[0] = asuint(SharedSums[0]);
+        OutputReduceData[1] = SharedCounts[0];
     }
 }

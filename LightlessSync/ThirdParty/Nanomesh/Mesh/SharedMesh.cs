@@ -12,6 +12,7 @@ namespace Nanomesh
     {
         public Vector3[] positions;
         public int[] triangles;
+        public int[] attributeTriangles;
         public Group[] groups;
         public MetaAttributeList attributes;
         public AttributeDefinition[] attributeDefinitions;
@@ -40,6 +41,9 @@ namespace Nanomesh
             connectedMesh.positions = positions;
             connectedMesh.attributes = attributes;
             connectedMesh.attributeDefinitions = attributeDefinitions;
+            var nodeAttributes = attributeTriangles != null && attributeTriangles.Length == triangles.Length
+                ? attributeTriangles
+                : triangles;
 
             // Building relatives
             ConnectedMesh.Node[] nodes = new ConnectedMesh.Node[triangles.Length];
@@ -54,9 +58,9 @@ namespace Nanomesh
                 B.position = triangles[i + 1];
                 C.position = triangles[i + 2];
 
-                A.attribute = triangles[i];
-                B.attribute = triangles[i + 1];
-                C.attribute = triangles[i + 2];
+                A.attribute = nodeAttributes[i];
+                B.attribute = nodeAttributes[i + 1];
+                C.attribute = nodeAttributes[i + 2];
 
                 A.relative = i + 1; // B
                 B.relative = i + 2; // C

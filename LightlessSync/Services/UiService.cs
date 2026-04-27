@@ -40,8 +40,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
         _uiBuilder.DisableGposeUiHide = true;
         _uiBuilder.Draw += Draw;
-        _uiBuilder.OpenConfigUi += ToggleUi;
-        _uiBuilder.OpenMainUi += ToggleMainUi;
 
         foreach (var window in windows)
         {
@@ -206,6 +204,10 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         base.Dispose(disposing);
 
         _logger.LogTrace("Disposing {type}", GetType().Name);
+        if (!disposing)
+        {
+            return;
+        }
 
         _windowSystem.RemoveAllWindows();
 
@@ -215,8 +217,6 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         }
 
         _uiBuilder.Draw -= Draw;
-        _uiBuilder.OpenConfigUi -= ToggleUi;
-        _uiBuilder.OpenMainUi -= ToggleMainUi;
     }
 
     private void Draw()

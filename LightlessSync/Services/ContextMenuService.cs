@@ -138,10 +138,13 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
+        var targetHashedCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(targetData.Address);
         var snapshot = _pairUiService.GetSnapshot();
-        var pair = snapshot.PairsByUid.Values.FirstOrDefault(p =>
-            p.PlayerCharacterId != uint.MaxValue &&
-            p.PlayerCharacterId == target.TargetObjectId);
+        var pair = !string.IsNullOrEmpty(targetHashedCid)
+            ? snapshot.PairsByUid.Values.FirstOrDefault(p =>
+                !string.IsNullOrEmpty(p.Ident) &&
+                string.Equals(p.Ident, targetHashedCid, StringComparison.OrdinalIgnoreCase))
+            : null;
 
         if (pair is not null)
         {
@@ -157,7 +160,9 @@ internal class ContextMenuService : IHostedService
         _logger.LogTrace("Target player {TargetName}@{World} is not paired, adding direct pair request context menu.", target.TargetName, target.TargetHomeWorld.RowId);
 
         //Check if user is directly paired or is own.
-        if (VisibleUserIds.Any(u => u == target.TargetObjectId) || _objectTable.LocalPlayer?.GameObjectId == target.TargetObjectId || !_configService.Current.EnableRightClickMenus)
+        if ((!string.IsNullOrEmpty(targetHashedCid) && VisibleUserHashes.Contains(targetHashedCid))
+            || _objectTable.LocalPlayer?.GameObjectId == target.TargetObjectId
+            || !_configService.Current.EnableRightClickMenus)
         {
             _logger.LogTrace("Target player {TargetName}@{World} is already paired or is self, or right-click menus are disabled.", target.TargetName, target.TargetHomeWorld.RowId);
             return;
@@ -173,12 +178,6 @@ internal class ContextMenuService : IHostedService
         {
             _logger.LogTrace("Target player {TargetName}@{World} is on an invalid world.", target.TargetName, target.TargetHomeWorld.RowId);
             return;
-        }
-
-        string? targetHashedCid = null;
-        if (_broadcastService.IsBroadcasting)
-        {
-            targetHashedCid = DalamudUtilService.GetHashedCIDFromPlayerPointer(targetData.Address);
         }
 
         if (!string.IsNullOrEmpty(targetHashedCid) && CanOpenLightfinderProfile(targetHashedCid))
@@ -200,10 +199,11 @@ internal class ContextMenuService : IHostedService
             onClick: () => HandleSelection(args));
     }
 
-    private HashSet<ulong> VisibleUserIds =>
-        [.. _pairUiService.GetSnapshot().PairsByUid.Values
-            .Where(p => p.IsVisible && p.PlayerCharacterId != uint.MaxValue)
-            .Select(p => (ulong)p.PlayerCharacterId)];
+    private HashSet<string> VisibleUserHashes
+        => _pairUiService.GetSnapshot().PairsByUid.Values
+            .Where(p => p.IsVisible && !string.IsNullOrEmpty(p.Ident))
+            .Select(p => p.Ident)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private void NotifyInChat(string message, NotificationType type = NotificationType.Info)
     {

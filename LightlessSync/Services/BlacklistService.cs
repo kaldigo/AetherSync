@@ -63,6 +63,25 @@ namespace LightlessSync.Services
             }
         }
 
+        public async Task<bool> TryBlockCIDAsync(string hashedCID)
+        {
+            if (string.IsNullOrWhiteSpace(hashedCID)) return false;
+
+            try
+            {
+                await _api.Value.TryUserBlacklistByHashedCid(hashedCID).ConfigureAwait(false);
+                Mediator.Publish(new RefreshUiMessage());
+                Mediator.Publish(new VisibilityChange());
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lock (_lock) _blacklistedUids.Remove(hashedCID);
+                Logger.LogError(ex, "Failed to block {HashedCID} server-side.", hashedCID   );
+                return false;
+            }
+        }
+
         public async Task<bool> BlockAsync(string uid)
         {
             if (string.IsNullOrWhiteSpace(uid)) return false;

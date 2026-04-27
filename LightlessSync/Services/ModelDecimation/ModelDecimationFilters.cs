@@ -86,7 +86,6 @@ internal static class ModelDecimationFilters
     internal static bool IsAccessoryPath(string normalizedPath)
         => ContainsAny(normalizedPath, AccessoryPaths);
 
-
     internal static bool IsBodyPath(string normalizedPath)
         => ContainsAny(normalizedPath, BodyPaths);
 

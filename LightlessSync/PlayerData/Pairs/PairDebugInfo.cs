@@ -19,7 +19,12 @@ public sealed record PairDebugInfo(
     int MissingCriticalMods,
     int MissingNonCriticalMods,
     int MissingForbiddenMods,
-    PairVisibilityDebugInfo Visibility)
+    int MissingInvalidMods,
+    PairApplyMetricsInfo ApplyMetrics,
+    PairVisibilityDebugInfo Visibility,
+    Guid PenumbraCollectionId,
+    ushort LastKnownObjectIndex,
+    Dictionary<string, object?>? DownloadManagerDiagnostics = null)
 {
     public static PairDebugInfo Empty { get; } = new(
         false,
@@ -40,7 +45,11 @@ public sealed record PairDebugInfo(
         0,
         0,
         0,
-        PairVisibilityDebugInfo.Empty);
+        0,
+        PairApplyMetricsInfo.Empty,
+        PairVisibilityDebugInfo.Empty,
+        Guid.Empty,
+        ushort.MaxValue);
 }
 
 public sealed record PairVisibilityDebugInfo(

@@ -4,15 +4,16 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
-using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
+using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
 using System.Numerics;
-using LightlessSync.UI.Models;
+using Penumbra.Api.Enums;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -22,18 +23,43 @@ public record SwitchToIntroUiMessage : MessageBase;
 public record SwitchToMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
-public enum PerformanceSettingsSection
-{
-    TextureOptimization,
-    ModelOptimization,
-}
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
 public record DalamudLoginMessage : MessageBase;
 public record DalamudLogoutMessage : MessageBase;
-public record ActorAddressTrackedMessage(nint Address, ushort ObjectIndex, Dalamud.Game.ClientState.Objects.Enums.ObjectKind ObjectKind, bool IsInGpose) : SameThreadMessage;
-public record ActorAddressUntrackedMessage(nint Address) : SameThreadMessage;
+public record ActorAddressTrackedMessage(
+    nint Address,
+    ushort ObjectIndex,
+    Dalamud.Game.ClientState.Objects.Enums.ObjectKind ObjectKind,
+    bool IsInGpose,
+    string Name,
+    string HashedContentId) : SameThreadMessage;
+public record ActorAddressUntrackedMessage(
+    nint Address,
+    ushort ObjectIndex,
+    Dalamud.Game.ClientState.Objects.Enums.ObjectKind ObjectKind,
+    bool IsInGpose,
+    string Name,
+    string HashedContentId) : SameThreadMessage;
+public record ActorAddressReplacedMessage(
+    nint OldAddress,
+    nint NewAddress,
+    ushort ObjectIndex,
+    Dalamud.Game.ClientState.Objects.Enums.ObjectKind ObjectKind,
+    bool IsInGpose,
+    string Name,
+    string HashedContentId) : SameThreadMessage;
 public record OwnedObjectTrackedMessage(nint Address, ObjectKind OwnedKind, uint OwnerEntityId) : SameThreadMessage;
 public record OwnedObjectUntrackedMessage(nint Address, ObjectKind OwnedKind, uint OwnerEntityId) : SameThreadMessage;
+public record OwnedObjectSlotChangedMessage(
+    ObjectKind OwnedKind,
+    nint PreviousAddress,
+    nint CurrentAddress,
+    ushort PreviousObjectIndex,
+    ushort CurrentObjectIndex,
+    uint PreviousOwnerEntityId,
+    uint CurrentOwnerEntityId,
+    string? PreviousOwnerIdent,
+    string? CurrentOwnerIdent) : SameThreadMessage;
 public record DrawObjectLinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
 public record DrawObjectUnlinkedMessage(nint GameObject, nint DrawObject) : SameThreadMessage;
 public record PriorityFrameworkUpdateMessage : SameThreadMessage;
@@ -43,14 +69,14 @@ public record DelayedFrameworkUpdateMessage : SameThreadMessage;
 public record ZoneSwitchStartMessage : MessageBase;
 public record ZoneSwitchEndMessage : MessageBase;
 public record WorldChangedMessage(ushort PreviousWorldId, ushort CurrentWorldId) : MessageBase;
-public record CutsceneStartMessage : MessageBase;
+public record CutsceneStartMessage : SameThreadMessage;
 public record GposeStartMessage : SameThreadMessage;
 public record GposeEndMessage : MessageBase;
-public record CutsceneEndMessage : MessageBase;
+public record CutsceneEndMessage : SameThreadMessage;
 public record CutsceneFrameworkUpdateMessage : SameThreadMessage;
 public record ConnectedMessage(ConnectionDto Connection) : MessageBase;
 public record DisconnectedMessage : SameThreadMessage;
-public record PenumbraModSettingChangedMessage : MessageBase;
+public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
 public record PenumbraInitializedMessage : MessageBase;
 public record PenumbraDisposedMessage : MessageBase;
 public record PenumbraRedrawMessage(IntPtr Address, int ObjTblIdx, bool WasRequested) : SameThreadMessage;
@@ -60,18 +86,29 @@ public record PenumbraResourceLoadMessage(IntPtr GameObject, string GamePath, st
 public record CustomizePlusMessage(nint? Address) : MessageBase;
 public record HonorificMessage(string NewHonorificTitle) : MessageBase;
 public record MoodlesMessage(IntPtr Address) : MessageBase;
+public record MoodlesClearMessage : MessageBase;
+public record MoodlesReadyMessage : MessageBase;
 public record PetNamesReadyMessage : MessageBase;
 public record PetNamesMessage(string PetNicknamesData) : MessageBase;
+public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
 public record HonorificReadyMessage : MessageBase;
 public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
-public record HaltScanMessage(string Source) : MessageBase;
+public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null) : MessageBase;
 public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
 public record ClearCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
-public record CharacterDataCreatedMessage(CharacterData CharacterData) : SameThreadMessage;
+public record PairOutboundLiveStateDeltaMessage(PairVisualDeltaDto VisualDelta, PairModDeltaDto ModDelta, long Generation) : SameThreadMessage;
+public record PairOutboundLiveStateReseedMessage(CharacterData CharacterData, IReadOnlyCollection<ObjectKind> ChangedObjectKinds, long Generation, PairOutboundRefreshOrigin Origin) : SameThreadMessage;
+public record PairOutboundRetryRequestedMessage(TimeSpan Delay) : MessageBase;
+public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason) : MessageBase;
+public record LocalCharacterDataSnapshotUpdatedMessage(
+    IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
+    bool VisualStateInvalidated,
+    bool FileReplacementsInvalidated,
+    bool IsReseed) : SameThreadMessage;
 public record LightlessNotificationMessage(LightlessSync.UI.Models.LightlessNotification Notification) : MessageBase;
 public record LightlessNotificationDismissMessage(string NotificationId) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
@@ -81,19 +118,30 @@ public record PenumbraEndRedrawMessage(IntPtr Address) : MessageBase;
 public record HubReconnectingMessage(Exception? Exception) : SameThreadMessage;
 public record HubReconnectedMessage(string? Arg) : SameThreadMessage;
 public record HubClosedMessage(Exception? Exception) : SameThreadMessage;
-public record ResumeScanMessage(string Source) : MessageBase;
+public record ResumeScanMessage(string Source) : SameThreadMessage;
 public record FileCacheInitializedMessage : MessageBase;
 public record DownloadReadyMessage(Guid RequestId) : MessageBase;
-public record DownloadStartedMessage(GameObjectHandler DownloadId, IReadOnlyDictionary<string, FileDownloadStatus> DownloadStatus) : MessageBase;
-public record DownloadFinishedMessage(GameObjectHandler DownloadId, long EventId) : MessageBase;
-public record DownloadClearedMessage : MessageBase;
+public record DownloadStartedMessage(
+    string DownloadKey,
+    GameObjectHandler? Handler,
+    string DisplayName,
+    IReadOnlyDictionary<string, FileDownloadStatus> DownloadStatus,
+    string? OwnerKey = null) : MessageBase;
+public record DownloadFinishedMessage(
+    string DownloadKey,
+    GameObjectHandler? Handler,
+    long EventId,
+    string? OwnerKey = null) : MessageBase;
+public record DownloadClearedMessage(string? DownloadKey = null, GameObjectHandler? Handler = null, string? OwnerKey = null) : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
 public record OpenCompactChatPanelMessage : MessageBase;
-public record PlayerUploadingMessage(GameObjectHandler Handler, bool IsUploading) : MessageBase;
+public record PlayerUploadingMessage(string UploadKey, GameObjectHandler? Handler, bool IsUploading, string? OwnerKey = null) : MessageBase;
 public record ClearProfileUserDataMessage(UserData? UserData = null) : MessageBase;
 public record ClearProfileGroupDataMessage(GroupData? GroupData = null) : MessageBase;
+public record UserDecorationUpdatedMessage(UserData UserData) : MessageBase;
 public record CyclePauseMessage(UserData UserData) : MessageBase;
 public record PauseMessage(UserData UserData) : MessageBase;
+public record UnpauseMessage(UserData UserData) : MessageBase;
 public record ProfilePopoutToggle(Pair? Pair) : MessageBase;
 public record CompactUiChange(Vector2 Size, Vector2 Position) : MessageBase;
 public record ProfileOpenStandaloneMessage(Pair Pair) : MessageBase;
@@ -107,6 +155,7 @@ public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData 
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
 public record OpenBanUserPopupMessage(Pair PairToBan, GroupFullInfoDto GroupFullInfoDto) : MessageBase;
+public record OpenBanGroupUserPopupMessage(UserData User, GroupFullInfoDto GroupFullInfo) : MessageBase;
 public record OpenCensusPopupMessage() : MessageBase;
 public record OpenSyncshellAdminPanel(GroupFullInfoDto GroupInfo) : MessageBase;
 public record OpenPermissionWindow(Pair Pair) : MessageBase;
@@ -127,8 +176,8 @@ public record InstanceOrDutyEndMessage : MessageBase;
 public record EventMessage(Event Event) : MessageBase;
 public record PenumbraDirectoryChangedMessage(string? ModDirectory) : MessageBase;
 public record PenumbraRedrawCharacterMessage(ICharacter Character) : SameThreadMessage;
-public record GameObjectHandlerCreatedMessage(GameObjectHandler GameObjectHandler, bool OwnedObject) : SameThreadMessage;
-public record GameObjectHandlerDestroyedMessage(GameObjectHandler GameObjectHandler, bool OwnedObject) : SameThreadMessage;
+public record GameObjectHandlerCreatedMessage(GameObjectHandler GameObjectHandler, bool IsPlayerRelated) : SameThreadMessage;
+public record GameObjectHandlerDestroyedMessage(GameObjectHandler GameObjectHandler, bool IsPlayerRelated) : SameThreadMessage;
 public record HaltCharaDataCreation(bool Resume = false) : SameThreadMessage;
 public record GposeLobbyUserJoin(UserData UserData) : MessageBase;
 public record GPoseLobbyUserLeave(UserData UserData) : MessageBase;

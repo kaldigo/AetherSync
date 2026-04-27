@@ -1,7 +1,5 @@
-﻿using System;
-using Dalamud.Game.ClientState.Objects.Types;
+﻿using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
-using Dalamud.Plugin.Ipc;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -20,7 +18,7 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
 
     public LightlessMediator Mediator { get; init; }
 
-    public IpcProvider(ILogger<IpcProvider> logger, IDalamudPluginInterface pi,
+    internal IpcProvider(ILogger<IpcProvider> logger, IDalamudPluginInterface pi,
         CharaDataManager charaDataManager, LightlessMediator lightlessMediator)
     {
         _logger = logger;
@@ -30,12 +28,12 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
 
         Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
         {
-            if (msg.OwnedObject) return;
+            if (msg.IsPlayerRelated) return;
             _activeGameObjectHandlers.Add(msg.GameObjectHandler);
         });
         Mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, (msg) =>
         {
-            if (msg.OwnedObject) return;
+            if (msg.IsPlayerRelated) return;
             _activeGameObjectHandlers.Remove(msg.GameObjectHandler);
         });
     }

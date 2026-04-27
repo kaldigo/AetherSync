@@ -7,9 +7,11 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Objects.UI;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
@@ -30,13 +32,11 @@ public class TopTabMenu
     private readonly LightFinderService _lightFinderService;
     private readonly LightFinderScannerService _lightFinderScannerService;
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
-    private bool _pairRequestsExpanded;
-    private int _lastRequestCount;
     private readonly UiSharedService _uiSharedService;
-    private readonly NotificationService _lightlessNotificationService;
     private readonly ChatConfigService _chatConfigService;
     private readonly Action _toggleCompactChat;
     private readonly Func<bool> _isCompactChatOpen;
+    private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
@@ -44,24 +44,26 @@ public class TopTabMenu
     private string _pairToAdd = string.Empty;
     private ulong _cachedCid;
     private string _cachedCidHash = string.Empty;
+    private Vector2 _sidebarPopupAnchor;
 
     private SelectedTab _selectedTab = SelectedTab.None;
-    private PairUiSnapshot? _currentSnapshot;
+    private PairCollectionView? _currentSnapshot;
+    private const string CompactSidebarPopupId = "##compact_sidebar_popup";
 
-    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, NotificationService lightlessNotificationService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, Action toggleCompactChat, Func<bool> isCompactChatOpen)
+    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, Action toggleCompactChat, Func<bool> isCompactChatOpen, Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
         _lightlessMediator = lightlessMediator;
         _apiController = apiController;
         _pairRequestService = pairRequestService;
         _dalamudUtilService = dalamudUtilService;
         _uiSharedService = uiSharedService;
-        _lightlessNotificationService = lightlessNotificationService;
         _lightFinderService = lightFinderService;
         _lightFinderScannerService = lightFinderScannerService;
         _blacklistService = blacklistService;
         _chatConfigService = chatConfigService;
         _toggleCompactChat = toggleCompactChat;
         _isCompactChatOpen = isCompactChatOpen;
+        _getCompactSidebarPosition = getCompactSidebarPosition;
     }
 
     private enum SelectedTab
@@ -95,9 +97,38 @@ public class TopTabMenu
         }
     }
 
-    private PairUiSnapshot Snapshot => _currentSnapshot ?? throw new InvalidOperationException("Pair UI snapshot is not available outside of Draw.");
+    private bool IsCompactSidebarOnRight()
+        => _getCompactSidebarPosition() == CompactUiSidebarPosition.Right;
 
-    public void Draw(PairUiSnapshot snapshot)
+    private PairCollectionView Snapshot => _currentSnapshot ?? throw new InvalidOperationException("Pair UI snapshot is not available outside of Draw.");
+
+    public float GetSidebarWidth()
+        => GetSidebarButtonSize().X + (12f * ImGuiHelpers.GlobalScale);
+
+    public void DrawMainControls(float availableWidth)
+    {
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        DrawFilter(availableWidth, spacingX);
+    }
+
+    public void DrawIncomingPairRequestsSection(float availableWidth)
+        => DrawIncomingPairRequests(availableWidth);
+
+    public void DrawSidebar(PairCollectionView snapshot)
+    {
+        _currentSnapshot = snapshot;
+        try
+        {
+            DrawSidebarInternal();
+            DrawSidebarPopup();
+        }
+        finally
+        {
+            _currentSnapshot = null;
+        }
+    }
+
+    public void Draw(PairCollectionView snapshot)
     {
         _currentSnapshot = snapshot;
         try
@@ -291,6 +322,348 @@ public class TopTabMenu
         }
     }
 
+    private void DrawSidebarInternal()
+    {
+        var requestCount = _pairRequestService.GetActiveRequests().Count;
+        var nearbyCount = GetNearbySyncshellCount();
+
+        ImGuiHelpers.ScaledDummy(0.25f);
+
+        DrawSidebarPopupButton(
+            SelectedTab.Individual,
+            FontAwesomeIcon.User,
+            requestCount > 0 ? $"Individual Pair Menu ({requestCount} requests)" : "Individual Pair Menu",
+            requestCount);
+        DrawSidebarSeparator();
+
+        DrawSidebarPopupButton(
+            SelectedTab.Syncshell,
+            FontAwesomeIcon.Users,
+            "Syncshell Menu");
+        DrawSidebarSeparator();
+
+        DrawSidebarActionButton(
+            "chat",
+            FontAwesomeIcon.Comments,
+            _chatConfigService.Current.UseCompactUiChat ? "Lightless Chat (Compact)" : "Lightless Chat",
+            _chatConfigService.Current.UseCompactUiChat && _isCompactChatOpen() && TabSelection == SelectedTab.None,
+            () =>
+            {
+                if (_chatConfigService.Current.UseCompactUiChat)
+                {
+                    _toggleCompactChat();
+                }
+                else
+                {
+                    _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
+                }
+            });
+        DrawSidebarSeparator();
+
+        DrawSidebarActionButton(
+            "lightfinder",
+            FontAwesomeIcon.Compass,
+            nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
+            false,
+            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI))),
+            nearbyCount);
+        DrawSidebarSeparator();
+
+        DrawSidebarPopupButton(
+            SelectedTab.UserConfig,
+            FontAwesomeIcon.UserCog,
+            "Your User Menu");
+        DrawSidebarSeparator();
+
+#if DEBUG
+        DrawSidebarActionButton(
+            "lightless_objects",
+            FontAwesomeIcon.Cube,
+            "Lightless Objects",
+            false,
+            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(ObjectEditorWindow))));
+        DrawSidebarSeparator();
+#endif
+
+        DrawSidebarActionButton(
+            "settings",
+            FontAwesomeIcon.Cog,
+            "Your Lightless Settings",
+            false,
+            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(SettingsUi))));
+    }
+
+    private void DrawSidebarPopup()
+    {
+        if (TabSelection == SelectedTab.None && !ImGui.IsPopupOpen(CompactSidebarPopupId))
+        {
+            return;
+        }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var popupPivot = IsCompactSidebarOnRight() ? new Vector2(1f, 0f) : Vector2.Zero;
+        var popupWidth = GetSidebarPopupWindowWidth(TabSelection);
+        ImGui.SetNextWindowPos(_sidebarPopupAnchor, ImGuiCond.Always, popupPivot);
+        ImGui.SetNextWindowSizeConstraints(
+            new Vector2(popupWidth, 0f),
+            new Vector2(popupWidth, 900f * scale));
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * scale, 10f * scale)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.PopupRounding, 10f * scale))
+        using (ImRaii.PushColor(ImGuiCol.Border, UIColors.Get("LightlessPurple").WithAlpha(0.45f)))
+        {
+            if (!ImGui.BeginPopup(CompactSidebarPopupId))
+            {
+                TabSelection = SelectedTab.None;
+                return;
+            }
+
+            var availableWidth = UiSharedService.GetWindowContentRegionWidth();
+            var spacingX = ImGui.GetStyle().ItemSpacing.X;
+
+            switch (TabSelection)
+            {
+                case SelectedTab.Individual:
+                    DrawSidebarPopupHeader(FontAwesomeIcon.User, "Individual Pair Menu");
+                    DrawAddPair(availableWidth, spacingX);
+                    ImGuiHelpers.ScaledDummy(0.2f);
+                    DrawGlobalIndividualButtons(availableWidth, spacingX);
+                    break;
+
+                case SelectedTab.Syncshell:
+                    DrawSidebarPopupHeader(FontAwesomeIcon.Users, "Syncshell Menu");
+                    DrawSyncshellMenu(availableWidth, spacingX);
+                    ImGuiHelpers.ScaledDummy(0.2f);
+                    DrawGlobalSyncshellButtons(availableWidth, spacingX);
+                    break;
+
+                case SelectedTab.UserConfig:
+                    DrawSidebarPopupHeader(FontAwesomeIcon.UserCog, "Your User Menu");
+                    DrawUserConfig(availableWidth, spacingX);
+                    break;
+            }
+
+            ImGui.EndPopup();
+        }
+    }
+
+    private float GetSidebarPopupWindowWidth(SelectedTab tab)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var popupPaddingX = 10f * scale;
+        var minWindowWidth = 270f * scale;
+        var maxWindowWidth = 520f * scale;
+        var contentWidth = MathF.Max(
+            minWindowWidth - (popupPaddingX * 2f),
+            GetSidebarPopupContentWidth(tab));
+
+        return Math.Clamp(contentWidth + (popupPaddingX * 2f), minWindowWidth, maxWindowWidth);
+    }
+
+    private float GetSidebarPopupContentWidth(SelectedTab tab)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+
+        return tab switch
+        {
+            SelectedTab.Syncshell => GetTwoColumnPopupRowWidth(
+                spacingX,
+                (FontAwesomeIcon.Plus, "Create new Syncshell"),
+                (FontAwesomeIcon.Users, "Join existing Syncshell")),
+            SelectedTab.UserConfig => MathF.Max(
+                GetTwoColumnPopupRowWidth(
+                    spacingX,
+                    (FontAwesomeIcon.UserCircle, "Edit Lightless Profile"),
+                    (FontAwesomeIcon.PersonCircleQuestion, "Chara Data Analysis")),
+                GetPopupButtonWidth(FontAwesomeIcon.Running, "Character Data Hub")),
+            SelectedTab.Individual => MathF.Max(
+                330f * scale,
+                GetPopupButtonWidth(FontAwesomeIcon.UserPlus, "Add") + spacingX + (190f * scale)),
+            _ => 270f * scale
+        };
+    }
+
+    private float GetTwoColumnPopupRowWidth(
+        float spacingX,
+        (FontAwesomeIcon Icon, string Label) left,
+        (FontAwesomeIcon Icon, string Label) right)
+    {
+        var columnWidth = MathF.Max(
+            GetPopupButtonWidth(left.Icon, left.Label),
+            GetPopupButtonWidth(right.Icon, right.Label));
+        return (columnWidth * 2f) + spacingX;
+    }
+
+    private float GetPopupButtonWidth(FontAwesomeIcon icon, string label)
+        => _uiSharedService.GetIconTextButtonSize(icon, label) + (6f * ImGuiHelpers.GlobalScale);
+
+    private void DrawSidebarPopupHeader(FontAwesomeIcon icon, string title)
+    {
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive")))
+        {
+            ImGui.TextUnformatted(icon.ToIconString());
+        }
+
+        ImGui.SameLine(0f, 8f * ImGuiHelpers.GlobalScale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(title);
+        ImGui.Separator();
+    }
+
+    private void DrawSidebarPopupButton(SelectedTab tab, FontAwesomeIcon icon, string tooltip, int badgeCount = 0)
+    {
+        var isActive = TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
+        if (!DrawSidebarButton(tab.ToString(), icon, tooltip, isActive, badgeCount))
+        {
+            return;
+        }
+
+        TabSelection = tab;
+        var popupOffset = 8f * ImGuiHelpers.GlobalScale;
+        _sidebarPopupAnchor = IsCompactSidebarOnRight()
+            ? new Vector2(ImGui.GetItemRectMin().X - popupOffset, ImGui.GetItemRectMin().Y)
+            : new Vector2(ImGui.GetItemRectMax().X + popupOffset, ImGui.GetItemRectMin().Y);
+        ImGui.OpenPopup(CompactSidebarPopupId);
+    }
+
+    private void DrawSidebarActionButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, Action onClick, int badgeCount = 0)
+    {
+        if (DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
+        {
+            onClick();
+        }
+    }
+
+    private void DrawSidebarSeparator()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var contentMinX = ImGui.GetWindowContentRegionMin().X;
+        var contentWidth = UiSharedService.GetWindowContentRegionWidth();
+        var centerX = ImGui.GetWindowPos().X + contentMinX + (contentWidth * 0.5f);
+        var lineHalfWidth = 13f * scale;
+        var separatorHeight = 10f * scale;
+        var color = UIColors.Get("LightlessPurple").WithAlpha(0.30f);
+
+        ImGui.Dummy(new Vector2(1f, separatorHeight));
+        var separatorRectMin = ImGui.GetItemRectMin();
+        var separatorRectMax = ImGui.GetItemRectMax();
+        var lineY = separatorRectMin.Y + ((separatorRectMax.Y - separatorRectMin.Y) * 0.5f);
+
+        ImGui.GetWindowDrawList().AddLine(
+            new Vector2(centerX - lineHalfWidth, lineY),
+            new Vector2(centerX + lineHalfWidth, lineY),
+            ImGui.GetColorU32(color),
+            MathF.Max(1f, scale));
+    }
+
+    private bool DrawSidebarButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, int badgeCount)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var buttonSize = GetSidebarButtonSize();
+        var contentMinX = ImGui.GetWindowContentRegionMin().X;
+        var contentWidth = UiSharedService.GetWindowContentRegionWidth();
+        var buttonOffsetX = MathF.Max(0f, (contentWidth - buttonSize.X) * 0.5f);
+        var rounding = 10f * scale;
+        var iconText = icon.ToIconString();
+        Vector2 iconSize;
+        using (_uiSharedService.IconFont.Push())
+        {
+            iconSize = ImGui.CalcTextSize(iconText);
+        }
+
+        using var pushId = ImRaii.PushId(id);
+        ImGui.SetCursorPosX(contentMinX + buttonOffsetX);
+        var clicked = ImGui.InvisibleButton("##sidebar_button", buttonSize);
+        var rectMin = ImGui.GetItemRectMin();
+        var rectMax = ImGui.GetItemRectMax();
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var drawList = ImGui.GetWindowDrawList();
+
+        Vector4 fillColor = new(0f, 0f, 0f, 0f);
+        if (isActive)
+        {
+            fillColor = hovered
+                ? UIColors.Get("LightlessPurpleActive").WithAlpha(0.36f)
+                : UIColors.Get("LightlessPurple").WithAlpha(0.24f);
+        }
+        else if (hovered)
+        {
+            fillColor = UIColors.Get("ButtonDefault").WithAlpha(0.30f);
+        }
+
+        if (fillColor.W > 0f)
+        {
+            drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(fillColor), rounding);
+        }
+
+        var iconPosition = new Vector2(
+            rectMin.X + ((buttonSize.X - iconSize.X) * 0.5f),
+            rectMin.Y + ((buttonSize.Y - iconSize.Y) * 0.5f));
+
+        using (_uiSharedService.IconFont.Push())
+        {
+            drawList.AddText(iconPosition, ImGui.GetColorU32(ImGuiCol.Text), iconText);
+        }
+
+        if (hovered || isActive)
+        {
+            Selune.RegisterHighlight(
+                rectMin,
+                rectMax,
+                spanFullWidth: true,
+                roundingOverride: rounding);
+
+            Selune.RegisterHighlight(
+                rectMin,
+                rectMax,
+                SeluneHighlightMode.Both,
+                borderOnly: true,
+                borderThicknessOverride: 4f,
+                exactSize: true,
+                clipToElement: true,
+                roundingOverride: rounding,
+                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
+                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+        }
+
+        if (badgeCount > 0)
+        {
+            DrawSidebarBadge(badgeCount);
+        }
+
+        _uiSharedService.AttachLightlessToolTip(tooltip, $"{id}_sidebar_tooltip");
+        return clicked;
+    }
+
+    private static void DrawSidebarBadge(int count)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var badgeRadius = 8f * scale;
+        var badgeText = count > 99 ? "99+" : count.ToString();
+        var buttonMin = ImGui.GetItemRectMin();
+        var buttonMax = ImGui.GetItemRectMax();
+        var drawList = ImGui.GetWindowDrawList();
+        var textSize = ImGui.CalcTextSize(badgeText);
+        var badgeCenter = new Vector2(buttonMax.X - badgeRadius * 0.75f, buttonMin.Y + badgeRadius * 0.95f);
+
+        drawList.AddCircleFilled(badgeCenter, badgeRadius + 1f, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.55f)));
+        drawList.AddCircleFilled(badgeCenter, badgeRadius, ImGui.GetColorU32(UIColors.Get("LightlessPurple")));
+        drawList.AddText(
+            new Vector2(badgeCenter.X - textSize.X * 0.5f, badgeCenter.Y - textSize.Y * 0.5f),
+            ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 1f)),
+            badgeText);
+    }
+
+    private Vector2 GetSidebarButtonSize()
+    {
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Cog);
+        var buttonSide = MathF.Max(buttonSize.X, buttonSize.Y) + (10f * ImGuiHelpers.GlobalScale);
+        return new Vector2(buttonSide, buttonSide);
+    }
+
     private void DrawAddPair(float availableXWidth, float spacingX)
     {
         var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.UserPlus, "Add");
@@ -317,16 +690,8 @@ public class TopTabMenu
         var count = requests.Count;
         if (count == 0)
         {
-            _pairRequestsExpanded = false;
-            _lastRequestCount = 0;
             return;
         }
-
-        if (count > _lastRequestCount)
-        {
-            _pairRequestsExpanded = true;
-        }
-        _lastRequestCount = count;
 
         var label = $"Incoming Pair Requests - {count}##IncomingPairRequestsHeader";
 
@@ -335,7 +700,6 @@ public class TopTabMenu
         using (ImRaii.PushColor(ImGuiCol.HeaderActive, UIColors.Get("LightlessPurple")))
         {
             bool open = ImGui.CollapsingHeader(label, ImGuiTreeNodeFlags.DefaultOpen);
-            _pairRequestsExpanded = open;
 
             if (ImGui.IsItemHovered())
                 UiSharedService.AttachToolTip("Expand to view incoming pair requests.");
@@ -349,31 +713,34 @@ public class TopTabMenu
                 using (ImRaii.PushColor(ImGuiCol.ChildBg, UIColors.Get("LightlessPurple")))
                 using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f))
                 {
-                    if (ImGui.BeginChild("##IncomingPairRequestsOuter", new Vector2(availableWidth + 5f, _pairRequestsHeight), true))
+                    using (var outer = ImRaii.Child("##IncomingPairRequestsOuter", new Vector2(availableWidth + 5f, _pairRequestsHeight), true))
                     {
-                        var defaultChildBg = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
-                        using (ImRaii.PushColor(ImGuiCol.ChildBg, defaultChildBg))
-                        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 5f))
-                        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(6, 6)))
+                        if (outer)
                         {
-                            if (ImGui.BeginChild("##IncomingPairRequestsInner", new Vector2(0, 0), true))
+                            var defaultChildBg = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
+                            using (ImRaii.PushColor(ImGuiCol.ChildBg, defaultChildBg))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 5f))
+                            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(6, 6)))
+                            using (var inner = ImRaii.Child("##IncomingPairRequestsInner", new Vector2(0, 0), true))
                             {
-                                using (ImRaii.PushColor(ImGuiCol.TableBorderStrong, ImGui.GetStyle().Colors[(int)ImGuiCol.Border]))
-                                using (ImRaii.PushColor(ImGuiCol.TableBorderLight, ImGui.GetStyle().Colors[(int)ImGuiCol.Border]))
+                                if (inner)
                                 {
-                                    DrawPairRequestList(requests);
+                                    using (ImRaii.PushColor(ImGuiCol.TableBorderStrong, ImGui.GetStyle().Colors[(int)ImGuiCol.Border]))
+                                    using (ImRaii.PushColor(ImGuiCol.TableBorderLight, ImGui.GetStyle().Colors[(int)ImGuiCol.Border]))
+                                    {
+                                        DrawPairRequestList(requests);
+                                    }
                                 }
                             }
-                            ImGui.EndChild();
                         }
                     }
-                    ImGui.EndChild();
 
-                    ImGui.PushStyleColor(ImGuiCol.Button, UIColors.Get("ButtonDefault"));
-                    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, UIColors.Get("LightlessPurple"));
-                    ImGui.PushStyleColor(ImGuiCol.ButtonActive, UIColors.Get("LightlessPurpleActive"));
-                    ImGui.Button("##resizeHandle", new Vector2(availableWidth, 4f));
-                    ImGui.PopStyleColor(3);
+                    using (ImRaii.PushColor(ImGuiCol.Button, UIColors.Get("ButtonDefault")))
+                    using (ImRaii.PushColor(ImGuiCol.ButtonHovered, UIColors.Get("LightlessPurple")))
+                    using (ImRaii.PushColor(ImGuiCol.ButtonActive, UIColors.Get("LightlessPurpleActive")))
+                    {
+                        ImGui.Button("##resizeHandle", new Vector2(availableWidth, 4f));
+                    }
 
                     if (ImGui.IsItemActive())
                     {
@@ -450,7 +817,7 @@ public class TopTabMenu
 
             if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
             {
-                _ = _blacklistService.BlockAsync(request.HashedCid);
+                _ = _blacklistService.TryBlockCIDAsync(request.HashedCid);
 
                 _pairRequestService.RemoveRequest(request.HashedCid);
 
@@ -529,30 +896,118 @@ public class TopTabMenu
 
     private void DrawFilter(float availableWidth, float spacingX)
     {
+        var style = ImGui.GetStyle();
+        var paddingX = MathF.Max(style.FramePadding.X, ImGui.GetFontSize() * 0.55f);
+        using var framePadding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(paddingX, style.FramePadding.Y + (2f * ImGuiHelpers.GlobalScale)));
         var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Ban, "Clear");
-        ImGui.SetNextItemWidth(availableWidth - buttonSize - spacingX);
+        var frameHeight = ImGui.GetFrameHeight();
+        var inputWidth = MathF.Max(1f, availableWidth - buttonSize - spacingX);
+        var inputRectMin = ImGui.GetCursorScreenPos();
+        DrawFilterControlPattern(inputRectMin, new Vector2(inputWidth, frameHeight));
+
+        using var frameBg = ImRaii.PushColor(ImGuiCol.FrameBg, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        using var frameBgHovered = ImRaii.PushColor(ImGuiCol.FrameBgHovered, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        using var frameBgActive = ImRaii.PushColor(ImGuiCol.FrameBgActive, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        ImGui.SetNextItemWidth(inputWidth);
         string filter = Filter;
         if (ImGui.InputTextWithHint("##filter", "Filter for UID/notes", ref filter, 255))
         {
             Filter = filter;
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
-        {
-            Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, 10, exactSize: true, clipToElement: true, roundingOverride: ImGui.GetStyle().FrameRounding);
-        }
+        RegisterFilterControlBorder(
+            ImGui.GetItemRectMin(),
+            ImGui.GetItemRectMax(),
+            ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem),
+            ImGui.IsItemActive());
         ImGui.SameLine();
         var disableClear = string.IsNullOrEmpty(Filter);
         using var disabled = ImRaii.Disabled(disableClear);
-        var clearHovered = false;
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Clear"))
+        var buttonRectMin = ImGui.GetCursorScreenPos();
+        DrawFilterControlPattern(buttonRectMin, new Vector2(buttonSize, frameHeight));
+        using var buttonBg = ImRaii.PushColor(ImGuiCol.Button, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        using var buttonBgHovered = ImRaii.PushColor(ImGuiCol.ButtonHovered, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        using var buttonBgActive = ImRaii.PushColor(ImGuiCol.ButtonActive, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Clear", buttonSize))
         {
             Filter = string.Empty;
         }
-        clearHovered = ImGui.IsItemHovered();
-        if (!disableClear && clearHovered)
+        RegisterFilterControlBorder(
+            ImGui.GetItemRectMin(),
+            ImGui.GetItemRectMax(),
+            !disableClear && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem),
+            !disableClear && ImGui.IsItemActive(),
+            enabled: !disableClear);
+    }
+
+    private void DrawFilterControlPattern(Vector2 rectMin, Vector2 size)
+    {
+        if (size.X <= 0f || size.Y <= 0f)
         {
-            Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, 10, exactSize: true, clipToElement: true, roundingOverride: ImGui.GetStyle().FrameRounding);
+            return;
         }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var inset = new Vector2(6f * scale, 5f * scale);
+        var spacing = 8f * scale;
+        var radius = MathF.Max(0.55f, 0.72f * scale);
+        var patternMin = rectMin + inset;
+        var patternMax = rectMin + size - inset;
+
+        if (patternMax.X <= patternMin.X || patternMax.Y <= patternMin.Y)
+        {
+            return;
+        }
+
+        var drawList = ImGui.GetWindowDrawList();
+        var dotColor = UIColors.Get("LightlessGrey").WithAlpha(0.16f);
+
+        drawList.PushClipRect(patternMin, patternMax, true);
+
+        var startX = MathF.Ceiling(patternMin.X / spacing) * spacing;
+        var startY = MathF.Ceiling(patternMin.Y / spacing) * spacing;
+
+        for (float y = startY; y < patternMax.Y; y += spacing)
+        {
+            for (float x = startX; x < patternMax.X; x += spacing)
+            {
+                drawList.AddCircleFilled(new Vector2(x, y), radius, ImGui.GetColorU32(dotColor), 8);
+            }
+        }
+
+        drawList.PopClipRect();
+    }
+
+    private static void RegisterFilterControlBorder(Vector2 rectMin, Vector2 rectMax, bool hovered, bool active, bool enabled = true)
+    {
+        const float borderThickness = 8f;
+        var idleAlpha = enabled ? 0.34f : 0.18f;
+
+        Selune.RegisterHighlight(
+            rectMin,
+            rectMax,
+            SeluneHighlightMode.Both,
+            borderOnly: true,
+            borderThicknessOverride: borderThickness,
+            exactSize: true,
+            clipToElement: true,
+            roundingOverride: ImGui.GetStyle().FrameRounding,
+            highlightAlphaOverride: idleAlpha);
+
+        if (!enabled || (!hovered && !active))
+        {
+            return;
+        }
+
+        Selune.RegisterHighlight(
+            rectMin,
+            rectMax,
+            SeluneHighlightMode.Both,
+            borderOnly: true,
+            borderThicknessOverride: borderThickness,
+            exactSize: true,
+            clipToElement: true,
+            roundingOverride: ImGui.GetStyle().FrameRounding,
+            highlightAlphaOverride: active ? 0.78f : 0.46f);
     }
 
     private void DrawGlobalIndividualButtons(float availableXWidth, float spacingX)

@@ -142,6 +142,157 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
     }
 
+    public async Task ReapplyDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable || _dalamudUtil.IsZoning)
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (handler.GetGameObject() is not ICharacter chara)
+            {
+                return;
+            }
+
+            try
+            {
+                logger.LogDebug("[{appid}] Calling on IPC: GlamourerReapplyDirect", applicationId);
+                _glamourerReapply.Invoke(chara.ObjectIndex, LockCode, ApplyFlag.Once);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Error during GlamourerReapplyDirect", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task ReapplyByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable || _dalamudUtil.IsZoning)
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            try
+            {
+                logger.LogDebug("[{appid}] Calling on IPC: GlamourerReapplyByObjectIndex", applicationId);
+                _glamourerReapply.Invoke(objectIndex, LockCode, ApplyFlag.Once);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Error during GlamourerReapplyByObjectIndex", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task ApplyAllDirectAsync(ILogger logger, GameObjectHandler handler, string? customization, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(customization))
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (handler.GetGameObject() is not ICharacter chara)
+            {
+                return;
+            }
+
+            try
+            {
+                logger.LogDebug("[{appid}] Calling on IPC: GlamourerApplyAllDirect", applicationId);
+                _glamourerApplyAll!.Invoke(customization, chara.ObjectIndex, LockCode);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Failed to apply Glamourer data directly", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task ApplyAllByObjectIndexAsync(ILogger logger, ushort objectIndex, string? customization, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(customization))
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            try
+            {
+                logger.LogDebug("[{appid}] Calling on IPC: GlamourerApplyAllByObjectIndex", applicationId);
+                _glamourerApplyAll!.Invoke(customization, objectIndex, LockCode);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Failed to apply Glamourer data by object index", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task RevertDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable)
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            if (handler.GetGameObject() is not ICharacter chara)
+            {
+                return;
+            }
+
+            try
+            {
+                logger.LogDebug("[{appid}] Calling On IPC: GlamourerUnlockDirect", applicationId);
+                _glamourerUnlock.Invoke(chara.ObjectIndex, LockCode);
+                logger.LogDebug("[{appid}] Calling On IPC: GlamourerRevertDirect", applicationId);
+                _glamourerRevert.Invoke(chara.ObjectIndex, LockCode);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Error during GlamourerRevertDirect", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task RevertByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
+    {
+        if (!APIAvailable)
+        {
+            return;
+        }
+
+        token.ThrowIfCancellationRequested();
+        await _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            try
+            {
+                logger.LogDebug("[{appid}] Calling On IPC: GlamourerUnlockByObjectIndex", applicationId);
+                _glamourerUnlock.Invoke(objectIndex, LockCode);
+                logger.LogDebug("[{appid}] Calling On IPC: GlamourerRevertByObjectIndex", applicationId);
+                _glamourerRevert.Invoke(objectIndex, LockCode);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{appid}] Error during GlamourerRevertByObjectIndex", applicationId);
+            }
+        }).ConfigureAwait(false);
+    }
+
     public async Task RevertAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
         if ((!APIAvailable) || _dalamudUtil.IsZoning) return;

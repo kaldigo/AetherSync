@@ -115,9 +115,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         _actorObjectService = actorObjectService;
 
         _animatedHeader.Height = 85f;
-        _animatedHeader.EnableBottomGradient = true;
-        _animatedHeader.GradientHeight = 90f;
-        _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
 
         IsOpen = false;
         WindowBuilder.For(this)
@@ -157,6 +154,11 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     protected override void DrawInternal()
     {
         var contentWidth = ImGui.GetContentRegionAvail().X;
+        _animatedHeader.EnableBottomGradient = true;
+        _animatedHeader.GradientHeight = 90f;
+        _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
+
+        // Draw animated header background
         _animatedHeader.Draw(contentWidth, (_, _) => { });
 
         if (!_broadcastService.IsLightFinderAvailable)
@@ -540,20 +542,19 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
     private void DrawSyncshellList(List<(GroupJoinDto Shell, string BroadcasterName, bool IsOwnBroadcast)> listData)
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 8f);
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
-
-        if (ImGui.BeginChild("SyncshellListScroll", new Vector2(-1, -1), border: false))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 8f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f))
+        using (var list = ImRaii.Child("SyncshellListScroll", new Vector2(-1, -1), border: false))
         {
-            foreach (var (shell, broadcasterName, isOwnBroadcast) in listData)
+            if (list)
             {
-                DrawSyncshellListItem(shell, broadcasterName, isOwnBroadcast);
-                ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
+                foreach (var (shell, broadcasterName, isOwnBroadcast) in listData)
+                {
+                    DrawSyncshellListItem(shell, broadcasterName, isOwnBroadcast);
+                    ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
+                }
             }
         }
-        ImGui.EndChild();
-
-        ImGui.PopStyleVar(2);
     }
 
     private void DrawSyncshellListItem(GroupJoinDto shell, string broadcasterName, bool isOwnBroadcast)
@@ -563,62 +564,63 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         if (alpha <= 0.01f)
             return;
 
-        ImGui.PushID(shell.Group.GID);
-        using var alphaStyle = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
-        float rowHeight = 74f * ImGuiHelpers.GlobalScale;
-
-        ImGui.BeginChild($"ShellRow##{shell.Group.GID}", new Vector2(-1, rowHeight), border: true);
-
-        var displayName = !string.IsNullOrEmpty(shell.Group.Alias) ? shell.Group.Alias : shell.Group.GID;
-        var style = ImGui.GetStyle();
-        float startX = ImGui.GetCursorPosX();
-        float regionW = ImGui.GetContentRegionAvail().X;
-        float rightTxtW = ImGui.CalcTextSize(broadcasterName).X;
-
-        _uiSharedService.MediumText(displayName, UIColors.Get("LightlessPurple"));
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Click to open profile.");
-        if (ImGui.IsItemClicked())
-            Mediator.Publish(new GroupProfileOpenStandaloneMessage(shell.Group));
-
-        float rightX = startX + regionW - rightTxtW - style.ItemSpacing.X;
-        ImGui.SameLine();
-        ImGui.SetCursorPosX(rightX);
-        if (isOwnBroadcast)
-            ImGui.TextColored(UIColors.Get("LightlessGreen"), broadcasterName);
-        else
-            ImGui.TextUnformatted(broadcasterName);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(isOwnBroadcast ? "Your broadcast" : "Broadcaster");
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"));
-
-        var groupProfile = _lightlessProfileManager.GetLightlessGroupProfile(shell.Group);
-        IReadOnlyList<ProfileTagDefinition> groupTags = groupProfile?.Tags.Count > 0
-            ? ProfileTagService.ResolveTags(groupProfile.Tags)
-            : [];
-
-        var limitedTags = groupTags.Count > 3 ? [.. groupTags.Take(3)] : groupTags;
-        float tagScale = ImGuiHelpers.GlobalScale * 0.9f;
-
-        Vector2 rowStartLocal = ImGui.GetCursorPos();
-        float tagsWidth = 0f;
-
-        if (limitedTags.Count > 0)
-            (tagsWidth, _) = RenderProfileTagsSingleRow(limitedTags, tagScale);
-        else
+        using (ImRaii.PushId(shell.Group.GID))
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+        using (var row = ImRaii.Child($"ShellRow##{shell.Group.GID}", new Vector2(-1, 74f * ImGuiHelpers.GlobalScale), border: true))
         {
-            ImGui.SetCursorPosX(startX);
-            ImGui.TextDisabled("No tags");
-            ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
+            if (!row)
+            {
+                return;
+            }
+
+            var displayName = !string.IsNullOrEmpty(shell.Group.Alias) ? shell.Group.Alias : shell.Group.GID;
+            var style = ImGui.GetStyle();
+            float startX = ImGui.GetCursorPosX();
+            float regionW = ImGui.GetContentRegionAvail().X;
+            float rightTxtW = ImGui.CalcTextSize(broadcasterName).X;
+
+            _uiSharedService.MediumText(displayName, UIColors.Get("LightlessPurple"));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Click to open profile.");
+            if (ImGui.IsItemClicked())
+                Mediator.Publish(new GroupProfileOpenStandaloneMessage(shell.Group));
+
+            float rightX = startX + regionW - rightTxtW - style.ItemSpacing.X;
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+            if (isOwnBroadcast)
+                ImGui.TextColored(UIColors.Get("LightlessGreen"), broadcasterName);
+            else
+                ImGui.TextUnformatted(broadcasterName);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(isOwnBroadcast ? "Your broadcast" : "Broadcaster");
+
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"));
+
+            var groupProfile = _lightlessProfileManager.GetLightlessGroupProfile(shell.Group);
+            IReadOnlyList<ProfileTagDefinition> groupTags = groupProfile?.Tags.Count > 0
+                ? ProfileTagService.ResolveTags(groupProfile.Tags)
+                : [];
+
+            var limitedTags = groupTags.Count > 3 ? [.. groupTags.Take(3)] : groupTags;
+            float tagScale = ImGuiHelpers.GlobalScale * 0.9f;
+
+            Vector2 rowStartLocal = ImGui.GetCursorPos();
+            float tagsWidth = 0f;
+
+            if (limitedTags.Count > 0)
+                (tagsWidth, _) = RenderProfileTagsSingleRow(limitedTags, tagScale);
+            else
+            {
+                ImGui.SetCursorPosX(startX);
+                ImGui.TextDisabled("No tags");
+                ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
+            }
+
+            float joinX = rowStartLocal.X + (tagsWidth > 0 ? tagsWidth + style.ItemSpacing.X : 0f);
+            ImGui.SetCursorPos(new Vector2(joinX, rowStartLocal.Y));
+            DrawJoinButton(shell, false);
         }
-
-        float joinX = rowStartLocal.X + (tagsWidth > 0 ? tagsWidth + style.ItemSpacing.X : 0f);
-        ImGui.SetCursorPos(new Vector2(joinX, rowStartLocal.Y));
-        DrawJoinButton(shell, false);
-
-        ImGui.EndChild();
-        ImGui.PopID();
     }
 
     private void DrawSyncshellGrid(List<(GroupJoinDto Shell, string BroadcasterName, bool IsOwnBroadcast)> cardData)
@@ -642,28 +644,29 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         if (alpha <= 0.01f)
             return;
 
-        ImGui.PushID(shell.Group.GID);
-        using var alphaStyle = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
-        float rowHeight = 36f * ImGuiHelpers.GlobalScale;
+        using (ImRaii.PushId(shell.Group.GID))
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+        using (var row = ImRaii.Child($"ShellCompact##{shell.Group.GID}", new Vector2(-1, 36f * ImGuiHelpers.GlobalScale), border: true))
+        {
+            if (!row)
+            {
+                return;
+            }
 
-        ImGui.BeginChild($"ShellCompact##{shell.Group.GID}", new Vector2(-1, rowHeight), border: true);
+            var displayName = !string.IsNullOrEmpty(shell.Group.Alias) ? shell.Group.Alias : shell.Group.GID;
+            if (isOwnBroadcast)
+                displayName += " (You)";
 
-        var displayName = !string.IsNullOrEmpty(shell.Group.Alias) ? shell.Group.Alias : shell.Group.GID;
-        if (isOwnBroadcast)
-            displayName += " (You)";
+            ImGui.AlignTextToFramePadding();
+            _uiSharedService.MediumText(displayName, isOwnBroadcast ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple"));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Click to open profile.");
+            if (ImGui.IsItemClicked())
+                Mediator.Publish(new GroupProfileOpenStandaloneMessage(shell.Group));
 
-        ImGui.AlignTextToFramePadding();
-        _uiSharedService.MediumText(displayName, isOwnBroadcast ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple"));
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Click to open profile.");
-        if (ImGui.IsItemClicked())
-            Mediator.Publish(new GroupProfileOpenStandaloneMessage(shell.Group));
-
-        ImGui.SameLine();
-        DrawJoinButton(shell, false);
-
-        ImGui.EndChild();
-        ImGui.PopID();
+            ImGui.SameLine();
+            DrawJoinButton(shell, false);
+        }
     }
 
     private void DrawJoinButton(GroupJoinDto shell, bool fullWidth)
@@ -772,7 +775,8 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         using var borderSize = ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 2f * scale);
         using var padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(16f * scale, 16f * scale));
 
-        if (ImGui.BeginChild("JoinSyncshellOverlay", new Vector2(modalWidth, modalHeight), true, ImGuiWindowFlags.NoScrollbar))
+        using var overlay = ImRaii.Child("JoinSyncshellOverlay", new Vector2(modalWidth, modalHeight), true, ImGuiWindowFlags.NoScrollbar);
+        if (overlay)
         {
             float contentWidth = ImGui.GetContentRegionAvail().X;
 
@@ -853,9 +857,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                     }
                 }
             }
-
         }
-        ImGui.EndChild();
     }
 
     private void DrawPermissionToggleRow(string label, FontAwesomeIcon icon, bool suggested, bool current, Action<bool> apply, float contentWidth)
@@ -868,56 +870,56 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
         using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.18f, 0.15f, 0.22f, 0.6f)))
         {
-            ImGui.BeginChild($"PermRow_{label}", new Vector2(contentWidth, rowHeight), false, ImGuiWindowFlags.NoScrollbar);
-
-            float innerPadding = 8f * scale;
-            ImGui.SetCursorPos(new Vector2(innerPadding, (rowHeight - ImGui.GetTextLineHeight()) * 0.5f));
-
-            // Icon and label
-            var enabledColor = UIColors.Get("LightlessGreen");
-            var disabledColor = UIColors.Get("DimRed");
-            var currentColor = !current ? enabledColor : disabledColor;
-
-            _uiSharedService.IconText(icon, currentColor);
-            ImGui.SameLine(0f, 6f * scale);
-            ImGui.TextUnformatted(label);
-
-            // Current status
-            ImGui.SameLine();
-            float statusX = contentWidth * 0.38f;
-            ImGui.SetCursorPosX(statusX);
-            ImGui.TextColored(ImGuiColors.DalamudGrey, "Current:");
-            ImGui.SameLine(0f, 4f * scale);
-            _uiSharedService.BooleanToColoredIcon(!current, false);
-
-            // Suggested status
-            ImGui.SameLine();
-            float suggestedX = contentWidth * 0.60f;
-            ImGui.SetCursorPosX(suggestedX);
-            ImGui.TextColored(ImGuiColors.DalamudGrey, "Suggested:");
-            ImGui.SameLine(0f, 4f * scale);
-            _uiSharedService.BooleanToColoredIcon(!suggested, false);
-
-            // Apply checkmark button if different
-            if (isDifferent)
+            using var row = ImRaii.Child($"PermRow_{label}", new Vector2(contentWidth, rowHeight), false, ImGuiWindowFlags.NoScrollbar);
+            if (row)
             {
+                float innerPadding = 8f * scale;
+                ImGui.SetCursorPos(new Vector2(innerPadding, (rowHeight - ImGui.GetTextLineHeight()) * 0.5f));
+
+                // Icon and label
+                var enabledColor = UIColors.Get("LightlessGreen");
+                var disabledColor = UIColors.Get("DimRed");
+                var currentColor = !current ? enabledColor : disabledColor;
+
+                _uiSharedService.IconText(icon, currentColor);
+                ImGui.SameLine(0f, 6f * scale);
+                ImGui.TextUnformatted(label);
+
+                // Current status
                 ImGui.SameLine();
-                float applyX = contentWidth - 26f * scale;
-                ImGui.SetCursorPosX(applyX);
-                ImGui.SetCursorPosY((rowHeight - ImGui.GetFrameHeight()) * 0.5f);
+                float statusX = contentWidth * 0.38f;
+                ImGui.SetCursorPosX(statusX);
+                ImGui.TextColored(ImGuiColors.DalamudGrey, "Current:");
+                ImGui.SameLine(0f, 4f * scale);
+                _uiSharedService.BooleanToColoredIcon(!current, false);
 
-                using (ImRaii.PushColor(ImGuiCol.Button, UIColors.Get("LightlessGreen").WithAlpha(0.6f)))
-                using (ImRaii.PushColor(ImGuiCol.ButtonHovered, UIColors.Get("LightlessGreen")))
-                using (ImRaii.PushColor(ImGuiCol.ButtonActive, UIColors.Get("LightlessGreenDefault")))
+                // Suggested status
+                ImGui.SameLine();
+                float suggestedX = contentWidth * 0.60f;
+                ImGui.SetCursorPosX(suggestedX);
+                ImGui.TextColored(ImGuiColors.DalamudGrey, "Suggested:");
+                ImGui.SameLine(0f, 4f * scale);
+                _uiSharedService.BooleanToColoredIcon(!suggested, false);
+
+                // Apply checkmark button if different
+                if (isDifferent)
                 {
-                    if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
-                        apply(suggested);
-                }
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Apply suggested");
-            }
+                    ImGui.SameLine();
+                    float applyX = contentWidth - 26f * scale;
+                    ImGui.SetCursorPosX(applyX);
+                    ImGui.SetCursorPosY((rowHeight - ImGui.GetFrameHeight()) * 0.5f);
 
-            ImGui.EndChild();
+                    using (ImRaii.PushColor(ImGuiCol.Button, UIColors.Get("LightlessGreen").WithAlpha(0.6f)))
+                    using (ImRaii.PushColor(ImGuiCol.ButtonHovered, UIColors.Get("LightlessGreen")))
+                    using (ImRaii.PushColor(ImGuiCol.ButtonActive, UIColors.Get("LightlessGreenDefault")))
+                    {
+                        if (_uiSharedService.IconButton(FontAwesomeIcon.Check))
+                            apply(suggested);
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Apply suggested");
+                }
+            }
         }
         ImGui.Dummy(new Vector2(0, 2f * scale));
     }
@@ -972,23 +974,22 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         // Update animations for player items
         UpdateItemAnimations(playerData.Select(p => $"player_{p.HashedCid}"));
 
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 8f);
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
-
-        if (ImGui.BeginChild("NearbyPlayersScroll", new Vector2(-1, -1), border: false))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 8f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f))
+        using (var list = ImRaii.Child("NearbyPlayersScroll", new Vector2(-1, -1), border: false))
         {
-            foreach (var data in playerData)
+            if (list)
             {
-                if (_compactView)
-                    DrawNearbyPlayerCompactRow(data);
-                else
-                    DrawNearbyPlayerRow(data);
-                ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
+                foreach (var data in playerData)
+                {
+                    if (_compactView)
+                        DrawNearbyPlayerCompactRow(data);
+                    else
+                        DrawNearbyPlayerRow(data);
+                    ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
+                }
             }
         }
-        ImGui.EndChild();
-
-        ImGui.PopStyleVar(2);
     }
 
     private List<NearbyPlayerData> BuildNearbyPlayerData(List<KeyValuePair<string, LightFinderScannerService.BroadcastEntry>> activeBroadcasts)
@@ -1036,71 +1037,72 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         if (alpha <= 0.01f)
             return;
 
-        ImGui.PushID(data.HashedCid);
-        using var alphaStyle = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
-        float rowHeight = 74f * ImGuiHelpers.GlobalScale;
-
-        ImGui.BeginChild($"PlayerRow##{data.HashedCid}", new Vector2(-1, rowHeight), border: true);
-
-        var serverName = !string.IsNullOrEmpty(data.World) ? data.World : "Unknown";
-        var style = ImGui.GetStyle();
-        float startX = ImGui.GetCursorPosX();
-        float regionW = ImGui.GetContentRegionAvail().X;
-        float rightTxtW = ImGui.CalcTextSize(serverName).X;
-
-        _uiSharedService.MediumText(data.Name, UIColors.Get("LightlessPurple"));
-        if (data.Pair != null)
+        using (ImRaii.PushId(data.HashedCid))
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+        using (var row = ImRaii.Child($"PlayerRow##{data.HashedCid}", new Vector2(-1, 74f * ImGuiHelpers.GlobalScale), border: true))
         {
+            if (!row)
+            {
+                return;
+            }
+
+            var serverName = !string.IsNullOrEmpty(data.World) ? data.World : "Unknown";
+            var style = ImGui.GetStyle();
+            float startX = ImGui.GetCursorPosX();
+            float regionW = ImGui.GetContentRegionAvail().X;
+            float rightTxtW = ImGui.CalcTextSize(serverName).X;
+
+            _uiSharedService.MediumText(data.Name, UIColors.Get("LightlessPurple"));
+            if (data.Pair != null)
+            {
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Click to open profile.");
+                if (ImGui.IsItemClicked())
+                    Mediator.Publish(new ProfileOpenStandaloneMessage(data.Pair));
+            }
+
+            float rightX = startX + regionW - rightTxtW - style.ItemSpacing.X;
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+            ImGui.TextUnformatted(serverName);
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Click to open profile.");
-            if (ImGui.IsItemClicked())
-                Mediator.Publish(new ProfileOpenStandaloneMessage(data.Pair));
+                ImGui.SetTooltip("Home World");
+
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"));
+
+            Vector2 rowStartLocal = ImGui.GetCursorPos();
+
+            if (data.IsDirectlyPaired)
+            {
+                ImGui.SetCursorPosX(startX);
+                _uiSharedService.IconText(FontAwesomeIcon.UserCheck, UIColors.Get("LightlessGreen"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+                ImGui.TextColored(UIColors.Get("LightlessGreen"), "Direct Pair");
+            }
+            else if (data.SharedSyncshells.Count > 0)
+            {
+                ImGui.SetCursorPosX(startX);
+                _uiSharedService.IconText(FontAwesomeIcon.Users, UIColors.Get("LightlessPurple"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+                var shellText = data.SharedSyncshells.Count == 1
+                    ? data.SharedSyncshells[0]
+                    : $"{data.SharedSyncshells.Count} shared shells";
+                ImGui.TextColored(UIColors.Get("LightlessPurple"), shellText);
+                if (data.SharedSyncshells.Count > 1 && ImGui.IsItemHovered())
+                    ImGui.SetTooltip(string.Join("\n", data.SharedSyncshells));
+            }
+            else
+            {
+                ImGui.SetCursorPosX(startX);
+                _uiSharedService.IconText(FontAwesomeIcon.Wifi, UIColors.Get("LightlessBlue"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+                ImGui.TextColored(ImGuiColors.DalamudGrey, "Lightfinder user");
+            }
+
+            ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
+
+            DrawPlayerActionButtons(data, startX, regionW, rowStartLocal.Y, style);
         }
-
-        float rightX = startX + regionW - rightTxtW - style.ItemSpacing.X;
-        ImGui.SameLine();
-        ImGui.SetCursorPosX(rightX);
-        ImGui.TextUnformatted(serverName);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Home World");
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"));
-
-        Vector2 rowStartLocal = ImGui.GetCursorPos();
-
-        if (data.IsDirectlyPaired)
-        {
-            ImGui.SetCursorPosX(startX);
-            _uiSharedService.IconText(FontAwesomeIcon.UserCheck, UIColors.Get("LightlessGreen"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-            ImGui.TextColored(UIColors.Get("LightlessGreen"), "Direct Pair");
-        }
-        else if (data.SharedSyncshells.Count > 0)
-        {
-            ImGui.SetCursorPosX(startX);
-            _uiSharedService.IconText(FontAwesomeIcon.Users, UIColors.Get("LightlessPurple"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-            var shellText = data.SharedSyncshells.Count == 1
-                ? data.SharedSyncshells[0]
-                : $"{data.SharedSyncshells.Count} shared shells";
-            ImGui.TextColored(UIColors.Get("LightlessPurple"), shellText);
-            if (data.SharedSyncshells.Count > 1 && ImGui.IsItemHovered())
-                ImGui.SetTooltip(string.Join("\n", data.SharedSyncshells));
-        }
-        else
-        {
-            ImGui.SetCursorPosX(startX);
-            _uiSharedService.IconText(FontAwesomeIcon.Wifi, UIColors.Get("LightlessBlue"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-            ImGui.TextColored(ImGuiColors.DalamudGrey, "Lightfinder user");
-        }
-
-        ImGui.Dummy(new Vector2(0, 4 * ImGuiHelpers.GlobalScale));
-
-        DrawPlayerActionButtons(data, startX, regionW, rowStartLocal.Y, style);
-
-        ImGui.EndChild();
-        ImGui.PopID();
     }
 
     private void DrawNearbyPlayerCompactRow(NearbyPlayerData data)
@@ -1110,45 +1112,46 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         if (alpha <= 0.01f)
             return;
 
-        ImGui.PushID(data.HashedCid);
-        using var alphaStyle = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
-        float rowHeight = 36f * ImGuiHelpers.GlobalScale;
-
-        ImGui.BeginChild($"PlayerCompact##{data.HashedCid}", new Vector2(-1, rowHeight), border: true);
-
-        ImGui.AlignTextToFramePadding();
-
-        if (data.IsDirectlyPaired)
+        using (ImRaii.PushId(data.HashedCid))
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha))
+        using (var row = ImRaii.Child($"PlayerCompact##{data.HashedCid}", new Vector2(-1, 36f * ImGuiHelpers.GlobalScale), border: true))
         {
-            _uiSharedService.IconText(FontAwesomeIcon.UserCheck, UIColors.Get("LightlessGreen"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-        }
-        else if (data.SharedSyncshells.Count > 0)
-        {
-            _uiSharedService.IconText(FontAwesomeIcon.Users, UIColors.Get("LightlessPurple"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-        }
-        else
-        {
-            _uiSharedService.IconText(FontAwesomeIcon.Wifi, UIColors.Get("LightlessBlue"));
-            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-        }
+            if (!row)
+            {
+                return;
+            }
 
-        var displayText = !string.IsNullOrEmpty(data.World) ? $"{data.Name} ({data.World})" : data.Name;
-        _uiSharedService.MediumText(displayText, UIColors.Get("LightlessPurple"));
-        if (data.Pair != null)
-        {
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Click to open profile.");
-            if (ImGui.IsItemClicked())
-                Mediator.Publish(new ProfileOpenStandaloneMessage(data.Pair));
+            ImGui.AlignTextToFramePadding();
+
+            if (data.IsDirectlyPaired)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.UserCheck, UIColors.Get("LightlessGreen"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+            }
+            else if (data.SharedSyncshells.Count > 0)
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.Users, UIColors.Get("LightlessPurple"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+            }
+            else
+            {
+                _uiSharedService.IconText(FontAwesomeIcon.Wifi, UIColors.Get("LightlessBlue"));
+                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+            }
+
+            var displayText = !string.IsNullOrEmpty(data.World) ? $"{data.Name} ({data.World})" : data.Name;
+            _uiSharedService.MediumText(displayText, UIColors.Get("LightlessPurple"));
+            if (data.Pair != null)
+            {
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Click to open profile.");
+                if (ImGui.IsItemClicked())
+                    Mediator.Publish(new ProfileOpenStandaloneMessage(data.Pair));
+            }
+
+            ImGui.SameLine();
+            DrawPlayerActionButtons(data, 0, ImGui.GetContentRegionAvail().X, ImGui.GetCursorPosY(), ImGui.GetStyle(), compact: true);
         }
-
-        ImGui.SameLine();
-        DrawPlayerActionButtons(data, 0, ImGui.GetContentRegionAvail().X, ImGui.GetCursorPosY(), ImGui.GetStyle(), compact: true);
-
-        ImGui.EndChild();
-        ImGui.PopID();
     }
 
     private void DrawPlayerActionButtons(NearbyPlayerData data, float startX, float regionW, float rowY, ImGuiStylePtr style, bool compact = false)

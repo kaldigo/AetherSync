@@ -42,28 +42,19 @@ public static class ManagedAssetPathUtils
             return null;
         }
 
-        var candidates = BuildCandidates(fileCacheManager, hash, path, normalizedExtension, allowPenumbraMutation);
-        if (candidates.Count == 0)
-        {
-            return null;
-        }
-
         var retryDelays = retryDelaysMs ?? DefaultPathRetryDelaysMs;
         for (var attempt = 0; attempt < attempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            foreach (var candidate in candidates)
+            var resolvedPath = fileCacheManager.ResolveMutableManagedPath(
+                hash,
+                path,
+                normalizedExtension,
+                allowPenumbraMutation);
+            if (!string.IsNullOrWhiteSpace(resolvedPath))
             {
-                if (!File.Exists(candidate))
-                {
-                    continue;
-                }
-
-                if (fileCacheManager.CanMutateManagedFilePath(candidate, allowPenumbraMutation))
-                {
-                    return candidate;
-                }
+                return resolvedPath;
             }
 
             if (attempt >= retryDelays.Count)
@@ -75,55 +66,6 @@ public static class ManagedAssetPathUtils
         }
 
         return null;
-    }
-
-    private static List<string> BuildCandidates(
-        FileCacheManager fileCacheManager,
-        string hash,
-        string? path,
-        string normalizedExtension,
-        bool allowPenumbraMutation)
-    {
-        var candidates = new List<string>(8);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        AddCandidate(candidates, seen, path, normalizedExtension);
-
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return candidates;
-        }
-
-        AddCandidate(
-            candidates,
-            seen,
-            fileCacheManager.GetCacheFilePath(hash, normalizedExtension.TrimStart('.')),
-            normalizedExtension);
-
-        foreach (var cacheEntry in fileCacheManager.GetAllFileCachesByHash(hash, validate: false))
-        {
-            if (!allowPenumbraMutation && !cacheEntry.IsCacheEntry)
-            {
-                continue;
-            }
-
-            AddCandidate(candidates, seen, cacheEntry.ResolvedFilepath, normalizedExtension);
-        }
-
-        return candidates;
-    }
-
-    private static void AddCandidate(List<string> candidates, HashSet<string> seen, string? path, string extension)
-    {
-        if (!HasExtension(path, extension))
-        {
-            return;
-        }
-
-        if (seen.Add(path!))
-        {
-            candidates.Add(path);
-        }
     }
 
     private static bool TryNormalizeExtension(string extension, out string normalizedExtension)

@@ -1,5 +1,12 @@
-﻿namespace LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.Services;
 
+namespace LightlessSync.LightlessConfiguration.Configurations;
+
+/// <summary>
+/// Player Performance Configuration class representing the settings related to monitoring and managing player performance in the context of LightlessSync,
+/// including thresholds for VRAM usage and triangle counts, auto-pause settings, texture optimization settings, model decimation settings, 
+/// and tracking of auto-paused players and their history.
+/// </summary>
 public class PlayerPerformanceConfig : ILightlessConfiguration
 {
     public int Version { get; set; } = 1;
@@ -13,7 +20,7 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool AutoPausePlayersWithPreferredPermissionsExceedingThresholds { get; set; } = false;
     public int VRAMSizeAutoPauseThresholdMiB { get; set; } = 550;
     public int TrisAutoPauseThresholdThousands { get; set; } = 250;
-    public List<string> UIDsToIgnore { get; set; } = new();
+    public List<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
     public bool PauseInCombat { get; set; } = true;
@@ -22,10 +29,13 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int TextureDownscaleMaxDimension { get; set; } = TextureOptimizationDefaults.TextureDownscaleMaxDimension;
     public bool OnlyDownscaleUncompressedTextures { get; set; } = TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures;
     public bool EnableUncompressedTextureCompression { get; set; } = TextureOptimizationDefaults.EnableUncompressedTextureCompression;
-    public bool EnableGpuTextureCompression { get; set; } = TextureOptimizationDefaults.EnableGpuTextureCompression;
+    public bool EnableGpuTextureProcessing { get; set; } = TextureOptimizationDefaults.EnableGpuTextureProcessing;
     public bool SkipUncompressedTextureCompressionMipMaps { get; set; } = TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps;
     public bool KeepOriginalTextureFiles { get; set; } = TextureOptimizationDefaults.KeepOriginalTextureFiles;
     public bool SkipTextureDownscaleForPreferredPairs { get; set; } = TextureOptimizationDefaults.SkipPreferredPairs;
+    public int TextureQueueWorkerCount { get; set; } = OptimizationQueueThresholds.Defaults.TextureQueueWorkerCount;
+    public int TextureDownscaleConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.TextureDownscaleConcurrency;
+    public int TextureCompressionConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.TextureCompressionConcurrency;
     public bool EnableModelDecimation { get; set; } = ModelDecimationDefaults.EnableAutoDecimation;
     public int ModelDecimationTriangleThreshold { get; set; } = ModelDecimationDefaults.TriangleThreshold;
     public double ModelDecimationTargetRatio { get; set; } = ModelDecimationDefaults.TargetRatio;
@@ -42,9 +52,16 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool ShowBatchModelDecimationWarning { get; set; } = ModelDecimationDefaults.ShowBatchDecimationWarning;
     public bool KeepOriginalModelFiles { get; set; } = ModelDecimationDefaults.KeepOriginalModelFiles;
     public bool SkipModelDecimationForPreferredPairs { get; set; } = ModelDecimationDefaults.SkipPreferredPairs;
+    public int ModelQueueWorkerCount { get; set; } = OptimizationQueueThresholds.Defaults.ModelQueueWorkerCount;
+    public int ModelDecimationConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.ModelDecimationConcurrency;
     public bool ModelDecimationAllowBody { get; set; } = ModelDecimationDefaults.AllowBody;
     public bool ModelDecimationAllowFaceHead { get; set; } = ModelDecimationDefaults.AllowFaceHead;
     public bool ModelDecimationAllowTail { get; set; } = ModelDecimationDefaults.AllowTail;
     public bool ModelDecimationAllowClothing { get; set; } = ModelDecimationDefaults.AllowClothing;
     public bool ModelDecimationAllowAccessories { get; set; } = ModelDecimationDefaults.AllowAccessories;
+
+    // Auto-pause related settings and data structures for tracking auto-paused players and their history
+    public int AutoPauseExpirationHours { get; set; } = 0;
+    public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
+    public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
 }

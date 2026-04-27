@@ -168,6 +168,7 @@ public sealed partial class TextureDownscaleService
     private void RegisterDownscaledTexture(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _downscaledPaths.Track(hash, destination);
+        _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
 
         if (preserveOriginal)
@@ -251,7 +252,7 @@ public sealed partial class TextureDownscaleService
                 _fileCacheManager.RemoveHashedFile(cacheEntry.Hash, cacheEntry.PrefixedFilePath, removeDerivedFiles: false);
             }
 
-            _fileCacheManager.UpdateHashedFile(replacement, computeProperties: false);
+            _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
             _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
             _fileCacheManager.RequestCsvCheckpoint();
 
@@ -261,6 +262,7 @@ public sealed partial class TextureDownscaleService
         catch (Exception ex)
         {
             _logger.LogTrace(ex, "Failed to replace cache entry for texture {Hash}", hash);
+            _fileCacheManager.ReportCacheInventoryDirty();
             return false;
         }
     }
@@ -307,11 +309,12 @@ public sealed partial class TextureDownscaleService
             if (File.Exists(path))
             {
                 File.Delete(path);
+                _fileCacheManager.ReportCachePathRemoved(path);
             }
         }
         catch
         {
-            // ignored
+            _fileCacheManager.ReportCacheInventoryDirty();
         }
     }
 }

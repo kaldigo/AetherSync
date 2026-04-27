@@ -1,4 +1,4 @@
-﻿using Dalamud.Utility;
+using Dalamud.Utility;
 using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
@@ -276,7 +276,7 @@ public class ServerConfigurationManager
         {
             CharacterName = _dalamudUtil.GetPlayerName(),
             WorldId = _dalamudUtil.GetHomeWorldId(),
-            SecretKeyIdx = !server.UseOAuth2 ? server.SecretKeys.Last().Key : -1,
+            SecretKeyIdx = !server.UseOAuth2 && server.SecretKeys.Count != 0 ? server.SecretKeys.Last().Key : -1,
             LastSeenCID = _dalamudUtil.GetCID()
         });
         Save();
@@ -287,7 +287,7 @@ public class ServerConfigurationManager
         var server = GetServerByIndex(serverSelectionIndex);
         server.Authentications.Add(new Authentication()
         {
-            SecretKeyIdx = server.SecretKeys.Count != 0 ? server.SecretKeys.First().Key : -1,
+            SecretKeyIdx = !server.UseOAuth2 && server.SecretKeys.Count != 0 ? server.SecretKeys.First().Key : -1,
         });
         Save();
     }
@@ -336,8 +336,11 @@ public class ServerConfigurationManager
     {
         if (CurrentPairTagStorage().UidServerPairedUserTags.TryGetValue(uid, out var tags))
         {
-            tags.Add(tagName);
-            _lightlessMediator.Publish(new RefreshUiMessage());
+            if (!tags.Contains(tagName))
+            {
+                tags.Add(tagName);
+                _lightlessMediator.Publish(new RefreshUiMessage());
+            }
         }
         else
         {
@@ -351,8 +354,11 @@ public class ServerConfigurationManager
     {
         if (CurrentSyncshellTagStorage().SyncshellPairedTags.TryGetValue(syncshellName, out var tags))
         {
-            tags.Add(tagName);
-            _lightlessMediator.Publish(new RefreshUiMessage());
+            if (!tags.Contains(tagName))
+            {
+                tags.Add(tagName);
+                _lightlessMediator.Publish(new RefreshUiMessage());
+            }
         }
         else
         {
@@ -505,21 +511,25 @@ public class ServerConfigurationManager
         }
     }
 
-    internal void RenamePairTag(string oldName, string newName) => RenameTag(CurrentPairTagStorage().UidServerPairedUserTags, CurrentPairTagStorage().ServerAvailablePairTags, oldName, newName);
+    internal void RenamePairTag(string oldName, string newName) => RenameTag(CurrentPairTagStorage().UidServerPairedUserTags, CurrentPairTagStorage().ServerAvailablePairTags, oldName, newName, () => _pairTagConfig.Save());
 
-    internal void RenameSyncshellTag(string oldName, string newName) => RenameTag(CurrentSyncshellTagStorage().SyncshellPairedTags, CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, oldName, newName);
+    internal void RenameSyncshellTag(string oldName, string newName) => RenameTag(CurrentSyncshellTagStorage().SyncshellPairedTags, CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, oldName, newName, () => _syncshellTagConfig.Save());
 
-    internal void RenameTag(Dictionary<string, List<string>> tags, HashSet<string> storage, string oldName, string newName)
+    internal void RenameTag(Dictionary<string, List<string>> tags, HashSet<string> storage, string oldName, string newName, System.Action saveAction)
     {
-        if (newName.Length < _maxCharactersFolder)
+        if (newName.Length <= _maxCharactersFolder)
         {
             storage.Remove(oldName);
             storage.Add(newName);
             foreach (var existingTags in tags.Select(k => k.Value))
             {
                 if (existingTags.Remove(oldName))
-                    existingTags.Add(newName);
+                {
+                    if (!existingTags.Contains(newName))
+                        existingTags.Add(newName);
+                }
             }
+            saveAction();
             _lightlessMediator.Publish(new RefreshUiMessage());
         }
         else
@@ -586,7 +596,8 @@ public class ServerConfigurationManager
             {
                 ServerUri = ApiController.MainServiceUri,
                 ServerName = ApiController.MainServer,
-                UseOAuth2 = true
+                UseOAuth2 = true,
+                AuthProvider = AuthProvider.Discord
             });
 
             // We inserted a new element at 0; if we had existing entries,
@@ -684,6 +695,71 @@ public class ServerConfigurationManager
             return null;
 
         return discordToken;
+    }
+
+    public async Task<Uri?> CheckXIVAuthOAuth(string serverUri)
+    {
+        try
+        {
+            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
+            var oauthCheckUri = LightlessAuth.GetXIVAuthEndpointFullPath(new Uri(baseUri));
+            var response = await _httpClient.GetFromJsonAsync<Uri?>(oauthCheckUri).ConfigureAwait(false);
+            return response;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failure checking for XIVAuth");
+            return null;
+        }
+    }
+
+    public async Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token)
+    {
+        var sessionId = BitConverter.ToString(RandomNumberGenerator.GetBytes(64)).Replace("-", "").ToLower();
+        Util.OpenLink(xivAuthUri.ToString() + "?sessionId=" + sessionId);
+
+        string? xivAuthToken = null;
+        using CancellationTokenSource timeOutCts = new();
+        timeOutCts.CancelAfter(TimeSpan.FromSeconds(120));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeOutCts.Token, token);
+        try
+        {
+            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
+            var oauthCheckUri = LightlessAuth.GetXIVAuthTokenFullPath(new Uri(baseUri), sessionId);
+            var response = await _httpClient.GetAsync(oauthCheckUri, linkedCts.Token).ConfigureAwait(false);
+            xivAuthToken = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failure getting XIVAuth Token");
+            return null;
+        }
+
+        if (xivAuthToken == null)
+            return null;
+
+        return xivAuthToken;
+    }
+
+    public string GetUserFromOAuthToken(ServerStorage server)
+    {
+        JwtSecurityTokenHandler handler = new JwtSecurityTokenHandler();
+        if (string.IsNullOrEmpty(server.OAuthToken)) return string.Empty;
+        try
+        {
+            var token = handler.ReadJwtToken(server.OAuthToken);
+            // Try XIVAuth claims first, then fall back to Discord
+            var name = token.Claims.FirstOrDefault(f => string.Equals(f.Type, "name", StringComparison.Ordinal))?.Value;
+            if (!string.IsNullOrEmpty(name)) return name;
+            return token.Claims.FirstOrDefault(f => string.Equals(f.Type, "discord_user", StringComparison.Ordinal))?.Value ?? string.Empty;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not read jwt, resetting it");
+            server.OAuthToken = null;
+            Save();
+            return string.Empty;
+        }
     }
 
     public HttpTransportType GetTransport()

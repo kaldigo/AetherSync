@@ -1,7 +1,8 @@
-using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
+using LightlessSync.PlayerData.Data;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
@@ -14,22 +15,26 @@ namespace LightlessSync.Services;
 
 public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
 {
+    private static readonly IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> EmptyFileReplacements
+        = new Dictionary<ObjectKind, List<FileReplacementData>>();
+
     private readonly FileCacheManager _fileCacheManager;
+    private readonly ILocalCharacterDataSnapshotProvider _localCharacterDataSnapshotProvider;
     private readonly XivDataAnalyzer _xivDataAnalyzer;
+    private readonly Dictionary<ObjectKind, List<FileReplacementData>> _currentFileReplacements = [];
     private CancellationTokenSource? _analysisCts;
     private CancellationTokenSource _baseAnalysisCts = new();
-    private string _lastDataHash = string.Empty;
     private CharacterAnalysisSummary _latestSummary = CharacterAnalysisSummary.Empty;
 
-    public CharacterAnalyzer(ILogger<CharacterAnalyzer> logger, LightlessMediator mediator, FileCacheManager fileCacheManager, XivDataAnalyzer modelAnalyzer)
+    public CharacterAnalyzer(
+        ILogger<CharacterAnalyzer> logger,
+        LightlessMediator mediator,
+        FileCacheManager fileCacheManager,
+        XivDataAnalyzer modelAnalyzer,
+        ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider)
         : base(logger, mediator)
     {
-        Mediator.Subscribe<CharacterDataCreatedMessage>(this, (msg) =>
-        {
-            _baseAnalysisCts = _baseAnalysisCts.CancelRecreate();
-            var token = _baseAnalysisCts.Token;
-            _ = Task.Run(async () => await BaseAnalysis(msg.CharacterData, token).ConfigureAwait(false), token);
-        });
+        Mediator.Subscribe<LocalCharacterDataSnapshotUpdatedMessage>(this, HandleLocalCharacterDataSnapshotUpdated);
         Mediator.Subscribe<ModelDecimationCompletedMessage>(this, (msg) =>
         {
             _ = Task.Run(async () =>
@@ -45,6 +50,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             });
         });
         _fileCacheManager = fileCacheManager;
+        _localCharacterDataSnapshotProvider = localCharacterDataSnapshotProvider;
         _xivDataAnalyzer = modelAnalyzer;
     }
 
@@ -181,6 +187,30 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
     }
 
+    private void HandleLocalCharacterDataSnapshotUpdated(LocalCharacterDataSnapshotUpdatedMessage message)
+    {
+        if (!message.FileReplacementsInvalidated)
+        {
+            return;
+        }
+
+        _baseAnalysisCts = _baseAnalysisCts.CancelRecreate();
+        var token = _baseAnalysisCts.Token;
+        _ = Task.Run(async () =>
+        {
+            var snapshot = _localCharacterDataSnapshotProvider.CurrentSnapshot;
+            var fileReplacements = snapshot?.FileReplacements ?? EmptyFileReplacements;
+
+            if (message.IsReseed || message.ChangedObjectKinds.Count == 0)
+            {
+                await ApplyFullFileStateAsync(fileReplacements, token).ConfigureAwait(false);
+                return;
+            }
+
+            await ApplyChangedObjectFileStateAsync(fileReplacements, message.ChangedObjectKinds, token).ConfigureAwait(false);
+        }, token);
+    }
+
     private static string NormalizePathForCompare(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -265,29 +295,172 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
     }
 
-    private async Task BaseAnalysis(CharacterData charaData, CancellationToken token)
+    private async Task ApplyFullFileStateAsync(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements, CancellationToken token)
     {
-        if (string.Equals(charaData.DataHash.Value, _lastDataHash, StringComparison.Ordinal)) return;
-        LastAnalysis.Clear();
-        foreach (var obj in charaData.FileReplacements)
+        if (HaveEqualFileReplacementMaps(_currentFileReplacements, fileReplacements))
         {
-            Dictionary<string, FileDataEntry> data = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var fileEntry in obj.Value)
+            return;
+        }
+
+        var nextFileReplacements = new Dictionary<ObjectKind, List<FileReplacementData>>();
+        var nextAnalysis = new Dictionary<ObjectKind, Dictionary<string, FileDataEntry>>();
+
+        foreach (var (objectKind, replacements) in fileReplacements)
+        {
+            token.ThrowIfCancellationRequested();
+
+            var replacementCopy = CloneFileReplacementData(replacements);
+            if (replacementCopy.Count == 0)
             {
-                token.ThrowIfCancellationRequested();
+                continue;
+            }
 
-                var fileCacheEntries = (await _fileCacheManager
-                    .GetAllFileCachesByHashAsync(fileEntry.Hash, ignoreCacheEntries: true, validate: false, token)
-                    .ConfigureAwait(false))
-                    .ToList();
+            nextFileReplacements[objectKind] = replacementCopy;
+            var analysis = await BuildFileDataEntriesAsync(replacementCopy, token).ConfigureAwait(false);
+            if (analysis.Count > 0)
+            {
+                nextAnalysis[objectKind] = analysis;
+            }
+        }
 
-                if (fileCacheEntries.Count == 0)
-                    continue;
+        _currentFileReplacements.Clear();
+        foreach (var (objectKind, replacements) in nextFileReplacements)
+        {
+            _currentFileReplacements[objectKind] = replacements;
+        }
 
-                var resolved = fileCacheEntries[0].ResolvedFilepath;
+        LastAnalysis.Clear();
+        foreach (var (objectKind, analysis) in nextAnalysis)
+        {
+            LastAnalysis[objectKind] = analysis;
+        }
 
-                var extWithDot = Path.GetExtension(resolved);
-                var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
+        RecalculateSummary();
+        Mediator.Publish(new CharacterDataAnalyzedMessage());
+    }
+
+    private async Task ApplyChangedObjectFileStateAsync(
+        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements,
+        IReadOnlyCollection<ObjectKind> changedObjectKinds,
+        CancellationToken token)
+    {
+        var updated = false;
+
+        foreach (var objectKind in changedObjectKinds)
+        {
+            token.ThrowIfCancellationRequested();
+            fileReplacements.TryGetValue(objectKind, out var currentReplacements);
+            IReadOnlyCollection<FileReplacementData> replacements = currentReplacements
+                ?? (IReadOnlyCollection<FileReplacementData>)Array.Empty<FileReplacementData>();
+            updated |= await ApplyObjectFileStateDeltaAsync(objectKind, replacements, token).ConfigureAwait(false);
+        }
+
+        if (updated)
+        {
+            RecalculateSummary();
+            Mediator.Publish(new CharacterDataAnalyzedMessage());
+        }
+    }
+
+    private async Task<bool> ApplyObjectFileStateDeltaAsync(
+        ObjectKind objectKind,
+        IReadOnlyCollection<FileReplacementData> replacements,
+        CancellationToken token)
+    {
+        var replacementCopy = CloneFileReplacementData(replacements);
+        _currentFileReplacements.TryGetValue(objectKind, out var currentReplacements);
+        if (HaveEqualFileReplacementSets(currentReplacements, replacementCopy))
+        {
+            return false;
+        }
+
+        var previousGroups = GroupFileReplacementsByHash(currentReplacements);
+        var currentGroups = GroupFileReplacementsByHash(replacementCopy);
+        List<FileReplacementData> changedReplacements = [];
+        HashSet<string> changedHashes = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (hash, currentGroup) in currentGroups)
+        {
+            if (previousGroups.TryGetValue(hash, out var previousGroup)
+                && HaveEqualFileReplacementSets(previousGroup, currentGroup))
+            {
+                continue;
+            }
+
+            changedHashes.Add(hash);
+            changedReplacements.AddRange(currentGroup);
+        }
+
+        if (replacementCopy.Count == 0)
+        {
+            _currentFileReplacements.Remove(objectKind);
+        }
+        else
+        {
+            _currentFileReplacements[objectKind] = replacementCopy;
+        }
+
+        var analysisByHash = LastAnalysis.TryGetValue(objectKind, out var existingAnalysis)
+            ? existingAnalysis
+            : new Dictionary<string, FileDataEntry>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var removedHash in previousGroups.Keys)
+        {
+            if (!currentGroups.ContainsKey(removedHash))
+            {
+                analysisByHash.Remove(removedHash);
+            }
+        }
+
+        if (changedReplacements.Count > 0)
+        {
+            var rebuiltEntries = await BuildFileDataEntriesAsync(changedReplacements, token).ConfigureAwait(false);
+            foreach (var hash in changedHashes)
+            {
+                if (rebuiltEntries.TryGetValue(hash, out var rebuiltEntry))
+                {
+                    analysisByHash[hash] = rebuiltEntry;
+                }
+                else
+                {
+                    analysisByHash.Remove(hash);
+                }
+            }
+        }
+
+        if (analysisByHash.Count == 0)
+        {
+            LastAnalysis.Remove(objectKind);
+        }
+        else
+        {
+            LastAnalysis[objectKind] = analysisByHash;
+        }
+
+        return true;
+    }
+
+    private async Task<Dictionary<string, FileDataEntry>> BuildFileDataEntriesAsync(IReadOnlyCollection<FileReplacementData> replacements, CancellationToken token)
+    {
+        Dictionary<string, FileDataEntry> data = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var fileEntry in replacements)
+        {
+            token.ThrowIfCancellationRequested();
+
+            var fileCacheEntries = (await _fileCacheManager
+                .GetAllFileCachesByHashAsync(fileEntry.Hash, ignoreCacheEntries: true, validate: false, token)
+                .ConfigureAwait(false))
+                .ToList();
+
+            if (fileCacheEntries.Count == 0)
+            {
+                continue;
+            }
+
+            var resolved = fileCacheEntries[0].ResolvedFilepath;
+
+            var extWithDot = Path.GetExtension(resolved);
+            var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
 
                 long tris;
                 if (string.Equals(ext, "mdl", StringComparison.OrdinalIgnoreCase)
@@ -301,48 +474,116 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                     tris = await _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash).ConfigureAwait(false);
                 }
 
-                var distinctFilePaths = fileCacheEntries
-                    .Select(c => c.ResolvedFilepath)
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+            var distinctFilePaths = fileCacheEntries
+                .Select(c => c.ResolvedFilepath)
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-                long orig = 0, comp = 0;
-                var first = fileCacheEntries[0];
-                if (first.Size > 0) orig = first.Size.Value;
-                if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
-                if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-                {
-                    orig = new FileInfo(resolved).Length;
-                }
-
-                if (_fileCacheManager.TryGetSizeInfo(fileEntry.Hash, out var cached))
-                {
-                    if (orig <= 0 && cached.Original > 0) orig = cached.Original;
-                    if (comp <= 0 && cached.Compressed > 0) comp = cached.Compressed;
-                }
-
-                if (comp <= 0 && orig > 0 && !string.Equals(ext, "tex", StringComparison.OrdinalIgnoreCase))
-                {
-                    comp = orig;
-                }
-
-                data[fileEntry.Hash] = new FileDataEntry(
-                    fileEntry.Hash,
-                    ext,
-                    [.. fileEntry.GamePaths],
-                    distinctFilePaths,
-                    orig,
-                    comp,
-                    tris,
-                    fileCacheEntries);
+            long orig = 0, comp = 0;
+            var first = fileCacheEntries[0];
+            if (first.Size > 0) orig = first.Size.Value;
+            if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
+            if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+            {
+                orig = new FileInfo(resolved).Length;
             }
-            LastAnalysis[obj.Key] = data;
+
+            if (_fileCacheManager.TryGetSizeInfo(fileEntry.Hash, out var cached))
+            {
+                if (orig <= 0 && cached.Original > 0) orig = cached.Original;
+                if (comp <= 0 && cached.Compressed > 0) comp = cached.Compressed;
+            }
+
+            if (comp <= 0 && orig > 0 && !string.Equals(ext, "tex", StringComparison.OrdinalIgnoreCase))
+            {
+                comp = orig;
+            }
+
+            data[fileEntry.Hash] = new FileDataEntry(
+                fileEntry.Hash,
+                ext,
+                [.. fileEntry.GamePaths],
+                distinctFilePaths,
+                orig,
+                comp,
+                tris,
+                fileCacheEntries);
         }
 
-        RecalculateSummary();
-        Mediator.Publish(new CharacterDataAnalyzedMessage());
-        _lastDataHash = charaData.DataHash.Value;
+        return data;
+    }
+
+    private static List<FileReplacementData> CloneFileReplacementData(IEnumerable<FileReplacementData> replacements)
+    {
+        return replacements
+            .Select(static replacement => new FileReplacementData
+            {
+                Hash = replacement.Hash,
+                FileSwapPath = replacement.FileSwapPath,
+                GamePaths = [.. replacement.GamePaths],
+            })
+            .ToList();
+    }
+
+    private static Dictionary<string, List<FileReplacementData>> GroupFileReplacementsByHash(IReadOnlyCollection<FileReplacementData>? replacements)
+    {
+        Dictionary<string, List<FileReplacementData>> grouped = new(StringComparer.OrdinalIgnoreCase);
+        if (replacements is null)
+        {
+            return grouped;
+        }
+
+        foreach (var replacement in replacements)
+        {
+            if (!grouped.TryGetValue(replacement.Hash, out var groupedReplacements))
+            {
+                groupedReplacements = [];
+                grouped[replacement.Hash] = groupedReplacements;
+            }
+
+            groupedReplacements.Add(replacement);
+        }
+
+        return grouped;
+    }
+
+    private static bool HaveEqualFileReplacementMaps(
+        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> currentReplacements,
+        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> newReplacements)
+    {
+        foreach (var objectKind in Enum.GetValues<ObjectKind>())
+        {
+            currentReplacements.TryGetValue(objectKind, out var currentList);
+            newReplacements.TryGetValue(objectKind, out var newList);
+            if (!HaveEqualFileReplacementSets(currentList, newList))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HaveEqualFileReplacementSets(
+        IReadOnlyCollection<FileReplacementData>? existingReplacements,
+        IReadOnlyCollection<FileReplacementData>? newReplacements)
+    {
+        var existing = existingReplacements ?? Array.Empty<FileReplacementData>();
+        var current = newReplacements ?? Array.Empty<FileReplacementData>();
+        if (ReferenceEquals(existing, current))
+        {
+            return true;
+        }
+
+        if (existing.Count != current.Count)
+        {
+            return false;
+        }
+
+        var comparer = FileReplacementDataComparer.Instance;
+        return !existing.Except(current, comparer).Any()
+            && !current.Except(existing, comparer).Any();
     }
 
     private void RecalculateSummary()

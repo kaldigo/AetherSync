@@ -56,6 +56,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool PreferNotesOverNamesForVisible { get; set; } = false;
     public VisiblePairSortMode VisiblePairSortMode { get; set; } = VisiblePairSortMode.Alphabetical;
     public OnlinePairSortMode OnlinePairSortMode { get; set; } = OnlinePairSortMode.Alphabetical;
+    public OfflinePairSortMode OfflinePairSortMode { get; set; } = OfflinePairSortMode.Alphabetical;
     public TextureFormatSortMode TextureFormatSortMode { get; set; } = TextureFormatSortMode.None;
     public float ProfileDelay { get; set; } = 1.5f;
     public bool ProfilePopoutRight { get; set; } = false;
@@ -67,6 +68,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowSyncshellOfflineUsersSeparately { get; set; } = true;
     public bool ShowGroupedSyncshellsInAll { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
+    public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public bool ShowOnlineNotifications { get; set; } = false;
     public bool ShowOnlineNotificationsOnlyForIndividualPairs { get; set; } = true;
     public bool ShowOnlineNotificationsOnlyForNamedPairs { get; set; } = false;
@@ -79,6 +81,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUploading { get; set; } = true;
     public bool ShowUploadingBigText { get; set; } = true;
     public bool ShowVisibleUsersSeparately { get; set; } = true;
+    public CompactUiSidebarPosition CompactUiSidebarPosition { get; set; } = CompactUiSidebarPosition.Left;
     public bool EnableDirectDownloads { get; set; } = true;
     public int TimeSpanBetweenScansInSeconds { get; set; } = 30;
     public int TransferBarsHeight { get; set; } = 12;
@@ -163,8 +166,6 @@ public class LightlessConfig : ILightlessConfiguration
     public string LastValidatedVersion { get; set; } = string.Empty;
     public bool SkippedInitialValidation { get; set; } = false;
     public bool EnableParticleEffects { get; set; } = true;
-    public AnimationValidationMode AnimationValidationMode { get; set; } = AnimationValidationMode.Unsafe;
-    public bool AnimationAllowOneBasedShift { get; set; } = false;
-    public bool AnimationAllowNeighborIndexTolerance { get; set; } = false;
+    public AnimationValidationMode AnimationValidationModeV2 { get; set; } = AnimationValidationMode.Off;
     public bool BlockCharacterLegacyShpk { get; set; } = false;
 }

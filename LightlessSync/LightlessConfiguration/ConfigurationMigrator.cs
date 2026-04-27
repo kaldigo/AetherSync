@@ -58,7 +58,32 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             serverConfigService.Save();
         }
 
+        if (serverConfigService.Current.Version == 2)
+        {
+            _logger.LogInformation("Migrating Server Config V2 => V3");
+            var updatedServices = 0;
+            foreach (var server in serverConfigService.Current.ServerStorage)
+            {
+                var authProvider = server.UseOAuth2
+                    ? server.AuthProvider == AuthProvider.SecretKey
+                        ? AuthProvider.Discord
+                        : server.AuthProvider
+                    : AuthProvider.SecretKey;
+
+                if (server.AuthProvider == authProvider)
+                    continue;
+
+                server.AuthProvider = authProvider;
+                updatedServices++;
+            }
+
+            _logger.LogInformation("Synchronized authentication providers for {count} service entries", updatedServices);
+            serverConfigService.Current.Version = 3;
+            serverConfigService.Save();
+        }
+
         MigrateTempCollectionConfig(tempCollectionConfigService, lightlessConfigService);
+        MigrateAnimationSettings(lightlessConfigService);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -70,6 +95,61 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
     public Task StopAsync(CancellationToken cancellationToken)
     {
         return Task.CompletedTask;
+    }
+
+    private void MigrateAnimationSettings(LightlessConfigService lightlessConfigService)
+    {
+        try
+        {
+            var configPath = lightlessConfigService.ConfigurationPath;
+            if (!File.Exists(configPath))
+                return;
+
+            var root = JsonNode.Parse(File.ReadAllText(configPath)) as JsonObject;
+            if (root == null)
+                return;
+
+            if (!root.TryGetPropertyValue("AnimationValidationMode", out _))
+                return;
+
+            // Read old values before removing
+            var oldMode = 0;
+            if (root.TryGetPropertyValue("AnimationValidationMode", out var modeNode) && modeNode is JsonValue modeVal)
+                modeVal.TryGetValue<int>(out oldMode);
+
+            var oldRebuild = false;
+            if (root.TryGetPropertyValue("AnimationRebuildIncomingPaps", out var rebuildNode) && rebuildNode is JsonValue rebuildVal)
+                rebuildVal.TryGetValue<bool>(out oldRebuild);
+
+            // Compute new mode: rebuild>0 -> Repair(2), mode>0 -> Validate(1), else Off(0)
+            int newMode;
+            if (oldRebuild)
+                newMode = 2; // Repair
+            else if (oldMode > 0)
+                newMode = 1; // Validate
+            else
+                newMode = 0; // Off
+
+            root["AnimationValidationModeV2"] = newMode;
+
+            root.Remove("AnimationValidationMode");
+            root.Remove("AnimationRebuildIncomingPaps");
+            root.Remove("AnimationStripUnsupportedInterleavedTracks");
+            root.Remove("AnimationAllowOneBasedShift");
+            root.Remove("AnimationAllowNeighborIndexTolerance");
+            root.Remove("AnimationSkipBucketMatching");
+
+            string updatedJson = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(configPath, updatedJson);
+            lightlessConfigService.UpdateLastWriteTime();
+
+            _logger.LogInformation("Migrated animation settings: oldMode={oldMode}, oldRebuild={oldRebuild} => newMode={newMode}",
+                oldMode, oldRebuild, newMode);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to migrate animation settings");
+        }
     }
 
     private void MigrateTempCollectionConfig(TempCollectionConfigService tempCollectionConfigService, LightlessConfigService lightlessConfigService)

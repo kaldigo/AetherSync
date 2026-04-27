@@ -17,6 +17,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     string PlayerNameHash { get; }
     nint PlayerCharacter { get; }
     uint PlayerCharacterId { get; }
+    ulong PlayerObjectId { get; }
     DateTime? LastDataReceivedAt { get; }
     DateTime? LastApplyAttemptAt { get; }
     DateTime? LastSuccessfulApplyAt { get; }
@@ -31,15 +32,25 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     int MissingCriticalMods { get; }
     int MissingNonCriticalMods { get; }
     int MissingForbiddenMods { get; }
+    int MissingInvalidMods { get; }
+    Guid PenumbraCollectionId { get; }
+    ushort LastKnownObjectIndex { get; }
+    IReadOnlyDictionary<string, string>? LastAppliedModPaths { get; }
+    string? LastAppliedManipulationData { get; }
+    PairApplyMetricsInfo GetApplyMetrics();
+    AnimationValidationSnapshot? LastAnimationValidationSnapshot { get; }
+    Task RefreshRenderedSkeletonSnapshotAsync();
 
     void Initialize();
-    void ApplyCharacterData(Guid applicationBase, CharacterData characterData, bool forceApplyCustomization = false);
-    void ApplyData(CharacterData data);
+    void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
     void ApplyLastReceivedData(bool forced = false);
+    void PrepareForDetachedDisposal();
+    void CancelDetachedDisposal();
     Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
     bool FetchPerformanceMetricsFromCache();
     void LoadCachedCharacterData(CharacterData data);
     void SetUploading(bool uploading);
     void SetPaused(bool paused);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
+    Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

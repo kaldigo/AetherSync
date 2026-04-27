@@ -40,6 +40,20 @@ public sealed partial class FileCompactor : IDisposable
         Flags = 0
     };
 
+    public event Action<string, long, long>? FileSizeOnDiskChanged;
+
+    private void NotifyFileSizeOnDiskChanged(string filePath, long oldSizeOnDisk, long newSizeOnDisk)
+    {
+        try
+        {
+            FileSizeOnDiskChanged?.Invoke(filePath, oldSizeOnDisk, newSizeOnDisk);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed notifying on disk size change for {file}", filePath);
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct WofFileCompressionInfoV1
     {
@@ -342,9 +356,15 @@ public sealed partial class FileCompactor : IDisposable
 
             if (!IsWOFCompactedFile(filePath))
             {
+                var oldSizeOnDisk = GetFileSizeOnDisk(fi);
                 if (WOFCompressFile(filePath))
                 {
                     var newSize = GetFileSizeOnDisk(fi);
+                    if (newSize != oldSizeOnDisk)
+                    {
+                        NotifyFileSizeOnDiskChanged(filePath, oldSizeOnDisk, newSize);
+                    }
+
                     _logger.LogDebug("[W{worker}] NTFS compressed XPRESS8K {file} {old} -> {new}", workerId, filePath, oldSize, newSize);
                 }
                 else
@@ -379,7 +399,16 @@ public sealed partial class FileCompactor : IDisposable
 
         try
         {
-            DecompressWOFFile(filePath, workerId);
+            var fi = new FileInfo(filePath);
+            var oldSizeOnDisk = fi.Exists ? GetFileSizeOnDisk(fi) : 0;
+            if (DecompressWOFFile(filePath, workerId) && fi.Exists)
+            {
+                var newSizeOnDisk = GetFileSizeOnDisk(fi);
+                if (newSizeOnDisk != oldSizeOnDisk)
+                {
+                    NotifyFileSizeOnDiskChanged(filePath, oldSizeOnDisk, newSizeOnDisk);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -649,9 +678,19 @@ public sealed partial class FileCompactor : IDisposable
                         {
                             if (_context.UseCompactor && File.Exists(filePath))
                             {
+                                var fi = new FileInfo(filePath);
+                                var oldSizeOnDisk = GetFileSizeOnDisk(fi);
                                 if (!TryCompactExternalWithLease(filePath, token))
                                 {
                                     CompactFile(filePath, workerId, token);
+                                }
+                                else
+                                {
+                                    var newSizeOnDisk = GetFileSizeOnDisk(fi);
+                                    if (newSizeOnDisk != oldSizeOnDisk)
+                                    {
+                                        NotifyFileSizeOnDiskChanged(filePath, oldSizeOnDisk, newSizeOnDisk);
+                                    }
                                 }
                             }
                         }

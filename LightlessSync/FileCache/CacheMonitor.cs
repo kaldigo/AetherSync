@@ -1,4 +1,4 @@
-﻿using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -7,7 +7,6 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
-using System.IO;
 
 namespace LightlessSync.FileCache;
 
@@ -15,15 +14,14 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 {
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly FileCompactor _fileCompactor;
     private readonly BtrfsCompressionManager _btrfsCompressionManager;
     private readonly FileCacheManager _fileDbManager;
+    private readonly CacheSizeTracker _cacheSizeTracker;
     private readonly IpcManager _ipcManager;
     private readonly PerformanceCollectorService _performanceCollector;
     private long _currentFileProgress = 0;
     private CancellationTokenSource _scanCancellationTokenSource = new();
-    private readonly CancellationTokenSource _periodicCalculationTokenSource = new();
-    private readonly object _scanGate = new();
+    private readonly Lock _scanGate = new();
     private bool _scanWorkerRunning;
     private bool _scanRerunPending;
     private DateTime _scanStartedUtc = DateTime.MinValue;
@@ -37,15 +35,15 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private static readonly HashSet<string> AllowedFileExtensionSet = new(AllowedFileExtensions, StringComparer.OrdinalIgnoreCase);
 
     public CacheMonitor(ILogger<CacheMonitor> logger, IpcManager ipcManager, LightlessConfigService configService,
-        FileCacheManager fileDbManager, LightlessMediator mediator, PerformanceCollectorService performanceCollector, DalamudUtilService dalamudUtil,
-        FileCompactor fileCompactor, BtrfsCompressionManager btrfsCompressionManager) : base(logger, mediator)
+        FileCacheManager fileDbManager, CacheSizeTracker cacheSizeTracker, LightlessMediator mediator, PerformanceCollectorService performanceCollector,
+        DalamudUtilService dalamudUtil, BtrfsCompressionManager btrfsCompressionManager) : base(logger, mediator)
     {
         _ipcManager = ipcManager;
         _configService = configService;
         _fileDbManager = fileDbManager;
+        _cacheSizeTracker = cacheSizeTracker;
         _performanceCollector = performanceCollector;
         _dalamudUtil = dalamudUtil;
-        _fileCompactor = fileCompactor;
         _btrfsCompressionManager = btrfsCompressionManager;
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
@@ -70,30 +68,6 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             StartPenumbraWatcher(msg.ModDirectory);
             InvokeScan();
         });
-
-        var token = _periodicCalculationTokenSource.Token;
-        _ = Task.Run(async () =>
-        {
-            Logger.LogInformation("Starting Periodic Storage Directory Calculation Task");
-            var token = _periodicCalculationTokenSource.Token;
-            while (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    while (_dalamudUtil.IsOnFrameworkThread && !token.IsCancellationRequested)
-                    {
-                        await Task.Delay(1, token).ConfigureAwait(false);
-                    }
-
-                    RecalculateFileCacheSize(token);
-                }
-                catch
-                {
-                    // ignore
-                }
-                await Task.Delay(TimeSpan.FromMinutes(1), token).ConfigureAwait(false);
-            }
-        }, token);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -127,33 +101,26 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     public long CurrentFileProgress => _currentFileProgress;
-    public long FileCacheSize { get; set; }
-    public long FileCacheDriveFree { get; set; }
+    public long FileCacheSize => _cacheSizeTracker.FileCacheSize;
+    public long FileCacheDriveFree => _cacheSizeTracker.FileCacheDriveFree;
     public ConcurrentDictionary<string, int> HaltScanLocks { get; set; } = new(StringComparer.Ordinal);
     public bool IsScanRunning => CurrentFileProgress > 0 || TotalFiles > 0;
     public long TotalFiles { get; private set; }
     public long TotalFilesStorage { get; private set; }
 
-    public void HaltScan(string source)
+    private void HaltScan(string source)
     {
-        if (!HaltScanLocks.ContainsKey(source)) HaltScanLocks[source] = 0;
-        HaltScanLocks[source]++;
+        HaltScanLocks.AddOrUpdate(source, 1, static (_, v) => v + 1);
+    }
+
+    private void ResumeScan(string source)
+    {
+        HaltScanLocks.AddOrUpdate(source, 0, static (_, v) => Math.Max(0, v - 1));
     }
 
     record WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null, bool IsDirectory = false);  
-    private readonly record struct CacheEvictionCandidate(string FullPath, long Size, DateTime LastAccessTime);
-    private enum CacheEvictionState
-    {
-        Deleted,
-        AlreadyMissing,
-        Locked,
-        Failed
-    }
-
-    private readonly record struct CacheEvictionOutcome(CacheEvictionState State, Exception? Exception = null);
     private readonly Dictionary<string, WatcherChange> _watcherChanges = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, WatcherChange> _lightlessChanges = new(StringComparer.OrdinalIgnoreCase);
-    private const int CacheEvictionDeleteAttempts = 3;
 
     public void StopMonitoring()
     {
@@ -249,6 +216,12 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private void LightlessWatcher_FileChanged(object sender, FileSystemEventArgs e)
     {
         if (!HasAllowedExtension(e.FullPath)) return;
+
+        if (_fileDbManager.ShouldSuppressExpectedCacheWatcherChange(e.FullPath, e.ChangeType))
+        {
+            //Logger.LogTrace("Ignoring expected lightless cache watcher change {changeType} for {path}", e.ChangeType, e.FullPath);
+            return;
+        }
 
         lock (_watcherChanges)
         {
@@ -422,20 +395,30 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     {
         lock (_fileDbManager)
         {
-            var deletedEntries = changes
-                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Deleted)
-                .Select(c => c.Key);
+            List<string> deletedEntries = [];
+            List<KeyValuePair<string, WatcherChange>> dirRenames = [];
+            List<KeyValuePair<string, WatcherChange>> fileRenames = [];
+            List<string> remainingEntries = [];
 
-            var dirRenames = changes
-                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Renamed && c.Value.IsDirectory);
-
-            var fileRenames = changes
-                .Where(c => c.Value.ChangeType == WatcherChangeTypes.Renamed && !c.Value.IsDirectory);
-
-            var remainingEntries = changes
-                .Where(c => c.Value.ChangeType != WatcherChangeTypes.Deleted)
-                .Where(c => !(c.Value.ChangeType == WatcherChangeTypes.Renamed && c.Value.IsDirectory))
-                .Select(c => c.Key);
+            foreach (var change in changes)
+            {
+                switch (change.Value.ChangeType)
+                {
+                    case WatcherChangeTypes.Deleted:
+                        deletedEntries.Add(change.Key);
+                        break;
+                    case WatcherChangeTypes.Renamed when change.Value.IsDirectory:
+                        dirRenames.Add(change);
+                        break;
+                    case WatcherChangeTypes.Renamed:
+                        fileRenames.Add(change);
+                        remainingEntries.Add(change.Key);
+                        break;
+                    default:
+                        remainingEntries.Add(change.Key);
+                        break;
+                }
+            }
 
             foreach (var entry in deletedEntries)
                 Logger.LogDebug("FSW Change: Deletion - {val}", entry);
@@ -462,15 +445,23 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 }
             }
 
-            var fileLevelPaths = deletedEntries
-                .Concat(fileRenames.Select(c => c.Value.OldPath!).Where(p => !string.IsNullOrEmpty(p)))
-                .Concat(fileRenames.Select(c => c.Key))
-                .Concat(remainingEntries)
-                .ToArray();
-
-            if (fileLevelPaths.Length > 0)
+            List<string> fileLevelPaths = new(deletedEntries.Count + fileRenames.Count * 2 + remainingEntries.Count);
+            fileLevelPaths.AddRange(deletedEntries);
+            foreach (var fileRename in fileRenames)
             {
-                _ = _fileDbManager.GetFileCachesByPaths(fileLevelPaths);
+                if (!string.IsNullOrEmpty(fileRename.Value.OldPath))
+                {
+                    fileLevelPaths.Add(fileRename.Value.OldPath);
+                }
+
+                fileLevelPaths.Add(fileRename.Key);
+            }
+
+            fileLevelPaths.AddRange(remainingEntries);
+
+            if (fileLevelPaths.Count > 0)
+            {
+                _ = _fileDbManager.SyncFileCachesByPaths([.. fileLevelPaths]);
                 anyCsvChange = true;
             }
 
@@ -501,9 +492,14 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     {
         lock (_watcherChanges)
         {
-            var keysToRemove = _watcherChanges.Keys
-                .Where(k => IsUnderPrefix(k, oldDirPrefix) || IsUnderPrefix(k, newDirPrefix))
-                .ToList();
+            List<string> keysToRemove = [];
+            foreach (var key in _watcherChanges.Keys)
+            {
+                if (IsUnderPrefix(key, oldDirPrefix) || IsUnderPrefix(key, newDirPrefix))
+                {
+                    keysToRemove.Add(key);
+                }
+            }
 
             foreach (var k in keysToRemove)
                 _watcherChanges.Remove(k);
@@ -539,7 +535,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 continue;
 
             entity.ResolvedFilepath = rewritten;
-            _fileDbManager.UpdateHashedFile(entity);
+            _fileDbManager.RefreshFileMetadata(entity);
             updated++;
         }
 
@@ -683,255 +679,11 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     public void RecalculateFileCacheSize(CancellationToken token)
-    {
-        if (string.IsNullOrEmpty(_configService.Current.CacheFolder) ||
-            !Directory.Exists(_configService.Current.CacheFolder))
-        {
-            FileCacheSize = 0;
-            return;
-        }
-
-        FileCacheSize = -1;
-        bool isWine = _dalamudUtil?.IsWine ?? false;
-
-        try
-        {
-            var drive = DriveInfo.GetDrives()
-                .FirstOrDefault(d => _configService.Current.CacheFolder
-                    .StartsWith(d.Name, StringComparison.OrdinalIgnoreCase));
-
-            if (drive != null)
-                FileCacheDriveFree = drive.AvailableFreeSpace;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Could not determine drive size for storage folder {folder}", _configService.Current.CacheFolder);
-        }
-
-        var cacheFolder = _configService.Current.CacheFolder;
-        var candidates = new List<CacheEvictionCandidate>();
-        long totalSize = 0;
-        totalSize += AddFolderCandidates(cacheFolder, candidates, token, isWine);
-        totalSize += AddFolderCandidates(Path.Combine(cacheFolder, "downscaled"), candidates, token, isWine);
-        totalSize += AddFolderCandidates(Path.Combine(cacheFolder, "decimated"), candidates, token, isWine);
-
-        FileCacheSize = totalSize;
-
-        var maxCacheInBytes = (long)(_configService.Current.MaxLocalCacheInGiB * 1024d * 1024d * 1024d);
-        if (FileCacheSize < maxCacheInBytes)
-            return;
-
-        var maxCacheBuffer = maxCacheInBytes * 0.05d;
-
-        candidates.Sort(static (a, b) => a.LastAccessTime.CompareTo(b.LastAccessTime));
-
-        var evictionTarget = maxCacheInBytes - (long)maxCacheBuffer;
-        var index = 0;
-        while (FileCacheSize > evictionTarget && index < candidates.Count)
-        {
-            var oldestFile = candidates[index];
-
-            var eviction = EvictCacheCandidate(oldestFile, cacheFolder, token);
-            if (eviction.State is CacheEvictionState.Deleted or CacheEvictionState.AlreadyMissing)
-            {
-                FileCacheSize -= oldestFile.Size;
-            }
-            else if (eviction.State == CacheEvictionState.Locked)
-            {
-                Logger.LogTrace(eviction.Exception, "Deferred cache eviction for locked file {file}", oldestFile.FullPath);
-            }
-            else if (eviction.State == CacheEvictionState.Failed)
-            {
-                Logger.LogTrace(eviction.Exception, "Failed to delete old file {file}", oldestFile.FullPath);
-            }
-
-            index++;
-        }
-    }
+        => _cacheSizeTracker.RecalculateFileCacheSize(token);
 
     public void ResetLocks()
     {
         HaltScanLocks.Clear();
-    }
-
-    private long AddFolderCandidates(string directory, List<CacheEvictionCandidate> candidates, CancellationToken token, bool isWine)
-    {
-        if (!Directory.Exists(directory))
-        {
-            return 0;
-        }
-
-        long totalSize = 0;
-        foreach (var path in Directory.EnumerateFiles(directory))
-        {
-            token.ThrowIfCancellationRequested();
-
-            try
-            {
-                var file = new FileInfo(path);
-                var size = GetFileSizeOnDisk(file, isWine);
-                totalSize += size;
-                candidates.Add(new CacheEvictionCandidate(file.FullName, size, file.LastAccessTime));
-            }
-            catch (Exception ex)
-            {
-                Logger.LogTrace(ex, "Error getting size for {file}", path);
-            }
-        }
-
-        return totalSize;
-    }
-
-    private long GetFileSizeOnDisk(FileInfo file, bool isWine)
-    {
-        if (isWine)
-        {
-            return file.Length;
-        }
-
-        try
-        {
-            return _fileCompactor.GetFileSizeOnDisk(file);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogTrace(ex, "GetFileSizeOnDisk failed for {file}, using fallback length", file.FullName);
-            return file.Length;
-        }
-    }
-
-    private CacheEvictionOutcome EvictCacheCandidate(CacheEvictionCandidate candidate, string cacheFolder, CancellationToken token)
-    {
-        if (!CanDeleteEvictionCandidate(candidate.FullPath))
-        {
-            return new CacheEvictionOutcome(
-                CacheEvictionState.Failed,
-                new InvalidOperationException($"Refusing to evict unmanaged cache path: {candidate.FullPath}"));
-        }
-
-        var deleteResult = TryDeleteFileWithRetry(candidate.FullPath, token);
-        if (deleteResult.State is not (CacheEvictionState.Deleted or CacheEvictionState.AlreadyMissing))
-        {
-            return deleteResult;
-        }
-
-        try
-        {
-            if (TryGetCacheHashAndPrefixedPath(candidate.FullPath, cacheFolder, out var hash, out var prefixedPath))
-            {
-                _fileDbManager.RemoveHashedFile(hash, prefixedPath);
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.LogTrace(ex, "Failed to remove cache DB entry for evicted file {file}", candidate.FullPath);
-        }
-
-        return deleteResult;
-    }
-
-    private bool CanDeleteEvictionCandidate(string fullPath)
-    {
-        return _fileDbManager.CanMutateCacheFilePath(fullPath);
-    }
-
-    private static CacheEvictionOutcome TryDeleteFileWithRetry(string fullPath, CancellationToken token)
-    {
-        Exception? lastError = null;
-        for (var attempt = 0; attempt < CacheEvictionDeleteAttempts; attempt++)
-        {
-            token.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (!File.Exists(fullPath))
-                {
-                    return new CacheEvictionOutcome(CacheEvictionState.AlreadyMissing);
-                }
-
-                var attributes = File.GetAttributes(fullPath);
-                if ((attributes & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(fullPath, attributes & ~FileAttributes.ReadOnly);
-                }
-
-                File.Delete(fullPath);
-                return new CacheEvictionOutcome(CacheEvictionState.Deleted);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                lastError = ex;
-            }
-            catch (IOException ex)
-            {
-                lastError = ex;
-            }
-            catch (Exception ex)
-            {
-                return new CacheEvictionOutcome(CacheEvictionState.Failed, ex);
-            }
-
-            if (attempt < CacheEvictionDeleteAttempts - 1)
-            {
-                var retryDelay = TimeSpan.FromMilliseconds(75 * (attempt + 1));
-                if (token.WaitHandle.WaitOne(retryDelay))
-                {
-                    token.ThrowIfCancellationRequested();
-                }
-            }
-        }
-
-        return new CacheEvictionOutcome(CacheEvictionState.Locked, lastError);
-    }
-
-    private static bool TryGetCacheHashAndPrefixedPath(string filePath, string cacheFolder, out string hash, out string prefixedPath)
-    {
-        hash = string.Empty;
-        prefixedPath = string.Empty;
-
-        if (string.IsNullOrEmpty(cacheFolder))
-        {
-            return false;
-        }
-
-        var fileName = Path.GetFileNameWithoutExtension(filePath);
-        if (string.IsNullOrEmpty(fileName) || !IsSha1Hash(fileName))
-        {
-            return false;
-        }
-
-        var relative = Path.GetRelativePath(cacheFolder, filePath)
-            .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        var sanitizedRelative = relative.TrimStart(Path.DirectorySeparatorChar);
-        prefixedPath = Path.Combine(FileCacheManager.CachePrefix, sanitizedRelative);
-        hash = fileName;
-        return true;
-    }
-
-    private static bool IsSha1Hash(string value)
-    {
-        if (value.Length != 40)
-        {
-            return false;
-        }
-
-        foreach (var ch in value)
-        {
-            if (!Uri.IsHexDigit(ch))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    public void ResumeScan(string source)
-    {
-        if (!HaltScanLocks.ContainsKey(source)) HaltScanLocks[source] = 0;
-
-        HaltScanLocks[source]--;
-        if (HaltScanLocks[source] < 0) HaltScanLocks[source] = 0;
     }
 
     protected override void Dispose(bool disposing)
@@ -948,8 +700,6 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         _penumbraFswCts?.Dispose();
         _lightlessFswCts?.CancelDispose();
         _lightlessFswCts?.Dispose();
-        _periodicCalculationTokenSource?.CancelDispose();
-        _periodicCalculationTokenSource?.Dispose();
     }
 
     private void FullFileScan(CancellationToken ct)
@@ -1030,7 +780,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         var allScannedFiles = (penumbraFiles.SelectMany(k => k.Value))
             .Concat(allCacheFiles)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(t => t.ToLowerInvariant(), t => false, StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(t => t, t => false, StringComparer.OrdinalIgnoreCase);
 
         TotalFiles = allScannedFiles.Count;
         Thread.CurrentThread.Priority = previousThreadPriority;
@@ -1128,7 +878,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         {
             foreach (var entity in entitiesToUpdate)
             {
-                _fileDbManager.UpdateHashedFile(entity);
+                _fileDbManager.RefreshFileMetadata(entity);
             }
 
             foreach (var entity in entitiesToRemove)

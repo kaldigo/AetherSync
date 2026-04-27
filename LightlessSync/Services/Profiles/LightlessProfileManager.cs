@@ -6,8 +6,6 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
-using Serilog.Core;
-using System;
 using System.Collections.Concurrent;
 
 namespace LightlessSync.Services;

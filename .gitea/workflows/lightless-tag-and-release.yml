@@ -18,6 +18,10 @@ jobs:
       contents: write
 
     steps:
+    - name: Configure Git to use HTTPS instead of SSH
+      run: |
+        git config --global url."https://github.com/".insteadOf "git@github.com:"
+
     - name: Checkout Lightless
       uses: actions/checkout@v5
       with:

@@ -8,7 +8,6 @@ public enum PlayerChanges
     Customize = 4,
     Heels = 5,
     Honorific = 7,
-    ForcedRedraw = 8,
     Moodles = 9,
     PetNames = 10,
 }

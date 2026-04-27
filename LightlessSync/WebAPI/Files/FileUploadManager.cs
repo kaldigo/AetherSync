@@ -1,5 +1,7 @@
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Files;
+using LightlessSync.API.Dto.User;
 using LightlessSync.API.Routes;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
@@ -12,7 +14,7 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
+using System.Text.Json;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -28,6 +30,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private UploadThrottle? _uploadThrottle;
     private readonly Dictionary<string, FileTransfer> _currentUploadsByHash = new(StringComparer.Ordinal);
     private CancellationTokenSource? _uploadCancellationTokenSource = new();
+    private int _uploadBatchId;
 
     public FileUploadManager(ILogger<FileUploadManager> logger, LightlessMediator mediator,
         LightlessConfigService lightlessConfigService,
@@ -188,12 +191,14 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         _uploadCancellationTokenSource = new CancellationTokenSource();
         var uploadToken = _uploadCancellationTokenSource.Token;
+        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
         Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
 
-        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data);
+        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
         if (unverifiedUploads.Any())
         {
-            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken).ConfigureAwait(false);
+            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
             Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
         }
 
@@ -205,6 +210,29 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         return data;
     }
 
+    public async Task<PairModDeltaDto> UploadModFiles(PairModDeltaDto data, List<UserData> visiblePlayers)
+    {
+        CancelUpload();
+
+        _uploadCancellationTokenSource = new CancellationTokenSource();
+        var uploadToken = _uploadCancellationTokenSource.Token;
+        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
+        Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
+
+        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
+        if (unverifiedUploads.Any())
+        {
+            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
+            Logger.LogInformation("Mod delta upload complete for {count} object kinds", data.FileReplacements.Count);
+        }
+
+        return new PairModDeltaDto
+        {
+            FileReplacements = CreateAllowedFileReplacementPayload(data.FileReplacements)
+        };
+    }
+
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
@@ -214,19 +242,69 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private async Task<List<UploadFileDto>> FilesSend(List<string> hashes, List<string> uids, CancellationToken ct)
     {
         if (!_orchestrator.IsInitialized) throw new InvalidOperationException("FileTransferManager is not initialized");
+        if (hashes.Count == 0)
+        {
+            return [];
+        }
+
         FilesSendDto filesSendDto = new()
         {
             FileHashes = hashes,
             UIDs = uids
         };
-        var response = await _orchestrator.SendRequestAsync(HttpMethod.Post, LightlessFiles.ServerFilesFilesSendFullPath(_orchestrator.FilesCdnUri!), filesSendDto, ct).ConfigureAwait(false);
-        return await response.Content.ReadFromJsonAsync<List<UploadFileDto>>(cancellationToken: ct).ConfigureAwait(false) ?? [];
+        using var response = await _orchestrator.SendRequestAsync(
+            HttpMethod.Post,
+            LightlessFiles.ServerFilesFilesSendFullPath(_orchestrator.FilesCdnUri!),
+            filesSendDto,
+            ct).ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            Logger.LogWarning("FilesSend returned HTTP {status} for {count} hashes", response.StatusCode, hashes.Count);
+            response.EnsureSuccessStatusCode();
+        }
+
+        var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            Logger.LogWarning(
+                "FilesSend returned blank success body for {count} hashes (status={status}, contentLength={contentLength})",
+                hashes.Count,
+                response.StatusCode,
+                response.Content.Headers.ContentLength);
+            throw new HttpRequestException("FilesSend returned blank success body");
+        }
+
+        try
+        {
+            var result = JsonSerializer.Deserialize<List<UploadFileDto>>(content);
+            if (result is null)
+            {
+                Logger.LogWarning(
+                    "FilesSend returned null payload for {count} hashes (status={status}, length={length})",
+                    hashes.Count,
+                    response.StatusCode,
+                    content.Length);
+                throw new JsonException("FilesSend returned null payload");
+            }
+
+            return result;
+        }
+        catch (JsonException ex)
+        {
+            Logger.LogWarning(ex,
+                "FilesSend returned unreadable payload for {count} hashes (status={status}, length={length})",
+                hashes.Count,
+                response.StatusCode,
+                content.Length);
+            throw;
+        }
     }
 
-    private HashSet<string> GetUnverifiedFiles(CharacterData data)
+    private HashSet<string> GetUnverifiedFiles(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
     {
         HashSet<string> unverifiedUploadHashes = new(StringComparer.Ordinal);
-        foreach (var item in data.FileReplacements.SelectMany(c => c.Value.Where(f => string.IsNullOrEmpty(f.FileSwapPath)).Select(v => v.Hash).Distinct(StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToList())
+        foreach (var item in fileReplacements.SelectMany(c => c.Value.Where(f => string.IsNullOrEmpty(f.FileSwapPath)).Select(v => v.Hash).Distinct(StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToList())
         {
             if (!_verifiedUploadedHashes.TryGetValue(item, out var verifiedTime))
             {
@@ -241,6 +319,37 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
 
         return unverifiedUploadHashes;
+    }
+
+    private void EnsureLocalUploadSourcesAvailable(IEnumerable<string> hashes)
+    {
+        var missingLocalHashes = hashes
+            .Where(hash => _fileDbManager.GetFileCacheByHash(hash) == null)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (missingLocalHashes.Count == 0)
+        {
+            return;
+        }
+
+        Logger.LogWarning(
+            "Upload payload references {count} hashes that are missing from local cache: {hashes}",
+            missingLocalHashes.Count,
+            string.Join(',', missingLocalHashes));
+        throw new FileNotFoundException("Upload payload references hashes that are missing from local cache");
+    }
+
+    private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
+    {
+        var forbiddenHashes = _orchestrator.ForbiddenTransfers
+            .Select(static transfer => transfer.Hash)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return fileReplacements.ToDictionary(
+            static kvp => kvp.Key,
+            kvp => kvp.Value
+                .Where(replacement => !forbiddenHashes.Contains(replacement.Hash))
+                .ToList());
     }
 
     private void Reset()
@@ -262,7 +371,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("[{hash}] Uploading {size}", fileHash, UiSharedService.ByteToString(compressedFile.Length));
 
-        if (uploadToken.IsCancellationRequested) return;
+        uploadToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -274,12 +383,32 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             if (!_lightlessConfigService.Current.UseAlternativeFileUpload && ex is not OperationCanceledException)
             {
                 Logger.LogWarning(ex, "[{hash}] Error during file upload, trying alternative file upload", fileHash);
-                await UploadFileStream(compressedFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
+                try
+                {
+                    await UploadFileStream(compressedFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
+                    _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+                    return;
+                }
+                catch (OperationCanceledException fallbackCancellation)
+                {
+                    Logger.LogDebug(fallbackCancellation, "[{hash}] File upload cancelled during alternative upload", fileHash);
+                    throw;
+                }
+                catch (Exception fallbackException)
+                {
+                    Logger.LogWarning(fallbackException, "[{hash}] Alternative file upload failed", fileHash);
+                    throw;
+                }
             }
-            else
+
+            if (ex is OperationCanceledException)
             {
-                Logger.LogWarning(ex, "[{hash}] File upload cancelled", fileHash);
+                Logger.LogDebug(ex, "[{hash}] File upload cancelled", fileHash);
+                throw;
             }
+
+            Logger.LogWarning(ex, "[{hash}] File upload failed", fileHash);
+            throw;
         }
     }
 
@@ -324,28 +453,83 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         var streamContent = new ProgressableStreamContent(uploadStream, prog);
         streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
-        HttpResponseMessage response;
-        if (!munged)
-            response = await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadFullPath(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false);
-        else
-            response = await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadMunged(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false);
+        using HttpResponseMessage response = !munged
+            ? await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadFullPath(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false)
+            : await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadMunged(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false);
         Logger.LogDebug("[{hash}] Upload Status: {status}", fileHash, response.StatusCode);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            string? responseBody = null;
+            try
+            {
+                responseBody = await response.Content.ReadAsStringAsync(uploadToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // ignore body read failure
+            }
+
+            if (!string.IsNullOrWhiteSpace(responseBody))
+            {
+                Logger.LogWarning("[{hash}] Upload returned HTTP {status}: {body}",
+                    fileHash,
+                    response.StatusCode,
+                    responseBody.Length > 512 ? responseBody[..512] : responseBody);
+            }
+            else
+            {
+                Logger.LogWarning("[{hash}] Upload returned HTTP {status}", fileHash, response.StatusCode);
+            }
+
+            response.EnsureSuccessStatusCode();
+        }
     }
 
-    private async Task UploadUnverifiedFiles(HashSet<string> unverifiedUploadHashes, List<UserData> visiblePlayers, CancellationToken uploadToken)
+    private async Task UploadUnverifiedFiles(HashSet<string> unverifiedUploadHashes, List<UserData> visiblePlayers, CancellationToken uploadToken, int uploadBatchId)
     {
         unverifiedUploadHashes = unverifiedUploadHashes.Where(h => _fileDbManager.GetFileCacheByHash(h) != null).ToHashSet(StringComparer.Ordinal);
 
         Logger.LogDebug("Verifying {count} files", unverifiedUploadHashes.Count);
         var filesToUpload = await FilesSend([.. unverifiedUploadHashes], visiblePlayers.Select(p => p.UID).ToList(), uploadToken).ConfigureAwait(false);
-
-        foreach (var file in filesToUpload.Where(f => !f.IsForbidden).DistinctBy(f => f.Hash))
+        var requestedUploadDtos = filesToUpload
+            .Where(static file => !file.IsForbidden)
+            .DistinctBy(static file => file.Hash)
+            .ToList();
+        var missingRequestedLocalHashes = requestedUploadDtos
+            .Where(file => _fileDbManager.GetFileCacheByHash(file.Hash) == null)
+            .Select(static file => file.Hash)
+            .ToList();
+        if (missingRequestedLocalHashes.Count > 0)
         {
+            Logger.LogWarning(
+                "FilesSend requested {count} uploads that are no longer present locally: {hashes}",
+                missingRequestedLocalHashes.Count,
+                string.Join(',', missingRequestedLocalHashes));
+            throw new FileNotFoundException("FilesSend requested uploads that are no longer present locally");
+        }
+
+        var requestedUploadHashes = filesToUpload
+            .Where(static file => !file.IsForbidden)
+            .Select(static file => file.Hash)
+            .ToHashSet(StringComparer.Ordinal);
+        var alreadyAvailableHashes = unverifiedUploadHashes
+            .Where(hash => !requestedUploadHashes.Contains(hash))
+            .ToList();
+
+        foreach (var file in requestedUploadDtos)
+        {
+            var cacheEntry = _fileDbManager.GetFileCacheByHash(file.Hash);
+            if (cacheEntry == null)
+            {
+                throw new FileNotFoundException($"Upload requested for missing local hash {file.Hash}");
+            }
+
             try
             {
                 var uploadTransfer = new UploadFileTransfer(file)
                 {
-                    Total = new FileInfo(_fileDbManager.GetFileCacheByHash(file.Hash)!.ResolvedFilepath).Length,
+                    Total = new FileInfo(cacheEntry.ResolvedFilepath).Length,
                 };
 
                 lock (_currentUploadsLock)
@@ -356,7 +540,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "Tried to request file {hash} but file was not present", file.Hash);
+                Logger.LogWarning(ex, "Failed preparing requested upload {hash}", file.Hash);
+                throw;
             }
         }
 
@@ -391,27 +576,38 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             uploadTasks.Add(UploadPendingFileAsync(transfer, uploadSlots, uploadToken));
         }
 
-        await Task.WhenAll(uploadTasks).ConfigureAwait(false);
-
-        long compressedSize;
-        HashSet<string> uploadedHashes;
-        lock (_currentUploadsLock)
+        try
         {
-            compressedSize = CurrentUploads.Sum(c => c.Total);
-            uploadedHashes = CurrentUploads.Select(u => u.Hash).ToHashSet(StringComparer.Ordinal);
+            await Task.WhenAll(uploadTasks).ConfigureAwait(false);
+
+            long compressedSize;
+            HashSet<string> uploadedHashes;
+            lock (_currentUploadsLock)
+            {
+                compressedSize = CurrentUploads.Sum(c => c.Total);
+                uploadedHashes = CurrentUploads
+                    .Where(static u => u.IsTransferred)
+                    .Select(static u => u.Hash)
+                    .ToHashSet(StringComparer.Ordinal);
+            }
+
+            Logger.LogDebug("Upload complete, compressed {size} to {compressed}", UiSharedService.ByteToString(totalSize), UiSharedService.ByteToString(compressedSize));
+
+            foreach (var file in alreadyAvailableHashes)
+            {
+                _verifiedUploadedHashes[file] = DateTime.UtcNow;
+            }
         }
-
-        Logger.LogDebug("Upload complete, compressed {size} to {compressed}", UiSharedService.ByteToString(totalSize), UiSharedService.ByteToString(compressedSize));
-
-        foreach (var file in unverifiedUploadHashes.Where(c => !uploadedHashes.Contains(c)))
+        finally
         {
-            _verifiedUploadedHashes[file] = DateTime.UtcNow;
-        }
-
-        lock (_currentUploadsLock)
-        {
-            CurrentUploads.Clear();
-            _currentUploadsByHash.Clear();
+            lock (_currentUploadsLock)
+            {
+                if (uploadBatchId == Volatile.Read(ref _uploadBatchId))
+                {
+                    CurrentUploads.Clear();
+                    _currentUploadsByHash.Clear();
+                }
+            }
         }
 
         async Task UploadPendingFileAsync(FileTransfer transfer, SemaphoreSlim gate, CancellationToken token)

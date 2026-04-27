@@ -13,6 +13,7 @@ namespace LightlessSync.Utils
         private const nuint _alignmentPtr = 0x7;
 
         private static readonly (nuint min, nuint max) _sysRange = GetSysRange();
+        private static volatile bool _lowAddressDetected;
 
         private static (nuint min, nuint max) GetSysRange()
         {
@@ -20,8 +21,38 @@ namespace LightlessSync.Utils
             return ((nuint)si.lpMinimumApplicationAddress, (nuint)si.lpMaximumApplicationAddress);
         }
 
-        private static nuint GetMinAppAddr(bool isWine) => isWine ? _sysRange.min : _hardMinWindows;
-        private static nuint GetMaxAppAddr(bool isWine) => isWine ? _sysRange.max : _hardMaxWindows;
+        /// <summary>
+        /// Out of the box, Windows uses high-entropy, bottom-up ASLR, which means addresses
+        /// *should* land above our min 4GiB. But some users have ASLR disabled. This method
+        /// is called on client login, detects "low" addresses, and makes the minimum
+        /// fall back to the system minimum (likely 0x10000) in that case. This is much less
+        /// effective at finding bad pointers, obviously, but it does keep the plugin working.
+        /// </summary>
+        public static void CalibrateFromPlayerAddress(nint playerAddress, bool isWine)
+        {
+            if (isWine || _lowAddressDetected)
+                return;
+
+            if (playerAddress != 0 && (nuint)playerAddress < _hardMinWindows)
+            {
+                _lowAddressDetected = true;
+            }
+        }
+
+        private static nuint GetMinAppAddr(bool isWine) =>
+            isWine || _lowAddressDetected ? _sysRange.min : _hardMinWindows;
+        private static nuint GetMaxAppAddr(bool isWine) =>
+            isWine || _lowAddressDetected ? _sysRange.max : _hardMaxWindows;
+
+        public static Dictionary<string, object> GetDiagnosticInfo(bool isWine)
+        {
+            return new Dictionary<string, object>
+            {
+                ["effectiveMinAddress"] = $"0x{GetMinAppAddr(isWine):X}",
+                ["effectiveMaxAddress"] = $"0x{GetMaxAppAddr(isWine):X}",
+                ["lowAddressDetected"] = _lowAddressDetected,
+            };
+        }
 
         public static bool LooksLikePtr(nint p, bool isWine = false)
         {

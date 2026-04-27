@@ -10,6 +10,24 @@ internal static class TexFileHelper
     private const int HeaderSize = 80;
     private const int MaxMipLevels = 13;
 
+    internal readonly struct TexLayout
+    {
+        public TexLayout(TexFile.TexHeader header, TexMeta meta, int mipCount, uint[] mipOffsets, int[] mipSizes)
+        {
+            Header = header;
+            Meta = meta;
+            MipCount = mipCount;
+            MipOffsets = mipOffsets;
+            MipSizes = mipSizes;
+        }
+
+        public TexFile.TexHeader Header { get; }
+        public TexMeta Meta { get; }
+        public int MipCount { get; }
+        public uint[] MipOffsets { get; }
+        public int[] MipSizes { get; }
+    }
+
     public static ScratchImage Load(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -18,18 +36,32 @@ internal static class TexFileHelper
 
     public static ScratchImage Load(Stream stream)
     {
-        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        var header = ReadHeader(reader);
-        var meta = CreateMeta(header);
-        meta.MipLevels = ComputeMipCount(stream.Length, header, meta);
-        if (meta.MipLevels == 0)
+        if (!TryReadLayout(stream, out var layout))
         {
             throw new InvalidOperationException("TEX file does not contain a valid mip chain.");
         }
 
-        var scratch = ScratchImage.Initialize(meta);
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        stream.Position = HeaderSize;
+        var scratch = ScratchImage.Initialize(layout.Meta);
         ReadPixelData(reader, scratch);
         return scratch;
+    }
+
+    public static bool TryLoadMipChain(string path, int firstMip, out ScratchImage? scratch)
+    {
+        scratch = null;
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return TryLoadMipChain(stream, firstMip, out scratch);
+    }
+
+    public static bool TryLoadTopMip(string path, out ScratchImage? scratch)
+    {
+        scratch = null;
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return TryLoadTopMip(stream, out scratch);
     }
 
     public static void Save(string path, ScratchImage image)
@@ -46,6 +78,121 @@ internal static class TexFileHelper
         WriteHeader(writer, header);
         writer.Write(image.Pixels);
         GC.KeepAlive(image);
+    }
+
+    public static void WarmRuntimeBackends()
+    {
+        _ = DXGIFormat.B8G8R8A8UNorm.BitsPerPixel();
+        _ = DXGIFormat.B8G8R8X8UNorm.BitsPerPixel();
+        _ = DXGIFormat.B4G4R4A4UNorm.BitsPerPixel();
+        _ = DXGIFormat.B5G5R5A1UNorm.BitsPerPixel();
+        _ = DXGIFormat.R8UNorm.BitsPerPixel();
+        _ = DXGIFormat.A8UNorm.BitsPerPixel();
+        _ = DXGIFormat.BC3UNorm.BitsPerPixel();
+        _ = DXGIFormat.BC5UNorm.BitsPerPixel();
+        _ = DXGIFormat.BC7UNorm.BitsPerPixel();
+    }
+
+    private static bool TryLoadMipChain(Stream stream, int firstMip, out ScratchImage? scratch)
+    {
+        scratch = null;
+        if (firstMip < 0)
+        {
+            return false;
+        }
+
+        if (!TryReadLayout(stream, out var layout))
+        {
+            return false;
+        }
+
+        if (!CanLoadMipChainPartially(layout.Meta, firstMip))
+        {
+            return false;
+        }
+
+        var adjustedMeta = layout.Meta;
+        adjustedMeta.MipLevels = layout.MipCount - firstMip;
+        adjustedMeta.Width = ReduceDimension(layout.Meta.Width, firstMip);
+        adjustedMeta.Height = ReduceDimension(layout.Meta.Height, firstMip);
+
+        var expectedSize = 0;
+        for (var mip = firstMip; mip < layout.MipCount; mip++)
+        {
+            expectedSize += layout.MipSizes[mip];
+        }
+
+        scratch = ScratchImage.Initialize(adjustedMeta);
+        if (scratch.Pixels.Length != expectedSize)
+        {
+            scratch.Dispose();
+            scratch = null;
+            return false;
+        }
+
+        stream.Position = layout.MipOffsets[firstMip];
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        ReadPixelData(reader, scratch);
+        return true;
+    }
+
+    private static bool TryLoadTopMip(Stream stream, out ScratchImage? scratch)
+    {
+        scratch = null;
+
+        if (!TryReadLayout(stream, out var layout))
+        {
+            return false;
+        }
+
+        if (!CanLoadTopMipPartially(layout.Meta))
+        {
+            return false;
+        }
+
+        var adjustedMeta = layout.Meta;
+        adjustedMeta.MipLevels = 1;
+
+        scratch = ScratchImage.Initialize(adjustedMeta);
+        if (scratch.Pixels.Length != layout.MipSizes[0])
+        {
+            scratch.Dispose();
+            scratch = null;
+            return false;
+        }
+
+        stream.Position = layout.MipOffsets[0];
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        ReadPixelData(reader, scratch);
+        return true;
+    }
+
+    private static bool TryReadLayout(Stream stream, out TexLayout layout)
+    {
+        layout = default;
+
+        try
+        {
+            using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+            stream.Position = 0;
+            var header = ReadHeader(reader);
+            var meta = CreateMeta(header);
+            var mipOffsets = new uint[MaxMipLevels];
+            var mipSizes = new int[MaxMipLevels];
+            var mipCount = ComputeMipLayout(stream.Length, header, meta, mipOffsets, mipSizes);
+            if (mipCount <= 0)
+            {
+                return false;
+            }
+
+            meta.MipLevels = mipCount;
+            layout = new TexLayout(header, meta, mipCount, mipOffsets, mipSizes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static TexFile.TexHeader ReadHeader(BinaryReader reader)
@@ -88,7 +235,12 @@ internal static class TexFileHelper
         return meta;
     }
 
-    private static unsafe int ComputeMipCount(long totalLength, in TexFile.TexHeader header, in TexMeta meta)
+    private static unsafe int ComputeMipLayout(
+        long totalLength,
+        in TexFile.TexHeader header,
+        in TexMeta meta,
+        uint[] mipOffsets,
+        int[] mipSizes)
     {
         var width = Math.Max(meta.Width, 1);
         var height = Math.Max(meta.Height, 1);
@@ -117,6 +269,9 @@ internal static class TexFileHelper
                 return level;
             }
 
+            mipOffsets[level] = declaredOffset;
+            mipSizes[level] = mipSize;
+
             expectedOffset += mipSize;
             remaining -= mipSize;
 
@@ -131,6 +286,35 @@ internal static class TexFileHelper
 
         return MaxMipLevels;
     }
+
+    private static bool CanLoadMipChainPartially(in TexMeta meta, int firstMip)
+        => firstMip > 0
+            && meta.Dimension == TexDimension.Tex2D
+            && !meta.IsCubeMap
+            && meta.ArraySize == 1
+            && meta.Depth <= 1
+            && meta.MipLevels > firstMip;
+
+    private static bool CanLoadTopMipPartially(in TexMeta meta)
+        => meta.Dimension == TexDimension.Tex2D
+            && !meta.IsCubeMap
+            && meta.ArraySize == 1
+            && meta.Depth <= 1
+            && meta.MipLevels > 0;
+
+    private static int ReduceDimension(int value, int iterations)
+    {
+        var result = value;
+        for (var i = 0; i < iterations; i++)
+        {
+            result = ReduceDimension(result);
+        }
+
+        return result;
+    }
+
+    private static int ReduceDimension(int value)
+        => value <= 1 ? 1 : Math.Max(1, value / 2);
 
     private static unsafe void ReadPixelData(BinaryReader reader, ScratchImage image)
     {

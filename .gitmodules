@@ -10,9 +10,9 @@
 [submodule "Penumbra.String"]
 	path = Penumbra.String
 	url = https://github.com/Ottermandias/Penumbra.String
-[submodule "OtterGui"]
-	path = OtterGui
-	url = https://github.com/Ottermandias/OtterGui
 [submodule "ffxiv_pictomancy"]
 	path = ffxiv_pictomancy
 	url = https://github.com/sourpuh/ffxiv_pictomancy
+[submodule "Luna"]
+	path = Luna
+	url = https://github.com/Ottermandias/Luna

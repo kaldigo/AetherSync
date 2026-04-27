@@ -8,7 +8,6 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Headers;
-using System.Reflection;
 
 namespace LightlessSync.WebAPI.SignalR;
 

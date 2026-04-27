@@ -48,26 +48,7 @@ public sealed partial class TextureCompressionService
                     continue;
                 }
 
-                if (allowGpuCompression
-                    && _performanceConfigService.Current.EnableGpuTextureCompression
-                    && IsGpuCompressionFormatSupported(targetFormat)
-                    && await TryRunGpuConversionAsync(
-                            sanitizedRequest,
-                            textureType,
-                            targetFormat,
-                            total,
-                            completed,
-                            progress,
-                            token,
-                            includeMipMaps,
-                            allowPenumbraMutation)
-                        .ConfigureAwait(false))
-                {
-                    completed++;
-                    continue;
-                }
-
-                if (await TryRunCpuConversionAsync(
+                if (await TryRunDirectConversionAsync(
                         sanitizedRequest,
                         textureType,
                         targetFormat,
@@ -76,6 +57,7 @@ public sealed partial class TextureCompressionService
                         progress,
                         token,
                         includeMipMaps,
+                        allowGpuCompression,
                         allowPenumbraMutation)
                     .ConfigureAwait(false))
                 {

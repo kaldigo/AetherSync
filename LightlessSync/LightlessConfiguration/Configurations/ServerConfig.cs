@@ -10,11 +10,11 @@ public class ServerConfig : ILightlessConfiguration
 
     public List<ServerStorage> ServerStorage { get; set; } = new()
     {
-        { new ServerStorage() { ServerName = ApiController.MainServer, ServerUri = ApiController.MainServiceUri, UseOAuth2 = true } },
+        { new ServerStorage() { ServerName = ApiController.MainServer, ServerUri = ApiController.MainServiceUri, UseOAuth2 = true, AuthProvider = AuthProvider.Discord } },
     };
 
     public bool SendCensusData { get; set; } = false;
     public bool ShownCensusPopup { get; set; } = false;
 
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 }

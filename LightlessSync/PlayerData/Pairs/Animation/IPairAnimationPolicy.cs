@@ -1,4 +1,6 @@
+using LightlessSync.Services.Animation;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Data;
 using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 using PlayerCharacterDataFragment = LightlessSync.PlayerData.Data.CharacterDataFragmentPlayer;
 
@@ -9,14 +11,17 @@ internal interface IPairAnimationPolicy
 {
     Task<int> StripIncompatiblePapAsync(
         GameObjectHandler handlerForApply,
-        ApiCharacterData charaData,
+        ApiCharacterData desiredData,
+        PairModApplyState modApplyState,
         Dictionary<(string GamePath, string? Hash), string> papOnly,
         CancellationToken token);
 
     bool IsBlockedPapHash(string? hash);
 
+    AnimationValidationSnapshotBuilder? LastSnapshotBuilder { get; }
+
     Task VerifyOutgoingPlayerAnimationBonesAsync(
-        Dictionary<string, List<ushort>>? playerBoneIndices,
+        IReadOnlyList<SkeletonDefinition>? playerSkeletons,
         PlayerCharacterDataFragment fragment,
         CancellationToken token);
 }

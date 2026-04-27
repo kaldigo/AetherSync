@@ -1,4 +1,3 @@
-using System;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
@@ -9,9 +8,7 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
-using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 
@@ -29,28 +26,32 @@ public partial class ApiController
     public Task Client_GroupChangePermissions(GroupPermissionDto groupPermission)
     {
         Logger.LogTrace("Client_GroupChangePermissions: {perm}", groupPermission);
-        ExecuteSafely(() => _pairManager.SetGroupPermissions(groupPermission));
+        DispatchGroupInboundWork(groupPermission.Group.GID, "group permissions", () => _pairManager.SetGroupPermissions(groupPermission));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupChangeUserPairPermissions(GroupPairUserPermissionDto dto)
     {
         Logger.LogDebug("Client_GroupChangeUserPairPermissions: {dto}", dto);
-        ExecuteSafely(() => _pairManager.UpdateGroupPairPermissions(dto));
+        DispatchGroupInboundWork(dto.Group.GID, "group pair permissions", () => _pairManager.UpdateGroupPairPermissions(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupDelete(GroupDto groupDto)
     {
         Logger.LogTrace("Client_GroupDelete: {dto}", groupDto);
-        ExecuteSafely(() => _pairManager.RemoveGroup(groupDto.Group));
+        DispatchGroupInboundWork(groupDto.Group.GID, "group delete", sequence =>
+        {
+            RecordGroupDeleteBarrier(groupDto.Group.GID, sequence);
+            _pairManager.RemoveGroup(groupDto.Group);
+        });
         return Task.CompletedTask;
     }
 
     public Task Client_GroupPairChangeUserInfo(GroupPairUserInfoDto userInfo)
     {
         Logger.LogTrace("Client_GroupPairChangeUserInfo: {dto}", userInfo);
-        ExecuteSafely(() =>
+        DispatchGroupInboundWork(userInfo.Group.GID, "group pair user info", () =>
         {
             if (string.Equals(userInfo.UID, UID, StringComparison.Ordinal))
             {
@@ -67,59 +68,81 @@ public partial class ApiController
     public Task Client_GroupPairJoined(GroupPairFullInfoDto groupPairInfoDto)
     {
         Logger.LogTrace("Client_GroupPairJoined: {dto}", groupPairInfoDto);
-        ExecuteSafely(() => _pairManager.AddGroupPair(groupPairInfoDto));
+        DispatchPairInboundWork(groupPairInfoDto.User.UID, "group pair joined", sequence =>
+        {
+            if (ShouldSkipStaleGroupMembershipWork(groupPairInfoDto.Group.GID, sequence))
+            {
+                return;
+            }
+
+            _pairManager.AddGroupPair(groupPairInfoDto);
+        });
         return Task.CompletedTask;
     }
 
     public Task Client_GroupPairLeft(GroupPairDto groupPairDto)
     {
         Logger.LogTrace("Client_GroupPairLeft: {dto}", groupPairDto);
-        ExecuteSafely(() => _pairManager.RemoveGroupPair(groupPairDto));
+        DispatchPairInboundWork(groupPairDto.User.UID, "group pair left", sequence =>
+        {
+            if (ShouldSkipStaleGroupMembershipWork(groupPairDto.Group.GID, sequence))
+            {
+                return;
+            }
+
+            _pairManager.RemoveGroupPair(groupPairDto);
+        });
         return Task.CompletedTask;
     }
 
     public Task Client_GroupSendFullInfo(GroupFullInfoDto groupInfo)
     {
         Logger.LogTrace("Client_GroupSendFullInfo: {dto}", groupInfo);
-        ExecuteSafely(() => _pairManager.AddGroup(groupInfo));
+        DispatchGroupInboundWork(groupInfo.Group.GID, "group full info", () => _pairManager.AddGroup(groupInfo));
         return Task.CompletedTask;
     }
 
     public Task Client_GroupSendInfo(GroupInfoDto groupInfo)
     {
         Logger.LogTrace("Client_GroupSendInfo: {dto}", groupInfo);
-        ExecuteSafely(() => _pairManager.SetGroupInfo(groupInfo));
+        DispatchGroupInboundWork(groupInfo.Group.GID, "group info", () => _pairManager.SetGroupInfo(groupInfo));
         return Task.CompletedTask;
     }
 
     public Task Client_ReceiveServerMessage(MessageSeverity messageSeverity, string message)
     {
-        switch (messageSeverity)
+        Logger.LogInformation("Server Message Received: [{severity}] {msg}", messageSeverity, message);
+
+        ExecuteSafely(() =>
         {
-            case MessageSeverity.Error:
-                Mediator.Publish(new NotificationMessage("Warning from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Error, TimeSpan.FromSeconds(7.5)));
-                break;
-
-            case MessageSeverity.Warning:
-                Mediator.Publish(new NotificationMessage("Warning from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Warning, TimeSpan.FromSeconds(7.5)));
-                break;
-
-            case MessageSeverity.Information:
-                if (_doNotNotifyOnNextInfo)
-                {
-                    _doNotNotifyOnNextInfo = false;
+            switch (messageSeverity)
+            {
+                case MessageSeverity.Error:
+                    Mediator.Publish(new NotificationMessage("Error from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Error, TimeSpan.FromSeconds(7.5)));
                     break;
-                }
-                Mediator.Publish(new NotificationMessage("Info from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Info, TimeSpan.FromSeconds(5)));
-                break;
-        }
+
+                case MessageSeverity.Warning:
+                    Mediator.Publish(new NotificationMessage("Warning from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Warning, TimeSpan.FromSeconds(7.5)));
+                    break;
+
+                case MessageSeverity.Information:
+                    if (_doNotNotifyOnNextInfo)
+                    {
+                        _doNotNotifyOnNextInfo = false;
+                        return;
+                    }
+                    Mediator.Publish(new NotificationMessage("Info from " + _serverManager.CurrentServer!.ServerName, message, NotificationType.Info, TimeSpan.FromSeconds(5)));
+                    break;
+            }
+        });
 
         return Task.CompletedTask;
     }
+
     public Task Client_ReceiveBroadcastPairRequest(UserPairNotificationDto dto)
     {
         Logger.LogDebug("Client_ReceiveBroadcastPairRequest: {dto}", dto);
-        
+
         if (dto is null)
         {
             return Task.CompletedTask;
@@ -150,49 +173,103 @@ public partial class ApiController
     public Task Client_UpdateUserIndividualPairStatusDto(UserIndividualPairStatusDto dto)
     {
         Logger.LogDebug("Client_UpdateUserIndividualPairStatusDto: {dto}", dto);
-        ExecuteSafely(() => _pairManager.UpdateIndividualPairStatus(dto));
+        DispatchPairInboundWork(dto.User.UID, "individual pair status", () => _pairManager.UpdateIndividualPairStatus(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserAddClientPair(UserPairDto dto)
     {
         Logger.LogDebug("Client_UserAddClientPair: {dto}", dto);
-        ExecuteSafely(() => _pairManager.AddUserPair(dto, addToLastAddedUser: true));
+        DispatchPairInboundWork(dto.User.UID, "add user pair", sequence => _pairManager.AddUserPair(dto, addToLastAddedUser: true, inboundSequence: sequence));
         return Task.CompletedTask;
     }
 
     public Task Client_UserReceiveCharacterData(OnlineUserCharaDataDto dataDto)
     {
         Logger.LogTrace("Client_UserReceiveCharacterData: {user}", dataDto.User);
-        ExecuteSafely(() => _pairManager.ReceiveCharaData(dataDto));
+        DispatchPairInboundWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
+        return Task.CompletedTask;
+    }
+
+    public Task Client_PairReceiveVisualSingle(PairInboundDto<PairVisualDeltaDto> dataDto)
+    {
+        Logger.LogTrace("Client_PairReceiveVisualSingle: {user}, types={types}",
+            dataDto.User,
+            dataDto.Payload.Types);
+        DispatchPairInboundWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
+        return Task.CompletedTask;
+    }
+
+    public Task Client_PairReceiveVisualDelta(PairInboundDto<PairVisualDeltaDto> dataDto)
+    {
+        Logger.LogTrace("Client_PairReceiveVisualDelta: {user}, types={types}", dataDto.User, dataDto.Payload.Types);
+        DispatchPairInboundWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
+        return Task.CompletedTask;
+    }
+
+    public Task Client_PairReceiveModDelta(OnlineUserModDataDto dataDto)
+    {
+        Logger.LogTrace("Client_PairReceiveModDelta: {user}", dataDto.User);
+        DispatchPairInboundWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
         return Task.CompletedTask;
     }
 
     public Task Client_UserReceiveUploadStatus(UserDto dto)
     {
         Logger.LogTrace("Client_UserReceiveUploadStatus: {dto}", dto);
-        ExecuteSafely(() => _pairManager.ReceiveUploadStatus(dto));
+        DispatchPairInboundWork(dto.User.UID, "receive upload status", () => _pairManager.ReceiveUploadStatus(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserRemoveClientPair(UserDto dto)
     {
         Logger.LogDebug("Client_UserRemoveClientPair: {dto}", dto);
-        ExecuteSafely(() => _pairManager.RemoveUserPair(dto));
+        DispatchPairInboundWork(dto.User.UID, "remove user pair", () => _pairManager.RemoveUserPair(dto));
         return Task.CompletedTask;
     }
 
     public Task Client_UserSendOffline(UserDto dto)
     {
         Logger.LogDebug("Client_UserSendOffline: {dto}", dto);
-        ExecuteSafely(() => _pairManager.MarkPairOffline(dto.User));
+        DispatchPairInboundWork(dto.User.UID, "user offline", () => _pairManager.MarkPairOffline(dto.User));
         return Task.CompletedTask;
     }
 
     public Task Client_UserSendOnline(OnlineUserIdentDto dto)
     {
         Logger.LogDebug("Client_UserSendOnline: {dto}", dto);
-        ExecuteSafely(() => _pairManager.MarkPairOnline(dto));
+        DispatchPairInboundWork(dto.User.UID, "user online", () => _pairManager.MarkPairOnline(dto));
+        return Task.CompletedTask;
+    }
+
+    public Task Client_UserUpdateDecoration(UserDecorationDto dto)
+    {
+        Logger.LogDebug("Client_UserUpdateDecoration: {dto}", dto);
+
+        if (string.Equals(dto.User.UID, UID, StringComparison.Ordinal))
+        {
+            if (_connectionDto != null)
+            {
+                _connectionDto = _connectionDto with
+                {
+                    User = dto.User,
+                    IsAdmin = dto.User.IsAdmin,
+                    IsModerator = dto.User.IsModerator,
+                    HasVanity = dto.User.HasVanity,
+                    TextColorHex = dto.User.TextColorHex,
+                    TextGlowColorHex = dto.User.TextGlowColorHex,
+                };
+            }
+
+            ExecuteSafely(() => Mediator.Publish(new UserDecorationUpdatedMessage(dto.User)));
+            return Task.CompletedTask;
+        }
+
+        DispatchPairInboundWork(dto.User.UID, "user decoration", () =>
+        {
+            _pairManager.UpdatePairDecoration(dto);
+            ExecuteSafely(() => Mediator.Publish(new UserDecorationUpdatedMessage(dto.User)));
+        });
         return Task.CompletedTask;
     }
 
@@ -206,7 +283,7 @@ public partial class ApiController
     public Task Client_UserUpdateOtherPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateOtherPairPermissions: {dto}", dto);
-        ExecuteSafely(() => _pairManager.UpdatePairPermissions(dto));
+        DispatchPairInboundWork(dto.User.UID, "other pair permissions", () => _pairManager.UpdatePairPermissions(dto));
         return Task.CompletedTask;
     }
 
@@ -227,7 +304,7 @@ public partial class ApiController
     public Task Client_UserUpdateSelfPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateSelfPairPermissions: {dto}", dto);
-        ExecuteSafely(() =>
+        DispatchPairInboundWork(dto.User.UID, "self pair permissions", () =>
         {
             var pair = _pairManager.GetPairByUID(dto.User.UID);
             if (pair is null)
@@ -281,11 +358,11 @@ public partial class ApiController
         ExecuteSafely(() => Mediator.Publish(new GPoseLobbyReceiveWorldData(userData, worldData)));
         return Task.CompletedTask;
     }
-    
+
     public Task Client_SendLocationToClient(LocationDto locationDto, DateTimeOffset expireAt)
     {
         Logger.LogDebug($"{nameof(Client_SendLocationToClient)}: {locationDto.User} {expireAt}");
-        ExecuteSafely(() => Mediator.Publish(new LocationSharingMessage(locationDto.User, locationDto.Location,  expireAt)));
+        ExecuteSafely(() => Mediator.Publish(new LocationSharingMessage(locationDto.User, locationDto.Location, expireAt)));
         return Task.CompletedTask;
     }
 
@@ -392,6 +469,24 @@ public partial class ApiController
         _lightlessHub!.On(nameof(Client_UserReceiveCharacterData), act);
     }
 
+    public void OnPairReceiveVisualSingle(Action<PairInboundDto<PairVisualDeltaDto>> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_PairReceiveVisualSingle), act);
+    }
+
+    public void OnPairReceiveVisualDelta(Action<PairInboundDto<PairVisualDeltaDto>> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_PairReceiveVisualDelta), act);
+    }
+
+    public void OnPairReceiveModDelta(Action<OnlineUserModDataDto> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_PairReceiveModDelta), act);
+    }
+
     public void OnUserReceiveUploadStatus(Action<UserDto> act)
     {
         if (_initialized) return;
@@ -414,6 +509,12 @@ public partial class ApiController
     {
         if (_initialized) return;
         _lightlessHub!.On(nameof(Client_UserSendOnline), act);
+    }
+
+    public void OnUserUpdateDecoration(Action<UserDecorationDto> act)
+    {
+        if (_initialized) return;
+        _lightlessHub!.On(nameof(Client_UserUpdateDecoration), act);
     }
 
     public void OnUserUpdateOtherPairPermissions(Action<UserPermissionsDto> act)
@@ -474,6 +575,16 @@ public partial class ApiController
     {
         if (_initialized) return;
         _lightlessHub!.On(nameof(Client_SendLocationToClient), act);
+    }
+
+    public Task Client_ApplyMoodles(UserData source, string data)
+    {
+        throw new NotImplementedException();
+    }
+
+    public void OnApplyMoodles(Action<UserData, string> act)
+    {
+        throw new NotImplementedException();
     }
 
     private void ExecuteSafely(Action act)

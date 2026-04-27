@@ -26,6 +26,7 @@ public sealed partial class TextureCompressionService
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        await EnsureRuntimeTextureBackendsReadyAsync(token).ConfigureAwait(false);
         if (!_fileCacheManager.CanMutateCacheFilePath(outputPath))
         {
             _logger.LogWarning("Refusing scratch texture compression outside managed cache roots: {Path}", outputPath);
@@ -37,29 +38,45 @@ public sealed partial class TextureCompressionService
             return false;
         }
 
-        if (allowGpuCompression
-            && _performanceConfigService.Current.EnableGpuTextureCompression
-            && IsGpuCompressionFormatSupported(targetFormat)
-            && await TryRunGpuCompressionForScratchAsync(source, outputPath, targetFormat, includeMipMaps, token).ConfigureAwait(false))
-        {
-            return true;
-        }
+        var stagingPath = CreateSiblingStagingPath(outputPath, "compress");
 
         try
         {
-            var telemetry = default(TextureTelemetryData);
-            await Task.Run(
-                    () => telemetry = RunCpuTextureCompression(source, outputPath, targetFormat, includeMipMaps, token),
-                    token)
-                .ConfigureAwait(false);
-
-            if (!IsValidConversionResult(outputPath))
+            if (allowGpuCompression
+                    && _performanceConfigService.Current.EnableGpuTextureProcessing
+                    && IsGpuCompressionFormatSupported(targetFormat)
+                && await TryRunGpuCompressionForScratchAsync(source, stagingPath, outputPath, targetFormat, includeMipMaps, token).ConfigureAwait(false))
             {
-                throw new InvalidOperationException($"CPU scratch conversion produced no output for {outputPath}.");
+                await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
+                return true;
             }
 
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "compress scratch", telemetry, outputPath);
-            return true;
+            try
+            {
+                var telemetry = default(TextureTelemetryData);
+                await Task.Run(
+                        () => telemetry = RunCpuTextureCompression(source, stagingPath, targetFormat, includeMipMaps, token),
+                        token)
+                    .ConfigureAwait(false);
+
+                if (!IsValidConversionResult(stagingPath))
+                {
+                    throw new InvalidOperationException($"CPU scratch conversion produced no output for {stagingPath}.");
+                }
+
+                await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
+                TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "compress scratch", telemetry, outputPath);
+                return true;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "CPU scratch texture conversion failed for {Path}.", outputPath);
+                return false;
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -67,70 +84,7 @@ public sealed partial class TextureCompressionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "CPU scratch texture conversion failed for {Path}.", outputPath);
-            return false;
-        }
-    }
-
-    private async Task<bool> TryRunCpuConversionAsync(
-        TextureCompressionRequest request,
-        TextureType targetType,
-        DXGIFormat targetFormat,
-        int total,
-        int completedBefore,
-        IProgress<TextureConversionProgress>? progress,
-        CancellationToken token,
-        bool includeMipMaps,
-        bool allowPenumbraMutation)
-    {
-        var primaryPath = request.PrimaryFilePath;
-        if (!_fileCacheManager.CanMutateManagedFilePath(primaryPath, allowPenumbraMutation))
-        {
-            _logger.LogWarning("Refusing CPU texture conversion outside allowed managed roots: {Path}", primaryPath);
-            return false;
-        }
-
-        if (!string.Equals(Path.GetExtension(primaryPath), ".tex", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var displayJob = new TextureConversionJob(
-            primaryPath,
-            primaryPath,
-            targetType,
-            IncludeMipMaps: includeMipMaps,
-            request.DuplicateFilePaths);
-
-        var stagingPath = CreateWorkingOutputPath(primaryPath, "cpu");
-        progress?.Report(new TextureConversionProgress(completedBefore, total, displayJob));
-
-        try
-        {
-            var telemetry = default(TextureTelemetryData);
-            await Task.Run(
-                () => telemetry = RunCpuTextureCompression(primaryPath, stagingPath, targetFormat, includeMipMaps, token),
-                token).ConfigureAwait(false);
-
-            if (!IsValidConversionResult(stagingPath))
-            {
-                throw new InvalidOperationException($"CPU conversion produced no output for {stagingPath}.");
-            }
-
-            await TryReplaceFileAsync(stagingPath, displayJob.OutputFile, token).ConfigureAwait(false);
-            CopyDuplicateTargets(displayJob.OutputFile, displayJob.DuplicateTargets, allowPenumbraMutation);
-            UpdateFileCache(displayJob, allowPenumbraMutation);
-            progress?.Report(new TextureConversionProgress(completedBefore + 1, total, displayJob));
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "cpu", "compress", telemetry, displayJob.OutputFile);
-            return true;
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "CPU texture conversion failed for {Path}.", displayJob.OutputFile);
+            _logger.LogWarning(ex, "Scratch texture compression failed for {Path}.", outputPath);
             return false;
         }
         finally
@@ -139,7 +93,7 @@ public sealed partial class TextureCompressionService
         }
     }
 
-    private static TextureTelemetryData RunCpuTextureCompression(
+    private TextureTelemetryData RunCpuTextureCompression(
         string inputPath,
         string outputPath,
         DXGIFormat targetFormat,
@@ -155,7 +109,7 @@ public sealed partial class TextureCompressionService
         return telemetry;
     }
 
-    private static TextureTelemetryData RunCpuTextureCompression(
+    private TextureTelemetryData RunCpuTextureCompression(
         ScratchImage source,
         string outputPath,
         DXGIFormat targetFormat,
@@ -164,10 +118,9 @@ public sealed partial class TextureCompressionService
     {
         token.ThrowIfCancellationRequested();
         var telemetry = default(TextureTelemetryData);
-        var convertStart = TextureProcessingTelemetry.BeginStage();
-        using var rgba = source.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
-        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
-        var sourceMeta = rgba.Meta;
+        using var compressionInput = PrepareCompressionInput(source, ref telemetry);
+        var preparedSource = compressionInput.Input;
+        var sourceMeta = preparedSource.Meta;
         TextureProcessingTelemetry.SetDimensions(
             ref telemetry,
             sourceMeta.Width,
@@ -181,10 +134,15 @@ public sealed partial class TextureCompressionService
         try
         {
             var mipStart = TextureProcessingTelemetry.BeginStage();
-            mipChain = CreateCompressionMipChain(rgba, includeMipMaps, token);
+            mipChain = CreateCompressionMipChain(preparedSource, includeMipMaps, token);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.MipGeneration, mipStart);
-            var input = mipChain ?? rgba;
+            var input = mipChain ?? preparedSource;
             telemetry.MipLevels = input.Meta.MipLevels;
+            if (targetFormat is DXGIFormat.BC7UNorm && TryEncodeBc7WithPreferredBackend(input, outputPath, token, ref telemetry))
+            {
+                return telemetry;
+            }
+
             var compressFlags = targetFormat is DXGIFormat.BC7UNorm
                 ? CompressFlags.BC7Quick | CompressFlags.Parallel
                 : CompressFlags.Parallel;
@@ -310,7 +268,7 @@ public sealed partial class TextureCompressionService
             return;
         }
 
-        var cacheEntries = _fileCacheManager.GetFileCachesByPaths(paths.ToArray());
+        var cacheEntries = _fileCacheManager.GetValidatedFileCachesByPaths(paths.ToArray());
         foreach (var path in paths)
         {
             if (!_fileCacheManager.CanMutateManagedFilePath(path, allowPenumbraMutation))
@@ -362,16 +320,17 @@ public sealed partial class TextureCompressionService
                     var hashForAlgo = string.IsNullOrWhiteSpace(entry.ContentHash) ? entry.Hash : entry.ContentHash;
                     entry.ContentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(hashForAlgo));
                     entry.LastModifiedDateTicks = info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
-                    _fileCacheManager.UpdateHashedFile(entry, computeProperties: false);
+                    _fileCacheManager.RefreshFileMetadata(entry, computeProperties: false);
                 }
                 else
                 {
-                    _fileCacheManager.UpdateHashedFile(entry);
+                    _fileCacheManager.RefreshFileMetadata(entry);
                 }
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to refresh file cache entry for {Path}", path);
+                _fileCacheManager.ReportCacheInventoryDirty();
             }
         }
     }
@@ -421,20 +380,6 @@ public sealed partial class TextureCompressionService
 
     private static readonly string WorkingDirectory =
         Path.Combine(Path.GetTempPath(), "LightlessSync.TextureCompression");
-
-    private static string CreateWorkingOutputPath(string filePath, string label)
-    {
-        Directory.CreateDirectory(WorkingDirectory);
-
-        var extension = Path.GetExtension(filePath);
-        if (string.IsNullOrEmpty(extension))
-        {
-            extension = ".tmp";
-        }
-
-        var fileNameWithoutExtension = Path.GetFileNameWithoutExtension(filePath);
-        return Path.Combine(WorkingDirectory, $"{fileNameWithoutExtension}.{label}.{Guid.NewGuid():N}{extension}");
-    }
 
     private static async Task<string> CreateBackupCopyAsync(string filePath, CancellationToken token)
     {

@@ -126,6 +126,39 @@ public unsafe class VfxSpawnManager : DisposableMediatorSubscriberBase
         }
     }
 
+    public unsafe bool UpdateObject(Guid id, Vector3 position, Quaternion rotation, Vector3 scale, float r, float g, float b, float a)
+    {
+        if (!_spawnedObjects.TryGetValue(id, out var vfxValue) || vfxValue.Address == nint.Zero)
+        {
+            return false;
+        }
+
+        var vfx = (VfxStruct*)vfxValue.Address;
+        vfx->Position = new Vector3(position.X, position.Y + 1f, position.Z);
+        vfx->Rotation = rotation;
+        vfx->Scale = scale;
+        vfx->Flags |= 2;
+        vfx->Red = r;
+        vfx->Green = g;
+        vfx->Blue = b;
+        vfx->Alpha = a;
+
+        _spawnedObjects[id] = (vfxValue.Address, a);
+        return true;
+    }
+
+    public bool TryGetObjectAddress(Guid id, out nint address)
+    {
+        if (_spawnedObjects.TryGetValue(id, out var value) && value.Address != nint.Zero)
+        {
+            address = value.Address;
+            return true;
+        }
+
+        address = nint.Zero;
+        return false;
+    }
+
     public void DespawnObject(Guid? id)
     {
         if (id == null) return;

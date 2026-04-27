@@ -1,4 +1,5 @@
-﻿using Dalamud.Game.Command;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Command;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
@@ -117,6 +118,15 @@ public sealed class CommandManagerService : IDisposable
             {
                 _performanceCollectorService.PrintPerformanceStats();
             }
+        }
+        else if (string.Equals(splitArgs[0], "copyperf", StringComparison.OrdinalIgnoreCase))
+        {
+            var seconds = 60;
+            if (splitArgs.Length > 1 && int.TryParse(splitArgs[1], CultureInfo.InvariantCulture, out var s))
+                seconds = s;
+            var text = _performanceCollectorService.GetPerformanceStatsText(seconds);
+            ImGui.SetClipboardText(text);
+            _mediator.Publish(new NotificationMessage("Performance Stats", "Copied to clipboard", NotificationType.Info));
         }
         else if (string.Equals(splitArgs[0], "medi", StringComparison.OrdinalIgnoreCase))
         {

@@ -1,7 +1,8 @@
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Plugin.Services;
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using LightlessSync.API.Data;
-using LightlessSync.API.Data.Comparer;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
@@ -9,83 +10,446 @@ using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Factories;
+using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
 
 public sealed class PairManager : DisposableMediatorSubscriberBase
 {
-    private readonly PairStore _pairStore = new();
+    private sealed record GroupCollectionEntry(
+        GroupFullInfoDto GroupInfo,
+        List<Pair> Pairs,
+        Dictionary<string, GroupPairUserInfo> PairUserInfos);
+
+    private sealed record PairRegistryState(
+        Dictionary<string, Pair> PairsByUid,
+        List<Pair> AllPairs,
+        List<Pair> DirectPairs,
+        Dictionary<GroupFullInfoDto, List<Pair>> GroupPairs,
+        Dictionary<Pair, List<GroupFullInfoDto>> PairsWithGroups,
+        Dictionary<string, GroupCollectionEntry> GroupsByGid);
+
+    private sealed record BootstrapPreparation(
+        Dictionary<string, GroupFullInfoDto> GroupsByGid,
+        Dictionary<string, UserFullPairDto> UserPairsByUid,
+        Dictionary<string, OnlineUserIdentDto> OnlineByUid,
+        Dictionary<string, Pair> PreparedPairsByUid);
+
+    private sealed record BootstrapCommitResult(
+        List<Pair> PairsToFlush,
+        List<Pair> PairsToFinalizeOffline,
+        List<(Pair Pair, OnlineUserIdentDto OnlinePair)> OnlinePairs,
+        List<string> MissingOnlinePairUids);
+
+    private sealed record PendingPresenceState(
+        OnlineUserIdentDto? OnlineDto,
+        bool IsOnline,
+        bool SendNotification)
+    {
+        public static PendingPresenceState CreateOnline(OnlineUserIdentDto dto, bool sendNotification)
+            => new(dto, true, sendNotification);
+
+        public static PendingPresenceState CreateOffline()
+            => new(null, false, false);
+    }
+
+    private sealed class PairRuntimeRegistry
+    {
+        private sealed class RuntimeEntry
+        {
+            public RuntimeEntry(Pair pair, string onlineIdent)
+            {
+                Pair = pair;
+                OnlineIdent = onlineIdent;
+            }
+
+            public Pair Pair { get; set; }
+            public string OnlineIdent { get; set; }
+            public DateTime? RuntimeActivatedAt { get; set; }
+        }
+
+        private readonly Lock _lock = new();
+        private readonly Dictionary<string, RuntimeEntry> _entriesByUid = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Pair> _onlinePairsByIdent = new(StringComparer.Ordinal);
+        private Dictionary<string, Pair> _onlinePairsByIdentSnapshot = new(StringComparer.Ordinal);
+        private Pair[] _activePairsSnapshot = Array.Empty<Pair>();
+
+        public Pair[] ActivePairsSnapshot
+            => Volatile.Read(ref _activePairsSnapshot);
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _entriesByUid.Clear();
+                _onlinePairsByIdent.Clear();
+                RefreshSnapshotsUnsafe();
+            }
+        }
+
+        public void RegisterOnline(Pair pair, string previousIdent, string currentIdent)
+        {
+            lock (_lock)
+            {
+                RegisterOnlineUnsafe(pair, previousIdent, currentIdent);
+                RefreshSnapshotsUnsafe();
+            }
+        }
+
+        public void RegisterOnlineBatch(IReadOnlyList<(Pair Pair, string PreviousIdent, string CurrentIdent)> registrations)
+        {
+            if (registrations.Count == 0)
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                foreach (var (pair, previousIdent, currentIdent) in registrations)
+                {
+                    RegisterOnlineUnsafe(pair, previousIdent, currentIdent);
+                }
+
+                RefreshSnapshotsUnsafe();
+            }
+        }
+
+        public void MarkOffline(Pair pair, string previousIdent)
+        {
+            lock (_lock)
+            {
+                var uid = pair.UserData.UID;
+                if (_entriesByUid.Remove(uid, out var entry))
+                {
+                    RemoveIdentMappingUnsafe(uid, previousIdent);
+                    RemoveIdentMappingUnsafe(uid, entry.OnlineIdent);
+                    RefreshSnapshotsUnsafe();
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(previousIdent))
+                {
+                    RemoveIdentMappingUnsafe(uid, previousIdent);
+                    RefreshSnapshotsUnsafe();
+                }
+            }
+        }
+
+        public bool TryGetOnlinePairByIdent(string ident, out Pair pair)
+            => Volatile.Read(ref _onlinePairsByIdentSnapshot).TryGetValue(ident, out pair!);
+
+        public bool SetRuntimeActive(Pair pair, DateTime activatedAt)
+        {
+            lock (_lock)
+            {
+                var uid = pair.UserData.UID;
+                if (!_entriesByUid.TryGetValue(uid, out var entry))
+                {
+                    entry = new RuntimeEntry(pair, NormalizeIdent(pair.Ident));
+                    _entriesByUid[uid] = entry;
+                }
+                else
+                {
+                    entry.Pair = pair;
+                    if (!string.Equals(entry.OnlineIdent, pair.Ident, StringComparison.Ordinal))
+                    {
+                        RemoveIdentMappingUnsafe(uid, entry.OnlineIdent);
+                        entry.OnlineIdent = NormalizeIdent(pair.Ident);
+                    }
+                }
+
+                AddIdentMappingUnsafe(entry.OnlineIdent, pair);
+
+                var wasActive = entry.RuntimeActivatedAt.HasValue;
+                entry.RuntimeActivatedAt = activatedAt;
+                RefreshSnapshotsUnsafe();
+                return wasActive;
+            }
+        }
+
+        public bool ClearRuntime(Pair pair)
+        {
+            lock (_lock)
+            {
+                if (!_entriesByUid.TryGetValue(pair.UserData.UID, out var entry)
+                    || !entry.RuntimeActivatedAt.HasValue)
+                {
+                    return false;
+                }
+
+                entry.RuntimeActivatedAt = null;
+                if (string.IsNullOrWhiteSpace(entry.OnlineIdent))
+                {
+                    _entriesByUid.Remove(pair.UserData.UID);
+                }
+
+                RefreshSnapshotsUnsafe();
+                return true;
+            }
+        }
+
+        public bool TryGetRuntimeActivatedAt(string uid, out DateTime activatedAt)
+        {
+            lock (_lock)
+            {
+                activatedAt = default;
+                if (!_entriesByUid.TryGetValue(uid, out var entry) || !entry.RuntimeActivatedAt.HasValue)
+                {
+                    return false;
+                }
+
+                activatedAt = entry.RuntimeActivatedAt.Value;
+                return true;
+            }
+        }
+
+        private static string NormalizeIdent(string? ident)
+            => string.IsNullOrWhiteSpace(ident) ? string.Empty : ident;
+
+        private void RegisterOnlineUnsafe(Pair pair, string previousIdent, string currentIdent)
+        {
+            var uid = pair.UserData.UID;
+            if (!_entriesByUid.TryGetValue(uid, out var entry))
+            {
+                entry = new RuntimeEntry(pair, string.Empty);
+                _entriesByUid[uid] = entry;
+            }
+
+            entry.Pair = pair;
+            RemoveIdentMappingUnsafe(uid, previousIdent);
+            RemoveIdentMappingUnsafe(uid, entry.OnlineIdent);
+
+            entry.OnlineIdent = NormalizeIdent(currentIdent);
+            AddIdentMappingUnsafe(entry.OnlineIdent, pair);
+        }
+
+        private void AddIdentMappingUnsafe(string ident, Pair pair)
+        {
+            if (string.IsNullOrWhiteSpace(ident))
+            {
+                return;
+            }
+
+            _onlinePairsByIdent[ident] = pair;
+        }
+
+        private void RemoveIdentMappingUnsafe(string uid, string? ident)
+        {
+            if (string.IsNullOrWhiteSpace(ident))
+            {
+                return;
+            }
+
+            if (_onlinePairsByIdent.TryGetValue(ident, out var existingPair)
+                && string.Equals(existingPair.UserData.UID, uid, StringComparison.Ordinal))
+            {
+                _onlinePairsByIdent.Remove(ident);
+            }
+        }
+
+        private void RefreshSnapshotsUnsafe()
+        {
+            Volatile.Write(
+                ref _onlinePairsByIdentSnapshot,
+                _onlinePairsByIdent.Count == 0
+                    ? new Dictionary<string, Pair>(StringComparer.Ordinal)
+                    : new Dictionary<string, Pair>(_onlinePairsByIdent, StringComparer.Ordinal));
+            Volatile.Write(
+                ref _activePairsSnapshot,
+                _entriesByUid.Values
+                    .Where(static entry => entry.RuntimeActivatedAt.HasValue)
+                    .Select(static entry => entry.Pair)
+                    .ToArray());
+        }
+    }
+
     private readonly PairFactory _pairFactory;
+    private readonly PendingInboundUpdateBuffer _pendingInboundUpdates;
     private readonly LightlessConfigService _configService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly ActorObjectService _actorObjectService;
     private readonly IContextMenu _contextMenu;
     private readonly BlacklistService? _blacklist;
-    private Lazy<List<Pair>> _directPairsInternal;
-    private Lazy<Dictionary<GroupFullInfoDto, List<Pair>>> _groupPairsInternal;
-    private Lazy<Dictionary<Pair, List<GroupFullInfoDto>>> _pairsWithGroupsInternal;
+    private readonly PairRuntimeRegistry _runtimeRegistry = new();
+    private readonly Lock _registryStateLock = new();
+    private readonly Lock _pendingOnlineLock = new();
+    private readonly Lock _lastAddedUserLock = new();
+    private readonly CancellationTokenSource _snapshotRefreshCts = new();
+    private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
+    private readonly ConcurrentDictionary<string, byte> _pendingFrameworkRuntimeActivationSet = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingPresenceState> _pendingPresenceByUid = new(StringComparer.Ordinal);
+    private bool _bufferOnlineDuringBootstrap;
+    private PairRegistryState _registryState;
+    private Pair? _lastAddedUser;
+    private long _lastAddedUserSequence;
+    private long _snapshotRefreshVersion;
+    private int _snapshotRefreshScheduled;
+    private int _pendingGroupCollectionChanged;
+
+    private DateTime _nextRuntimeCleanupAt = DateTime.UtcNow;
+    private static readonly TimeSpan RuntimeCleanupInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RuntimeIdleTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RuntimeUnrenderedIdleTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
+    private const int BootstrapPreparationParallelism = 4;
+    private const int DisconnectOfflineParallelism = 4;
+    private const int RuntimeActivationsPerDelayedUpdate = 2;
+    private static readonly int ReapplyParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8);
 
     public PairManager(
         ILogger<PairManager> logger,
         PairFactory pairFactory,
         LightlessConfigService configService,
         ServerConfigurationManager serverConfigurationManager,
+        ActorObjectService actorObjectService,
         IContextMenu contextMenu,
         LightlessMediator mediator,
-        BlacklistService? blacklist = null) : base(logger, mediator)
+            BlacklistService? blacklist = null) : base(logger, mediator)
     {
         _pairFactory = pairFactory;
+        _pendingInboundUpdates = new PendingInboundUpdateBuffer(logger);
         _configService = configService;
         _serverConfigurationManager = serverConfigurationManager;
+        _actorObjectService = actorObjectService;
         _contextMenu = contextMenu;
         _blacklist = blacklist;
 
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearPairs());
-        Mediator.Subscribe<CutsceneEndMessage>(this, _ => ReapplyPairData());
+        SubscribeMediatorMessages();
 
-        _directPairsInternal = DirectPairsLazy();
-        _groupPairsInternal = GroupPairsLazy();
-        _pairsWithGroupsInternal = PairsWithGroupsLazy();
+        _registryState = CreateEmptyRegistryState();
 
         _contextMenu.OnMenuOpened += DalamudContextMenuOnMenuOpened;
     }
 
-    public List<Pair> DirectPairs => _directPairsInternal.Value;
-    public Dictionary<GroupFullInfoDto, List<Pair>> GroupPairs => _groupPairsInternal.Value;
-    public Dictionary<Pair, List<GroupFullInfoDto>> PairsWithGroups => _pairsWithGroupsInternal.Value;
-    public IReadOnlyDictionary<GroupData, GroupFullInfoDto> Groups => _pairStore.SnapshotGroups();
-    public Pair? LastAddedUser { get; private set; }
+    private void SubscribeMediatorMessages()
+    {
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
+        Mediator.Subscribe<CutsceneEndMessage>(this, _ => ReapplyPairData());
+        Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
+        Mediator.Subscribe<ActorAddressUntrackedMessage>(this, HandleActorAddressUntracked);
+        Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
+        Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, HandleOwnedObjectSlotChanged);
+        Mediator.Subscribe<DrawObjectLinkedMessage>(this, msg => TryActivatePairRuntimeByAddress(msg.GameObject));
+        Mediator.Subscribe<DrawObjectUnlinkedMessage>(this, msg => TryReleasePairRuntimeByAddress(msg.GameObject));
+        Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => HandleDelayedFrameworkUpdate());
+        SubscribeRuntimeMessages();
+    }
+
+    private void SubscribeRuntimeMessages()
+    {
+        Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteZoneSwitchStart()));
+        Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteZoneSwitchEnd()));
+        Mediator.Subscribe<PenumbraInitializedMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RoutePenumbraInitialized()));
+        Mediator.Subscribe<ClassJobChangedMessage>(this, msg => RouteActivePairHandlers(handler => handler.RouteClassJobChanged(msg)));
+        Mediator.Subscribe<CombatStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCombatOrPerformanceStart()));
+        Mediator.Subscribe<PerformanceStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCombatOrPerformanceStart()));
+        Mediator.Subscribe<CombatEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCombatOrPerformanceEnd()));
+        Mediator.Subscribe<PerformanceEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCombatOrPerformanceEnd()));
+        Mediator.Subscribe<CutsceneStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteDisableSync()));
+        Mediator.Subscribe<CutsceneEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
+        Mediator.Subscribe<GposeStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteDisableSync()));
+        Mediator.Subscribe<GposeEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
+        Mediator.Subscribe<HonorificReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteHonorificReady()));
+        Mediator.Subscribe<MoodlesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteMoodlesReady()));
+        Mediator.Subscribe<PetNamesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RoutePetNamesReady()));
+    }
+
+    private void HandleFrameworkUpdate()
+    {
+        RouteActivePairHandlers(static handler => handler.RouteFrameworkUpdate());
+    }
+
+    private void HandleDelayedFrameworkUpdate()
+    {
+        ProcessQueuedRuntimeActivations();
+        CleanupIdlePairRuntime();
+        RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
+    }
+
+    internal PairCollectionView GetCollectionView()
+        => CreateCollectionView(Volatile.Read(ref _registryState));
 
     public Pair? GetPairByUID(string uid)
     {
-        if (_pairStore.TryGetPairByUid(uid, out var existingPair))
+        var snapshot = Volatile.Read(ref _registryState);
+        return snapshot.PairsByUid.TryGetValue(uid, out var existingPair) ? existingPair : null;
+    }
+
+    public GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
+    {
+        if (string.IsNullOrWhiteSpace(uidOrIdent))
+            return null;
+
+        var snapshot = Volatile.Read(ref _registryState);
+
+        if (snapshot.PairsByUid.TryGetValue(uidOrIdent, out var pairByUid)
+            && TryGetActiveHandlerValue(pairByUid, static handler => handler.CurrentGameObjectHandler, out var activeByUid))
         {
-            return existingPair.Value;
+            return activeByUid;
+        }
+
+        if (_runtimeRegistry.TryGetOnlinePairByIdent(uidOrIdent, out var pairByIdent)
+            && TryGetActiveHandlerValue(pairByIdent, static handler => handler.CurrentGameObjectHandler, out var activeByIdent))
+        {
+            return activeByIdent;
         }
 
         return null;
     }
 
-    public IReadOnlyList<Pair> GetPairsByIdentObject(string ident)
+    public IEnumerable<Pair> EnumeratePairs()
+        => Volatile.Read(ref _registryState).AllPairs;
+
+    private bool ContainsPair(UserData user)
+        => Volatile.Read(ref _registryState).PairsByUid.ContainsKey(user.UID);
+
+    private bool TryGetPair(UserData user, out Pair pair)
+        => Volatile.Read(ref _registryState).PairsByUid.TryGetValue(user.UID, out pair!);
+
+    private Pair GetPair(UserData user)
+        => Volatile.Read(ref _registryState).PairsByUid[user.UID];
+
+    private bool TryGetPairByUid(string uid, out Pair pair)
+        => Volatile.Read(ref _registryState).PairsByUid.TryGetValue(uid, out pair!);
+
+    private Pair[] SnapshotPairs()
+        => [.. Volatile.Read(ref _registryState).AllPairs];
+
+    private IEnumerable<Pair> EnumerateCurrentPairs()
+        => Volatile.Read(ref _registryState).AllPairs;
+
+    private bool TryGetGroup(GroupData group, out GroupFullInfoDto dto)
     {
-        return _pairStore.PairValues()
-            .Where(pair => string.Equals(pair.Ident, ident, StringComparison.Ordinal))
-            .ToList();
+        if (Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(group.GID, out var entry))
+        {
+            dto = entry.GroupInfo;
+            return true;
+        }
+
+        dto = null!;
+        return false;
     }
 
-    public IReadOnlyDictionary<UserData, Pair> GetAllPairObjects()
-    {
-        return _pairStore.SnapshotPairs();
-    }
+    private bool TryGetGroupEntry(GroupData group, out GroupCollectionEntry entry)
+        => Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(group.GID, out entry!);
 
     public void AddGroup(GroupFullInfoDto dto)
     {
-        _pairStore.UpsertGroup(dto.Group, dto);
-        RecreateLazy(groupChanged: true);
+        var storedGroup = CloneGroupInfoSnapshot(dto);
+        lock (_registryStateLock)
+        {
+            UpsertFullGroupInRegistryStateUnsafe(storedGroup);
+        }
+
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
     public void AddGroupPair(GroupPairFullInfoDto dto)
@@ -96,24 +460,266 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (!_pairStore.ContainsPair(dto.User))
+        Pair? pairToFlush = null;
+        lock (_registryStateLock)
         {
-            _pairStore.UpsertPair(dto.User, _pairFactory.Create(new UserFullPairDto(
-                dto.User,
-                IndividualPairStatus.None,
-                [dto.Group.GID],
-                dto.SelfToOtherPermissions,
-                dto.OtherToSelfPermissions)));
-        }
-        else
-        {
-            _pairStore.GetPair(dto.User).UserPair.Groups.Add(dto.Group.GID);
+            if (!ContainsPair(dto.User))
+            {
+                pairToFlush = _pairFactory.Create(new UserFullPairDto(
+                    dto.User,
+                    IndividualPairStatus.None,
+                    [dto.Group.GID],
+                    dto.SelfToOtherPermissions,
+                    dto.OtherToSelfPermissions));
+                AddPairToRegistryStateUnsafe(pairToFlush);
+            }
+            else
+            {
+                var pair = GetPair(dto.User);
+                if (pair.UserPair.Groups.Contains(dto.Group.GID, StringComparer.Ordinal))
+                {
+                    return;
+                }
+
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                pair.UserPair.Groups.Add(dto.Group.GID);
+                RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+            }
         }
 
-        RecreateLazy(groupChanged: true);
+        if (pairToFlush is not null)
+        {
+            FlushPendingInboundUpdates(pairToFlush);
+            ApplyPendingPresenceState(pairToFlush);
+        }
+
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
-    public void AddUserPair(UserFullPairDto dto)
+    public void ApplyBootstrapSnapshot(
+        IReadOnlyList<GroupFullInfoDto> groups,
+        IReadOnlyList<UserFullPairDto> userPairs,
+        IReadOnlyList<OnlineUserIdentDto> onlinePairs)
+    {
+        var preparation = PrepareBootstrapSnapshot(groups, userPairs, onlinePairs);
+        var commitResult = CommitBootstrapSnapshot(preparation);
+        FinalizeBootstrapSnapshot(commitResult);
+    }
+
+    private BootstrapPreparation PrepareBootstrapSnapshot(
+        IReadOnlyList<GroupFullInfoDto> groups,
+        IReadOnlyList<UserFullPairDto> userPairs,
+        IReadOnlyList<OnlineUserIdentDto> onlinePairs)
+    {
+        var groupsByGid = new Dictionary<string, GroupFullInfoDto>(groups.Count, StringComparer.Ordinal);
+        foreach (var group in groups)
+        {
+            var clonedGroup = CloneGroupInfoSnapshot(group);
+            groupsByGid[clonedGroup.Group.GID] = clonedGroup;
+        }
+
+        var userPairsByUid = new Dictionary<string, UserFullPairDto>(StringComparer.Ordinal);
+        foreach (var userPair in userPairs)
+        {
+            if (IsBlacklisted(userPair.User.UID))
+            {
+                continue;
+            }
+
+            userPairsByUid[userPair.User.UID] = userPair;
+        }
+
+        var onlineByUid = new Dictionary<string, OnlineUserIdentDto>(StringComparer.Ordinal);
+        foreach (var onlinePair in onlinePairs)
+        {
+            onlineByUid[onlinePair.User.UID] = onlinePair;
+        }
+
+        var existingPairsByUid = Volatile.Read(ref _registryState).PairsByUid;
+        var missingUserPairs = userPairsByUid.Values
+            .Where(userPair => !existingPairsByUid.ContainsKey(userPair.User.UID))
+            .ToArray();
+
+        if (missingUserPairs.Length == 0)
+        {
+            return new(groupsByGid, userPairsByUid, onlineByUid, new Dictionary<string, Pair>(StringComparer.Ordinal));
+        }
+
+        var preparedPairsByUid = new ConcurrentDictionary<string, Pair>(StringComparer.Ordinal);
+        Parallel.ForEach(
+            missingUserPairs,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(BootstrapPreparationParallelism, missingUserPairs.Length) },
+            userPair => preparedPairsByUid[userPair.User.UID] = _pairFactory.Create(userPair));
+
+        return new(groupsByGid, userPairsByUid, onlineByUid, new Dictionary<string, Pair>(preparedPairsByUid, StringComparer.Ordinal));
+    }
+
+    private BootstrapCommitResult CommitBootstrapSnapshot(BootstrapPreparation preparation)
+    {
+        var pairsToFlush = new List<Pair>(preparation.UserPairsByUid.Count);
+        var pairsToFinalizeOffline = new List<Pair>();
+        var onlinePairs = new List<(Pair Pair, OnlineUserIdentDto OnlinePair)>(preparation.OnlineByUid.Count);
+        var missingOnlinePairUids = new List<string>();
+        var offlineUids = new HashSet<string>(StringComparer.Ordinal);
+
+        lock (_registryStateLock)
+        {
+            var snapshot = Volatile.Read(ref _registryState);
+            var nextPairsByUid = new Dictionary<string, Pair>(snapshot.PairsByUid, StringComparer.Ordinal);
+            var nextGroupsByGid = new Dictionary<string, GroupFullInfoDto>(preparation.GroupsByGid, StringComparer.Ordinal);
+            var allowedUserIds = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var userPair in preparation.UserPairsByUid.Values)
+            {
+                if (IsBlacklisted(userPair.User.UID))
+                {
+                    continue;
+                }
+
+                allowedUserIds.Add(userPair.User.UID);
+                if (nextPairsByUid.TryGetValue(userPair.User.UID, out var existingPair))
+                {
+                    existingPair.UpdateUserPair(userPair);
+                    pairsToFlush.Add(existingPair);
+                    continue;
+                }
+
+                if (!preparation.PreparedPairsByUid.TryGetValue(userPair.User.UID, out var createdPair))
+                {
+                    createdPair = _pairFactory.Create(userPair);
+                }
+
+                nextPairsByUid[userPair.User.UID] = createdPair;
+                pairsToFlush.Add(createdPair);
+            }
+
+            var removedUserIds = nextPairsByUid.Keys
+                .Where(uid => !allowedUserIds.Contains(uid))
+                .ToArray();
+
+            foreach (var removedUid in removedUserIds)
+            {
+                if (!nextPairsByUid.Remove(removedUid, out var pair))
+                {
+                    continue;
+                }
+
+                _runtimeRegistry.MarkOffline(pair, pair.Ident);
+                AddOfflinePair(pair);
+                ClearLastAddedUserUnsafe(removedUid);
+
+                foreach (var group in nextGroupsByGid.Values)
+                {
+                    group.GroupPairUserInfos.Remove(removedUid);
+                }
+            }
+
+            foreach (var pair in nextPairsByUid.Values)
+            {
+                if (!pair.IsOnline || preparation.OnlineByUid.ContainsKey(pair.UserData.UID))
+                {
+                    continue;
+                }
+
+                _runtimeRegistry.MarkOffline(pair, pair.Ident);
+                AddOfflinePair(pair);
+            }
+
+            ReplaceRegistryStateUnsafe(CreatePreparedRegistryStateUnsafe(nextPairsByUid, nextGroupsByGid.Values));
+
+            foreach (var onlinePair in preparation.OnlineByUid.Values)
+            {
+                if (nextPairsByUid.TryGetValue(onlinePair.User.UID, out var pair))
+                {
+                    onlinePairs.Add((pair, onlinePair));
+                    continue;
+                }
+
+                missingOnlinePairUids.Add(onlinePair.User.UID);
+            }
+        }
+
+        return new(pairsToFlush, pairsToFinalizeOffline, onlinePairs, missingOnlinePairUids);
+
+        void AddOfflinePair(Pair pair)
+        {
+            if (offlineUids.Add(pair.UserData.UID))
+            {
+                pairsToFinalizeOffline.Add(pair);
+            }
+        }
+    }
+
+    private void FinalizeBootstrapSnapshot(BootstrapCommitResult commitResult)
+    {
+        foreach (var pair in commitResult.PairsToFlush)
+        {
+            FlushPendingInboundUpdates(pair);
+        }
+
+        foreach (var pair in commitResult.PairsToFinalizeOffline)
+        {
+            pair.MarkOffline();
+        }
+
+        List<Pair>? onlineRegisteredPairs = null;
+        if (commitResult.OnlinePairs.Count > 0)
+        {
+            var registrations = new List<(Pair Pair, string PreviousIdent, string CurrentIdent)>(commitResult.OnlinePairs.Count);
+            onlineRegisteredPairs = new List<Pair>(commitResult.OnlinePairs.Count);
+
+            foreach (var (pair, onlinePair) in commitResult.OnlinePairs)
+            {
+                if (HasPendingPresenceState(pair.UserData.UID))
+                {
+                    Logger.LogDebug("Skipping bootstrap online state for pair {uid} because a live presence override is buffered", pair.UserData.UID);
+                    continue;
+                }
+
+                Mediator.Publish(new ClearProfileUserDataMessage(onlinePair.User));
+                registrations.Add((pair, pair.SetOnlineState(onlinePair), onlinePair.Ident));
+                onlineRegisteredPairs.Add(pair);
+            }
+
+            if (registrations.Count > 0)
+            {
+                _runtimeRegistry.RegisterOnlineBatch(registrations);
+            }
+
+            foreach (var pair in onlineRegisteredPairs)
+            {
+                if (ShouldActivatePairRuntime(pair))
+                {
+                    QueuePairRuntimeActivation(pair);
+                }
+            }
+        }
+
+        foreach (var pair in commitResult.PairsToFlush)
+        {
+            ApplyPendingPresenceState(pair);
+        }
+
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
+
+        foreach (var uid in commitResult.MissingOnlinePairUids)
+        {
+            Logger.LogWarning("Skipping bootstrap online state for unknown pair {uid}", uid);
+        }
+
+        if (onlineRegisteredPairs is null)
+        {
+            return;
+        }
+
+        foreach (var pair in onlineRegisteredPairs)
+        {
+            Mediator.Publish(new PairOnlineMessage(pair.UniqueIdent));
+        }
+    }
+
+    public void AddUserPair(UserPairDto dto, bool addToLastAddedUser = true, long inboundSequence = 0)
     {
         if (IsBlacklisted(dto.User.UID))
         {
@@ -121,117 +727,283 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (!_pairStore.ContainsPair(dto.User))
+        Pair pair;
+        bool shouldApplyLastReceivedData;
+        bool shouldFlushPending;
+        var previousStatus = IndividualPairStatus.None;
+        List<string>? previousGroups = null;
+        lock (_registryStateLock)
         {
-            _pairStore.UpsertPair(dto.User, _pairFactory.Create(dto));
-        }
-        else
-        {
-            var pair = _pairStore.GetPair(dto.User);
+            shouldFlushPending = !ContainsPair(dto.User);
+            if (shouldFlushPending)
+            {
+                pair = _pairFactory.Create(dto);
+                AddPairToRegistryStateUnsafe(pair);
+            }
+            else
+            {
+                pair = GetPair(dto.User);
+                addToLastAddedUser = false;
+                previousStatus = pair.UserPair.IndividualPairStatus;
+                previousGroups = pair.UserPair.Groups.ToList();
+            }
+
             pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
+            pair.UserPair.OwnPermissions = dto.OwnPermissions;
+            pair.UserPair.OtherPermissions = dto.OtherPermissions;
+            shouldApplyLastReceivedData = true;
+            if (!shouldFlushPending && previousGroups is not null)
+            {
+                RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+            }
+        }
+
+        if (shouldFlushPending)
+        {
+            FlushPendingInboundUpdates(pair);
+            ApplyPendingPresenceState(pair);
+        }
+
+        if (addToLastAddedUser)
+        {
+            UpdateLastAddedUser(pair, inboundSequence);
+        }
+
+        if (shouldApplyLastReceivedData)
+        {
             pair.ApplyLastReceivedData();
         }
 
-        RecreateLazy();
-    }
-
-    public void AddUserPair(UserPairDto dto, bool addToLastAddedUser = true)
-    {
-        if (IsBlacklisted(dto.User.UID))
-        {
-            RemovePairCompletely(dto.User.UID);
-            return;
-        }
-
-        if (!_pairStore.ContainsPair(dto.User))
-        {
-            _pairStore.UpsertPair(dto.User, _pairFactory.Create(dto));
-        }
-        else
-        {
-            addToLastAddedUser = false;
-        }
-
-        var pair = _pairStore.GetPair(dto.User);
-        pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-        pair.UserPair.OwnPermissions = dto.OwnPermissions;
-        pair.UserPair.OtherPermissions = dto.OtherPermissions;
-        if (addToLastAddedUser)
-        {
-            LastAddedUser = pair;
-        }
-
-        pair.ApplyLastReceivedData();
-        RecreateLazy();
+        ScheduleCollectionRefreshNotifications();
     }
 
     public void ClearAll()
-    {
-        ClearPairs();
-    }
+        => ClearPairs();
 
     public void ClearLastAddedUser()
-    {
-        LastAddedUser = null;
-    }
+        => ClearLastAddedUserUnsafe();
 
     public void ClearPairs()
     {
         Logger.LogDebug("Clearing all pairs");
-        DisposePairs();
-        _pairStore.ClearPairs();
-        _pairStore.ClearGroups();
-        LastAddedUser = null;
-        RecreateLazy(groupChanged: true);
-    }
-
-    public List<Pair> GetOnlineUserPairs()
-    {
-        return _pairStore.PairValues().Where(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()))
-            .ToList();
-    }
-
-    public int GetVisibleUserCount()
-    {
-        return _pairStore.PairValues().Count(p => p.IsVisible);
+        ClearRuntimeIndexes();
+        DisposePairs(runtimeIndexesAlreadyCleared: true);
+        ClearPendingPresenceStates();
+        lock (_registryStateLock)
+        {
+            ResetRegistryStateUnsafe();
+        }
+        ClearQueuedRuntimeActivations();
+        ClearLastAddedUserUnsafe();
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
     public List<UserData> GetVisibleUsers()
     {
-        return [.. _pairStore.PairEntries().Where(p => p.Value.IsVisible).Select(p => p.Key)];
+        var snapshot = Volatile.Read(ref _registryState);
+        var visibleUsers = new List<UserData>(snapshot.AllPairs.Count);
+        foreach (var pair in snapshot.AllPairs)
+        {
+            if (!IsVisibleOutboundSyncTarget(pair))
+            {
+                continue;
+            }
+
+            visibleUsers.Add(pair.UserData);
+        }
+
+        return visibleUsers;
     }
+
+    internal bool IsVisibleOutboundSyncTarget(Pair pair)
+        => pair.IsOnline && ShouldActivatePairRuntime(pair);
 
     public Pair? GetLastAddedUser()
     {
-        return LastAddedUser;
+        lock (_lastAddedUserLock)
+        {
+            return _lastAddedUser;
+        }
+    }
+
+    public void MarkAllPairsOffline()
+    {
+        Logger.LogDebug("Marking all pairs offline");
+        var pairs = SnapshotPairs();
+        var pairsToOffline = pairs
+            .Where(static pair => pair.IsOnline || pair.HasCachedPlayer)
+            .ToArray();
+
+        ClearRuntimeIndexes();
+        ClearPendingPresenceStates();
+
+        foreach (var pair in pairs)
+        {
+            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
+        }
+
+        if (pairsToOffline.Length == 1)
+        {
+            pairsToOffline[0].MarkOffline();
+        }
+        else if (pairsToOffline.Length > 1)
+        {
+            Parallel.ForEach(
+                pairsToOffline,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairsToOffline.Length) },
+                pair => pair.MarkOffline());
+        }
+
+        ClearQueuedRuntimeActivations();
+        ScheduleCollectionRefreshNotifications();
     }
 
     public void MarkPairOffline(UserData user)
     {
-        if (_pairStore.TryGetPair(user, out var pair))
+        if (ShouldBufferOnlineStateDuringBootstrap())
         {
-            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
-            pair.MarkOffline();
+            BufferPendingPresenceState(user.UID, PendingPresenceState.CreateOffline());
+            ScheduleCollectionRefreshNotifications();
+            return;
         }
 
-        RecreateLazy();
+        RemovePendingPresenceState(user.UID);
+        if (TryGetPair(user, out var pair))
+        {
+            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
+            MarkPairOfflineInternal(pair);
+        }
+
+        ScheduleCollectionRefreshNotifications();
     }
 
     public void MarkPairOnline(OnlineUserIdentDto dto, bool sendNotification = true)
     {
-        if (!_pairStore.ContainsPair(dto.User))
+        if (ShouldBufferOnlineStateDuringBootstrap() || !TryGetPair(dto.User, out var pair))
         {
-            throw new InvalidOperationException("No user found for " + dto.User.UID);
-        }
-
-        Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
-
-        var pair = _pairStore.GetPair(dto.User);
-        if (pair.HasCachedPlayer)
-        {
-            RecreateLazy();
+            BufferPendingPresenceState(dto.User.UID, PendingPresenceState.CreateOnline(dto, sendNotification));
             return;
         }
+
+        ApplyOnlineState(pair, dto, sendNotification);
+    }
+
+    internal void ReceiveInboundUpdate(PairReceivedUpdate update)
+    {
+        if (!TryGetPair(update.User, out var pair))
+        {
+            _pendingInboundUpdates.Buffer(update.User, update, GetInboundUpdateBufferReason(update.UpdateType));
+            return;
+        }
+
+        if (update.UpdateType == PairInboundUpdateType.Full)
+        {
+            Mediator.Publish(new EventMessage(new Event(pair.UserData, nameof(PairManager), EventSeverity.Informational, "Received Character Data")));
+        }
+
+        pair.ApplyReceivedUpdate(update);
+        if (update.UpdateType == PairInboundUpdateType.Full && ShouldActivatePairRuntime(pair))
+        {
+            QueuePairRuntimeActivation(pair);
+        }
+    }
+
+    public void ReceiveUploadStatus(UserDto dto)
+    {
+        if (TryGetPair(dto.User, out var pair) && pair.IsVisible)
+        {
+            pair.SetIsUploading();
+        }
+    }
+
+    public void RemoveGroup(GroupData data)
+    {
+        lock (_registryStateLock)
+        {
+            RemoveGroupFromRegistryStateUnsafe(data.GID);
+
+            foreach (var pair in SnapshotPairs())
+            {
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                pair.UserPair.Groups.Remove(data.GID);
+                if (!pair.HasAnyConnection())
+                {
+                    MarkPairOfflineInternal(pair);
+                    RemovePairFromRegistryStateUnsafe(pair);
+                }
+                else
+                {
+                    RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+                }
+            }
+        }
+
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
+    }
+
+    public void RemoveGroupPair(GroupPairDto dto)
+    {
+        var shouldRemovePairUserInfo = true;
+        lock (_registryStateLock)
+        {
+            if (TryGetPair(dto.User, out var pair))
+            {
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                pair.UserPair.Groups.Remove(dto.Group.GID);
+                if (!pair.HasAnyConnection())
+                {
+                    MarkPairOfflineInternal(pair);
+                    RemovePairFromRegistryStateUnsafe(pair);
+                }
+                else
+                {
+                    RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+                }
+
+                shouldRemovePairUserInfo = false;
+            }
+
+            if (shouldRemovePairUserInfo && TryGetGroupEntry(dto.Group, out var groupEntry))
+            {
+                var updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal);
+                updatedPairUserInfos.Remove(dto.User.UID);
+                ReplaceGroupPairUserInfosUnsafe(dto.Group.GID, updatedPairUserInfos);
+            }
+        }
+
+        ScheduleCollectionRefreshNotifications(groupChanged: true);
+    }
+
+    public void RemoveUserPair(UserDto dto)
+    {
+        lock (_registryStateLock)
+        {
+            if (TryGetPair(dto.User, out var pair))
+            {
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                pair.UserPair.IndividualPairStatus = IndividualPairStatus.None;
+                if (!pair.HasAnyConnection())
+                {
+                    MarkPairOfflineInternal(pair);
+                    RemovePairFromRegistryStateUnsafe(pair);
+                }
+                else
+                {
+                    RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+                }
+            }
+        }
+
+        ScheduleCollectionRefreshNotifications();
+    }
+
+    private void ApplyOnlineState(Pair pair, OnlineUserIdentDto dto, bool sendNotification)
+    {
+        Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
+        RegisterOnlinePair(pair, dto);
 
         if (sendNotification
             && _configService.Current.ShowOnlineNotifications
@@ -247,136 +1019,123 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             Mediator.Publish(new NotificationMessage("User online", message, NotificationType.Info, TimeSpan.FromSeconds(5)));
         }
 
-        pair.CreateCachedPlayer(dto);
-        pair.ApplyLastReceivedData(forced: true);
-        RecreateLazy();
-    }
-
-    public void ReceiveCharaData(OnlineUserCharaDataDto dto)
-    {
-        if (!_pairStore.TryGetPair(dto.User, out var pair))
+        if (ShouldActivatePairRuntime(pair))
         {
-            throw new InvalidOperationException("No user found for " + dto.User.UID);
+            QueuePairRuntimeActivation(pair);
         }
 
-        Mediator.Publish(new EventMessage(new Event(pair.UserData, nameof(PairManager), EventSeverity.Informational, "Received Character Data")));
-        pair.ApplyData(dto);
-    }
-
-    public void ReceiveUploadStatus(UserDto dto)
-    {
-        if (_pairStore.TryGetPair(dto.User, out var pair) && pair.IsVisible)
-        {
-            pair.SetIsUploading();
-        }
-    }
-
-    public void RemoveGroup(GroupData data)
-    {
-        _pairStore.TryRemoveGroup(data, out _);
-
-        foreach (var item in _pairStore.SnapshotPairEntries())
-        {
-            item.Value.UserPair.Groups.Remove(data.GID);
-            if (!item.Value.HasAnyConnection())
-            {
-                item.Value.MarkOffline();
-                _pairStore.TryRemovePair(item.Key, out _);
-            }
-        }
-
-        RecreateLazy(groupChanged: true);
-    }
-
-    public void RemoveGroupPair(GroupPairDto dto)
-    {
-        if (_pairStore.TryGetPair(dto.User, out var pair))
-        {
-            pair.UserPair.Groups.Remove(dto.Group.GID);
-            if (!pair.HasAnyConnection())
-            {
-                pair.MarkOffline();
-                _pairStore.TryRemovePair(dto.User, out _);
-            }
-        }
-
-        RecreateLazy(groupChanged: true);
-    }
-
-    public void RemoveUserPair(UserDto dto)
-    {
-        if (_pairStore.TryGetPair(dto.User, out var pair))
-        {
-            pair.UserPair.IndividualPairStatus = IndividualPairStatus.None;
-            if (!pair.HasAnyConnection())
-            {
-                pair.MarkOffline();
-                _pairStore.TryRemovePair(dto.User, out _);
-            }
-        }
-
-        RecreateLazy();
+        Mediator.Publish(new PairOnlineMessage(pair.UniqueIdent));
+        ScheduleCollectionRefreshNotifications();
     }
 
     public void SetGroupInfo(GroupInfoDto dto)
     {
-        if (_pairStore.TryGetGroup(dto.Group, out var group))
+        var changed = TryUpdatePreparedGroup(dto.Group, group =>
         {
             group.Group = dto.Group;
             group.Owner = dto.Owner;
             group.GroupPermissions = dto.GroupPermissions;
-            RecreateLazy(groupChanged: true);
+            return group;
+        });
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
     }
 
     public void SetGroupPairStatusInfo(GroupPairUserInfoDto dto)
     {
-        if (_pairStore.TryGetGroup(dto.Group, out var group))
+        var changed = false;
+        lock (_registryStateLock)
         {
-            group.GroupPairUserInfos[dto.UID] = dto.GroupUserInfo;
-            RecreateLazy(groupChanged: true);
+            if (!TryGetGroupEntry(dto.Group, out var groupEntry)
+                || !TryGetPairByUid(dto.UID, out var pair)
+                || !pair.UserPair.Groups.Contains(dto.Group.GID, StringComparer.Ordinal))
+            {
+                return;
+            }
+
+            var updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal)
+            {
+                [dto.UID] = dto.GroupUserInfo
+            };
+            ReplaceGroupPairUserInfosUnsafe(dto.Group.GID, updatedPairUserInfos);
+            changed = true;
+        }
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
     }
 
     public void SetGroupPermissions(GroupPermissionDto dto)
     {
-        if (_pairStore.TryGetGroup(dto.Group, out var group))
+        var changed = TryUpdatePreparedGroup(dto.Group, group =>
         {
             group.GroupPermissions = dto.Permissions;
-            RecreateLazy(groupChanged: true);
+            return group;
+        });
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
     }
 
     public void SetGroupStatusInfo(GroupPairUserInfoDto dto)
     {
-        if (_pairStore.TryGetGroup(dto.Group, out var group))
+        var changed = TryUpdatePreparedGroup(dto.Group, group =>
         {
             group.GroupUserInfo = dto.GroupUserInfo;
-            RecreateLazy(groupChanged: true);
+            return group;
+        });
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
     }
 
     public void UpdateGroupPairPermissions(GroupPairUserPermissionDto dto)
     {
-        if (_pairStore.TryGetGroup(dto.Group, out var group))
+        var changed = TryUpdatePreparedGroup(dto.Group, group =>
         {
             group.GroupUserPermissions = dto.GroupPairPermissions;
-            RecreateLazy(groupChanged: true);
+            return group;
+        });
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
     }
 
     public void UpdateIndividualPairStatus(UserIndividualPairStatusDto dto)
     {
-        if (_pairStore.TryGetPair(dto.User, out var pair))
+        var changed = false;
+        lock (_registryStateLock)
         {
-            pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-            RecreateLazy();
+            if (TryGetPair(dto.User, out var pair))
+            {
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
+                RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            ScheduleCollectionRefreshNotifications();
         }
     }
 
     public void UpdatePairPermissions(UserPermissionsDto dto)
     {
-        if (!_pairStore.TryGetPair(dto.User, out var pair))
+        if (!TryGetPair(dto.User, out var pair))
         {
             throw new InvalidOperationException("No such pair for " + dto.User.UID);
         }
@@ -398,12 +1157,24 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.ApplyLastReceivedData();
         }
 
-        RecreateLazy();
+        ScheduleCollectionRefreshNotifications();
+    }
+
+    public void UpdatePairDecoration(UserDecorationDto dto)
+    {
+        if (!TryGetPair(dto.User, out var pair))
+        {
+            Logger.LogTrace("Skipping decoration update for missing pair {uid}", dto.User.UID);
+            return;
+        }
+
+        pair.UpdateUserPair(pair.UserPair with { User = dto.User });
+        ScheduleCollectionRefreshNotifications();
     }
 
     public void UpdateSelfPairPermissions(UserPermissionsDto dto)
     {
-        if (!_pairStore.TryGetPair(dto.User, out var pair))
+        if (!TryGetPair(dto.User, out var pair))
         {
             throw new InvalidOperationException("No such pair for " + dto.User.UID);
         }
@@ -425,15 +1196,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.ApplyLastReceivedData();
         }
 
-        RecreateLazy();
+        ScheduleCollectionRefreshNotifications();
     }
 
     public bool RemovePairCompletely(string userUid)
     {
-        var removed = RemovePairCompletelyUnsafe(userUid);
+        bool removed;
+        lock (_registryStateLock)
+        {
+            removed = RemovePairCompletelyUnsafe(userUid);
+        }
+
         if (removed)
         {
-            RecreateLazy(groupChanged: true);
+            ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
 
         return removed;
@@ -443,6 +1219,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         base.Dispose(disposing);
 
+        _snapshotRefreshCts.CancelDispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;
         DisposePairs();
     }
@@ -459,74 +1236,792 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        foreach (var pair in _pairStore.PairEntries().Where(p => p.Value.IsVisible))
+        foreach (var pair in EnumerateCurrentPairs().Where(static pair => pair.IsVisible))
         {
-            pair.Value.AddContextMenu(args);
+            pair.AddContextMenu(args);
         }
     }
 
-    private Lazy<List<Pair>> DirectPairsLazy()
-    {
-        return new Lazy<List<Pair>>(() => _pairStore.PairValues()
-            .Where(k => k.IndividualPairStatus != IndividualPairStatus.None)
-            .ToList());
-    }
-
-    private void DisposePairs()
+    private void DisposePairs(bool runtimeIndexesAlreadyCleared = false)
     {
         Logger.LogDebug("Disposing all pairs");
-        Parallel.ForEach(_pairStore.PairEntries(), item =>
+        foreach (var pair in SnapshotPairs())
         {
-            item.Value.MarkOffline(wait: false);
-        });
-    }
-
-    private Lazy<Dictionary<GroupFullInfoDto, List<Pair>>> GroupPairsLazy()
-    {
-        return new Lazy<Dictionary<GroupFullInfoDto, List<Pair>>>(() =>
-        {
-            var output = new Dictionary<GroupFullInfoDto, List<Pair>>();
-            foreach (var group in _pairStore.GroupEntries())
+            if (runtimeIndexesAlreadyCleared)
             {
-                output[group.Value] = _pairStore.PairValues()
-                    .Where(p => p.UserPair.Groups.Exists(g => GroupDataComparer.Instance.Equals(group.Key, new GroupData(g))))
-                    .ToList();
+                pair.MarkOffline();
+                continue;
             }
 
-            return output;
-        });
-    }
-
-    private Lazy<Dictionary<Pair, List<GroupFullInfoDto>>> PairsWithGroupsLazy()
-    {
-        return new Lazy<Dictionary<Pair, List<GroupFullInfoDto>>>(() =>
-        {
-            var output = new Dictionary<Pair, List<GroupFullInfoDto>>();
-            foreach (var pair in _pairStore.PairValues())
-            {
-                output[pair] = _pairStore.GroupEntries()
-                    .Where(k => pair.UserPair.Groups.Contains(k.Key.GID, StringComparer.Ordinal))
-                    .Select(k => k.Value)
-                    .ToList();
-            }
-
-            return output;
-        });
+            MarkPairOfflineInternal(pair);
+        }
     }
 
     private void ReapplyPairData()
     {
-        foreach (var pair in _pairStore.PairValues())
+        var activePairs = _runtimeRegistry.ActivePairsSnapshot
+            .Where(static pair => pair.HasReceivedState)
+            .ToArray();
+
+        if (activePairs.Length == 0)
         {
-            pair.ApplyLastReceivedData(forced: true);
+            return;
+        }
+
+        if (activePairs.Length == 1)
+        {
+            activePairs[0].ApplyLastReceivedData(forced: true);
+            return;
+        }
+
+        Parallel.ForEach(
+            activePairs,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(ReapplyParallelism, activePairs.Length) },
+            pair => pair.ApplyLastReceivedData(forced: true));
+    }
+
+    private void FlushPendingInboundUpdates(Pair pair)
+    {
+        if (!_pendingInboundUpdates.TryDrain(pair.UserData.UID, out var updates) || updates.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var update in updates)
+        {
+            pair.ApplyReceivedUpdate(update);
         }
     }
 
-    private void RecreateLazy(bool groupChanged = false)
+    private void ApplyPendingPresenceState(Pair pair)
     {
-        _directPairsInternal = DirectPairsLazy();
-        _groupPairsInternal = GroupPairsLazy();
-        _pairsWithGroupsInternal = PairsWithGroupsLazy();
+        if (!TryTakePendingPresenceState(pair.UserData.UID, out var pendingState))
+        {
+            return;
+        }
+
+        if (pendingState.IsOnline)
+        {
+            Logger.LogDebug("Applying buffered online state for pair {uid}", pair.UserData.UID);
+            ApplyOnlineState(pair, pendingState.OnlineDto!, pendingState.SendNotification);
+            return;
+        }
+
+        Logger.LogDebug("Applying buffered offline state for pair {uid}", pair.UserData.UID);
+        if (!pair.IsOnline && !pair.HasCachedPlayer)
+        {
+            return;
+        }
+
+        Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
+        MarkPairOfflineInternal(pair);
+    }
+
+    private void BufferPendingPresenceState(string uid, PendingPresenceState pendingState)
+    {
+        lock (_pendingOnlineLock)
+        {
+            _pendingPresenceByUid[uid] = pendingState;
+        }
+
+        Logger.LogDebug(
+            "Buffering {state} state for pair {uid}",
+            pendingState.IsOnline ? "online" : "offline",
+            uid);
+
+        if (!ShouldBufferOnlineStateDuringBootstrap() && TryGetPairByUid(uid, out var pair))
+        {
+            ApplyPendingPresenceState(pair);
+        }
+    }
+
+    private bool HasPendingPresenceState(string uid)
+    {
+        lock (_pendingOnlineLock)
+        {
+            return _pendingPresenceByUid.ContainsKey(uid);
+        }
+    }
+
+    internal void BeginBootstrapOnlineBuffering()
+    {
+        lock (_pendingOnlineLock)
+        {
+            _bufferOnlineDuringBootstrap = true;
+        }
+    }
+
+    internal void EndBootstrapOnlineBuffering()
+    {
+        lock (_pendingOnlineLock)
+        {
+            _bufferOnlineDuringBootstrap = false;
+        }
+    }
+
+    private void ClearPendingPresenceStates()
+    {
+        lock (_pendingOnlineLock)
+        {
+            _pendingPresenceByUid.Clear();
+        }
+    }
+
+    private void RemovePendingPresenceState(string uid)
+    {
+        lock (_pendingOnlineLock)
+        {
+            _pendingPresenceByUid.Remove(uid);
+        }
+    }
+
+    private bool TryTakePendingPresenceState(string uid, out PendingPresenceState pendingState)
+    {
+        lock (_pendingOnlineLock)
+        {
+            if (_pendingPresenceByUid.Remove(uid, out pendingState))
+            {
+                return true;
+            }
+        }
+
+        pendingState = null!;
+        return false;
+    }
+
+    private bool ShouldBufferOnlineStateDuringBootstrap()
+    {
+        lock (_pendingOnlineLock)
+        {
+            return _bufferOnlineDuringBootstrap;
+        }
+    }
+
+    private static string GetInboundUpdateBufferReason(PairInboundUpdateType updateType)
+        => updateType switch
+        {
+            PairInboundUpdateType.Full => "full character data before pair exists",
+            PairInboundUpdateType.VisualSingle => "visual single before pair exists",
+            PairInboundUpdateType.VisualBatch => "visual delta before pair exists",
+            PairInboundUpdateType.Mods => "mods delta before pair exists",
+            _ => "pair update before pair exists",
+        };
+
+    private static PairRegistryState CreatePreparedRegistryStateUnsafe(
+        IReadOnlyDictionary<string, Pair> pairsByUid,
+        IReadOnlyCollection<GroupFullInfoDto> groups)
+        => CreateRegistryStateUnsafe(pairsByUid, groups, cloneGroups: false);
+
+    private static PairRegistryState CreateRegistryStateUnsafe(
+        IReadOnlyDictionary<string, Pair> pairsByUid,
+        IReadOnlyCollection<GroupFullInfoDto> groups,
+        bool cloneGroups)
+    {
+        var pairsByUidCopy = new Dictionary<string, Pair>(pairsByUid, StringComparer.Ordinal);
+        var groupEntriesByGid = new Dictionary<string, GroupCollectionEntry>(groups.Count, StringComparer.Ordinal);
+        foreach (var group in groups)
+        {
+            var storedGroup = cloneGroups ? CloneGroupInfoSnapshot(group) : group;
+            groupEntriesByGid[storedGroup.Group.GID] = new GroupCollectionEntry(
+                storedGroup,
+                [],
+                new Dictionary<string, GroupPairUserInfo>(storedGroup.GroupPairUserInfos, StringComparer.Ordinal));
+        }
+
+        var allPairs = pairsByUidCopy.Values.ToList();
+        var directPairs = allPairs
+            .Where(static pair => pair.IndividualPairStatus != IndividualPairStatus.None)
+            .ToList();
+        var pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(allPairs.Count);
+
+        foreach (var pair in allPairs)
+        {
+            var pairGroups = new List<GroupFullInfoDto>();
+            foreach (var gid in pair.UserPair.Groups.Distinct(StringComparer.Ordinal))
+            {
+                if (!groupEntriesByGid.TryGetValue(gid, out var groupEntry))
+                {
+                    continue;
+                }
+
+                pairGroups.Add(groupEntry.GroupInfo);
+                groupEntry.Pairs.Add(pair);
+            }
+
+            pairsWithGroups[pair] = pairGroups;
+        }
+
+        foreach (var (gid, groupEntry) in groupEntriesByGid.ToArray())
+        {
+            if (groupEntry.PairUserInfos.Count == 0)
+            {
+                continue;
+            }
+
+            var memberUids = groupEntry.Pairs
+                .Select(static pair => pair.UserData.UID)
+                .ToHashSet(StringComparer.Ordinal);
+            var filteredPairUserInfos = groupEntry.PairUserInfos
+                .Where(kvp => memberUids.Contains(kvp.Key))
+                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
+
+            if (filteredPairUserInfos.Count == groupEntry.PairUserInfos.Count)
+            {
+                continue;
+            }
+
+            groupEntriesByGid[gid] = new GroupCollectionEntry(groupEntry.GroupInfo, groupEntry.Pairs, filteredPairUserInfos);
+        }
+
+        var groupPairs = groupEntriesByGid.Values.ToDictionary(
+            static entry => entry.GroupInfo,
+            static entry => entry.Pairs);
+
+        return new(pairsByUidCopy, allPairs, directPairs, groupPairs, pairsWithGroups, groupEntriesByGid);
+    }
+
+    private static PairCollectionView CreateCollectionView(PairRegistryState state)
+    {
+        var groupsByGid = new Dictionary<string, GroupFullInfoDto>(state.GroupsByGid.Count, StringComparer.Ordinal);
+        var groups = new List<GroupFullInfoDto>(state.GroupsByGid.Count);
+        foreach (var (gid, entry) in state.GroupsByGid)
+        {
+            var viewGroup = CloneGroupInfoSnapshot(entry.GroupInfo);
+            viewGroup.GroupPairUserInfos.Clear();
+            foreach (var (uid, groupUserInfo) in entry.PairUserInfos)
+            {
+                viewGroup.GroupPairUserInfos[uid] = groupUserInfo;
+            }
+
+            groupsByGid[gid] = viewGroup;
+            groups.Add(viewGroup);
+        }
+
+        var groupPairs = new Dictionary<GroupFullInfoDto, IReadOnlyList<Pair>>(state.GroupsByGid.Count);
+        foreach (var (gid, entry) in state.GroupsByGid)
+        {
+            groupPairs[groupsByGid[gid]] = new ReadOnlyCollection<Pair>(entry.Pairs);
+        }
+
+        var pairsWithGroups = new Dictionary<Pair, IReadOnlyList<GroupFullInfoDto>>(state.PairsWithGroups.Count);
+        foreach (var (pair, pairGroups) in state.PairsWithGroups)
+        {
+            var viewPairGroups = new List<GroupFullInfoDto>(pairGroups.Count);
+            foreach (var group in pairGroups)
+            {
+                if (groupsByGid.TryGetValue(group.Group.GID, out var viewGroup))
+                {
+                    viewPairGroups.Add(viewGroup);
+                }
+            }
+
+            pairsWithGroups[pair] = new ReadOnlyCollection<GroupFullInfoDto>(viewPairGroups);
+        }
+
+        return new(
+            new ReadOnlyDictionary<string, Pair>(state.PairsByUid),
+            new ReadOnlyCollection<Pair>(state.DirectPairs),
+            new ReadOnlyDictionary<GroupFullInfoDto, IReadOnlyList<Pair>>(groupPairs),
+            new ReadOnlyDictionary<Pair, IReadOnlyList<GroupFullInfoDto>>(pairsWithGroups),
+            new ReadOnlyDictionary<string, GroupFullInfoDto>(groupsByGid),
+            new ReadOnlyCollection<GroupFullInfoDto>(groups));
+    }
+
+    private static PairRegistryState CreateEmptyRegistryState()
+        => new(
+            new Dictionary<string, Pair>(StringComparer.Ordinal),
+            [],
+            [],
+            new Dictionary<GroupFullInfoDto, List<Pair>>(),
+            new Dictionary<Pair, List<GroupFullInfoDto>>(),
+            new Dictionary<string, GroupCollectionEntry>(StringComparer.Ordinal));
+
+    private void ReplaceRegistryStateUnsafe(PairRegistryState state)
+        => Volatile.Write(ref _registryState, state);
+
+    private void ResetRegistryStateUnsafe()
+        => ReplaceRegistryStateUnsafe(CreateEmptyRegistryState());
+
+    private void AddPairToRegistryStateUnsafe(Pair pair)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        var pairsByUid = new Dictionary<string, Pair>(snapshot.PairsByUid, StringComparer.Ordinal)
+        {
+            [pair.UserData.UID] = pair,
+        };
+        var allPairs = new List<Pair>(snapshot.AllPairs.Count + 1);
+        allPairs.AddRange(snapshot.AllPairs);
+        allPairs.Add(pair);
+
+        List<Pair> directPairs = snapshot.DirectPairs;
+        if (pair.IndividualPairStatus != IndividualPairStatus.None)
+        {
+            directPairs = new List<Pair>(snapshot.DirectPairs.Count + 1);
+            directPairs.AddRange(snapshot.DirectPairs);
+            directPairs.Add(pair);
+        }
+
+        Dictionary<string, GroupCollectionEntry> groupsByGid = snapshot.GroupsByGid;
+        Dictionary<GroupFullInfoDto, List<Pair>> groupPairs = snapshot.GroupPairs;
+        var pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups)
+        {
+            [pair] = [],
+        };
+
+        foreach (var gid in pair.UserPair.Groups.Distinct(StringComparer.Ordinal))
+        {
+            if (!snapshot.GroupsByGid.TryGetValue(gid, out var groupEntry))
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(groupsByGid, snapshot.GroupsByGid))
+            {
+                groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal);
+            }
+
+            if (ReferenceEquals(groupPairs, snapshot.GroupPairs))
+            {
+                groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+            }
+
+            var updatedPairs = new List<Pair>(groupEntry.Pairs.Count + 1);
+            updatedPairs.AddRange(groupEntry.Pairs);
+            updatedPairs.Add(pair);
+            var updatedPairUserInfos = groupEntry.PairUserInfos;
+            if (!updatedPairUserInfos.ContainsKey(pair.UserData.UID)
+                && groupEntry.GroupInfo.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var pairUserInfo))
+            {
+                updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal)
+                {
+                    [pair.UserData.UID] = pairUserInfo
+                };
+            }
+
+            var updatedEntry = new GroupCollectionEntry(groupEntry.GroupInfo, updatedPairs, updatedPairUserInfos);
+            groupsByGid[gid] = updatedEntry;
+            groupPairs.Remove(groupEntry.GroupInfo);
+            groupPairs[updatedEntry.GroupInfo] = updatedPairs;
+            pairsWithGroups[pair].Add(updatedEntry.GroupInfo);
+        }
+
+        ReplaceRegistryStateUnsafe(new(pairsByUid, allPairs, directPairs, groupPairs, pairsWithGroups, groupsByGid));
+    }
+
+    private void RemovePairFromRegistryStateUnsafe(Pair pair)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        var pairsByUid = new Dictionary<string, Pair>(snapshot.PairsByUid, StringComparer.Ordinal);
+        pairsByUid.Remove(pair.UserData.UID);
+
+        var allPairs = new List<Pair>(snapshot.AllPairs);
+        allPairs.Remove(pair);
+
+        var directPairs = new List<Pair>(snapshot.DirectPairs);
+        directPairs.Remove(pair);
+
+        Dictionary<string, GroupCollectionEntry> groupsByGid = snapshot.GroupsByGid;
+        Dictionary<GroupFullInfoDto, List<Pair>> groupPairs = snapshot.GroupPairs;
+        var pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+        if (pairsWithGroups.TryGetValue(pair, out var existingGroups))
+        {
+            pairsWithGroups.Remove(pair);
+            foreach (var groupInfo in existingGroups)
+            {
+                var gid = groupInfo.Group.GID;
+                if (!snapshot.GroupsByGid.TryGetValue(gid, out var groupEntry))
+                {
+                    continue;
+                }
+
+                if (ReferenceEquals(groupsByGid, snapshot.GroupsByGid))
+                {
+                    groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal);
+                }
+
+                if (ReferenceEquals(groupPairs, snapshot.GroupPairs))
+                {
+                    groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+                }
+
+                var updatedPairs = new List<Pair>(groupEntry.Pairs);
+                updatedPairs.Remove(pair);
+                var updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal);
+                updatedPairUserInfos.Remove(pair.UserData.UID);
+
+                var updatedEntry = new GroupCollectionEntry(groupEntry.GroupInfo, updatedPairs, updatedPairUserInfos);
+                groupsByGid[gid] = updatedEntry;
+                groupPairs.Remove(groupEntry.GroupInfo);
+                groupPairs[updatedEntry.GroupInfo] = updatedPairs;
+            }
+        }
+
+        ReplaceRegistryStateUnsafe(new(pairsByUid, allPairs, directPairs, groupPairs, pairsWithGroups, groupsByGid));
+    }
+
+    private void RefreshPairMembershipInRegistryStateUnsafe(
+        Pair pair,
+        IndividualPairStatus previousDirectStatus,
+        IReadOnlyCollection<string> previousGroups)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        if (!snapshot.PairsWithGroups.ContainsKey(pair))
+        {
+            AddPairToRegistryStateUnsafe(pair);
+            return;
+        }
+
+        List<Pair> directPairs = snapshot.DirectPairs;
+        var wasDirect = previousDirectStatus != IndividualPairStatus.None;
+        var isDirect = pair.IndividualPairStatus != IndividualPairStatus.None;
+        if (wasDirect != isDirect)
+        {
+            directPairs = new List<Pair>(snapshot.DirectPairs);
+            if (isDirect)
+            {
+                directPairs.Add(pair);
+            }
+            else
+            {
+                directPairs.Remove(pair);
+            }
+        }
+
+        var previousGroupIds = new HashSet<string>(previousGroups, StringComparer.Ordinal);
+        var currentGroupIds = new HashSet<string>(pair.UserPair.Groups, StringComparer.Ordinal);
+        if (previousGroupIds.SetEquals(currentGroupIds))
+        {
+            if (!ReferenceEquals(directPairs, snapshot.DirectPairs))
+            {
+                ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, directPairs, snapshot.GroupPairs, snapshot.PairsWithGroups, snapshot.GroupsByGid));
+            }
+
+            return;
+        }
+
+        Dictionary<string, GroupCollectionEntry> groupsByGid = snapshot.GroupsByGid;
+        Dictionary<GroupFullInfoDto, List<Pair>> groupPairs = snapshot.GroupPairs;
+        var pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+        var updatedPairGroups = snapshot.PairsWithGroups.TryGetValue(pair, out var currentPairGroups)
+            ? new List<GroupFullInfoDto>(currentPairGroups)
+            : [];
+
+        foreach (var removedGroupId in previousGroupIds.Except(currentGroupIds))
+        {
+            if (!snapshot.GroupsByGid.TryGetValue(removedGroupId, out var groupEntry))
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(groupsByGid, snapshot.GroupsByGid))
+            {
+                groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal);
+            }
+
+            if (ReferenceEquals(groupPairs, snapshot.GroupPairs))
+            {
+                groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+            }
+
+            var updatedPairs = new List<Pair>(groupEntry.Pairs);
+            updatedPairs.Remove(pair);
+            var updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal);
+            updatedPairUserInfos.Remove(pair.UserData.UID);
+
+            var updatedEntry = new GroupCollectionEntry(groupEntry.GroupInfo, updatedPairs, updatedPairUserInfos);
+            groupsByGid[removedGroupId] = updatedEntry;
+            groupPairs.Remove(groupEntry.GroupInfo);
+            groupPairs[updatedEntry.GroupInfo] = updatedPairs;
+            updatedPairGroups.RemoveAll(group => string.Equals(group.Group.GID, removedGroupId, StringComparison.Ordinal));
+        }
+
+        foreach (var addedGroupId in currentGroupIds.Except(previousGroupIds))
+        {
+            if (!snapshot.GroupsByGid.TryGetValue(addedGroupId, out var groupEntry))
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(groupsByGid, snapshot.GroupsByGid))
+            {
+                groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal);
+            }
+
+            if (ReferenceEquals(groupPairs, snapshot.GroupPairs))
+            {
+                groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+            }
+
+            var updatedPairs = new List<Pair>(groupEntry.Pairs.Count + 1);
+            updatedPairs.AddRange(groupEntry.Pairs);
+            updatedPairs.Add(pair);
+            var updatedPairUserInfos = groupEntry.PairUserInfos;
+            if (!updatedPairUserInfos.ContainsKey(pair.UserData.UID)
+                && groupEntry.GroupInfo.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var pairUserInfo))
+            {
+                updatedPairUserInfos = new Dictionary<string, GroupPairUserInfo>(groupEntry.PairUserInfos, StringComparer.Ordinal)
+                {
+                    [pair.UserData.UID] = pairUserInfo
+                };
+            }
+
+            var updatedEntry = new GroupCollectionEntry(groupEntry.GroupInfo, updatedPairs, updatedPairUserInfos);
+            groupsByGid[addedGroupId] = updatedEntry;
+            groupPairs.Remove(groupEntry.GroupInfo);
+            groupPairs[updatedEntry.GroupInfo] = updatedPairs;
+            updatedPairGroups.Add(updatedEntry.GroupInfo);
+        }
+
+        pairsWithGroups[pair] = updatedPairGroups;
+        ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, directPairs, groupPairs, pairsWithGroups, groupsByGid));
+    }
+
+    private bool TryUpdatePreparedGroup(GroupData groupData, Func<GroupFullInfoDto, GroupFullInfoDto> updater)
+    {
+        if (!TryGetGroup(groupData, out var originalGroup))
+        {
+            return false;
+        }
+
+        var preparedGroup = updater(CloneGroupInfoSnapshot(originalGroup));
+        lock (_registryStateLock)
+        {
+            if (!TryGetGroup(groupData, out var currentGroup))
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(currentGroup, originalGroup))
+            {
+                preparedGroup = updater(CloneGroupInfoSnapshot(currentGroup));
+            }
+
+            UpsertPreparedGroupInRegistryStateUnsafe(preparedGroup);
+            return true;
+        }
+    }
+
+    private void UpsertPreparedGroupInRegistryStateUnsafe(GroupFullInfoDto groupInfo)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        var gid = groupInfo.Group.GID;
+
+        if (snapshot.GroupsByGid.TryGetValue(gid, out var existingEntry))
+        {
+            var groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+            groupPairs.Remove(existingEntry.GroupInfo);
+            groupPairs[groupInfo] = existingEntry.Pairs;
+
+            var groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal)
+            {
+                [gid] = new GroupCollectionEntry(groupInfo, existingEntry.Pairs, existingEntry.PairUserInfos),
+            };
+
+            Dictionary<Pair, List<GroupFullInfoDto>> pairsWithGroups = snapshot.PairsWithGroups;
+            if (existingEntry.Pairs.Count > 0)
+            {
+                pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+                foreach (var pair in existingEntry.Pairs)
+                {
+                    if (!snapshot.PairsWithGroups.TryGetValue(pair, out var existingGroups))
+                    {
+                        continue;
+                    }
+
+                    var updatedGroups = new List<GroupFullInfoDto>(existingGroups.Count);
+                    foreach (var existingGroup in existingGroups)
+                    {
+                        updatedGroups.Add(string.Equals(existingGroup.Group.GID, gid, StringComparison.Ordinal) ? groupInfo : existingGroup);
+                    }
+
+                    pairsWithGroups[pair] = updatedGroups;
+                }
+            }
+
+            ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, snapshot.DirectPairs, groupPairs, pairsWithGroups, groupsByGid));
+            return;
+        }
+
+        var memberPairs = snapshot.AllPairs
+            .Where(pair => pair.UserPair.Groups.Contains(gid, StringComparer.Ordinal))
+            .ToList();
+        var newGroupEntry = new GroupCollectionEntry(
+            groupInfo,
+            memberPairs,
+            FilterGroupPairUserInfos(groupInfo.GroupPairUserInfos, memberPairs));
+        var newGroupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs)
+        {
+            [groupInfo] = memberPairs,
+        };
+        var newGroupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal)
+        {
+            [gid] = newGroupEntry,
+        };
+
+        Dictionary<Pair, List<GroupFullInfoDto>> newPairsWithGroups = snapshot.PairsWithGroups;
+        if (memberPairs.Count > 0)
+        {
+            newPairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+            foreach (var pair in memberPairs)
+            {
+                var updatedGroups = snapshot.PairsWithGroups.TryGetValue(pair, out var existingGroups)
+                    ? new List<GroupFullInfoDto>(existingGroups)
+                    : [];
+                updatedGroups.Add(groupInfo);
+                newPairsWithGroups[pair] = updatedGroups;
+            }
+        }
+
+        ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, snapshot.DirectPairs, newGroupPairs, newPairsWithGroups, newGroupsByGid));
+    }
+
+    private void UpsertFullGroupInRegistryStateUnsafe(GroupFullInfoDto groupInfo)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        var gid = groupInfo.Group.GID;
+
+        if (snapshot.GroupsByGid.TryGetValue(gid, out var existingEntry))
+        {
+            var filteredPairUserInfos = FilterGroupPairUserInfos(groupInfo.GroupPairUserInfos, existingEntry.Pairs);
+            var groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+            groupPairs.Remove(existingEntry.GroupInfo);
+            groupPairs[groupInfo] = existingEntry.Pairs;
+
+            var groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal)
+            {
+                [gid] = new GroupCollectionEntry(groupInfo, existingEntry.Pairs, filteredPairUserInfos),
+            };
+
+            Dictionary<Pair, List<GroupFullInfoDto>> pairsWithGroups = snapshot.PairsWithGroups;
+            if (existingEntry.Pairs.Count > 0)
+            {
+                pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+                foreach (var pair in existingEntry.Pairs)
+                {
+                    if (!snapshot.PairsWithGroups.TryGetValue(pair, out var existingGroups))
+                    {
+                        continue;
+                    }
+
+                    var updatedGroups = new List<GroupFullInfoDto>(existingGroups.Count);
+                    foreach (var existingGroup in existingGroups)
+                    {
+                        updatedGroups.Add(string.Equals(existingGroup.Group.GID, gid, StringComparison.Ordinal) ? groupInfo : existingGroup);
+                    }
+
+                    pairsWithGroups[pair] = updatedGroups;
+                }
+            }
+
+            ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, snapshot.DirectPairs, groupPairs, pairsWithGroups, groupsByGid));
+            return;
+        }
+
+        UpsertPreparedGroupInRegistryStateUnsafe(groupInfo);
+    }
+
+    private void ReplaceGroupPairUserInfosUnsafe(string groupId, Dictionary<string, GroupPairUserInfo> pairUserInfos)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        if (!snapshot.GroupsByGid.TryGetValue(groupId, out var existingEntry))
+        {
+            return;
+        }
+
+        var groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal)
+        {
+            [groupId] = new GroupCollectionEntry(existingEntry.GroupInfo, existingEntry.Pairs, pairUserInfos)
+        };
+
+        ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, snapshot.DirectPairs, snapshot.GroupPairs, snapshot.PairsWithGroups, groupsByGid));
+    }
+
+    private void RemoveGroupFromRegistryStateUnsafe(string groupId)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        if (!snapshot.GroupsByGid.TryGetValue(groupId, out var existingEntry))
+        {
+            return;
+        }
+
+        var groupPairs = new Dictionary<GroupFullInfoDto, List<Pair>>(snapshot.GroupPairs);
+        groupPairs.Remove(existingEntry.GroupInfo);
+
+        var groupsByGid = new Dictionary<string, GroupCollectionEntry>(snapshot.GroupsByGid, StringComparer.Ordinal);
+        groupsByGid.Remove(groupId);
+
+        var pairsWithGroups = new Dictionary<Pair, List<GroupFullInfoDto>>(snapshot.PairsWithGroups);
+        foreach (var pair in existingEntry.Pairs)
+        {
+            if (!snapshot.PairsWithGroups.TryGetValue(pair, out var existingGroups))
+            {
+                continue;
+            }
+
+            var updatedGroups = new List<GroupFullInfoDto>(existingGroups);
+            updatedGroups.RemoveAll(group => string.Equals(group.Group.GID, groupId, StringComparison.Ordinal));
+            pairsWithGroups[pair] = updatedGroups;
+        }
+
+        ReplaceRegistryStateUnsafe(new(snapshot.PairsByUid, snapshot.AllPairs, snapshot.DirectPairs, groupPairs, pairsWithGroups, groupsByGid));
+    }
+
+    private void ScheduleCollectionRefreshNotifications(bool groupChanged = false)
+    {
+        if (groupChanged)
+        {
+            Interlocked.Exchange(ref _pendingGroupCollectionChanged, 1);
+        }
+
+        Interlocked.Increment(ref _snapshotRefreshVersion);
+        if (Interlocked.CompareExchange(ref _snapshotRefreshScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() => ProcessSnapshotRefreshAsync(_snapshotRefreshCts.Token), _snapshotRefreshCts.Token);
+    }
+
+    private async Task ProcessSnapshotRefreshAsync(CancellationToken token)
+    {
+        long lastProcessedVersion = 0;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var requestedVersion = Volatile.Read(ref _snapshotRefreshVersion);
+                await Task.Delay(SnapshotRefreshDebounceDelay, token).ConfigureAwait(false);
+                if (requestedVersion != Volatile.Read(ref _snapshotRefreshVersion))
+                {
+                    continue;
+                }
+
+                lastProcessedVersion = requestedVersion;
+                PublishSnapshotRefresh(Interlocked.Exchange(ref _pendingGroupCollectionChanged, 0) != 0);
+                if (lastProcessedVersion == Volatile.Read(ref _snapshotRefreshVersion))
+                {
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // stop pair snappshot refresh
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _snapshotRefreshScheduled, 0);
+            if (!_snapshotRefreshCts.IsCancellationRequested
+                && lastProcessedVersion != Volatile.Read(ref _snapshotRefreshVersion)
+                && Interlocked.CompareExchange(ref _snapshotRefreshScheduled, 1, 0) == 0)
+            {
+                _ = Task.Run(() => ProcessSnapshotRefreshAsync(_snapshotRefreshCts.Token), _snapshotRefreshCts.Token);
+            }
+        }
+    }
+
+    private void PublishSnapshotRefresh(bool groupChanged)
+    {
         Mediator.Publish(new RefreshUiMessage());
         Mediator.Publish(new PairDataChangedMessage());
         if (groupChanged)
@@ -536,30 +2031,546 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     }
 
     private bool IsBlacklisted(string uid)
-    {
-        return _blacklist?.IsBlacklisted(uid) ?? false;
-    }
+        => _blacklist?.IsBlacklisted(uid) ?? false;
 
     private bool RemovePairCompletelyUnsafe(string uid)
     {
-        if (!_pairStore.TryGetPairByUid(uid, out var pair))
+        RemovePendingPresenceState(uid);
+
+        if (!TryGetPairByUid(uid, out var pair))
         {
             return false;
         }
 
-        pair.Value.MarkOffline();
-        _pairStore.TryRemovePair(pair.Key, out _);
+        MarkPairOfflineInternal(pair);
+        RemovePairFromRegistryStateUnsafe(pair);
 
-        foreach (var group in _pairStore.GroupValues())
-        {
-            group.GroupPairUserInfos.Remove(uid);
-        }
-
-        if (string.Equals(LastAddedUser?.UserData.UID, uid, StringComparison.Ordinal))
-        {
-            LastAddedUser = null;
-        }
+        ClearLastAddedUserUnsafe(uid);
 
         return true;
+    }
+
+    private static Dictionary<string, GroupPairUserInfo> FilterGroupPairUserInfos(
+        IReadOnlyDictionary<string, GroupPairUserInfo> pairUserInfos,
+        IEnumerable<Pair> memberPairs)
+    {
+        var memberUids = memberPairs
+            .Select(static pair => pair.UserData.UID)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var filteredInfos = new Dictionary<string, GroupPairUserInfo>(StringComparer.Ordinal);
+        foreach (var (uid, groupUserInfo) in pairUserInfos)
+        {
+            if (memberUids.Contains(uid))
+            {
+                filteredInfos[uid] = groupUserInfo;
+            }
+        }
+
+        return filteredInfos;
+    }
+
+    private static GroupFullInfoDto CloneGroupInfoSnapshot(GroupFullInfoDto group)
+        => new(
+            new GroupData(group.Group.GID, group.Group.Alias, group.Group.CreatedAt),
+            new UserData(
+                group.Owner.UID,
+                group.Owner.Alias,
+                group.Owner.IsAdmin,
+                group.Owner.IsModerator,
+                group.Owner.HasVanity,
+                group.Owner.TextColorHex,
+                group.Owner.TextGlowColorHex),
+            group.GroupPermissions,
+            group.GroupUserPermissions,
+            group.GroupUserInfo,
+            new Dictionary<string, GroupPairUserInfo>(group.GroupPairUserInfos, StringComparer.Ordinal),
+            group.GroupUserCount);
+
+    private void UpdateLastAddedUser(Pair pair, long inboundSequence)
+    {
+        lock (_lastAddedUserLock)
+        {
+            if (inboundSequence != 0)
+            {
+                if (inboundSequence < _lastAddedUserSequence)
+                {
+                    return;
+                }
+
+                _lastAddedUserSequence = inboundSequence;
+            }
+
+            _lastAddedUser = pair;
+        }
+    }
+
+    private void ClearLastAddedUserUnsafe(string? uid = null)
+    {
+        lock (_lastAddedUserLock)
+        {
+            if (!string.IsNullOrEmpty(uid)
+                && !string.Equals(_lastAddedUser?.UserData.UID, uid, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _lastAddedUser = null;
+            if (uid is null || string.IsNullOrEmpty(uid))
+            {
+                _lastAddedUserSequence = 0;
+            }
+        }
+    }
+
+    private void RegisterOnlinePair(Pair pair, OnlineUserIdentDto dto)
+    {
+        var previousIdent = pair.SetOnlineState(dto);
+        _runtimeRegistry.RegisterOnline(pair, previousIdent, dto.Ident);
+    }
+
+    private void ClearRuntimeIndexes()
+        => _runtimeRegistry.Clear();
+
+    private void MarkPairOfflineInternal(Pair pair)
+    {
+        _runtimeRegistry.MarkOffline(pair, pair.Ident);
+        pair.MarkOffline();
+    }
+
+    private void TryActivatePairRuntimeByHash(string? hashedContentId, nint address)
+    {
+        if (string.IsNullOrWhiteSpace(hashedContentId))
+        {
+            return;
+        }
+
+        if (_actorObjectService.DrawHooksActive
+            && !CanActivateVisiblePairRuntime(hashedContentId, address))
+        {
+            return;
+        }
+
+        if (_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
+        {
+            TryActivatePairRuntime(pair);
+        }
+    }
+
+    private void TryActivatePairRuntimeByAddress(nint address)
+    {
+        if (!_actorObjectService.DrawHooksActive || address == nint.Zero)
+        {
+            return;
+        }
+
+        if (!_actorObjectService.TryGetTrackedDescriptor(address, out var descriptor)
+            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out descriptor))
+        {
+            return;
+        }
+
+        TryActivatePairRuntimeByHash(descriptor.HashedContentId, descriptor.Address);
+    }
+
+    private void TryReleasePairRuntimeByAddress(nint address)
+    {
+        if (!_actorObjectService.DrawHooksActive || address == nint.Zero)
+        {
+            return;
+        }
+
+        if (!_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor))
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(descriptor.HashedContentId)
+            || !_runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))
+        {
+            return;
+        }
+
+        ReleasePairRuntimeIfUnbound(pair);
+    }
+
+    private void HandleActorAddressTracked(ActorAddressTrackedMessage msg)
+    {
+        if (msg.Address == nint.Zero)
+        {
+            return;
+        }
+
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        {
+            TryActivatePairRuntimeByHash(msg.HashedContentId, msg.Address);
+            TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressTracked(msg));
+
+            return;
+        }
+
+    }
+
+    private void HandleActorAddressUntracked(ActorAddressUntrackedMessage msg)
+    {
+        if (msg.Address == nint.Zero)
+        {
+            return;
+        }
+
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        {
+            TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressUntracked(msg));
+
+            TryReleasePairRuntimeByHash(msg.HashedContentId);
+
+            return;
+        }
+
+    }
+
+    private void HandleActorAddressReplaced(ActorAddressReplacedMessage msg)
+    {
+        if (msg.OldAddress == nint.Zero || msg.NewAddress == nint.Zero || msg.OldAddress == msg.NewAddress)
+        {
+            return;
+        }
+
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        {
+            TryActivatePairRuntimeByHash(msg.HashedContentId, msg.NewAddress);
+            if (!TryRouteRoutedPairHandler(msg.HashedContentId, msg.OldAddress, handler => handler.RouteActorAddressReplaced(msg)))
+            {
+                TryRouteRoutedPairHandler(msg.HashedContentId, msg.NewAddress, handler => handler.RouteActorAddressReplaced(msg));
+            }
+
+            return;
+        }
+
+    }
+
+    private bool TryRouteRoutedPairHandler(string? hashedContentId, nint address, Action<PairHandler> route)
+    {
+        if (!string.IsNullOrWhiteSpace(hashedContentId)
+            && _runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair)
+            && TryRouteActiveHandler(pair, route))
+        {
+            return true;
+        }
+
+        if (address == nint.Zero)
+        {
+            return false;
+        }
+
+        if (_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor)
+            && !string.IsNullOrWhiteSpace(descriptor.HashedContentId)
+            && _runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var routedPair)
+            && TryRouteActiveHandler(routedPair, route))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private void HandleOwnedObjectSlotChanged(OwnedObjectSlotChangedMessage msg)
+    {
+        if (msg.PreviousOwnerEntityId == 0 && msg.CurrentOwnerEntityId == 0)
+        {
+            return;
+        }
+
+        PairHandler? currentHandler = null;
+        TryRouteActiveHandlerByOwnedOwner(msg.CurrentOwnerIdent, msg.CurrentOwnerEntityId, handler =>
+        {
+            currentHandler = handler;
+            handler.RouteOwnedObjectSlotChanged(msg);
+        });
+
+        TryRouteActiveHandlerByOwnedOwner(msg.PreviousOwnerIdent, msg.PreviousOwnerEntityId, handler =>
+        {
+            if (currentHandler is not null && ReferenceEquals(currentHandler, handler))
+            {
+                return;
+            }
+
+            handler.RouteOwnedObjectSlotChanged(msg);
+        });
+    }
+
+    private bool TryRouteActiveHandlerByOwnedOwner(string? ownerIdent, uint ownerEntityId, Action<PairHandler> route)
+    {
+        if (!string.IsNullOrWhiteSpace(ownerIdent)
+            && _runtimeRegistry.TryGetOnlinePairByIdent(ownerIdent, out var pairByIdent))
+        {
+            return TryRouteActiveHandler(pairByIdent, route);
+        }
+
+        if (ownerEntityId == 0
+            || !_actorObjectService.TryGetTrackedPlayerByOwnerEntityId(ownerEntityId, out var descriptor)
+            || string.IsNullOrWhiteSpace(descriptor.HashedContentId)
+            || !_runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))
+        {
+            return false;
+        }
+
+        return TryRouteActiveHandler(pair, route);
+    }
+
+    private void RouteActivePairHandlers(Action<PairHandler> route)
+    {
+        foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
+        {
+            if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+            {
+                continue;
+            }
+
+            using (lease)
+            {
+                route(handler);
+            }
+        }
+    }
+
+    private static bool TryLeaseActiveHandler(Pair pair, out PairRuntimeLease lease, out PairHandler handler)
+    {
+        if (pair.TryLeaseCachedPlayer(out lease)
+            && lease.Handler is PairHandler activeHandler)
+        {
+            handler = activeHandler;
+            return true;
+        }
+
+        lease = default;
+        handler = null!;
+        return false;
+    }
+
+    private static bool TryRouteActiveHandler(Pair pair, Action<PairHandler> route)
+    {
+        if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+        {
+            return false;
+        }
+
+        using (lease)
+        {
+            route(handler);
+            return true;
+        }
+    }
+
+    private static bool TryGetActiveHandlerValue<T>(Pair pair, Func<PairHandler, T> selector, out T value)
+    {
+        if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+        {
+            value = default!;
+            return false;
+        }
+
+        using (lease)
+        {
+            value = selector(handler);
+            return true;
+        }
+    }
+
+    private bool CanActivateVisiblePairRuntime(string hashedContentId, nint address)
+    {
+        if (!_actorObjectService.TryGetVisibleActorByHash(hashedContentId, out var descriptor))
+        {
+            return false;
+        }
+
+        return address == nint.Zero
+            || descriptor.Address == nint.Zero
+            || descriptor.Address == address;
+    }
+
+    private bool ShouldActivatePairRuntime(Pair pair)
+    {
+        if (_actorObjectService.DrawHooksActive)
+        {
+            return _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out var descriptor)
+                   && descriptor.Address != nint.Zero
+                   && _actorObjectService.HasRenderedPlayerAddress(descriptor.Address);
+        }
+
+        return _actorObjectService.TryGetTrackedActorByHashSnapshot(pair.Ident, out _)
+               || _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
+    }
+
+    private void TryActivatePairRuntime(Pair pair)
+    {
+        if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
+        {
+            return;
+        }
+
+        var wasActive = _runtimeRegistry.SetRuntimeActive(pair, DateTime.UtcNow);
+        if (!wasActive)
+        {
+            ScheduleCollectionRefreshNotifications();
+        }
+    }
+
+    private void QueuePairRuntimeActivation(Pair pair)
+    {
+        var uid = pair.UserData.UID;
+        if (_pendingFrameworkRuntimeActivationSet.TryAdd(uid, 0))
+        {
+            _pendingFrameworkRuntimeActivations.Enqueue(uid);
+        }
+    }
+
+    private void ProcessQueuedRuntimeActivations()
+    {
+        for (var i = 0; i < RuntimeActivationsPerDelayedUpdate; i++)
+        {
+            if (!_pendingFrameworkRuntimeActivations.TryDequeue(out var uid))
+            {
+                return;
+            }
+
+            _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
+
+            var pair = GetPairByUID(uid);
+            if (pair is null || !ShouldActivatePairRuntime(pair))
+            {
+                continue;
+            }
+
+            TryActivatePairRuntime(pair);
+        }
+    }
+
+    private void ClearQueuedRuntimeActivations()
+    {
+        while (_pendingFrameworkRuntimeActivations.TryDequeue(out _))
+        {
+        }
+
+        _pendingFrameworkRuntimeActivationSet.Clear();
+    }
+
+    private void CleanupIdlePairRuntime()
+    {
+        var now = DateTime.UtcNow;
+        if (now < _nextRuntimeCleanupAt)
+        {
+            return;
+        }
+
+        _nextRuntimeCleanupAt = now.Add(RuntimeCleanupInterval);
+
+        _ = Task.Run(() =>
+        {
+            foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
+            {
+                ReleasePairRuntimeIfIdle(pair, now);
+            }
+        });
+    }
+
+    private bool ReleasePairRuntimeIfIdle(Pair pair, DateTime? nowOverride = null)
+    {
+        if (!pair.TryLeaseCachedPlayer(out var lease))
+        {
+            if (_runtimeRegistry.ClearRuntime(pair))
+            {
+                ScheduleCollectionRefreshNotifications();
+            }
+            return false;
+        }
+
+        using (lease)
+        {
+            var handler = lease.Handler;
+            if (handler.IsVisible || handler.IsApplying || handler.IsDownloading)
+            {
+                return false;
+            }
+
+            var now = nowOverride ?? DateTime.UtcNow;
+            var idleTimeout = ResolveRuntimeIdleTimeout(handler);
+            var lastActivityAt = handler.LastApplyAttemptAt
+                ?? handler.LastSuccessfulApplyAt
+                ?? handler.LastDataReceivedAt;
+            if (!lastActivityAt.HasValue)
+            {
+                if (!_runtimeRegistry.TryGetRuntimeActivatedAt(pair.UserData.UID, out var activatedAt)
+                    || now - activatedAt < idleTimeout)
+                {
+                    return false;
+                }
+            }
+            else if (now - lastActivityAt.Value < idleTimeout)
+            {
+                return false;
+            }
+        }
+
+        Logger.LogTrace("Releasing idle pair runtime for {uid}", pair.UserData.UID);
+        pair.ReleaseCachedPlayer();
+        if (_runtimeRegistry.ClearRuntime(pair))
+        {
+            ScheduleCollectionRefreshNotifications();
+        }
+        return true;
+    }
+
+    private void TryReleasePairRuntimeByHash(string? hashedContentId)
+    {
+        if (string.IsNullOrWhiteSpace(hashedContentId)
+            || !_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
+        {
+            return;
+        }
+
+        ReleasePairRuntimeIfUnbound(pair);
+    }
+
+    private bool ReleasePairRuntimeIfUnbound(Pair pair)
+    {
+        if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+        {
+            if (_runtimeRegistry.ClearRuntime(pair))
+            {
+                ScheduleCollectionRefreshNotifications();
+            }
+            return false;
+        }
+
+        using (lease)
+        {
+            if (handler.IsVisible || handler.IsApplying || handler.IsDownloading)
+            {
+                return false;
+            }
+        }
+
+        Logger.LogTrace("Releasing unbound pair runtime for {uid}", pair.UserData.UID);
+        pair.ReleaseCachedPlayer();
+        if (_runtimeRegistry.ClearRuntime(pair))
+        {
+            ScheduleCollectionRefreshNotifications();
+        }
+        return true;
+    }
+
+    private TimeSpan ResolveRuntimeIdleTimeout(IPairHandler handler)
+    {
+        if (!_actorObjectService.DrawHooksActive)
+        {
+            return RuntimeIdleTimeout;
+        }
+
+        return handler is PairHandler pairHandler
+            && pairHandler.PlayerCharacter != nint.Zero
+            && _actorObjectService.HasRenderedPlayerAddress(pairHandler.PlayerCharacter)
+            ? RuntimeIdleTimeout
+            : RuntimeUnrenderedIdleTimeout;
     }
 }

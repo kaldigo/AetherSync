@@ -616,7 +616,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         var showTimestamps = _chatConfigService.Current.ShowMessageTimestamps;
         _chatEmoteService.EnsureGlobalEmotesLoaded();
-        PairUiSnapshot? pairSnapshot = null;
+        PairCollectionView? pairSnapshot = null;
         MentionHighlightData? mentionHighlightData = null;
         var itemSpacing = ImGui.GetStyle().ItemSpacing.X;
 
@@ -1555,7 +1555,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
     }
 
-    private static IReadOnlyList<Pair> GetPairsForGroup(PairUiSnapshot snapshot, string groupId, GroupFullInfoDto? groupInfo)
+    private static IReadOnlyList<Pair> GetPairsForGroup(PairCollectionView snapshot, string groupId, GroupFullInfoDto? groupInfo)
     {
         if (groupInfo is not null && snapshot.GroupPairs.TryGetValue(groupInfo, out IReadOnlyList<Pair> groupPairs))
         {
@@ -1595,7 +1595,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         candidates.Add(new MentionCandidate(token, displayName, note, uid, isSelf));
     }
 
-    private List<MentionCandidate> BuildMentionCandidates(ChatChannelSnapshot channel, PairUiSnapshot snapshot, bool includeSelf)
+    private List<MentionCandidate> BuildMentionCandidates(ChatChannelSnapshot channel, PairCollectionView snapshot, bool includeSelf)
     {
         List<MentionCandidate> candidates = new();
         if (channel.Type != ChatChannelType.Group)
@@ -1652,7 +1652,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         return candidates;
     }
 
-    private MentionHighlightData? BuildMentionHighlightData(ChatChannelSnapshot channel, PairUiSnapshot snapshot)
+    private MentionHighlightData? BuildMentionHighlightData(ChatChannelSnapshot channel, PairCollectionView snapshot)
     {
         if (channel.Type != ChatChannelType.Group)
         {
@@ -1803,7 +1803,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         float contentMaxX,
         float itemSpacing,
         MentionHighlightData? mentionHighlightData,
-        ref PairUiSnapshot? pairSnapshot)
+        ref PairCollectionView? pairSnapshot)
     {
         if (message.IsSystem)
         {
@@ -2192,7 +2192,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         {
             if (TryGetMentionQuery(draft, out MentionQuery mentionQuery))
             {
-                PairUiSnapshot mentionSnapshot = _pairUiService.GetSnapshot();
+                PairCollectionView mentionSnapshot = _pairUiService.GetSnapshot();
                 List<MentionCandidate> mentionCandidates = BuildMentionCandidates(channel, mentionSnapshot, includeSelf: false);
                 List<MentionCandidate> filteredCandidates = FilterMentionCandidates(mentionCandidates, mentionQuery.Token);
 
@@ -2415,18 +2415,19 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var bgColor = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
         bgColor.W = 0.86f;
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f * ImGuiHelpers.GlobalScale);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 0f);
-        ImGui.PushStyleColor(ImGuiCol.Border, Vector4.Zero);
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, bgColor);
-
         var overlayFlags = ImGuiWindowFlags.NoScrollbar
                            | ImGuiWindowFlags.NoScrollWithMouse
                            | ImGuiWindowFlags.NoSavedSettings;
 
-        if (ImGui.BeginChild("##zone_chat_rules_overlay", overlaySize, false, overlayFlags))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * ImGuiHelpers.GlobalScale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 0f))
+        using (ImRaii.PushColor(ImGuiCol.Border, Vector4.Zero))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, bgColor))
+        using (var overlay = ImRaii.Child("##zone_chat_rules_overlay", overlaySize, false, overlayFlags))
         {
-            var contentMin = ImGui.GetWindowContentRegionMin();
+            if (overlay)
+            {
+                var contentMin = ImGui.GetWindowContentRegionMin();
             var contentMax = ImGui.GetWindowContentRegionMax();
             var contentWidth = contentMax.X - contentMin.X;
             var title = "Chat Rules";
@@ -2454,72 +2455,71 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                     var childContentMax = ImGui.GetWindowContentRegionMax();
                     var childContentWidth = childContentMax.X - childContentMin.X;
 
-                    ImGui.PushTextWrapPos(childContentMin.X + childContentWidth);
+                    using (ImRaiiScope.TextWrapPos(childContentMin.X + childContentWidth))
+                    {
+                        _uiSharedService.MediumText("Basic Chat Rules", UIColors.Get("LightlessBlue"));
 
-                    _uiSharedService.MediumText("Basic Chat Rules", UIColors.Get("LightlessBlue"));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("Do "),
+                            new SeStringUtils.RichTextEntry("NOT share", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry(" confidential, personal, or account information-yours or anyone else's", UIColors.Get("LightlessYellow"), true),
+                            new SeStringUtils.RichTextEntry("."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("Do "),
-                        new SeStringUtils.RichTextEntry("NOT share", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry(" confidential, personal, or account information-yours or anyone else's", UIColors.Get("LightlessYellow"), true),
-                        new SeStringUtils.RichTextEntry("."));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("Respect ALL participants; "),
+                            new SeStringUtils.RichTextEntry("no harassment, hate speech, or personal attacks", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry("."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("Respect ALL participants; "),
-                        new SeStringUtils.RichTextEntry("no harassment, hate speech, or personal attacks", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry("."));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("AVOID ", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry("disruptive behaviors such as "),
+                            new SeStringUtils.RichTextEntry("spamming or flooding", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry("."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("AVOID ", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry("disruptive behaviors such as "),
-                        new SeStringUtils.RichTextEntry("spamming or flooding", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry("."));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("Absolutely "),
+                            new SeStringUtils.RichTextEntry("NO discussion, sharing, or solicitation of illegal content or activities;", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry("."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("Absolutely "),
-                        new SeStringUtils.RichTextEntry("NO discussion, sharing, or solicitation of illegal content or activities;", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry("."));
+                        ImGui.Dummy(new Vector2(5));
 
-                    ImGui.Dummy(new Vector2(5));
+                        ImGui.Separator();
+                        _uiSharedService.MediumText("Zone Chat Rules", UIColors.Get("LightlessGreen"));
 
-                    ImGui.Separator();
-                    _uiSharedService.MediumText("Zone Chat Rules", UIColors.Get("LightlessGreen"));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("NO ADVERTISEMENTS", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry(" whatsoever for any kind of "),
+                            new SeStringUtils.RichTextEntry("services, venues, clubs, marketboard deals, or similar offerings", UIColors.Get("LightlessYellow"), true),
+                            new SeStringUtils.RichTextEntry("."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("NO ADVERTISEMENTS", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry(" whatsoever for any kind of "),
-                        new SeStringUtils.RichTextEntry("services, venues, clubs, marketboard deals, or similar offerings", UIColors.Get("LightlessYellow"), true),
-                        new SeStringUtils.RichTextEntry("."));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
+                            new SeStringUtils.RichTextEntry("Mature", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry(" or "),
+                            new SeStringUtils.RichTextEntry("NSFW", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry(" content "),
+                            new SeStringUtils.RichTextEntry("(including suggestive emotes, explicit innuendo, or roleplay (including requests) )", UIColors.Get("LightlessYellow"), true),
+                            new SeStringUtils.RichTextEntry(" is"),
+                            new SeStringUtils.RichTextEntry(" strictly prohibited ", UIColors.Get("DimRed"), true),
+                            new SeStringUtils.RichTextEntry("in Zone Chat."));
 
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                        new SeStringUtils.RichTextEntry("Mature", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry(" or "),
-                        new SeStringUtils.RichTextEntry("NSFW", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry(" content "),
-                        new SeStringUtils.RichTextEntry("(including suggestive emotes, explicit innuendo, or roleplay (including requests) )", UIColors.Get("LightlessYellow"), true),
-                        new SeStringUtils.RichTextEntry(" is"),
-                        new SeStringUtils.RichTextEntry(" strictly prohibited ", UIColors.Get("DimRed"), true),
-                        new SeStringUtils.RichTextEntry("in Zone Chat."));
+                        ImGui.Dummy(new Vector2(5));
 
-                    ImGui.Dummy(new Vector2(5));
+                        ImGui.Separator();
+                        _uiSharedService.MediumText("Syncshell Chat Rules", UIColors.Get("LightlessYellow"));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), new SeStringUtils.RichTextEntry("Syncshell chats are self-moderated (their own set rules) by it's owner and appointed moderators."));
 
-                    ImGui.Separator();
-                    _uiSharedService.MediumText("Syncshell Chat Rules", UIColors.Get("LightlessYellow"));
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"), new SeStringUtils.RichTextEntry("Syncshell chats are self-moderated (their own set rules) by it's owner and appointed moderators."));
+                        ImGui.Dummy(new Vector2(5));
 
-                    ImGui.Dummy(new Vector2(5));
+                        ImGui.Separator();
+                        _uiSharedService.MediumText("Reporting & Punishments", UIColors.Get("LightlessBlue"));
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"),
+                            new SeStringUtils.RichTextEntry("Report rule-breakers by right clicking on the sent message and clicking report or via the mod-mail channel on the Discord."),
+                            new SeStringUtils.RichTextEntry(" (False reports may be punished.) ", UIColors.Get("DimRed"), true));
 
-                    ImGui.Separator();
-                    _uiSharedService.MediumText("Reporting & Punishments", UIColors.Get("LightlessBlue"));
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"),
-                        new SeStringUtils.RichTextEntry("Report rule-breakers by right clicking on the sent message and clicking report or via the mod-mail channel on the Discord."),
-                        new SeStringUtils.RichTextEntry(" (False reports may be punished.) ", UIColors.Get("DimRed"), true));
-
-                    _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"),
-                        new SeStringUtils.RichTextEntry("Punishments scale from a permanent chat ban up to a full Lightless account ban."),
-                        new SeStringUtils.RichTextEntry(" (Appeals are possible, but will be accepted only in clear cases of error.) ", UIColors.Get("DimRed"), true));
-
-                    ImGui.PopTextWrapPos();
+                        _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessBlue"),
+                            new SeStringUtils.RichTextEntry("Punishments scale from a permanent chat ban up to a full Lightless account ban."),
+                            new SeStringUtils.RichTextEntry(" (Appeals are possible, but will be accepted only in clear cases of error.) ", UIColors.Get("DimRed"), true));
+                    }
                 }
             }
 
@@ -2540,15 +2540,13 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             var buttonX = contentMin.X + Math.Max(0f, (contentWidth - buttonWidth) * 0.5f);
             ImGui.SetCursorPosX(buttonX);
 
-            if (ImGui.Button("I Understand", new Vector2(buttonWidth, buttonHeight)))
-            {
-                _showRulesOverlay = false;
+                if (ImGui.Button("I Understand", new Vector2(buttonWidth, buttonHeight)))
+                {
+                    _showRulesOverlay = false;
+                }
             }
         }
 
-        ImGui.EndChild();
-        ImGui.PopStyleColor(2);
-        ImGui.PopStyleVar(2);
         ImGui.SetCursorPos(previousCursor);
     }
 
@@ -3035,7 +3033,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     }
 
-    private Pair? ResolveBanPair(PairUiSnapshot snapshot, string senderUid, UserData sender, GroupFullInfoDto groupInfo)
+    private Pair? ResolveBanPair(PairCollectionView snapshot, string senderUid, UserData sender, GroupFullInfoDto groupInfo)
     {
         if (snapshot.PairsByUid.TryGetValue(senderUid, out var pair))
         {

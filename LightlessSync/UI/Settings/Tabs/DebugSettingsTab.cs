@@ -6,10 +6,12 @@ using Dalamud.Interface.Utility.Raii;
 using Lifestream.Enums;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
+using LightlessSync.Objects.UI;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -24,7 +26,46 @@ namespace LightlessSync.UI.Settings.Tabs;
 
 public sealed class DebugSettingsTab
 {
+    private static readonly SettingsCardStyle DebugFilterCardStyle = new()
+    {
+        TopPadding = 9f,
+        BottomPadding = 10f,
+        HeaderGap = 8f,
+        TitleInsetX = 12f,
+        TitleInsetY = 8f,
+        ContentInsetX = 12f,
+        Rounding = 7f,
+        BorderAlpha = 0.30f,
+        HeaderDividerAlpha = 0.18f,
+        HeaderMinHeight = 31f,
+    };
+
+    private readonly record struct DebugCardLayout(
+        SettingsCardStyle Style,
+        Vector2 Min,
+        float Width,
+        float Scale,
+        float ContentStartX,
+        float ContentWidth);
+
     private readonly SettingsContext _ctx;
+    private string? _debugScrollTarget = null;
+    private string? _debugOpenHeaderTarget = null;
+
+    private static readonly string[] _sectionOrder =
+    [
+        "Performance Logging",
+        "Tracking Stats",
+        "PAP Strip Test",
+        "Shard Health",
+        "Pair Diagnostics",
+    ];
+
+    private string _debugPapInputPath = string.Empty;
+    private string _debugPapOutputPath = string.Empty;
+    private int _debugPapMaxBoneCount = 100;
+    private string? _debugPapStripResult;
+    private bool _debugPapStripRunning;
 
     private string _pairDebugFilter = string.Empty;
     private bool _pairDebugVisibleOnly = true;
@@ -33,6 +74,8 @@ public sealed class DebugSettingsTab
     private DateTime _nextTrackingUiStatsAt = DateTime.MinValue;
     private ActorObjectService.TrackingStats _trackingUiStats = default;
     private PairUiStats _pairUiStats = default;
+    private bool _pairClipboardBusy;
+
 
     private static readonly JsonSerializerOptions DebugJsonOptions = new() { WriteIndented = true };
 
@@ -41,12 +84,93 @@ public sealed class DebugSettingsTab
         _ctx = ctx;
     }
 
-    public void Draw(ref string lastTab)
+    internal static string GetSearchSectionKeywords(string sectionKey)
+        => sectionKey switch
+        { 
+            "Performance Logging" => "debug log logging performance counters stats xllog clipboard modified game files lod",
+            "Tracking Stats" => "actor tracking stats pair tracking rendered players companions hooks gpose pending hash",
+            "PAP Strip Test" => "pap strip test animation bones decompress recompress havok batch",
+            "Shard Health" => "shard health statistics scores failures host blacklist download tuning",
+            "Pair Diagnostics" => "pair diagnostics debug information visibility handlers events penumbra collection dump",
+            _ => string.Empty,
+        };
+
+    internal static SettingsSearchTarget[] GetSearchTargets(string sectionKey)
+        => sectionKey switch
+        {
+            "Performance Logging" =>
+            [
+                SettingsSearchTarget.ForSection("Performance Logging", "Log Level", "log level trace debug information warning error"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Log Performance Counters", "performance counters stats logging"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Print Performance Stats to /xllog", "print performance stats xllog"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Copy Performance Stats to Clipboard", "copy performance stats clipboard"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Do not notify for modified game files or enabled LOD", "modified game files lod notification unsupported"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Open Performance Graph", "performance graph metrics chart chartline"),
+            ],
+            "Tracking Stats" =>
+            [
+                SettingsSearchTarget.ForSection("Tracking Stats", "Actor Tracking", "actor tracking stats players gpose visible hashes rendered players companions hooks"),
+                SettingsSearchTarget.ForSection("Tracking Stats", "Pairs / Handlers", "pairs handlers statistics online paused direct visible groups handlers visible deleting applying downloading"),
+            ],
+            "PAP Strip Test" =>
+            [
+                SettingsSearchTarget.ForSection("PAP Strip Test", "Run PAP Strip", "pap strip test animation bones decompress recompress havok"),
+                SettingsSearchTarget.ForSection("PAP Strip Test", "Max bone count", "max bone count bones skeleton pap strip"),
+            ],
+            "Shard Health" =>
+            [
+                SettingsSearchTarget.ForSection("Shard Health", "Shard Health Statistics", "shard health scores failures host blacklist download tuning smoothed b/s"),
+            ],
+            "Pair Diagnostics" =>
+            [
+                SettingsSearchTarget.ForSection("Pair Diagnostics", "Enable Pair Diagnostics", "pair diagnostics debug information visibility handlers events penumbra collection dump"),
+            ],
+            _ => [],
+        };
+
+    public void FocusSection(string label)
+    {
+        _debugScrollTarget = label;
+        _debugOpenHeaderTarget = label;
+    }
+
+    public void Draw(ref string lastTab, string? unifiedSection = null)
     {
         lastTab = "Debug";
 
-        _ctx.UiShared.UnderlinedBigText("Debug", UIColors.Get("LightlessYellow"));
+        var section = ResolveSection(unifiedSection);
+        var accent = UIColors.Get("LightlessYellow");
+        _ctx.DrawSearchHighlightHeader(section, "Debug", accent);
+        MarkDebugAnchor(section);
         ImGuiHelpers.ScaledDummy(10);
+
+        switch (section)
+        {
+            case "Performance Logging":
+                DrawPerformanceLoggingSection();
+                break;
+            case "Tracking Stats":
+                DrawTrackingStatsSection();
+                break;
+            case "PAP Strip Test":
+                DrawPapStripSection();
+                break;
+            case "Shard Health":
+                DrawShardHealthSection();
+                break;
+            case "Pair Diagnostics":
+                DrawPairDiagnosticsSection();
+                break;
+        }
+    }
+
+    private static string ResolveSection(string? unifiedSection)
+        => _sectionOrder.Contains(unifiedSection ?? string.Empty, StringComparer.Ordinal)
+            ? unifiedSection!
+            : _sectionOrder[0];
+
+    private void DrawPerformanceLoggingSection()
+    {
 
 #if DEBUG
         DrawDebugOnlySection();
@@ -59,7 +183,7 @@ public sealed class DebugSettingsTab
         }, _ctx.ConfigService.Current.LogLevel);
 
         bool logPerformance = _ctx.ConfigService.Current.LogPerformance;
-        if (ImGui.Checkbox("Log Performance Counters", ref logPerformance))
+        if (UiSharedService.ToggleSwitch("Log Performance Counters", ref logPerformance))
         {
             _ctx.ConfigService.Current.LogPerformance = logPerformance;
             _ctx.ConfigService.Save();
@@ -99,7 +223,7 @@ public sealed class DebugSettingsTab
         }
 
         bool stopWhining = _ctx.ConfigService.Current.DebugStopWhining;
-        if (ImGui.Checkbox("Do not notify for modified game files or enabled LOD", ref stopWhining))
+        if (UiSharedService.ToggleSwitch("Do not notify for modified game files or enabled LOD", ref stopWhining))
         {
             _ctx.ConfigService.Current.DebugStopWhining = stopWhining;
             _ctx.ConfigService.Save();
@@ -109,28 +233,26 @@ public sealed class DebugSettingsTab
             "Having modified game files will still mark your logs with UNSUPPORTED and you will not receive support, message shown or not." +
             UiSharedService.TooltipSeparator
             + "Keeping LOD enabled can lead to more crashes. Use at your own risk.");
+    }
 
-        DrawTrackingStatsPanel();
+    private void DrawShardHealthSection()
+    {
+        DrawShardHealthPanel();
+    }
 
-        ImGuiHelpers.ScaledDummy(10f);
-        if (ImGui.CollapsingHeader("Shard Health", ImGuiTreeNodeFlags.CollapsingHeader))
-        {
-            DrawShardHealthPanel();
-            ImGuiHelpers.ScaledDummy(10f);
-        }
+    private void DrawPairDiagnosticsSection()
+    {
         DrawPairDebugPanel();
-
-        UiSharedService.ColoredSeparator(UIColors.Get("LightlessYellow"), 2f);
     }
 
 #if DEBUG
     private void DrawDebugOnlySection()
     {
-        var lastCreatedCharacterData = _ctx.LastCreatedCharacterData;
-        if (lastCreatedCharacterData != null && ImGui.TreeNode("Last created character data"))
+        var debugCharacterDataSnapshot = _ctx.CharacterDataSnapshotProvider.CurrentSnapshot;
+        if (debugCharacterDataSnapshot != null && ImGui.TreeNode("Current character data snapshot"))
         {
             foreach (var l in JsonSerializer
-                         .Serialize(lastCreatedCharacterData, new JsonSerializerOptions() { WriteIndented = true })
+                         .Serialize(debugCharacterDataSnapshot, new JsonSerializerOptions() { WriteIndented = true })
                          .Split('\n'))
             {
                 ImGui.TextUnformatted($"{l}");
@@ -139,16 +261,16 @@ public sealed class DebugSettingsTab
             ImGui.TreePop();
         }
 
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "[DEBUG] Copy Last created Character Data to clipboard"))
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "[DEBUG] Copy current Character Data snapshot to clipboard"))
         {
-            if (lastCreatedCharacterData != null)
+            if (debugCharacterDataSnapshot != null)
             {
-                ImGui.SetClipboardText(JsonSerializer.Serialize(lastCreatedCharacterData,
+                ImGui.SetClipboardText(JsonSerializer.Serialize(debugCharacterDataSnapshot,
                     new JsonSerializerOptions() { WriteIndented = true }));
             }
             else
             {
-                ImGui.SetClipboardText("ERROR: No created character data, cannot copy.");
+                ImGui.SetClipboardText("ERROR: No character data snapshot available, cannot copy.");
             }
         }
 
@@ -184,15 +306,172 @@ public sealed class DebugSettingsTab
 
             _ctx.IpcManager.Lifestream.GoToHousingAddress(addressEntry);
         }
+
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cube, "Open Lightless Objects"))
+        {
+            _ctx.Mediator.Publish(new UiToggleMessage(typeof(ObjectEditorWindow)));
+        }
+
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Running, "Open Animation Validation Explorer"))
+        {
+            _ctx.Mediator.Publish(new UiToggleMessage(typeof(AnimationValidationExplorerWindow)));
+        }
+    }
+
+    private void DrawPapStripSection()
+    {
+        ImGui.TextUnformatted("PAP Track Strip Test");
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(5);
+
+        ImGuiHelpers.ScaledDummy(10);
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(5);
+        ImGui.TextUnformatted("");
+        ImGui.TextDisabled("Decompress -> strip tracks above max bone index -> recompress -> write output PAP");
+        ImGui.TextDisabled("Input can be a single .pap file or a directory (recursively finds all .pap files)");
+
+        ImGui.SetNextItemWidth(300);
+        ImGui.InputText("##papinput", ref _debugPapInputPath, 512);
+        ImGui.SameLine();
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FolderOpen, "Browse Input"))
+        {
+            _ctx.UiShared.FileDialogManager.OpenFileDialog(
+                "Select input PAP", ".pap",
+                (success, paths) =>
+                {
+                    if (success && paths.FirstOrDefault() is string path && !string.IsNullOrWhiteSpace(path))
+                    {
+                        _debugPapInputPath = path;
+                        if (string.IsNullOrWhiteSpace(_debugPapOutputPath))
+                            _debugPapOutputPath = Path.Combine(Path.GetDirectoryName(path) ?? "", "stripped_" + Path.GetFileName(path));
+                    }
+                },
+                1, Path.GetDirectoryName(_debugPapInputPath));
+        }
+
+        ImGui.SetNextItemWidth(300);
+        ImGui.InputText("##papoutput", ref _debugPapOutputPath, 512);
+        ImGui.SameLine();
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Save, "Browse Output"))
+        {
+            _ctx.UiShared.FileDialogManager.SaveFileDialog(
+                "Select output PAP", ".pap", "stripped.pap", ".pap",
+                (success, path) =>
+                {
+                    if (success && !string.IsNullOrWhiteSpace(path))
+                        _debugPapOutputPath = path;
+                },
+                Path.GetDirectoryName(_debugPapOutputPath));
+        }
+
+        ImGui.SetNextItemWidth(200);
+        ImGui.InputInt("Max bone count", ref _debugPapMaxBoneCount);
+        if (_debugPapMaxBoneCount < 1) _debugPapMaxBoneCount = 1;
+
+        using (ImRaii.Disabled(_debugPapStripRunning
+            || string.IsNullOrWhiteSpace(_debugPapInputPath)
+            || string.IsNullOrWhiteSpace(_debugPapOutputPath)))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cut, "Run PAP Strip"))
+            {
+                _debugPapStripRunning = true;
+                _debugPapStripResult = null;
+                var input = _debugPapInputPath;
+                var output = _debugPapOutputPath;
+                var maxBones = _debugPapMaxBoneCount;
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        var stripFunc = LightlessSync.Services.Animation.PapHavokRuntimeService.DebugStripPapFunc;
+                        if (stripFunc == null)
+                        {
+                            _debugPapStripResult = "PapHavokRuntimeService not initialized";
+                            return;
+                        }
+
+                        if (Directory.Exists(input))
+                        {
+                            var papFiles = Directory.GetFiles(input, "*.pap", SearchOption.AllDirectories);
+                            if (papFiles.Length == 0)
+                            {
+                                _debugPapStripResult = $"No .pap files found in {input}";
+                                return;
+                            }
+
+                            var ok = 0;
+                            var failed = 0;
+                            var skipped = 0;
+                            var errors = new List<string>();
+
+                            foreach (var papFile in papFiles)
+                            {
+                                var relativePath = Path.GetRelativePath(input, papFile);
+                                var outputFile = Path.Combine(output, relativePath);
+                                var outputDir = Path.GetDirectoryName(outputFile);
+                                if (!string.IsNullOrEmpty(outputDir))
+                                    Directory.CreateDirectory(outputDir);
+
+                                _debugPapStripResult = $"Processing {ok + failed + skipped + 1}/{papFiles.Length}: {relativePath}...";
+
+                                var result = await stripFunc(papFile, outputFile, maxBones, CancellationToken.None).ConfigureAwait(false);
+                                if (result.StartsWith("OK:", StringComparison.Ordinal))
+                                {
+                                    if (result.Contains("0 track(s) stripped", StringComparison.Ordinal))
+                                        skipped++;
+                                    else
+                                        ok++;
+                                }
+                                else
+                                {
+                                    failed++;
+                                    if (errors.Count < 10)
+                                        errors.Add($"{relativePath}: {result}");
+                                }
+                            }
+
+                            var summary = $"Batch: {papFiles.Length} files, {ok} stripped, {skipped} unchanged, {failed} failed";
+                            if (errors.Count > 0)
+                                summary += "\n" + string.Join('\n', errors);
+                            _debugPapStripResult = summary;
+                        }
+                        else
+                        {
+                            _debugPapStripResult = await stripFunc(input, output, maxBones, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _debugPapStripResult = $"Exception: {ex.GetType().Name}: {ex.Message}";
+                    }
+                    finally
+                    {
+                        _debugPapStripRunning = false;
+                    }
+                });
+            }
+        }
+
+        if (_debugPapStripRunning)
+        {
+            ImGui.SameLine();
+            ImGui.TextUnformatted("Running...");
+        }
+
+        if (_debugPapStripResult != null)
+        {
+            var isOk = _debugPapStripResult.StartsWith("OK:", StringComparison.Ordinal);
+            ImGui.TextColored(isOk ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed"), _debugPapStripResult);
+        }
     }
 #endif
 
-    private void DrawTrackingStatsPanel()
+    private void DrawTrackingStatsSection()
     {
-        if (!ImGui.CollapsingHeader("Tracking Stats", ImGuiTreeNodeFlags.CollapsingHeader))
-        {
-            return;
-        }
+        ImGui.TextUnformatted("Tracking Stats");
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(5);
 
         RefreshTrackingUiStatsIfNeeded();
 
@@ -440,34 +719,8 @@ public sealed class DebugSettingsTab
 
     private void DrawPairDebugPanel()
     {
-        ImGui.PushStyleColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
-        ImGui.TextUnformatted("Pair Diagnostics");
-        ImGui.PopStyleColor();
-        ImGuiHelpers.ScaledDummy(3f);
-
-        ImGui.Checkbox("Enable Pair Diagnostics", ref _pairDiagnosticsEnabled);
-        UiSharedService.AttachToolTip("When disabled the UI stops querying pair handlers and no diagnostics are processed.");
-
-        if (!_pairDiagnosticsEnabled)
-        {
-            UiSharedService.ColorTextWrapped("Diagnostics are disabled. Enable the toggle above to inspect active pairs.", UIColors.Get("LightlessYellow"));
-            return;
-        }
-
+        MarkDebugAnchor("Pair Diagnostics");
         var snapshot = _ctx.PairUiService.GetSnapshot();
-        if (snapshot.PairsByUid.Count == 0)
-        {
-            UiSharedService.ColorTextWrapped("No pairs are currently tracked. Connect to the service and re-open this panel.", UIColors.Get("LightlessYellow"));
-            return;
-        }
-
-        ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##pairDebugFilter", "Search by UID, alias, or player name...", ref _pairDebugFilter, 96);
-        UiSharedService.AttachToolTip("Filters the list by UID, aliases, or currently cached player name.");
-        ImGui.SameLine();
-        ImGui.Checkbox("Visible pairs only", ref _pairDebugVisibleOnly);
-        UiSharedService.AttachToolTip("When enabled only currently visible pairs remain in the list.");
-
         var pairs = snapshot.PairsByUid.Values;
         var filteredPairs = pairs
             .Where(p => !_pairDebugVisibleOnly || p.IsVisible)
@@ -477,9 +730,29 @@ public sealed class DebugSettingsTab
             .ThenBy(p => p.UserData.AliasOrUID, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        var visibleCount = pairs.Count(p => p.IsVisible);
+        var onlineCount = pairs.Count(p => p.IsOnline);
+        DrawPairDebugFilterCard(
+            visibleCount,
+            onlineCount,
+            snapshot.PairsByUid.Count,
+            filteredPairs.Count,
+            _pairDiagnosticsEnabled,
+            snapshot.PairsByUid.Count == 0,
+            filteredPairs.Count == 0);
+
+        if (!_pairDiagnosticsEnabled)
+        {
+            return;
+        }
+
+        if (snapshot.PairsByUid.Count == 0)
+        {
+            return;
+        }
+
         if (filteredPairs.Count == 0)
         {
-            UiSharedService.ColorTextWrapped("No pairs match the current filters.", UIColors.Get("LightlessYellow"));
             _selectedPairDebugUid = null;
             return;
         }
@@ -494,63 +767,68 @@ public sealed class DebugSettingsTab
             selectedPair = filteredPairs[0];
         }
 
-        var visibleCount = pairs.Count(p => p.IsVisible);
-        var onlineCount = pairs.Count(p => p.IsOnline);
-        var totalPairs = snapshot.PairsByUid.Count;
-        ImGui.TextUnformatted($"Visible: {visibleCount} / {totalPairs}; Online: {onlineCount}");
-
-        var mainChildHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * 12f, ImGui.GetContentRegionAvail().Y * 0.95f);
-        if (ImGui.BeginChild("##pairDebugPanel", new Vector2(-1, mainChildHeight), true, ImGuiWindowFlags.HorizontalScrollbar))
+        var mainChildHeight = MathF.Max(ImGui.GetTextLineHeightWithSpacing() * 12f, ImGui.GetContentRegionAvail().Y * 0.95f) * 2f;
+        using var panel = ImRaii.Child("##pairDebugPanel", new Vector2(-1, mainChildHeight), true, ImGuiWindowFlags.HorizontalScrollbar);
+        if (panel)
         {
             var childAvail = ImGui.GetContentRegionAvail();
             var leftWidth = MathF.Max(220f * ImGuiHelpers.GlobalScale, childAvail.X * 0.35f);
             leftWidth = MathF.Min(leftWidth, childAvail.X * 0.6f);
-            if (ImGui.BeginChild("##pairDebugList", new Vector2(leftWidth, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
+            using (var list = ImRaii.Child("##pairDebugList", new Vector2(leftWidth, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
             {
-                if (ImGui.BeginTable("##pairDebugTable", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY | ImGuiTableFlags.ScrollX))
+                if (list)
                 {
-                    ImGui.TableSetupScrollFreeze(0, 1);
-                    ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 20f * ImGuiHelpers.GlobalScale);
-                    ImGui.TableSetupColumn("Pair");
-                    ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
-                    ImGui.TableHeadersRow();
-
-                    foreach (var entry in filteredPairs)
+                    using var table = ImRaii.Table("##pairDebugTable", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY | ImGuiTableFlags.ScrollX);
+                    if (table)
                     {
-                        var isSelected = string.Equals(entry.UserData.UID, _selectedPairDebugUid, StringComparison.Ordinal);
-                        ImGui.TableNextRow();
-                        ImGui.TableNextColumn();
-                        DrawPairStateIndicator(entry);
+                        ImGui.TableSetupScrollFreeze(0, 1);
+                        ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 20f * ImGuiHelpers.GlobalScale);
+                        ImGui.TableSetupColumn("Pair");
+                        ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
+                        ImGui.TableHeadersRow();
 
-                        ImGui.TableNextColumn();
-                        if (ImGui.Selectable($"{entry.UserData.AliasOrUID}##pairDebugSelect_{entry.UserData.UID}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+                        foreach (var entry in filteredPairs)
                         {
-                            _selectedPairDebugUid = entry.UserData.UID;
-                        }
+                            var isSelected = string.Equals(entry.UserData.UID, _selectedPairDebugUid, StringComparison.Ordinal);
+                            ImGui.TableNextRow();
+                            ImGui.TableNextColumn();
+                            DrawPairStateIndicator(entry);
 
-                        if (ImGui.IsItemHovered())
-                        {
-                            ImGui.SetTooltip($"UID: {entry.UserData.UID}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
-                        }
+                            ImGui.TableNextColumn();
+                            if (ImGui.Selectable($"{entry.UserData.AliasOrUID}##pairDebugSelect_{entry.UserData.UID}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+                            {
+                                _selectedPairDebugUid = entry.UserData.UID;
+                            }
 
-                        ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(entry.IsVisible ? "Visible" : entry.IsOnline ? "Online" : "Offline");
+                            if (ImGui.IsItemHovered())
+                            {
+                                ImGui.SetTooltip($"UID: {entry.UserData.UID}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
+                            }
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextUnformatted(entry.IsVisible ? "Visible" : entry.IsOnline ? "Online" : "Offline");
+                        }
                     }
-
-                    ImGui.EndTable();
                 }
             }
-            ImGui.EndChild();
 
             ImGui.SameLine();
 
-            if (ImGui.BeginChild("##pairDebugDetails", new Vector2(0, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
+            using var details = ImRaii.Child("##pairDebugDetails", new Vector2(0, 0), true, ImGuiWindowFlags.HorizontalScrollbar);
+            if (details)
             {
                 DrawPairDebugDetails(selectedPair, snapshot);
             }
-            ImGui.EndChild();
         }
-        ImGui.EndChild();
+    }
+
+    private void MarkDebugAnchor(string label)
+    {
+        if (string.Equals(_debugScrollTarget, label, StringComparison.Ordinal))
+        {
+            ImGui.SetScrollHereY(0f);
+            _debugScrollTarget = null;
+        }
     }
 
     private static bool PairMatchesFilter(Pair pair, string filter)
@@ -581,7 +859,60 @@ public sealed class DebugSettingsTab
         ImGui.Dummy(new Vector2(radius * 2f, radius * 2f));
     }
 
-    private void DrawPairDebugDetails(Pair pair, PairUiSnapshot snapshot)
+    private void DrawPairDebugFilterCard(int visibleCount, int onlineCount, int totalCount, int filteredCount, bool enabled, bool noPairsTracked, bool noMatches)
+    {
+        var accent = UIColors.Get("LightlessYellow");
+        var layout = BeginDebugCard("Pair Diagnostics");
+        SetDebugCardContentStart(layout.ContentStartX);
+
+        UiSharedService.ToggleSwitch("##enablePairDiagnostics", ref _pairDiagnosticsEnabled, accent);
+        UiSharedService.AttachToolTip("When disabled the UI stops querying pair handlers and no diagnostics are processed.");
+        ImGui.SameLine(0f, 10f * layout.Scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Enable Pair Diagnostics");
+
+        if (!enabled)
+        {
+            AddDebugCardSpacing(layout.ContentStartX);
+            UiSharedService.ColorTextWrapped("Diagnostics are disabled. Enable the toggle above to inspect.", accent);
+            EndDebugCard("Pair Diagnostics", accent, layout);
+            ImGuiHelpers.ScaledDummy(8f);
+            return;
+        }
+
+        AddDebugCardSpacing(layout.ContentStartX);
+        ImGui.SetNextItemWidth(layout.ContentWidth);
+        ImGui.InputTextWithHint("##pairDebugFilter", "Search by UID, alias, or player name...", ref _pairDebugFilter, 96);
+        UiSharedService.AttachToolTip("Filters the list by UID, aliases, or currently cached player name.");
+
+        AddDebugCardSpacing(layout.ContentStartX);
+        UiSharedService.ToggleSwitch("##pairDebugVisibleOnly", ref _pairDebugVisibleOnly, accent);
+        UiSharedService.AttachToolTip("When enabled only currently visible pairs remain in the list.");
+        ImGui.SameLine(0f, 10f * layout.Scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Visible pairs only");
+
+        AddDebugCardSpacing(layout.ContentStartX);
+        UiSharedService.ColorTextWrapped(
+            $"Visible: {visibleCount} / {totalCount}; Online: {onlineCount}; Matches: {filteredCount}",
+            UIColors.Get("LightlessGrey"));
+
+        if (noPairsTracked)
+        {
+            AddDebugCardSpacing(layout.ContentStartX);
+            UiSharedService.ColorTextWrapped("No pairs are currently tracked.", accent);
+        }
+        else if (noMatches)
+        {
+            AddDebugCardSpacing(layout.ContentStartX);
+            UiSharedService.ColorTextWrapped("No pairs match the current filters.", accent);
+        }
+
+        EndDebugCard("Pair Diagnostics", accent, layout);
+        ImGuiHelpers.ScaledDummy(8f);
+    }
+
+    private void DrawPairDebugDetails(Pair pair, PairCollectionView snapshot)
     {
         var debugInfo = pair.GetDebugInfo();
         var statusColor = pair.IsVisible
@@ -593,12 +924,31 @@ public sealed class DebugSettingsTab
         ImGui.SameLine();
         ImGui.TextColored(statusColor, $"[{(pair.IsVisible ? "Visible" : pair.IsOnline ? "Online" : "Offline")}]");
 
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Pair Diagnostics##pairDebugCopy"))
+        if (_pairClipboardBusy)
         {
-            ImGui.SetClipboardText(BuildPairDiagnosticsClipboard(pair, snapshot));
+            ImGui.BeginDisabled();
+            _ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copying...##pairDebugCopy");
+            ImGui.EndDisabled();
+        }
+        else if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Pair Diagnostics##pairDebugCopy"))
+        {
+            _pairClipboardBusy = true;
+            var capturedDebugInfo = debugInfo;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    var penumbraDump = await BuildPenumbraCollectionDumpAsync(pair, capturedDebugInfo).ConfigureAwait(false);
+                    ImGui.SetClipboardText(BuildPairDiagnosticsClipboard(pair, snapshot, penumbraDump));
+                }
+                finally
+                {
+                    _pairClipboardBusy = false;
+                }
+            });
         }
 
-        UiSharedService.AttachToolTip("Copies the current pair diagnostics to the clipboard.");
+        UiSharedService.AttachToolTip("Copies the current pair diagnostics (including Penumbra collection dump) to the clipboard.");
 
         ImGui.SameLine();
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Last Data JSON##pairDebugCopyLastData"))
@@ -610,6 +960,40 @@ public sealed class DebugSettingsTab
         }
 
         UiSharedService.AttachToolTip("Copies the last received character data JSON to the clipboard.");
+
+        ImGui.SameLine();
+        if (!pair.IsVisible)
+        {
+            ImGui.BeginDisabled();
+            _ctx.UiShared.IconTextButton(FontAwesomeIcon.Search, "Copy Penumbra Collection##pairDumpCollection");
+            ImGui.EndDisabled();
+            UiSharedService.AttachToolTip("Pair is not currently visible.");
+        }
+        else if (_pairClipboardBusy)
+        {
+            ImGui.BeginDisabled();
+            _ctx.UiShared.IconTextButton(FontAwesomeIcon.Search, "Copying...##pairDumpCollection");
+            ImGui.EndDisabled();
+        }
+        else if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Search, "Copy Penumbra Collection##pairDumpCollection"))
+        {
+            _pairClipboardBusy = true;
+            var capturedDebugInfo = debugInfo;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    var dump = await BuildPenumbraCollectionDumpAsync(pair, capturedDebugInfo).ConfigureAwait(false);
+                    ImGui.SetClipboardText(dump);
+                }
+                finally
+                {
+                    _pairClipboardBusy = false;
+                }
+            });
+        }
+
+        UiSharedService.AttachToolTip("Queries Penumbra for the effective collection and resolved resource paths, then copies to clipboard.");
 
         if (ImGui.BeginTable("##pairDebugProperties", 2, ImGuiTableFlags.SizingStretchProp))
         {
@@ -628,6 +1012,8 @@ public sealed class DebugSettingsTab
             DrawPairPropertyRow("Handler Initialized", FormatBool(debugInfo.HandlerInitialized));
             DrawPairPropertyRow("Handler Visible", FormatBool(debugInfo.HandlerVisible));
             DrawPairPropertyRow("Handler Scheduled For Deletion", FormatBool(debugInfo.HandlerScheduledForDeletion));
+            DrawPairPropertyRow("Penumbra Collection", debugInfo.PenumbraCollectionId == Guid.Empty ? "(none)" : debugInfo.PenumbraCollectionId.ToString());
+            DrawPairPropertyRow("Object Index", debugInfo.LastKnownObjectIndex == ushort.MaxValue ? "(unknown)" : debugInfo.LastKnownObjectIndex.ToString(CultureInfo.InvariantCulture));
 
             DrawPairPropertyRow("Note", pair.GetNote() ?? "(none)");
             ImGui.EndTable();
@@ -725,8 +1111,12 @@ public sealed class DebugSettingsTab
             DrawPairPropertyRow("Missing Critical Mods", debugInfo.MissingCriticalMods.ToString(CultureInfo.InvariantCulture));
             DrawPairPropertyRow("Missing Non-Critical Mods", debugInfo.MissingNonCriticalMods.ToString(CultureInfo.InvariantCulture));
             DrawPairPropertyRow("Missing Forbidden Mods", debugInfo.MissingForbiddenMods.ToString(CultureInfo.InvariantCulture));
+            DrawPairPropertyRow("Missing Invalid Mods", debugInfo.MissingInvalidMods.ToString(CultureInfo.InvariantCulture));
             ImGui.EndTable();
         }
+
+        ImGui.Separator();
+        DrawPairApplyMetrics(debugInfo.ApplyMetrics);
 
         ImGui.Separator();
         ImGui.TextUnformatted("Syncshell Memberships");
@@ -738,7 +1128,7 @@ public sealed class DebugSettingsTab
                 var flagLabel = flags switch
                 {
                     GroupPairUserInfo.None => string.Empty,
-                    _ => $" ({string.Join(", ", GetGroupInfoFlags(flags))})"
+                    _ => $" ({string.Join(", ", SettingsHelper.GetGroupInfoFlags(flags))})"
                 };
                 ImGui.BulletText($"{group.Group.AliasOrGID} [{group.Group.GID}]{flagLabel}");
             }
@@ -762,194 +1152,67 @@ public sealed class DebugSettingsTab
         DrawPairEventLog(pair);
     }
 
-    private string BuildPairDiagnosticsClipboard(Pair pair, PairUiSnapshot snapshot)
+    private string BuildPairDiagnosticsClipboard(Pair pair, PairCollectionView snapshot, string? penumbraDump = null)
+        => SettingsHelper.BuildPairDiagnosticsText(pair, snapshot, _ctx.EventAggregator, penumbraDump);
+
+    private void DrawPairApplyMetrics(PairApplyMetricsInfo metrics)
     {
-        var debugInfo = pair.GetDebugInfo();
-        StringBuilder sb = new();
-        sb.AppendLine("Lightless Pair Diagnostics");
-        sb.AppendLine($"Generated: {DateTime.Now.ToString("G", CultureInfo.CurrentCulture)}");
-        sb.AppendLine();
-
-        sb.AppendLine("Pair");
-        sb.AppendLine($"Alias/UID: {pair.UserData.AliasOrUID}");
-        sb.AppendLine($"UID: {pair.UserData.UID}");
-        sb.AppendLine($"Alias: {(string.IsNullOrEmpty(pair.UserData.Alias) ? "(none)" : pair.UserData.Alias)}");
-        sb.AppendLine($"Player Name: {pair.PlayerName ?? "(not cached)"}");
-        sb.AppendLine($"Handler Ident: {(string.IsNullOrEmpty(pair.Ident) ? "(not bound)" : pair.Ident)}");
-        sb.AppendLine($"Character Id: {FormatCharacterId(pair.PlayerCharacterId)}");
-        sb.AppendLine($"Direct Pair: {FormatBool(pair.IsDirectlyPaired)}");
-        sb.AppendLine($"Individual Status: {pair.IndividualPairStatus}");
-        sb.AppendLine($"Any Connection: {FormatBool(pair.HasAnyConnection())}");
-        sb.AppendLine($"Paused: {FormatBool(pair.IsPaused)}");
-        sb.AppendLine($"Visible: {FormatBool(pair.IsVisible)}");
-        sb.AppendLine($"Online: {FormatBool(pair.IsOnline)}");
-        sb.AppendLine($"Has Handler: {FormatBool(debugInfo.HasHandler)}");
-        sb.AppendLine($"Handler Initialized: {FormatBool(debugInfo.HandlerInitialized)}");
-        sb.AppendLine($"Handler Visible: {FormatBool(debugInfo.HandlerVisible)}");
-        sb.AppendLine($"Handler Scheduled For Deletion: {FormatBool(debugInfo.HandlerScheduledForDeletion)}");
-        sb.AppendLine($"Note: {pair.GetNote() ?? "(none)"}");
-
-        sb.AppendLine();
-        sb.AppendLine("Applied Data");
-        sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
-        sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");
-        sb.AppendLine($"Effective VRAM: {FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes)}");
-        sb.AppendLine($"Last Triangles: {(pair.LastAppliedDataTris < 0 ? "n/a" : pair.LastAppliedDataTris.ToString(CultureInfo.InvariantCulture))}");
-        sb.AppendLine($"Effective Triangles: {(pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture))}");
-
-        sb.AppendLine();
-        sb.AppendLine("Last Received Character Data");
-        var lastData = pair.LastReceivedCharacterData;
-        if (lastData is null)
+        ImGui.TextUnformatted("Apply Lane Metrics");
+        if (metrics.Lanes.Count == 0)
         {
-            sb.AppendLine("None");
-        }
-        else
-        {
-            var fileReplacementCount = lastData.FileReplacements.Values.Sum(list => list?.Count ?? 0);
-            var totalGamePaths = lastData.FileReplacements.Values.Sum(list => list?.Sum(replacement => replacement.GamePaths.Length) ?? 0);
-            sb.AppendLine($"File replacements: {fileReplacementCount} entries across {totalGamePaths} game paths.");
-            sb.AppendLine($"Customize+: {lastData.CustomizePlusData.Count}, Glamourer entries: {lastData.GlamourerData.Count}");
-            sb.AppendLine($"Manipulation length: {lastData.ManipulationData.Length}, Heels set: {FormatBool(!string.IsNullOrEmpty(lastData.HeelsData))}");
+            ImGui.TextDisabled("No apply metrics available.");
+            return;
         }
 
-        sb.AppendLine();
-        sb.AppendLine("Application Timeline");
-        sb.AppendLine($"Last Data Received: {FormatTimestamp(debugInfo.LastDataReceivedAt)}");
-        sb.AppendLine($"Last Apply Attempt: {FormatTimestamp(debugInfo.LastApplyAttemptAt)}");
-        sb.AppendLine($"Last Successful Apply: {FormatTimestamp(debugInfo.LastSuccessfulApplyAt)}");
-        sb.AppendLine($"Last Download Cancel: {FormatTimestamp(debugInfo.LastDownloadCancelAt)}");
-        if (!string.IsNullOrEmpty(debugInfo.LastDownloadCancelReason))
+        foreach (var lane in metrics.Lanes)
         {
-            sb.AppendLine($"Cancel Reason: {debugInfo.LastDownloadCancelReason}");
-        }
-
-        sb.AppendLine();
-        sb.AppendLine("Visibility Debug");
-        var visibility = debugInfo.Visibility;
-        sb.AppendLine($"Hooks Active: {FormatBool(visibility.HooksActive)}");
-        sb.AppendLine($"Handler Address: {FormatAddress(visibility.HandlerAddress)}");
-        sb.AppendLine($"Current Tracked Address: {FormatAddress(visibility.CurrentTrackedAddress)}");
-        sb.AppendLine($"Last Known Address: {FormatAddress(visibility.LastKnownAddress)}");
-        sb.AppendLine($"Last Known Name: {(string.IsNullOrEmpty(visibility.LastKnownName) ? "(none)" : visibility.LastKnownName)}");
-        sb.AppendLine($"Actor Tracked: {FormatBool(visibility.IsTracked)}");
-        sb.AppendLine($"Tracked Address (by Hash): {FormatAddress(visibility.TrackedAddressByHash)}");
-        sb.AppendLine($"Resolved Hash: {(string.IsNullOrEmpty(visibility.ResolvedHash) ? "(none)" : visibility.ResolvedHash)}");
-        sb.AppendLine($"Last Visibility Loss: {FormatTimestamp(visibility.LastVisibilityLossAt)}");
-        if (!string.IsNullOrEmpty(visibility.LastVisibilityLossReason))
-        {
-            sb.AppendLine($"Visibility Loss Reason: {visibility.LastVisibilityLossReason}");
-        }
-
-        if (!string.IsNullOrEmpty(debugInfo.LastFailureReason))
-        {
-            sb.AppendLine();
-            sb.AppendLine($"Last failure: {debugInfo.LastFailureReason}");
-            if (debugInfo.BlockingConditions.Count > 0)
+            if (!ImGui.TreeNode($"{lane.Lane} Lane##pairDebugMetrics{lane.Lane}"))
             {
-                sb.AppendLine("Blocking conditions:");
-                foreach (var condition in debugInfo.BlockingConditions)
+                continue;
+            }
+
+            if (ImGui.BeginTable($"##pairDebugMetrics{lane.Lane}Table", 2, ImGuiTableFlags.SizingStretchProp))
+            {
+                DrawPairPropertyRow("Dispatch Count", lane.DispatchCount.ToString(CultureInfo.InvariantCulture));
+                DrawPairPropertyRow("Drop Count", lane.DropCount.ToString(CultureInfo.InvariantCulture));
+                DrawPairPropertyRow("Cancel Count", lane.CancelCount.ToString(CultureInfo.InvariantCulture));
+                if (!string.IsNullOrEmpty(lane.LastDropReason))
                 {
-                    sb.AppendLine($"- {condition}");
+                    DrawPairPropertyRow("Last Drop Reason", lane.LastDropReason);
+                }
+
+                if (!string.IsNullOrEmpty(lane.LastCancelReason))
+                {
+                    DrawPairPropertyRow("Last Cancel Reason", lane.LastCancelReason);
+                }
+
+                ImGui.EndTable();
+            }
+
+            if (lane.StageDurations.Count > 0)
+            {
+                ImGui.TextUnformatted("Stage Totals");
+                foreach (var stage in lane.StageDurations)
+                {
+                    ImGui.BulletText($"{stage.Stage}: {stage.TotalDurationMs.ToString(CultureInfo.InvariantCulture)} ms");
                 }
             }
-        }
-
-        sb.AppendLine();
-        sb.AppendLine("Application & Download State");
-        sb.AppendLine($"Applying Data: {FormatBool(debugInfo.IsApplying)}");
-        sb.AppendLine($"Downloading: {FormatBool(debugInfo.IsDownloading)}");
-        sb.AppendLine($"Pending Downloads: {debugInfo.PendingDownloadCount.ToString(CultureInfo.InvariantCulture)}");
-        sb.AppendLine($"Forbidden Downloads: {debugInfo.ForbiddenDownloadCount.ToString(CultureInfo.InvariantCulture)}");
-        sb.AppendLine($"Missing Critical Mods: {debugInfo.MissingCriticalMods.ToString(CultureInfo.InvariantCulture)}");
-        sb.AppendLine($"Missing Non-Critical Mods: {debugInfo.MissingNonCriticalMods.ToString(CultureInfo.InvariantCulture)}");
-        sb.AppendLine($"Missing Forbidden Mods: {debugInfo.MissingForbiddenMods.ToString(CultureInfo.InvariantCulture)}");
-
-        sb.AppendLine();
-        sb.AppendLine("Syncshell Memberships");
-        if (snapshot.PairsWithGroups.TryGetValue(pair, out var groups) && groups.Count > 0)
-        {
-            foreach (var group in groups.OrderBy(g => g.Group.AliasOrGID, StringComparer.OrdinalIgnoreCase))
+            else
             {
-                var flags = group.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var info) ? info : GroupPairUserInfo.None;
-                var flagLabel = flags switch
-                {
-                    GroupPairUserInfo.None => string.Empty,
-                    _ => $" ({string.Join(", ", GetGroupInfoFlags(flags))})"
-                };
-                sb.AppendLine($"{group.Group.AliasOrGID} [{group.Group.GID}]{flagLabel}");
+                ImGui.TextDisabled("No stage timings recorded.");
             }
-        }
-        else
-        {
-            sb.AppendLine("Not a member of any syncshells.");
-        }
 
-        sb.AppendLine();
-        sb.AppendLine("Pair DTO Snapshot");
-        if (pair.UserPair is null)
-        {
-            sb.AppendLine("(unavailable)");
-        }
-        else
-        {
-            sb.AppendLine(JsonSerializer.Serialize(pair.UserPair, DebugJsonOptions));
-        }
-
-        var relevantEvents = GetRelevantPairEvents(pair, 40);
-        sb.AppendLine();
-        sb.AppendLine("Recent Events");
-        if (relevantEvents.Count == 0)
-        {
-            sb.AppendLine("No recent events were logged for this pair.");
-        }
-        else
-        {
-            foreach (var ev in relevantEvents)
-            {
-                var timestamp = ev.EventTime.ToString("T", CultureInfo.CurrentCulture);
-                sb.AppendLine($"{timestamp} [{ev.EventSource}] {ev.EventSeverity}: {ev.Message}");
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    private static IEnumerable<string> GetGroupInfoFlags(GroupPairUserInfo info)
-    {
-        if (info.HasFlag(GroupPairUserInfo.IsModerator))
-        {
-            yield return "Moderator";
-        }
-
-        if (info.HasFlag(GroupPairUserInfo.IsPinned))
-        {
-            yield return "Pinned";
+            ImGui.TreePop();
         }
     }
 
-    private List<Event> GetRelevantPairEvents(Pair pair, int maxEvents)
-    {
-        var events = _ctx.EventAggregator.EventList.Value;
-        var alias = pair.UserData.Alias;
-        var aliasOrUid = pair.UserData.AliasOrUID;
-        var rawUid = pair.UserData.UID;
-        var playerName = pair.PlayerName;
-
-        return events.Where(e =>
-                EventMatchesIdentifier(e, rawUid)
-                || EventMatchesIdentifier(e, aliasOrUid)
-                || EventMatchesIdentifier(e, alias)
-                || (!string.IsNullOrEmpty(playerName) && string.Equals(e.Character, playerName, StringComparison.OrdinalIgnoreCase)))
-            .OrderByDescending(e => e.EventTime)
-            .Take(maxEvents)
-            .ToList();
-    }
+    private Task<string?> BuildPenumbraCollectionDumpAsync(Pair pair, PairDebugInfo debugInfo)
+        => SettingsHelper.BuildPenumbraCollectionDumpAsync(pair, debugInfo, _ctx.IpcManager, _ctx.Logger);
 
     private void DrawPairEventLog(Pair pair)
     {
         ImGui.TextUnformatted("Recent Events");
-        var relevantEvents = GetRelevantPairEvents(pair, 40);
+        var relevantEvents = SettingsHelper.GetRelevantPairEvents(_ctx.EventAggregator, pair, 40);
 
         if (relevantEvents.Count == 0)
         {
@@ -992,18 +1255,6 @@ public sealed class DebugSettingsTab
 
             ImGui.EndTable();
         }
-    }
-
-    private static bool EventMatchesIdentifier(Event evt, string? identifier)
-    {
-        if (string.IsNullOrWhiteSpace(identifier))
-        {
-            return false;
-        }
-
-        return (!string.IsNullOrEmpty(evt.UserId) && string.Equals(evt.UserId, identifier, StringComparison.OrdinalIgnoreCase))
-               || (!string.IsNullOrEmpty(evt.AliasOrUid) && string.Equals(evt.AliasOrUid, identifier, StringComparison.OrdinalIgnoreCase))
-               || (!string.IsNullOrEmpty(evt.UID) && string.Equals(evt.UID, identifier, StringComparison.OrdinalIgnoreCase));
     }
 
     private static void DrawJsonBlob(object? value)
@@ -1066,4 +1317,36 @@ public sealed class DebugSettingsTab
     private static string FormatAddress(nint address) => address == nint.Zero ? "0" : $"0x{address:X}";
 
     private static string FormatBool(bool value) => value ? "Yes" : "No";
+
+    private static DebugCardLayout BeginDebugCard(string title)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = DebugFilterCardStyle;
+        var min = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        var contentInsetX = style.ContentInsetX * scale;
+        var contentWidth = MathF.Max(1f, width - (contentInsetX * 2f));
+        var contentStartX = ImGui.GetCursorPosX() + contentInsetX;
+
+        ImGui.Dummy(new Vector2(0f, SettingsCard.CalcHeaderReserve(title, style)));
+        ImGui.SetCursorPosX(contentStartX);
+        return new DebugCardLayout(style, min, width, scale, contentStartX, contentWidth);
+    }
+
+    private void EndDebugCard(string title, Vector4 accent, in DebugCardLayout layout)
+    {
+        ImGui.Dummy(new Vector2(0f, layout.Style.BottomPadding * layout.Scale));
+        var cardMax = new Vector2(layout.Min.X + layout.Width, ImGui.GetItemRectMax().Y);
+        _ctx.RegisterSearchHighlight(title, accent, layout.Min, cardMax);
+        SettingsCardScope.DrawBackgroundCard(title, accent, layout.Min, cardMax, layout.Style);
+    }
+
+    private static void AddDebugCardSpacing(float contentStartX)
+    {
+        ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
+        ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void SetDebugCardContentStart(float contentStartX)
+        => ImGui.SetCursorPosX(contentStartX);
 }

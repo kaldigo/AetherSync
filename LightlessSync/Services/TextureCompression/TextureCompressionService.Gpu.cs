@@ -22,6 +22,12 @@ public sealed partial class TextureCompressionService
             or DXGIFormat.BC7UNorm
             or DXGIFormat.BC7UNormSRGB;
 
+    internal Task<GpuJobContext?> TryCreateGpuJobContextAsync(
+        ILogger logger,
+        CancellationToken token,
+        GpuJobFlags flags)
+        => GpuJobContextFactory.TryCreateAsync(_gpuProcessingService, logger, token, flags);
+
     internal bool TryCreateGpuJobContext(
         ILogger logger,
         CancellationToken token,
@@ -44,93 +50,10 @@ public sealed partial class TextureCompressionService
         LogLevel logLevel = LogLevel.Debug)
         => GpuFallbackPolicy.TryRunAsync(action, _gpuProcessingService, logger, token, fallbackMessage, logLevel);
 
-    private async Task<bool> TryRunGpuConversionAsync(
-        TextureCompressionRequest request,
-        TextureType targetType,
-        DXGIFormat targetFormat,
-        int total,
-        int completedBefore,
-        IProgress<TextureConversionProgress>? progress,
-        CancellationToken token,
-        bool includeMipMaps,
-        bool allowPenumbraMutation)
-    {
-        var primaryPath = request.PrimaryFilePath;
-        if (!string.Equals(Path.GetExtension(primaryPath), ".tex", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (!IsGpuCompressionFormatSupported(targetFormat))
-        {
-            return false;
-        }
-
-        var displayJob = new TextureConversionJob(
-            primaryPath,
-            primaryPath,
-            targetType,
-            IncludeMipMaps: includeMipMaps,
-            request.DuplicateFilePaths);
-
-        var stagingPath = CreateWorkingOutputPath(primaryPath, "gpu");
-        progress?.Report(new TextureConversionProgress(completedBefore, total, displayJob));
-
-        try
-        {
-            return await TryRunGpuFallbackAsync(
-                    async () =>
-                    {
-                        var telemetry = default(TextureTelemetryData);
-                        if (!TryCreateGpuJobContext(_logger, token, GpuJobFlags.TextureProcessing, out var gpuJob)
-                            || gpuJob is null)
-                        {
-                            throw new InvalidOperationException("GPU job context is unavailable.");
-                        }
-
-                        using (gpuJob)
-                        {
-                            await Task.Run(
-                                    () => telemetry = RunGpuTextureCompression(primaryPath, stagingPath, targetFormat, gpuJob, includeMipMaps, token),
-                                    token)
-                                .ConfigureAwait(false);
-                        }
-
-                        if (!IsValidConversionResult(stagingPath))
-                        {
-                            throw new InvalidOperationException($"GPU conversion produced no output for {stagingPath}.");
-                        }
-
-                        await TryReplaceFileAsync(stagingPath, displayJob.OutputFile, token).ConfigureAwait(false);
-                        CopyDuplicateTargets(displayJob.OutputFile, displayJob.DuplicateTargets, allowPenumbraMutation);
-                        UpdateFileCache(displayJob, allowPenumbraMutation);
-                        progress?.Report(new TextureConversionProgress(completedBefore + 1, total, displayJob));
-                        TextureProcessingTelemetry.Log(
-                            _logger,
-                            LogLevel.Debug,
-                            TextureGpuMessages.Backend,
-                            TextureGpuMessages.OperationCompress,
-                            telemetry,
-                            displayJob.OutputFile,
-                            TextureGpuMessages.NoteMergedStages);
-
-                        return true;
-                    },
-                    _logger,
-                    token,
-                    TextureGpuMessages.BuildTextureConversionFallback(displayJob.OutputFile),
-                    LogLevel.Warning)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            CleanupBackup(stagingPath);
-        }
-    }
-
     private async Task<bool> TryRunGpuCompressionForScratchAsync(
         ScratchImage source,
         string outputPath,
+        string displayPath,
         DXGIFormat targetFormat,
         bool includeMipMaps,
         CancellationToken token)
@@ -144,11 +67,11 @@ public sealed partial class TextureCompressionService
                 async () =>
                 {
                     var telemetry = default(TextureTelemetryData);
-                    if (!TryCreateGpuJobContext(_logger, token, GpuJobFlags.TextureProcessing, out var gpuJob)
-                        || gpuJob is null)
-                    {
-                        throw new InvalidOperationException("GPU job context is unavailable.");
-                    }
+                        var gpuJob = await TryCreateGpuJobContextAsync(_logger, token, GpuJobFlags.TextureProcessing).ConfigureAwait(false);
+                        if (gpuJob is null)
+                        {
+                            throw new InvalidOperationException("GPU job context is unavailable.");
+                        }
 
                     using (gpuJob)
                     {
@@ -169,13 +92,13 @@ public sealed partial class TextureCompressionService
                         TextureGpuMessages.Backend,
                         TextureGpuMessages.OperationCompressScratch,
                         telemetry,
-                        outputPath,
+                        displayPath,
                         TextureGpuMessages.NoteMergedStages);
                     return true;
                 },
                 _logger,
                 token,
-                TextureGpuMessages.BuildScratchConversionFallback(outputPath),
+                TextureGpuMessages.BuildScratchConversionFallback(displayPath),
                 LogLevel.Warning)
             .ConfigureAwait(false);
     }
@@ -208,10 +131,9 @@ public sealed partial class TextureCompressionService
         token.ThrowIfCancellationRequested();
 
         var telemetry = default(TextureTelemetryData);
-        var convertStart = TextureProcessingTelemetry.BeginStage();
-        using var rgba = source.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
-        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
-        var sourceMeta = rgba.Meta;
+        using var compressionInput = PrepareCompressionInput(source, ref telemetry);
+        var preparedSource = compressionInput.Input;
+        var sourceMeta = preparedSource.Meta;
         TextureProcessingTelemetry.SetDimensions(
             ref telemetry,
             sourceMeta.Width,
@@ -225,9 +147,9 @@ public sealed partial class TextureCompressionService
         try
         {
             var mipStart = TextureProcessingTelemetry.BeginStage();
-            mipChain = CreateCompressionMipChainForGpu(rgba, includeMipMaps, gpuJob.Device, gpuJob.Context, token, ref telemetry);
+            mipChain = CreateCompressionMipChainForGpu(preparedSource, includeMipMaps, gpuJob.Device, gpuJob.Context, token, ref telemetry);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.MipGeneration, mipStart);
-            var input = mipChain ?? rgba;
+            var input = mipChain ?? preparedSource;
             telemetry.MipLevels = input.Meta.MipLevels;
             var compressStart = TextureProcessingTelemetry.BeginStage();
             using var compressed = input.Compress(gpuJob.Device.NativePointer, targetFormat, CompressFlags.Parallel);

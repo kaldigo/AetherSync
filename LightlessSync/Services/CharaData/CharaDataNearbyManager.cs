@@ -28,7 +28,7 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
     private Task? _filterEntriesRunningTask;
     private (Guid VfxId, PoseEntryExtended Pose)? _hoveredVfx = null;
     private DateTime _lastExecutionTime = DateTime.UtcNow;
-    private SemaphoreSlim _sharedDataUpdateSemaphore = new(1, 1);
+    private readonly Lock _sharedDataUpdateLock = new();
     public CharaDataNearbyManager(ILogger<CharaDataNearbyManager> logger, LightlessMediator mediator,
         DalamudUtilService dalamudUtilService, VfxSpawnManager vfxSpawnManager,
         ServerConfigurationManager serverConfigurationManager,
@@ -51,8 +51,7 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
 
     public void UpdateSharedData(Dictionary<string, CharaDataMetaInfoExtendedDto?> newData)
     {
-        _sharedDataUpdateSemaphore.Wait();
-        try
+        lock (_sharedDataUpdateLock)
         {
             _metaInfoCache.Clear();
             foreach (var kvp in newData)
@@ -66,10 +65,6 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
 
                 list.Add(kvp.Value);
             }
-        }
-        finally
-        {
-            _sharedDataUpdateSemaphore.Release();
         }
     }
 

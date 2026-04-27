@@ -180,6 +180,11 @@ public class DrawFolderTag : DrawFolderBase
             return DrawOnlineFilter(currentRightSideX);
         }
 
+        if (string.Equals(_id, TagHandler.CustomOfflineTag, StringComparison.Ordinal))
+        {
+            return DrawOfflineFilter(currentRightSideX);
+        }
+
         if (!RenderPause)
         {
             return currentRightSideX;
@@ -203,6 +208,7 @@ public class DrawFolderTag : DrawFolderBase
                 PauseRemainingPairs(_allPairs);
             }
         }
+        DrawListIconButtonHighlight();
 
         UiSharedService.AttachToolTip(allArePaused
             ? $"Resume pairing with all pairs in {_id}"
@@ -249,6 +255,7 @@ public class DrawFolderTag : DrawFolderBase
             SuppressNextRowToggle();
             ImGui.OpenPopup($"visible-filter-{_id}");
         }
+        DrawListIconButtonHighlight();
         var isHovered = ImGui.IsItemHovered();
         if (isHovered)
         {
@@ -262,6 +269,11 @@ public class DrawFolderTag : DrawFolderBase
 
             foreach (VisiblePairSortMode mode in Enum.GetValues<VisiblePairSortMode>())
             {
+                if (!CanSelectVisibleSortMode(mode))
+                {
+                    continue;
+                }
+
                 var selected = _configService.Current.VisiblePairSortMode == mode;
                 if (ImGui.MenuItem(GetSortVisibleLabel(mode), string.Empty, selected))
                 {
@@ -294,6 +306,7 @@ public class DrawFolderTag : DrawFolderBase
             SuppressNextRowToggle();
             ImGui.OpenPopup($"online-filter-{_id}");
         }
+        DrawListIconButtonHighlight();
 
         var isHovered = ImGui.IsItemHovered();
         if (isHovered)
@@ -308,6 +321,11 @@ public class DrawFolderTag : DrawFolderBase
 
             foreach (OnlinePairSortMode mode in Enum.GetValues<OnlinePairSortMode>())
             {
+                if (!CanSelectOnlineSortMode(mode))
+                {
+                    continue;
+                }
+
                 var selected = _configService.Current.OnlinePairSortMode == mode;
                 if (ImGui.MenuItem(GetSortOnlineLabel(mode), string.Empty, selected))
                 {
@@ -328,21 +346,89 @@ public class DrawFolderTag : DrawFolderBase
         return buttonStart - spacingX;
     }
 
+    private float DrawOfflineFilter(float currentRightSideX)
+    {
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var buttonStart = currentRightSideX - buttonSize.X + 3f;
+
+        ImGui.SameLine(buttonStart);
+        if (_uiSharedService.IconButton(FontAwesomeIcon.Filter))
+        {
+            SuppressNextRowToggle();
+            ImGui.OpenPopup($"offline-filter-{_id}");
+        }
+
+        var isHovered = ImGui.IsItemHovered();
+        if (isHovered)
+        {
+            _uiSharedService.AttachLightlessTextTooltip($"offline-filter-pair-list-tooltip", isHovered, "Adjust how offline pairs are ordered.");
+        }
+
+        if (ImGui.BeginPopup($"offline-filter-{_id}"))
+        {
+            ImGui.TextUnformatted("Offline Pair Ordering");
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
+            foreach (OfflinePairSortMode mode in Enum.GetValues<OfflinePairSortMode>())
+            {
+                var selected = _configService.Current.OfflinePairSortMode == mode;
+                if (ImGui.MenuItem(GetSortOfflineLabel(mode), string.Empty, selected))
+                {
+                    if (!selected)
+                    {
+                        _configService.Current.OfflinePairSortMode = mode;
+                        _configService.Save();
+                        _mediator.Publish(new RefreshUiMessage());
+                    }
+
+                    ImGui.CloseCurrentPopup();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        return buttonStart - spacingX;
+    }
+
+    private bool CanSelectVisibleSortMode(VisiblePairSortMode mode)
+        => mode != VisiblePairSortMode.RecentSoundActivity
+            || _configService.Current.ShowRecentSoundActivityInPairList;
+
+    private bool CanSelectOnlineSortMode(OnlinePairSortMode mode)
+        => mode != OnlinePairSortMode.RecentSoundActivity
+            || _configService.Current.ShowRecentSoundActivityInPairList;
+
     private static string GetSortVisibleLabel(VisiblePairSortMode mode) => mode switch
     {
-        VisiblePairSortMode.Alphabetical => "Alphabetical",
+        VisiblePairSortMode.Alphabetical => "Alphabetical (ascending A-Z)",
+        VisiblePairSortMode.AlphhabeticalDecending => "Alphabetical (descending Z-A)",
         VisiblePairSortMode.VramUsage => "VRAM usage (descending)",
         VisiblePairSortMode.EffectiveVramUsage => "Effective VRAM usage (descending)",
         VisiblePairSortMode.TriangleCount => "Triangle count (descending)",
         VisiblePairSortMode.EffectiveTriangleCount => "Effective triangle count (descending)",
+        VisiblePairSortMode.RecentSoundActivity => "Recent sound activity",
         VisiblePairSortMode.PreferredDirectPairs => "Preferred permissions & Direct pairs",
         _ => "Default",
     };
 
     private static string GetSortOnlineLabel(OnlinePairSortMode mode) => mode switch
     {
-        OnlinePairSortMode.Alphabetical => "Alphabetical",
+        OnlinePairSortMode.Alphabetical => "Alphabetical (ascending A-Z)",
+        OnlinePairSortMode.AlphhabeticalDecending => "Alphabetical (descending Z-A)",
+        OnlinePairSortMode.RecentSoundActivity => "Recent sound activity",
         OnlinePairSortMode.PreferredDirectPairs => "Preferred permissions & Direct pairs",
+        OnlinePairSortMode.PreferredNotes => "Preferred notes",
+        _ => "Default",
+    };
+
+    private static string GetSortOfflineLabel(OfflinePairSortMode mode) => mode switch
+    {
+        OfflinePairSortMode.Alphabetical => "Alphabetical (ascending A-Z)",
+        OfflinePairSortMode.AlphabeticalDescending => "Alphabetical (descending Z-A)",
+        OfflinePairSortMode.PreferredDirectPairs => "Preferred permissions & Direct pairs",
+        OfflinePairSortMode.PerferredNotes => "Preferred notes",
         _ => "Default",
     };
 }

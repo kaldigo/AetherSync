@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using LightlessSync.Services.Profiles;
 
 namespace LightlessSync.Services;

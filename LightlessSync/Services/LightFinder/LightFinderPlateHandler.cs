@@ -315,7 +315,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             return;
         }
 
-        var visibleUserIdsSnapshot = VisibleUserIds;
+        var visibleUserHashesSnapshot = VisibleUserHashes;
         var safeCount = Math.Min(ui3DModule->NamePlateObjectInfoCount, vec.Length);
         var currentConfig = _configService.Current;
         var labelColor = UIColors.Get("Lightfinder");
@@ -351,8 +351,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
                 continue;
 
             var hidePaired = !currentConfig.LightfinderLabelShowPaired;
-            var goId = gameObject->GetGameObjectId();
-            if (hidePaired && visibleUserIdsSnapshot.Contains(goId))
+            if (hidePaired && visibleUserHashesSnapshot.Contains(cid))
                 continue;
 
             var nameplateObject = _mpNameplateAddon->NamePlateObjectArray[nameplateIndex];
@@ -1248,12 +1247,13 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     }
 
     /// <summary>
-    /// Visible paired user IDs snapshot.
+    /// visible paired user hashes snapshot
     /// </summary>
-    private HashSet<ulong> VisibleUserIds
-        => [.. _pairUiService.GetSnapshot().PairsByUid.Values
-            .Where(u => u.IsVisible && u.PlayerCharacterId != uint.MaxValue)
-            .Select(u => (ulong)u.PlayerCharacterId)];
+    private HashSet<string> VisibleUserHashes
+        => _pairUiService.GetSnapshot().PairsByUid.Values
+            .Where(u => u.IsVisible && !string.IsNullOrEmpty(u.Ident))
+            .Select(u => u.Ident)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public int DebugLabelCountLastFrame { get; set; }
     public int DebugUiRectCountLastFrame { get; set; }

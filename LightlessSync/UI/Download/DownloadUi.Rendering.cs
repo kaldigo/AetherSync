@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Handlers;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 
@@ -88,22 +89,28 @@ internal partial class DownloadUi
 
         foreach (var transfer in snapshot.Entries)
         {
+            if (transfer.Handler is null)
+            {
+                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
+                continue;
+            }
+
             var gameObject = transfer.Handler.GetGameObject();
             if (gameObject == null)
             {
-                _downloadUiState.RemoveTransferTracking(transfer.Handler);
+                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
                 continue;
             }
 
             var rawPos = _dalamudUtilService.WorldToScreen(gameObject);
             if (rawPos == Vector2.Zero)
             {
-                _downloadUiState.ClearSmoothedPosition(transfer.Handler);
+                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
                 continue;
             }
 
             Vector2 screenPos;
-            if (_downloadUiState.TryGetSmoothedPosition(transfer.Handler, out var lastPos) && (rawPos - lastPos).Length() < 4f)
+            if (_downloadUiState.TryGetSmoothedPosition(transfer.DownloadKey, out var lastPos) && (rawPos - lastPos).Length() < 4f)
             {
                 screenPos = lastPos;
             }
@@ -112,7 +119,7 @@ internal partial class DownloadUi
                 screenPos = rawPos;
             }
 
-            _downloadUiState.SetSmoothedPosition(transfer.Handler, screenPos);
+            _downloadUiState.SetSmoothedPosition(transfer.DownloadKey, screenPos);
 
             var maxDlText = $"{UiSharedService.ByteToString(transfer.TotalBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.TotalBytes)}";
             var textSize = frame.TransferBarsShowText
@@ -410,12 +417,20 @@ internal partial class DownloadUi
         var textColor = UiSharedService.Color(UIColors.Get("LightlessOrange"));
         var outlineColor = UiSharedService.Color(0, 0, 0, 100);
 
-        foreach (var handler in _downloadUiState.EnumerateUploadingPlayers())
+        foreach (var upload in _downloadUiState.EnumerateUploadingPlayers())
         {
+            var handler = ResolveCurrentHandler(upload.OwnerKey, upload.Handler);
+            if (handler is null)
+            {
+                _downloadUiState.RemoveUploadingPlayer(upload.UploadKey);
+                continue;
+            }
+
             var gameObject = handler.GetGameObject();
             if (gameObject == null)
             {
-                _downloadUiState.RemoveUploadingPlayer(handler);
+                if (string.IsNullOrWhiteSpace(upload.OwnerKey))
+                    _downloadUiState.RemoveUploadingPlayer(upload.UploadKey);
                 continue;
             }
 
@@ -441,5 +456,15 @@ internal partial class DownloadUi
                 _logger.LogDebug("Error drawing upload progress");
             }
         }
+    }
+
+    private GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return _pairManager.GetActiveGameObjectHandler(ownerKey) ?? fallback;
+        }
+
+        return fallback;
     }
 }

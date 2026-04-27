@@ -5,6 +5,8 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.UI.FreyjaUI;
+using LightlessSync.UI.Settings;
 using LightlessSync.UI.Services;
 using LightlessSync.Utils;
 using System.Numerics;
@@ -23,6 +25,8 @@ public sealed class OptimizationSettingsPanel
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly PairUiService _pairUiService;
 
+    private SettingsContext? _settingsContext;
+
     private const ImGuiTableFlags SettingsTableFlags = ImGuiTableFlags.SizingStretchProp
         | ImGuiTableFlags.NoBordersInBody
         | ImGuiTableFlags.PadOuterX;
@@ -35,6 +39,62 @@ public sealed class OptimizationSettingsPanel
         _uiSharedService = uiSharedService;
         _performanceConfigService = performanceConfigService;
         _pairUiService = pairUiService;
+    }
+
+    internal static string GetSearchSectionKeywords(OptimizationPanelSection section)
+        => section switch
+        {
+            OptimizationPanelSection.Texture => "texture optimization downscale compress gpu vram format mip",
+            OptimizationPanelSection.Model => "model optimization decimation triangles tris mesh gpu",
+            _ => string.Empty,
+        };
+
+    internal static SettingsSearchTarget[] GetSearchTargets(OptimizationPanelSection section)
+        => section switch
+        {
+            OptimizationPanelSection.Texture =>
+            [
+                SettingsSearchTarget.Create("Core Controls", "texture trim mip downscale dimension"),
+                SettingsSearchTarget.Create("Trim mip levels", "texture mip trim non index high resolution"),
+                SettingsSearchTarget.Create("Downscale index textures", "index texture downscale oversized dimension"),
+                SettingsSearchTarget.Create("Max texture dimension", "maximum dimension limit size texture downscale"),
+                SettingsSearchTarget.Create("Behavior & Exceptions", "texture behavior exceptions preferred direct pairs keep original"),
+                SettingsSearchTarget.Create("Only downscale uncompressed", "uncompressed block compressed downscale texture"),
+                SettingsSearchTarget.Create("Texture compression", "compression bc format uncompressed gpu mipmap"),
+                SettingsSearchTarget.Create("Compress uncompressed textures", "auto compress uncompressed textures bc formats map type"),
+                SettingsSearchTarget.Create("Use GPU texture processing", "gpu compression downscaling processing texture"),
+                SettingsSearchTarget.Create("Skip mipmaps for auto-compress", "skip mipmaps mipmap generation auto compress shimmering"),
+                SettingsSearchTarget.Create("Keep original texture files", "keep original textures downscale copy"),
+                SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip texture downscale"),
+                SettingsSearchTarget.Create("Usage Summary", "vram original effective saved downscale usage counters"),
+            ],
+            OptimizationPanelSection.Model =>
+            [
+                SettingsSearchTarget.Create("Core Controls", "model decimation threshold target ratio"),
+                SettingsSearchTarget.Create("Model decimation", "enable model decimation triangle threshold ratio"),
+                SettingsSearchTarget.Create("Enable model decimation", "generate decimated model copy download"),
+                SettingsSearchTarget.Create("Decimate above (triangles)", "triangle threshold model decimation"),
+                SettingsSearchTarget.Create("Target triangle ratio", "ratio original triangle count percent"),
+                SettingsSearchTarget.Create("Behavior & Exceptions", "model behavior exceptions gpu keep original preferred direct pairs"),
+                SettingsSearchTarget.Create("Model behavior", "body intersection gpu processing original model files preferred pairs"),
+                SettingsSearchTarget.Create("Avoid body intersection", "body materials collision guard clothing clipping"),
+                SettingsSearchTarget.Create("Use GPU model processing", "gpu model processing decimation"),
+                SettingsSearchTarget.Create("Keep original model files", "keep original model decimated copy"),
+                SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip model decimation"),
+                SettingsSearchTarget.Create("Decimation Targets", "body face head tails ears clothing accessories hair target"),
+                SettingsSearchTarget.Create("Body", "body meshes torso limbs decimation target"),
+                SettingsSearchTarget.Create("Face/head", "face head meshes decimation target"),
+                SettingsSearchTarget.Create("Tails/Ears", "tail ear appendages decimation target"),
+                SettingsSearchTarget.Create("Clothing", "outfits shoes gloves hats decimation target"),
+                SettingsSearchTarget.Create("Accessories", "jewelry small add-ons decimation target"),
+                SettingsSearchTarget.Create("Usage Summary", "triangles original effective saved decimation usage counters"),
+            ],
+            _ => [],
+        };
+
+    public void SetSettingsContext(SettingsContext settingsContext)
+    {
+        _settingsContext = settingsContext;
     }
 
     public void DrawSettingsTrees(
@@ -61,7 +121,7 @@ public sealed class OptimizationSettingsPanel
         }
     }
 
-    public void DrawPopup(OptimizationPanelSection section)
+    public void DrawSettingsSection(OptimizationPanelSection section)
     {
         switch (section)
         {
@@ -73,6 +133,9 @@ public sealed class OptimizationSettingsPanel
                 break;
         }
     }
+
+    public void DrawPopup(OptimizationPanelSection section)
+        => DrawSettingsSection(section);
 
     private void DrawTextureSection(bool showTitle)
     {
@@ -150,7 +213,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{trimMipsDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableNonIndexTextureMipTrim ? "On" : "Off")}).");
-                }, trimMipsDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
+                }, trimMipsDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"), searchAccent: UIColors.Get("LightlessYellow"));
 
                 DrawControlRow("Downscale index textures", () =>
                 {
@@ -167,7 +230,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{downscaleIndexDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableIndexTextureDownscale ? "On" : "Off")}).");
-                }, downscaleIndexDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"));
+                }, downscaleIndexDesc, UIColors.Get("LightlessYellow"), UIColors.Get("LightlessYellow"), searchAccent: UIColors.Get("LightlessYellow"));
 
                 DrawControlRow("Max texture dimension", () =>
                 {
@@ -181,7 +244,7 @@ public sealed class OptimizationSettingsPanel
                     }
 
                     ImGui.SetNextItemWidth(-1f);
-                    if (ImGui.Combo("##texture-max-dimension", ref selectedIndex, optionLabels, optionLabels.Length))
+                    if (UiSharedService.Combo("##texture-max-dimension", ref selectedIndex, optionLabels, optionLabels.Length))
                     {
                         textureConfig.TextureDownscaleMaxDimension = dimensionOptions[selectedIndex];
                         _performanceConfigService.Save();
@@ -192,7 +255,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{maxDimensionDesc}\nRight-click to reset to default ({TextureOptimizationDefaults.TextureDownscaleMaxDimension:N0}).");
-                }, maxDimensionDesc);
+                }, maxDimensionDesc, searchAccent: UIColors.Get("LightlessYellow"));
             }
         }
 
@@ -220,7 +283,7 @@ public sealed class OptimizationSettingsPanel
                 DrawControlRow("Only downscale uncompressed", () =>
                 {
                     var onlyUncompressed = textureConfig.OnlyDownscaleUncompressedTextures;
-                    if (ImGui.Checkbox("##texture-only-uncompressed", ref onlyUncompressed))
+                    if (UiSharedService.ToggleSwitch("##texture-only-uncompressed", ref onlyUncompressed))
                     {
                         textureConfig.OnlyDownscaleUncompressedTextures = onlyUncompressed;
                         _performanceConfigService.Save();
@@ -231,7 +294,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{onlyUncompressedDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.OnlyDownscaleUncompressedTextures ? "On" : "Off")}).");
-                }, onlyUncompressedDesc);
+                }, onlyUncompressedDesc, searchAccent: UIColors.Get("LightlessYellow"));
             }
         }
 
@@ -250,7 +313,7 @@ public sealed class OptimizationSettingsPanel
                 DrawControlRow("Keep original texture files", () =>
                 {
                     var keepOriginalTextures = textureConfig.KeepOriginalTextureFiles;
-                    if (ImGui.Checkbox("##texture-keep-original", ref keepOriginalTextures))
+                    if (UiSharedService.ToggleSwitch("##texture-keep-original", ref keepOriginalTextures))
                     {
                         textureConfig.KeepOriginalTextureFiles = keepOriginalTextures;
                         _performanceConfigService.Save();
@@ -261,12 +324,12 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{keepOriginalDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.KeepOriginalTextureFiles ? "On" : "Off")}).");
-                }, keepOriginalDesc);
+                }, keepOriginalDesc, searchAccent: UIColors.Get("LightlessYellow"));
 
                 DrawControlRow("Skip preferred/direct pairs", () =>
                 {
                     var skipPreferredDownscale = textureConfig.SkipTextureDownscaleForPreferredPairs;
-                    if (ImGui.Checkbox("##texture-skip-preferred", ref skipPreferredDownscale))
+                    if (UiSharedService.ToggleSwitch("##texture-skip-preferred", ref skipPreferredDownscale))
                     {
                         textureConfig.SkipTextureDownscaleForPreferredPairs = skipPreferredDownscale;
                         _performanceConfigService.Save();
@@ -277,7 +340,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{skipPreferredDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.SkipPreferredPairs ? "On" : "Off")}).");
-                }, skipPreferredDesc);
+                }, skipPreferredDesc, searchAccent: UIColors.Get("LightlessYellow"));
             }
         }
 
@@ -385,7 +448,7 @@ public sealed class OptimizationSettingsPanel
             DrawControlRow("Body", () =>
             {
                 var allowBody = config.ModelDecimationAllowBody;
-                if (ImGui.Checkbox("##model-target-body", ref allowBody))
+                if (UiSharedService.ToggleSwitch("##model-target-body", ref allowBody))
                 {
                     config.ModelDecimationAllowBody = allowBody;
                     _performanceConfigService.Save();
@@ -396,13 +459,13 @@ public sealed class OptimizationSettingsPanel
                     _performanceConfigService.Save();
                 }
                 UiSharedService.AttachToolTip($"{bodyDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AllowBody ? "On" : "Off")}).");
-            }, bodyDesc);
+            }, bodyDesc, searchAccent: UIColors.Get("LightlessOrange"));
 
             const string faceDesc = "Face and head meshes.";
             DrawControlRow("Face/head", () =>
             {
                 var allowFaceHead = config.ModelDecimationAllowFaceHead;
-                if (ImGui.Checkbox("##model-target-facehead", ref allowFaceHead))
+                if (UiSharedService.ToggleSwitch("##model-target-facehead", ref allowFaceHead))
                 {
                     config.ModelDecimationAllowFaceHead = allowFaceHead;
                     _performanceConfigService.Save();
@@ -413,13 +476,13 @@ public sealed class OptimizationSettingsPanel
                     _performanceConfigService.Save();
                 }
                 UiSharedService.AttachToolTip($"{faceDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AllowFaceHead ? "On" : "Off")}).");
-            }, faceDesc);
+            }, faceDesc, searchAccent: UIColors.Get("LightlessOrange"));
 
             const string tailDesc = "Tail, ear, and similar appendages.";
             DrawControlRow("Tails/Ears", () =>
             {
                 var allowTail = config.ModelDecimationAllowTail;
-                if (ImGui.Checkbox("##model-target-tail", ref allowTail))
+                if (UiSharedService.ToggleSwitch("##model-target-tail", ref allowTail))
                 {
                     config.ModelDecimationAllowTail = allowTail;
                     _performanceConfigService.Save();
@@ -430,13 +493,13 @@ public sealed class OptimizationSettingsPanel
                     _performanceConfigService.Save();
                 }
                 UiSharedService.AttachToolTip($"{tailDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AllowTail ? "On" : "Off")}).");
-            }, tailDesc);
+            }, tailDesc, searchAccent: UIColors.Get("LightlessOrange"));
 
             const string clothingDesc = "Outfits, shoes, gloves, hats.";
             DrawControlRow("Clothing", () =>
             {
                 var allowClothing = config.ModelDecimationAllowClothing;
-                if (ImGui.Checkbox("##model-target-clothing", ref allowClothing))
+                if (UiSharedService.ToggleSwitch("##model-target-clothing", ref allowClothing))
                 {
                     config.ModelDecimationAllowClothing = allowClothing;
                     _performanceConfigService.Save();
@@ -447,13 +510,13 @@ public sealed class OptimizationSettingsPanel
                     _performanceConfigService.Save();
                 }
                 UiSharedService.AttachToolTip($"{clothingDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AllowClothing ? "On" : "Off")}).");
-            }, clothingDesc);
+            }, clothingDesc, searchAccent: UIColors.Get("LightlessOrange"));
 
             const string accessoryDesc = "Jewelry and small add-ons.";
             DrawControlRow("Accessories", () =>
             {
                 var allowAccessories = config.ModelDecimationAllowAccessories;
-                if (ImGui.Checkbox("##model-target-accessories", ref allowAccessories))
+                if (UiSharedService.ToggleSwitch("##model-target-accessories", ref allowAccessories))
                 {
                     config.ModelDecimationAllowAccessories = allowAccessories;
                     _performanceConfigService.Save();
@@ -464,7 +527,7 @@ public sealed class OptimizationSettingsPanel
                     _performanceConfigService.Save();
                 }
                 UiSharedService.AttachToolTip($"{accessoryDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AllowAccessories ? "On" : "Off")}).");
-            }, accessoryDesc);
+            }, accessoryDesc, searchAccent: UIColors.Get("LightlessOrange"));
         }
     }
 
@@ -494,13 +557,13 @@ public sealed class OptimizationSettingsPanel
 
     private void DrawGroupHeader(string title, Vector4 color, string? helpText = null)
     {
-        using var font = _uiSharedService.MediumFont.Push();
-        ImGui.TextColored(color, title);
+        SubcategoryChip.Draw(title, color);
+        _settingsContext?.RegisterSearchHighlightOnLastItem(title, color, spanFullWidth: true);
         if (!string.IsNullOrWhiteSpace(helpText))
         {
             _uiSharedService.DrawHelpText(helpText);
         }
-        UiSharedService.ColoredSeparator(color, 1.2f);
+        ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
     }
 
     private void DrawCallout(string id, Vector4 color, Action content)
@@ -520,7 +583,7 @@ public sealed class OptimizationSettingsPanel
         {
             _uiSharedService.MediumText(title, accent);
             content();
-        });
+        }, title, accent);
     }
 
     private void DrawTextureCompressionCard(PlayerPerformanceConfig textureConfig)
@@ -560,33 +623,29 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{autoCompressDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableUncompressedTextureCompression ? "On" : "Off")}).");
-                }, autoCompressDesc,
-                drawLabelSuffix: () =>
-                {
-                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-                    UiSharedService.AttachToolTip("This feature can be demanding and will increase character load times.");
-                });
+                }, autoCompressDesc, searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Use GPU texture processing", () =>
                 {
-                    var gpuCompression = textureConfig.EnableGpuTextureCompression;
+                    var gpuCompression = textureConfig.EnableGpuTextureProcessing;
                     if (UiSharedService.CheckboxWithBorder("##texture-gpu-compress", ref gpuCompression, baseColor))
                     {
-                        textureConfig.EnableGpuTextureCompression = gpuCompression;
+                        textureConfig.EnableGpuTextureProcessing = gpuCompression;
                         _performanceConfigService.Save();
                     }
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
                     {
-                        textureConfig.EnableGpuTextureCompression = TextureOptimizationDefaults.EnableGpuTextureCompression;
+                        textureConfig.EnableGpuTextureProcessing = TextureOptimizationDefaults.EnableGpuTextureProcessing;
                         _performanceConfigService.Save();
                     }
-                    UiSharedService.AttachToolTip($"{gpuTextureDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableGpuTextureCompression ? "On" : "Off")}).");
+                    UiSharedService.AttachToolTip($"{gpuTextureDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.EnableGpuTextureProcessing ? "On" : "Off")}).");
                 }, gpuTextureDesc,
                 drawLabelSuffix: () =>
                 {
                     _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-                    UiSharedService.AttachToolTip("Experimental.");
-                });
+                    UiSharedService.AttachToolTip("CPU compression is still preferred (it's way faster, and more lightweight), use GPU only if you want less load (pretty insignificant) on the CPU during gameplay.");
+                },
+                searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Skip mipmaps for auto-compress", () =>
                 {
@@ -603,9 +662,10 @@ public sealed class OptimizationSettingsPanel
                     }
                     UiSharedService.AttachToolTip($"{skipMipsDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps ? "On" : "Off")}).");
                 }, skipMipsDesc,
-                disableControl: !textureConfig.EnableUncompressedTextureCompression);
+                disableControl: !textureConfig.EnableUncompressedTextureCompression,
+                searchAccent: baseColor);
             }
-        });
+        }, "Texture compression", baseColor);
     }
 
     private void DrawModelDecimationCard(PlayerPerformanceConfig performanceConfig)
@@ -645,13 +705,13 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{enableDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.EnableAutoDecimation ? "On" : "Off")}).");
-                }, enableDesc);
+                }, enableDesc, searchAccent: accent);
 
                 DrawInlineDescriptionRow("Decimate above (triangles)", () =>
                 {
                     var triangleThreshold = performanceConfig.ModelDecimationTriangleThreshold;
                     ImGui.SetNextItemWidth(220f * scale);
-                    if (ImGui.SliderInt("##model-decimation-threshold", ref triangleThreshold, 1_000, 100_000))
+                    if (UiSharedService.SliderInt("##model-decimation-threshold", ref triangleThreshold, 1_000, 100_000))
                     {
                         performanceConfig.ModelDecimationTriangleThreshold = Math.Clamp(triangleThreshold, 1_000, 100_000);
                         _performanceConfigService.Save();
@@ -662,7 +722,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{thresholdDesc}\nRight-click to reset to default ({ModelDecimationDefaults.TriangleThreshold:N0}).");
-                }, thresholdDesc);
+                }, thresholdDesc, searchAccent: accent);
 
                 DrawInlineDescriptionRow("Target triangle ratio", () =>
                 {
@@ -676,7 +736,7 @@ public sealed class OptimizationSettingsPanel
                     }
 
                     ImGui.SetNextItemWidth(220f * scale);
-                    if (ImGui.SliderFloat("##model-decimation-target", ref targetPercent, 60f, 99f, "%.0f%%"))
+                    if (UiSharedService.SliderFloat("##model-decimation-target", ref targetPercent, 60f, 99f, "%.0f%%"))
                     {
                         performanceConfig.ModelDecimationTargetRatio = Math.Clamp(targetPercent / 100f, 0.6f, 0.99f);
                         _performanceConfigService.Save();
@@ -687,9 +747,9 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{ratioDesc}\nRight-click to reset to default ({ModelDecimationDefaults.TargetRatio * 100:0}%).");
-                }, ratioDesc);
+                }, ratioDesc, searchAccent: accent);
             }
-        });
+        }, "Model decimation", accent);
     }
 
     private void DrawModelBehaviorCard(PlayerPerformanceConfig performanceConfig)
@@ -730,7 +790,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{avoidBodyDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AvoidBodyIntersection ? "On" : "Off")}).");
-                }, avoidBodyDesc);
+                }, avoidBodyDesc, searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Use GPU model processing", () =>
                 {
@@ -750,7 +810,8 @@ public sealed class OptimizationSettingsPanel
                 {
                     _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
                     UiSharedService.AttachToolTip("Experimental.");
-                });
+                },
+                searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Keep original model files", () =>
                 {
@@ -766,7 +827,7 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{keepOriginalDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.KeepOriginalModelFiles ? "On" : "Off")}).");
-                }, keepOriginalDesc);
+                }, keepOriginalDesc, searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Skip preferred/direct pairs", () =>
                 {
@@ -782,9 +843,9 @@ public sealed class OptimizationSettingsPanel
                         _performanceConfigService.Save();
                     }
                     UiSharedService.AttachToolTip($"{skipPreferredDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.SkipPreferredPairs ? "On" : "Off")}).");
-                }, skipPreferredDesc);
+                }, skipPreferredDesc, searchAccent: baseColor);
             }
-        });
+        }, "Model behavior", baseColor);
     }
 
     private void DrawInlineDescriptionRow(
@@ -792,24 +853,32 @@ public sealed class OptimizationSettingsPanel
         Action drawControl,
         string description,
         Action? drawLabelSuffix = null,
-        bool disableControl = false)
+        bool disableControl = false,
+        Vector4? searchAccent = null)
     {
         var scale = ImGuiHelpers.GlobalScale;
         ImGui.TableNextRow();
         ImGui.TableSetColumnIndex(0);
+        var rowMin = ImGui.GetCursorScreenPos();
+        var rowMaxY = rowMin.Y;
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
+        rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
         if (drawLabelSuffix != null)
         {
             ImGui.SameLine(0f, 4f * scale);
             drawLabelSuffix();
+            rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
         }
 
         ImGui.TableSetColumnIndex(1);
+        var contentStart = ImGui.GetCursorScreenPos();
+        var contentWidth = ImGui.GetContentRegionAvail().X;
         using (ImRaii.Disabled(disableControl))
         {
             drawControl();
         }
+        rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
 
         ImGui.SameLine(0f, 8f * scale);
         using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey")))
@@ -818,28 +887,60 @@ public sealed class OptimizationSettingsPanel
             ImGui.TextUnformatted(description);
             ImGui.PopTextWrapPos();
         }
+
+        rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
+        var rowPadding = new Vector2(6f, 2f) * scale;
+        _settingsContext?.RegisterSearchHighlight(
+            label,
+            searchAccent ?? UIColors.Get("LightlessPurple"),
+            rowMin - rowPadding,
+            new Vector2(contentStart.X + contentWidth, rowMaxY) + rowPadding);
     }
 
-    private void DrawControlRow(string label, Action drawControl, string description, Vector4? labelColor = null, Vector4? cardAccent = null, Action? drawLabelSuffix = null)
+    private void DrawControlRow(
+        string label,
+        Action drawControl,
+        string description,
+        Vector4? labelColor = null,
+        Vector4? cardAccent = null,
+        Action? drawLabelSuffix = null,
+        Vector4? searchAccent = null)
     {
         var scale = ImGuiHelpers.GlobalScale;
         if (!cardAccent.HasValue)
         {
             ImGui.TableNextRow();
             ImGui.TableSetColumnIndex(0);
+            var rowMin = ImGui.GetCursorScreenPos();
+            var rowMaxY = rowMin.Y;
             ImGui.AlignTextToFramePadding();
             using var labelTint = ImRaii.PushColor(ImGuiCol.Text, labelColor ?? Vector4.Zero, labelColor.HasValue);
             ImGui.TextUnformatted(label);
+            rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
             if (drawLabelSuffix != null)
             {
                 ImGui.SameLine(0f, 4f * scale);
                 drawLabelSuffix();
+                rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
             }
             ImGui.TableSetColumnIndex(1);
+            var controlStart = ImGui.GetCursorScreenPos();
             drawControl();
+            rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
             ImGui.TableSetColumnIndex(2);
+            var descriptionStart = ImGui.GetCursorScreenPos();
+            var descriptionWidth = ImGui.GetContentRegionAvail().X;
             using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey"));
             ImGui.TextWrapped(description);
+            rowMaxY = MathF.Max(rowMaxY, ImGui.GetItemRectMax().Y);
+
+            var rowPadding = new Vector2(6f, 2f) * scale;
+            var rectMaxX = MathF.Max(controlStart.X, descriptionStart.X + descriptionWidth);
+            _settingsContext?.RegisterSearchHighlight(
+                label,
+                searchAccent ?? labelColor ?? UIColors.Get("LightlessPurple"),
+                rowMin - rowPadding,
+                new Vector2(rectMaxX, rowMaxY) + rowPadding);
             return;
         }
 
@@ -912,6 +1013,8 @@ public sealed class OptimizationSettingsPanel
 
         var rectMin = new Vector2(col0Start.X - padX, cardTop);
         var rectMax = new Vector2(col2Start.X + col2Width + padX, cardTop + cardHeight);
+        _settingsContext?.RegisterSearchHighlight(label, searchAccent ?? accent, rectMin, rectMax);
+
         var fill = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
         var border = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
         var rounding = MathF.Max(5f, ImGui.GetStyle().FrameRounding) * scale;
@@ -935,21 +1038,18 @@ public sealed class OptimizationSettingsPanel
 
     private static bool DrawAccentCheckbox(string id, ref bool value, Vector4 accent)
     {
-        var frame = new Vector4(accent.X, accent.Y, accent.Z, 0.14f);
-        var frameHovered = new Vector4(accent.X, accent.Y, accent.Z, 0.22f);
-        var frameActive = new Vector4(accent.X, accent.Y, accent.Z, 0.3f);
-        bool changed;
-        using (ImRaii.PushColor(ImGuiCol.CheckMark, accent))
-        using (ImRaii.PushColor(ImGuiCol.FrameBg, frame))
-        using (ImRaii.PushColor(ImGuiCol.FrameBgHovered, frameHovered))
-        using (ImRaii.PushColor(ImGuiCol.FrameBgActive, frameActive))
-        {
-            changed = ImGui.Checkbox(id, ref value);
-        }
-        return changed;
+        return UiSharedService.ToggleSwitch(id, ref value, accent);
     }
 
-    private static void DrawPanelBox(string id, Vector4 background, Vector4 border, float rounding, Vector2 padding, Action content)
+    private void DrawPanelBox(
+        string id,
+        Vector4 background,
+        Vector4 border,
+        float rounding,
+        Vector2 padding,
+        Action content,
+        string? searchTargetKey = null,
+        Vector4? searchAccent = null)
     {
         using (ImRaii.PushId(id))
         {
@@ -972,6 +1072,10 @@ public sealed class OptimizationSettingsPanel
             var rectMin = startPos;
             var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
             var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+            if (!string.IsNullOrEmpty(searchTargetKey) && searchAccent.HasValue)
+            {
+                _settingsContext?.RegisterSearchHighlight(searchTargetKey, searchAccent.Value, rectMin, rectMax);
+            }
 
             drawList.ChannelsSetCurrent(0);
             drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);

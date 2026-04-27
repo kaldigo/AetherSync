@@ -1,21 +1,24 @@
 ﻿using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Runtime.InteropServices;
 using static FFXIVClientStructs.FFXIV.Client.Game.Character.DrawDataContainer;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
-using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
 namespace LightlessSync.PlayerData.Handlers;
 
 public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighPriorityMediatorSubscriber
 {
+    private const ulong LoadingRenderFlag = 2048;
+
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly ActorObjectService _actorObjectService;
     private readonly Func<IntPtr> _getAddress;
-    private readonly bool _isOwnedObject;
+    private readonly bool _isPlayerRelated;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly Lock _frameworkUpdateGate = new();
     private bool _frameworkUpdateSubscribed;
@@ -27,64 +30,48 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private CancellationTokenSource _zoningCts = new();
 
     public GameObjectHandler(ILogger<GameObjectHandler> logger, PerformanceCollectorService performanceCollector,
-        LightlessMediator mediator, DalamudUtilService dalamudUtil, ObjectKind objectKind, Func<IntPtr> getAddress, bool ownedObject = true) : base(logger, mediator)
+        LightlessMediator mediator, DalamudUtilService dalamudUtil, ActorObjectService actorObjectService, ObjectKind objectKind, Func<IntPtr> getAddress, bool isPlayerRelated = false) : base(logger, mediator)
     {
         _performanceCollector = performanceCollector;
         ObjectKind = objectKind;
         _dalamudUtil = dalamudUtil;
+        _actorObjectService = actorObjectService;
         _getAddress = () =>
         {
             _dalamudUtil.EnsureIsOnFramework();
             return getAddress.Invoke();
         };
-        _isOwnedObject = ownedObject;
+        _isPlayerRelated = isPlayerRelated;
         Name = string.Empty;
 
-        if (ownedObject)
+        if (_isPlayerRelated)
         {
-            Mediator.Subscribe<TransientResourceChangedMessage>(this, (msg) =>
+            EnableFrameworkUpdates();
+            Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => ZoneSwitchEnd());
+            Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => ZoneSwitchStart());
+            Mediator.Subscribe<CutsceneStartMessage>(this, _ => _haltProcessing = true);
+            Mediator.Subscribe<CutsceneEndMessage>(this, _ =>
             {
-                if (_delayedZoningTask?.IsCompleted ?? true)
+                _haltProcessing = false;
+                ZoneSwitchEnd();
+            });
+            Mediator.Subscribe<PenumbraStartRedrawMessage>(this, msg =>
+            {
+                if (msg.Address == Address)
                 {
-                    if (msg.Address != Address) return;
-                    Mediator.Publish(new CreateCacheForObjectMessage(this));
+                    _haltProcessing = true;
+                }
+            });
+            Mediator.Subscribe<PenumbraEndRedrawMessage>(this, msg =>
+            {
+                if (msg.Address == Address)
+                {
+                    _haltProcessing = false;
                 }
             });
         }
 
-        if (_isOwnedObject)
-        {
-            EnableFrameworkUpdates();
-        }
-
-        Mediator.Subscribe<ZoneSwitchEndMessage>(this, (_) => ZoneSwitchEnd());
-        Mediator.Subscribe<ZoneSwitchStartMessage>(this, (_) => ZoneSwitchStart());
-
-        Mediator.Subscribe<CutsceneStartMessage>(this, (_) =>
-        {
-            _haltProcessing = true;
-        });
-        Mediator.Subscribe<CutsceneEndMessage>(this, (_) =>
-        {
-            _haltProcessing = false;
-            ZoneSwitchEnd();
-        });
-        Mediator.Subscribe<PenumbraStartRedrawMessage>(this, (msg) =>
-        {
-            if (msg.Address == Address)
-            {
-                _haltProcessing = true;
-            }
-        });
-        Mediator.Subscribe<PenumbraEndRedrawMessage>(this, (msg) =>
-        {
-            if (msg.Address == Address)
-            {
-                _haltProcessing = false;
-            }
-        });
-
-        Mediator.Publish(new GameObjectHandlerCreatedMessage(this, _isOwnedObject));
+        Mediator.Publish(new GameObjectHandlerCreatedMessage(this, _isPlayerRelated));
 
         _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
     }
@@ -100,7 +87,10 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     }
 
     public IntPtr Address { get; private set; }
+    public ulong GameObjectId { get; private set; } = ulong.MaxValue;
+    public ushort ObjectIndex { get; private set; }
     public DrawCondition CurrentDrawCondition { get; set; } = DrawCondition.None;
+    public bool IsPlayerRelated => _isPlayerRelated;
     public byte Gender { get; private set; }
     public string Name { get; private set; }
     public uint EntityId { get; private set; } = uint.MaxValue;
@@ -153,6 +143,8 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         Address = IntPtr.Zero;
         DrawObjectAddress = IntPtr.Zero;
         EntityId = uint.MaxValue;
+        GameObjectId = ulong.MaxValue;
+        ObjectIndex = 0;
         _haltProcessing = false;
     }
 
@@ -168,8 +160,8 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public override string ToString()
     {
-        var owned = _isOwnedObject ? "Self" : "Other";
-        return $"{owned}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
+        var scope = _isPlayerRelated ? "Local" : "Other";
+        return $"{scope}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
     }
 
     private void CheckAndUpdateObject() => CheckAndUpdateObject(allowPublish: true);
@@ -195,6 +187,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         string? nameFromSnapshot = null;
         nint nextDrawObj = 0;
         uint nextEntityId;
+        ushort nextObjectIndex = 0;
 
         if (PtrGuard.TryRead(nextAddr, _dalamudUtil.IsWine, out FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject goSnap))
         {
@@ -203,6 +196,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 nextDrawObj = 0;
 
             nextEntityId = goSnap.EntityId;
+            nextObjectIndex = goSnap.ObjectIndex;
 
             fixed (byte* pName = goSnap.Name)
             {
@@ -214,11 +208,21 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             nextAddr = 0;
             nextDrawObj = 0;
             nextEntityId = uint.MaxValue;
+            nextObjectIndex = 0;
         }
 
         Address = nextAddr;
         DrawObjectAddress = nextDrawObj;
         EntityId = nextEntityId;
+        ObjectIndex = nextObjectIndex;
+        if (Address != IntPtr.Zero)
+        {
+            GameObjectId = _dalamudUtil.CreateGameObject(Address)?.GameObjectId ?? ulong.MaxValue;
+        }
+        else
+        {
+            GameObjectId = ulong.MaxValue;
+        }
 
         bool nameChange = false;
         if (!string.IsNullOrEmpty(nameFromSnapshot) &&
@@ -226,6 +230,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         {
             Name = nameFromSnapshot;
             nameChange = true;
+        }
+
+        if (!_isPlayerRelated)
+        {
+            UpdatePassiveTrackedState();
+            return;
         }
 
         if (Address == 0)
@@ -239,11 +249,11 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         else
         {
             var renderFlags = goSnap.RenderFlags;
-            if (renderFlags != VisibilityFlags.None)
+            if ((ulong)renderFlags == LoadingRenderFlag)
             {
                 CurrentDrawCondition = DrawCondition.RenderFlags;
             }
-            else if (ObjectKind == ObjectKind.Player && PtrGuard.TryRead(DrawObjectAddress, _dalamudUtil.IsWine, out CharacterBase cbSnap))
+            else if (PtrGuard.TryRead(DrawObjectAddress, _dalamudUtil.IsWine, out CharacterBase cbSnap))
             {
                 if (cbSnap.HasModelInSlotLoaded != 0)
                     CurrentDrawCondition = DrawCondition.ModelInSlotLoaded;
@@ -275,7 +285,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             Interlocked.Increment(ref _generation);
 
-            if (_isOwnedObject)
+            if (_isPlayerRelated)
                 Mediator.Publish(new ClearCacheForObjectMessage(this));
         }
 
@@ -308,7 +318,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             if (PtrGuard.TryRead((nint)oh.DrawObject, _dalamudUtil.IsWine, out Weapon ohWeapon))
                 equipDiff |= CompareAndUpdateWeapon(in ohWeapon, OffHandData);
 
-            if (equipDiff && !_isOwnedObject)
+            if (equipDiff && !_isPlayerRelated)
             {
                 return;
             }
@@ -319,7 +329,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             customizeDiff = CompareAndUpdateCustomizeData(cust);
 
-            if (_isOwnedObject && ObjectKind == ObjectKind.Player)
+            if (_isPlayerRelated && ObjectKind == ObjectKind.Player)
             {
                 var gender = charaSnap.DrawData.CustomizeData.Sex;
                 var raceId = charaSnap.DrawData.CustomizeData.Race;
@@ -333,8 +343,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                     TribeId = tribeId;
                 }
             }
-
-            if ((addrDiff || drawObjDiff || equipDiff || customizeDiff || nameChange) && _isOwnedObject)
+            if ((addrDiff || drawObjDiff || equipDiff || customizeDiff || nameChange) && _isPlayerRelated)
             {
                 Mediator.Publish(new CreateCacheForObjectMessage(this));
             }
@@ -343,10 +352,77 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         {
             CurrentDrawCondition = DrawCondition.DrawObjectZero;
 
-            if (_isOwnedObject && ObjectKind != ObjectKind.Player)
+            if (_isPlayerRelated && ObjectKind != ObjectKind.Player)
                 Mediator.Publish(new ClearCacheForObjectMessage(this));
         }
     }
+
+    private unsafe void UpdatePassiveTrackedState()
+    {
+        if (Address == IntPtr.Zero)
+        {
+            DrawObjectAddress = IntPtr.Zero;
+            GameObjectId = ulong.MaxValue;
+            EntityId = uint.MaxValue;
+            ObjectIndex = 0;
+            CurrentDrawCondition = DrawCondition.ObjectZero;
+            return;
+        }
+
+        if (_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(Address, out var descriptor)
+            || _actorObjectService.TryGetTrackedDescriptor(Address, out descriptor))
+        {
+            ObjectIndex = descriptor.ObjectIndex;
+            if (!string.IsNullOrWhiteSpace(descriptor.Name))
+            {
+                Name = descriptor.Name;
+            }
+        }
+
+        if (PtrGuard.TryRead(Address, _dalamudUtil.IsWine, out FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject goSnap))
+        {
+            var drawObjectAddress = (nint)goSnap.DrawObject;
+            DrawObjectAddress = PtrGuard.LooksLikePtr(drawObjectAddress, _dalamudUtil.IsWine)
+                ? drawObjectAddress
+                : IntPtr.Zero;
+            EntityId = goSnap.EntityId;
+        }
+        else
+        {
+            DrawObjectAddress = IntPtr.Zero;
+            EntityId = uint.MaxValue;
+        }
+
+        if (_actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(Address, out var runtimeState))
+        {
+            ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
+            CurrentDrawCondition = MapDrawCondition(runtimeState.DrawCondition);
+            if (runtimeState.DrawCondition == ActorObjectService.ObjectDrawCondition.DrawObjectZero)
+            {
+                DrawObjectAddress = IntPtr.Zero;
+            }
+        }
+        else
+        {
+            CurrentDrawCondition = DrawCondition.ObjectZero;
+            DrawObjectAddress = IntPtr.Zero;
+        }
+
+        var gameObject = _dalamudUtil.CreateGameObject(Address);
+        GameObjectId = gameObject?.GameObjectId ?? ulong.MaxValue;
+    }
+
+    private static DrawCondition MapDrawCondition(ActorObjectService.ObjectDrawCondition drawCondition)
+        => drawCondition switch
+        {
+            ActorObjectService.ObjectDrawCondition.None => DrawCondition.None,
+            ActorObjectService.ObjectDrawCondition.ObjectZero => DrawCondition.ObjectZero,
+            ActorObjectService.ObjectDrawCondition.DrawObjectZero => DrawCondition.DrawObjectZero,
+            ActorObjectService.ObjectDrawCondition.RenderFlags => DrawCondition.RenderFlags,
+            ActorObjectService.ObjectDrawCondition.ModelInSlotLoaded => DrawCondition.ModelInSlotLoaded,
+            ActorObjectService.ObjectDrawCondition.ModelFilesInSlotLoaded => DrawCondition.ModelFilesInSlotLoaded,
+            _ => DrawCondition.None,
+        };
 
     private bool CompareAndUpdateCustomizeData(ReadOnlySpan<byte> customizeData)
     {
@@ -390,7 +466,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         try
         {
             var zoningDelayActive = !(_delayedZoningTask?.IsCompleted ?? true);
-            _performanceCollector.LogPerformance(this, $"CheckAndUpdateObject>{(_isOwnedObject ? "Self" : "Other")}+{ObjectKind}/{(string.IsNullOrEmpty(Name) ? "Unk" : Name)}", () => CheckAndUpdateObject(allowPublish: !zoningDelayActive));
+            _performanceCollector.LogPerformance(this, $"CheckAndUpdateObject>{(_isPlayerRelated ? "Local" : "Other")}+{ObjectKind}/{(string.IsNullOrEmpty(Name) ? "Unk" : Name)}", () => CheckAndUpdateObject(allowPublish: !zoningDelayActive));
         }
         catch (Exception ex)
         {
@@ -406,7 +482,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private void EnsureLatestObjectState()
     {
-        if (_haltProcessing || !_frameworkUpdateSubscribed)
+        if (!_isPlayerRelated || _haltProcessing || !_frameworkUpdateSubscribed)
         {
             CheckAndUpdateObject();
         }
@@ -431,13 +507,13 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         if (Address == IntPtr.Zero) return DrawCondition.ObjectZero;
         if (DrawObjectAddress == IntPtr.Zero) return DrawCondition.DrawObjectZero;
         var visibilityFlags = ((FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)Address)->RenderFlags;
-        if (visibilityFlags != VisibilityFlags.None) return DrawCondition.RenderFlags;
+        if ((ulong)visibilityFlags == LoadingRenderFlag) return DrawCondition.RenderFlags;
 
-        if (ObjectKind == ObjectKind.Player)
+        if (PtrGuard.TryRead(DrawObjectAddress, _dalamudUtil.IsWine, out CharacterBase cbSnap))
         {
-            var modelInSlotLoaded = (((CharacterBase*)DrawObjectAddress)->HasModelInSlotLoaded != 0);
+            var modelInSlotLoaded = cbSnap.HasModelInSlotLoaded != 0;
             if (modelInSlotLoaded) return DrawCondition.ModelInSlotLoaded;
-            var modelFilesInSlotLoaded = (((CharacterBase*)DrawObjectAddress)->HasModelFilesInSlotLoaded != 0);
+            var modelFilesInSlotLoaded = cbSnap.HasModelFilesInSlotLoaded != 0;
             if (modelFilesInSlotLoaded) return DrawCondition.ModelFilesInSlotLoaded;
         }
 
@@ -446,7 +522,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private void ZoneSwitchEnd()
     {
-        if (!_isOwnedObject) return;
+        if (!_isPlayerRelated) return;
 
         try
         {
@@ -464,7 +540,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private void ZoneSwitchStart()
     {
-        if (!_isOwnedObject) return;
+        if (!_isPlayerRelated) return;
 
         _zoningCts = new();
         _delayedZoningTask = Task.Run(async () =>

@@ -1,11 +1,19 @@
+using Dalamud.Interface;
+using Dalamud.Interface.Windowing;
 using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Services;
+using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.Utils;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
+using LightlessSync.WebAPI;
+using LightlessSync.WebAPI.SignalR.Utils;
+using Dalamud.Plugin.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -71,26 +79,42 @@ namespace LightlessSync;
 
 public class LightlessPlugin : MediatorSubscriberBase, IHostedService
 {
+    private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
+    private readonly IUiBuilder _uiBuilder;
+    private readonly TitleScreenUi _titleScreenUi;
+    private readonly WindowSystem _titleScreenWindowSystem;
+    private UiService? _uiService;
+    private readonly IFramework _framework;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
 
     public LightlessPlugin(ILogger<LightlessPlugin> logger, LightlessConfigService lightlessConfigService,
+        ApiController apiController,
         ServerConfigurationManager serverConfigurationManager,
         DalamudUtilService dalamudUtil,
+        IFramework framework,
         IServiceScopeFactory serviceScopeFactory,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
+        IUiBuilder uiBuilder,
+        TitleScreenUi titleScreenUi,
         LightlessMediator mediator) : base(logger, mediator)
     {
         _lightlessConfigService = lightlessConfigService;
+        _apiController = apiController;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtil = dalamudUtil;
+        _framework = framework;
         _serviceScopeFactory = serviceScopeFactory;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
+        _uiBuilder = uiBuilder;
+        _titleScreenUi = titleScreenUi;
+        _titleScreenWindowSystem = new WindowSystem("LightlessTitleScreen");
+        _titleScreenWindowSystem.AddWindow(_titleScreenUi);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -106,19 +130,32 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
         UIColors.Initialize(_lightlessConfigService);
         Mediator.StartQueueProcessing();
-        
+
+        _uiBuilder.OpenConfigUi += OnOpenConfigUi;
+        _uiBuilder.OpenMainUi += OnOpenMainUi;
+        _uiBuilder.Draw += OnDrawTitleScreen;
+
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         Logger.LogDebug("Halting LightlessPlugin");
 
+        _uiBuilder.OpenConfigUi -= OnOpenConfigUi;
+        _uiBuilder.OpenMainUi -= OnOpenMainUi;
+        _uiBuilder.Draw -= OnDrawTitleScreen;
+
         UnsubscribeAll();
 
+        await _apiController.ShutdownAsync(ServerState.Disconnected).ConfigureAwait(false);
         DalamudUtilOnLogOut();
+    }
 
-        return Task.CompletedTask;
+    public void PrepareForPluginUnload()
+    {
+        Logger?.LogDebug("Preparing runtime scope for plugin unload");
+        DisposeRuntimeScope();
     }
     
     private void CheckVersion()
@@ -151,6 +188,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private void DalamudUtilOnLogIn()
     {
         Logger?.LogDebug("Client login");
+        _titleScreenUi.IsOpen = false;
         if (_launchTask == null || _launchTask.IsCompleted) _launchTask = Task.Run(WaitForPlayerAndLaunchCharacterManager);
     }
 
@@ -158,8 +196,74 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     {
         Logger?.LogDebug("Client logout");
 
+        DisposeRuntimeScope();
+    }
+
+    private void OnOpenConfigUi()
+    {
+        if (_uiService != null)
+        {
+            _uiService.ToggleUi();
+        }
+        else
+        {
+            _titleScreenUi.Toggle();
+        }
+    }
+
+    private void OnOpenMainUi()
+    {
+        if (_uiService != null)
+        {
+            _uiService.ToggleMainUi();
+        }
+        else
+        {
+            _titleScreenUi.Toggle();
+        }
+    }
+
+    private void OnDrawTitleScreen()
+    {
+        _titleScreenWindowSystem.Draw();
+    }
+
+    private void DisposeRuntimeScope()
+    {
+        _uiService = null;
         _pairPerformanceMetricsCache.ClearAll();
-        _runtimeServiceScope?.Dispose();
+        var runtimeScope = _runtimeServiceScope;
+        _runtimeServiceScope = null;
+        if (runtimeScope == null)
+        {
+            return;
+        }
+
+        TryClearActiveRuntimeObjects(runtimeScope);
+        runtimeScope.Dispose();
+    }
+
+    private void TryClearActiveRuntimeObjects(IServiceScope runtimeScope)
+    {
+        try
+        {
+            var mutationService = runtimeScope.ServiceProvider.GetService<IObjectMutationService>();
+            if (mutationService is null)
+            {
+                return;
+            }
+
+            if (ObjectFrameworkUtility.TryRunOnFrameworkThread(_framework, () => mutationService.ClearAllActiveEntries(removePersistedState: false)))
+            {
+                return;
+            }
+
+            Logger?.LogWarning("Framework is unloading, skipping active object clear before runtime scope dispose");
+        }
+        catch (Exception ex)
+        {
+            Logger?.LogWarning(ex, "Error while clearing active object scene before runtime scope dispose");
+        }
     }
 
     private async Task WaitForPlayerAndLaunchCharacterManager()
@@ -173,9 +277,14 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
         {
             Logger?.LogDebug("Launching Managers");
 
-            _runtimeServiceScope?.Dispose();
+            if (_runtimeServiceScope != null)
+            {
+                DisposeRuntimeScope();
+            }
+
             _runtimeServiceScope = _serviceScopeFactory.CreateScope();
-            _runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>();
+            _runtimeServiceScope.ServiceProvider.GetRequiredService<ObjectIpcProviders>();
+            _uiService = _runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<CommandManagerService>();
             if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())
             {
@@ -183,7 +292,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
                 return;
             }
             _runtimeServiceScope.ServiceProvider.GetRequiredService<TransientResourceManager>();
-            _runtimeServiceScope.ServiceProvider.GetRequiredService<CacheCreationService>();
+            _runtimeServiceScope.ServiceProvider.GetRequiredService<LocalOutboundChangeService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<VisibleUserDataDistributor>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<NotificationService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<NameplateService>();

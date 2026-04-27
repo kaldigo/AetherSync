@@ -55,20 +55,23 @@ public class SelectTagForSyncshellUi
             _show = false;
         }
 
-        if (ImGui.BeginPopup(popupName))
+        using var popup = ImRaii.Popup(popupName);
+        if (popup)
         {
             var tags = _tagHandler.GetAllSyncshellTagsSorted();
             var childHeight = tags.Count != 0 ? tags.Count * 25 : 1;
             var childSize = new Vector2(0, childHeight > 100 ? 100 : childHeight) * ImGuiHelpers.GlobalScale;
 
             ImGui.TextUnformatted($"Select the groups you want {name} to be in.");
-            if (ImGui.BeginChild(name + "##listGroups", childSize))
+            using (var list = ImRaii.Child(name + "##listGroups", childSize))
             {
-                foreach (var tag in tags)
+                if (list)
                 {
-                    using (ImRaii.PushId($"groups-syncshell-{_group.GID}-{tag}")) DrawGroupName(_group, tag);
+                    foreach (var tag in tags)
+                    {
+                        using (ImRaii.PushId($"groups-syncshell-{_group.GID}-{tag}")) DrawGroupName(_group, tag);
+                    }
                 }
-                ImGui.EndChild();
             }
 
             ImGui.Separator();
@@ -83,7 +86,6 @@ public class SelectTagForSyncshellUi
             {
                 HandleAddTag();
             }
-            ImGui.EndPopup();
         }
     }
 

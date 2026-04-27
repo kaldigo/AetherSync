@@ -21,106 +21,124 @@ public sealed partial class TextureDownscaleService
     private static byte[] CreateGpuIndexDownscaleShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuIndexDownscaleShaderResourceName, "GPU index downscale shader");
 
-    private bool TryCreateGpuDownscaledScratch(
-        ReadOnlySpan<byte> rgbaPixels,
-        int sourceWidth,
-        int sourceHeight,
+    private ScratchImage? TryCreateGpuDownscaledScratch(
+        ScratchImage source,
         int targetWidth,
         int targetHeight,
         DXGIFormat outputFormat,
+        GpuJobContext gpuJob,
         CancellationToken cancellationToken,
-        out ScratchImage scratch)
+        out bool usedDirectSource)
     {
-        const int BytesPerPixel = 4;
-        scratch = default!;
+        usedDirectSource = false;
 
         if (!OperatingSystem.IsWindows())
         {
-            return false;
+            return null;
+        }
+
+        if (!TryCreateGpuDownscaleSourcePixels(source, out var sourcePixels, out var sourceWidth, out var sourceHeight, out usedDirectSource))
+        {
+            return null;
         }
 
         if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0)
         {
-            return false;
+            return null;
         }
 
         if (!TryResolveDownscaleOutputMode(outputFormat, out var outputMode))
         {
-            return false;
+            return null;
         }
-
-        var sourcePixelCount = checked(sourceWidth * sourceHeight);
-        var expectedLength = checked(sourcePixelCount * BytesPerPixel);
-        if (rgbaPixels.Length < expectedLength)
-        {
-            return false;
-        }
-
-        var sourcePixels = ConvertToPackedRgba(rgbaPixels.Slice(0, expectedLength));
         ScratchImage? gpuScratch = null;
         var success = _textureCompressionService.TryRunGpuFallback(
             () =>
             {
-                if (!_textureCompressionService.TryCreateGpuJobContext(
-                        _logger,
-                        cancellationToken,
-                        GpuJobFlags.TextureProcessing,
-                        out var gpuJob)
-                    || gpuJob is null)
-                {
-                    return false;
-                }
-
                 cancellationToken.ThrowIfCancellationRequested();
-                using (gpuJob)
-                {
-                    using var executionContext = new TextureGpuExecutionContext(gpuJob.Device, gpuJob.Context, gpuJob.ResourcePool);
-                    var downscaleShader = executionContext.GetIndexDownscaleShader();
-                    var postProcessShader = outputMode.RequiresPostProcess
-                        ? executionContext.GetBgraConvertShader()
-                        : null;
-                    var pipelineState = new TextureGpuDownscalePipelineState(
-                        sourceWidth,
-                        sourceHeight,
-                        targetWidth,
-                        targetHeight,
-                        outputMode);
-                    var telemetry = default(TextureTelemetryData);
-                    TextureProcessingTelemetry.SetDimensions(
-                        ref telemetry,
-                        sourceWidth,
-                        sourceHeight,
-                        targetWidth,
-                        targetHeight,
-                        mipLevels: 1,
-                        outputMode.OutputFormat);
-                    var finalPixels = RunGpuDownscalePipeline(
-                        executionContext,
-                        downscaleShader,
-                        postProcessShader,
-                        sourcePixels,
-                        pipelineState,
-                        ref telemetry,
-                        cancellationToken);
-                    gpuScratch = outputMode.UsesPacked16Output
-                        ? CreateSingleMipScratchFromPacked16Pixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat)
-                        : outputMode.UsesPacked8Output
-                            ? CreateSingleMipScratchFromPacked8Pixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat)
-                            : CreateSingleMipScratchFromPackedPixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat);
-                    TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, TextureGpuMessages.Backend, TextureGpuMessages.OperationIndexDownscale, telemetry);
-                    return true;
-                }
+                using var executionContext = new TextureGpuExecutionContext(gpuJob.Device, gpuJob.Context, gpuJob.ResourcePool);
+                var downscaleShader = executionContext.GetIndexDownscaleShader();
+                var postProcessShader = outputMode.RequiresPostProcess
+                    ? executionContext.GetBgraConvertShader()
+                    : null;
+                var pipelineState = new TextureGpuDownscalePipelineState(
+                    sourceWidth,
+                    sourceHeight,
+                    targetWidth,
+                    targetHeight,
+                    outputMode);
+                var telemetry = default(TextureTelemetryData);
+                TextureProcessingTelemetry.SetDimensions(
+                    ref telemetry,
+                    sourceWidth,
+                    sourceHeight,
+                    targetWidth,
+                    targetHeight,
+                    mipLevels: 1,
+                    outputMode.OutputFormat);
+                var finalPixels = RunGpuDownscalePipeline(
+                    executionContext,
+                    downscaleShader,
+                    postProcessShader,
+                    sourcePixels,
+                    pipelineState,
+                    ref telemetry,
+                    cancellationToken);
+                gpuScratch = outputMode.UsesPacked16Output
+                    ? CreateSingleMipScratchFromPacked16Pixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat)
+                    : outputMode.UsesPacked8Output
+                        ? CreateSingleMipScratchFromPacked8Pixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat)
+                        : CreateSingleMipScratchFromPackedPixels(finalPixels, targetWidth, targetHeight, outputMode.OutputFormat);
+                TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, TextureGpuMessages.Backend, TextureGpuMessages.OperationIndexDownscale, telemetry);
+                return true;
             },
             _logger,
             cancellationToken,
             TextureGpuMessages.FallbackIndexDownscale);
 
-        if (!success || gpuScratch is null)
+        return success ? gpuScratch : null;
+    }
+
+    private static bool TryCreateGpuDownscaleSourcePixels(
+        ScratchImage source,
+        out uint[] sourcePixels,
+        out int sourceWidth,
+        out int sourceHeight,
+        out bool usedDirectSource)
+    {
+        const int bytesPerPixel = 4;
+
+        var sourceMeta = source.Meta;
+        sourceWidth = sourceMeta.Width;
+        sourceHeight = sourceMeta.Height;
+        usedDirectSource = false;
+
+        if (TextureDirectColorHelper.IsDirect32BitFormat(sourceMeta.Format))
         {
+            var expectedLength = checked(sourceWidth * sourceHeight * bytesPerPixel);
+            if (source.Pixels.Length < expectedLength)
+            {
+                sourcePixels = Array.Empty<uint>();
+                return false;
+            }
+
+            sourcePixels = TextureDirectColorHelper.PackToRgbaWords(source.Pixels.Slice(0, expectedLength), sourceMeta.Format);
+            usedDirectSource = true;
+            return true;
+        }
+
+        using var rgbaScratch = source.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
+        var rgbaMeta = rgbaInfo.Meta;
+        sourceWidth = rgbaMeta.Width;
+        sourceHeight = rgbaMeta.Height;
+        var rgbaLength = checked(sourceWidth * sourceHeight * bytesPerPixel);
+        if (rgbaScratch.Pixels.Length < rgbaLength)
+        {
+            sourcePixels = Array.Empty<uint>();
             return false;
         }
 
-        scratch = gpuScratch;
+        sourcePixels = ConvertToPackedRgba(rgbaScratch.Pixels.Slice(0, rgbaLength));
         return true;
     }
 
@@ -515,138 +533,128 @@ public sealed partial class TextureDownscaleService
         }
     }
 
-    private bool TryTrimMipChainWithGpu(
+    private async Task<ScratchImage?> TryTrimMipChainWithGpuAsync(
         ScratchImage source,
         int dropCount,
-        CancellationToken cancellationToken,
-        out ScratchImage trimmed)
+        CancellationToken cancellationToken)
     {
-        trimmed = default!;
-
         if (!OperatingSystem.IsWindows() || dropCount <= 0)
         {
-            return false;
+            return null;
         }
 
         var sourceMeta = source.Meta;
         if (sourceMeta.Dimension != TexDimension.Tex2D)
         {
-            return false;
+            return null;
         }
 
         if (sourceMeta.MipLevels <= dropCount)
         {
-            return false;
+            return null;
         }
 
         var dxgiFormat = (SharpDX.DXGI.Format)(int)sourceMeta.Format;
         if (dxgiFormat == SharpDX.DXGI.Format.Unknown)
         {
-            return false;
+            return null;
         }
 
         ScratchImage? trimmedScratchResult = null;
-        var success = _textureCompressionService.TryRunGpuFallback(
-            () =>
-            {
-                if (!_textureCompressionService.TryCreateGpuJobContext(
-                        _logger,
-                        cancellationToken,
-                        GpuJobFlags.TextureProcessing,
-                        out var gpuJob)
-                    || gpuJob is null)
+        var success = await _textureCompressionService.TryRunGpuFallbackAsync(
+                async () =>
                 {
-                    return false;
-                }
-
-                using (gpuJob)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var telemetry = default(TextureTelemetryData);
-
-                    var trimmedMeta = sourceMeta;
-                    trimmedMeta.MipLevels = sourceMeta.MipLevels - dropCount;
-                    trimmedMeta.Width = ReduceDimension(sourceMeta.Width, dropCount);
-                    trimmedMeta.Height = ReduceDimension(sourceMeta.Height, dropCount);
-                    TextureProcessingTelemetry.SetDimensions(
-                        ref telemetry,
-                        sourceMeta.Width,
-                        sourceMeta.Height,
-                        trimmedMeta.Width,
-                        trimmedMeta.Height,
-                        trimmedMeta.MipLevels,
-                        (DXGIFormat)(int)trimmedMeta.Format);
-
-                    var sourceDescription = CreateGpuTexture2DDescription(sourceMeta, dxgiFormat, isStaging: false);
-                    var sourceTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, sourceDescription);
-                    var uploadStart = TextureProcessingTelemetry.BeginStage();
-                    UploadGpuTexture2DSubresources(gpuJob.Context, sourceTexture.Texture, source, sourceMeta, cancellationToken);
-                    TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Upload, uploadStart);
-
-                    var trimmedDescription = CreateGpuTexture2DDescription(trimmedMeta, dxgiFormat, isStaging: false);
-                    var trimmedTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, trimmedDescription);
-
-                    var dispatchStart = TextureProcessingTelemetry.BeginStage();
-                    var itemCount = Math.Max(1, sourceMeta.ArraySize);
-                    var faceCount = GetTexture2DFaceCount(sourceMeta);
-                    var readbackDescription = CreateGpuTexture2DDescription(trimmedMeta, dxgiFormat, isStaging: true);
-                    var readbackTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, readbackDescription);
-                    try
+                    var gpuJob = await _textureCompressionService
+                        .TryCreateGpuJobContextAsync(_logger, cancellationToken, GpuJobFlags.TextureProcessing)
+                        .ConfigureAwait(false);
+                    if (gpuJob is null)
                     {
-                        for (var item = 0; item < itemCount; item++)
-                        {
-                            for (var face = 0; face < faceCount; face++)
-                            {
-                                var arraySlice = item * faceCount + face;
-                                for (var mip = 0; mip < trimmedMeta.MipLevels; mip++)
-                                {
-                                    cancellationToken.ThrowIfCancellationRequested();
+                        return false;
+                    }
 
-                                    var sourceMip = mip + dropCount;
-                                    var sourceSubresource = Resource.CalculateSubResourceIndex(sourceMip, arraySlice, sourceMeta.MipLevels);
-                                    var destinationSubresource = Resource.CalculateSubResourceIndex(mip, arraySlice, trimmedMeta.MipLevels);
-                                    gpuJob.Context.CopySubresourceRegion(sourceTexture.Texture, sourceSubresource, null, trimmedTexture.Texture, destinationSubresource, 0, 0, 0);
-                                }
-                            }
-                        }
+                    using (gpuJob)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var telemetry = default(TextureTelemetryData);
 
-                        gpuJob.Context.CopyResource(trimmedTexture.Texture, readbackTexture.Texture);
-                        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Dispatch, dispatchStart);
+                        var trimmedMeta = sourceMeta;
+                        trimmedMeta.MipLevels = sourceMeta.MipLevels - dropCount;
+                        trimmedMeta.Width = ReduceDimension(sourceMeta.Width, dropCount);
+                        trimmedMeta.Height = ReduceDimension(sourceMeta.Height, dropCount);
+                        TextureProcessingTelemetry.SetDimensions(
+                            ref telemetry,
+                            sourceMeta.Width,
+                            sourceMeta.Height,
+                            trimmedMeta.Width,
+                            trimmedMeta.Height,
+                            trimmedMeta.MipLevels,
+                            (DXGIFormat)(int)trimmedMeta.Format);
 
-                        var trimmedScratch = ScratchImage.Initialize(trimmedMeta);
+                        var sourceDescription = CreateGpuTexture2DDescription(sourceMeta, dxgiFormat, isStaging: false);
+                        var sourceTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, sourceDescription);
+                        var uploadStart = TextureProcessingTelemetry.BeginStage();
+                        UploadGpuTexture2DSubresources(gpuJob.Context, sourceTexture.Texture, source, sourceMeta, cancellationToken);
+                        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Upload, uploadStart);
+
+                        var trimmedDescription = CreateGpuTexture2DDescription(trimmedMeta, dxgiFormat, isStaging: false);
+                        var trimmedTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, trimmedDescription);
+
+                        var dispatchStart = TextureProcessingTelemetry.BeginStage();
+                        var itemCount = Math.Max(1, sourceMeta.ArraySize);
+                        var faceCount = GetTexture2DFaceCount(sourceMeta);
+                        var readbackDescription = CreateGpuTexture2DDescription(trimmedMeta, dxgiFormat, isStaging: true);
+                        var readbackTexture = RentPooledTexture2D(gpuJob.ResourcePool, gpuJob.Device, readbackDescription);
                         try
                         {
-                            var readbackStart = TextureProcessingTelemetry.BeginStage();
-                            ReadGpuTexture2DToScratch(gpuJob.Context, readbackTexture.Texture, trimmedScratch, trimmedMeta, cancellationToken);
-                            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Readback, readbackStart);
-                            trimmedScratchResult = trimmedScratch;
-                            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, TextureGpuMessages.Backend, TextureGpuMessages.OperationMipTrim, telemetry);
-                            return true;
+                            for (var item = 0; item < itemCount; item++)
+                            {
+                                for (var face = 0; face < faceCount; face++)
+                                {
+                                    var arraySlice = item * faceCount + face;
+                                    for (var mip = 0; mip < trimmedMeta.MipLevels; mip++)
+                                    {
+                                        cancellationToken.ThrowIfCancellationRequested();
+
+                                        var sourceMip = mip + dropCount;
+                                        var sourceSubresource = Resource.CalculateSubResourceIndex(sourceMip, arraySlice, sourceMeta.MipLevels);
+                                        var destinationSubresource = Resource.CalculateSubResourceIndex(mip, arraySlice, trimmedMeta.MipLevels);
+                                        gpuJob.Context.CopySubresourceRegion(sourceTexture.Texture, sourceSubresource, null, trimmedTexture.Texture, destinationSubresource, 0, 0, 0);
+                                    }
+                                }
+                            }
+
+                            gpuJob.Context.CopyResource(trimmedTexture.Texture, readbackTexture.Texture);
+                            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Dispatch, dispatchStart);
+
+                            var trimmedScratch = ScratchImage.Initialize(trimmedMeta);
+                            try
+                            {
+                                var readbackStart = TextureProcessingTelemetry.BeginStage();
+                                ReadGpuTexture2DToScratch(gpuJob.Context, readbackTexture.Texture, trimmedScratch, trimmedMeta, cancellationToken);
+                                TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Readback, readbackStart);
+                                trimmedScratchResult = trimmedScratch;
+                                TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, TextureGpuMessages.Backend, TextureGpuMessages.OperationMipTrim, telemetry);
+                                return true;
+                            }
+                            catch
+                            {
+                                trimmedScratch.Dispose();
+                                throw;
+                            }
                         }
-                        catch
+                        finally
                         {
-                            trimmedScratch.Dispose();
-                            throw;
+                            ReturnPooledTexture2D(gpuJob.ResourcePool, readbackTexture);
+                            ReturnPooledTexture2D(gpuJob.ResourcePool, trimmedTexture);
+                            ReturnPooledTexture2D(gpuJob.ResourcePool, sourceTexture);
                         }
                     }
-                    finally
-                    {
-                        ReturnPooledTexture2D(gpuJob.ResourcePool, readbackTexture);
-                        ReturnPooledTexture2D(gpuJob.ResourcePool, trimmedTexture);
-                        ReturnPooledTexture2D(gpuJob.ResourcePool, sourceTexture);
-                    }
-                }
-            },
-            _logger,
-            cancellationToken,
-            TextureGpuMessages.FallbackMipTrim);
+                },
+                _logger,
+                cancellationToken,
+                TextureGpuMessages.FallbackMipTrim)
+            .ConfigureAwait(false);
 
-        if (!success || trimmedScratchResult is null)
-        {
-            return false;
-        }
-
-        trimmed = trimmedScratchResult;
-        return true;
+        return success ? trimmedScratchResult : null;
     }
 }

@@ -5,11 +5,14 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Animation;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
+using LightlessSync.PlayerData.Sound;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TextureCompression;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -21,7 +24,7 @@ public sealed class PairHandlerFactory
     private readonly LightlessMediator _mediator;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly IpcManager _ipcManager;
-    private readonly FileDownloadManagerFactory _fileDownloadManagerFactory;
+    private readonly FileDownloadManager _downloadManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly ActorObjectService _actorObjectService;
@@ -36,16 +39,18 @@ public sealed class PairHandlerFactory
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
-    private readonly XivDataAnalyzer _modelAnalyzer;
+    private readonly PapAnimationService _papAnimationService;
     private readonly LightlessConfigService _configService;
     private readonly BlacklistService _blacklistService;
+    private readonly SoundActivityMonitor _soundActivityMonitor;
+    private readonly DrawObjectTrackingService _drawObjectTracking;
 
-    public PairHandlerFactory(
+    internal PairHandlerFactory(
         ILoggerFactory loggerFactory,
         LightlessMediator mediator,
         GameObjectHandlerFactory gameObjectHandlerFactory,
         IpcManager ipcManager,
-        FileDownloadManagerFactory fileDownloadManagerFactory,
+        FileDownloadManager downloadManager,
         PluginWarningNotificationService pluginWarningNotificationManager,
         DalamudUtilService dalamudUtilService,
         ActorObjectService actorObjectService,
@@ -60,15 +65,17 @@ public sealed class PairHandlerFactory
         ModelDecimationService modelDecimationService,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
-        XivDataAnalyzer modelAnalyzer,
+        PapAnimationService papAnimationService,
         LightlessConfigService configService,
-        BlacklistService blacklistService)
+        BlacklistService blacklistService,
+        SoundActivityMonitor soundActivityMonitor,
+        DrawObjectTrackingService drawObjectTracking)
     {
         _loggerFactory = loggerFactory;
         _mediator = mediator;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _ipcManager = ipcManager;
-        _fileDownloadManagerFactory = fileDownloadManagerFactory;
+        _downloadManager = downloadManager;
         _pluginWarningNotificationManager = pluginWarningNotificationManager;
         _dalamudUtilService = dalamudUtilService;
         _actorObjectService = actorObjectService;
@@ -83,9 +90,11 @@ public sealed class PairHandlerFactory
         _modelDecimationService = modelDecimationService;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _tempCollectionJanitor = tempCollectionJanitor;
-        _modelAnalyzer = modelAnalyzer;
+        _papAnimationService = papAnimationService;
         _configService = configService;
         _blacklistService = blacklistService;
+        _soundActivityMonitor = soundActivityMonitor;
+        _drawObjectTracking = drawObjectTracking;
     }
 
     public IPairHandler Create(Pair pair)
@@ -97,14 +106,13 @@ public sealed class PairHandlerFactory
             throw new InvalidOperationException($"Cannot create handler for pair {pair.UserData.UID}: ident is missing.");
         }
 
-        var downloadManager = _fileDownloadManagerFactory.Create();
         return new PairHandler(
             _loggerFactory.CreateLogger<PairHandler>(),
             _mediator,
             pair,
             _gameObjectHandlerFactory,
             _ipcManager,
-            downloadManager,
+            _downloadManager,
             _pluginWarningNotificationManager,
             _dalamudUtilService,
             _framework,
@@ -119,8 +127,10 @@ public sealed class PairHandlerFactory
             _modelDecimationService,
             _pairPerformanceMetricsCache,
             _tempCollectionJanitor,
-            _modelAnalyzer,
+            _papAnimationService,
             _configService,
-            _blacklistService);
+            _blacklistService,
+            _soundActivityMonitor,
+            _drawObjectTracking);
     }
 }

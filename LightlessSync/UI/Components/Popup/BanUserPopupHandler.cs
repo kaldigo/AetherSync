@@ -1,5 +1,6 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
@@ -14,7 +15,7 @@ public class BanUserPopupHandler : IPopupHandler
     private readonly UiSharedService _uiSharedService;
     private string _banReason = string.Empty;
     private GroupFullInfoDto _group = null!;
-    private Pair _reportedPair = null!;
+    private UserData _reportedUser = null!;
 
     public BanUserPopupHandler(ApiController apiController, UiSharedService uiSharedService)
     {
@@ -28,23 +29,34 @@ public class BanUserPopupHandler : IPopupHandler
 
     public void DrawContent()
     {
-        UiSharedService.TextWrapped("User " + (_reportedPair.UserData.AliasOrUID) + " will be banned and removed from this Syncshell.");
+        UiSharedService.TextWrapped("User " + _reportedUser.AliasOrUID + " will be banned and removed from this Syncshell.");
         ImGui.InputTextWithHint("##banreason", "Ban Reason", ref _banReason, 255);
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.UserSlash, "Ban User"))
         {
             ImGui.CloseCurrentPopup();
             var reason = _banReason;
-            _ = _apiController.GroupBanUser(new GroupPairDto(_group.Group, _reportedPair.UserData), reason);
+            _ = _apiController.GroupBanUser(new GroupPairDto(_group.Group, _reportedUser), reason);
             _banReason = string.Empty;
         }
+
         UiSharedService.TextWrapped("The reason will be displayed in the banlist. The current server-side alias if present (Vanity ID) will automatically be attached to the reason.");
     }
 
     public void Open(OpenBanUserPopupMessage message)
     {
-        _reportedPair = message.PairToBan;
-        _group = message.GroupFullInfoDto;
+        OpenInternal(message.PairToBan.UserData, message.GroupFullInfoDto);
+    }
+
+    public void Open(OpenBanGroupUserPopupMessage message)
+    {
+        OpenInternal(message.User, message.GroupFullInfo);
+    }
+
+    private void OpenInternal(UserData user, GroupFullInfoDto group)
+    {
+        _reportedUser = user;
+        _group = group;
         _banReason = string.Empty;
     }
 }

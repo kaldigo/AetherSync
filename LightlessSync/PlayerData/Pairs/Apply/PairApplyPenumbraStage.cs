@@ -1,112 +1,106 @@
-using LightlessSync.API.Data;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary> applies penumbra mod and manipulation state before customization stage </summary>
-internal sealed class PairApplyPenumbraStage : IPairApplyPenumbraStage
+/// <summary> penumbra state stage used before visual apply </summary>
+internal sealed class PairApplyPenumbraStage(
+    ILogger logger,
+    DalamudUtilService dalamudUtil,
+    IpcManager ipcManager,
+    IPairAnimationPolicy animationPolicy,
+    PairApplyPenumbraStage.Runtime runtime)
 {
-    private readonly ILogger _logger;
-    private readonly DalamudUtilService _dalamudUtil;
-    private readonly IpcManager _ipcManager;
-    private readonly IPairAnimationPolicy _animationPolicy;
-    private readonly Func<string> _getLogIdentifier;
-    private readonly Action<CharacterData, bool, string?, string?> _cacheApplyState;
-    private readonly PairPapMappingSplit _splitPapMappings;
-    private readonly Action<Dictionary<(string GamePath, string? Hash), string>> _updateLastAppliedDataBytes;
-
-    public PairApplyPenumbraStage(
-        ILogger logger,
-        DalamudUtilService dalamudUtil,
-        IpcManager ipcManager,
-        IPairAnimationPolicy animationPolicy,
-        Func<string> getLogIdentifier,
-        Action<CharacterData, bool, string?, string?> cacheApplyState,
-        PairPapMappingSplit splitPapMappings,
-        Action<Dictionary<(string GamePath, string? Hash), string>> updateLastAppliedDataBytes)
-    {
-        _logger = logger;
-        _dalamudUtil = dalamudUtil;
-        _ipcManager = ipcManager;
-        _animationPolicy = animationPolicy;
-        _getLogIdentifier = getLogIdentifier;
-        _cacheApplyState = cacheApplyState;
-        _splitPapMappings = splitPapMappings;
-        _updateLastAppliedDataBytes = updateLastAppliedDataBytes;
-    }
+    internal sealed record Runtime(
+        Func<string> GetLogIdentifier,
+        Action<bool, string?, string?> CacheApplyState,
+        PairPapMappingSplit SplitPapMappings,
+        Func<Guid, IReadOnlyDictionary<string, string>, bool> IsModStateAlreadyApplied,
+        Action<Guid, IReadOnlyDictionary<string, string>> StoreAppliedModState);
 
     public async Task<PairApplyPenumbraStageResult> ExecuteAsync(PairApplyPenumbraStageRequest request)
     {
-        var applicationBase = request.ApplicationBase;
         var applicationId = request.ApplicationId;
+        var realization = request.Realization;
+        var applicationBase = realization.ApplicationBase;
         var handlerForApply = request.HandlerForApply;
-        var charaData = request.CharacterData;
+        var modApplyState = realization.DesiredModState;
         var moddedPaths = request.ModdedPaths;
-        var updateModdedPaths = request.UpdateModdedPaths;
-        var updateManip = request.UpdateManip;
+        var changeSet = realization.ChangeSet;
         var penumbraCollection = request.PenumbraCollection;
-        var consumedForceApplyMods = request.ConsumedForceApplyMods;
+        var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         var token = request.Token;
+        var logIdentifier = runtime.GetLogIdentifier();
 
-        if (updateModdedPaths)
+        if (!changeSet.RequiresModdedPathUpdate)
+            return new PairApplyPenumbraStageResult(true, null);
+
+        if (modApplyState is null)
         {
-            var objIndex = await _dalamudUtil.RunOnFrameworkThread(() =>
-            {
-                var gameObject = handlerForApply.GetGameObject();
-                return gameObject?.ObjectIndex;
-            }).ConfigureAwait(false);
-
-            if (!objIndex.HasValue)
-            {
-                _logger.LogDebug("[BASE-{applicationId}] GameObject not available for {handler}, caching data for later application", applicationBase, _getLogIdentifier());
-                _cacheApplyState(charaData, consumedForceApplyMods, "Game object not available for application", "GameObjectUnavailable");
-                return new PairApplyPenumbraStageResult(false);
-            }
-
-            await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(_logger, penumbraCollection, objIndex.Value).ConfigureAwait(false);
-
-            _splitPapMappings(moddedPaths, out var withoutPap, out var papOnly);
-            var hasPap = papOnly.Count > 0;
-
-            await _ipcManager.Penumbra.SetTemporaryModsAsync(
-                _logger,
+            logger.LogWarning("[{applicationId}] Missing mod apply state for {handler} while penumbra update is required",
                 applicationId,
-                penumbraCollection,
-                withoutPap.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal)).ConfigureAwait(false);
+                logIdentifier);
+            runtime.CacheApplyState(consumedForceApplyMods, "Mod apply state missing for penumbra stage", "ModApplyStateMissing");
+            return new PairApplyPenumbraStageResult(false, null);
+        }
 
-            if (hasPap)
+        var objectIndex = await dalamudUtil.RunOnFrameworkThread(() => handlerForApply.GetGameObject()?.ObjectIndex).ConfigureAwait(false);
+        if (objectIndex is null)
+        {
+            logger.LogDebug("[{applicationId}] Unable to resolve object index for {handler} before penumbra apply",
+                applicationId,
+                logIdentifier);
+            runtime.CacheApplyState(consumedForceApplyMods, "Handler not available for penumbra apply", "HandlerUnavailable");
+            return new PairApplyPenumbraStageResult(false, null);
+        }
+
+        logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
+        await ipcManager.Penumbra.AssignTemporaryCollectionAsync(logger, penumbraCollection, objectIndex.Value).ConfigureAwait(false);
+
+        runtime.SplitPapMappings(moddedPaths, out var withoutPap, out var papOnly);
+        var appliedModdedPaths = withoutPap;
+
+        if (papOnly.Count > 0)
+        {
+            var removedPapCount = await animationPolicy
+                .StripIncompatiblePapAsync(handlerForApply, realization.DesiredData, modApplyState, papOnly, token)
+                .ConfigureAwait(false);
+            if (removedPapCount > 0)
             {
-                var removedPap = await _animationPolicy.StripIncompatiblePapAsync(handlerForApply, charaData, papOnly, token).ConfigureAwait(false);
-                if (removedPap > 0)
-                {
-                    _logger.LogTrace("[{applicationId}] Removed {removedPap} incompatible PAP mappings found for {handler}", applicationId, removedPap, _getLogIdentifier());
-                }
-
-                var merged = new Dictionary<(string GamePath, string? Hash), string>(withoutPap, withoutPap.Comparer);
-                foreach (var kv in papOnly)
-                {
-                    merged[kv.Key] = kv.Value;
-                }
-
-                await _ipcManager.Penumbra.SetTemporaryModsAsync(
-                    _logger,
+                logger.LogDebug("[{applicationId}] Removed {count} incompatible pap or sklb mappings for {handler}",
                     applicationId,
-                    penumbraCollection,
-                    merged.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal)).ConfigureAwait(false);
+                    removedPapCount,
+                    logIdentifier);
             }
 
-            _updateLastAppliedDataBytes(moddedPaths);
+            if (papOnly.Count > 0)
+            {
+                foreach (var (key, value) in papOnly)
+                {
+                    appliedModdedPaths[key.GamePath] = value;
+                }
+            }
         }
 
-        if (updateManip)
+        if (runtime.IsModStateAlreadyApplied(penumbraCollection, appliedModdedPaths))
         {
-            await _ipcManager.Penumbra.SetManipulationDataAsync(_logger, applicationId, penumbraCollection, charaData.ManipulationData).ConfigureAwait(false);
+            logger.LogTrace(
+                "[{applicationId}] Skipping temp files rewrite for {handler}: mod state already applied",
+                applicationId,
+                logIdentifier);
+            return new PairApplyPenumbraStageResult(true, objectIndex.Value);
         }
 
+        await ipcManager.Penumbra.SetTemporaryModsAsync(
+            logger,
+            applicationId,
+            penumbraCollection,
+            appliedModdedPaths).ConfigureAwait(false);
+
+        runtime.StoreAppliedModState(penumbraCollection, appliedModdedPaths);
         token.ThrowIfCancellationRequested();
-        return new PairApplyPenumbraStageResult(true);
+        logger.LogTrace("[BASE-{appBase}] Penumbra state applied for {handler}", applicationBase, logIdentifier);
+        return new PairApplyPenumbraStageResult(true, objectIndex.Value);
     }
 }

@@ -20,6 +20,7 @@ public sealed partial class TextureCompressionService : IDisposable
     private readonly FileCacheManager _fileCacheManager;
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly GpuProcessingService _gpuProcessingService;
+    private readonly IBc7CpuEncoderBackend[] _bc7CpuEncoderBackends;
 
     public IReadOnlyList<TextureCompressionTarget> SelectableTargets => TextureCompressionCapabilities.SelectableTargets;
     public TextureCompressionTarget DefaultTarget => TextureCompressionCapabilities.DefaultTarget;
@@ -36,6 +37,7 @@ public sealed partial class TextureCompressionService : IDisposable
         _fileCacheManager = fileCacheManager;
         _performanceConfigService = performanceConfigService;
         _gpuProcessingService = gpuProcessingService;
+        _bc7CpuEncoderBackends = CreateBc7CpuEncoderBackends();
     }
 
     public bool IsTargetSelectable(TextureCompressionTarget target)

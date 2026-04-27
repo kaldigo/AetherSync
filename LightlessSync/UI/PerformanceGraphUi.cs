@@ -99,7 +99,8 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
         ImGui.InputTextWithHint("##perfCounterFilter", "Filter counters...", ref _counterFilter, 128);
         ImGuiHelpers.ScaledDummy(4);
 
-        if (ImGui.BeginChild("##perfCounterList", new Vector2(-1, 0), true, ImGuiWindowFlags.HorizontalScrollbar))
+        using var counterList = ImRaii.Child("##perfCounterList", new Vector2(-1, 0), true, ImGuiWindowFlags.HorizontalScrollbar);
+        if (counterList)
         {
             var counters = _performanceCollector.PerformanceCounters.Keys
                 .Where(k => string.IsNullOrEmpty(_counterFilter)
@@ -137,14 +138,12 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
 
                     if (ImGui.IsItemHovered())
                     {
-                        ImGui.BeginTooltip();
+                        using var tooltip = ImRaii.Tooltip();
                         ImGui.TextUnformatted(counter);
-                        ImGui.EndTooltip();
                     }
                 }
             }
         }
-        ImGui.EndChild();
     }
 
     private void DrawGraphPanel()

@@ -17,7 +17,7 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
 
-public sealed class CharaDataFileHandler : IDisposable
+internal sealed class CharaDataFileHandler
 {
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly FileCacheManager _fileCacheManager;
@@ -30,10 +30,10 @@ public sealed class CharaDataFileHandler : IDisposable
     private readonly NotificationService _notificationService;
     private int _globalFileCounter = 0;
 
-    public CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManagerFactory fileDownloadManagerFactory, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
+    internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
             DalamudUtilService dalamudUtilService, GameObjectHandlerFactory gameObjectHandlerFactory, PlayerDataFactory playerDataFactory, NotificationService notificationService)
     {
-        _fileDownloadManager = fileDownloadManagerFactory.Create();
+        _fileDownloadManager = fileDownloadManager;
         _logger = logger;
         _fileUploadManager = fileUploadManager;
         _fileCacheManager = fileCacheManager;
@@ -91,7 +91,7 @@ public sealed class CharaDataFileHandler : IDisposable
             return null;
 
         using var tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-                        () => _dalamudUtilService.GetCharacterFromObjectTableByIndex(chara.ObjectIndex)?.Address ?? IntPtr.Zero, isWatched: false).ConfigureAwait(false);
+                        () => _dalamudUtilService.GetCharacterFromObjectTableByIndex(chara.ObjectIndex)?.Address ?? IntPtr.Zero, isPlayerRelated: false).ConfigureAwait(false);
         PlayerData.Data.CharacterData newCdata = new();
         var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);
         newCdata.SetFragment(ObjectKind.Player, fragment);
@@ -116,14 +116,8 @@ public sealed class CharaDataFileHandler : IDisposable
         return newCdata.ToAPI();
     }
 
-    public void Dispose()
-    {
-        _fileDownloadManager.Dispose();
-    }
-
     public async Task DownloadFilesAsync(GameObjectHandler tempHandler, List<FileReplacementData> missingFiles, Dictionary<string, string> modPaths, CancellationToken token)
     {
-        await _fileDownloadManager.InitiateDownloadList(tempHandler, missingFiles, token).ConfigureAwait(false);
         await _fileDownloadManager.DownloadFiles(tempHandler, missingFiles, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         foreach (var file in missingFiles.SelectMany(m => m.GamePaths, (FileEntry, GamePath) => (FileEntry.Hash, GamePath)))

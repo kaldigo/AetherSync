@@ -10,7 +10,7 @@ public class ConfigurationSaveService : IHostedService
 {
     private readonly HashSet<object> _configsToSave = [];
     private readonly ILogger<ConfigurationSaveService> _logger;
-    private readonly SemaphoreSlim _configSaveSemaphore = new(1, 1);
+    private readonly Lock _configSaveLock = new();
     private readonly CancellationTokenSource _configSaveCheckCts = new();
     public const string BackupFolder = "config_backup";
     private readonly MethodInfo _saveMethod;
@@ -29,9 +29,10 @@ public class ConfigurationSaveService : IHostedService
 
     private void OnConfigurationSave(object? sender, EventArgs e)
     {
-        _configSaveSemaphore.Wait();
-        _configsToSave.Add(sender!);
-        _configSaveSemaphore.Release();
+        lock (_configSaveLock)
+        {
+            _configsToSave.Add(sender!);
+        }
     }
 
     private async Task PeriodicSaveCheck(CancellationToken ct)
@@ -53,12 +54,13 @@ public class ConfigurationSaveService : IHostedService
 
     private async Task SaveConfigs()
     {
-        if (_configsToSave.Count == 0) return;
-
-        await _configSaveSemaphore.WaitAsync().ConfigureAwait(false);
-        var configList = _configsToSave.ToList();
-        _configsToSave.Clear();
-        _configSaveSemaphore.Release();
+        List<object> configList;
+        lock (_configSaveLock)
+        {
+            if (_configsToSave.Count == 0) return;
+            configList = _configsToSave.ToList();
+            _configsToSave.Clear();
+        }
 
         foreach (var config in configList)
         {

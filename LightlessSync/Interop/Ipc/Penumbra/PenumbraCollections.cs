@@ -13,7 +13,7 @@ public sealed class PenumbraCollections : PenumbraBase
     private readonly AssignTemporaryCollection _assignTemporaryCollection;
     private readonly DeleteTemporaryCollection _removeTemporaryCollection;
     private readonly AddTemporaryMod _addTemporaryMod;
-    private readonly RemoveTemporaryMod _removeTemporaryMod;
+    private readonly GetCollectionForObject _getCollectionForObject;
 
     public PenumbraCollections(
         ILogger logger,
@@ -25,7 +25,7 @@ public sealed class PenumbraCollections : PenumbraBase
         _assignTemporaryCollection = new AssignTemporaryCollection(pluginInterface);
         _removeTemporaryCollection = new DeleteTemporaryCollection(pluginInterface);
         _addTemporaryMod = new AddTemporaryMod(pluginInterface);
-        _removeTemporaryMod = new RemoveTemporaryMod(pluginInterface);
+        _getCollectionForObject = new GetCollectionForObject(pluginInterface);
     }
 
     public override string Name => "Penumbra.Collections";
@@ -88,9 +88,6 @@ public sealed class PenumbraCollections : PenumbraBase
 
         await DalamudUtil.RunOnFrameworkThread(() =>
         {
-            var removeResult = _removeTemporaryMod.Invoke("LightlessChara_Files", collectionId, 0);
-            logger.LogTrace("[{ApplicationId}] Removing temp files mod for {CollectionId}, Success: {Result}", applicationId, collectionId, removeResult);
-
             var addResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
             logger.LogTrace("[{ApplicationId}] Setting temp files mod for {CollectionId}, Success: {Result}", applicationId, collectionId, addResult);
         }).ConfigureAwait(false);
@@ -107,6 +104,20 @@ public sealed class PenumbraCollections : PenumbraBase
         {
             var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
             logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
+        }).ConfigureAwait(false);
+    }
+
+    public async Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
+    {
+        if (!IsAvailable)
+        {
+            return null;
+        }
+
+        return await DalamudUtil.RunOnFrameworkThread(() =>
+        {
+            var result = _getCollectionForObject.Invoke(objectIndex);
+            return (result.ObjectValid, result.IndividualSet, result.EffectiveCollection.Id, result.EffectiveCollection.Name);
         }).ConfigureAwait(false);
     }
 

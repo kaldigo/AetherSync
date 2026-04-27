@@ -3,18 +3,20 @@ using LightlessSync.Services.GpuProcessing;
 using Microsoft.Extensions.Logging;
 using SharpDX.Direct3D11;
 using SharpDX.Mathematics.Interop;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using D3D11Buffer = SharpDX.Direct3D11.Buffer;
 using MsLogger = Microsoft.Extensions.Logging.ILogger;
 using Vector2 = Nanomesh.Vector2F;
 using Vector3 = Nanomesh.Vector3F;
 using Vector3d = Nanomesh.Vector3;
 using BoneWeight = Nanomesh.BoneWeight;
-using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.ModelDecimation;
 
 internal static partial class MdlDecimator
 {
+    private const string GpuAttributeBucketBuildShaderResourceName = "LightlessSync.Services.ModelDecimation.Shaders.AttributeBucketBuild.hlsl";
     private const string GpuProtectedSeedShaderResourceName = "LightlessSync.Services.ModelDecimation.Shaders.ProtectedSeed.hlsl";
     private const string GpuProtectedExpandShaderResourceName = "LightlessSync.Services.ModelDecimation.Shaders.ProtectedExpand.hlsl";
     private const string GpuAttributeProtectionShaderResourceName = "LightlessSync.Services.ModelDecimation.Shaders.AttributeProtection.hlsl";
@@ -25,6 +27,7 @@ internal static partial class MdlDecimator
     private const int GpuAttributeThreadGroupSize = 64;
     private const int GpuAverageEdgeLengthThreadGroupSize = 128;
 
+    private static readonly Lazy<byte[]> GpuAttributeBucketBuildShaderBytecode = new(CreateGpuAttributeBucketBuildShaderBytecode);
     private static readonly Lazy<byte[]> GpuProtectedSeedShaderBytecode = new(CreateGpuProtectedSeedShaderBytecode);
     private static readonly Lazy<byte[]> GpuProtectedExpandShaderBytecode = new(CreateGpuProtectedExpandShaderBytecode);
     private static readonly Lazy<byte[]> GpuAttributeProtectionShaderBytecode = new(CreateGpuAttributeProtectionShaderBytecode);
@@ -39,6 +42,7 @@ internal static partial class MdlDecimator
         bool expand,
         DecimationGpuContext gpuContext,
         MsLogger logger,
+        GpuComponentInputCache? gpuInputCache,
         out bool[]? protectedVertices)
     {
         protectedVertices = null;
@@ -47,10 +51,17 @@ internal static partial class MdlDecimator
             return false;
         }
 
-        var gpuDistances = new float[vertexCount];
-        Array.Fill(gpuDistances, float.PositiveInfinity);
-        Array.Copy(distanceSq, 0, gpuDistances, 0, Math.Min(vertexCount, distanceSq.Length));
-        var gpuIndices = BuildUnsignedIndexBuffer(indices);
+        var gpuIndices = expand
+            ? gpuInputCache?.GetIndices() ?? BuildUnsignedIndexBuffer(indices)
+            : [];
+        var reuseBodyDistance = gpuContext.TryGetLastBodyDistanceShaderResource(distanceSq, vertexCount, out var reusedDistanceView);
+        float[]? gpuDistances = null;
+        if (!reuseBodyDistance)
+        {
+            gpuDistances = new float[vertexCount];
+            Array.Fill(gpuDistances, float.PositiveInfinity);
+            Array.Copy(distanceSq, 0, gpuDistances, 0, Math.Min(vertexCount, distanceSq.Length));
+        }
 
         bool[]? computedProtectedVertices = null;
         var success = GpuFallbackPolicy.TryRun(
@@ -61,107 +72,119 @@ internal static partial class MdlDecimator
                 var gpuJob = gpuContext.GpuJobContext;
                 var seedShader = gpuContext.GetProtectedSeedShader();
                 var expandShader = gpuContext.GetProtectedExpandShader();
+                var operationTelemetry = default(GpuTelemetryData);
                 var totalStart = GpuTelemetry.BeginStage();
                 GCHandle seedConstantsHandle = default;
                 GCHandle expandConstantsHandle = default;
                 var seedConstantsPinned = false;
                 var expandConstantsPinned = false;
-                PooledStructuredBuffer? distanceBuffer = null;
-                PooledStructuredBuffer? seedMaskBuffer = null;
-                PooledStructuredBuffer? expandMaskBuffer = null;
-                PooledStructuredBuffer? indexBuffer = null;
                 try
                 {
                     var uploadStart = GpuTelemetry.BeginStage();
-                    distanceBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuDistances);
-                    var distanceView = distanceBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    seedMaskBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, vertexCount, includeShaderResource: true);
-                    var seedMaskView = seedMaskBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
-                    var seedMaskReadView = seedMaskBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing shader resource view.");
-
-                    var seedConstants =
-                        new[]
-                        {
-                            new GpuProtectedSeedConstants(
-                                (uint)vertexCount,
-                                thresholdSq,
-                                0u,
-                                0u),
-                        };
-                    using var seedConstantsBuffer = CreateConstantBuffer(gpuJob.Device, seedConstants, out seedConstantsHandle);
-                    seedConstantsPinned = true;
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Upload, uploadStart);
-
-                    var dispatchStart = GpuTelemetry.BeginStage();
-                    var seedGroupCount = (vertexCount + GpuProtectedThreadGroupSize - 1) / GpuProtectedThreadGroupSize;
-                    using (var dispatch = new GpuDispatchBindingScope(gpuJob.Context, seedShader))
+                    ShaderResourceView distanceView;
+                    if (reuseBodyDistance)
                     {
-                        gpuJob.Context.ClearUnorderedAccessView(seedMaskView, new RawInt4());
-                        dispatch.SetConstantBuffer(0, seedConstantsBuffer);
-                        dispatch.SetShaderResource(0, distanceView);
-                        dispatch.SetUnorderedAccessView(0, seedMaskView);
-                        dispatch.Dispatch(seedGroupCount, 1, 1);
+                        distanceView = reusedDistanceView
+                            ?? throw new InvalidOperationException("GPU body distance workspace missing shader resource view.");
+                    }
+                    else
+                    {
+                        var distanceWorkspace = gpuContext.GetOrCreateProtectedDistanceWorkspace();
+                        distanceWorkspace.EnsureCapacity(gpuJob.Device, vertexCount);
+                        distanceWorkspace.Upload(gpuJob.Context, gpuDistances!, vertexCount);
+                        distanceView = distanceWorkspace.ShaderResourceView
+                            ?? throw new InvalidOperationException("Protected distance workspace missing shader resource view.");
                     }
 
-                    D3D11Buffer finalMaskBuffer = seedMaskBuffer.Buffer;
-                    if (expand && gpuIndices.Length >= 3)
+                    D3D11Buffer outputBuffer;
+                    UnorderedAccessView outputView;
+                    ShaderResourceView? indexView = null;
+                    if (expand)
                     {
                         var triangleCount = gpuIndices.Length / 3;
-                        if (triangleCount > 0)
+                        if (triangleCount <= 0)
                         {
-                            expandMaskBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, vertexCount);
-                            gpuJob.Context.CopyResource(seedMaskBuffer.Buffer, expandMaskBuffer.Buffer);
-                            var expandMaskView = expandMaskBuffer.UnorderedAccessView
-                                ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
-
-                            indexBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuIndices);
-                            var indexView = indexBuffer.ShaderResourceView
-                                ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-
-                            var expandConstants =
-                                new[]
-                                {
-                                    new GpuProtectedExpandConstants(
-                                        (uint)vertexCount,
-                                        (uint)triangleCount,
-                                        0u,
-                                        0u),
-                                };
-                            _ = expandConstants[0].TriangleCount;
-                            using var expandConstantsBuffer = CreateConstantBuffer(gpuJob.Device, expandConstants, out expandConstantsHandle);
-                            expandConstantsPinned = true;
-
-                            var expandGroupCount = (triangleCount + GpuProtectedThreadGroupSize - 1) / GpuProtectedThreadGroupSize;
-                            using (var expandDispatch = new GpuDispatchBindingScope(gpuJob.Context, expandShader))
-                            {
-                                expandDispatch.SetConstantBuffer(0, expandConstantsBuffer);
-                                expandDispatch.SetShaderResource(0, seedMaskReadView);
-                                expandDispatch.SetShaderResource(1, indexView);
-                                expandDispatch.SetUnorderedAccessView(0, expandMaskView);
-                                expandDispatch.Dispatch(expandGroupCount, 1, 1);
-                            }
-
-                            GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Dispatch, dispatchStart);
-                            var readbackStart = GpuTelemetry.BeginStage();
-                            var expandMask = ReadBackUInts(gpuJob.Device, gpuJob.Context, expandMaskBuffer.Buffer, vertexCount, gpuJob.ResourcePool);
-                            GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Readback, readbackStart);
-                            computedProtectedVertices = ConvertMaskToBoolArray(expandMask, vertexCount);
-                            GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Total, totalStart);
-                            GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "protected vertices", gpuJob.Telemetry);
-                            return true;
+                            return false;
                         }
+
+                        var indexWorkspace = gpuContext.GetOrCreateSharedIndexWorkspace();
+                        indexWorkspace.EnsureCapacity(gpuJob.Device, gpuIndices.Length);
+                        indexWorkspace.Upload(gpuJob.Context, gpuIndices, gpuIndices.Length);
+                        indexView = indexWorkspace.ShaderResourceView
+                            ?? throw new InvalidOperationException("Shared GPU index workspace missing shader resource view.");
+
+                        var expandMaskWorkspace = gpuContext.GetOrCreateProtectedExpandMaskWorkspace();
+                        expandMaskWorkspace.EnsureCapacity(gpuJob.Device, vertexCount);
+                        outputBuffer = expandMaskWorkspace.Buffer;
+                        outputView = expandMaskWorkspace.UnorderedAccessView
+                            ?? throw new InvalidOperationException("Protected expand mask workspace missing unordered access view.");
+
+                        var expandConstants =
+                            new[]
+                            {
+                                new GpuProtectedExpandConstants(
+                                    (uint)vertexCount,
+                                    (uint)triangleCount,
+                                    thresholdSq,
+                                    0u),
+                            };
+                        using var expandConstantsBuffer = CreateConstantBuffer(gpuJob.Device, expandConstants, out expandConstantsHandle);
+                        expandConstantsPinned = true;
+                        GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Upload, uploadStart);
+
+                        var dispatchStart = GpuTelemetry.BeginStage();
+                        using (var expandDispatch = new GpuDispatchBindingScope(gpuJob.Context, expandShader))
+                        {
+                            gpuJob.Context.ClearUnorderedAccessView(outputView, new RawInt4());
+                            expandDispatch.SetConstantBuffer(0, expandConstantsBuffer);
+                            expandDispatch.SetShaderResource(0, distanceView);
+                            expandDispatch.SetShaderResource(1, indexView);
+                            expandDispatch.SetUnorderedAccessView(0, outputView);
+                            expandDispatch.Dispatch((triangleCount + GpuProtectedThreadGroupSize - 1) / GpuProtectedThreadGroupSize, 1, 1);
+                        }
+
+                        GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Dispatch, dispatchStart);
+                    }
+                    else
+                    {
+                        var seedMaskWorkspace = gpuContext.GetOrCreateProtectedSeedMaskWorkspace();
+                        seedMaskWorkspace.EnsureCapacity(gpuJob.Device, vertexCount);
+                        outputBuffer = seedMaskWorkspace.Buffer;
+                        outputView = seedMaskWorkspace.UnorderedAccessView
+                            ?? throw new InvalidOperationException("Protected seed mask workspace missing unordered access view.");
+
+                        var seedConstants =
+                            new[]
+                            {
+                                new GpuProtectedSeedConstants(
+                                    (uint)vertexCount,
+                                    thresholdSq,
+                                    0u,
+                                    0u),
+                            };
+                        using var seedConstantsBuffer = CreateConstantBuffer(gpuJob.Device, seedConstants, out seedConstantsHandle);
+                        seedConstantsPinned = true;
+                        GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Upload, uploadStart);
+
+                        var dispatchStart = GpuTelemetry.BeginStage();
+                        using (var dispatch = new GpuDispatchBindingScope(gpuJob.Context, seedShader))
+                        {
+                            gpuJob.Context.ClearUnorderedAccessView(outputView, new RawInt4());
+                            dispatch.SetConstantBuffer(0, seedConstantsBuffer);
+                            dispatch.SetShaderResource(0, distanceView);
+                            dispatch.SetUnorderedAccessView(0, outputView);
+                            dispatch.Dispatch((vertexCount + GpuProtectedThreadGroupSize - 1) / GpuProtectedThreadGroupSize, 1, 1);
+                        }
+
+                        GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Dispatch, dispatchStart);
                     }
 
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Dispatch, dispatchStart);
-                    var seedReadbackStart = GpuTelemetry.BeginStage();
-                    var seedMask = ReadBackUInts(gpuJob.Device, gpuJob.Context, finalMaskBuffer, vertexCount, gpuJob.ResourcePool);
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Readback, seedReadbackStart);
-                    computedProtectedVertices = ConvertMaskToBoolArray(seedMask, vertexCount);
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Total, totalStart);
-                    GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "protected vertices", gpuJob.Telemetry);
+                    var readbackStart = GpuTelemetry.BeginStage();
+                    var outputMask = ReadBackUInts(gpuJob.Device, gpuJob.Context, outputBuffer, vertexCount, gpuJob.ResourcePool);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Readback, readbackStart);
+                    computedProtectedVertices = ConvertMaskToBoolArray(outputMask, vertexCount);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Total, totalStart);
+                    GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "protected vertices", operationTelemetry);
                     return true;
                 }
                 finally
@@ -175,11 +198,6 @@ internal static partial class MdlDecimator
                     {
                         seedConstantsHandle.Free();
                     }
-
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, indexBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, expandMaskBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, seedMaskBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, distanceBuffer);
                 }
             },
             gpuContext.GpuProcessingService,
@@ -193,51 +211,23 @@ internal static partial class MdlDecimator
 
     private static bool TryBuildAttributeProtectedVerticesWithGpu(
         DecodedMeshData decoded,
-        VertexFormat format,
         ModelDecimationAdvancedSettings tuning,
-        AttributePair[] pairs,
         DecimationGpuContext gpuContext,
         MsLogger logger,
+        GpuComponentInputCache? gpuInputCache,
+        AttributeProtectionContext context,
         out bool[]? protectedVertices)
     {
         protectedVertices = null;
-        var vertexCount = decoded.Positions.Length;
-        if (vertexCount == 0 || pairs.Length == 0)
+        var vertexCount = context.VertexCount;
+        var bucketCount = ComputeGpuAttributeBucketCount(vertexCount);
+        if (bucketCount <= 0)
         {
             return false;
         }
 
-        var uvChannels = decoded.UvChannels;
-        var hasUv = format.UvChannelCount > 0
-            && uvChannels != null
-            && uvChannels.Length > 0
-            && tuning.UvSimilarityThreshold >= 0f;
-        var normals = decoded.Normals;
-        var hasNormals = format.HasNormals
-            && normals != null
-            && normals.Length == vertexCount;
-        var boneWeights = decoded.BoneWeights;
-        var hasBones = format.HasSkinning
-            && boneWeights != null
-            && boneWeights.Length == vertexCount
-            && tuning.BoneWeightSimilarityThreshold > 0f;
-        if (!hasUv && !hasBones && !hasNormals)
-        {
-            return false;
-        }
-
-        var gpuPairs = BuildGpuAttributePairs(pairs);
-        if (gpuPairs.Length == 0)
-        {
-            return false;
-        }
-
-        var uvChannelCount = Math.Min(Math.Min(format.UvChannelCount, 4), uvChannels?.Length ?? 0);
-        var uvScalarMask = BuildGpuUvScalarMask(format, uvChannelCount);
-        var gpuUv01 = BuildGpuUvPack01(vertexCount, uvChannels, uvChannelCount);
-        var gpuUv23 = BuildGpuUvPack23(vertexCount, uvChannels, uvChannelCount);
-        var gpuNormals = BuildGpuNormals(vertexCount, normals, hasNormals);
-        var gpuBoneWeights = BuildGpuBoneWeights(vertexCount, boneWeights, hasBones);
+        var telemetryNote =
+            $"vertices={vertexCount} duplicateVertices={context.Shape.DuplicateVertexCount} candidatePairs={context.Shape.CandidatePairCount} largestBucket={context.Shape.LargestBucketSize}";
 
         bool[]? computedProtectedVertices = null;
         var success = GpuFallbackPolicy.TryRun(
@@ -246,109 +236,162 @@ internal static partial class MdlDecimator
                 gpuContext.CancellationToken.ThrowIfCancellationRequested();
 
                 var gpuJob = gpuContext.GpuJobContext;
+                var buildShader = gpuContext.GetAttributeBucketBuildShader();
                 var shader = gpuContext.GetAttributeProtectionShader();
+                var operationTelemetry = default(GpuTelemetryData);
                 var totalStart = GpuTelemetry.BeginStage();
+                GCHandle buildConstantsHandle = default;
                 GCHandle constantsHandle = default;
+                var buildConstantsPinned = false;
                 var constantsPinned = false;
-                PooledStructuredBuffer? pairBuffer = null;
-                PooledStructuredBuffer? uv01Buffer = null;
-                PooledStructuredBuffer? uv23Buffer = null;
-                PooledStructuredBuffer? normalBuffer = null;
-                PooledStructuredBuffer? boneBuffer = null;
-                PooledStructuredBuffer? outputBuffer = null;
                 try
                 {
                     var uploadStart = GpuTelemetry.BeginStage();
-                    pairBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuPairs);
-                    uv01Buffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuUv01);
-                    uv23Buffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuUv23);
-                    normalBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuNormals);
-                    boneBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuBoneWeights);
-                    outputBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, vertexCount);
-                    var pairView = pairBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var uv01View = uv01Buffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var uv23View = uv23Buffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var normalView = normalBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var boneView = boneBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var outputView = outputBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
+                    var gpuPositions = gpuInputCache?.GetPositions() ?? BuildGpuPositions(decoded.Positions);
+                    var gpuUv01 = gpuInputCache?.GetUvPack01() ?? BuildGpuUvPack01(vertexCount, decoded.UvChannels, context.UvChannelCount);
+                    var gpuUv23 = gpuInputCache?.GetUvPack23() ?? BuildGpuUvPack23(vertexCount, decoded.UvChannels, context.UvChannelCount);
+                    var gpuNormals = gpuInputCache?.GetNormals() ?? BuildGpuNormals(vertexCount, decoded.Normals, context.HasNormals);
+                    var gpuBoneWeights = gpuInputCache?.GetBoneWeights() ?? BuildGpuBoneWeights(vertexCount, decoded.BoneWeights, context.HasBones);
+                    var positionWorkspace = gpuContext.GetOrCreateSharedPositionWorkspace();
+                    positionWorkspace.EnsureCapacity(gpuJob.Device, gpuPositions.Length);
+                    positionWorkspace.Upload(gpuJob.Context, gpuPositions, gpuPositions.Length);
+                    var uv01Workspace = gpuContext.GetOrCreateAttributeUv01Workspace();
+                    uv01Workspace.EnsureCapacity(gpuJob.Device, gpuUv01.Length);
+                    uv01Workspace.Upload(gpuJob.Context, gpuUv01, gpuUv01.Length);
+                    var uv23Workspace = gpuContext.GetOrCreateAttributeUv23Workspace();
+                    uv23Workspace.EnsureCapacity(gpuJob.Device, gpuUv23.Length);
+                    uv23Workspace.Upload(gpuJob.Context, gpuUv23, gpuUv23.Length);
+                    var normalWorkspace = gpuContext.GetOrCreateAttributeNormalWorkspace();
+                    normalWorkspace.EnsureCapacity(gpuJob.Device, gpuNormals.Length);
+                    normalWorkspace.Upload(gpuJob.Context, gpuNormals, gpuNormals.Length);
+                    var boneWorkspace = gpuContext.GetOrCreateAttributeBoneWorkspace();
+                    boneWorkspace.EnsureCapacity(gpuJob.Device, gpuBoneWeights.Length);
+                    boneWorkspace.Upload(gpuJob.Context, gpuBoneWeights, gpuBoneWeights.Length);
+                    var bucketHeadWorkspace = gpuContext.GetOrCreateAttributeBucketHeadWorkspace();
+                    bucketHeadWorkspace.EnsureCapacity(gpuJob.Device, bucketCount);
+                    var bucketNextWorkspace = gpuContext.GetOrCreateAttributeBucketNextWorkspace();
+                    bucketNextWorkspace.EnsureCapacity(gpuJob.Device, vertexCount);
+                    var outputWorkspace = gpuContext.GetOrCreateAttributeProtectionOutputWorkspace();
+                    outputWorkspace.EnsureCapacity(gpuJob.Device, vertexCount);
+                    var positionView = positionWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Shared position workspace missing shader resource view.");
+                    var uv01View = uv01Workspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute uv01 workspace missing shader resource view.");
+                    var uv23View = uv23Workspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute uv23 workspace missing shader resource view.");
+                    var normalView = normalWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute normal workspace missing shader resource view.");
+                    var boneView = boneWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute bone workspace missing shader resource view.");
+                    var bucketHeadReadView = bucketHeadWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute bucket head workspace missing shader resource view.");
+                    var bucketHeadWriteView = bucketHeadWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Attribute bucket head workspace missing unordered access view.");
+                    var bucketNextReadView = bucketNextWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Attribute bucket next workspace missing shader resource view.");
+                    var bucketNextWriteView = bucketNextWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Attribute bucket next workspace missing unordered access view.");
+                    var outputView = outputWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Attribute protection output workspace missing unordered access view.");
+                    gpuJob.Context.ClearUnorderedAccessView(bucketHeadWriteView, new RawInt4(-1, -1, -1, -1));
                     gpuJob.Context.ClearUnorderedAccessView(outputView, new RawInt4());
 
                     uint flags = 0u;
-                    if (hasUv)
+                    if (context.HasUv)
                     {
                         flags |= 1u;
                     }
 
-                    if (hasBones)
+                    if (context.HasBones)
                     {
                         flags |= 2u;
                     }
 
-                    if (hasNormals)
+                    if (context.HasNormals)
                     {
                         flags |= 4u;
                     }
+
+                    var positionScale = (float)ProtectedVertexPositionScale;
+                    var buildConstants =
+                        new[]
+                        {
+                            new GpuAttributeBucketBuildConstants(
+                                (uint)vertexCount,
+                                (uint)(bucketCount - 1),
+                                positionScale,
+                                uint.MaxValue),
+                        };
+                    using var buildConstantsBuffer = CreateConstantBuffer(gpuJob.Device, buildConstants, out buildConstantsHandle);
+                    buildConstantsPinned = true;
 
                     var constants =
                         new[]
                         {
                             new GpuAttributeProtectionConstants(
-                                (uint)gpuPairs.Length,
                                 (uint)vertexCount,
-                                (uint)uvChannelCount,
+                                (uint)(bucketCount - 1),
+                                (uint)context.UvChannelCount,
                                 flags,
                                 tuning.UvSimilarityThreshold * tuning.UvSimilarityThreshold,
                                 tuning.BoneWeightSimilarityThreshold,
                                 MathF.Cos(MathF.Max(0f, tuning.NormalSimilarityThresholdDegrees) * (MathF.PI / 180f)),
-                                uvScalarMask),
+                                positionScale,
+                                context.UvScalarMask,
+                                0u,
+                                0u,
+                                0u),
                         };
                     _ = constants[0].Flags;
                     using var constantsBuffer = CreateConstantBuffer(gpuJob.Device, constants, out constantsHandle);
                     constantsPinned = true;
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Upload, uploadStart);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Upload, uploadStart);
 
                     var dispatchStart = GpuTelemetry.BeginStage();
-                    var groupCount = (gpuPairs.Length + GpuAttributeThreadGroupSize - 1) / GpuAttributeThreadGroupSize;
+                    var groupCount = (vertexCount + GpuAttributeThreadGroupSize - 1) / GpuAttributeThreadGroupSize;
+                    using (var buildDispatch = new GpuDispatchBindingScope(gpuJob.Context, buildShader))
+                    {
+                        buildDispatch.SetConstantBuffer(0, buildConstantsBuffer);
+                        buildDispatch.SetShaderResource(0, positionView);
+                        buildDispatch.SetUnorderedAccessView(0, bucketHeadWriteView);
+                        buildDispatch.SetUnorderedAccessView(1, bucketNextWriteView);
+                        buildDispatch.Dispatch(groupCount, 1, 1);
+                    }
+
                     using (var dispatch = new GpuDispatchBindingScope(gpuJob.Context, shader))
                     {
                         dispatch.SetConstantBuffer(0, constantsBuffer);
-                        dispatch.SetShaderResource(0, pairView);
-                        dispatch.SetShaderResource(1, uv01View);
-                        dispatch.SetShaderResource(2, uv23View);
-                        dispatch.SetShaderResource(3, boneView);
-                        dispatch.SetShaderResource(4, normalView);
+                        dispatch.SetShaderResource(0, positionView);
+                        dispatch.SetShaderResource(1, bucketHeadReadView);
+                        dispatch.SetShaderResource(2, bucketNextReadView);
+                        dispatch.SetShaderResource(3, uv01View);
+                        dispatch.SetShaderResource(4, uv23View);
+                        dispatch.SetShaderResource(5, boneView);
+                        dispatch.SetShaderResource(6, normalView);
                         dispatch.SetUnorderedAccessView(0, outputView);
                         dispatch.Dispatch(groupCount, 1, 1);
                     }
 
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Dispatch, dispatchStart);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Dispatch, dispatchStart);
                     var readbackStart = GpuTelemetry.BeginStage();
-                    var outputMask = ReadBackUInts(gpuJob.Device, gpuJob.Context, outputBuffer.Buffer, vertexCount, gpuJob.ResourcePool);
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Readback, readbackStart);
+                    var outputMask = ReadBackUInts(gpuJob.Device, gpuJob.Context, outputWorkspace.Buffer, vertexCount, gpuJob.ResourcePool);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Readback, readbackStart);
                     computedProtectedVertices = ConvertMaskToBoolArray(outputMask, vertexCount);
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Total, totalStart);
-                    GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "attribute protected vertices", gpuJob.Telemetry);
+                    GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Total, totalStart);
+                    GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "attribute protected vertices", operationTelemetry, telemetryNote);
                     return true;
                 }
                 finally
                 {
+                    if (buildConstantsPinned)
+                    {
+                        buildConstantsHandle.Free();
+                    }
+
                     if (constantsPinned)
                     {
                         constantsHandle.Free();
                     }
-
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, outputBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, boneBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, normalBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, uv23Buffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, uv01Buffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, pairBuffer);
                 }
             },
             gpuContext.GpuProcessingService,
@@ -365,6 +408,7 @@ internal static partial class MdlDecimator
         int[] indices,
         DecimationGpuContext gpuContext,
         MsLogger logger,
+        GpuComponentInputCache? gpuInputCache,
         out float averageEdgeLength)
     {
         averageEdgeLength = 0f;
@@ -379,8 +423,8 @@ internal static partial class MdlDecimator
             return false;
         }
 
-        var gpuPositions = BuildGpuPositions(positions);
-        var gpuIndices = BuildUnsignedIndexBuffer(indices);
+        var gpuPositions = gpuInputCache?.GetPositions() ?? BuildGpuPositions(positions);
+        var gpuIndices = gpuInputCache?.GetIndices() ?? BuildUnsignedIndexBuffer(indices);
         if (gpuPositions.Length == 0 || gpuIndices.Length < 3)
         {
             return false;
@@ -407,31 +451,33 @@ internal static partial class MdlDecimator
                 GCHandle reduceConstantsHandle = default;
                 var constantsPinned = false;
                 var reduceConstantsPinned = false;
-                PooledStructuredBuffer? positionsBuffer = null;
-                PooledStructuredBuffer? indicesBuffer = null;
-                PooledStructuredBuffer? groupSumBuffer = null;
-                PooledStructuredBuffer? groupCountBuffer = null;
-                PooledStructuredBuffer? reducedSumBuffer = null;
-                PooledStructuredBuffer? reducedCountBuffer = null;
                 try
                 {
                     var uploadStart = GpuTelemetry.BeginStage();
-                    positionsBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuPositions);
-                    indicesBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuIndices);
-                    groupSumBuffer = RentStructuredReadWriteBuffer<float>(gpuJob.ResourcePool, gpuJob.Device, groupCount, includeShaderResource: true);
-                    groupCountBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, groupCount, includeShaderResource: true);
-                    var positionsView = positionsBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var indicesView = indicesBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var groupSumWriteView = groupSumBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
-                    var groupSumReadView = groupSumBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing shader resource view.");
-                    var groupCountWriteView = groupCountBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
-                    var groupCountReadView = groupCountBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing shader resource view.");
+                    var positionWorkspace = gpuContext.GetOrCreateSharedPositionWorkspace();
+                    positionWorkspace.EnsureCapacity(gpuJob.Device, gpuPositions.Length);
+                    positionWorkspace.Upload(gpuJob.Context, gpuPositions, gpuPositions.Length);
+                    var indexWorkspace = gpuContext.GetOrCreateSharedIndexWorkspace();
+                    indexWorkspace.EnsureCapacity(gpuJob.Device, gpuIndices.Length);
+                    indexWorkspace.Upload(gpuJob.Context, gpuIndices, gpuIndices.Length);
+                    var groupSumWorkspace = gpuContext.GetOrCreateAverageEdgeGroupSumWorkspace();
+                    groupSumWorkspace.EnsureCapacity(gpuJob.Device, groupCount);
+                    var groupCountWorkspace = gpuContext.GetOrCreateAverageEdgeGroupCountWorkspace();
+                    groupCountWorkspace.EnsureCapacity(gpuJob.Device, groupCount);
+                    var reducedPairWorkspace = gpuContext.GetOrCreateAverageEdgeReducedPairWorkspace();
+                    reducedPairWorkspace.EnsureCapacity(gpuJob.Device, 2);
+                    var positionsView = positionWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Average edge position workspace missing shader resource view.");
+                    var indicesView = indexWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Shared GPU index workspace missing shader resource view.");
+                    var groupSumWriteView = groupSumWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Average edge sum workspace missing unordered access view.");
+                    var groupSumReadView = groupSumWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Average edge sum workspace missing shader resource view.");
+                    var groupCountWriteView = groupCountWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Average edge count workspace missing unordered access view.");
+                    var groupCountReadView = groupCountWorkspace.ShaderResourceView
+                        ?? throw new InvalidOperationException("Average edge count workspace missing shader resource view.");
 
                     var constants =
                         new[]
@@ -458,12 +504,8 @@ internal static partial class MdlDecimator
                         dispatch.Dispatch(groupCount, 1, 1);
                     }
 
-                    reducedSumBuffer = RentStructuredReadWriteBuffer<float>(gpuJob.ResourcePool, gpuJob.Device, 1);
-                    var reducedSumView = reducedSumBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
-                    reducedCountBuffer = RentStructuredReadWriteBuffer<uint>(gpuJob.ResourcePool, gpuJob.Device, 1);
-                    var reducedCountView = reducedCountBuffer.UnorderedAccessView
-                        ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
+                    var reducedPairView = reducedPairWorkspace.UnorderedAccessView
+                        ?? throw new InvalidOperationException("Average edge reduce workspace missing unordered access view.");
 
                     var reduceConstants =
                         new[]
@@ -482,24 +524,22 @@ internal static partial class MdlDecimator
                         reduceDispatch.SetConstantBuffer(0, reduceConstantsBuffer);
                         reduceDispatch.SetShaderResource(0, groupSumReadView);
                         reduceDispatch.SetShaderResource(1, groupCountReadView);
-                        reduceDispatch.SetUnorderedAccessView(0, reducedSumView);
-                        reduceDispatch.SetUnorderedAccessView(1, reducedCountView);
+                        reduceDispatch.SetUnorderedAccessView(0, reducedPairView);
                         reduceDispatch.Dispatch(1, 1, 1);
                     }
 
                     GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Dispatch, dispatchStart);
                     var readbackStart = GpuTelemetry.BeginStage();
-                    var totalSum = ReadBackDistances(gpuJob.Device, gpuJob.Context, reducedSumBuffer.Buffer, 1, gpuJob.ResourcePool);
-                    var totalCount = ReadBackUInts(gpuJob.Device, gpuJob.Context, reducedCountBuffer.Buffer, 1, gpuJob.ResourcePool);
+                    var reducedPair = ReadBackUInts(gpuJob.Device, gpuJob.Context, reducedPairWorkspace.Buffer, 2, gpuJob.ResourcePool);
                     GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Readback, readbackStart);
                     GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Total, totalStart);
                     GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "average edge length", operationTelemetry);
-                    if (totalSum.Length == 0 || totalCount.Length == 0 || totalCount[0] == 0u)
+                    if (reducedPair.Length < 2 || reducedPair[1] == 0u)
                     {
                         return false;
                     }
 
-                    computedAverage = totalSum[0] / totalCount[0];
+                    computedAverage = BitConverter.UInt32BitsToSingle(reducedPair[0]) / reducedPair[1];
                     return float.IsFinite(computedAverage) && computedAverage > 0f;
                 }
                 finally
@@ -513,13 +553,6 @@ internal static partial class MdlDecimator
                     {
                         constantsHandle.Free();
                     }
-
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, reducedCountBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, reducedSumBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, groupCountBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, groupSumBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, indicesBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, positionsBuffer);
                 }
             },
             gpuContext.GpuProcessingService,
@@ -575,15 +608,21 @@ internal static partial class MdlDecimator
         return output;
     }
 
-    private static GpuUInt2[] BuildGpuAttributePairs(AttributePair[] pairs)
+    private static int ComputeGpuAttributeBucketCount(int vertexCount)
     {
-        var output = new GpuUInt2[pairs.Length];
-        for (var i = 0; i < pairs.Length; i++)
+        if (vertexCount <= 0)
         {
-            output[i] = new GpuUInt2((uint)pairs[i].First, (uint)pairs[i].Current);
+            return 0;
         }
 
-        return output;
+        var required = Math.Max(64, checked(vertexCount * 4));
+        var bucketCount = 1;
+        while (bucketCount < required && bucketCount <= int.MaxValue / 2)
+        {
+            bucketCount <<= 1;
+        }
+
+        return bucketCount < required ? required : bucketCount;
     }
 
     private static GpuFloat4[] BuildGpuUvPack01(int vertexCount, Vector2[][]? uvChannels, int uvChannelCount)
@@ -704,6 +743,9 @@ internal static partial class MdlDecimator
     private static byte[] CreateGpuProtectedExpandShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuProtectedExpandShaderResourceName, "gpu protected expand shader");
 
+    private static byte[] CreateGpuAttributeBucketBuildShaderBytecode()
+        => CreateGpuComputeShaderBytecode(GpuAttributeBucketBuildShaderResourceName, "gpu attribute bucket build shader");
+
     private static byte[] CreateGpuAttributeProtectionShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuAttributeProtectionShaderResourceName, "gpu attribute protection shader", entryPoint: "CSMain");
 
@@ -714,51 +756,118 @@ internal static partial class MdlDecimator
         => CreateGpuComputeShaderBytecode(GpuAverageEdgeLengthReduceShaderResourceName, "gpu average edge length reduce shader");
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly struct GpuProtectedSeedConstants(uint vertexCount, float thresholdSq, uint padding0, uint padding1)
+    private readonly struct GpuProtectedSeedConstants
     {
-        public readonly uint VertexCount = vertexCount;
-        public readonly float ThresholdSq = thresholdSq;
-        public readonly uint Padding0 = padding0;
-        public readonly uint Padding1 = padding1;
+        public GpuProtectedSeedConstants(uint vertexCount, float thresholdSq, uint padding0, uint padding1)
+        {
+            VertexCount = vertexCount;
+            ThresholdSq = thresholdSq;
+            Padding0 = padding0;
+            Padding1 = padding1;
+        }
+
+        public readonly uint VertexCount;
+        public readonly float ThresholdSq;
+        public readonly uint Padding0;
+        public readonly uint Padding1;
+    }
+
+    [SuppressMessage("Major Code Smell", "S4487", Justification = "used for D3D11 constant buffer upload layout")]
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct GpuProtectedExpandConstants
+    {
+        public GpuProtectedExpandConstants(uint vertexCount, uint triangleCount, float thresholdSq, uint padding0)
+        {
+            VertexCount = vertexCount;
+            TriangleCount = triangleCount;
+            ThresholdSq = thresholdSq;
+            Padding0 = padding0;
+        }
+
+        public readonly uint VertexCount;
+        public readonly uint TriangleCount;
+        public readonly float ThresholdSq;
+        public readonly uint Padding0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly struct GpuProtectedExpandConstants(uint vertexCount, uint triangleCount, uint padding0, uint padding1)
+    private readonly struct GpuAttributeBucketBuildConstants
     {
-        public readonly uint VertexCount = vertexCount;
-        public readonly uint TriangleCount = triangleCount;
-        public readonly uint Padding0 = padding0;
-        public readonly uint Padding1 = padding1;
+        public GpuAttributeBucketBuildConstants(uint vertexCount, uint bucketMask, float positionScale, uint invalidIndex)
+        {
+            VertexCount = vertexCount;
+            BucketMask = bucketMask;
+            PositionScale = positionScale;
+            InvalidIndex = invalidIndex;
+        }
+
+        public readonly uint VertexCount;
+        public readonly uint BucketMask;
+        public readonly float PositionScale;
+        public readonly uint InvalidIndex;
+    }
+
+    [SuppressMessage("Major Code Smell", "S4487", Justification = "used for D3D11 constant buffer upload layout")]
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct GpuAttributeProtectionConstants
+    {
+        public GpuAttributeProtectionConstants(
+            uint vertexCount,
+            uint bucketMask,
+            uint uvChannelCount,
+            uint flags,
+            float uvThresholdSq,
+            float boneThreshold,
+            float normalThresholdCos,
+            float positionScale,
+            uint uvScalarMask,
+            uint padding0,
+            uint padding1,
+            uint padding2)
+        {
+            VertexCount = vertexCount;
+            BucketMask = bucketMask;
+            UvChannelCount = uvChannelCount;
+            Flags = flags;
+            UvThresholdSq = uvThresholdSq;
+            BoneThreshold = boneThreshold;
+            NormalThresholdCos = normalThresholdCos;
+            PositionScale = positionScale;
+            UvScalarMask = uvScalarMask;
+            Padding0 = padding0;
+            Padding1 = padding1;
+            Padding2 = padding2;
+        }
+
+        public readonly uint VertexCount;
+        public readonly uint BucketMask;
+        public readonly uint UvChannelCount;
+        public readonly uint Flags;
+        public readonly float UvThresholdSq;
+        public readonly float BoneThreshold;
+        public readonly float NormalThresholdCos;
+        public readonly float PositionScale;
+        public readonly uint UvScalarMask;
+        public readonly uint Padding0;
+        public readonly uint Padding1;
+        public readonly uint Padding2;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly struct GpuAttributeProtectionConstants(
-        uint pairCount,
-        uint vertexCount,
-        uint uvChannelCount,
-        uint flags,
-        float uvThresholdSq,
-        float boneThreshold,
-        float normalThresholdCos,
-        uint uvScalarMask)
+    private readonly struct GpuAverageEdgeLengthConstants
     {
-        public readonly uint PairCount = pairCount;
-        public readonly uint VertexCount = vertexCount;
-        public readonly uint UvChannelCount = uvChannelCount;
-        public readonly uint Flags = flags;
-        public readonly float UvThresholdSq = uvThresholdSq;
-        public readonly float BoneThreshold = boneThreshold;
-        public readonly float NormalThresholdCos = normalThresholdCos;
-        public readonly uint UvScalarMask = uvScalarMask;
-    }
+        public GpuAverageEdgeLengthConstants(uint triangleCount, uint vertexCount, uint groupCount, uint padding)
+        {
+            TriangleCount = triangleCount;
+            VertexCount = vertexCount;
+            GroupCount = groupCount;
+            Padding = padding;
+        }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly struct GpuAverageEdgeLengthConstants(uint triangleCount, uint vertexCount, uint groupCount, uint padding)
-    {
-        public readonly uint TriangleCount = triangleCount;
-        public readonly uint VertexCount = vertexCount;
-        public readonly uint GroupCount = groupCount;
-        public readonly uint Padding = padding;
+        public readonly uint TriangleCount;
+        public readonly uint VertexCount;
+        public readonly uint GroupCount;
+        public readonly uint Padding;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -768,13 +877,6 @@ internal static partial class MdlDecimator
         public readonly uint Padding0 = padding0;
         public readonly uint Padding1 = padding1;
         public readonly uint Padding2 = padding2;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly struct GpuUInt2(uint x, uint y)
-    {
-        public readonly uint X = x;
-        public readonly uint Y = y;
     }
 
     [StructLayout(LayoutKind.Sequential)]

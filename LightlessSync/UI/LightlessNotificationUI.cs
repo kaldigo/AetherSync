@@ -687,8 +687,11 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 buttonPressed = ImGui.Button(action.Label, new Vector2(buttonWidth, 0));
             }
             
-            //_logger.LogTrace("Button {ActionId} pressed: {ButtonPressed}", action.Id, buttonPressed);
-            
+            if (!string.IsNullOrEmpty(action.Tooltip) && ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(action.Tooltip);
+            }
+
             if (buttonPressed)
             {
                 try

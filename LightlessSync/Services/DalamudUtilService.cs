@@ -7,7 +7,6 @@ using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
-using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
@@ -35,6 +34,7 @@ namespace LightlessSync.Services;
 
 public class DalamudUtilService : IHostedService, IMediatorSubscriber
 {
+    private const int PairApplyPostZoneDelayMs = 2500;
     private readonly List<uint> _classJobIdsIgnoredForPets = [30];
     private readonly IClientState _clientState;
     private readonly ICondition _condition;
@@ -56,12 +56,14 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private IGameObject? _FocusOriginalTarget;
     private uint? _classJobId = 0;
     private DateTime _delayedFrameworkUpdateCheck = DateTime.UtcNow;
+    private static readonly TimeSpan DelayedFrameworkUpdateInterval = TimeSpan.FromMilliseconds(150);
     private string _lastGlobalBlockPlayer = string.Empty;
     private string _lastGlobalBlockReason = string.Empty;
     private ushort _lastZone = 0;
     private ushort _lastWorldId = 0;
     private uint _lastMapId = 0;
     private bool _sentBetweenAreas = false;
+    private long _pairApplyBlockedUntilTick = 0;
     private Lazy<ulong> _cid;
 
     public DalamudUtilService(ILogger<DalamudUtilService> logger, IClientState clientState, IObjectTable objectTable, IFramework framework,
@@ -128,6 +130,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             var useFocusTarget = _configService.Current.UseFocusTarget;
             _ = RunOnFrameworkThread(() =>
             {
+                if (string.IsNullOrEmpty(pair.Ident) || !IsPairAddressMatch(addr, pair.Ident))
+                {
+                    return;
+                }
+
                 var gameObject = CreateGameObject(addr);
                 if (gameObject is null) return;
                 if (useFocusTarget)
@@ -252,31 +259,17 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (address == nint.Zero || string.IsNullOrEmpty(ident))
             return false;
 
-        if (_actorObjectService.HooksActive
-            && _actorObjectService.TryGetTrackedDescriptor(address, out var descriptor)
-            && TryGetHashedCIDFromDescriptorOrAddress(descriptor, address, out var hash))
-        {
-            return string.Equals(hash, ident, StringComparison.Ordinal);
-        }
-
-        return TryGetHashedCIDFromAddress(address, out var directHash)
-            && string.Equals(directHash, ident, StringComparison.Ordinal);
-    }
-
-    private bool TryGetHashedCIDFromDescriptorOrAddress(ActorObjectService.ActorDescriptor descriptor, nint address, out string hash)
-    {
-        hash = descriptor.HashedContentId ?? string.Empty;
-        if (!string.IsNullOrEmpty(hash))
-            return true;
-
-        return TryGetHashedCIDFromAddress(address, out hash);
+        // require live hash match for targeting to avoid stale cache mapping to wrong actor
+        return TryGetHashedCIDFromAddress(address, out var liveHash)
+            && string.Equals(liveHash, ident, StringComparison.Ordinal);
     }
 
     public void FocusVisiblePair(Pair pair)
     {
         if (_clientState.IsPvP) return;
         if (!ResolvePairAddress(pair, out var resolvedPair, out var address)) return;
-        _ = RunOnFrameworkThread(() => FocusPairUnsafe(address, resolvedPair.UniqueIdent));
+        if (string.IsNullOrEmpty(resolvedPair.Ident)) return;
+        _ = RunOnFrameworkThread(() => FocusPairUnsafe(address, resolvedPair.UniqueIdent, resolvedPair.Ident));
     }
 
     public void ReleaseVisiblePairFocus()
@@ -306,8 +299,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         });
     }
 
-    private void FocusPairUnsafe(nint address, PairUniqueIdentifier pairIdent)
+    private void FocusPairUnsafe(nint address, PairUniqueIdentifier pairIdent, string ident)
     {
+        if (!IsPairAddressMatch(address, ident))
+        {
+            return;
+        }
+
         var target = CreateGameObject(address);
         if (target is null) return;
 
@@ -361,6 +359,8 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public bool IsLoggedIn { get; private set; }
     public bool IsOnFrameworkThread => _framework.IsInFrameworkUpdateThread;
     public bool IsZoning => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
+    public bool ShouldBlockPairApplyDuringLoadScreen
+        => IsZoning || Environment.TickCount64 < Volatile.Read(ref _pairApplyBlockedUntilTick);
     public bool IsInCombat { get; private set; } = false;
     public bool IsPerforming { get; private set; } = false;
     public bool IsInInstance { get; private set; } = false;
@@ -584,8 +584,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         if (_actorObjectService.TryGetValidatedActorByHash(characterName, out var actor))
             return actor.Address;
-        var fallback = FindPlayerByIdentFallback(characterName);
-        return fallback.Address;
+        return IntPtr.Zero;
     }
 
     public string GetPlayerName()
@@ -704,6 +703,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 var house = workShop->HouseId;
                 location.WardId = house.WardIndex + 1u;
                 location.HouseId = house.PlotIndex + 1u;
+                location.DivisionId = houseMan->GetCurrentDivision(); // explosion imminent ngl
             }
             else if (houseMan->IsOutside())
             {
@@ -716,6 +716,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             //_logger.LogWarning(LocationToString(location));
         }
         return location;
+    }
+
+    public unsafe HouseId GetOwnedHouse(EstateType type, int sharedEstateIndex = -1)
+    {
+        return HousingManager.GetOwnedHouseId(type, sharedEstateIndex);
     }
 
     public string LocationToString(LocationInfo location)
@@ -846,6 +851,55 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }).ConfigureAwait(false);
     }
 
+    public Task WaitForFrameworkFramesAsync(int frameCount, CancellationToken token = default)
+    {
+        if (frameCount <= 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            return Task.FromCanceled(token);
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remainingFrames = frameCount;
+        var cleanedUp = 0;
+        CancellationTokenRegistration cancellationRegistration = default;
+
+        void Cleanup()
+        {
+            if (Interlocked.Exchange(ref cleanedUp, 1) != 0)
+            {
+                return;
+            }
+
+            _framework.Update -= OnUpdate;
+            cancellationRegistration.Dispose();
+        }
+
+        void OnUpdate(IFramework _)
+        {
+            if (Interlocked.Decrement(ref remainingFrames) > 0)
+            {
+                return;
+            }
+
+            Cleanup();
+            tcs.TrySetResult();
+        }
+
+        cancellationRegistration = token.Register(() =>
+        {
+            Cleanup();
+            tcs.TrySetCanceled(token);
+        });
+
+        _framework.Update += OnUpdate;
+        return tcs.Task;
+    }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting DalamudUtilService");
@@ -901,6 +955,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             {
                 _lastWorldId = (ushort)localPlayer.CurrentWorld.RowId;
                 _classJobId = localPlayer.ClassJob.RowId;
+                Utils.PtrGuard.CalibrateFromPlayerAddress(localPlayer.Address, IsWine);
             }
 
             _cid = RebuildCID();
@@ -923,9 +978,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         });
     }
 
-    public async Task WaitWhileCharacterIsDrawing(ILogger logger, GameObjectHandler handler, Guid redrawId, int timeOut = 5000, CancellationToken? ct = null)
+    public async Task<bool> WaitWhileCharacterIsDrawing(ILogger logger, GameObjectHandler handler, Guid redrawId, int timeOut = 5000, CancellationToken? ct = null)
     {
-        if (!_clientState.IsLoggedIn) return;
+        if (!_clientState.IsLoggedIn) return true;
 
         var token = ct ?? CancellationToken.None;
         const int drawWaitGlobalBlockRetryLimit = 2;
@@ -962,10 +1017,16 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                     await Task.Delay(tick, token).ConfigureAwait(true);
                 }
 
-                if (!stillDrawing || token.IsCancellationRequested)
+                if (!stillDrawing)
                 {
                     logger.LogTrace("[{redrawId}] Finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
-                    return;
+                    return true;
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    logger.LogTrace("[{redrawId}] Draw wait canceled after {curWaitTime}ms for {handler}", redrawId, curWaitTime, handler);
+                    return false;
                 }
 
                 var globalBlockActive = IsAnythingDrawing;
@@ -973,7 +1034,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 {
                     logger.LogDebug("[{redrawId}] Draw wait timeout for {handler} after {curWaitTime}ms (globalBlock={globalBlock}, attempts={attempt}/{maxAttempts})",
                         redrawId, handler, curWaitTime, globalBlockActive, attempt, maxAttempts);
-                    return;
+                    return false;
                 }
 
                 logger.LogDebug("[{redrawId}] Draw wait timed out for {handler} with global draw block active; retrying in {delayMs}ms ({attempt}/{maxAttempts})",
@@ -983,9 +1044,16 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             catch (AccessViolationException ex)
             {
                 logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
-                return;
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                logger.LogTrace("[{redrawId}] Draw wait canceled for {handler}", redrawId, handler);
+                return false;
             }
         }
+
+        return false;
     }
 
     public unsafe void WaitWhileGposeCharacterIsDrawing(IntPtr characterAddress, int timeOut = 5000)
@@ -1015,86 +1083,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (_actorObjectService.TryGetValidatedActorByHash(ident, out var descriptor))
         {
             return (descriptor.Name, descriptor.Address);
-        }
-
-        return FindPlayerByIdentFallback(ident);
-    }
-
-    private (string Name, nint Address) FindPlayerByIdentFallback(string ident)
-    {
-        if (string.IsNullOrEmpty(ident))
-        {
-            return default;
-        }
-
-        if (_framework.IsInFrameworkUpdateThread)
-        {
-            return FindPlayerByIdentFallbackInternal(ident);
-        }
-
-        return _framework.RunOnFrameworkThread(() => FindPlayerByIdentFallbackInternal(ident)).GetAwaiter().GetResult();
-    }
-
-    private unsafe (string Name, nint Address) FindPlayerByIdentFallbackInternal(string ident)
-    {
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-        {
-            return default;
-        }
-
-        var objects = manager->Objects.IndexSorted;
-        const int objectLimit = 200;
-        var max = Math.Min(objectLimit, objects.Length);
-        for (var i = 0; i < max; i++)
-        {
-            var objPtr = objects[i];
-            var obj = objPtr.Value;
-            if (obj == null)
-            {
-                continue;
-            }
-
-            if ((DalamudObjectKind)obj->ObjectKind != DalamudObjectKind.Player)
-            {
-                continue;
-            }
-
-            var hash = GetHashedCIDFromPlayerPointer((nint)obj);
-            if (!string.Equals(hash, ident, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            return (obj->NameString ?? string.Empty, (nint)obj);
-        }
-
-        if (!_clientState.IsGPosing)
-        {
-            return default;
-        }
-
-        for (var i = objectLimit; i < objects.Length; i++)
-        {
-            var objPtr = objects[i];
-            var obj = objPtr.Value;
-            if (obj == null)
-            {
-                continue;
-            }
-
-            if ((DalamudObjectKind)obj->ObjectKind != DalamudObjectKind.Player)
-            {
-                continue;
-            }
-
-            var hash = GetHashedCIDFromPlayerPointer((nint)obj);
-            if (!string.Equals(hash, ident, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            return (obj->NameString ?? string.Empty, (nint)obj);
         }
 
         return default;
@@ -1179,7 +1167,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return;
         }
 
-        bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.AddSeconds(1);
+        bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.Add(DelayedFrameworkUpdateInterval);
         var clientLoggedIn = _clientState.IsLoggedIn;
 
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}", () =>
@@ -1286,7 +1274,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             var shouldBeInCombat = _condition[ConditionFlag.InCombat] && !IsInInstance && _playerPerformanceConfigService.Current.PauseInCombat;
             var shouldBePerforming = _condition[ConditionFlag.Performing] && _playerPerformanceConfigService.Current.PauseWhilePerforming;
             var shouldBeInInstance = _condition[ConditionFlag.BoundByDuty] && _playerPerformanceConfigService.Current.PauseInInstanceDuty;
-            var shouldBeInCutscene = _condition[ConditionFlag.WatchingCutscene];
+            var shouldBeInCutscene = _condition[ConditionFlag.OccupiedInCutSceneEvent]
+                || _condition[ConditionFlag.WatchingCutscene78]
+                || _condition[ConditionFlag.WatchingCutscene];
 
             // Gpose
             HandleStateTransition(() => IsInGpose, v => IsInGpose = v, shouldBeInGpose, "Gpose",
@@ -1379,6 +1369,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             {
                 _logger.LogDebug("Zone switch end");
                 _sentBetweenAreas = false;
+                Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
                 Mediator.Publish(new ZoneSwitchEndMessage());
                 Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
             }

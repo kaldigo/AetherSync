@@ -54,15 +54,15 @@ public static class VariousExtensions
         return new CancellationTokenSource();
     }
 
-    public static Dictionary<ObjectKind, HashSet<PlayerChanges>> CheckUpdatedData(this CharacterData newData, Guid applicationBase,
+    internal static PairApplyChangeSet CheckUpdatedData(this CharacterData newData, Guid applicationBase,
         CharacterData? oldData, ILogger logger, IPairPerformanceSubject cachedPlayer, bool forceApplyCustomization, bool forceApplyMods)
     {
         oldData ??= new();
-        var charaDataToUpdate = new Dictionary<ObjectKind, HashSet<PlayerChanges>>();
+        var updatedData = new PairApplyObjectChangeMap();
+        var changeKinds = PairApplyChangeKinds.None;
 
         foreach (ObjectKind objectKind in Enum.GetValues<ObjectKind>())
         {
-            charaDataToUpdate[objectKind] = [];
             oldData.FileReplacements.TryGetValue(objectKind, out var existingFileReplacements);
             newData.FileReplacements.TryGetValue(objectKind, out var newFileReplacements);
             oldData.GlamourerData.TryGetValue(objectKind, out var existingGlamourerData);
@@ -77,73 +77,47 @@ public static class VariousExtensions
             bool hasNewAndOldFileReplacements = newFileReplacements != null && existingFileReplacements != null;
             bool hasNewAndOldGlamourerData = newGlamourerData != null && existingGlamourerData != null;
 
-            if (hasNewButNotOldFileReplacements || hasOldButNotNewFileReplacements || hasNewButNotOldGlamourerData || hasOldButNotNewGlamourerData)
+            if (hasNewButNotOldFileReplacements || hasOldButNotNewFileReplacements)
             {
-                logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Some new data arrived: NewButNotOldFiles:{hasNewButNotOldFileReplacements}," +
-                    " OldButNotNewFiles:{hasOldButNotNewFileReplacements}, NewButNotOldGlam:{hasNewButNotOldGlamourerData}, OldButNotNewGlam:{hasOldButNotNewGlamourerData}) => {change}, {change2}",
+                logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (File replacement presence changed: NewButNotOldFiles:{hasNewButNotOldFileReplacements}," +
+                    " OldButNotNewFiles:{hasOldButNotNewFileReplacements}) => {change}",
                     applicationBase,
-                    cachedPlayer, objectKind, hasNewButNotOldFileReplacements, hasOldButNotNewFileReplacements, hasNewButNotOldGlamourerData, hasOldButNotNewGlamourerData, PlayerChanges.ModFiles, PlayerChanges.Glamourer);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.ModFiles);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.Glamourer);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.ForcedRedraw);
+                    cachedPlayer, objectKind, hasNewButNotOldFileReplacements, hasOldButNotNewFileReplacements, PlayerChanges.ModFiles);
+                updatedData.Add(objectKind, PlayerChanges.ModFiles);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.ModFiles);
             }
-            else
+
+            if (hasNewAndOldFileReplacements)
             {
-                if (hasNewAndOldFileReplacements)
+                bool listsAreEqual = HaveEqualFileReplacementSets(oldData.FileReplacements[objectKind], newData.FileReplacements[objectKind]);
+                if (!listsAreEqual || forceApplyMods)
                 {
-                    bool listsAreEqual = oldData.FileReplacements[objectKind].SequenceEqual(newData.FileReplacements[objectKind], PlayerData.Data.FileReplacementDataComparer.Instance);
-                    if (!listsAreEqual || forceApplyMods)
-                    {
-                        logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (FileReplacements not equal) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.ModFiles);
-                        charaDataToUpdate[objectKind].Add(PlayerChanges.ModFiles);
-                        if (forceApplyMods || objectKind != ObjectKind.Player)
-                        {
-                            charaDataToUpdate[objectKind].Add(PlayerChanges.ForcedRedraw);
-                        }
-                        else
-                        {
-                            var existingFace = existingFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/face/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var existingHair = existingFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/hair/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var existingTail = existingFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/tail/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var newFace = newFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/face/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var newHair = newFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/hair/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var newTail = newFileReplacements.Where(g => g.GamePaths.Any(p => p.Contains("/tail/", StringComparison.OrdinalIgnoreCase)))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var existingTransients = existingFileReplacements.Where(g => g.GamePaths.Any(p => !p.EndsWith("mdl") && !p.EndsWith("tex") && !p.EndsWith("mtrl")))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-                            var newTransients = newFileReplacements.Where(g => g.GamePaths.Any(p => !p.EndsWith("mdl") && !p.EndsWith("tex") && !p.EndsWith("mtrl")))
-                                .OrderBy(g => string.IsNullOrEmpty(g.Hash) ? g.FileSwapPath : g.Hash, StringComparer.OrdinalIgnoreCase).ToList();
-
-                            logger.LogTrace("[BASE-{appbase}] ExistingFace: {of}, NewFace: {fc}; ExistingHair: {eh}, NewHair: {nh}; ExistingTail: {et}, NewTail: {nt}; ExistingTransient: {etr}, NewTransient: {ntr}", applicationBase,
-                                existingFace.Count, newFace.Count, existingHair.Count, newHair.Count, existingTail.Count, newTail.Count, existingTransients.Count, newTransients.Count);
-
-                            var differentFace = !existingFace.SequenceEqual(newFace, PlayerData.Data.FileReplacementDataComparer.Instance);
-                            var differentHair = !existingHair.SequenceEqual(newHair, PlayerData.Data.FileReplacementDataComparer.Instance);
-                            var differentTail = !existingTail.SequenceEqual(newTail, PlayerData.Data.FileReplacementDataComparer.Instance);
-                            var differenTransients = !existingTransients.SequenceEqual(newTransients, PlayerData.Data.FileReplacementDataComparer.Instance);
-                            if (differentFace || differentHair || differentTail || differenTransients)
-                            {
-                                logger.LogDebug("[BASE-{appbase}] Different Subparts: Face: {face}, Hair: {hair}, Tail: {tail}, Transients: {transients} => {change}", applicationBase,
-                                    differentFace, differentHair, differentTail, differenTransients, PlayerChanges.ForcedRedraw);
-                                charaDataToUpdate[objectKind].Add(PlayerChanges.ForcedRedraw);
-                            }
-                        }
-                    }
+                    logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (FileReplacements not equal) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.ModFiles);
+                    updatedData.Add(objectKind, PlayerChanges.ModFiles);
+                    PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.ModFiles);
                 }
+            }
 
-                if (hasNewAndOldGlamourerData)
+            if (hasNewButNotOldGlamourerData || hasOldButNotNewGlamourerData)
+            {
+                logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Glamourer presence changed: NewButNotOldGlam:{hasNewButNotOldGlamourerData}, OldButNotNewGlam:{hasOldButNotNewGlamourerData}) => {change}",
+                    applicationBase,
+                    cachedPlayer,
+                    objectKind,
+                    hasNewButNotOldGlamourerData,
+                    hasOldButNotNewGlamourerData,
+                    PlayerChanges.Glamourer);
+                updatedData.Add(objectKind, PlayerChanges.Glamourer);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Glamourer);
+            }
+            else if (hasNewAndOldGlamourerData)
+            {
+                bool glamourerDataDifferent = !string.Equals(oldData.GlamourerData[objectKind], newData.GlamourerData[objectKind], StringComparison.Ordinal);
+                if (glamourerDataDifferent || forceApplyCustomization)
                 {
-                    bool glamourerDataDifferent = !string.Equals(oldData.GlamourerData[objectKind], newData.GlamourerData[objectKind], StringComparison.Ordinal);
-                    if (glamourerDataDifferent || forceApplyCustomization)
-                    {
-                        logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Glamourer different) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Glamourer);
-                        charaDataToUpdate[objectKind].Add(PlayerChanges.Glamourer);
-                    }
+                    logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Glamourer different) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Glamourer);
+                    updatedData.Add(objectKind, PlayerChanges.Glamourer);
+                    PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Glamourer);
                 }
             }
 
@@ -157,7 +131,8 @@ public static class VariousExtensions
             if (customizeDataDifferent || (forceApplyCustomization && !string.IsNullOrEmpty(newCustomizePlusData)))
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff customize data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Customize);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.Customize);
+                updatedData.Add(objectKind, PlayerChanges.Customize);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Customize);
             }
 
             if (objectKind != ObjectKind.Player) continue;
@@ -166,51 +141,129 @@ public static class VariousExtensions
             if (manipDataDifferent || forceApplyMods)
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff manip data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.ModManip);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.ModManip);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.ForcedRedraw);
+                updatedData.Add(objectKind, PlayerChanges.ModManip);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.ModManip);
             }
 
             bool heelsOffsetDifferent = !string.Equals(oldData.HeelsData, newData.HeelsData, StringComparison.Ordinal);
             if (heelsOffsetDifferent || (forceApplyCustomization && !string.IsNullOrEmpty(newData.HeelsData)))
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff heels data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Heels);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.Heels);
+                updatedData.Add(objectKind, PlayerChanges.Heels);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Heels);
             }
 
             bool honorificDataDifferent = !string.Equals(oldData.HonorificData, newData.HonorificData, StringComparison.Ordinal);
             if (honorificDataDifferent || (forceApplyCustomization && !string.IsNullOrEmpty(newData.HonorificData)))
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff honorific data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Honorific);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.Honorific);
+                updatedData.Add(objectKind, PlayerChanges.Honorific);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Honorific);
             }
 
             bool moodlesDataDifferent = !string.Equals(oldData.MoodlesData, newData.MoodlesData, StringComparison.Ordinal);
             if (moodlesDataDifferent || (forceApplyCustomization && !string.IsNullOrEmpty(newData.MoodlesData)))
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff moodles data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.Moodles);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.Moodles);
+                updatedData.Add(objectKind, PlayerChanges.Moodles);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.Moodles);
             }
 
             bool petNamesDataDifferent = !string.Equals(oldData.PetNamesData, newData.PetNamesData, StringComparison.Ordinal);
             if (petNamesDataDifferent || (forceApplyCustomization && !string.IsNullOrEmpty(newData.PetNamesData)))
             {
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff petnames data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.PetNames);
-                charaDataToUpdate[objectKind].Add(PlayerChanges.PetNames);
+                updatedData.Add(objectKind, PlayerChanges.PetNames);
+                PairApplyChangeSet.AccumulateChangeKinds(ref changeKinds, PlayerChanges.PetNames);
             }
         }
 
-        foreach (KeyValuePair<ObjectKind, HashSet<PlayerChanges>> data in charaDataToUpdate.ToList())
-        {
-            if (!data.Value.Any()) charaDataToUpdate.Remove(data.Key);
-            else charaDataToUpdate[data.Key] = [.. data.Value.OrderByDescending(p => (int)p)];
-        }
+        return new PairApplyChangeSet(updatedData, changeKinds);
+    }
 
-        return charaDataToUpdate;
+    public static CharacterData DeepClone(this CharacterData data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+
+        return new CharacterData
+        {
+            CustomizePlusData = CloneObjectStringDictionary(data.CustomizePlusData),
+            FileReplacements = CloneFileReplacementDictionary(data.FileReplacements),
+            GlamourerData = CloneObjectStringDictionary(data.GlamourerData),
+            HeelsData = data.HeelsData,
+            HonorificData = data.HonorificData,
+            ManipulationData = data.ManipulationData,
+            MoodlesData = data.MoodlesData,
+            PetNamesData = data.PetNamesData,
+        };
     }
 
     public static T DeepClone<T>(this T obj)
     {
         return JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(obj))!;
+    }
+
+    private static Dictionary<ObjectKind, string> CloneObjectStringDictionary(IReadOnlyDictionary<ObjectKind, string> source)
+    {
+        var clone = new Dictionary<ObjectKind, string>(source.Count);
+        foreach (var (key, value) in source)
+        {
+            clone[key] = value;
+        }
+
+        return clone;
+    }
+
+    private static Dictionary<ObjectKind, List<FileReplacementData>> CloneFileReplacementDictionary(
+        IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> source)
+    {
+        var clone = new Dictionary<ObjectKind, List<FileReplacementData>>(source.Count);
+        foreach (var (key, value) in source)
+        {
+            clone[key] = CloneFileReplacementList(value);
+        }
+
+        return clone;
+    }
+
+    private static List<FileReplacementData> CloneFileReplacementList(IReadOnlyList<FileReplacementData> source)
+    {
+        var clone = new List<FileReplacementData>(source.Count);
+        foreach (var item in source)
+        {
+            clone.Add(CloneFileReplacementData(item));
+        }
+
+        return clone;
+    }
+
+    private static FileReplacementData CloneFileReplacementData(FileReplacementData source)
+    {
+        return new FileReplacementData
+        {
+            FileSwapPath = source.FileSwapPath,
+            GamePaths = [.. source.GamePaths],
+            Hash = source.Hash,
+        };
+    }
+
+    private static bool HaveEqualFileReplacementSets(
+        IReadOnlyCollection<FileReplacementData> existingReplacements,
+        IReadOnlyCollection<FileReplacementData> newReplacements)
+    {
+        if (ReferenceEquals(existingReplacements, newReplacements))
+        {
+            return true;
+        }
+
+        if (existingReplacements.Count != newReplacements.Count)
+        {
+            return false;
+        }
+
+        var comparer = LightlessSync.PlayerData.Data.FileReplacementDataComparer.Instance;
+        return !existingReplacements.Except(newReplacements, comparer).Any()
+            && !newReplacements.Except(existingReplacements, comparer).Any();
     }
 
     public static unsafe int? ObjectTableIndex(this IGameObject? gameObject)

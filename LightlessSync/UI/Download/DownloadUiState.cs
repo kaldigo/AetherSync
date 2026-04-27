@@ -1,6 +1,6 @@
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
-using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Numerics;
@@ -9,19 +9,22 @@ namespace LightlessSync.UI;
 
 internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
 {
-    private readonly ConcurrentDictionary<GameObjectHandler, IReadOnlyDictionary<string, FileDownloadStatus>> _currentDownloads = new();
-    private readonly ConcurrentDictionary<GameObjectHandler, (int TotalFiles, long TotalBytes)> _downloadInitialTotals = new();
-    private readonly ConcurrentDictionary<GameObjectHandler, DownloadSpeedTracker> _downloadSpeeds = new();
-    private readonly ConcurrentDictionary<GameObjectHandler, Vector2> _smoothed = new();
+    private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (int TotalFiles, long TotalBytes)> _downloadInitialTotals = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DownloadSpeedTracker> _downloadSpeeds = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Vector2> _smoothed = new(StringComparer.Ordinal);
     private readonly DownloadUiNotificationController _notificationController;
-    private readonly ConcurrentDictionary<GameObjectHandler, bool> _uploadingPlayers = new();
+    private readonly PairManager _pairManager;
+    private readonly ConcurrentDictionary<string, UploadUiTrackedEntry> _uploadingPlayers = new(StringComparer.Ordinal);
 
     public DownloadUiState(
         ILogger<DownloadUiState> logger,
         LightlessMediator mediator,
+        PairManager pairManager,
         DownloadUiNotificationController notificationController)
         : base(logger, mediator)
     {
+        _pairManager = pairManager;
         _notificationController = notificationController;
 
         Mediator.Subscribe<DownloadStartedMessage>(this, OnDownloadStarted);
@@ -33,11 +36,11 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     public bool HasDownloads => !_currentDownloads.IsEmpty;
     public bool HasTrackedUploads => !_uploadingPlayers.IsEmpty;
 
-    public IEnumerable<KeyValuePair<GameObjectHandler, IReadOnlyDictionary<string, FileDownloadStatus>>> EnumerateDownloads()
+    public IEnumerable<KeyValuePair<string, DownloadUiTrackedEntry>> EnumerateDownloads()
         => _currentDownloads;
 
-    public IEnumerable<GameObjectHandler> EnumerateUploadingPlayers()
-        => _uploadingPlayers.Keys;
+    public IEnumerable<UploadUiTrackedEntry> EnumerateUploadingPlayers()
+        => _uploadingPlayers.Values;
 
     public void PruneInvalidTrackedActors()
     {
@@ -45,62 +48,62 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
         PruneInvalidUploads();
     }
 
-    public bool TryGetInitialTotals(GameObjectHandler handler, out (int TotalFiles, long TotalBytes) totals)
-        => _downloadInitialTotals.TryGetValue(handler, out totals);
+    public bool TryGetInitialTotals(string downloadKey, out (int TotalFiles, long TotalBytes) totals)
+        => _downloadInitialTotals.TryGetValue(downloadKey, out totals);
 
-    public double UpdateSpeed(GameObjectHandler handler, double now, long transferredBytes, long totalBytes)
+    public double UpdateSpeed(string downloadKey, double now, long transferredBytes, long totalBytes)
     {
         if (totalBytes <= 0)
         {
             return 0;
         }
 
-        if (!_downloadSpeeds.TryGetValue(handler, out var tracker))
+        if (!_downloadSpeeds.TryGetValue(downloadKey, out var tracker))
         {
             tracker = new DownloadSpeedTracker(windowSeconds: 3.0);
-            _downloadSpeeds[handler] = tracker;
+            _downloadSpeeds[downloadKey] = tracker;
         }
 
         return tracker.Update(now, transferredBytes);
     }
 
-    public void CleanupStaleSpeedTrackers(HashSet<GameObjectHandler> activeHandlers)
+    public void CleanupStaleSpeedTrackers(HashSet<string> activeDownloadKeys)
     {
         if (_downloadSpeeds.IsEmpty)
         {
             return;
         }
 
-        foreach (var handler in _downloadSpeeds.Keys)
+        foreach (var downloadKey in _downloadSpeeds.Keys)
         {
-            if (activeHandlers.Contains(handler))
+            if (activeDownloadKeys.Contains(downloadKey))
             {
                 continue;
             }
 
-            _downloadSpeeds.TryRemove(handler, out _);
+            _downloadSpeeds.TryRemove(downloadKey, out _);
         }
     }
 
-    public void RemoveTransferTracking(GameObjectHandler handler)
+    public void RemoveTransferTracking(string downloadKey)
     {
-        _currentDownloads.TryRemove(handler, out _);
-        _downloadInitialTotals.TryRemove(handler, out _);
-        _downloadSpeeds.TryRemove(handler, out _);
-        _smoothed.TryRemove(handler, out _);
+        _currentDownloads.TryRemove(downloadKey, out _);
+        _downloadInitialTotals.TryRemove(downloadKey, out _);
+        _downloadSpeeds.TryRemove(downloadKey, out _);
+        _smoothed.TryRemove(downloadKey, out _);
     }
 
-    public void RemoveUploadingPlayer(GameObjectHandler handler)
-        => _uploadingPlayers.TryRemove(handler, out _);
+    public void RemoveUploadingPlayer(string uploadKey)
+        => _uploadingPlayers.TryRemove(uploadKey, out _);
 
-    public bool TryGetSmoothedPosition(GameObjectHandler handler, out Vector2 position)
-        => _smoothed.TryGetValue(handler, out position);
+    public bool TryGetSmoothedPosition(string downloadKey, out Vector2 position)
+        => _smoothed.TryGetValue(downloadKey, out position);
 
-    public void SetSmoothedPosition(GameObjectHandler handler, Vector2 position)
-        => _smoothed[handler] = position;
+    public void SetSmoothedPosition(string downloadKey, Vector2 position)
+        => _smoothed[downloadKey] = position;
 
-    public void ClearSmoothedPosition(GameObjectHandler handler)
-        => _smoothed.TryRemove(handler, out _);
+    public void ClearSmoothedPosition(string downloadKey)
+        => _smoothed.TryRemove(downloadKey, out _);
 
     protected override void Dispose(bool disposing)
     {
@@ -118,7 +121,7 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
 
     private void OnDownloadStarted(DownloadStartedMessage msg)
     {
-        _currentDownloads[msg.DownloadId] = msg.DownloadStatus;
+        _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus);
 
         var totalFiles = 0;
         long totalBytes = 0;
@@ -134,13 +137,13 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
             totalBytes += fileStatus.TotalBytes;
         }
 
-        _downloadInitialTotals[msg.DownloadId] = (totalFiles, totalBytes);
+        _downloadInitialTotals[msg.DownloadKey] = (totalFiles, totalBytes);
         _notificationController.MarkPending();
     }
 
     private void OnDownloadFinished(DownloadFinishedMessage msg)
     {
-        RemoveTransferTracking(msg.DownloadId);
+        RemoveTransferTracking(msg.DownloadKey);
 
         if (_currentDownloads.IsEmpty)
         {
@@ -148,24 +151,34 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
         }
     }
 
-    private void OnDownloadCleared(DownloadClearedMessage _)
+    private void OnDownloadCleared(DownloadClearedMessage message)
     {
-        _currentDownloads.Clear();
-        _downloadInitialTotals.Clear();
-        _downloadSpeeds.Clear();
-        _smoothed.Clear();
-        _notificationController.DismissIfNeeded();
+        if (string.IsNullOrWhiteSpace(message.DownloadKey))
+        {
+            _currentDownloads.Clear();
+            _downloadInitialTotals.Clear();
+            _downloadSpeeds.Clear();
+            _smoothed.Clear();
+            _notificationController.DismissIfNeeded();
+            return;
+        }
+
+        RemoveTransferTracking(message.DownloadKey);
+        if (_currentDownloads.IsEmpty)
+        {
+            _notificationController.DismissIfNeeded();
+        }
     }
 
     private void OnPlayerUploading(PlayerUploadingMessage msg)
     {
         if (msg.IsUploading)
         {
-            _uploadingPlayers[msg.Handler] = true;
+            _uploadingPlayers[msg.UploadKey] = new UploadUiTrackedEntry(msg.UploadKey, msg.OwnerKey, msg.Handler);
         }
         else
         {
-            _uploadingPlayers.TryRemove(msg.Handler, out _);
+            _uploadingPlayers.TryRemove(msg.UploadKey, out _);
         }
     }
 
@@ -176,14 +189,15 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
             return;
         }
 
-        foreach (var handler in _currentDownloads.Keys)
+        foreach (var downloadKey in _currentDownloads.Keys)
         {
-            if (IsValidHandler(handler))
+            if (_currentDownloads.TryGetValue(downloadKey, out var entry)
+                && entry.Statuses.Count > 0)
             {
                 continue;
             }
 
-            RemoveTransferTracking(handler);
+            RemoveTransferTracking(downloadKey);
         }
     }
 
@@ -194,17 +208,28 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
             return;
         }
 
-        foreach (var handler in _uploadingPlayers.Keys)
+        foreach (var upload in _uploadingPlayers.Values)
         {
-            if (IsValidHandler(handler))
+            if (!string.IsNullOrWhiteSpace(upload.OwnerKey))
+            {
+                if (_pairManager.GetActiveGameObjectHandler(upload.OwnerKey) is not null)
+                {
+                    continue;
+                }
+
+                _uploadingPlayers.TryRemove(upload.UploadKey, out _);
+                continue;
+            }
+
+            if (IsValidHandler(upload.Handler))
             {
                 continue;
             }
 
-            _uploadingPlayers.TryRemove(handler, out _);
+            _uploadingPlayers.TryRemove(upload.UploadKey, out _);
         }
     }
 
-    private static bool IsValidHandler(GameObjectHandler handler)
-        => handler.Address != IntPtr.Zero && handler.GetGameObject() != null;
+    private static bool IsValidHandler(GameObjectHandler? handler)
+        => handler is not null && handler.Address != IntPtr.Zero && handler.GetGameObject() != null;
 }

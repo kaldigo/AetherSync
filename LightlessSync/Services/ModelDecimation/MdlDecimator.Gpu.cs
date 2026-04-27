@@ -14,6 +14,13 @@ internal static partial class MdlDecimator
     private const string GpuBodyDistanceShaderResourceName = "LightlessSync.Services.ModelDecimation.Shaders.BodyDistance.hlsl";
     private const int GpuBodyDistanceThreadGroupSize = 64;
     private const long GpuBodyDistanceMaxPairCount = 250_000_000;
+    private const int MinGpuBodyDistanceQueryCount = 256;
+    private const int MinGpuBodyDistanceTriangleCount = 256;
+    private const long MinGpuBodyDistanceWorkItems = 3_000_000;
+    private const int MinGpuProtectedWorkItems = 4_096;
+    private const int MinGpuAttributeVertexCount = 2_048;
+    private const long MinGpuAttributeCandidatePairCount = 1_024;
+    private const int MinGpuAverageEdgeTriangleCount = 2_048;
 
     private static readonly Lazy<byte[]> GpuBodyDistanceShaderBytecode = new(CreateGpuBodyDistanceShaderBytecode);
     private static readonly ConcurrentDictionary<int, GpuInt4[]> GpuBodyCellOffsetsByRadius = new();
@@ -43,21 +50,7 @@ internal static partial class MdlDecimator
             () =>
             {
                 gpuContext.CancellationToken.ThrowIfCancellationRequested();
-
-                var gpuTriangles = bodyCollision.BuildGpuTriangles();
-                if (gpuTriangles.Length == 0)
-                {
-                    return false;
-                }
-
-                if (!bodyCollision.TryBuildGpuCellLookup(
-                        out var gpuCellTable,
-                        out var gpuCellTriangleIndices,
-                        out var cellTableMask,
-                        out var cellSizeInv))
-                {
-                    return false;
-                }
+                gpuContext.ClearLastBodyDistanceResult();
 
                 var cellRadius = bodyCollision.ComputeCellRadius(maxDistance);
                 var gpuCellOffsets = GetGpuBodyCellOffsets(cellRadius);
@@ -66,86 +59,75 @@ internal static partial class MdlDecimator
                     return false;
                 }
 
-                var maxBatchQueries = ComputeGpuBodyDistanceBatchSize(gpuTriangles.Length, queryPositions.Length);
+                var gpuJob = gpuContext.GpuJobContext;
+                var shader = gpuContext.GetBodyDistanceShader();
+                var operationTelemetry = default(GpuTelemetryData);
+                var totalStart = GpuTelemetry.BeginStage();
+                var uploadStart = GpuTelemetry.BeginStage();
+                var staticCache = gpuContext.GetOrCreateBodyDistanceStaticCache(bodyCollision);
+                var cellOffsetBuffer = gpuContext.GetOrCreateBodyDistanceOffsetBuffer(cellRadius, gpuCellOffsets);
+                var triangleView = staticCache.TriangleBuffer.ShaderResourceView
+                    ?? throw new InvalidOperationException("Cached GPU body distance triangle buffer missing shader resource view.");
+                var cellTableView = staticCache.CellTableBuffer.ShaderResourceView
+                    ?? throw new InvalidOperationException("Cached GPU body distance cell table buffer missing shader resource view.");
+                var cellTriangleView = staticCache.CellTriangleBuffer.ShaderResourceView
+                    ?? throw new InvalidOperationException("Cached GPU body distance cell triangle buffer missing shader resource view.");
+                var cellOffsetView = cellOffsetBuffer.ShaderResourceView
+                    ?? throw new InvalidOperationException("Cached GPU body distance cell offset buffer missing shader resource view.");
+                GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Upload, uploadStart);
+
+                var maxBatchQueries = ComputeGpuBodyDistanceBatchSize((int)staticCache.TriangleCount, queryPositions.Length);
                 if (maxBatchQueries <= 0)
                 {
                     return false;
                 }
 
-                var gpuJob = gpuContext.GpuJobContext;
-                var shader = gpuContext.GetBodyDistanceShader();
-                var totalStart = GpuTelemetry.BeginStage();
-                PooledStructuredBuffer? triangleBuffer = null;
-                PooledStructuredBuffer? cellTableBuffer = null;
-                PooledStructuredBuffer? cellTriangleBuffer = null;
-                PooledStructuredBuffer? cellOffsetBuffer = null;
-                try
+                var maxDistanceSq = maxDistance * maxDistance;
+                var outputWorkspace = gpuContext.GetOrCreateBodyDistanceOutputWorkspace();
+                outputWorkspace.EnsureCapacity(gpuJob.Device, queryPositions.Length);
+                var queryOffset = 0;
+                while (queryOffset < queryPositions.Length)
                 {
-                    var uploadStart = GpuTelemetry.BeginStage();
-                    triangleBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuTriangles);
-                    cellTableBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuCellTable);
-                    cellTriangleBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuCellTriangleIndices);
-                    cellOffsetBuffer = RentStructuredReadBuffer(gpuJob.ResourcePool, gpuJob.Device, gpuJob.Context, gpuCellOffsets);
-                    var triangleView = triangleBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var cellTableView = cellTableBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var cellTriangleView = cellTriangleBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    var cellOffsetView = cellOffsetBuffer.ShaderResourceView
-                        ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Upload, uploadStart);
+                    gpuJob.ThrowIfCancellationRequested();
 
-                    var localDistances = new float[queryPositions.Length];
-                    var maxDistanceSq = maxDistance * maxDistance;
-                    var queryOffset = 0;
-                    while (queryOffset < queryPositions.Length)
+                    var queryBatchCount = Math.Min(maxBatchQueries, queryPositions.Length - queryOffset);
+                    if (!TryRunGpuBodyDistanceBatch(
+                            gpuContext,
+                            gpuJob.Device,
+                            gpuJob.Context,
+                            shader,
+                            triangleView,
+                            cellTableView,
+                            cellTriangleView,
+                            cellOffsetView,
+                            queryPositions,
+                            queryOffset,
+                            queryBatchCount,
+                            staticCache.TriangleCount,
+                            cellRadius,
+                            staticCache.CellTableMask,
+                            maxDistanceSq,
+                            staticCache.CellSizeInv,
+                            staticCache.TriangleIndexCount,
+                            (uint)gpuCellOffsets.Length,
+                            queryOffset,
+                            ref operationTelemetry))
                     {
-                        gpuJob.ThrowIfCancellationRequested();
-
-                        var queryBatchCount = Math.Min(maxBatchQueries, queryPositions.Length - queryOffset);
-                        if (!TryRunGpuBodyDistanceBatch(
-                                gpuJob.Device,
-                                gpuJob.Context,
-                                gpuJob.ResourcePool,
-                                shader,
-                                triangleView,
-                                cellTableView,
-                                cellTriangleView,
-                                cellOffsetView,
-                                queryPositions,
-                                queryOffset,
-                                queryBatchCount,
-                                (uint)gpuTriangles.Length,
-                                cellRadius,
-                                cellTableMask,
-                                maxDistanceSq,
-                                cellSizeInv,
-                                (uint)gpuCellTriangleIndices.Length,
-                                (uint)gpuCellOffsets.Length,
-                                ref gpuJob.Telemetry,
-                                out var batchDistances))
-                        {
-                            return false;
-                        }
-
-                        Array.Copy(batchDistances, 0, localDistances, queryOffset, queryBatchCount);
-                        queryOffset += queryBatchCount;
+                        return false;
                     }
 
-                    NormalizeGpuDistances(localDistances);
-                    computedDistances = localDistances;
-                    GpuTelemetry.EndStage(ref gpuJob.Telemetry, GpuTelemetryStage.Total, totalStart);
-                    GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "body distance", gpuJob.Telemetry);
-                    return true;
+                    queryOffset += queryBatchCount;
                 }
-                finally
-                {
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, cellOffsetBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, cellTriangleBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, cellTableBuffer);
-                    ReturnStructuredBuffer(gpuJob.ResourcePool, triangleBuffer);
-                }
+
+                var readbackStart = GpuTelemetry.BeginStage();
+                var localDistances = ReadBackDistances(gpuJob.Device, gpuJob.Context, outputWorkspace.Buffer, queryPositions.Length, gpuJob.ResourcePool);
+                GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Readback, readbackStart);
+                NormalizeGpuDistances(localDistances);
+                computedDistances = localDistances;
+                gpuContext.StoreLastBodyDistanceResult(localDistances, queryPositions.Length);
+                GpuTelemetry.EndStage(ref operationTelemetry, GpuTelemetryStage.Total, totalStart);
+                GpuTelemetry.Log(logger, LogLevel.Debug, "gpu", "body distance", operationTelemetry);
+                return true;
             },
             gpuContext.GpuProcessingService,
             logger,
@@ -157,9 +139,9 @@ internal static partial class MdlDecimator
     }
 
     private static bool TryRunGpuBodyDistanceBatch(
+        DecimationGpuContext gpuContext,
         Device device,
         DeviceContext context,
-        GpuResourcePoolService resourcePool,
         ComputeShader shader,
         ShaderResourceView triangleView,
         ShaderResourceView cellTableView,
@@ -175,10 +157,9 @@ internal static partial class MdlDecimator
         float cellSizeInv,
         uint triangleIndexCount,
         uint cellOffsetCount,
-        ref GpuTelemetryData telemetry,
-        out float[] distances)
+        int outputStartIndex,
+        ref GpuTelemetryData telemetry)
     {
-        distances = [];
         if (queryCount <= 0)
         {
             return false;
@@ -187,17 +168,18 @@ internal static partial class MdlDecimator
         var gpuQueries = BuildGpuQueries(queryPositions, queryOffset, queryCount);
         GCHandle constantsHandle = default;
         var constantsPinned = false;
-        PooledStructuredBuffer? queryBuffer = null;
-        PooledStructuredBuffer? outputBuffer = null;
         try
         {
             var uploadStart = GpuTelemetry.BeginStage();
-            queryBuffer = RentStructuredReadBuffer(resourcePool, device, context, gpuQueries);
-            outputBuffer = RentStructuredReadWriteBuffer<float>(resourcePool, device, queryCount);
-            var queryView = queryBuffer.ShaderResourceView
-                ?? throw new InvalidOperationException("Pooled GPU read buffer missing shader resource view.");
-            var outputView = outputBuffer.UnorderedAccessView
-                ?? throw new InvalidOperationException("Pooled GPU read/write buffer missing unordered access view.");
+            var queryWorkspace = gpuContext.GetOrCreateBodyDistanceQueryWorkspace();
+            queryWorkspace.EnsureCapacity(device, queryCount);
+            queryWorkspace.Upload(context, gpuQueries, queryCount);
+            var outputWorkspace = gpuContext.GetOrCreateBodyDistanceOutputWorkspace();
+            outputWorkspace.EnsureCapacity(device, checked(outputStartIndex + queryCount));
+            var queryView = queryWorkspace.ShaderResourceView
+                ?? throw new InvalidOperationException("Body distance query workspace missing shader resource view.");
+            var outputView = outputWorkspace.UnorderedAccessView
+                ?? throw new InvalidOperationException("Body distance output workspace missing unordered access view.");
 
             var constants =
                 new[]
@@ -210,7 +192,11 @@ internal static partial class MdlDecimator
                         maxDistanceSq,
                         cellSizeInv,
                         triangleIndexCount,
-                        cellOffsetCount),
+                        cellOffsetCount,
+                        (uint)outputStartIndex,
+                        0u,
+                        0u,
+                        0u),
                 };
             _ = constants[0].TriangleCount;
             using var constantsBuffer = CreateConstantBuffer(device, constants, out constantsHandle);
@@ -231,10 +217,6 @@ internal static partial class MdlDecimator
                 dispatch.Dispatch(groupsX, 1, 1);
             }
             GpuTelemetry.EndStage(ref telemetry, GpuTelemetryStage.Dispatch, dispatchStart);
-
-            var readbackStart = GpuTelemetry.BeginStage();
-            distances = ReadBackDistances(device, context, outputBuffer.Buffer, queryCount, resourcePool);
-            GpuTelemetry.EndStage(ref telemetry, GpuTelemetryStage.Readback, readbackStart);
             return true;
         }
         finally
@@ -243,9 +225,6 @@ internal static partial class MdlDecimator
             {
                 constantsHandle.Free();
             }
-
-            ReturnStructuredBuffer(resourcePool, outputBuffer);
-            ReturnStructuredBuffer(resourcePool, queryBuffer);
         }
     }
 
@@ -348,25 +327,6 @@ internal static partial class MdlDecimator
         return output;
     }
 
-    private static PooledStructuredBuffer RentStructuredReadBuffer<T>(
-        GpuResourcePoolService resourcePool,
-        Device device,
-        DeviceContext context,
-        T[] source)
-        where T : unmanaged
-        => GpuComputeBufferUtils.RentAndUploadStructuredReadBuffer(resourcePool, device, context, source);
-
-    private static PooledStructuredBuffer RentStructuredReadWriteBuffer<T>(
-        GpuResourcePoolService resourcePool,
-        Device device,
-        int elementCount,
-        bool includeShaderResource = false)
-        where T : unmanaged
-        => GpuComputeBufferUtils.RentStructuredReadWriteBuffer<T>(resourcePool, device, elementCount, includeShaderResource);
-
-    private static void ReturnStructuredBuffer(GpuResourcePoolService resourcePool, PooledStructuredBuffer? buffer)
-        => resourcePool.ReturnStructuredBuffer(buffer);
-
     private static D3D11Buffer CreateConstantBuffer<T>(Device device, T[] constants, out GCHandle constantsHandle)
         where T : unmanaged
         => GpuComputeBufferUtils.CreateConstantBuffer(device, constants, out constantsHandle);
@@ -417,6 +377,39 @@ internal static partial class MdlDecimator
     private static byte[] CreateGpuBodyDistanceShaderBytecode()
         => CreateGpuComputeShaderBytecode(GpuBodyDistanceShaderResourceName, "gpu body distance shader");
 
+    private static bool ShouldUseGpuForBodyDistance(DecimationGpuContext? gpuContext, int queryCount, int triangleCount)
+    {
+        if (gpuContext == null || queryCount < MinGpuBodyDistanceQueryCount || triangleCount < MinGpuBodyDistanceTriangleCount)
+        {
+            return false;
+        }
+
+        return (long)queryCount * triangleCount >= MinGpuBodyDistanceWorkItems;
+    }
+
+    private static bool ShouldUseGpuForProtectedVertices(DecimationGpuContext? gpuContext, int vertexCount, int indexCount, bool expand)
+    {
+        if (gpuContext == null)
+        {
+            return false;
+        }
+
+        var triangleCount = indexCount / 3;
+        var workItems = expand ? vertexCount + triangleCount : vertexCount;
+        return workItems >= MinGpuProtectedWorkItems;
+    }
+
+    private static bool ShouldUseGpuForAttributeProtection(
+        DecimationGpuContext? gpuContext,
+        int vertexCount,
+        in AttributeProtectionShape attributeShape)
+        => gpuContext != null
+            && vertexCount >= MinGpuAttributeVertexCount
+            && attributeShape.CandidatePairCount >= MinGpuAttributeCandidatePairCount;
+
+    private static bool ShouldUseGpuForAverageEdgeLength(DecimationGpuContext? gpuContext, int triangleCount)
+        => gpuContext != null && triangleCount >= MinGpuAverageEdgeTriangleCount;
+
     private static byte[] CreateGpuComputeShaderBytecode(string resourceName, string shaderName, string entryPoint = "CSMain")
         => GpuShaderCompileService.CreateComputeShaderBytecode(typeof(MdlDecimator), resourceName, shaderName, entryPoint);
 
@@ -440,7 +433,11 @@ internal static partial class MdlDecimator
         float maxDistanceSq,
         float cellSizeInv,
         uint triangleIndexCount,
-        uint cellOffsetCount)
+        uint cellOffsetCount,
+        uint outputStartIndex,
+        uint padding0,
+        uint padding1,
+        uint padding2)
     {
         public readonly uint QueryCount = queryCount;
         public readonly uint Radius = radius;
@@ -450,6 +447,10 @@ internal static partial class MdlDecimator
         public readonly float CellSizeInv = cellSizeInv;
         public readonly uint TriangleIndexCount = triangleIndexCount;
         public readonly uint CellOffsetCount = cellOffsetCount;
+        public readonly uint OutputStartIndex = outputStartIndex;
+        public readonly uint Padding0 = padding0;
+        public readonly uint Padding1 = padding1;
+        public readonly uint Padding2 = padding2;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -500,10 +501,21 @@ internal static partial class MdlDecimator
         uint[] TriangleIndices,
         uint TableMask);
 
+    private sealed record GpuBodyDistanceStaticCache(
+        BodyCollisionData BodyCollision,
+        PooledStructuredBuffer TriangleBuffer,
+        PooledStructuredBuffer CellTableBuffer,
+        PooledStructuredBuffer CellTriangleBuffer,
+        uint CellTableMask,
+        float CellSizeInv,
+        uint TriangleCount,
+        uint TriangleIndexCount);
+
     private sealed partial class BodyCollisionData
     {
         private readonly object _gpuCellLookupSync = new();
         private GpuBodyCellLookupCache? _gpuCellLookup;
+        private GpuTriangle[]? _gpuTriangles;
 
         public int TriangleCount => _triangles.Length;
 
@@ -635,7 +647,16 @@ internal static partial class MdlDecimator
             return value + 1;
         }
 
-        public GpuTriangle[] BuildGpuTriangles()
+        public GpuTriangle[] GetOrCreateGpuTriangles()
+        {
+            lock (_gpuCellLookupSync)
+            {
+                _gpuTriangles ??= BuildGpuTriangles();
+                return _gpuTriangles;
+            }
+        }
+
+        private GpuTriangle[] BuildGpuTriangles()
         {
             var output = new GpuTriangle[_triangles.Length];
             for (var i = 0; i < _triangles.Length; i++)

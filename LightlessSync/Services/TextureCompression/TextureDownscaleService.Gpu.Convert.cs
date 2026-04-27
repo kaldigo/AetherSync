@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using LightlessSync.Services.GpuProcessing;
 using Microsoft.Extensions.Logging;
@@ -275,111 +274,102 @@ public sealed partial class TextureDownscaleService
         }
     }
 
-    private bool TryConvertForSaveWithGpu(
+    private async Task<ScratchImage?> TryConvertForSaveWithGpuAsync(
         ScratchImage source,
         DXGIFormat targetFormat,
-        CancellationToken cancellationToken,
-        out ScratchImage result)
+        CancellationToken cancellationToken)
     {
-        result = default!;
         if (!OperatingSystem.IsWindows())
         {
-            return false;
+            return null;
         }
 
         if (targetFormat.IsCompressed()
             && !TextureCompressionService.IsGpuCompressionFormatSupported(targetFormat))
         {
-            return false;
+            return null;
         }
 
         ScratchImage? localResult = null;
-        var success = _textureCompressionService.TryRunGpuFallback(
-            () =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (!_textureCompressionService.TryCreateGpuJobContext(
-                        _logger,
-                        cancellationToken,
-                        GpuJobFlags.TextureProcessing,
-                        out var gpuJob)
-                    || gpuJob is null)
+        var success = await _textureCompressionService.TryRunGpuFallbackAsync(
+                async () =>
                 {
-                    return false;
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                using (gpuJob)
-                {
-                    var d3d11Device = gpuJob.Device.NativePointer;
-                    using var executionContext = new TextureGpuExecutionContext(gpuJob.Device, gpuJob.Context, gpuJob.ResourcePool);
-
-                    if (targetFormat.IsCompressed()
-                        && TextureCompressionService.IsGpuCompressionFormatSupported(targetFormat))
+                    var gpuJob = await _textureCompressionService
+                        .TryCreateGpuJobContextAsync(_logger, cancellationToken, GpuJobFlags.TextureProcessing)
+                        .ConfigureAwait(false);
+                    if (gpuJob is null)
                     {
-                        var telemetry = default(TextureTelemetryData);
-                        TextureProcessingTelemetry.SetDimensions(
-                            ref telemetry,
-                            source.Meta.Width,
-                            source.Meta.Height,
-                            source.Meta.Width,
-                            source.Meta.Height,
-                            source.Meta.MipLevels,
-                            targetFormat);
-                        var compressStart = TextureProcessingTelemetry.BeginStage();
-                        localResult = source.Compress(d3d11Device, targetFormat, CompressFlags.Parallel);
-                        TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, compressStart);
+                        return false;
+                    }
+
+                    using (gpuJob)
+                    {
+                        var d3d11Device = gpuJob.Device.NativePointer;
+                        using var executionContext = new TextureGpuExecutionContext(gpuJob.Device, gpuJob.Context, gpuJob.ResourcePool);
+
+                        if (targetFormat.IsCompressed()
+                            && TextureCompressionService.IsGpuCompressionFormatSupported(targetFormat))
+                        {
+                            var telemetry = default(TextureTelemetryData);
+                            TextureProcessingTelemetry.SetDimensions(
+                                ref telemetry,
+                                source.Meta.Width,
+                                source.Meta.Height,
+                                source.Meta.Width,
+                                source.Meta.Height,
+                                source.Meta.MipLevels,
+                                targetFormat);
+                            var compressStart = TextureProcessingTelemetry.BeginStage();
+                            localResult = source.Compress(d3d11Device, targetFormat, CompressFlags.Parallel);
+                            TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, compressStart);
+                            TextureProcessingTelemetry.Log(
+                                _logger,
+                                LogLevel.Debug,
+                                TextureGpuMessages.Backend,
+                                TextureGpuMessages.OperationSaveConvertCompress,
+                                telemetry,
+                                note: TextureGpuMessages.NoteMergedStages);
+                            return true;
+                        }
+
+                        if (!TryResolveGpuSaveConvertMode(targetFormat, out var outputMode))
+                        {
+                            return false;
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var swizzleTelemetry = default(TextureTelemetryData);
+                        var computeShader = executionContext.GetBgraConvertShader();
+                        if (!TryCreateGpuConvertedScratch(
+                                source,
+                                executionContext,
+                                computeShader,
+                                outputMode,
+                                ref swizzleTelemetry,
+                                out var convertedScratch))
+                        {
+                            return false;
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        localResult = convertedScratch;
                         TextureProcessingTelemetry.Log(
                             _logger,
                             LogLevel.Debug,
                             TextureGpuMessages.Backend,
-                            TextureGpuMessages.OperationSaveConvertCompress,
-                            telemetry,
+                            TextureGpuMessages.OperationChannelSwizzle,
+                            swizzleTelemetry,
                             note: TextureGpuMessages.NoteMergedStages);
                         return true;
                     }
+                },
+                _logger,
+                cancellationToken,
+                TextureGpuMessages.FallbackSaveConvert)
+            .ConfigureAwait(false);
 
-                    if (!TryResolveGpuSaveConvertMode(targetFormat, out var outputMode))
-                    {
-                        return false;
-                    }
-
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var swizzleTelemetry = default(TextureTelemetryData);
-                    var computeShader = executionContext.GetBgraConvertShader();
-                    if (!TryCreateGpuConvertedScratch(
-                            source,
-                            executionContext,
-                            computeShader,
-                            outputMode,
-                            ref swizzleTelemetry,
-                            out var convertedScratch))
-                    {
-                        return false;
-                    }
-
-                    cancellationToken.ThrowIfCancellationRequested();
-                    localResult = convertedScratch;
-                    TextureProcessingTelemetry.Log(
-                        _logger,
-                        LogLevel.Debug,
-                        TextureGpuMessages.Backend,
-                        TextureGpuMessages.OperationChannelSwizzle,
-                        swizzleTelemetry,
-                        note: TextureGpuMessages.NoteMergedStages);
-                    return true;
-                }
-            },
-            _logger,
-            cancellationToken,
-            TextureGpuMessages.FallbackSaveConvert);
-
-        if (!success || localResult is null)
-        {
-            return false;
-        }
-
-        result = localResult;
-        return true;
+        return success ? localResult : null;
     }
 }

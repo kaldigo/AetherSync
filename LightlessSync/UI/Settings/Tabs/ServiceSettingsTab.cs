@@ -7,6 +7,7 @@ using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
@@ -25,34 +26,143 @@ public sealed class ServiceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly ILogger _logger;
+    private static readonly string[] SectionOrder =
+    [
+        "Census",
+        "Character Management",
+        "Service Configuration",
+        "Secret Key Management",
+        "Permission Settings",
+        "Deletion",
+    ];
 
-    // Sub-tab state
-    private ServerSettingsTab _selectedServerTab = ServerSettingsTab.CharacterManagement;
-    private readonly List<UiSharedService.TabOption<ServerSettingsTab>> _serverTabOptions = new(4);
+    private static readonly InfoCalloutStyle SettingsCardInfoCalloutStyle = new()
+    {
+        TopSpacing = 0f,
+        BottomSpacing = 0f,
+        PaddingX = 14f,
+        PaddingY = 12f,
+    };
 
-    // Popup state
+    private static readonly SettingsCardStyle DeletionSettingsCardStyle = new()
+    {
+        BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
+        HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
+        BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
+        HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
+        BodyThemeBlend = 0f,
+        HeaderThemeBlend = 0f,
+        BorderAlpha = 0.52f,
+        HeaderDividerAlpha = 0.36f,
+    };
+
     private bool _deleteAccountPopupModalShown = false;
     private bool _deleteFilesPopupModalShown = false;
-
-    // Server selection tracking
-    private int _lastSelectedServerIndex = -1;
-
-    // Secret key conversion state
+    private int _selectedServerIndex = -1;
+    private string _customServiceUri = string.Empty;
+    private string _customServiceName = string.Empty;
     private CancellationTokenSource? _secretKeysConversionCts;
     private Task<(bool Success, bool PartialSuccess, string Result)>? _secretKeysConversionTask = null;
+    private string? _scrollTarget = null;
 
-    private enum ServerSettingsTab
-    {
-        CharacterManagement,
-        SecretKeyManagement,
-        ServiceConfiguration,
-        PermissionSettings,
-    }
+    private readonly record struct SelectedServiceState(ServerStorage SelectedServer, int SelectedIndex, bool UseOauth);
+
+    private readonly record struct SettingsCardLayout(
+        SettingsCardStyle Style,
+        Vector2 Min,
+        float Width,
+        float Scale,
+        float ContentStartX,
+        float ContentWidth);
 
     public ServiceSettingsTab(SettingsContext ctx)
     {
         _ctx = ctx;
         _logger = ctx.Logger;
+    }
+
+    internal static string GetSearchSectionKeywords(string sectionKey)
+        => sectionKey switch
+        {
+            "Deletion" => "delete account data service removal",
+            "Census" => "census statistics upload service data",
+            "Character Management" => "character management world name home server cid",
+            "Secret Key Management" => "secret key authentication oauth auth login",
+            "Service Configuration" => "service server uri url endpoint connection",
+            "Permission Settings" => "permissions permission default sync",
+            _ => string.Empty,
+        };
+
+    internal static SettingsSearchTarget[] GetSearchTargets(string sectionKey)
+        => sectionKey switch
+        {
+            "Deletion" =>
+            [
+                SettingsSearchTarget.Create("Delete uploaded files", "delete all uploaded files service data"),
+                SettingsSearchTarget.Create("Delete account", "delete account uid service removal uploaded files"),
+            ],
+            "Census" =>
+            [
+                SettingsSearchTarget.Create("Statistical census", "census statistics world gender race clan service upload"),
+                SettingsSearchTarget.ForCard("Statistical census", "Send statistical census data", "send census data statistics service upload"),
+            ],
+            "Character Management" =>
+            [
+                SettingsSearchTarget.Create("Configured service", "select configured service connect reconnect"),
+                SettingsSearchTarget.Create("Character management", "character management authentication login uid world"),
+                SettingsSearchTarget.Create("Current character status", "current character status configured world name"),
+                SettingsSearchTarget.ForCard("Character management", "Update OAuth UIDs", "update oauth uid refresh character uid"),
+                SettingsSearchTarget.ForSection("Character Management", "Character Name", "character name authentication login"),
+                SettingsSearchTarget.ForSection("Character Management", "World", "home world character server"),
+                SettingsSearchTarget.ForSection("Character Management", "UID", "uid oauth character authentication"),
+                SettingsSearchTarget.ForSection("Character Management", "Automatically login to Lightless", "auto login connect character"),
+            ],
+            "Secret Key Management" =>
+            [
+                SettingsSearchTarget.Create("Configured service", "select configured service secret keys"),
+                SettingsSearchTarget.Create("Add secret key", "add new secret key legacy authentication"),
+                SettingsSearchTarget.ForCard("Add secret key", "Add new Secret Key", "add new secret key authentication"),
+                SettingsSearchTarget.ForSection("Secret Key Management", "Secret Key Display Name", "secret key name friendly display"),
+                SettingsSearchTarget.ForSection("Secret Key Management", "Secret Key", "authentication key credential"),
+            ],
+            "Service Configuration" =>
+            [
+                SettingsSearchTarget.Create("Configured service", "select configured service connect reconnect"),
+                SettingsSearchTarget.Create("Add custom service", "add custom service uri name self hosted server"),
+                SettingsSearchTarget.Create("Service identity", "service uri name endpoint url label"),
+                SettingsSearchTarget.Create("Transport", "transport websocket server sent events long polling connection"),
+                SettingsSearchTarget.Create("Authentication", "auth provider secret key discord oauth xivauth"),
+                SettingsSearchTarget.Create("Delete service", "remove delete service server ctrl"),
+                SettingsSearchTarget.ForCard("Add custom service", "Custom Service URI", "custom service uri endpoint url"),
+                SettingsSearchTarget.ForCard("Add custom service", "Custom Service Name", "custom service name"),
+                SettingsSearchTarget.ForCard("Service identity", "Service URI", "server uri endpoint url service"),
+                SettingsSearchTarget.ForCard("Service identity", "Service Name", "server name service"),
+                SettingsSearchTarget.ForCard("Transport", "Server Transport Type", "transport websocket server sent events long polling connection"),
+                SettingsSearchTarget.ForCard("Authentication", "Authentication Method", "auth provider secret key discord oauth xivauth"),
+                SettingsSearchTarget.ForCard("Authentication", "Discord OAuth2", "discord oauth login authentication link"),
+                SettingsSearchTarget.ForCard("Authentication", "XIVAuth", "xivauth oauth login authentication link"),
+            ],
+            "Permission Settings" =>
+            [
+                SettingsSearchTarget.Create("Configured service", "select configured service permissions"),
+                SettingsSearchTarget.Create("Permission defaults", "default permissions pair syncshell"),
+                SettingsSearchTarget.Create("Preferred permissions", "preferred permissions individual sticky"),
+                SettingsSearchTarget.Create("Individual pair defaults", "individual pair default permissions sound animation vfx"),
+                SettingsSearchTarget.Create("Syncshell pair defaults", "syncshell group pair default permissions sound animation vfx"),
+                SettingsSearchTarget.ForCard("Preferred permissions", "Individually set permissions become preferred permissions", "preferred permissions individual sticky"),
+                SettingsSearchTarget.ForCard("Individual pair defaults", "Disable individual pair sounds", "disable sound sync individual pair permissions"),
+                SettingsSearchTarget.ForCard("Individual pair defaults", "Disable individual pair animations", "disable animation sync individual pair permissions"),
+                SettingsSearchTarget.ForCard("Individual pair defaults", "Disable individual pair VFX", "disable vfx sync individual pair permissions"),
+                SettingsSearchTarget.ForCard("Syncshell pair defaults", "Disable Syncshell pair sounds", "disable sound syncshell group pair permissions"),
+                SettingsSearchTarget.ForCard("Syncshell pair defaults", "Disable Syncshell pair animations", "disable animation syncshell group pair permissions"),
+                SettingsSearchTarget.ForCard("Syncshell pair defaults", "Disable Syncshell pair VFX", "disable vfx syncshell group pair permissions"),
+            ],
+            _ => [],
+        };
+
+    public void FocusSection(string label)
+    {
+        _scrollTarget = label;
     }
 
     public void OnClose()
@@ -61,247 +171,1075 @@ public sealed class ServiceSettingsTab
         _secretKeysConversionTask = null;
     }
 
-    public void Draw(ref string lastTab)
+    public void Draw(ref string lastTab, string? unifiedSection = null)
     {
-        lastTab = "Service Settings";
+        lastTab = "Service";
 
-        if (_ctx.ApiController.ServerAlive)
+        var section = ResolveSection(unifiedSection);
+        var accent = GetSectionAccent(section);
+        _ctx.DrawSearchHighlightHeader(section, section, accent);
+        MarkAnchor(section);
+        ImGui.Dummy(new Vector2(0f, 8f * ImGuiHelpers.GlobalScale));
+
+        switch (section)
         {
-            DrawServiceActions();
+            case "Deletion":
+                DrawDeletionPage();
+                break;
+            case "Census":
+                DrawCensusPage();
+                break;
+            case "Character Management":
+                DrawCharacterManagementPage();
+                break;
+            case "Secret Key Management":
+                DrawSecretKeyManagementPage();
+                break;
+            case "Service Configuration":
+                DrawServiceConfigurationPage();
+                break;
+            case "Permission Settings":
+                DrawPermissionSettingsPage();
+                break;
         }
 
-        ImGui.Dummy(new Vector2(10));
-        _ctx.UiShared.MediumText("Service & Character Settings", UIColors.Get("LightlessPurple"));
-        ImGui.Dummy(new Vector2(5));
+        DrawDeleteFilesModal();
+        DrawDeleteAccountModal();
+    }
 
-        DrawCensusOption();
-        ImGuiHelpers.ScaledDummy(new Vector2(10, 10));
-
-        var idx = _ctx.UiShared.DrawServiceSelection();
-        if (_lastSelectedServerIndex != idx)
+    private void MarkAnchor(string label)
+    {
+        if (string.Equals(_scrollTarget, label, StringComparison.Ordinal))
         {
-            _ctx.UiShared.ResetOAuthTasksState();
-            _secretKeysConversionCts = _secretKeysConversionCts.CancelRecreate();
-            _secretKeysConversionTask = null;
-            _lastSelectedServerIndex = idx;
+            ImGui.SetScrollHereY(0f);
+            _scrollTarget = null;
+        }
+    }
+
+    private static string ResolveSection(string? unifiedSection)
+    {
+        return SectionOrder.Contains(unifiedSection ?? string.Empty, StringComparer.Ordinal)
+            ? unifiedSection!
+            : "Character Management";
+    }
+
+    private static Vector4 GetSectionAccent(string section)
+    {
+        return section switch
+        {
+            "Deletion" => UIColors.Get("DimRed"),
+            "Census" => UIColors.Get("LightlessBlue"),
+            _ => UIColors.Get("LightlessPurple"),
+        };
+    }
+
+    private void DrawDeletionPage()
+    {
+        if (!_ctx.ApiController.ServerAlive)
+        {
+            DrawMessageCard(
+                "Deletion unavailable",
+                UIColors.Get("DimRed"),
+                UIColors.Get("LightlessYellow"),
+                "Connect to a Lightless service to delete uploaded files or remove your account.");
+            return;
         }
 
-        ImGuiHelpers.ScaledDummy(new Vector2(10, 10));
+        DrawDeleteFilesCard();
+        DrawDeleteAccountCard();
+    }
 
-        var selectedServer = _ctx.ServerConfigurationManager.GetServerByIndex(idx);
+    private void DrawDeleteFilesCard()
+    {
+        const string title = "Delete uploaded files";
+        var accent = UIColors.Get("DimRed");
+        var layout = BeginSettingsCard(title, DeletionSettingsCardStyle);
+
+        SetCardContentStart(layout.ContentStartX);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete all my files"))
+        {
+            _deleteFilesPopupModalShown = true;
+            ImGui.OpenPopup("Delete all your files?");
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            UIColors.Get("LightlessYellow"),
+            "Completely deletes all files you uploaded to the currently connected service.",
+            "This operation cannot be undone.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawDeleteAccountCard()
+    {
+        const string title = "Delete account";
+        var accent = UIColors.Get("DimRed");
+        var layout = BeginSettingsCard(title, DeletionSettingsCardStyle);
+
+        SetCardContentStart(layout.ContentStartX);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.UserSlash, "Delete account"))
+        {
+            _deleteAccountPopupModalShown = true;
+            ImGui.OpenPopup("Delete your account?");
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            UIColors.Get("LightlessYellow"),
+            "Deletes your account and all uploaded files from the connected service.",
+            "Your UID will also be removed from all pairing lists.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawCensusPage()
+    {
+        const string title = "Statistical census";
+        var accent = UIColors.Get("LightlessBlue");
+        var layout = BeginSettingsCard(title);
+
+        DrawCensusOption(layout);
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawCharacterManagementPage()
+    {
+        var state = DrawSelectedServiceCard();
+        if (!CanManageCharacters(state.SelectedServer, state.UseOauth))
+        {
+            DrawMessageCard(
+                "Character management unavailable",
+                UIColors.Get("LightlessPurple"),
+                UIColors.Get("LightlessYellow"),
+                "Add a secret key first or switch this service to OAuth authentication before adding characters.");
+            return;
+        }
+
+        DrawCharacterOverviewCard(state.SelectedServer, state.SelectedIndex);
+        if (NeedsCurrentCharacterAttention(state.SelectedServer))
+        {
+            DrawCurrentCharacterStatusCard(state.SelectedServer);
+        }
+
+        var index = 0;
+        foreach (var item in state.SelectedServer.Authentications.ToList())
+        {
+            DrawCharacterEntryCard(state.SelectedServer, state.SelectedIndex, state.UseOauth, index, item);
+            index++;
+        }
+    }
+
+    private void DrawSecretKeyManagementPage()
+    {
+        var state = DrawSelectedServiceCard();
+        if (state.UseOauth)
+        {
+            DrawMessageCard(
+                "Secret keys unavailable",
+                UIColors.Get("LightlessPurple"),
+                UIColors.Get("LightlessYellow"),
+                "This service uses OAuth authentication. Secret keys are only used for legacy secret key authentication.");
+            return;
+        }
+
+        if (state.SelectedServer.SecretKeys.Count == 0)
+        {
+            DrawMessageCard(
+                "No secret keys configured",
+                UIColors.Get("LightlessPurple"),
+                UIColors.Get("LightlessYellow"),
+                "Add a secret key below to start configuring characters for this service.");
+        }
+
+        foreach (var item in state.SelectedServer.SecretKeys.ToList())
+        {
+            DrawSecretKeyEntryCard(state.SelectedServer, item);
+        }
+
+        DrawAddSecretKeyCard(state.SelectedServer);
+    }
+
+    private void DrawServiceConfigurationPage()
+    {
+        var state = DrawSelectedServiceCard();
+        DrawAddCustomServiceCard();
+        DrawServiceIdentityCard(state.SelectedServer);
+        DrawServiceTransportCard(state.SelectedServer);
+        DrawServiceAuthenticationCard(state.SelectedServer);
+        DrawDeleteServiceCard(state.SelectedServer);
+    }
+
+    private void DrawPermissionSettingsPage()
+    {
+        var state = DrawSelectedServiceCard();
+        if (state.SelectedServer != _ctx.ServerConfigurationManager.CurrentServer || !_ctx.ApiController.IsConnected)
+        {
+            DrawMessageCard(
+                "Permission settings unavailable",
+                UIColors.Get("LightlessPurple"),
+                UIColors.Get("LightlessYellow"),
+                "Connect to the selected service before editing default permission settings.",
+                "Default permission settings are stored on the service, not locally.");
+            return;
+        }
+
+        DrawPermissionOverviewCard();
+        DrawPreferredPermissionCard();
+        DrawIndividualPermissionDefaultsCard();
+        DrawSyncshellPermissionDefaultsCard();
+    }
+
+    private SelectedServiceState DrawSelectedServiceCard()
+    {
+        const string title = "Configured service";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var selectedIndex = ResolveSelectedServerIndex();
+        var displayEntries = BuildServiceDisplayEntries();
+        var scale = ImGuiHelpers.GlobalScale;
+        var connectLabel = selectedIndex == _ctx.ServerConfigurationManager.CurrentServerIndex
+            ? "Reconnect"
+            : "Connect";
+        var buttonWidth = ActionButton.CalcWidth(FontAwesomeIcon.Link, connectLabel);
+        var comboWidth = MathF.Max(120f * scale, layout.ContentWidth - buttonWidth - ImGui.GetStyle().ItemSpacing.X);
+
+        SetCardContentStart(layout.ContentStartX);
+        ImGui.SetNextItemWidth(comboWidth);
+        using (var combo = UiSharedService.BeginCombo("##service-configured-service", displayEntries[selectedIndex]))
+        {
+            if (combo)
+            {
+                for (var i = 0; i < displayEntries.Length; i++)
+                {
+                    var isSelected = selectedIndex == i;
+                    if (ImGui.Selectable(displayEntries[i], isSelected))
+                    {
+                        SetSelectedServerIndex(i);
+                        selectedIndex = i;
+                    }
+
+                    if (isSelected)
+                    {
+                        ImGui.SetItemDefaultFocus();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine(0f, ImGui.GetStyle().ItemSpacing.X);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Link, connectLabel, buttonWidth))
+        {
+            _ctx.ServerConfigurationManager.SelectServer(selectedIndex);
+            _ = _ctx.ApiController.CreateConnectionsAsync();
+        }
+
+        var selectedServer = _ctx.ServerConfigurationManager.GetServerByIndex(selectedIndex);
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Choose which configured service entry to edit or reconnect to.");
+
         if (selectedServer == _ctx.ServerConfigurationManager.CurrentServer)
         {
-            UiSharedService.ColorTextWrapped(
-                "For any changes to be applied to the current service you need to reconnect to the service.",
-                UIColors.Get("LightlessYellow"));
+            DrawSettingsCardInfoCallout(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                UIColors.Get("LightlessYellow"),
+                "Changes to the currently connected service take effect after reconnecting.");
         }
 
-        bool useOauth = selectedServer.UseOAuth2;
-
-        BuildServerTabOptions(useOauth);
-        UiSharedService.Tab("ServerSettingsTabs", _serverTabOptions, ref _selectedServerTab);
-        ImGuiHelpers.ScaledDummy(5);
-
-        switch (_selectedServerTab)
-        {
-            case ServerSettingsTab.CharacterManagement:
-                DrawServerCharacterManagement(selectedServer, idx, useOauth);
-                break;
-            case ServerSettingsTab.SecretKeyManagement when !useOauth:
-                DrawServerSecretKeyManagement(selectedServer);
-                break;
-            case ServerSettingsTab.ServiceConfiguration:
-                DrawServerServiceConfiguration(selectedServer, ref useOauth);
-                break;
-            case ServerSettingsTab.PermissionSettings:
-                DrawServerPermissionSettings(selectedServer);
-                break;
-        }
-
-        ImGui.Dummy(new Vector2(10));
+        EndSettingsCard(title, accent, layout);
+        return new SelectedServiceState(selectedServer, selectedIndex, selectedServer.UseOAuth2);
     }
 
-    private void BuildServerTabOptions(bool useOauth)
+    private void DrawAddCustomServiceCard()
     {
-        _serverTabOptions.Clear();
-        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
-            "Character Management",
-            ServerSettingsTab.CharacterManagement));
+        const string title = "Add custom service";
+        var accent = UIColors.Get("LightlessBlue");
+        var layout = BeginSettingsCard(title);
 
-        if (!useOauth)
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##service-custom-uri",
+                "Custom Service URI",
+                ref _customServiceUri,
+                255))
         {
-            _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
-                "Secret Key Management",
-                ServerSettingsTab.SecretKeyManagement));
         }
 
-        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
-            "Service Configuration",
-            ServerSettingsTab.ServiceConfiguration));
-        _serverTabOptions.Add(new UiSharedService.TabOption<ServerSettingsTab>(
-            "Permission Settings",
-            ServerSettingsTab.PermissionSettings));
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##service-custom-name",
+                "Custom Service Name",
+                ref _customServiceName,
+                255))
+        {
+        }
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(_customServiceUri) || string.IsNullOrWhiteSpace(_customServiceName)))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add Custom Service"))
+            {
+                _ctx.ServerConfigurationManager.AddServer(new ServerStorage
+                {
+                    ServerName = _customServiceName,
+                    ServerUri = _customServiceUri,
+                    UseOAuth2 = true,
+                    AuthProvider = AuthProvider.Discord,
+                });
+
+                _customServiceUri = string.Empty;
+                _customServiceName = string.Empty;
+                _ctx.ConfigService.Save();
+                SetSelectedServerIndex(_ctx.ServerConfigurationManager.GetServerNames().Length - 1);
+            }
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Add another service entry when you connect to multiple Lightless servers or self-hosted instances.");
+
+        EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawServiceActions()
+    private void DrawCharacterOverviewCard(ServerStorage selectedServer, int idx)
     {
-        _ctx.UiShared.UnderlinedBigText("Service Actions", UIColors.Get("LightlessBlue"));
+        const string title = "Character management";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
 
-        ImGui.Dummy(new Vector2(10));
-        if (_ctx.UiShared.MediumTreeNode("Deletion", UIColors.Get("DimRed")))
+        SetCardContentStart(layout.ContentStartX);
+        UiSharedService.ColorTextWrapped(
+            "Characters listed here will automatically connect to the selected Lightless service with the settings provided below.",
+            UIColors.Get("LightlessYellow"));
+        SetCardContentStart(layout.ContentStartX);
+        UiSharedService.TextWrapped(
+            "Make sure names and worlds are correct. Use the buttons below to add your current character or create a manual entry.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawAddCharacterButtons(selectedServer, idx, layout.ContentStartX);
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        _ctx.UiShared.DrawUpdateOAuthUIDsButton(selectedServer, layout.ContentStartX);
+
+        DrawSecretKeyConversionSection(selectedServer);
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private bool CanManageCharacters(ServerStorage selectedServer, bool useOauth)
+        => selectedServer.SecretKeys.Any() || useOauth;
+
+    private bool NeedsCurrentCharacterAttention(ServerStorage selectedServer)
+    {
+        var youName = _ctx.DalamudUtilService.GetPlayerName();
+        var youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
+        return !selectedServer.Authentications.Exists(a =>
+            string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld);
+    }
+
+    private void DrawCurrentCharacterStatusCard(ServerStorage selectedServer)
+    {
+        const string title = "Current character status";
+        var accent = UIColors.Get("LightlessYellow");
+        var layout = BeginSettingsCard(title);
+        DrawYourCharacterSection(selectedServer, layout.ContentStartX);
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawCharacterEntryCard(ServerStorage selectedServer, int idx, bool useOauth, int entryIndex, Authentication item)
+    {
+        var title = string.IsNullOrWhiteSpace(item.CharacterName)
+            ? $"Character Entry {entryIndex + 1}"
+            : item.CharacterName;
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var entryIndexRef = entryIndex;
+        DrawCharacterEntry(selectedServer, idx, useOauth, layout.ContentStartX, layout.ContentWidth, ref entryIndexRef, item);
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawSecretKeyEntryCard(ServerStorage selectedServer, KeyValuePair<int, SecretKey> item)
+    {
+        var title = string.IsNullOrWhiteSpace(item.Value.FriendlyName)
+            ? $"Secret Key {item.Key}"
+            : item.Value.FriendlyName;
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+
+        using var id = ImRaii.PushId("key" + item.Key);
+        var friendlyName = item.Value.FriendlyName;
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##secret-key-display-name",
+                "Secret Key Display Name",
+                ref friendlyName,
+                255))
         {
-            ImGuiHelpers.ScaledDummy(new Vector2(5, 5));
-            if (ImGui.Button("Delete all my files"))
-            {
-                _deleteFilesPopupModalShown = true;
-                ImGui.OpenPopup("Delete all your files?");
-            }
-
-            _ctx.UiShared.DrawHelpText("Completely deletes all your uploaded files on the service.");
-
-            DrawDeleteFilesModal();
-
-            ImGui.SameLine();
-            if (ImGui.Button("Delete account"))
-            {
-                _deleteAccountPopupModalShown = true;
-                ImGui.OpenPopup("Delete your account?");
-            }
-
-            _ctx.UiShared.DrawHelpText("Completely deletes your account and all uploaded files to the service.");
-
-            DrawDeleteAccountModal();
-
-            UiSharedService.ColoredSeparator(UIColors.Get("DimRed"), 1.5f);
-            ImGui.TreePop();
+            item.Value.FriendlyName = friendlyName;
+            _ctx.ServerConfigurationManager.Save();
         }
 
-        ImGui.Separator();
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        var key = item.Value.Key;
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##secret-key",
+                "Secret Key",
+                ref key,
+                64))
+        {
+            item.Value.Key = key;
+            _ctx.ServerConfigurationManager.Save();
+        }
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
+        {
+            SetCardContentStart(layout.ContentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") && UiSharedService.CtrlPressed())
+            {
+                selectedServer.SecretKeys.Remove(item.Key);
+                _ctx.ServerConfigurationManager.Save();
+            }
+
+            UiSharedService.AttachToolTip("Hold CTRL to delete this secret key entry");
+        }
+        else
+        {
+            DrawSettingsCardInfoCallout(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                UIColors.Get("LightlessYellow"),
+                "This key is assigned to one or more configured characters and cannot be deleted yet.");
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawAddSecretKeyCard(ServerStorage selectedServer)
+    {
+        const string title = "Add secret key";
+        var accent = UIColors.Get("LightlessBlue");
+        var layout = BeginSettingsCard(title);
+
+        SetCardContentStart(layout.ContentStartX);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
+        {
+            selectedServer.SecretKeys.Add(
+                selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
+                new SecretKey { FriendlyName = "New Secret Key" });
+            _ctx.ServerConfigurationManager.Save();
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Secret keys are only used on services that still rely on legacy secret key authentication.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawServiceIdentityCard(ServerStorage selectedServer)
+    {
+        const string title = "Service identity";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var serverName = selectedServer.ServerName;
+        var serverUri = selectedServer.ServerUri;
+        var isMain = string.Equals(serverName, WebAPI.ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
+        var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
+
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##service-uri",
+                "Service URI",
+                ref serverUri,
+                255,
+                flags))
+        {
+            selectedServer.ServerUri = serverUri;
+            _ctx.ServerConfigurationManager.Save();
+        }
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        if (DrawTextInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##service-name",
+                "Service Name",
+                ref serverName,
+                255,
+                flags))
+        {
+            selectedServer.ServerName = serverName;
+            _ctx.ServerConfigurationManager.Save();
+        }
+
+        if (isMain)
+        {
+            DrawSettingsCardInfoCallout(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                UIColors.Get("LightlessYellow"),
+                "The main service entry cannot have its URI or name edited.");
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawServiceTransportCard(ServerStorage selectedServer)
+    {
+        const string title = "Transport";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var serverTransport = selectedServer.HttpTransportType;
+
+        SetCardContentStart(layout.ContentStartX);
+        ImGui.SetNextItemWidth(MathF.Min(layout.ContentWidth, 260f * ImGuiHelpers.GlobalScale));
+        _ctx.UiShared.DrawCombo(
+            "Server Transport Type",
+            Enum.GetValues<HttpTransportType>().Where(t => t != HttpTransportType.None),
+            value => value.ToString(),
+            onSelected: transport =>
+            {
+                if (selectedServer.HttpTransportType == transport)
+                    return;
+
+                selectedServer.HttpTransportType = transport;
+                _ctx.ServerConfigurationManager.Save();
+            },
+            serverTransport);
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Keep this on WebSockets unless you are diagnosing connection issues.",
+            "If needed, try ServerSentEvents before LongPolling.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawServiceAuthenticationCard(ServerStorage selectedServer)
+    {
+        const string title = "Authentication";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var authProvider = GetEffectiveAuthProvider(selectedServer);
+
+        SetCardContentStart(layout.ContentStartX);
+        ImGui.SetNextItemWidth(MathF.Min(layout.ContentWidth, 260f * ImGuiHelpers.GlobalScale));
+        _ctx.UiShared.DrawCombo(
+            "Authentication Method",
+            Enum.GetValues<AuthProvider>(),
+            value => value switch
+            {
+                AuthProvider.SecretKey => "Secret Key",
+                AuthProvider.Discord => "Discord OAuth2",
+                AuthProvider.XIVAuth => "XIVAuth",
+                _ => value.ToString()
+            },
+            provider =>
+            {
+                var previousProvider = GetEffectiveAuthProvider(selectedServer);
+                var useOAuth = provider != AuthProvider.SecretKey;
+                if (selectedServer.AuthProvider == provider && selectedServer.UseOAuth2 == useOAuth)
+                    return;
+
+                selectedServer.AuthProvider = provider;
+                selectedServer.UseOAuth2 = useOAuth;
+                if (provider != previousProvider)
+                {
+                    selectedServer.OAuthToken = null;
+                    _ctx.UiShared.ResetOAuthTasksState();
+                }
+
+                _ctx.ServerConfigurationManager.Save();
+            },
+            authProvider);
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Choose how this service authenticates.",
+            "XIVAuth is the recommended OAuth option. Secret Key is only for legacy services.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        switch (authProvider)
+        {
+            case AuthProvider.Discord:
+                _ctx.UiShared.DrawOAuth(selectedServer, layout.ContentStartX);
+                DrawOAuthStatusWarnings(selectedServer, "Discord OAuth2", layout.ContentStartX, layout.ContentWidth);
+                break;
+            case AuthProvider.XIVAuth:
+                _ctx.UiShared.DrawXIVAuthOAuth(selectedServer, layout.ContentStartX);
+                DrawOAuthStatusWarnings(selectedServer, "XIVAuth", layout.ContentStartX, layout.ContentWidth);
+                break;
+        }
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private static AuthProvider GetEffectiveAuthProvider(ServerStorage selectedServer)
+    {
+        if (selectedServer.UseOAuth2 && selectedServer.AuthProvider == AuthProvider.SecretKey)
+            return AuthProvider.Discord;
+
+        return selectedServer.UseOAuth2 ? selectedServer.AuthProvider : AuthProvider.SecretKey;
+    }
+
+    private void DrawOAuthStatusWarnings(ServerStorage selectedServer, string providerLabel, float contentStartX, float contentWidth)
+    {
+        if (string.IsNullOrEmpty(_ctx.ServerConfigurationManager.GetUserFromOAuthToken(selectedServer)))
+        {
+            DrawSettingsCardInfoCallout(
+                contentStartX,
+                contentWidth,
+                ImGuiColors.DalamudRed,
+                $"You enabled {providerLabel} but this service entry is not linked yet.",
+                "Use Check, then Authenticate to complete the link.");
+            return;
+        }
+
+        if (selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
+        {
+            DrawSettingsCardInfoCallout(
+                contentStartX,
+                contentWidth,
+                UIColors.Get("LightlessYellow"),
+                $"You enabled {providerLabel} but no characters have a UID assigned yet.",
+                "Finish that setup in Character Management.");
+        }
+    }
+
+    private void DrawDeleteServiceCard(ServerStorage selectedServer)
+    {
+        var isMain = string.Equals(selectedServer.ServerName, WebAPI.ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
+        if (isMain || selectedServer == _ctx.ServerConfigurationManager.CurrentServer)
+        {
+            return;
+        }
+
+        const string title = "Delete service";
+        var accent = UIColors.Get("DimRed");
+        var layout = BeginSettingsCard(title, DeletionSettingsCardStyle);
+
+        SetCardContentStart(layout.ContentStartX);
+        if (ActionButton.Draw("##service-delete-service", FontAwesomeIcon.Trash, "Delete Service", accent) &&
+            UiSharedService.CtrlPressed())
+        {
+            _ctx.ServerConfigurationManager.DeleteServer(selectedServer);
+            SetSelectedServerIndex(Math.Clamp(_selectedServerIndex, 0, Math.Max(0, _ctx.ServerConfigurationManager.GetServerNames().Length - 1)));
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            UIColors.Get("LightlessYellow"),
+            "Hold CTRL while clicking to delete this configured service entry.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawPermissionOverviewCard()
+    {
+        DrawMessageCard(
+            "Permission defaults",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessBlue"),
+            "These defaults apply to new individual pairs and newly joined syncshell pairs.",
+            "They do not retroactively change existing pair permissions.");
+    }
+
+    private void DrawPreferredPermissionCard()
+    {
+        const string title = "Preferred permissions";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var perms = _ctx.ApiController.DefaultPermissions!;
+        var individualIsSticky = perms.IndividualIsSticky;
+
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-individual-sticky",
+            "Individually set permissions become preferred permissions",
+            ref individualIsSticky,
+            value =>
+            {
+                perms.IndividualIsSticky = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Makes individually set permissions stay preferred instead of being overwritten by syncshell permission changes.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawIndividualPermissionDefaultsCard()
+    {
+        const string title = "Individual pair defaults";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var perms = _ctx.ApiController.DefaultPermissions!;
+        var disableIndividualSounds = perms.DisableIndividualSounds;
+        var disableIndividualAnimations = perms.DisableIndividualAnimations;
+        var disableIndividualVfx = perms.DisableIndividualVFX;
+
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-individual-sounds",
+            "Disable individual pair sounds",
+            ref disableIndividualSounds,
+            value =>
+            {
+                perms.DisableIndividualSounds = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-individual-animations",
+            "Disable individual pair animations",
+            ref disableIndividualAnimations,
+            value =>
+            {
+                perms.DisableIndividualAnimations = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-individual-vfx",
+            "Disable individual pair VFX",
+            ref disableIndividualVfx,
+            value =>
+            {
+                perms.DisableIndividualVFX = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "These defaults apply to new one to one pairs you create after changing the setting.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawSyncshellPermissionDefaultsCard()
+    {
+        const string title = "Syncshell pair defaults";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var perms = _ctx.ApiController.DefaultPermissions!;
+        var disableGroupSounds = perms.DisableGroupSounds;
+        var disableGroupAnimations = perms.DisableGroupAnimations;
+        var disableGroupVfx = perms.DisableGroupVFX;
+
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-group-sounds",
+            "Disable Syncshell pair sounds",
+            ref disableGroupSounds,
+            value =>
+            {
+                perms.DisableGroupSounds = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-group-animations",
+            "Disable Syncshell pair animations",
+            ref disableGroupAnimations,
+            value =>
+            {
+                perms.DisableGroupAnimations = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-disable-group-vfx",
+            "Disable Syncshell pair VFX",
+            ref disableGroupVfx,
+            value =>
+            {
+                perms.DisableGroupVFX = value;
+                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "These defaults apply to newly joined syncshell pairs that are not marked as preferred.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private int ResolveSelectedServerIndex()
+    {
+        var serverNames = _ctx.ServerConfigurationManager.GetServerNames();
+        if (_selectedServerIndex >= 0 && _selectedServerIndex < serverNames.Length)
+        {
+            return _selectedServerIndex;
+        }
+
+        var currentServerNames = _ctx.ServerConfigurationManager.GetServerApiUrls();
+        _selectedServerIndex = Array.IndexOf(currentServerNames, _ctx.ServerConfigurationManager.CurrentApiUrl);
+        if (_selectedServerIndex < 0 || _selectedServerIndex >= serverNames.Length)
+        {
+            _selectedServerIndex = 0;
+        }
+
+        return _selectedServerIndex;
+    }
+
+    private string[] BuildServiceDisplayEntries()
+    {
+        var comboEntries = _ctx.ServerConfigurationManager.GetServerNames();
+        var displayEntries = new string[comboEntries.Length];
+        for (var i = 0; i < comboEntries.Length; i++)
+        {
+            displayEntries[i] = string.Equals(
+                _ctx.ServerConfigurationManager.CurrentServer?.ServerName,
+                comboEntries[i],
+                StringComparison.OrdinalIgnoreCase)
+                ? comboEntries[i] + " [Current]"
+                : comboEntries[i];
+        }
+
+        return displayEntries;
+    }
+
+    private void SetSelectedServerIndex(int index)
+    {
+        if (_selectedServerIndex == index)
+        {
+            return;
+        }
+
+        _selectedServerIndex = index;
+        _ctx.UiShared.ResetOAuthTasksState();
+        _secretKeysConversionCts = _secretKeysConversionCts.CancelRecreate();
+        _secretKeysConversionTask = null;
+    }
+
+    private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        SetCardContentStart(contentStartX);
+        if (UiSharedService.ToggleSwitch(id, ref value))
+        {
+            onChanged(value);
+        }
+
+        ImGui.SameLine(0f, 10f * scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+    }
+
+    private static bool DrawTextInputRow(
+        float contentStartX,
+        float contentWidth,
+        string id,
+        string label,
+        ref string value,
+        int maxLength,
+        ImGuiInputTextFlags flags = ImGuiInputTextFlags.None)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var gap = 10f * scale;
+        var labelWidth = ImGui.CalcTextSize(label).X + (4f * scale);
+        var inputWidth = MathF.Max(140f * scale, contentWidth - labelWidth - gap);
+
+        SetCardContentStart(contentStartX);
+        ImGui.SetNextItemWidth(inputWidth);
+        bool changed;
+        using (SettingsInput.PushStyle())
+        {
+            changed = ImGui.InputText(id, ref value, maxLength, flags);
+        }
+
+        ImGui.SameLine(0f, gap);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        return changed;
+    }
+
+    private static PopupModalScope BeginPopupModal(string label, ref bool open)
+        => new(ImGui.BeginPopupModal(label, ref open, UiSharedService.PopupWindowFlags));
+
+    private readonly struct PopupModalScope(bool success) : IDisposable
+    {
+        public bool Success { get; } = success;
+
+        public void Dispose()
+        {
+            if (Success)
+            {
+                ImGui.EndPopup();
+            }
+        }
+    }
+
+    private static SettingsCardLayout BeginSettingsCard(string title, SettingsCardStyle? styleOverride = null)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = styleOverride ?? new SettingsCardStyle();
+        ImGui.SetCursorPosX(ImGui.GetCursorStartPos().X);
+        var min = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        var contentInsetX = style.ContentInsetX * scale;
+        var contentWidth = MathF.Max(1f, width - (contentInsetX * 2f));
+        var contentStartX = ImGui.GetCursorPosX() + contentInsetX;
+
+        ImGui.Dummy(new Vector2(0f, SettingsCard.CalcHeaderReserve(title, style)));
+        SetCardContentStart(contentStartX);
+        return new SettingsCardLayout(style, min, width, scale, contentStartX, contentWidth);
+    }
+
+    private void EndSettingsCard(string title, Vector4 accent, in SettingsCardLayout layout)
+    {
+        ImGui.Dummy(new Vector2(0f, layout.Style.BottomPadding * layout.Scale));
+        var cardMax = new Vector2(layout.Min.X + layout.Width, ImGui.GetItemRectMax().Y);
+        _ctx.RegisterSearchHighlight(title, accent, layout.Min, cardMax);
+        SettingsCardScope.DrawBackgroundCard(title, accent, layout.Min, cardMax, layout.Style);
+    }
+
+    private static void AddSettingsCardSectionSpacing(float contentStartX)
+    {
+        ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
+        SetCardContentStart(contentStartX);
+    }
+
+    private static void SetCardContentStart(float contentStartX)
+    {
+        ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, params string[] sections)
+        => DrawSettingsCardInfoCallout(contentStartX, contentWidth, UIColors.Get("LightlessPurpleActive"), sections);
+
+    private static void DrawSettingsCardInfoCallout(float contentStartX, float contentWidth, Vector4 accent, params string[] sections)
+    {
+        AddSettingsCardSectionSpacing(contentStartX);
+        InfoCallout.Draw("INFO", sections, accent, contentWidth, SettingsCardInfoCalloutStyle);
+    }
+
+    private void DrawMessageCard(string title, Vector4 accent, Vector4 messageAccent, params string[] sections)
+    {
+        var layout = BeginSettingsCard(title);
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, messageAccent, sections);
+        EndSettingsCard(title, accent, layout);
     }
 
     private void DrawDeleteFilesModal()
     {
-        if (ImGui.BeginPopupModal("Delete all your files?", ref _deleteFilesPopupModalShown,
-                UiSharedService.PopupWindowFlags))
+        using var popup = BeginPopupModal("Delete all your files?", ref _deleteFilesPopupModalShown);
+        if (!popup.Success)
         {
-            UiSharedService.TextWrapped(
-                "All your own uploaded files on the service will be deleted.\nThis operation cannot be undone.");
-            ImGui.TextUnformatted("Are you sure you want to continue?");
-            ImGui.Separator();
-            ImGui.Spacing();
-
-            var buttonSize = (ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X -
-                              ImGui.GetStyle().ItemSpacing.X) / 2;
-
-            if (ImGui.Button("Delete everything", new Vector2(buttonSize, 0)))
-            {
-                _ = Task.Run(_ctx.FileTransferManager.DeleteAllFiles);
-                _deleteFilesPopupModalShown = false;
-            }
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("Cancel##cancelDelete", new Vector2(buttonSize, 0)))
-            {
-                _deleteFilesPopupModalShown = false;
-            }
-
-            UiSharedService.SetScaledWindowSize(325);
-            ImGui.EndPopup();
+            return;
         }
+
+        UiSharedService.TextWrapped(
+            "All your own uploaded files on the service will be deleted.\nThis operation cannot be undone.");
+        ImGui.TextUnformatted("Are you sure you want to continue?");
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var buttonSize = (ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X -
+                          ImGui.GetStyle().ItemSpacing.X) / 2;
+
+        if (ImGui.Button("Delete everything", new Vector2(buttonSize, 0)))
+        {
+            _ = Task.Run(_ctx.FileTransferManager.DeleteAllFiles);
+            _deleteFilesPopupModalShown = false;
+        }
+
+        ImGui.SameLine();
+
+        if (ImGui.Button("Cancel##cancelDelete", new Vector2(buttonSize, 0)))
+        {
+            _deleteFilesPopupModalShown = false;
+        }
+
+        UiSharedService.SetScaledWindowSize(325);
     }
 
     private void DrawDeleteAccountModal()
     {
-        if (ImGui.BeginPopupModal("Delete your account?", ref _deleteAccountPopupModalShown,
-                UiSharedService.PopupWindowFlags))
+        using var popup = BeginPopupModal("Delete your account?", ref _deleteAccountPopupModalShown);
+        if (!popup.Success)
         {
-            UiSharedService.TextWrapped(
-                "Your account and all associated files and data on the service will be deleted.");
-            UiSharedService.TextWrapped("Your UID will be removed from all pairing lists.");
-            ImGui.TextUnformatted("Are you sure you want to continue?");
-            ImGui.Separator();
-            ImGui.Spacing();
-
-            var buttonSize = (ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X -
-                              ImGui.GetStyle().ItemSpacing.X) / 2;
-
-            if (ImGui.Button("Delete account", new Vector2(buttonSize, 0)))
-            {
-                _ = Task.Run(_ctx.ApiController.UserDelete);
-                _deleteAccountPopupModalShown = false;
-                _ctx.Mediator.Publish(new SwitchToIntroUiMessage());
-            }
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("Cancel##cancelDelete", new Vector2(buttonSize, 0)))
-            {
-                _deleteAccountPopupModalShown = false;
-            }
-
-            UiSharedService.SetScaledWindowSize(325);
-            ImGui.EndPopup();
+            return;
         }
+
+        UiSharedService.TextWrapped(
+            "Your account and all associated files and data on the service will be deleted.");
+        UiSharedService.TextWrapped("Your UID will be removed from all pairing lists.");
+        ImGui.TextUnformatted("Are you sure you want to continue?");
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var buttonSize = (ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X -
+                          ImGui.GetStyle().ItemSpacing.X) / 2;
+
+        if (ImGui.Button("Delete account", new Vector2(buttonSize, 0)))
+        {
+            _ = Task.Run(_ctx.ApiController.UserDelete);
+            _deleteAccountPopupModalShown = false;
+            _ctx.Mediator.Publish(new SwitchToIntroUiMessage());
+        }
+
+        ImGui.SameLine();
+
+        if (ImGui.Button("Cancel##cancelDelete", new Vector2(buttonSize, 0)))
+        {
+            _deleteAccountPopupModalShown = false;
+        }
+
+        UiSharedService.SetScaledWindowSize(325);
     }
 
-    private void DrawCensusOption()
+    private void DrawCensusOption(in SettingsCardLayout layout)
     {
         var sendCensus = _ctx.ServerConfigurationManager.SendCensusData;
 
-        if (ImGui.Checkbox("Send Statistical Census Data", ref sendCensus))
-        {
-            _ctx.ServerConfigurationManager.SendCensusData = sendCensus;
-        }
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##service-send-census-data",
+            "Send statistical census data",
+            ref sendCensus,
+            value => _ctx.ServerConfigurationManager.SendCensusData = value);
 
-        _ctx.UiShared.DrawHelpText("This will allow sending census data to the currently connected service." +
-                               UiSharedService.TooltipSeparator
-                               + "Census data contains:" + Environment.NewLine
-                               + "- Current World" + Environment.NewLine
-                               + "- Current Gender" + Environment.NewLine
-                               + "- Current Race" + Environment.NewLine
-                               + "- Current Clan (this is not your Free Company, this is e.g. Keeper or Seeker for Miqo'te)" +
-                               UiSharedService.TooltipSeparator
-                               + "The census data is only saved temporarily and will be removed from the server on disconnect. It is stored temporarily associated with your UID while you are connected." +
-                               UiSharedService.TooltipSeparator
-                               + "If you do not wish to participate in the statistical census, untick this box and reconnect to the server.");
-    }
-
-    private void DrawServerCharacterManagement(ServerStorage selectedServer, int idx, bool useOauth)
-    {
-        if (selectedServer.SecretKeys.Any() || useOauth)
-        {
-            UiSharedService.ColorTextWrapped(
-                "Characters listed here will automatically connect to the selected Lightless service with the settings as provided below." +
-                " Make sure to enter the character names correctly or use the 'Add current character' button at the bottom.",
-                UIColors.Get("LightlessYellow"));
-            int i = 0;
-            _ctx.UiShared.DrawUpdateOAuthUIDsButton(selectedServer);
-
-            DrawSecretKeyConversionSection(selectedServer);
-
-            ImGui.Separator();
-            DrawYourCharacterSection(selectedServer, idx);
-
-            foreach (var item in selectedServer.Authentications.ToList())
-            {
-                DrawCharacterEntry(selectedServer, idx, useOauth, ref i, item);
-                i++;
-                if (item != selectedServer.Authentications.ToList()[^1])
-                {
-                    ImGuiHelpers.ScaledDummy(5);
-                    ImGui.Separator();
-                    ImGuiHelpers.ScaledDummy(5);
-                }
-            }
-
-            DrawAddCharacterButtons(selectedServer, idx);
-        }
-        else
-        {
-            UiSharedService.ColorTextWrapped("You need to add a Secret Key first before adding Characters.",
-                UIColors.Get("LightlessYellow"));
-        }
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Allows sending temporary census data to the currently connected service.",
+            "Census includes your current world, gender, race, and clan.",
+            "The data is removed on disconnect. Disable this and reconnect if you do not want to participate.");
     }
 
     private void DrawSecretKeyConversionSection(ServerStorage selectedServer)
@@ -369,7 +1307,7 @@ public sealed class ServiceSettingsTab
         }
     }
 
-    private void DrawYourCharacterSection(ServerStorage selectedServer, int idx)
+    private void DrawYourCharacterSection(ServerStorage selectedServer, float contentStartX)
     {
         string youName = _ctx.DalamudUtilService.GetPlayerName();
         uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
@@ -377,31 +1315,40 @@ public sealed class ServiceSettingsTab
         if (!selectedServer.Authentications.Exists(a =>
                 string.Equals(a.CharacterName, youName, StringComparison.Ordinal) && a.WorldId == youWorld))
         {
+            SetCardContentStart(contentStartX);
             _ctx.UiShared.BigText("Your Character is not Configured", ImGuiColors.DalamudRed);
+            SetCardContentStart(contentStartX);
             UiSharedService.ColorTextWrapped(
                 "You have currently no character configured that corresponds to your current name and world.",
                 ImGuiColors.DalamudRed);
-            var authWithCid = selectedServer.Authentications.Find(f => f.LastSeenCID == youCid);
+            var authWithCid = youCid != 0
+                ? selectedServer.Authentications.Find(f => f.LastSeenCID != 0 && f.LastSeenCID == youCid)
+                : null;
             if (authWithCid != null)
             {
                 ImGuiHelpers.ScaledDummy(5);
+                SetCardContentStart(contentStartX);
                 UiSharedService.ColorTextWrapped(
                     "A potential rename/world change from this character was detected:",
                     UIColors.Get("LightlessYellow"));
+                SetCardContentStart(contentStartX);
                 using (ImRaii.PushIndent(10f))
                     UiSharedService.ColorText(
                         "Entry: " + authWithCid.CharacterName + " - " +
-                        _ctx.DalamudUtilService.WorldData.Value[(ushort)authWithCid.WorldId],
+                        (_ctx.DalamudUtilService.WorldData.Value.TryGetValue((ushort)authWithCid.WorldId, out var oldWorld) ? oldWorld : "Unknown"),
                         UIColors.Get("LightlessBlue"));
+                SetCardContentStart(contentStartX);
                 UiSharedService.ColorText(
                     "Press the button below to adjust that entry to your current character:",
                     UIColors.Get("LightlessYellow"));
+                SetCardContentStart(contentStartX);
                 using (ImRaii.PushIndent(10f))
                     UiSharedService.ColorText(
                         "Current: " + youName + " - " +
-                        _ctx.DalamudUtilService.WorldData.Value[(ushort)youWorld],
+                        (_ctx.DalamudUtilService.WorldData.Value.TryGetValue((ushort)youWorld, out var curWorld) ? curWorld : "Unknown"),
                         UIColors.Get("LightlessBlue"));
                 ImGuiHelpers.ScaledDummy(5);
+                SetCardContentStart(contentStartX);
                 if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight,
                         "Update Entry to Current Character"))
                 {
@@ -410,35 +1357,22 @@ public sealed class ServiceSettingsTab
                     _ctx.ServerConfigurationManager.Save();
                 }
             }
-
-            ImGuiHelpers.ScaledDummy(5);
-            ImGui.Separator();
-            ImGuiHelpers.ScaledDummy(5);
         }
     }
 
-    private void DrawCharacterEntry(ServerStorage selectedServer, int idx, bool useOauth, ref int i, Authentication item)
+    private void DrawCharacterEntry(ServerStorage selectedServer, int idx, bool useOauth, float contentStartX, float contentWidth, ref int i, Authentication item)
     {
         using var charaId = ImRaii.PushId("selectedChara" + i);
 
         var worldIdx = (ushort)item.WorldId;
         var data = _ctx.UiShared.WorldData.OrderBy(u => u.Value, StringComparer.Ordinal)
             .ToDictionary(k => k.Key, k => k.Value);
-        if (!data.TryGetValue(worldIdx, out string? worldPreview))
-        {
-            worldPreview = data.First().Value;
-        }
 
         Dictionary<int, SecretKey> keys = [];
 
         if (!useOauth)
         {
-            var secretKeyIdx = item.SecretKeyIdx;
             keys = selectedServer.SecretKeys;
-            if (!keys.TryGetValue(secretKeyIdx, out var secretKey))
-            {
-                secretKey = new();
-            }
         }
 
         string youName = _ctx.DalamudUtilService.GetPlayerName();
@@ -478,16 +1412,24 @@ public sealed class ServiceSettingsTab
         if (!string.IsNullOrEmpty(text))
         {
             text = text.Trim();
+            SetCardContentStart(contentStartX);
             _ctx.UiShared.BigText(text, color);
         }
 
         var charaName = item.CharacterName;
-        if (ImGui.InputText("Character Name", ref charaName, 64))
+        if (DrawTextInputRow(
+                contentStartX,
+                contentWidth,
+                "##character-name",
+                "Character Name",
+                ref charaName,
+                64))
         {
             item.CharacterName = charaName;
             _ctx.ServerConfigurationManager.Save();
         }
 
+        SetCardContentStart(contentStartX);
         _ctx.UiShared.DrawCombo("World##" + item.CharacterName + i, data, (w) => w.Value,
             (w) =>
             {
@@ -504,6 +1446,7 @@ public sealed class ServiceSettingsTab
 
         if (!useOauth)
         {
+            SetCardContentStart(contentStartX);
             _ctx.UiShared.DrawCombo("Secret Key###" + item.CharacterName + i, keys,
                 (w) => w.Value.FriendlyName,
                 (w) =>
@@ -521,41 +1464,41 @@ public sealed class ServiceSettingsTab
         }
         else
         {
+            SetCardContentStart(contentStartX);
             _ctx.UiShared.DrawUIDComboForAuthentication(i, item, selectedServer.ServerUri, _logger);
         }
 
         bool isAutoLogin = item.AutoLogin;
-        if (ImGui.Checkbox("Automatically login to Lightless", ref isAutoLogin))
+        SetCardContentStart(contentStartX);
+        if (UiSharedService.ToggleSwitch("##service-auto-login", ref isAutoLogin))
         {
             item.AutoLogin = isAutoLogin;
             _ctx.ServerConfigurationManager.Save();
         }
 
+        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Automatically login to Lightless");
+
+        SetCardContentStart(contentStartX);
         _ctx.UiShared.DrawHelpText(
             "When enabled and logging into this character in XIV, Lightless will automatically connect to the current service.");
+        SetCardContentStart(contentStartX);
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Character") &&
             UiSharedService.CtrlPressed())
             _ctx.ServerConfigurationManager.RemoveCharacterFromServer(idx, item);
         UiSharedService.AttachToolTip("Hold CTRL to delete this entry.");
     }
 
-    private void DrawAddCharacterButtons(ServerStorage selectedServer, int idx)
+    private void DrawAddCharacterButtons(ServerStorage selectedServer, int idx, float contentStartX)
     {
-        if (selectedServer.Authentications.Any())
-            ImGui.Separator();
-
-        string youName = _ctx.DalamudUtilService.GetPlayerName();
-        uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
-        if (!selectedServer.Authentications.Exists(c =>
-                string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
-                && c.WorldId == youWorld))
+        if (DrawAddCurrentCharacterButton(selectedServer, idx, contentStartX))
         {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
-            {
-                _ctx.ServerConfigurationManager.AddCurrentCharacterToServer(idx);
-            }
-
             ImGui.SameLine();
+        }
+        else
+        {
+            SetCardContentStart(contentStartX);
         }
 
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new character"))
@@ -564,236 +1507,26 @@ public sealed class ServiceSettingsTab
         }
     }
 
-    private void DrawServerSecretKeyManagement(ServerStorage selectedServer)
+    private bool DrawAddCurrentCharacterButton(ServerStorage selectedServer, int idx, float contentStartX)
     {
-        foreach (var item in selectedServer.SecretKeys.ToList())
+        string youName = _ctx.DalamudUtilService.GetPlayerName();
+        uint youWorld = _ctx.DalamudUtilService.GetHomeWorldId();
+        if (selectedServer.Authentications.Exists(c =>
+                string.Equals(c.CharacterName, youName, StringComparison.Ordinal)
+                && c.WorldId == youWorld))
         {
-            using var id = ImRaii.PushId("key" + item.Key);
-            var friendlyName = item.Value.FriendlyName;
-            if (ImGui.InputText("Secret Key Display Name", ref friendlyName, 255))
-            {
-                item.Value.FriendlyName = friendlyName;
-                _ctx.ServerConfigurationManager.Save();
-            }
-
-            var key = item.Value.Key;
-            if (ImGui.InputText("Secret Key", ref key, 64))
-            {
-                item.Value.Key = key;
-                _ctx.ServerConfigurationManager.Save();
-            }
-
-            if (!selectedServer.Authentications.Exists(p => p.SecretKeyIdx == item.Key))
-            {
-                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Secret Key") &&
-                    UiSharedService.CtrlPressed())
-                {
-                    selectedServer.SecretKeys.Remove(item.Key);
-                    _ctx.ServerConfigurationManager.Save();
-                }
-
-                UiSharedService.AttachToolTip("Hold CTRL to delete this secret key entry");
-            }
-            else
-            {
-                UiSharedService.ColorTextWrapped("This key is in use and cannot be deleted",
-                    UIColors.Get("LightlessYellow"));
-            }
-
-            if (item.Key != selectedServer.SecretKeys.Keys.LastOrDefault())
-                ImGui.Separator();
+            return false;
         }
 
-        ImGui.Separator();
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add new Secret Key"))
+        SetCardContentStart(contentStartX);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.User, "Add current character"))
         {
-            selectedServer.SecretKeys.Add(
-                selectedServer.SecretKeys.Any() ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0,
-                new SecretKey() { FriendlyName = "New Secret Key", });
-            _ctx.ServerConfigurationManager.Save();
+            _ctx.ServerConfigurationManager.AddCurrentCharacterToServer(idx);
         }
+
+        return true;
     }
 
-    private void DrawServerServiceConfiguration(ServerStorage selectedServer, ref bool useOauth)
-    {
-        var serverName = selectedServer.ServerName;
-        var serverUri = selectedServer.ServerUri;
-        var isMain = string.Equals(serverName, WebAPI.ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
-        var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
-
-        if (ImGui.InputText("Service URI", ref serverUri, 255, flags))
-        {
-            selectedServer.ServerUri = serverUri;
-        }
-
-        if (isMain)
-        {
-            _ctx.UiShared.DrawHelpText("You cannot edit the URI of the main service.");
-        }
-
-        if (ImGui.InputText("Service Name", ref serverName, 255, flags))
-        {
-            selectedServer.ServerName = serverName;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        if (isMain)
-        {
-            _ctx.UiShared.DrawHelpText("You cannot edit the name of the main service.");
-        }
-
-        ImGui.SetNextItemWidth(200);
-        var serverTransport = _ctx.ServerConfigurationManager.GetTransport();
-        _ctx.UiShared.DrawCombo("Server Transport Type",
-            Enum.GetValues<HttpTransportType>().Where(t => t != HttpTransportType.None),
-            (v) => v.ToString(),
-            onSelected: (t) => _ctx.ServerConfigurationManager.SetTransportType(t),
-            serverTransport);
-        _ctx.UiShared.DrawHelpText(
-            "You normally do not need to change this, if you don't know what this is or what it's for, keep it to WebSockets." +
-            Environment.NewLine
-            + "If you run into connection issues with e.g. VPNs, try ServerSentEvents first before trying out LongPolling." +
-            UiSharedService.TooltipSeparator
-            + "Note: if the server does not support a specific Transport Type it will fall through to the next automatically: WebSockets > ServerSentEvents > LongPolling");
-
-        ImGuiHelpers.ScaledDummy(5);
-
-        if (ImGui.Checkbox("Use Discord OAuth2 Authentication", ref useOauth))
-        {
-            selectedServer.UseOAuth2 = useOauth;
-            _ctx.ServerConfigurationManager.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "Use Discord OAuth2 Authentication to identify with this server instead of secret keys");
-        if (useOauth)
-        {
-            _ctx.UiShared.DrawOAuth(selectedServer);
-            if (string.IsNullOrEmpty(_ctx.ServerConfigurationManager.GetDiscordUserFromToken(selectedServer)))
-            {
-                ImGuiHelpers.ScaledDummy(10f);
-                UiSharedService.ColorTextWrapped(
-                    "You have enabled OAuth2 but it is not linked. Press the buttons Check, then Authenticate to link properly.",
-                    ImGuiColors.DalamudRed);
-            }
-
-            if (!string.IsNullOrEmpty(_ctx.ServerConfigurationManager.GetDiscordUserFromToken(selectedServer))
-                && selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
-            {
-                ImGuiHelpers.ScaledDummy(10f);
-                UiSharedService.ColorTextWrapped(
-                    "You have enabled OAuth2 but no characters configured. Set the correct UIDs for your characters in \"Character Management\".",
-                    ImGuiColors.DalamudRed);
-            }
-        }
-
-        if (!isMain && selectedServer != _ctx.ServerConfigurationManager.CurrentServer)
-        {
-            ImGui.Separator();
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete Service") &&
-                UiSharedService.CtrlPressed())
-            {
-                _ctx.ServerConfigurationManager.DeleteServer(selectedServer);
-            }
-
-            _ctx.UiShared.DrawHelpText("Hold CTRL to delete this service");
-        }
-    }
-
-    private void DrawServerPermissionSettings(ServerStorage selectedServer)
-    {
-        _ctx.UiShared.BigText("Default Permission Settings");
-        if (selectedServer == _ctx.ServerConfigurationManager.CurrentServer && _ctx.ApiController.IsConnected)
-        {
-            UiSharedService.TextWrapped(
-                "Note: The default permissions settings here are not applied retroactively to existing pairs or joined Syncshells.");
-            UiSharedService.TextWrapped(
-                "Note: The default permissions settings here are sent and stored on the connected service.");
-            ImGuiHelpers.ScaledDummy(5f);
-            var perms = _ctx.ApiController.DefaultPermissions!;
-            bool individualIsSticky = perms.IndividualIsSticky;
-            bool disableIndividualSounds = perms.DisableIndividualSounds;
-            bool disableIndividualAnimations = perms.DisableIndividualAnimations;
-            bool disableIndividualVFX = perms.DisableIndividualVFX;
-            if (ImGui.Checkbox("Individually set permissions become preferred permissions",
-                    ref individualIsSticky))
-            {
-                perms.IndividualIsSticky = individualIsSticky;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText(
-                "The preferred attribute means that the permissions to that user will never change through any of your permission changes to Syncshells " +
-                "(i.e. if you have paused one specific user in a Syncshell and they become preferred permissions, then pause and unpause the same Syncshell, the user will remain paused - " +
-                "if a user does not have preferred permissions, it will follow the permissions of the Syncshell and be unpaused)." +
-                Environment.NewLine + Environment.NewLine +
-                "This setting means:" + Environment.NewLine +
-                "  - All new individual pairs get their permissions defaulted to preferred permissions." +
-                Environment.NewLine +
-                "  - All individually set permissions for any pair will also automatically become preferred permissions. This includes pairs in Syncshells." +
-                Environment.NewLine + Environment.NewLine +
-                "It is possible to remove or set the preferred permission state for any pair at any time." +
-                Environment.NewLine + Environment.NewLine +
-                "If unsure, leave this setting off.");
-            ImGuiHelpers.ScaledDummy(3f);
-
-            if (ImGui.Checkbox("Disable individual pair sounds", ref disableIndividualSounds))
-            {
-                perms.DisableIndividualSounds = disableIndividualSounds;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText("This setting will disable sound sync for all new individual pairs.");
-            if (ImGui.Checkbox("Disable individual pair animations", ref disableIndividualAnimations))
-            {
-                perms.DisableIndividualAnimations = disableIndividualAnimations;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText("This setting will disable animation sync for all new individual pairs.");
-            if (ImGui.Checkbox("Disable individual pair VFX", ref disableIndividualVFX))
-            {
-                perms.DisableIndividualVFX = disableIndividualVFX;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText("This setting will disable VFX sync for all new individual pairs.");
-            ImGuiHelpers.ScaledDummy(5f);
-            bool disableGroundSounds = perms.DisableGroupSounds;
-            bool disableGroupAnimations = perms.DisableGroupAnimations;
-            bool disableGroupVFX = perms.DisableGroupVFX;
-            if (ImGui.Checkbox("Disable Syncshell pair sounds", ref disableGroundSounds))
-            {
-                perms.DisableGroupSounds = disableGroundSounds;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText(
-                "This setting will disable sound sync for all non-sticky pairs in newly joined syncshells.");
-            if (ImGui.Checkbox("Disable Syncshell pair animations", ref disableGroupAnimations))
-            {
-                perms.DisableGroupAnimations = disableGroupAnimations;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText(
-                "This setting will disable animation sync for all non-sticky pairs in newly joined syncshells.");
-            if (ImGui.Checkbox("Disable Syncshell pair VFX", ref disableGroupVFX))
-            {
-                perms.DisableGroupVFX = disableGroupVFX;
-                _ = _ctx.ApiController.UserUpdateDefaultPermissions(perms);
-            }
-
-            _ctx.UiShared.DrawHelpText(
-                "This setting will disable VFX sync for all non-sticky pairs in newly joined syncshells.");
-        }
-        else
-        {
-            UiSharedService.ColorTextWrapped("Default Permission Settings unavailable for this service. " +
-                                             "You need to connect to this service to change the default permissions since they are stored on the service.",
-                UIColors.Get("LightlessYellow"));
-        }
-    }
 
     private async Task<(bool Success, bool partialSuccess, string Result)> ConvertSecretKeysToUIDs(
         ServerStorage serverStorage, CancellationToken token)
@@ -873,4 +1606,5 @@ public sealed class ServiceSettingsTab
         _secretKeysConversionCts = null;
         return (true, failedConversions.Count != 0, sb.ToString());
     }
+
 }

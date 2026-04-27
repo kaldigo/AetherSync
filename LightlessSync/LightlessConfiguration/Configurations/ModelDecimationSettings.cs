@@ -96,6 +96,9 @@ public sealed class ModelDecimationAdvancedSettings
     /// <summary>Minimum cell size for body collision spatial hashing.</summary>
     public const float DefaultMinBodyCollisionCellSize = 0.0001f;
 
+    /// <summary>Whether to run the post-decimation output optimization pass.</summary>
+    public const bool DefaultEnableOutputOptimization = true;
+
     /// <summary>Minimum triangles per connected component before skipping decimation.</summary>
     public int MinComponentTriangles { get; set; } = DefaultMinComponentTriangles;
 
@@ -155,4 +158,7 @@ public sealed class ModelDecimationAdvancedSettings
 
     /// <summary>Minimum cell size for body collision spatial hashing.</summary>
     public float MinBodyCollisionCellSize { get; set; } = DefaultMinBodyCollisionCellSize;
+
+    /// <summary>Whether to run the post-decimation output optimization pass.</summary>
+    public bool EnableOutputOptimization { get; set; } = DefaultEnableOutputOptimization;
 }

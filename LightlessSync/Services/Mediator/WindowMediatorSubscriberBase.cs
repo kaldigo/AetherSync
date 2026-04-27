@@ -6,7 +6,7 @@ namespace LightlessSync.Services.Mediator;
 public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber, IDisposable
 {
     protected readonly ILogger _logger;
-    private readonly PerformanceCollectorService _performanceCollectorService;
+    protected readonly PerformanceCollectorService _performanceCollectorService;
 
     protected WindowMediatorSubscriberBase(ILogger logger, LightlessMediator mediator, string name,
         PerformanceCollectorService performanceCollectorService) : base(name)

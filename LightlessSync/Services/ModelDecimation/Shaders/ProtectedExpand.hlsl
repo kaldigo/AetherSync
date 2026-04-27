@@ -2,11 +2,11 @@ cbuffer ProtectedExpandConstants : register(b0)
 {
     uint VertexCount;
     uint TriangleCount;
+    float ThresholdSq;
     uint Padding0;
-    uint Padding1;
 };
 
-StructuredBuffer<uint> SeedMask : register(t0);
+StructuredBuffer<float> DistanceSq : register(t0);
 StructuredBuffer<uint> TriangleIndices : register(t1);
 RWStructuredBuffer<uint> OutputMask : register(u0);
 
@@ -28,7 +28,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    if (SeedMask[a] != 0u || SeedMask[b] != 0u || SeedMask[c] != 0u)
+    if (DistanceSq[a] <= ThresholdSq || DistanceSq[b] <= ThresholdSq || DistanceSq[c] <= ThresholdSq)
     {
         OutputMask[a] = 1u;
         OutputMask[b] = 1u;

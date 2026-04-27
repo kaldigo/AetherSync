@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
@@ -42,12 +43,17 @@ public sealed class SeluneGradientSettings
     public SeluneGradientMode BackgroundMode { get; init; } = SeluneGradientMode.Vertical;
     public SeluneHighlightMode HighlightMode { get; init; } = SeluneHighlightMode.Horizontal;
 
+    private static SeluneGradientSettings? _cachedDefault;
+
     public static SeluneGradientSettings Default
-        => new()
+        => _cachedDefault ??= new()
         {
             GradientColor = UIColors.Get("LightlessPurple"),
             HighlightColor = UIColors.Get("LightlessPurple"),
         };
+
+    internal static void InvalidateCachedDefault()
+        => _cachedDefault = null;
 }
 
 public static class Selune
@@ -97,96 +103,238 @@ public static class Selune
 
 public sealed class SeluneBrush
 {
-    private Vector2? _highlightCenter;
-    private Vector2 _highlightHalfSize;
-    private SeluneHighlightMode _highlightMode;
-    private bool _highlightBorderOnly;
-    private float _borderThickness;
-    private bool _useClipRect;
-    private Vector2 _clipMin;
-    private Vector2 _clipMax;
-    private float _highlightRounding;
-    private bool _highlightUsedThisFrame;
-    private float _highlightIntensity;
-    private Vector4? _highlightColorOverride;
-    private float? _highlightAlphaOverride;
+    private readonly List<SeluneHighlightState> _highlights = [];
+    private readonly List<SeluneHighlightRenderState> _renderStates = [];
 
     internal void BeginFrame()
     {
-        _highlightUsedThisFrame = false;
+        foreach (var highlight in _highlights)
+        {
+            highlight.BeginFrame();
+        }
     }
 
-    internal void RegisterHighlight(Vector2 center, Vector2 halfSize, SeluneHighlightMode mode, bool borderOnly, float borderThickness, bool useClipRect, Vector2 clipMin, Vector2 clipMax, float rounding, Vector4? highlightColorOverride, float? highlightAlphaOverride)
+    internal void RegisterHighlight(Vector2 center, Vector2 halfSize, SeluneHighlightMode mode, bool borderOnly, float borderThickness, bool useClipRect, Vector2 clipMin, Vector2 clipMax, float rounding, Vector4? highlightColorOverride, float? highlightAlphaOverride, Vector2 windowPos)
     {
         if (halfSize.X <= 0f || halfSize.Y <= 0f)
             return;
 
-        _highlightUsedThisFrame = true;
-        _highlightCenter = center;
-        _highlightHalfSize = halfSize;
-        _highlightMode = mode;
-        _highlightBorderOnly = borderOnly;
-        _borderThickness = borderOnly ? Math.Max(borderThickness, 0f) : 0f;
-        _useClipRect = useClipRect;
-        _clipMin = clipMin;
-        _clipMax = clipMax;
-        _highlightRounding = rounding;
-        _highlightColorOverride = highlightColorOverride;
-        _highlightAlphaOverride = highlightAlphaOverride;
+        var localCenter = center - windowPos;
+        var localClipMin = clipMin - windowPos;
+        var localClipMax = clipMax - windowPos;
+        var thickness = borderOnly ? Math.Max(borderThickness, 0f) : 0f;
+        var matchingHighlight = FindMatchingHighlight(localCenter, halfSize, mode, borderOnly, thickness, useClipRect, localClipMin, localClipMax, rounding, highlightColorOverride, highlightAlphaOverride);
+
+        if (matchingHighlight != null)
+        {
+            matchingHighlight.Refresh(localCenter, halfSize, mode, borderOnly, thickness, useClipRect, localClipMin, localClipMax, rounding, highlightColorOverride, highlightAlphaOverride);
+            return;
+        }
+
+        var highlight = new SeluneHighlightState();
+        highlight.Refresh(localCenter, halfSize, mode, borderOnly, thickness, useClipRect, localClipMin, localClipMax, rounding, highlightColorOverride, highlightAlphaOverride);
+        _highlights.Add(highlight);
     }
 
     internal void UpdateFade(float deltaTime, SeluneGradientSettings settings)
     {
-        if (deltaTime <= 0f)
-            return;
-
-        if (_highlightUsedThisFrame)
+        for (int i = _highlights.Count - 1; i >= 0; --i)
         {
-            _highlightIntensity = MathF.Min(1f, _highlightIntensity + deltaTime * settings.HighlightFadeInSpeed);
-        }
-        else
-        {
-            _highlightIntensity = MathF.Max(0f, _highlightIntensity - deltaTime * settings.HighlightFadeOutSpeed);
-
-            if (_highlightIntensity <= 0.001f)
+            var highlight = _highlights[i];
+            highlight.UpdateFade(deltaTime, settings);
+            if (!highlight.ShouldKeep)
             {
-                ResetHighlightState();
+                _highlights.RemoveAt(i);
             }
         }
     }
 
-    internal SeluneHighlightRenderState GetRenderState()
-        => new(
-            _highlightCenter,
-            _highlightHalfSize,
-            _highlightMode,
-            _highlightBorderOnly,
-            _borderThickness,
-            _useClipRect,
-            _clipMin,
-            _clipMax,
-            _highlightRounding,
-            _highlightIntensity,
-            _highlightColorOverride,
-            _highlightAlphaOverride);
-
-    private void ResetHighlightState()
+    internal IReadOnlyList<SeluneHighlightRenderState> GetRenderStates(Vector2 windowPos)
     {
-        _highlightCenter = null;
-        _highlightHalfSize = Vector2.Zero;
-        _highlightBorderOnly = false;
-        _borderThickness = 0f;
-        _useClipRect = false;
-        _highlightRounding = 0f;
-        _highlightColorOverride = null;
-        _highlightAlphaOverride = null;
+        _renderStates.Clear();
+
+        AppendRenderStates(windowPos, borderOnly: false);
+        AppendRenderStates(windowPos, borderOnly: true);
+
+        return _renderStates;
     }
+
+    private void AppendRenderStates(Vector2 windowPos, bool borderOnly)
+    {
+        foreach (var highlight in _highlights)
+        {
+            if (highlight.BorderOnly != borderOnly || !highlight.HasHighlight)
+            {
+                continue;
+            }
+
+            _renderStates.Add(highlight.ToRenderState(windowPos));
+        }
+    }
+
+    private SeluneHighlightState? FindMatchingHighlight(
+        Vector2 localCenter,
+        Vector2 halfSize,
+        SeluneHighlightMode mode,
+        bool borderOnly,
+        float borderThickness,
+        bool useClipRect,
+        Vector2 localClipMin,
+        Vector2 localClipMax,
+        float rounding,
+        Vector4? highlightColorOverride,
+        float? highlightAlphaOverride)
+    {
+        foreach (var highlight in _highlights)
+        {
+            if (highlight.Matches(localCenter, halfSize, mode, borderOnly, borderThickness, useClipRect, localClipMin, localClipMax, rounding, highlightColorOverride, highlightAlphaOverride))
+            {
+                return highlight;
+            }
+        }
+
+        return null;
+    }
+}
+
+internal sealed class SeluneHighlightState
+{
+    private const float PositionTolerance = 0.75f;
+    private const float SizeTolerance = 0.75f;
+    private const float ScalarTolerance = 0.05f;
+    private const float AlphaTolerance = 0.01f;
+
+    public Vector2 LocalCenter { get; private set; }
+    public Vector2 HalfSize { get; private set; }
+    public SeluneHighlightMode Mode { get; private set; }
+    public bool BorderOnly { get; private set; }
+    public float BorderThickness { get; private set; }
+    public bool UseClipRect { get; private set; }
+    public Vector2 LocalClipMin { get; private set; }
+    public Vector2 LocalClipMax { get; private set; }
+    public float Rounding { get; private set; }
+    public float Intensity { get; private set; }
+    public Vector4? ColorOverride { get; private set; }
+    public float? AlphaOverride { get; private set; }
+    public bool UsedThisFrame { get; private set; }
+    public bool HasHighlight => HalfSize.X > 0f && HalfSize.Y > 0f && Intensity > 0.001f;
+    public bool ShouldKeep => UsedThisFrame || Intensity > 0.001f;
+
+    public void BeginFrame()
+    {
+        UsedThisFrame = false;
+    }
+
+    public void Refresh(
+        Vector2 localCenter,
+        Vector2 halfSize,
+        SeluneHighlightMode mode,
+        bool borderOnly,
+        float borderThickness,
+        bool useClipRect,
+        Vector2 localClipMin,
+        Vector2 localClipMax,
+        float rounding,
+        Vector4? colorOverride,
+        float? alphaOverride)
+    {
+        UsedThisFrame = true;
+        LocalCenter = localCenter;
+        HalfSize = halfSize;
+        Mode = mode;
+        BorderOnly = borderOnly;
+        BorderThickness = borderThickness;
+        UseClipRect = useClipRect;
+        LocalClipMin = localClipMin;
+        LocalClipMax = localClipMax;
+        Rounding = rounding;
+        ColorOverride = colorOverride;
+        AlphaOverride = alphaOverride;
+    }
+
+    public void UpdateFade(float deltaTime, SeluneGradientSettings settings)
+    {
+        if (deltaTime <= 0f)
+        {
+            return;
+        }
+
+        if (UsedThisFrame)
+        {
+            Intensity = MathF.Min(1f, Intensity + deltaTime * settings.HighlightFadeInSpeed);
+        }
+        else
+        {
+            Intensity = MathF.Max(0f, Intensity - deltaTime * settings.HighlightFadeOutSpeed);
+        }
+    }
+
+    public bool Matches(
+        Vector2 localCenter,
+        Vector2 halfSize,
+        SeluneHighlightMode mode,
+        bool borderOnly,
+        float borderThickness,
+        bool useClipRect,
+        Vector2 localClipMin,
+        Vector2 localClipMax,
+        float rounding,
+        Vector4? colorOverride,
+        float? alphaOverride)
+    {
+        return Mode == mode
+            && BorderOnly == borderOnly
+            && UseClipRect == useClipRect
+            && NearlyEqual(LocalCenter, localCenter, PositionTolerance)
+            && NearlyEqual(HalfSize, halfSize, SizeTolerance)
+            && NearlyEqual(BorderThickness, borderThickness, ScalarTolerance)
+            && NearlyEqual(LocalClipMin, localClipMin, PositionTolerance)
+            && NearlyEqual(LocalClipMax, localClipMax, PositionTolerance)
+            && NearlyEqual(Rounding, rounding, ScalarTolerance)
+            && NullableNearlyEqual(ColorOverride, colorOverride)
+            && NullableNearlyEqual(AlphaOverride, alphaOverride, AlphaTolerance);
+    }
+
+    public SeluneHighlightRenderState ToRenderState(Vector2 windowPos)
+        => new(
+            windowPos + LocalCenter,
+            HalfSize,
+            Mode,
+            BorderOnly,
+            BorderThickness,
+            UseClipRect,
+            windowPos + LocalClipMin,
+            windowPos + LocalClipMax,
+            Rounding,
+            Intensity,
+            ColorOverride,
+            AlphaOverride);
+
+    private static bool NearlyEqual(Vector2 left, Vector2 right, float tolerance)
+        => NearlyEqual(left.X, right.X, tolerance) && NearlyEqual(left.Y, right.Y, tolerance);
+
+    private static bool NearlyEqual(float left, float right, float tolerance)
+        => MathF.Abs(left - right) <= tolerance;
+
+    private static bool NullableNearlyEqual(float? left, float? right, float tolerance)
+        => left.HasValue == right.HasValue
+           && (!left.HasValue || NearlyEqual(left.Value, right!.Value, tolerance));
+
+    private static bool NullableNearlyEqual(Vector4? left, Vector4? right)
+        => left.HasValue == right.HasValue
+           && (!left.HasValue || NearlyEqual(left.Value, right!.Value, ScalarTolerance));
+
+    private static bool NearlyEqual(Vector4 left, Vector4 right, float tolerance)
+        => NearlyEqual(left.X, right.X, tolerance)
+            && NearlyEqual(left.Y, right.Y, tolerance)
+            && NearlyEqual(left.Z, right.Z, tolerance)
+            && NearlyEqual(left.W, right.W, tolerance);
 }
 
 internal readonly struct SeluneHighlightRenderState
 {
     public SeluneHighlightRenderState(
-        Vector2? center,
+        Vector2 center,
         Vector2 halfSize,
         SeluneHighlightMode mode,
         bool borderOnly,
@@ -213,7 +361,7 @@ internal readonly struct SeluneHighlightRenderState
         AlphaOverride = alphaOverride;
     }
 
-    public Vector2? Center { get; }
+    public Vector2 Center { get; }
     public Vector2 HalfSize { get; }
     public SeluneHighlightMode Mode { get; }
     public bool BorderOnly { get; }
@@ -226,7 +374,7 @@ internal readonly struct SeluneHighlightRenderState
     public Vector4? ColorOverride { get; }
     public float? AlphaOverride { get; }
 
-    public bool HasHighlight => Center.HasValue && HalfSize.X > 0f && HalfSize.Y > 0f && Intensity > 0.001f;
+    public bool HasHighlight => HalfSize.X > 0f && HalfSize.Y > 0f && Intensity > 0.001f;
 }
 
 public sealed class SeluneCanvas : IDisposable
@@ -290,7 +438,7 @@ public sealed class SeluneCanvas : IDisposable
             _windowSize,
             gradientTopY,
             gradientBottomY,
-            _brush.GetRenderState(),
+            _brush.GetRenderStates(_windowPos),
             _settings,
             drawBackground,
             drawHighlight);
@@ -333,7 +481,7 @@ public sealed class SeluneCanvas : IDisposable
         var clipMax = rectMax + padding;
         var rounding = (roundingOverride ?? _settings.HighlightBorderRounding) * ImGuiHelpers.GlobalScale;
 
-        _brush.RegisterHighlight(center, new Vector2(halfWidth, halfHeight), mode, borderOnly, thickness, useClip, clipMin, clipMax, rounding, highlightColorOverride, highlightAlphaOverride);
+        _brush.RegisterHighlight(center, new Vector2(halfWidth, halfHeight), mode, borderOnly, thickness, useClip, clipMin, clipMax, rounding, highlightColorOverride, highlightAlphaOverride, _windowPos);
         _fadeUpdatedThisFrame = false;
     }
 
@@ -349,7 +497,7 @@ internal static class SeluneRenderer
         Vector2 windowSize,
         float gradientTopY,
         float gradientBottomY,
-        SeluneHighlightRenderState highlightState,
+        IReadOnlyList<SeluneHighlightRenderState> highlightStates,
         SeluneGradientSettings settings,
         bool drawBackground = true,
         bool drawHighlight = true)
@@ -386,14 +534,17 @@ internal static class SeluneRenderer
         if (!drawHighlight)
             return;
 
-        DrawHighlight(
-            drawList,
-            gradientLeft,
-            gradientRight,
-            clampedTopY,
-            clampedBottomY,
-            highlightState,
-            settings);
+        foreach (var highlightState in highlightStates)
+        {
+            DrawHighlight(
+                drawList,
+                gradientLeft,
+                gradientRight,
+                clampedTopY,
+                clampedBottomY,
+                highlightState,
+                settings);
+        }
     }
 
     private static void DrawBackground(
@@ -504,16 +655,16 @@ internal static class SeluneRenderer
 
         var highlightColor = highlightState.ColorOverride ?? settings.HighlightColor ?? settings.GradientColor;
         var clampedIntensity = Math.Clamp(highlightState.Intensity, 0f, 1f);
-        var alphaScale = Math.Clamp(highlightState.AlphaOverride ?? 1f, 0f, 1f);
-        var peakAlpha = settings.HighlightPeakAlpha * clampedIntensity * alphaScale;
-        var edgeAlpha = settings.HighlightEdgeAlpha * clampedIntensity * alphaScale;
+        var alphaScale = Math.Max(highlightState.AlphaOverride ?? 1f, 0f);
+        var peakAlpha = Math.Clamp(settings.HighlightPeakAlpha * clampedIntensity * alphaScale, 0f, 1f);
+        var edgeAlpha = Math.Clamp(settings.HighlightEdgeAlpha * clampedIntensity * alphaScale, 0f, 1f);
 
         if (peakAlpha <= 0f && edgeAlpha <= 0f)
             return;
 
         var highlightEdgeVec = new Vector4(highlightColor.X, highlightColor.Y, highlightColor.Z, edgeAlpha);
         var highlightPeakVec = new Vector4(highlightColor.X, highlightColor.Y, highlightColor.Z, peakAlpha);
-        var center = highlightState.Center!.Value;
+        var center = highlightState.Center;
         var halfSize = highlightState.HalfSize;
 
         if (highlightState.UseClipRect)
@@ -921,16 +1072,41 @@ internal static class SeluneRenderer
         Vector4 peakColor,
         float rounding)
     {
-        int layers = Math.Max(6, (int)MathF.Ceiling(thickness));
+        var outlineThickness = MathF.Max(1f, MathF.Min(1.35f * ImGuiHelpers.GlobalScale, thickness));
+        var outlineInset = outlineThickness * 0.5f;
+        var outlineMin = new Vector2(center.X - halfSize.X + outlineInset, center.Y - halfSize.Y + outlineInset);
+        var outlineMax = new Vector2(center.X + halfSize.X - outlineInset, center.Y + halfSize.Y - outlineInset);
+        var outlineColor = peakColor with { W = Math.Clamp(MathF.Max(peakColor.W, peakColor.W * 1.25f), 0f, 1f) };
+
+        if (outlineMax.X > outlineMin.X && outlineMax.Y > outlineMin.Y)
+        {
+            drawList.AddRect(
+                outlineMin,
+                outlineMax,
+                ImGui.ColorConvertFloat4ToU32(outlineColor),
+                MathF.Max(0f, rounding - outlineInset),
+                ImDrawFlags.RoundCornersAll,
+                outlineThickness);
+        }
+
+        var glowSpread = MathF.Max(0f, thickness - outlineThickness) * 0.45f;
+        int layers = Math.Max(2, (int)MathF.Ceiling(glowSpread));
         for (int i = 0; i < layers; i++)
         {
-            float t = layers <= 1 ? 0f : i / (layers - 1f);
-            float offset = thickness * t;
+            float t = (i + 1f) / (layers + 1f);
+            float offset = glowSpread * t;
             var min = new Vector2(center.X - halfSize.X - offset, center.Y - halfSize.Y - offset);
             var max = new Vector2(center.X + halfSize.X + offset, center.Y + halfSize.Y + offset);
             var color = Vector4.Lerp(peakColor, edgeColor, t);
-            color.W = Math.Clamp((peakColor.W * 0.8f) + (edgeColor.W - peakColor.W) * t, 0f, 1f);
-            drawList.AddRect(min, max, ImGui.ColorConvertFloat4ToU32(color), MathF.Max(0f, rounding + offset), ImDrawFlags.RoundCornersAll, 2f);
+            color.W = Math.Clamp(peakColor.W * (0.55f * (1f - t)), 0f, 1f);
+            var layerThickness = MathF.Max(1f, outlineThickness * (1f - 0.35f * t));
+            drawList.AddRect(
+                min,
+                max,
+                ImGui.ColorConvertFloat4ToU32(color),
+                MathF.Max(0f, rounding + offset),
+                ImDrawFlags.RoundCornersAll,
+                layerThickness);
         }
     }
 

@@ -1,57 +1,56 @@
-using System.Collections.ObjectModel;
-using LightlessSync.API.Dto.Group;
 using LightlessSync.PlayerData.Pairs;
-using LightlessSync.UI.Models;
+using LightlessSync.Services.Mediator;
+using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.UI.Services;
 
-public sealed class PairUiService
+public sealed class PairUiService : DisposableMediatorSubscriberBase
 {
     private readonly PairManager _pairManager;
+    private readonly Lock _snapshotLock = new();
+    private PairCollectionView _snapshot = PairCollectionView.Empty;
+    private int _snapshotVersion;
+    private int _builtSnapshotVersion = -1;
 
-    public PairUiService(PairManager pairManager)
+    public PairUiService(ILogger<PairUiService> logger, PairManager pairManager, LightlessMediator mediator)
+        : base(logger, mediator)
     {
         _pairManager = pairManager;
+        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot());
+        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
     }
 
-    public PairUiSnapshot GetSnapshot()
+    public PairCollectionView GetSnapshot()
     {
-        return BuildSnapshot();
+        var snapshotVersion = Volatile.Read(ref _snapshotVersion);
+        if (_builtSnapshotVersion == snapshotVersion)
+        {
+            return _snapshot;
+        }
+
+        lock (_snapshotLock)
+        {
+            snapshotVersion = Volatile.Read(ref _snapshotVersion);
+            if (_builtSnapshotVersion == snapshotVersion)
+            {
+                return _snapshot;
+            }
+
+            _snapshot = BuildSnapshot();
+            _builtSnapshotVersion = snapshotVersion;
+            return _snapshot;
+        }
     }
 
     public Pair? GetLastAddedPair()
-    {
-        return _pairManager.GetLastAddedUser();
-    }
+        => _pairManager.GetLastAddedUser();
 
     public void ClearLastAddedPair()
-    {
-        _pairManager.ClearLastAddedUser();
-    }
+        => _pairManager.ClearLastAddedUser();
 
-    private PairUiSnapshot BuildSnapshot()
-    {
-        var pairsByUser = _pairManager.GetAllPairObjects();
-        var groupsByData = _pairManager.Groups;
+    private void InvalidateSnapshot()
+        => Interlocked.Increment(ref _snapshotVersion);
 
-        var pairsByUid = pairsByUser.Values.ToDictionary(p => p.UserData.UID, p => p, StringComparer.Ordinal);
-        var directPairs = _pairManager.DirectPairs;
-        var groupPairs = _pairManager.GroupPairs.ToDictionary(
-            kvp => kvp.Key,
-            kvp => (IReadOnlyList<Pair>)new ReadOnlyCollection<Pair>(kvp.Value));
-        var pairsWithGroups = _pairManager.PairsWithGroups.ToDictionary(
-            kvp => kvp.Key,
-            kvp => (IReadOnlyList<GroupFullInfoDto>)new ReadOnlyCollection<GroupFullInfoDto>(kvp.Value));
-
-        var groups = groupsByData.Values.ToList();
-        var groupsByGid = groups.ToDictionary(g => g.Group.GID, g => g, StringComparer.Ordinal);
-
-        return new PairUiSnapshot(
-            new ReadOnlyDictionary<string, Pair>(pairsByUid),
-            new ReadOnlyCollection<Pair>(directPairs),
-            new ReadOnlyDictionary<GroupFullInfoDto, IReadOnlyList<Pair>>(groupPairs),
-            new ReadOnlyDictionary<Pair, IReadOnlyList<GroupFullInfoDto>>(pairsWithGroups),
-            new ReadOnlyDictionary<string, GroupFullInfoDto>(groupsByGid),
-            new ReadOnlyCollection<GroupFullInfoDto>(groups));
-    }
+    private PairCollectionView BuildSnapshot()
+        => _pairManager.GetCollectionView();
 }
