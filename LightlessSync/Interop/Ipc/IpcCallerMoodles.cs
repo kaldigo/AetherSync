@@ -74,7 +74,7 @@ public sealed class IpcCallerMoodles : IpcServiceBase
     
     private void OnMoodlesChange(nint address)
     {
-        _lightlessMediator.Publish(new MoodlesChangeMessage(address));
+        _lightlessMediator.Publish(new MoodlesMessage(address));
     }
 
     private void OnMoodlesReady()

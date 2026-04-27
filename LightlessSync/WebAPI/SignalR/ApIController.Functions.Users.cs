@@ -365,11 +365,10 @@ public partial class ApiController
     private async Task RequestApplyMoodles(nint target, string data)
     {
        if (!_dalamudUtil.TryGetHashedCIDFromAddress(target, out var hashedCID)) return;
-       var pair = _pairManager.GetPairsByIdentObject(hashedCID);
-       if (pair.Count < 1) return;
-       var user = pair[0];
-       if (!user.IsVisible) return;
-       await ApplyMoodles(user.UserData, data);
+       var pair = _pairManager.GetPairByHashedCID(hashedCID);
+       if (pair is null) return;
+       if (!pair.IsVisible) return;
+       await ApplyMoodles(pair.UserData, data);
     }
 }
 #pragma warning restore MA0040
