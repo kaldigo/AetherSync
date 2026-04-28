@@ -20,8 +20,8 @@ internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKin
 
 internal sealed class ObjectAssetObserver : IDisposable
 {
-    private delegate nint GetResourceSyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6);
-    private delegate nint GetResourceAsyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7);
+    private delegate nint GetResourceSyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, nint file, uint line);
+    private delegate nint GetResourceAsyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7, nint file, uint line);
     private delegate nint StaticVfxCreateDelegate(string path, string pool);
     private delegate nint StaticVfxRemoveDelegate(nint vfx);
     private delegate nint ActorVfxCreateDelegate(string path, nint a2, nint a3, float a4, char a5, ushort a6, char a7);
@@ -131,18 +131,18 @@ internal sealed class ObjectAssetObserver : IDisposable
         }
     }
 
-    private nint GetResourceSyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6)
+    private nint GetResourceSyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, nint file, uint line)
     {
         var path = ReadAnsiPath(pathPointer);
-        var result = _getResourceSyncHook!.Original(a1, a2, a3, a4, pathPointer, a6);
+        var result = _getResourceSyncHook!.Original(a1, a2, a3, a4, pathPointer, a6, file, line);
         Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
         return result;
     }
 
-    private nint GetResourceAsyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7)
+    private nint GetResourceAsyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7, nint file, uint line)
     {
         var path = ReadAnsiPath(pathPointer);
-        var result = _getResourceAsyncHook!.Original(a1, a2, a3, a4, pathPointer, a6, a7);
+        var result = _getResourceAsyncHook!.Original(a1, a2, a3, a4, pathPointer, a6, a7, file, line);
         Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
         return result;
     }

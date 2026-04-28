@@ -30,7 +30,7 @@ internal sealed partial class ObjectEditorWindow
             });
     }
 
-    private static ImRaii.IEndObject CompactSettingsTable(string id)
+    private static ImRaiiScope.TableScope CompactSettingsTable(string id)
     {
         const ImGuiTableFlags flags =
             ImGuiTableFlags.SizingStretchProp
@@ -40,16 +40,15 @@ internal sealed partial class ObjectEditorWindow
           | ImGuiTableFlags.NoPadOuterX
           | ImGuiTableFlags.NoSavedSettings;
 
-        var cellPadding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, ScaledVector(8f, 3f));
-        var table = ImRaii.Table($"##{id}", 2, flags);
+        var table = ImRaiiScope.Table($"##{id}", 2, flags, ScaledVector(8f, 3f));
         if (!table)
         {
-            return ImRaiiScope.Compose(table, cellPadding);
+            return table;
         }
 
         ImGui.TableSetupColumn("Setting", ImGuiTableColumnFlags.WidthFixed, Scaled(156f));
         ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch);
-        return ImRaiiScope.Compose(table, cellPadding);
+        return table;
     }
 
     private static void DrawCompactSettingsLabelCell(string title)

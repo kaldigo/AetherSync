@@ -2305,12 +2305,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                         tabLabel += " (!)";
                     }
 
-                    ImRaii.IEndObject tabItem;
-                    using (var textCol = ImRaii.PushColor(ImGuiCol.Text, UiSharedService.Color(new Vector4(0, 0, 0, 1)),
-                               requiresCompute && !string.Equals(_selectedFileTypeTab, fileGroup.Key, StringComparison.Ordinal)))
-                    {
-                        tabItem = ImRaii.TabItem(tabLabel + "###other_" + fileGroup.Key);
-                    }
+                    var textCol = ImRaii.PushColor(ImGuiCol.Text, UiSharedService.Color(new Vector4(0, 0, 0, 1)),
+                        requiresCompute && !string.Equals(_selectedFileTypeTab, fileGroup.Key, StringComparison.Ordinal));
+                    var tabItem = ImRaii.TabItem(tabLabel + "###other_" + fileGroup.Key);
+                    textCol.Dispose();
 
                     if (!tabItem)
                     {
@@ -2378,7 +2376,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     }
 
                     tabItem.Dispose();
-            }
+                }
             }
         }
 
