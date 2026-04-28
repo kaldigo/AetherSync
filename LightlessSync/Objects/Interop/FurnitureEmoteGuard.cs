@@ -1,9 +1,9 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using Dalamud.Utility.Signatures;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -27,16 +27,9 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
     private delegate byte ResolveSnapDelegate(nint actor, SnapResult* result);
     private delegate byte ExecuteEmoteDelegate(nint emoteManager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption);
 
-    // EmoteManager.ExecuteEmote uses this snap variant for emote 0x32
-    [Signature("E8 ?? ?? ?? ?? 84 C0 74 ?? 4C 8D 74 24", DetourName = nameof(ResolveSnapVariantZeroDetour))]
-    private Hook<ResolveSnapDelegate>? _snapVariantZeroHook = null;
-
-    // EmoteManager.ExecuteEmote uses this snap variant for emote 0x0D and emote 0x58
-    [Signature("E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 4C 8D 74 24", DetourName = nameof(ResolveSnapVariantOneDetour))]
-    private Hook<ResolveSnapDelegate>? _snapVariantOneHook = null;
-
     private readonly ILogger<FurnitureEmoteGuard> _logger;
     private readonly IGameInteropProvider         _gameInteropProvider;
+    private readonly ISigScanner                  _sigScanner;
 
     private readonly Lock _hookStateLock = new();
     private readonly Lock _trackedInstancesLock = new();
@@ -44,6 +37,8 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
     private readonly HashSet<nint> _trackedInstances = [];
 
     private Hook<ExecuteEmoteDelegate>? _executeEmoteHook;
+    private Hook<ResolveSnapDelegate>?  _snapVariantZeroHook;
+    private Hook<ResolveSnapDelegate>?  _snapVariantOneHook;
     private ExecuteEmoteDelegate?       _executeEmoteOriginal;
     private ResolveSnapDelegate?        _snapVariantZeroOriginal;
     private ResolveSnapDelegate?        _snapVariantOneOriginal;
@@ -51,10 +46,11 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
     private bool                        _disposeRequested;
     private bool                        _hooksDisposed;
 
-    public FurnitureEmoteGuard(ILogger<FurnitureEmoteGuard> logger, IGameInteropProvider gameInteropProvider)
+    public FurnitureEmoteGuard(ILogger<FurnitureEmoteGuard> logger, IGameInteropProvider gameInteropProvider, ISigScanner sigScanner)
     {
         _logger              = logger;
         _gameInteropProvider = gameInteropProvider;
+        _sigScanner          = sigScanner;
 
         StartHookInitialization();
     }
@@ -84,7 +80,8 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
     {
         try
         {
-            _gameInteropProvider.InitializeFromAttributes(this);
+            _snapVariantZeroHook = CreateSnapHook(ObjectSignatures.FurnitureSnapZero, ResolveSnapVariantZeroDetour);
+            _snapVariantOneHook = CreateSnapHook(ObjectSignatures.FurnitureSnapOne, ResolveSnapVariantOneDetour);
             _executeEmoteHook = CreateExecuteEmoteHook();
             _executeEmoteOriginal = _executeEmoteHook?.Original;
             _snapVariantZeroOriginal = _snapVariantZeroHook?.Original;
@@ -114,16 +111,25 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
 
     private Hook<ExecuteEmoteDelegate>? CreateExecuteEmoteHook()
     {
-        if (EmoteManager.MemberFunctionPointers.ExecuteEmote == null)
+        if (ObjectSignatures.FurnitureExecuteEmote.Address == nint.Zero)
         {
             _logger.LogWarning("furniture emote guard could not resolve EmoteManager.ExecuteEmote from FFXIVClientStructs");
             return null;
         }
 
         // explicit layout targets bypass the wrapper snap helpers, so clear helper layouts here too
-        return _gameInteropProvider.HookFromAddress<ExecuteEmoteDelegate>(
-            (nint)EmoteManager.MemberFunctionPointers.ExecuteEmote,
-            ExecuteEmoteDetour);
+        return ObjectInteropHookUtility.CreateHookFromAddress<ExecuteEmoteDelegate>(
+            _logger,
+            _gameInteropProvider,
+            ObjectSignatures.FurnitureExecuteEmote.Address,
+            ExecuteEmoteDetour,
+            ObjectSignatures.FurnitureExecuteEmote.Label);
+    }
+
+    private Hook<ResolveSnapDelegate>? CreateSnapHook(ObjectSignatures.RelativeCallHookTarget target, ResolveSnapDelegate detour)
+    {
+        nint functionAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, _sigScanner, target);
+        return ObjectInteropHookUtility.CreateHookFromAddress(_logger, _gameInteropProvider, functionAddress, detour, target.Label);
     }
 
     public void RegisterInstanceTree(SharedGroupLayoutInstance* instance)

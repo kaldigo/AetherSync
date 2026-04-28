@@ -1,8 +1,8 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
@@ -20,12 +20,6 @@ internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKin
 
 internal sealed class ObjectAssetObserver : IDisposable
 {
-    private const string StaticVfxCreateSig = "E8 ?? ?? ?? ?? F3 0F 10 35 ?? ?? ?? ?? 48 89 43 08";
-    private const string StaticVfxRemoveSig = "40 53 48 83 EC 20 48 8B D9 48 8B 89 ?? ?? ?? ?? 48 85 C9 74 28 33 D2 E8 ?? ?? ?? ?? 48 8B 8B ?? ?? ?? ?? 48 85 C9";
-    private const string ActorVfxCreateSig = "40 53 55 56 57 48 81 EC ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? ?? ?? 0F B6 AC 24 ?? ?? ?? ?? 0F 28 F3 49 8B F8";
-    private const string ActorVfxRemoveSig = "0F 11 48 10 48 8D 05";
-    private const string CallTriggerSig = "E8 ?? ?? ?? ?? 0F B7 43 56";
-
     private delegate nint GetResourceSyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6);
     private delegate nint GetResourceAsyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7);
     private delegate nint StaticVfxCreateDelegate(string path, string pool);
@@ -64,50 +58,48 @@ internal sealed class ObjectAssetObserver : IDisposable
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.GetResourceSync,
+            ObjectSignatures.AssetResourceSync.Signature,
             GetResourceSyncDetour,
-            "resource sync");
+            ObjectSignatures.AssetResourceSync.Label);
         _getResourceAsyncHook = ObjectInteropHookUtility.CreateHook<GetResourceAsyncDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.GetResourceAsync,
+            ObjectSignatures.AssetResourceAsync.Signature,
             GetResourceAsyncDetour,
-            "resource async");
-        _staticVfxCreateHook = ObjectInteropHookUtility.CreateHook<StaticVfxCreateDelegate>(
+            ObjectSignatures.AssetResourceAsync.Label);
+        _staticVfxCreateHook = ObjectInteropHookUtility.CreateHookFromAddress<StaticVfxCreateDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            StaticVfxCreateSig,
+            ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, sigScanner, ObjectSignatures.AssetStaticVfxCreate),
             StaticVfxCreateDetour,
-            "static vfx create");
+            ObjectSignatures.AssetStaticVfxCreate.Label);
         _staticVfxRemoveHook = ObjectInteropHookUtility.CreateHook<StaticVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            StaticVfxRemoveSig,
+            ObjectSignatures.AssetStaticVfxRemove.Signature,
             StaticVfxRemoveDetour,
-            "static vfx remove");
+            ObjectSignatures.AssetStaticVfxRemove.Label);
         _actorVfxCreateHook = ObjectInteropHookUtility.CreateHook<ActorVfxCreateDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            ActorVfxCreateSig,
+            ObjectSignatures.AssetActorVfxCreate.Signature,
             ActorVfxCreateDetour,
-            "actor vfx create");
+            ObjectSignatures.AssetActorVfxCreate.Label);
         _actorVfxRemoveHook = ObjectInteropHookUtility.CreateHookFromAddress<ActorVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
-            ResolveRelativeAddress(sigScanner, ActorVfxRemoveSig, 7),
+            ObjectNativeUtility.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
             ActorVfxRemoveDetour,
-            "actor vfx remove");
-        _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHook<VfxUseTriggerDelegate>(
+            ObjectSignatures.AssetActorVfxRemove.Label);
+        _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHookFromAddress<VfxUseTriggerDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            CallTriggerSig,
+            ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
             VfxUseTriggerDetour,
-            "vfx trigger");
+            ObjectSignatures.AssetVfxTrigger.Label);
 
         _getResourceSyncHook?.Enable();
         _getResourceAsyncHook?.Enable();
@@ -312,24 +304,4 @@ internal sealed class ObjectAssetObserver : IDisposable
 
     private static bool IsAscii(string value)
         => value.All(static c => c <= 0x7F);
-
-    private nint ResolveRelativeAddress(ISigScanner sigScanner, string signature, int offset)
-    {
-        nint start = ObjectInteropHookUtility.TryScan(_logger, sigScanner, signature, "relative hook");
-        if (start == nint.Zero)
-        {
-            return nint.Zero;
-        }
-
-        try
-        {
-            var relativeStart = start + offset;
-            return Marshal.ReadIntPtr(relativeStart + Marshal.ReadInt32(relativeStart) + 4);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "object catalog asset observer could not resolve relative hook target");
-            return nint.Zero;
-        }
-    }
 }
