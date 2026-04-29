@@ -15,7 +15,7 @@ public sealed class PictomancyService : IDisposable
 
         try
         {
-            PictoService.Initialize(pluginInterface);
+            PctService.Initialize(pluginInterface);
             _initialized = true;
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("Pictomancy initialized");
@@ -33,7 +33,7 @@ public sealed class PictomancyService : IDisposable
 
         try
         {
-            PictoService.Dispose();
+            PctService.Dispose();
         }
         catch (Exception ex)
         {

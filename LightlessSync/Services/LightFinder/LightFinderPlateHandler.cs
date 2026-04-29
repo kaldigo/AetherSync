@@ -687,7 +687,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
 
         try
         {
-            using var drawList = PictoService.Draw();
+            using var drawList = PctService.Draw();
             if (drawList == null)
                 return;
 
