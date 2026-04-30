@@ -1,8 +1,8 @@
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
 using LightlessSync.FileCache;
-using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Objects;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Services;
 using LightlessSync.Objects.Runtime;
@@ -77,7 +77,7 @@ namespace LightlessSync;
 #pragma warning restore S125 // Sections of code should not be commented out
 // thank you dark 🙏
 
-public class LightlessPlugin : MediatorSubscriberBase, IHostedService
+internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 {
     private static readonly Version MinimumStorageValidationVersion = new(3, 0, 0);
 
@@ -87,6 +87,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
+    private readonly ObjectStartup _objectStartup;
     private readonly IUiBuilder _uiBuilder;
     private readonly TitleScreenUi _titleScreenUi;
     private readonly WindowSystem _titleScreenWindowSystem;
@@ -102,6 +103,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
         IFramework framework,
         IServiceScopeFactory serviceScopeFactory,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
+        ObjectStartup objectStartup,
         IUiBuilder uiBuilder,
         TitleScreenUi titleScreenUi,
         LightlessMediator mediator) : base(logger, mediator)
@@ -113,6 +115,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _framework = framework;
         _serviceScopeFactory = serviceScopeFactory;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
+        _objectStartup = objectStartup;
         _uiBuilder = uiBuilder;
         _titleScreenUi = titleScreenUi;
         _titleScreenWindowSystem = new WindowSystem("LightlessTitleScreen");
@@ -275,6 +278,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
             return;
         }
 
+        _objectStartup.DisposeRuntimeScope();
         TryClearActiveRuntimeObjects(runtimeScope);
         runtimeScope.Dispose();
     }
@@ -319,7 +323,7 @@ public class LightlessPlugin : MediatorSubscriberBase, IHostedService
             }
 
             _runtimeServiceScope = _serviceScopeFactory.CreateScope();
-            _runtimeServiceScope.ServiceProvider.GetRequiredService<ObjectIpcProviders>();
+            _objectStartup.InitializeRuntimeScope(_runtimeServiceScope.ServiceProvider);
             _uiService = _runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<CommandManagerService>();
             if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())

@@ -337,7 +337,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
                 continue;
 
             var gameObject = objectInfo->GameObject;
-            if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Player)
+            if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Pc)
                 continue;
 
             // CID gating - only show for active broadcasters

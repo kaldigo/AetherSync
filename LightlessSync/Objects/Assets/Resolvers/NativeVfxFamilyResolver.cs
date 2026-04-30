@@ -149,8 +149,8 @@ internal sealed class NativeVfxFamilyResolver
 
         foreach (Glasses row in sheet)
         {
-            PrimaryId equipmentId = (PrimaryId)(ushort)row.Unknown_70_7;
-            Variant variant = (Variant)(row.Unknown_70_7 >> 16);
+            PrimaryId equipmentId = (PrimaryId)(ushort)row.Unknown_70_8;
+            Variant variant = (Variant)(row.Unknown_70_8 >> 16);
             if (equipmentId.Id == 0 || variant.Id == 0)
             {
                 continue;

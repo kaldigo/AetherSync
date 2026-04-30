@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Base;
 using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Instance;
@@ -7,15 +8,14 @@ using LightlessSync.Objects.Interop;
 using Microsoft.Extensions.Logging;
 using Penumbra.GameData;
 using System.Diagnostics;
+using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
+using SceneVfxObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.VfxObject;
 
 namespace LightlessSync.Objects;
 
 /// <summary>signatures and native targets used by the object subsystem</summary>
 internal static unsafe class ObjectSignatures
 {
-    public const string GetResourceSync = Sigs.GetResourceSync;
-    public const string GetResourceAsync = Sigs.GetResourceAsync;
-
     public const string LodConfig = Sigs.LodConfig;
     public const string ReadFile = Sigs.ReadFile;
     public const string ReadSqPack = Sigs.ReadSqPack;
@@ -33,12 +33,6 @@ internal static unsafe class ObjectSignatures
 
     public const string ApricotResourceLoad =
         "48 89 74 24 ?? 57 48 83 EC ?? 41 0F B6 F0 48 8B F9 40 80 FE";
-
-    public const string BgObjectLoadAnimationData =
-        "E8 ?? ?? ?? ?? 0F B6 8B ?? ?? ?? ?? 84 C0 74 ?? 80 E1 ?? 80 C9 ?? 88 8B ?? ?? ?? ?? 48 8B CB";
-
-    public const string StaticVfxCreate =
-        "E8 ?? ?? ?? ?? F3 0F 10 35 ?? ?? ?? ?? 48 89 43 08";
 
     public const string StaticVfxRemove =
         "40 53 48 83 EC 20 48 8B D9 48 8B 89 ?? ?? ?? ?? 48 85 C9 74 28 33 D2 E8 ?? ?? ?? ?? 48 8B 8B ?? ?? ?? ?? 48 85 C9";
@@ -58,144 +52,150 @@ internal static unsafe class ObjectSignatures
     public const string FurnitureSnapVariantOne =
         "E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 4C 8D 74 24";
 
-    public const string BgObjectSetModel =
-        "48 89 5C 24 ?? 57 48 83 EC 30 48 8B C2 C7 44 24 ?? ?? ?? ?? ??";
-
     public const string FurnitureCreate =
         "E8 ?? ?? ?? ?? 48 89 04 ?? C6 44 ";
 
     public const string FurnitureDestroy =
-        "E8 ?? ?? ?? ?? 33 C0 0F 57 C9";
+        "E8 ?? ?? ?? ?? 44 88 73 ?? 48 85 FF";
 
     public const string FurnitureApplyState =
         "E8 ?? ?? ?? ?? 48 8B 8F ?? ?? ?? ?? 0F B6 47";
 
-    public const int SharedGroupLayoutResourceListenerVtableRva = 0x20ABCC8;
-    public const int ResourceEventListenerLoadVtableOffset = 0x18;
-    public const int TimeLineLayoutInstanceVtableRva = 0x20B31C0;
-    public const int LayoutInstanceCreatePrimaryVtableOffset = 0xD8;
+    public const int SharedGroupLayoutResourceListenerVtableRva = 0x2176898;
+    public const int ResourceEventListenerLoadVfuncIndex = 3;
 
     private static readonly SignatureScanTarget[] SignatureScanTargets =
     [
         new(LodConfig, "object lod config"),
     ];
 
+    public static readonly SignatureHookTarget ModelLoad = new(ModelResourceLoad, "object model resource load");
+    public static readonly SignatureHookTarget ApricotLoad = new(ApricotResourceLoad, "object apricot resource load");
+    public static readonly SignatureHookTarget CachedScheduleResource =
+        new(GetCachedScheduleResource, "object scheduler cached resource");
+    public static readonly SignatureHookTarget ResourceReadSqPack = new(ReadSqPack, "object resource read sqpack");
+    public static readonly SignatureHookTarget ResourceCheckFileState = new(CheckFileState, "object resource check file state");
+    public static readonly SignatureHookTarget ResourceLoadMdlFileExtern =
+        new(LoadMdlFileExtern, "object resource model extern load");
+    public static readonly SignatureHookTarget ResourceTextureOnLoad = new(TexHandleOnLoad, "object resource texture on load");
+    public static readonly SignatureHookTarget AssetStaticVfxRemove = new(StaticVfxRemove, "object asset static vfx remove");
+    public static readonly SignatureHookTarget AssetActorVfxCreate = new(ActorVfxCreate, "object asset actor vfx create");
+
+    public static readonly RelativeCallHookTarget AssetVfxTrigger = new(CallVfxTrigger, "object asset vfx trigger");
+    public static readonly RelativeCallHookTarget FurnitureSnapZero =
+        new(FurnitureSnapVariantZero, "object furniture snap variant zero");
+    public static readonly RelativeCallHookTarget FurnitureSnapOne =
+        new(FurnitureSnapVariantOne, "object furniture snap variant one");
+
+    public static readonly SignatureDelegateTarget ResourceReadFile = new(ReadFile, "object resource read file");
+    public static readonly SignatureDelegateTarget ResourceLoadMdlFileLocal = new(LoadMdlFileLocal, "object resource model local load");
+    public static readonly SignatureDelegateTarget ResourceLoadTexFileLocal = new(LoadTexFileLocal, "object resource texture local load");
+    public static readonly SignatureDelegateTarget ResourceUpdateTextureCategory =
+        new(TexHandleUpdateCategory, "object resource texture category update");
+
+    public static readonly RelativeAddressTarget AssetActorVfxRemove =
+        new(ActorVfxRemove, 7, "object asset actor vfx remove");
+
+    public static readonly RelativeCallAddressTarget NativeFurnitureCreate =
+        new(FurnitureCreate, "object furniture create");
+    public static readonly RelativeCallAddressTarget NativeFurnitureDestroy =
+        new(FurnitureDestroy, "object furniture destroy");
+    public static readonly RelativeCallAddressTarget NativeFurnitureApplyState =
+        new(FurnitureApplyState, "object furniture apply state");
+
+    public static readonly AddressHookTarget ResourceSync =
+        new((nint)ResourceManager.MemberFunctionPointers.GetResourceSync, "object resource sync");
+    public static readonly AddressHookTarget ResourceAsync =
+        new((nint)ResourceManager.MemberFunctionPointers.GetResourceAsync, "object resource async");
+    public static readonly AddressHookTarget AssetResourceSync =
+        new((nint)ResourceManager.MemberFunctionPointers.GetResourceSync, "object asset resource sync");
+    public static readonly AddressHookTarget AssetResourceAsync =
+        new((nint)ResourceManager.MemberFunctionPointers.GetResourceAsync, "object asset resource async");
+    public static readonly AddressHookTarget BgObjectAnimationLoad =
+        new((nint)SceneBgObject.MemberFunctionPointers.LoadAnimationData, "object bg object load animation data");
+    public static readonly AddressHookTarget AssetStaticVfxCreate =
+        new((nint)SceneVfxObject.MemberFunctionPointers.Create, "object asset static vfx create");
+    public static readonly AddressHookTarget NativeBgObjectSetModel =
+        new((nint)SceneBgObject.MemberFunctionPointers.SetModel, "object bg object set model");
+    public static readonly AddressHookTarget MaterialTextureLoad =
+        new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadTexFiles, "object material texture load");
+    public static readonly AddressHookTarget MaterialShaderLoad =
+        new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadShpkFiles, "object material shader load");
+    public static readonly AddressHookTarget LayoutSharedGroupInsertObject =
+        new((nint)LayoutSharedGroupObject.MemberFunctionPointers.InsertObject, "object layout shared group insert object");
+    public static readonly AddressHookTarget ResourceHandleIncRef =
+        new((nint)ResourceHandle.MemberFunctionPointers.IncRef, "object resource handle add reference");
+    public static readonly AddressHookTarget ResourceHandleDecRef =
+        new((nint)ResourceHandle.MemberFunctionPointers.DecRef, "object resource handle release");
+    public static readonly AddressHookTarget SchedulerTimelineLoadResources =
+        new((nint)SchedulerTimeline.MemberFunctionPointers.LoadTimelineResources, "object scheduler timeline load resources");
+    public static readonly AddressHookTarget FurnitureExecuteEmote =
+        new((nint)EmoteManager.MemberFunctionPointers.ExecuteEmote, "object furniture emote execute");
+
+    public static readonly VtableHookTarget SharedGroupLayoutResourceLoad =
+        new(SharedGroupLayoutResourceListenerVtableRva, ResourceEventListenerLoadVfuncIndex, "object shared group resource load");
     private static readonly SignatureHookTarget[] SignatureHookTargets =
     [
-        new(GetResourceSync, "object resource sync"),
-        new(GetResourceAsync, "object resource async"),
-        new(ModelResourceLoad, "object model resource load"),
-        new(ApricotResourceLoad, "object apricot resource load"),
-        new(GetCachedScheduleResource, "object scheduler cached resource"),
-        new(ReadSqPack, "object resource read sqpack"),
-        new(CheckFileState, "object resource check file state"),
-        new(LoadMdlFileExtern, "object resource model extern load"),
-        new(TexHandleOnLoad, "object resource texture on load"),
-        new(GetResourceSync, "object asset resource sync"),
-        new(GetResourceAsync, "object asset resource async"),
-        new(StaticVfxRemove, "object asset static vfx remove"),
-        new(ActorVfxCreate, "object asset actor vfx create"),
+        ModelLoad,
+        ApricotLoad,
+        CachedScheduleResource,
+        ResourceReadSqPack,
+        ResourceCheckFileState,
+        ResourceLoadMdlFileExtern,
+        ResourceTextureOnLoad,
+        AssetStaticVfxRemove,
+        AssetActorVfxCreate,
     ];
-
-    public static readonly SignatureHookTarget ResourceSync = SignatureHookTargets[0];
-    public static readonly SignatureHookTarget ResourceAsync = SignatureHookTargets[1];
-    public static readonly SignatureHookTarget ModelLoad = SignatureHookTargets[2];
-    public static readonly SignatureHookTarget ApricotLoad = SignatureHookTargets[3];
-    public static readonly SignatureHookTarget CachedScheduleResource = SignatureHookTargets[4];
-    public static readonly SignatureHookTarget ResourceReadSqPack = SignatureHookTargets[5];
-    public static readonly SignatureHookTarget ResourceCheckFileState = SignatureHookTargets[6];
-    public static readonly SignatureHookTarget ResourceLoadMdlFileExtern = SignatureHookTargets[7];
-    public static readonly SignatureHookTarget ResourceTextureOnLoad = SignatureHookTargets[8];
-    public static readonly SignatureHookTarget AssetResourceSync = SignatureHookTargets[9];
-    public static readonly SignatureHookTarget AssetResourceAsync = SignatureHookTargets[10];
-    public static readonly SignatureHookTarget AssetStaticVfxRemove = SignatureHookTargets[11];
-    public static readonly SignatureHookTarget AssetActorVfxCreate = SignatureHookTargets[12];
-
-    private static readonly CallSiteHookTarget[] CallSiteHookTargets =
-    [
-        new(BgObjectLoadAnimationData, 1, 5, "object bg object load animation data"),
-    ];
-
-    public static readonly CallSiteHookTarget BgObjectAnimationLoad = CallSiteHookTargets[0];
 
     private static readonly RelativeCallHookTarget[] RelativeCallHookTargets =
     [
-        new(StaticVfxCreate, 1, 5, "object asset static vfx create"),
-        new(CallVfxTrigger, 1, 5, "object asset vfx trigger"),
-        new(FurnitureSnapVariantZero, 1, 5, "object furniture snap variant zero"),
-        new(FurnitureSnapVariantOne, 1, 5, "object furniture snap variant one"),
+        AssetVfxTrigger,
+        FurnitureSnapZero,
+        FurnitureSnapOne,
     ];
-
-    public static readonly RelativeCallHookTarget AssetStaticVfxCreate = RelativeCallHookTargets[0];
-    public static readonly RelativeCallHookTarget AssetVfxTrigger = RelativeCallHookTargets[1];
-    public static readonly RelativeCallHookTarget FurnitureSnapZero = RelativeCallHookTargets[2];
-    public static readonly RelativeCallHookTarget FurnitureSnapOne = RelativeCallHookTargets[3];
 
     private static readonly SignatureDelegateTarget[] SignatureDelegateTargets =
     [
-        new(ReadFile, "object resource read file"),
-        new(LoadMdlFileLocal, "object resource model local load"),
-        new(LoadTexFileLocal, "object resource texture local load"),
-        new(TexHandleUpdateCategory, "object resource texture category update"),
+        ResourceReadFile,
+        ResourceLoadMdlFileLocal,
+        ResourceLoadTexFileLocal,
+        ResourceUpdateTextureCategory,
     ];
-
-    public static readonly SignatureDelegateTarget ResourceReadFile = SignatureDelegateTargets[0];
-    public static readonly SignatureDelegateTarget ResourceLoadMdlFileLocal = SignatureDelegateTargets[1];
-    public static readonly SignatureDelegateTarget ResourceLoadTexFileLocal = SignatureDelegateTargets[2];
-    public static readonly SignatureDelegateTarget ResourceUpdateTextureCategory = SignatureDelegateTargets[3];
 
     private static readonly RelativeAddressTarget[] RelativeAddressTargets =
     [
-        new(ActorVfxRemove, 7, "object asset actor vfx remove"),
+        AssetActorVfxRemove,
     ];
-
-    public static readonly RelativeAddressTarget AssetActorVfxRemove = RelativeAddressTargets[0];
-
-    private static readonly SignatureAddressTarget[] SignatureAddressTargets =
-    [
-        new(BgObjectSetModel, "object bg object set model"),
-    ];
-
-    public static readonly SignatureAddressTarget NativeBgObjectSetModel = SignatureAddressTargets[0];
 
     private static readonly RelativeCallAddressTarget[] RelativeCallAddressTargets =
     [
-        new(FurnitureCreate, 1, 5, "object furniture create"),
-        new(FurnitureDestroy, 1, 5, "object furniture destroy"),
-        new(FurnitureApplyState, 1, 5, "object furniture apply state"),
+        NativeFurnitureCreate,
+        NativeFurnitureDestroy,
+        NativeFurnitureApplyState,
     ];
-
-    public static readonly RelativeCallAddressTarget NativeFurnitureCreate = RelativeCallAddressTargets[0];
-    public static readonly RelativeCallAddressTarget NativeFurnitureDestroy = RelativeCallAddressTargets[1];
-    public static readonly RelativeCallAddressTarget NativeFurnitureApplyState = RelativeCallAddressTargets[2];
 
     private static readonly AddressHookTarget[] AddressHookTargets =
     [
-        new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadTexFiles, "object material texture load"),
-        new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadShpkFiles, "object material shader load"),
-        new((nint)LayoutSharedGroupObject.MemberFunctionPointers.InsertObject, "object layout shared group insert object"),
-        new((nint)ResourceHandle.MemberFunctionPointers.IncRef, "object resource handle add reference"),
-        new((nint)ResourceHandle.MemberFunctionPointers.DecRef, "object resource handle release"),
-        new((nint)SchedulerTimeline.MemberFunctionPointers.LoadTimelineResources, "object scheduler timeline load resources"),
-        new((nint)EmoteManager.MemberFunctionPointers.ExecuteEmote, "object furniture emote execute"),
+        ResourceSync,
+        ResourceAsync,
+        AssetResourceSync,
+        AssetResourceAsync,
+        BgObjectAnimationLoad,
+        AssetStaticVfxCreate,
+        NativeBgObjectSetModel,
+        MaterialTextureLoad,
+        MaterialShaderLoad,
+        LayoutSharedGroupInsertObject,
+        ResourceHandleIncRef,
+        ResourceHandleDecRef,
+        SchedulerTimelineLoadResources,
+        FurnitureExecuteEmote,
     ];
-
-    public static readonly AddressHookTarget MaterialTextureLoad = AddressHookTargets[0];
-    public static readonly AddressHookTarget MaterialShaderLoad = AddressHookTargets[1];
-    public static readonly AddressHookTarget LayoutSharedGroupInsertObject = AddressHookTargets[2];
-    public static readonly AddressHookTarget ResourceHandleIncRef = AddressHookTargets[3];
-    public static readonly AddressHookTarget ResourceHandleDecRef = AddressHookTargets[4];
-    public static readonly AddressHookTarget SchedulerTimelineLoadResources = AddressHookTargets[5];
-    public static readonly AddressHookTarget FurnitureExecuteEmote = AddressHookTargets[6];
 
     private static readonly VtableHookTarget[] VtableHookTargets =
     [
-        new(SharedGroupLayoutResourceListenerVtableRva, ResourceEventListenerLoadVtableOffset, "object shared group resource load"),
-        new(TimeLineLayoutInstanceVtableRva, LayoutInstanceCreatePrimaryVtableOffset, "object timeline layout create primary"),
+        SharedGroupLayoutResourceLoad,
     ];
-
-    public static readonly VtableHookTarget SharedGroupLayoutResourceLoad = VtableHookTargets[0];
-    public static readonly VtableHookTarget TimeLineLayoutCreatePrimary = VtableHookTargets[1];
 
     [Conditional("DEBUG")]
     public static void TestSignatures(ISigScanner sigScanner, ILogger logger)
@@ -212,32 +212,7 @@ internal static unsafe class ObjectSignatures
             failed |= !TryScanSingle(sigScanner, logger, target.Signature, target.Label, out _);
         }
 
-        foreach (var target in CallSiteHookTargets)
-        {
-            if (!TryScanSingle(sigScanner, logger, target.Signature, target.Label, out nint address))
-            {
-                failed = true;
-                continue;
-            }
-
-            if (ObjectNativeUtility.TryResolveRipRelativeTarget(
-                logger,
-                address,
-                target.DisplacementOffset,
-                target.InstructionLength,
-                target.Label) == nint.Zero)
-            {
-                logger.LogWarning("object signature {Label} resolved a zero call-site target", target.Label);
-                failed = true;
-            }
-        }
-
         foreach (var target in SignatureDelegateTargets)
-        {
-            failed |= !TryScanSingle(sigScanner, logger, target.Signature, target.Label, out _);
-        }
-
-        foreach (var target in SignatureAddressTargets)
         {
             failed |= !TryScanSingle(sigScanner, logger, target.Signature, target.Label, out _);
         }
@@ -250,7 +225,7 @@ internal static unsafe class ObjectSignatures
                 continue;
             }
 
-            if (ObjectNativeUtility.TryResolveRipRelativePointerTarget(logger, address, target.Offset, target.Label) == nint.Zero)
+            if (ObjectNativeUtility.TryResolveRipRelativePointerTarget(logger, sigScanner, address, target.Offset, target.Label) == nint.Zero)
             {
                 logger.LogWarning("object signature {Label} resolved a zero RIP pointer target", target.Label);
                 failed = true;
@@ -265,12 +240,13 @@ internal static unsafe class ObjectSignatures
                 continue;
             }
 
-            if (ObjectNativeUtility.TryResolveRipRelativeTarget(
-                logger,
-                address,
-                target.DisplacementOffset,
-                target.InstructionLength,
-                target.Label) == nint.Zero)
+            if (!VerifyCallOrJumpOpcode(logger, address, target.Label))
+            {
+                failed = true;
+                continue;
+            }
+
+            if (ObjectNativeUtility.TryResolveRipRelativeTarget(logger, sigScanner, target) == nint.Zero)
             {
                 logger.LogWarning("object signature {Label} resolved a zero relative call target", target.Label);
                 failed = true;
@@ -285,12 +261,13 @@ internal static unsafe class ObjectSignatures
                 continue;
             }
 
-            if (ObjectNativeUtility.TryResolveRipRelativeTarget(
-                logger,
-                address,
-                target.DisplacementOffset,
-                target.InstructionLength,
-                target.Label) == nint.Zero)
+            if (!VerifyCallOrJumpOpcode(logger, address, target.Label))
+            {
+                failed = true;
+                continue;
+            }
+
+            if (ObjectNativeUtility.TryResolveRipRelativeTarget(logger, sigScanner, target) == nint.Zero)
             {
                 logger.LogWarning("object signature {Label} resolved a zero relative call target", target.Label);
                 failed = true;
@@ -346,14 +323,35 @@ internal static unsafe class ObjectSignatures
         }
     }
 
+    private static bool VerifyCallOrJumpOpcode(ILogger logger, nint address, string label)
+    {
+        try
+        {
+            var opcode = *(byte*)address;
+            if (opcode is 0xE8 or 0xE9)
+            {
+                return true;
+            }
+
+            logger.LogWarning(
+                "object signature {Label} expected an E8/E9 call or jump target but matched opcode 0x{Opcode:X2}",
+                label,
+                opcode);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "object signature {Label} failed during call-site opcode verification", label);
+            return false;
+        }
+    }
+
     public readonly record struct SignatureHookTarget(string Signature, string Label);
     public readonly record struct SignatureDelegateTarget(string Signature, string Label);
-    public readonly record struct SignatureAddressTarget(string Signature, string Label);
     public readonly record struct RelativeAddressTarget(string Signature, int Offset, string Label);
-    public readonly record struct CallSiteHookTarget(string Signature, int DisplacementOffset, int InstructionLength, string Label);
-    public readonly record struct RelativeCallHookTarget(string Signature, int DisplacementOffset, int InstructionLength, string Label);
-    public readonly record struct RelativeCallAddressTarget(string Signature, int DisplacementOffset, int InstructionLength, string Label);
+    public readonly record struct RelativeCallHookTarget(string Signature, string Label);
+    public readonly record struct RelativeCallAddressTarget(string Signature, string Label);
     public readonly record struct AddressHookTarget(nint Address, string Label);
-    public readonly record struct VtableHookTarget(int VtableRva, int VfunctionOffset, string Label);
+    public readonly record struct VtableHookTarget(int VtableRva, int VfunctionIndex, string Label);
     private readonly record struct SignatureScanTarget(string Signature, string Label);
 }

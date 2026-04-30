@@ -24,8 +24,8 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         public nint LayoutInstance;
     }
 
-    private delegate byte ResolveSnapDelegate(nint actor, SnapResult* result);
-    private delegate byte ExecuteEmoteDelegate(nint emoteManager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption);
+    private delegate bool ResolveSnapDelegate(nint actor, SnapResult* result);
+    private delegate bool ExecuteEmoteDelegate(nint emoteManager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption);
 
     private readonly ILogger<FurnitureEmoteGuard> _logger;
     private readonly IGameInteropProvider         _gameInteropProvider;
@@ -121,15 +121,14 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         return ObjectInteropHookUtility.CreateHookFromAddress<ExecuteEmoteDelegate>(
             _logger,
             _gameInteropProvider,
-            ObjectSignatures.FurnitureExecuteEmote.Address,
-            ExecuteEmoteDetour,
-            ObjectSignatures.FurnitureExecuteEmote.Label);
+            ObjectSignatures.FurnitureExecuteEmote,
+            ExecuteEmoteDetour);
     }
 
     private Hook<ResolveSnapDelegate>? CreateSnapHook(ObjectSignatures.RelativeCallHookTarget target, ResolveSnapDelegate detour)
     {
         nint functionAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, _sigScanner, target);
-        return ObjectInteropHookUtility.CreateHookFromAddress(_logger, _gameInteropProvider, functionAddress, detour, target.Label);
+        return ObjectInteropHookUtility.CreateHookFromAddress(_logger, _gameInteropProvider, functionAddress, detour, target);
     }
 
     public void RegisterInstanceTree(SharedGroupLayoutInstance* instance)
@@ -162,12 +161,12 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         }
     }
 
-    private byte ExecuteEmoteDetour(nint emoteManager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption)
+    private bool ExecuteEmoteDetour(nint emoteManager, ushort emoteId, EmoteController.PlayEmoteOption* playEmoteOption)
     {
         var executeEmoteOriginal = _executeEmoteOriginal;
         if (executeEmoteOriginal == null)
         {
-            return 0;
+            return false;
         }
 
         if (playEmoteOption == null || !IsTrackedInstance((nint)playEmoteOption->Layout))
@@ -185,32 +184,32 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         return executeEmoteOriginal(emoteManager, emoteId, &sanitizedOption);
     }
 
-    private byte ResolveSnapVariantZeroDetour(nint actor, SnapResult* result)
+    private bool ResolveSnapVariantZeroDetour(nint actor, SnapResult* result)
     {
         var snapVariantZeroOriginal = _snapVariantZeroOriginal;
         if (snapVariantZeroOriginal == null)
         {
-            return 0;
+            return false;
         }
 
         return ResolveSnapDetour(snapVariantZeroOriginal, actor, result);
     }
 
-    private byte ResolveSnapVariantOneDetour(nint actor, SnapResult* result)
+    private bool ResolveSnapVariantOneDetour(nint actor, SnapResult* result)
     {
         var snapVariantOneOriginal = _snapVariantOneOriginal;
         if (snapVariantOneOriginal == null)
         {
-            return 0;
+            return false;
         }
 
         return ResolveSnapDetour(snapVariantOneOriginal, actor, result);
     }
 
-    private byte ResolveSnapDetour(ResolveSnapDelegate original, nint actor, SnapResult* result)
+    private bool ResolveSnapDetour(ResolveSnapDelegate original, nint actor, SnapResult* result)
     {
         var resolved = original(actor, result);
-        if (resolved == 0 || result == null)
+        if (!resolved || result == null)
         {
             return resolved;
         }
@@ -226,7 +225,7 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         _logger.LogInformation(
             "blocked emote snap onto helper furniture instance 0x{Address:X}",
             (ulong)layoutInstance);
-        return 0;
+        return false;
     }
 
     private bool IsTrackedInstance(nint layoutInstance)

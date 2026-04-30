@@ -50,6 +50,7 @@ using OtterTex;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Objects;
 using LightlessSync.Objects.Api;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Collections;
@@ -611,6 +612,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddSingleton<IObjectAssetIndex, ObjectAssetIndex>();
         services.AddSingleton<IObjectCatalogService, ObjectCatalogService>();
         services.AddSingleton<IObjectFurnitureStainService, ObjectFurnitureStainService>();
+        services.AddSingleton<ObjectStartup>();
         services.AddScoped<IObjectTemporaryScene, ObjectTemporaryScene>();
         services.AddScoped<IObjectTemporaryCollectionService, ObjectTemporaryCollectionService>();
         services.AddScoped<IObjectSceneState, ObjectSceneState>();
@@ -653,7 +655,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddScoped<WindowMediatorSubscriberBase, PopoutProfileUi>();
         services.AddScoped<WindowMediatorSubscriberBase, DataAnalysisUi>();
 #if DEBUG
-        services.AddScoped<WindowMediatorSubscriberBase, ObjectEditorWindow>();
+        services.AddScoped<ObjectEditorWindow>();
 #endif
         services.AddScoped<WindowMediatorSubscriberBase, AnimationValidationExplorerWindow>();
         services.AddScoped<WindowMediatorSubscriberBase, JoinSyncshellUI>();
@@ -809,10 +811,7 @@ public sealed class Plugin : IDalamudPlugin
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
     }).Build();
 
-        _ = _host.Services.GetRequiredService<FurnitureEmoteGuard>();
-        _ = _host.Services.GetRequiredService<IObjectResourceLoader>();
-        _host.Services.GetRequiredService<IObjectCatalogService>().EnsureWarmup();
-        _host.Services.GetRequiredService<IObjectFurnitureStainService>().EnsureWarmup();
+        _host.Services.GetRequiredService<ObjectStartup>().InitializePluginStartup();
         _ = _host.StartAsync();
     }
 

@@ -8,57 +8,17 @@ namespace LightlessSync.Objects.Interop;
 
 internal static class ObjectNativeUtility
 {
-    public static nint ResolveRipRelativeTarget(nint instructionAddress, int displacementOffset, int instructionLength)
-    {
-        var displacement = Marshal.ReadInt32(instructionAddress + displacementOffset);
-        return instructionAddress + instructionLength + displacement;
-    }
-
-    public static nint ResolveRipRelativePointerTarget(nint instructionAddress, int displacementOffset)
-    {
-        nint pointerAddress = ResolveRipRelativeTarget(instructionAddress, displacementOffset, displacementOffset + sizeof(int));
-        return Marshal.ReadIntPtr(pointerAddress);
-    }
-
     public static nint TryResolveRipRelativeTarget(
         ILogger logger,
         ISigScanner sigScanner,
         ObjectSignatures.RelativeCallHookTarget target)
-    {
-        nint instructionAddress = TryScan(logger, sigScanner, target.Signature, target.Label);
-        return instructionAddress == nint.Zero
-            ? nint.Zero
-            : TryResolveRipRelativeTarget(logger, instructionAddress, target.DisplacementOffset, target.InstructionLength, target.Label);
-    }
+        => TryScan(logger, sigScanner, target.Signature, target.Label);
 
     public static nint TryResolveRipRelativeTarget(
         ILogger logger,
         ISigScanner sigScanner,
         ObjectSignatures.RelativeCallAddressTarget target)
-    {
-        nint instructionAddress = TryScan(logger, sigScanner, target.Signature, target.Label);
-        return instructionAddress == nint.Zero
-            ? nint.Zero
-            : TryResolveRipRelativeTarget(logger, instructionAddress, target.DisplacementOffset, target.InstructionLength, target.Label);
-    }
-
-    public static nint TryResolveRipRelativeTarget(
-        ILogger logger,
-        nint instructionAddress,
-        int displacementOffset,
-        int instructionLength,
-        string label)
-    {
-        try
-        {
-            return ResolveRipRelativeTarget(instructionAddress, displacementOffset, instructionLength);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "failed to resolve RIP relative target for {Label}", label);
-            return nint.Zero;
-        }
-    }
+        => TryScan(logger, sigScanner, target.Signature, target.Label);
 
     public static nint TryResolveVtableFunction(
         ILogger logger,
@@ -74,7 +34,7 @@ internal static class ObjectNativeUtility
             }
 
             var vtableAddress = moduleBaseAddress + target.VtableRva;
-            var functionAddress = Marshal.ReadIntPtr(vtableAddress + target.VfunctionOffset);
+            var functionAddress = Marshal.ReadIntPtr(vtableAddress + target.VfunctionIndex * nint.Size);
             if (functionAddress == nint.Zero)
             {
                 logger.LogWarning("resolved zero vtable function for {Label}", target.Label);
@@ -97,18 +57,21 @@ internal static class ObjectNativeUtility
         nint instructionAddress = TryScan(logger, sigScanner, target.Signature, target.Label);
         return instructionAddress == nint.Zero
             ? nint.Zero
-            : TryResolveRipRelativePointerTarget(logger, instructionAddress, target.Offset, target.Label);
+            : TryResolveRipRelativePointerTarget(logger, sigScanner, instructionAddress, target.Offset, target.Label);
     }
 
     public static nint TryResolveRipRelativePointerTarget(
         ILogger logger,
+        ISigScanner sigScanner,
         nint instructionAddress,
         int displacementOffset,
         string label)
     {
         try
         {
-            return ResolveRipRelativePointerTarget(instructionAddress, displacementOffset);
+            var displacement = Marshal.ReadInt32(instructionAddress + displacementOffset);
+            nint pointerAddress = sigScanner.ResolveRelativeAddress(instructionAddress + displacementOffset + sizeof(int), displacement);
+            return Marshal.ReadIntPtr(pointerAddress);
         }
         catch (Exception ex)
         {

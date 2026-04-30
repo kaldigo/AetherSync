@@ -85,7 +85,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             ApricotResourceLoadDetour,
             BgObjectLoadAnimationDataDetour,
             SharedGroupLayoutResourceLoadDetour,
-            TimeLineLayoutCreatePrimaryDetour,
             LayoutSharedGroupInsertObjectDetour,
             ResourceHandleIncRefDetour,
             ResourceHandleDecRefDetour,
@@ -124,7 +123,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return _hooks.ApricotResourceLoadHook!.Original(handle, unknown0, flag);
     }
 
-    private byte BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, byte* modelPath)
+    private bool BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, byte* modelPath)
     {
         using var scope = EnterBgObjectModelScopeToken(bgObject);
         return _hooks.BgObjectLoadAnimationDataHook!.Original(bgObject, modelPath);
@@ -148,19 +147,13 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _hooks.SharedGroupLayoutResourceLoadHook!.Original(instance, handle);
     }
 
-    private void TimeLineLayoutCreatePrimaryDetour(TimeLineLayoutInstance* instance, Transform* transform, void* pathOrType)
-    {
-        using var scope = EnterSharedGroupInstanceScopeToken(instance != null ? instance->Parent : null);
-        _hooks.TimeLineLayoutCreatePrimaryHook!.Original(instance, transform, pathOrType);
-    }
-
     private void LayoutSharedGroupInsertObjectDetour(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance)
     {
         using var scope = EnterSharedGroupInstanceScopeToken(instance != null ? instance->Instance : null);
         _hooks.LayoutSharedGroupInsertObjectHook!.Original(instance, layoutInstance);
     }
 
-    private nint ResourceHandleIncRefDetour(ResourceHandle* handle)
+    private bool ResourceHandleIncRefDetour(ResourceHandle* handle)
     {
         if (handle == null || handle->RefCount != 0)
         {
@@ -180,7 +173,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private byte ResourceHandleDecRefDetour(ResourceHandle* handle)
+    private bool ResourceHandleDecRefDetour(ResourceHandle* handle)
     {
         if (handle != null && handle->RefCount <= 1)
         {
@@ -229,7 +222,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
         byte* file,
@@ -242,7 +235,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             resourceHash,
             path,
             getResourceParameters,
-            0,
+            false,
             file,
             line);
 
@@ -250,10 +243,10 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
         => GetResourceDetour(
@@ -273,10 +266,10 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
     {
@@ -325,7 +318,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         fixed (byte* redirectedPathPointer = redirectedPathBytes)
         {
-            var redirectedHash = redirect.RedirectedHash;
+            var redirectedHash = unchecked((uint)redirect.RedirectedHash);
             var resourceHandle = CallOriginal(
                 isSync,
                 resourceManager,
@@ -553,10 +546,10 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
         => isSync

@@ -306,7 +306,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
                 continue;
 
             var gameObject = objectInfo->GameObject;
-            if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Player)
+            if ((ObjectKind)gameObject->ObjectKind != ObjectKind.Pc)
                 continue;
 
             var cid = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)gameObject);

@@ -125,7 +125,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         UidFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
         {
-            e.OnPreBuild(tk => tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansJpMedium, new()
+            e.OnPreBuild(tk => tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, new()
             {
                 SizePx = 35
             }));
@@ -133,7 +133,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         MediumFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
         {
-            e.OnPreBuild(tk => tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansJpMedium, new()
+            e.OnPreBuild(tk => tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansCjkMedium, new()
             {
                 SizePx = 22,
             }));
@@ -236,10 +236,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         using var _borderCol = ImRaii.PushColor(ImGuiCol.Border, new Vector4(accent.X, accent.Y, accent.Z, 0.55f));
 
         using var tooltip = ImRaii.Tooltip();
-        if (!tooltip)
-        {
-            return;
-        }
 
         var dl = ImGui.GetWindowDrawList();
         var pos = ImGui.GetWindowPos();

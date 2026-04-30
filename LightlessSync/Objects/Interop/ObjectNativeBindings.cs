@@ -1,5 +1,4 @@
 using Dalamud.Plugin.Services;
-using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Objects.Interop;
@@ -44,23 +43,21 @@ internal sealed unsafe class ObjectNativeBindings
 #if DEBUG
         ObjectSignatures.TestSignatures(sigScanner, _logger);
 #endif
-        BgObject = CreateBgObjectBinding(sigScanner);
+        BgObject = CreateBgObjectBinding();
         Furniture = CreateFurnitureBinding(sigScanner);
     }
 
     public BgObjectBinding BgObject { get; }
     public FurnitureBinding Furniture { get; }
 
-    private BgObjectBinding CreateBgObjectBinding(ISigScanner sigScanner)
+    private BgObjectBinding CreateBgObjectBinding()
     {
-        // FUN_14043E040(bgObject, resourceCategory, modelPath)
-        nint setModelAddress = ObjectInteropHookUtility.TryScan(
-            _logger,
-            sigScanner,
-            ObjectSignatures.NativeBgObjectSetModel.Signature,
-            ObjectSignatures.NativeBgObjectSetModel.Label);
+        nint setModelAddress = ObjectSignatures.NativeBgObjectSetModel.Address;
         if (setModelAddress == nint.Zero)
         {
+            _logger.LogWarning(
+                "{Label} function pointer was zero",
+                ObjectSignatures.NativeBgObjectSetModel.Label);
             return default;
         }
 
@@ -69,19 +66,19 @@ internal sealed unsafe class ObjectNativeBindings
 
     private FurnitureBinding CreateFurnitureBinding(ISigScanner sigScanner)
     {
-        // FUN_140773DA0(...) builds the descriptor on its stack, allocates SharedGroupLayoutInstance, runs FUN_1406D9900, then enters FUN_1406D9D50
+        // builds the descriptor, allocates SharedGroupLayoutInstance, initializes it, then enters native create
         nint createAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
             _logger,
             sigScanner,
             ObjectSignatures.NativeFurnitureCreate);
 
-        // FUN_140773FC0(&instance, ownerLink) handles helper unregister work, then calls the object's cleanup, destructor, and free path
+        // handles helper unregister work, then calls cleanup, destructor, and free
         nint destroyAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
             _logger,
             sigScanner,
             ObjectSignatures.NativeFurnitureDestroy);
 
-        // FUN_1406DB5C0(instance, mode) writes the shared group mode byte, updates layout world state, and invokes the instance mode callback
+        // writes the shared group mode byte, updates layout world state, and invokes the instance mode callback
         nint applyStateAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
             _logger,
             sigScanner,
