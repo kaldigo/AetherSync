@@ -1,4 +1,6 @@
 using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using Pictomancy;
 
@@ -7,11 +9,13 @@ namespace LightlessSync.Services.Rendering;
 public sealed class PictomancyService : IDisposable
 {
     private readonly ILogger<PictomancyService> _logger;
+    private readonly IFramework _framework;
     private bool _initialized;
 
-    public PictomancyService(ILogger<PictomancyService> logger, IDalamudPluginInterface pluginInterface)
+    public PictomancyService(ILogger<PictomancyService> logger, IDalamudPluginInterface pluginInterface, IFramework framework)
     {
         _logger = logger;
+        _framework = framework;
 
         try
         {
@@ -27,6 +31,9 @@ public sealed class PictomancyService : IDisposable
     }
 
     public void Dispose()
+        => FrameworkThreadUtility.RunDuringShutdown(_framework, DisposeInternal);
+
+    private void DisposeInternal()
     {
         if (!_initialized)
             return;
