@@ -23,6 +23,16 @@ internal static class ObjectInteropHookUtility
         ILogger logger,
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner,
+        ObjectSignatures.SignatureHookTarget target,
+        TDelegate detour,
+        ObjectHookInvocationLogger invocationLogger)
+        where TDelegate : Delegate
+        => CreateHook(logger, gameInteropProvider, sigScanner, target.Signature, invocationLogger.Wrap(target.Label, detour), target.Label);
+
+    public static Hook<TDelegate>? CreateHook<TDelegate>(
+        ILogger logger,
+        IGameInteropProvider gameInteropProvider,
+        ISigScanner sigScanner,
         string signature,
         TDelegate detour,
         string label)
@@ -42,6 +52,15 @@ internal static class ObjectInteropHookUtility
         where TDelegate : Delegate
         => CreateHookFromAddress(logger, gameInteropProvider, target.Address, detour, target.Label);
 
+    public static Hook<TDelegate>? CreateHookFromAddress<TDelegate>(
+        ILogger logger,
+        IGameInteropProvider gameInteropProvider,
+        ObjectSignatures.AddressHookTarget target,
+        TDelegate detour,
+        ObjectHookInvocationLogger invocationLogger)
+        where TDelegate : Delegate
+        => CreateHookFromAddress(logger, gameInteropProvider, target.Address, invocationLogger.Wrap(target.Label, detour), target.Label);
+
     public static Hook<TDelegate>? CreateHookFromVtable<TDelegate>(
         ILogger logger,
         IGameInteropProvider gameInteropProvider,
@@ -53,6 +72,20 @@ internal static class ObjectInteropHookUtility
         return functionAddress == nint.Zero
             ? null
             : CreateHookFromAddress(logger, gameInteropProvider, functionAddress, detour, target.Label);
+    }
+
+    public static Hook<TDelegate>? CreateHookFromVtable<TDelegate>(
+        ILogger logger,
+        IGameInteropProvider gameInteropProvider,
+        ObjectSignatures.VtableHookTarget target,
+        TDelegate detour,
+        ObjectHookInvocationLogger invocationLogger)
+        where TDelegate : Delegate
+    {
+        nint functionAddress = ObjectNativeUtility.TryResolveVtableFunction(logger, target);
+        return functionAddress == nint.Zero
+            ? null
+            : CreateHookFromAddress(logger, gameInteropProvider, functionAddress, invocationLogger.Wrap(target.Label, detour), target.Label);
     }
 
     public static Hook<TDelegate>? CreateHookFromAddress<TDelegate>(

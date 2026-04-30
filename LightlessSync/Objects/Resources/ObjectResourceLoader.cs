@@ -55,7 +55,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private readonly IObjectFileReadService _fileReadService;
     private readonly IObjectResourceTracker _resourceTracker;
     private readonly ThreadLocal<string> _activeCollectionId = new(static () => string.Empty);
-    private readonly ThreadLocal<bool> _resourceHandleIncRefActive = new(static () => false);
+    private readonly ObjectResourceIncRefGuard _incRefGuard;
     private readonly ObjectResourceHooks _hooks;
 
     public ObjectResourceLoader(
@@ -72,6 +72,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _collectionStore = collectionStore;
         _fileReadService = fileReadService;
         _resourceTracker = resourceTracker;
+        _incRefGuard = new ObjectResourceIncRefGuard(_logger);
 
         _hooks = new ObjectResourceHooks(
             _logger,
@@ -107,7 +108,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     public void Dispose()
     {
         _hooks.Dispose();
-        _resourceHandleIncRefActive.Dispose();
+        _incRefGuard.Dispose();
         _activeCollectionId.Dispose();
     }
 
@@ -153,24 +154,15 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _hooks.LayoutSharedGroupInsertObjectHook!.Original(instance, layoutInstance);
     }
 
-    private bool ResourceHandleIncRefDetour(ResourceHandle* handle)
+    private ResourceHandle* ResourceHandleIncRefDetour(ResourceHandle* handle)
     {
         if (handle == null || handle->RefCount != 0)
         {
             return _hooks.ResourceHandleIncRefHook!.Original(handle);
         }
 
-        // zero reference count add reference can reenter GetResource, so skip object redirects during that native path
-        bool previous = _resourceHandleIncRefActive.Value;
-        _resourceHandleIncRefActive.Value = true;
-        try
-        {
-            return _hooks.ResourceHandleIncRefHook!.Original(handle);
-        }
-        finally
-        {
-            _resourceHandleIncRefActive.Value = previous;
-        }
+        using var scope = _incRefGuard.EnterScope();
+        return _hooks.ResourceHandleIncRefHook!.Original(handle);
     }
 
     private bool ResourceHandleDecRefDetour(ResourceHandle* handle)
@@ -273,7 +265,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         byte* file,
         uint line)
     {
-        if (_resourceHandleIncRefActive.Value)
+        if (_incRefGuard.ShouldBypassRedirect(
+            isSync,
+            categoryId,
+            resourceType,
+            resourceHash,
+            path,
+            getResourceParameters,
+            hasHandleLock))
         {
             return CallOriginal(
                 isSync,
