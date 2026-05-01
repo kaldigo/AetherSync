@@ -189,7 +189,7 @@ internal sealed class RootExlVfxFamilyResolver
 
         foreach (Lockon row in sheet)
         {
-            string token = row.Unknown0.ExtractText();
+            string token = row.IconName.ExtractText();
             TryAddTokenResolvedPath(
                 sqpackIndexSnapshot,
                 resolvedPaths,

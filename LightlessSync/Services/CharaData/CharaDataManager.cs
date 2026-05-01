@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.ClientState.Objects.Types;
 using K4os.Compression.LZ4.Legacy;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
@@ -267,7 +267,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         var obj = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
         string targetName = string.Empty;
         bool canApply = _dalamudUtilService.IsInGpose && obj != null
-            && obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player;
+            && obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc;
         if (canApply)
         {
             targetName = obj!.Name.TextValue;

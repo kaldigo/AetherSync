@@ -426,16 +426,16 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         return result;
     }
 
-    private delegate nint DestroyCharacterBaseDelegate(CharacterBase* characterBase);
+    private delegate void DestroyCharacterBaseDelegate(CharacterBase* characterBase);
 
-    private nint DestroyCharacterBaseDetour(CharacterBase* characterBase)
+    private void DestroyCharacterBaseDetour(CharacterBase* characterBase)
     {
         if (characterBase != null)
         {
             UnlinkDrawObject((nint)characterBase);
         }
 
-        return _destroyCharacterBaseHook!.Original(characterBase);
+        _destroyCharacterBaseHook!.Original(characterBase);
     }
 
     private GameObject* CharacterDestructorDetour(Character* character, byte freeMemory)

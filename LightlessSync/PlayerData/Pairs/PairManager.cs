@@ -2210,7 +2210,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryActivatePairRuntimeByHash(msg.HashedContentId, msg.Address);
             TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressTracked(msg));
@@ -2227,7 +2227,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressUntracked(msg));
 
@@ -2245,7 +2245,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryActivatePairRuntimeByHash(msg.HashedContentId, msg.NewAddress);
             if (!TryRouteRoutedPairHandler(msg.HashedContentId, msg.OldAddress, handler => handler.RouteActorAddressReplaced(msg)))

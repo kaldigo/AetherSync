@@ -6,11 +6,13 @@ using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData;
 using Penumbra.String.Classes;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
+using ClientFileDescriptor = FFXIVClientStructs.FFXIV.Client.System.File.FileDescriptor;
+using ClientFileInterface = FFXIVClientStructs.FFXIV.Client.System.File.FileInterface;
+using ClientFileMode = FFXIVClientStructs.FFXIV.Client.System.File.FileMode;
 
 namespace LightlessSync.Objects.Resources;
 
@@ -31,47 +33,20 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 {
     private const int CreateFilePathScratchOffset = 0x11;
     private const int CreateFilePathScratchSize = 0x11 + 0x0B + 14;
+    private const int FileDescriptorFilePathOffset = 0x70;
     private static readonly nint CustomModelFileFlag = new(0x0B1EC700);
-
-    [StructLayout(LayoutKind.Explicit)]
-#pragma warning disable S4487
-    private struct SeFileDescriptor
-    {
-        [FieldOffset(0x00)] public FileMode FileMode;
-        [FieldOffset(0x30)] public void* FileDescriptor;
-        [FieldOffset(0x50)] public ResourceHandle* ResourceHandle;
-        [FieldOffset(0x70)] public char Utf16FileName;
-    }
-#pragma warning restore S4487
-
-    private enum FileMode : byte
-    {
-        LoadUnpackedResource = 0,
-        LoadFileResource = 1,
-        LoadIndexResource = 0xA,
-        LoadSqPackResource = 0xB,
-    }
 
     private enum CustomLocalFileKind
     {
         Unknown,
         Model,
         Texture,
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct TextureResourceHandleShim
-    {
-        [FieldOffset(0x0)] public TextureResourceHandle Handle;
-        [FieldOffset(0x104)] public byte SomeLodFlag;
-
-        public bool ChangeLod
-            => (SomeLodFlag & 1) != 0;
+        Sound,
     }
 
     private sealed class LodService
     {
-        [Signature(Sigs.LodConfig)]
+        [Signature(ObjectSignatures.LodConfig)]
         private readonly nint _lodConfig = nint.Zero;
 
         public LodService(IGameInteropProvider gameInteropProvider)
@@ -79,7 +54,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 
         public byte GetLod(TextureResourceHandle* handle)
         {
-            if (((TextureResourceHandleShim*)handle)->ChangeLod)
+            if (handle->ChangeLod)
             {
                 var config = *(byte*)_lodConfig + 0xE;
                 if (config == byte.MaxValue)
@@ -92,13 +67,13 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         }
     }
 
-    private delegate byte ReadSqPackDelegate(nint resourceManager, SeFileDescriptor* fileDescriptor, int priority, bool isSync);
-    private delegate byte ReadFileDelegate(nint resourceManager, SeFileDescriptor* fileDescriptor, int priority, bool isSync);
+    private delegate byte ReadSqPackDelegate(nint resourceManager, ClientFileDescriptor* fileDescriptor, int priority, bool isSync);
+    private delegate byte ReadFileDelegate(nint resourceManager, ClientFileDescriptor* fileDescriptor, int priority, bool isSync);
     private delegate nint CheckFileStateDelegate(nint service, ulong crc64);
     private delegate byte LoadMdlFileExternDelegate(ResourceHandle* handle, nint unknown0, bool unknown1, nint state);
     private delegate byte LoadMdlFileLocalDelegate(ResourceHandle* handle, nint unknown0, bool unknown1);
-    private delegate byte TextureOnLoadDelegate(TextureResourceHandle* handle, SeFileDescriptor* descriptor, byte unknown0);
-    private delegate byte LoadTexFileLocalDelegate(TextureResourceHandle* handle, int lodLevel, SeFileDescriptor* descriptor, bool unknown0);
+    private delegate byte TextureOnLoadDelegate(TextureResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0);
+    private delegate byte LoadTexFileLocalDelegate(TextureResourceHandle* handle, int lodLevel, ClientFileDescriptor* descriptor, bool unknown0);
     private delegate void UpdateTextureCategoryDelegate(TextureResourceHandle* handle);
 
     private readonly ILogger<ObjectFileReadService> _logger;
@@ -137,47 +112,43 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.ReadSqPack,
-            ReadSqPackDetour,
-            "object resource read sqpack");
+            ObjectSignatures.ResourceReadSqPack,
+            ReadSqPackDetour);
         _checkFileStateHook = ObjectInteropHookUtility.CreateHook<CheckFileStateDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.CheckFileState,
-            CheckFileStateDetour,
-            "object resource check file state");
+            ObjectSignatures.ResourceCheckFileState,
+            CheckFileStateDetour);
         _loadMdlFileExternHook = ObjectInteropHookUtility.CreateHook<LoadMdlFileExternDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.LoadMdlFileExtern,
-            LoadMdlFileExternDetour,
-            "object resource model extern load");
+            ObjectSignatures.ResourceLoadMdlFileExtern,
+            LoadMdlFileExternDetour);
         _textureOnLoadHook = ObjectInteropHookUtility.CreateHook<TextureOnLoadDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.TexHandleOnLoad,
-            TextureOnLoadDetour,
-            "object resource texture on load");
+            ObjectSignatures.ResourceTextureOnLoad,
+            TextureOnLoadDetour);
 
-        _readFile = ObjectInteropHookUtility.CreateDelegate<ReadFileDelegate>(_logger, sigScanner, Sigs.ReadFile, "object resource read file");
+        _readFile = ObjectInteropHookUtility.CreateDelegate<ReadFileDelegate>(
+            _logger,
+            sigScanner,
+            ObjectSignatures.ResourceReadFile);
         _loadMdlFileLocal = ObjectInteropHookUtility.CreateDelegate<LoadMdlFileLocalDelegate>(
             _logger,
             sigScanner,
-            Sigs.LoadMdlFileLocal,
-            "object resource model local load");
+            ObjectSignatures.ResourceLoadMdlFileLocal);
         _loadTexFileLocal = ObjectInteropHookUtility.CreateDelegate<LoadTexFileLocalDelegate>(
             _logger,
             sigScanner,
-            Sigs.LoadTexFileLocal,
-            "object resource texture local load");
+            ObjectSignatures.ResourceLoadTexFileLocal);
         _updateTextureCategory = ObjectInteropHookUtility.CreateDelegate<UpdateTextureCategoryDelegate>(
             _logger,
             sigScanner,
-            Sigs.TexHandleUpdateCategory,
-            "object resource texture category update");
+            ObjectSignatures.ResourceUpdateTextureCategory);
 
         _readSqPackHook?.Enable();
         _checkFileStateHook?.Enable();
@@ -217,7 +188,8 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 
         var kind = ClassifyCustomLocalFile(normalizedLocalFilePath);
         if ((kind == CustomLocalFileKind.Model && !CanLoadLocalModels())
-         || (kind == CustomLocalFileKind.Texture && !CanLoadLocalTextures()))
+         || (kind == CustomLocalFileKind.Texture && !CanLoadLocalTextures())
+         || kind == CustomLocalFileKind.Sound)
         {
             return false;
         }
@@ -232,7 +204,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         return true;
     }
 
-    private byte ReadSqPackDetour(nint resourceManager, SeFileDescriptor* fileDescriptor, int priority, bool isSync)
+    private byte ReadSqPackDetour(nint resourceManager, ClientFileDescriptor* fileDescriptor, int priority, bool isSync)
     {
         if (fileDescriptor == null
             || fileDescriptor->ResourceHandle == null)
@@ -263,16 +235,15 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         Encoding.UTF8.GetBytes(normalizedPath.AsSpan(), pathBytes[..pathByteCount]);
         pathBytes[pathByteCount] = 0;
 
-        fileDescriptor->FileMode = FileMode.LoadUnpackedResource;
+        fileDescriptor->FileMode = ClientFileMode.LoadUnpackedResource;
         Span<char> descriptorScratch = stackalloc char[CreateFilePathScratchSize];
         descriptorScratch.Clear();
-        var fileNamePointer = &fileDescriptor->Utf16FileName;
         fixed (char* scratchPointer = descriptorScratch)
         fixed (byte* pathPointer = pathBytes)
         {
-            fileDescriptor->FileDescriptor = (byte*)scratchPointer + 1;
+            fileDescriptor->FileInterface = (ClientFileInterface*)((byte*)scratchPointer + 1);
             ObjectResourceCreateFileHook.WritePtr(scratchPointer + CreateFilePathScratchOffset, pathPointer, pathByteCount);
-            ObjectResourceCreateFileHook.WritePtr(fileNamePointer, pathPointer, pathByteCount);
+            ObjectResourceCreateFileHook.WritePtr(GetFilePathPointer(fileDescriptor), pathPointer, pathByteCount);
             return _readFile(resourceManager, fileDescriptor, priority, isSync);
         }
     }
@@ -308,7 +279,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             : (byte)0;
     }
 
-    private byte TextureOnLoadDetour(TextureResourceHandle* handle, SeFileDescriptor* descriptor, byte unknown0)
+    private byte TextureOnLoadDetour(TextureResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0)
     {
         var result = _textureOnLoadHook!.Original(handle, descriptor, unknown0);
         if (!_localTextureLoadPending.Value)
@@ -333,6 +304,9 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         return nint.Zero;
     }
 
+    private static char* GetFilePathPointer(ClientFileDescriptor* fileDescriptor)
+        => (char*)((byte*)fileDescriptor + FileDescriptorFilePathOffset);
+
     private bool CanLoadLocalModels()
         => _loadMdlFileExternHook != null && _loadMdlFileLocal != null;
 
@@ -352,6 +326,11 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         if (ObjectResourcePathUtility.HasExtension(path, ".tex"))
         {
             return CustomLocalFileKind.Texture;
+        }
+
+        if (ObjectResourcePathUtility.HasExtension(path, ".scd"))
+        {
+            return CustomLocalFileKind.Sound;
         }
 
         return CustomLocalFileKind.Unknown;
@@ -388,6 +367,8 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             {
                 Marshal.FreeHGlobal(pointer);
             }
+
+            _fileNameStorage.Dispose();
         }
 
         public static void WritePtr(char* buffer, byte* address, int length)
@@ -444,8 +425,8 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         private bool TryWriteFileName(ReadOnlySpan<byte> actualName, out char* fileName)
         {
             fileName = null;
-            var span = new Span<char>((char*)_fileNameStorage.Value + 4, FileNameStorageSize - 5);
-            if (Encoding.UTF8.GetCharCount(actualName) > span.Length)
+            var span = new Span<char>((char*)_fileNameStorage.Value + 4, FileNameStorageSize - 4);
+            if (Encoding.UTF8.GetCharCount(actualName) >= span.Length)
             {
                 return false;
             }
@@ -466,7 +447,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 
         private static bool CheckPointer(char* buffer, out ReadOnlySpan<byte> fileName)
         {
-            if (buffer[0] != Prefix)
+            if (buffer == null || buffer[0] != Prefix)
             {
                 fileName = ReadOnlySpan<byte>.Empty;
                 return false;
@@ -489,6 +470,12 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             length |= (uint)ptr[20] << 8;
             length |= (uint)ptr[22] << 16;
             length |= (uint)ptr[24] << 24;
+
+            if (address == 0 || length == 0 || length > int.MaxValue)
+            {
+                fileName = ReadOnlySpan<byte>.Empty;
+                return false;
+            }
 
             fileName = new ReadOnlySpan<byte>((void*)address, (int)length);
             return true;

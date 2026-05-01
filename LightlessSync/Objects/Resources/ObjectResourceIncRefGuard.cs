@@ -1,0 +1,168 @@
+using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using Microsoft.Extensions.Logging;
+using System.Threading;
+
+namespace LightlessSync.Objects.Resources;
+
+internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
+{
+    private const int CategoryOffset = 0x08;
+    private const int TypeOffset = 0x0C;
+    private const int HashOffset = 0x10;
+
+    private readonly ILogger _logger;
+    private readonly ThreadLocal<int> _depth = new(static () => 0);
+
+    private int _loggedReloadBypass;
+    private int _loggedReloadWithoutScope;
+    private int _loggedScopeBypass;
+
+    public ObjectResourceIncRefGuard(ILogger logger)
+        => _logger = logger;
+
+    public Scope EnterScope()
+    {
+        _depth.Value++;
+        return new Scope(this);
+    }
+
+    public bool ShouldBypassRedirect(
+        bool isSync,
+        ResourceCategory* categoryId,
+        uint* resourceType,
+        uint* resourceHash,
+        byte* path,
+        ObjectGetResourceParameters* getResourceParameters,
+        bool hasHandleLock)
+    {
+        var inScope = _depth.Value > 0;
+        var hasIncRefReloadArguments = TryGetIncRefReloadArguments(
+            isSync,
+            categoryId,
+            resourceType,
+            resourceHash,
+            path,
+            getResourceParameters,
+            hasHandleLock,
+            out var reload);
+        if (!inScope && !hasIncRefReloadArguments)
+        {
+            return false;
+        }
+
+        if (hasIncRefReloadArguments)
+        {
+            LogIncRefReloadBypass(reload, inScope);
+            LogIncRefReloadWithoutScope(reload, inScope);
+        }
+        else
+        {
+            LogScopeBypass();
+        }
+
+        return true;
+    }
+
+    public void Dispose()
+        => _depth.Dispose();
+
+    private void Leave()
+        => _depth.Value = Math.Max(0, _depth.Value - 1);
+
+    private static bool TryGetIncRefReloadArguments(
+        bool isSync,
+        ResourceCategory* categoryId,
+        uint* resourceType,
+        uint* resourceHash,
+        byte* path,
+        ObjectGetResourceParameters* getResourceParameters,
+        bool hasHandleLock,
+        out IncRefReload reload)
+    {
+        reload = default;
+        if (isSync
+            || !hasHandleLock
+            || getResourceParameters != null
+            || categoryId == null
+            || resourceType == null
+            || resourceHash == null)
+        {
+            return false;
+        }
+
+        var handle = (nint)categoryId - CategoryOffset;
+        if (handle != (nint)resourceType - TypeOffset
+            || handle != (nint)resourceHash - HashOffset)
+        {
+            return false;
+        }
+
+        reload = new IncRefReload(
+            handle,
+            (nint)categoryId,
+            (nint)resourceType,
+            (nint)resourceHash,
+            (nint)path,
+            hasHandleLock,
+            getResourceParameters != null);
+        return true;
+    }
+
+    private void LogIncRefReloadBypass(IncRefReload reload, bool inScope)
+    {
+        if (Interlocked.Exchange(ref _loggedReloadBypass, 1) == 0)
+        {
+            _logger.LogDebug(
+                "object resource IncRef reload; skipping redirect Handle=0x{Handle:X} Category=0x{Category:X} Type=0x{Type:X} Hash=0x{Hash:X} Path=0x{Path:X} HasHandleLock={HasHandleLock} HasParameters={HasParameters} InIncRef={InIncRef}",
+                (ulong)reload.ResourceHandle,
+                (ulong)reload.CategoryPointer,
+                (ulong)reload.TypePointer,
+                (ulong)reload.HashPointer,
+                (ulong)reload.PathPointer,
+                reload.HasHandleLock,
+                reload.HasParameters,
+                inScope);
+        }
+    }
+
+    private void LogIncRefReloadWithoutScope(IncRefReload reload, bool inScope)
+    {
+        if (inScope
+            || Interlocked.Exchange(ref _loggedReloadWithoutScope, 1) != 0)
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "object resource IncRef reload without active scope; using argument layout fallback Handle=0x{Handle:X}",
+            (ulong)reload.ResourceHandle);
+    }
+
+    private void LogScopeBypass()
+    {
+        if (Interlocked.Exchange(ref _loggedScopeBypass, 1) == 0)
+        {
+            _logger.LogDebug("object resource request bypassed during IncRef scope");
+        }
+    }
+
+    private readonly record struct IncRefReload(
+        nint ResourceHandle,
+        nint CategoryPointer,
+        nint TypePointer,
+        nint HashPointer,
+        nint PathPointer,
+        bool HasHandleLock,
+        bool HasParameters);
+
+    public readonly struct Scope : IDisposable
+    {
+        private readonly ObjectResourceIncRefGuard? _owner;
+
+        public Scope(ObjectResourceIncRefGuard owner)
+            => _owner = owner;
+
+        public void Dispose()
+            => _owner?.Leave();
+    }
+}

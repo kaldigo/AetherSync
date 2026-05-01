@@ -1,4 +1,3 @@
-using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
@@ -10,12 +9,9 @@ using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Resource;
 using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData;
 using Penumbra.String;
 using Penumbra.String.Classes;
-using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Text;
 using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
@@ -44,23 +40,6 @@ internal interface IObjectResourceLoader : IDisposable
 
 internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 {
-    // Client::System::Resource::Handle::ModelResourceHandle::Load
-    private const string ModelResourceLoadSig =
-        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 0F B6 F0 48 8B DA 48 8B F9 41 80 F8";
-
-    // Client::System::Resource::Handle::ApricotResourceHandle::Load
-    private const string ApricotResourceLoadSig =
-        "48 89 74 24 ?? 57 48 83 EC ?? 41 0F B6 F0 48 8B F9 40 80 FE";
-
-    // FUN_140440160(bgObject, modelPath)
-    private const string BgObjectLoadAnimationDataSig =
-        "E8 ?? ?? ?? ?? 0F B6 8B ?? ?? ?? ?? 84 C0 74 21";
-
-    private const int SharedGroupLayoutResourceListenerVtableRva = 0x20ABCC8;
-    private const int ResourceEventListenerLoadVtableOffset = 0x18;
-    private const int TimeLineLayoutInstanceVtableRva = 0x20B31C0;
-    private const int LayoutInstanceCreatePrimaryVtableOffset = 0xD8;
-
     private enum RedirectResolutionStatus
     {
         NotFound,
@@ -68,59 +47,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         Rejected,
     }
 
-    [StructLayout(LayoutKind.Explicit)]
-    private struct ObjectGetResourceParameters
-    {
-        [FieldOffset(16)] public uint SegmentOffset;
-        [FieldOffset(20)] public uint SegmentLength;
-
-        public bool IsPartialRead
-            => SegmentLength != 0;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ScheduleResourceLoadData
-    {
-        public byte* Path;
-        public uint Id;
-    }
-
     private readonly record struct ResolvedRedirect(string ResourceCollectionId, string RequestedPath, string RedirectedPath, int RedirectedHash);
-
-    private delegate ResourceHandle* GetResourceSyncDelegate(
-        ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
-        uint* resourceType,
-        int* resourceHash,
-        byte* path,
-        ObjectGetResourceParameters* getResourceParameters,
-        byte* file,
-        uint line);
-
-    private delegate ResourceHandle* GetResourceAsyncDelegate(
-        ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
-        uint* resourceType,
-        int* resourceHash,
-        byte* path,
-        ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
-        byte* file,
-        uint line);
-
-    private delegate byte ModelResourceLoadDelegate(ModelResourceHandle* handle, void* contents, byte flag);
-    private delegate byte MaterialResourceSubfileLoadDelegate(MaterialResourceHandle* handle);
-    private delegate byte ApricotResourceLoadDelegate(ResourceHandle* handle, nint unknown0, byte flag);
-    private delegate byte BgObjectLoadAnimationDataDelegate(SceneBgObject* bgObject, byte* modelPath);
-    private delegate void SharedGroupLayoutResourceLoadDelegate(SharedGroupLayoutInstance* instance, ResourceHandle* handle);
-    private delegate void TimeLineLayoutCreatePrimaryDelegate(TimeLineLayoutInstance* instance, Transform* transform, void* pathOrType);
-    private delegate void LayoutSharedGroupInsertObjectDelegate(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance);
-    private delegate byte ResourceHandleDecRefDelegate(ResourceHandle* handle);
-    private delegate ulong SchedulerTimelineLoadResourcesDelegate(SchedulerTimeline* timeline);
-    private delegate SchedulerResource* GetCachedScheduleResourceDelegate(
-        SchedulerResourceManagement* resourceManagement,
-        ScheduleResourceLoadData* loadData,
-        byte useMap);
 
     private readonly ILogger<ObjectResourceLoader> _logger;
     private readonly IDataManager _gameData;
@@ -128,20 +55,8 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private readonly IObjectFileReadService _fileReadService;
     private readonly IObjectResourceTracker _resourceTracker;
     private readonly ThreadLocal<string> _activeCollectionId = new(static () => string.Empty);
-
-    private readonly Hook<GetResourceSyncDelegate>? _getResourceSyncHook;
-    private readonly Hook<GetResourceAsyncDelegate>? _getResourceAsyncHook;
-    private readonly Hook<ModelResourceLoadDelegate>? _modelResourceLoadHook;
-    private readonly Hook<MaterialResourceSubfileLoadDelegate>? _materialResourceLoadTexFilesHook;
-    private readonly Hook<MaterialResourceSubfileLoadDelegate>? _materialResourceLoadShpkFilesHook;
-    private readonly Hook<ApricotResourceLoadDelegate>? _apricotResourceLoadHook;
-    private readonly Hook<BgObjectLoadAnimationDataDelegate>? _bgObjectLoadAnimationDataHook;
-    private readonly Hook<SharedGroupLayoutResourceLoadDelegate>? _sharedGroupLayoutResourceLoadHook;
-    private readonly Hook<TimeLineLayoutCreatePrimaryDelegate>? _timeLineLayoutCreatePrimaryHook;
-    private readonly Hook<LayoutSharedGroupInsertObjectDelegate>? _layoutSharedGroupInsertObjectHook;
-    private readonly Hook<ResourceHandleDecRefDelegate>? _resourceHandleDecRefHook;
-    private readonly Hook<SchedulerTimelineLoadResourcesDelegate>? _schedulerTimelineLoadResourcesHook;
-    private readonly Hook<GetCachedScheduleResourceDelegate>? _getCachedScheduleResourceHook;
+    private readonly ObjectResourceIncRefGuard _incRefGuard;
+    private readonly ObjectResourceHooks _hooks;
 
     public ObjectResourceLoader(
         ILogger<ObjectResourceLoader> logger,
@@ -157,105 +72,26 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _collectionStore = collectionStore;
         _fileReadService = fileReadService;
         _resourceTracker = resourceTracker;
+        _incRefGuard = new ObjectResourceIncRefGuard(_logger);
 
-        _getResourceSyncHook = ObjectInteropHookUtility.CreateHook<GetResourceSyncDelegate>(
+        _hooks = new ObjectResourceHooks(
             _logger,
             gameInteropProvider,
             sigScanner,
-            Sigs.GetResourceSync,
             GetResourceSyncDetour,
-            "object resource sync");
-        _getResourceAsyncHook = ObjectInteropHookUtility.CreateHook<GetResourceAsyncDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            Sigs.GetResourceAsync,
             GetResourceAsyncDetour,
-            "object resource async");
-        _modelResourceLoadHook = ObjectInteropHookUtility.CreateHook<ModelResourceLoadDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            ModelResourceLoadSig,
             ModelResourceLoadDetour,
-            "object model resource load");
-        _materialResourceLoadTexFilesHook = ObjectInteropHookUtility.CreateHookFromAddress<MaterialResourceSubfileLoadDelegate>(
-            _logger,
-            gameInteropProvider,
-            (nint)MaterialResourceHandle.MemberFunctionPointers.LoadTexFiles,
             MaterialResourceLoadTexFilesDetour,
-            "object material texture load");
-        _materialResourceLoadShpkFilesHook = ObjectInteropHookUtility.CreateHookFromAddress<MaterialResourceSubfileLoadDelegate>(
-            _logger,
-            gameInteropProvider,
-            (nint)MaterialResourceHandle.MemberFunctionPointers.LoadShpkFiles,
             MaterialResourceLoadShpkFilesDetour,
-            "object material shader load");
-        _apricotResourceLoadHook = ObjectInteropHookUtility.CreateHook<ApricotResourceLoadDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            ApricotResourceLoadSig,
             ApricotResourceLoadDetour,
-            "object apricot resource load");
-        _bgObjectLoadAnimationDataHook = ObjectInteropHookUtility.CreateHook<BgObjectLoadAnimationDataDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            BgObjectLoadAnimationDataSig,
             BgObjectLoadAnimationDataDetour,
-            "object bg object load animation data");
-        _sharedGroupLayoutResourceLoadHook = CreateVirtualFunctionHook<SharedGroupLayoutResourceLoadDelegate>(
-            gameInteropProvider,
-            SharedGroupLayoutResourceListenerVtableRva,
-            ResourceEventListenerLoadVtableOffset,
             SharedGroupLayoutResourceLoadDetour,
-            "object shared group resource load");
-        _timeLineLayoutCreatePrimaryHook = CreateVirtualFunctionHook<TimeLineLayoutCreatePrimaryDelegate>(
-            gameInteropProvider,
-            TimeLineLayoutInstanceVtableRva,
-            LayoutInstanceCreatePrimaryVtableOffset,
-            TimeLineLayoutCreatePrimaryDetour,
-            "object timeline layout create primary");
-        _layoutSharedGroupInsertObjectHook = ObjectInteropHookUtility.CreateHookFromAddress<LayoutSharedGroupInsertObjectDelegate>(
-            _logger,
-            gameInteropProvider,
-            (nint)LayoutSharedGroupObject.MemberFunctionPointers.InsertObject,
             LayoutSharedGroupInsertObjectDetour,
-            "object layout shared group insert object");
-        _resourceHandleDecRefHook = ObjectInteropHookUtility.CreateHookFromAddress<ResourceHandleDecRefDelegate>(
-            _logger,
-            gameInteropProvider,
-            (nint)ResourceHandle.MemberFunctionPointers.DecRef,
+            ResourceHandleIncRefDetour,
             ResourceHandleDecRefDetour,
-            "object resource handle release");
-        _schedulerTimelineLoadResourcesHook = ObjectInteropHookUtility.CreateHookFromAddress<SchedulerTimelineLoadResourcesDelegate>(
-            _logger,
-            gameInteropProvider,
-            (nint)SchedulerTimeline.MemberFunctionPointers.LoadTimelineResources,
             SchedulerTimelineLoadResourcesDetour,
-            "object scheduler timeline load resources");
-        _getCachedScheduleResourceHook = ObjectInteropHookUtility.CreateHook<GetCachedScheduleResourceDelegate>(
-            _logger,
-            gameInteropProvider,
-            sigScanner,
-            Sigs.GetCachedScheduleResource,
-            GetCachedScheduleResourceDetour,
-            "object scheduler cached resource");
-
-        _getResourceSyncHook?.Enable();
-        _getResourceAsyncHook?.Enable();
-        _modelResourceLoadHook?.Enable();
-        _materialResourceLoadTexFilesHook?.Enable();
-        _materialResourceLoadShpkFilesHook?.Enable();
-        _apricotResourceLoadHook?.Enable();
-        _bgObjectLoadAnimationDataHook?.Enable();
-        _sharedGroupLayoutResourceLoadHook?.Enable();
-        _timeLineLayoutCreatePrimaryHook?.Enable();
-        _layoutSharedGroupInsertObjectHook?.Enable();
-        _resourceHandleDecRefHook?.Enable();
-        _schedulerTimelineLoadResourcesHook?.Enable();
-        _getCachedScheduleResourceHook?.Enable();
+            GetCachedScheduleResourceDetour);
+        _hooks.Enable();
     }
 
     public IDisposable EnterRootLoadScope(string resourceCollectionId)
@@ -267,102 +103,76 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     }
 
     public bool CanResolveCollectionResources(ObjectRootPathKind kind)
-    {
-        if (!HasCoreCollectionHooks())
-        {
-            return false;
-        }
-
-        return kind switch
-        {
-            ObjectRootPathKind.BgModel => HasModelCollectionHooks()
-                && _bgObjectLoadAnimationDataHook != null,
-            ObjectRootPathKind.FurnitureSharedGroup => HasModelCollectionHooks()
-                && _apricotResourceLoadHook != null
-                && _sharedGroupLayoutResourceLoadHook != null
-                && _timeLineLayoutCreatePrimaryHook != null
-                && _layoutSharedGroupInsertObjectHook != null
-                && _schedulerTimelineLoadResourcesHook != null
-                && _getCachedScheduleResourceHook != null,
-            ObjectRootPathKind.Vfx => _apricotResourceLoadHook != null,
-            _ => false,
-        };
-    }
+        => _hooks.CanResolveCollectionResources(kind);
 
     public void Dispose()
     {
-        _getResourceSyncHook?.Dispose();
-        _getResourceAsyncHook?.Dispose();
-        _modelResourceLoadHook?.Dispose();
-        _materialResourceLoadTexFilesHook?.Dispose();
-        _materialResourceLoadShpkFilesHook?.Dispose();
-        _apricotResourceLoadHook?.Dispose();
-        _bgObjectLoadAnimationDataHook?.Dispose();
-        _sharedGroupLayoutResourceLoadHook?.Dispose();
-        _timeLineLayoutCreatePrimaryHook?.Dispose();
-        _layoutSharedGroupInsertObjectHook?.Dispose();
-        _resourceHandleDecRefHook?.Dispose();
-        _schedulerTimelineLoadResourcesHook?.Dispose();
-        _getCachedScheduleResourceHook?.Dispose();
+        _hooks.Dispose();
+        _incRefGuard.Dispose();
         _activeCollectionId.Dispose();
     }
 
     private byte ModelResourceLoadDetour(ModelResourceHandle* handle, void* contents, byte flag)
     {
         using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        return _modelResourceLoadHook!.Original(handle, contents, flag);
+        return _hooks.ModelResourceLoadHook!.Original(handle, contents, flag);
     }
 
     private byte ApricotResourceLoadDetour(ResourceHandle* handle, nint unknown0, byte flag)
     {
         using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        return _apricotResourceLoadHook!.Original(handle, unknown0, flag);
+        return _hooks.ApricotResourceLoadHook!.Original(handle, unknown0, flag);
     }
 
-    private byte BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, byte* modelPath)
+    private bool BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, byte* modelPath)
     {
         using var scope = EnterBgObjectModelScopeToken(bgObject);
-        return _bgObjectLoadAnimationDataHook!.Original(bgObject, modelPath);
+        return _hooks.BgObjectLoadAnimationDataHook!.Original(bgObject, modelPath);
     }
 
     private byte MaterialResourceLoadTexFilesDetour(MaterialResourceHandle* handle)
     {
         using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        return _materialResourceLoadTexFilesHook!.Original(handle);
+        return _hooks.MaterialResourceLoadTexFilesHook!.Original(handle);
     }
 
     private byte MaterialResourceLoadShpkFilesDetour(MaterialResourceHandle* handle)
     {
         using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        return _materialResourceLoadShpkFilesHook!.Original(handle);
+        return _hooks.MaterialResourceLoadShpkFilesHook!.Original(handle);
     }
 
     private void SharedGroupLayoutResourceLoadDetour(SharedGroupLayoutInstance* instance, ResourceHandle* handle)
     {
         using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        _sharedGroupLayoutResourceLoadHook!.Original(instance, handle);
-    }
-
-    private void TimeLineLayoutCreatePrimaryDetour(TimeLineLayoutInstance* instance, Transform* transform, void* pathOrType)
-    {
-        using var scope = EnterSharedGroupInstanceScopeToken(instance != null ? instance->Parent : null);
-        _timeLineLayoutCreatePrimaryHook!.Original(instance, transform, pathOrType);
+        _hooks.SharedGroupLayoutResourceLoadHook!.Original(instance, handle);
     }
 
     private void LayoutSharedGroupInsertObjectDetour(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance)
     {
         using var scope = EnterSharedGroupInstanceScopeToken(instance != null ? instance->Instance : null);
-        _layoutSharedGroupInsertObjectHook!.Original(instance, layoutInstance);
+        _hooks.LayoutSharedGroupInsertObjectHook!.Original(instance, layoutInstance);
     }
 
-    private byte ResourceHandleDecRefDetour(ResourceHandle* handle)
+    private ResourceHandle* ResourceHandleIncRefDetour(ResourceHandle* handle)
+    {
+        if (handle == null || handle->RefCount != 0)
+        {
+            return _hooks.ResourceHandleIncRefHook!.Original(handle);
+        }
+
+        using var scope = _incRefGuard.EnterScope();
+        return _hooks.ResourceHandleIncRefHook!.Original(handle);
+    }
+
+    private bool ResourceHandleDecRefDetour(ResourceHandle* handle)
     {
         if (handle != null && handle->RefCount <= 1)
         {
             _resourceTracker.RemoveTrackedHandle((nint)handle);
         }
 
-        return _resourceHandleDecRefHook!.Original(handle);
+        return _hooks.ResourceHandleDecRefHook!.Original(handle);
     }
 
     private ulong SchedulerTimelineLoadResourcesDetour(SchedulerTimeline* timeline)
@@ -377,7 +187,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         try
         {
-            ulong result = _schedulerTimelineLoadResourcesHook!.Original(timeline);
+            ulong result = _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
             RegisterSchedulerTimelineResource(timeline, activeCollectionId);
             return result;
         }
@@ -397,14 +207,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return null;
         }
 
-        return _getCachedScheduleResourceHook!.Original(resourceManagement, loadData, useMap);
+        return _hooks.GetCachedScheduleResourceHook!.Original(resourceManagement, loadData, useMap);
     }
 
     private ResourceHandle* GetResourceSyncDetour(
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
         byte* file,
@@ -417,7 +227,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             resourceHash,
             path,
             getResourceParameters,
-            0,
+            false,
             file,
             line);
 
@@ -425,10 +235,10 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
         => GetResourceDetour(
@@ -448,13 +258,35 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
     {
+        if (_incRefGuard.ShouldBypassRedirect(
+            isSync,
+            categoryId,
+            resourceType,
+            resourceHash,
+            path,
+            getResourceParameters,
+            hasHandleLock))
+        {
+            return CallOriginal(
+                isSync,
+                resourceManager,
+                categoryId,
+                resourceType,
+                resourceHash,
+                path,
+                getResourceParameters,
+                hasHandleLock,
+                file,
+                line);
+        }
+
         var redirectStatus = ResolveRedirect(path, getResourceParameters, out var redirect);
         if (redirectStatus == RedirectResolutionStatus.NotFound)
         {
@@ -485,7 +317,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         fixed (byte* redirectedPathPointer = redirectedPathBytes)
         {
-            var redirectedHash = redirect.RedirectedHash;
+            var redirectedHash = unchecked((uint)redirect.RedirectedHash);
             var resourceHandle = CallOriginal(
                 isSync,
                 resourceManager,
@@ -614,16 +446,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private void RestoreCollectionScope(string previousCollectionId)
         => _activeCollectionId.Value = previousCollectionId;
 
-    private bool HasCoreCollectionHooks()
-        => _getResourceSyncHook != null
-        && _getResourceAsyncHook != null
-        && _resourceHandleDecRefHook != null;
-
-    private bool HasModelCollectionHooks()
-        => _modelResourceLoadHook != null
-        && _materialResourceLoadTexFilesHook != null
-        && _materialResourceLoadShpkFilesHook != null;
-
     private static int ComputeResourceHash(string path, ObjectGetResourceParameters* getResourceParameters)
     {
         if (!CiByteString.FromString(path, out var gamePath, MetaDataComputation.Crc32))
@@ -723,14 +545,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceManager* resourceManager,
         ResourceCategory* categoryId,
         uint* resourceType,
-        int* resourceHash,
+        uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        byte hasHandleLock,
+        bool hasHandleLock,
         byte* file,
         uint line)
         => isSync
-            ? _getResourceSyncHook!.Original(
+            ? _hooks.GetResourceSyncHook!.Original(
                 resourceManager,
                 categoryId,
                 resourceType,
@@ -739,7 +561,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 getResourceParameters,
                 file,
                 line)
-            : _getResourceAsyncHook!.Original(
+            : _hooks.GetResourceAsyncHook!.Original(
                 resourceManager,
                 categoryId,
                 resourceType,
@@ -749,49 +571,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 hasHandleLock,
                 file,
                 line);
-
-    private Hook<TDelegate>? CreateVirtualFunctionHook<TDelegate>(
-        IGameInteropProvider gameInteropProvider,
-        int vtableRva,
-        int vfunctionOffset,
-        TDelegate detour,
-        string label)
-        where TDelegate : Delegate
-    {
-        var functionAddress = ResolveVirtualFunctionAddress(vtableRva, vfunctionOffset, label);
-        if (functionAddress == nint.Zero)
-        {
-            return null;
-        }
-
-        return ObjectInteropHookUtility.CreateHookFromAddress(_logger, gameInteropProvider, functionAddress, detour, label);
-    }
-
-    private nint ResolveVirtualFunctionAddress(int vtableRva, int vfunctionOffset, string label)
-    {
-        try
-        {
-            var moduleBaseAddress = Process.GetCurrentProcess().MainModule?.BaseAddress ?? nint.Zero;
-            if (moduleBaseAddress == nint.Zero)
-            {
-                return nint.Zero;
-            }
-
-            var vtableAddress = moduleBaseAddress + vtableRva;
-            var functionAddress = Marshal.ReadIntPtr(vtableAddress + vfunctionOffset);
-            if (functionAddress == nint.Zero)
-            {
-                _logger.LogWarning("resolved zero address for {Label}", label);
-            }
-
-            return functionAddress;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "failed to resolve virtual function for {Label}", label);
-            return nint.Zero;
-        }
-    }
 
     private readonly struct LoadScopeToken : IDisposable
     {

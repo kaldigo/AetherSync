@@ -330,7 +330,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryGetOwnedActor(ownerEntityId, LightlessObjectKind.Player, out descriptor))
             return false;
 
-        return descriptor.ObjectKind == DalamudObjectKind.Player
+        return descriptor.ObjectKind == DalamudObjectKind.Pc
             && descriptor.Address != nint.Zero;
     }
 
@@ -653,7 +653,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             changed |= MarkRendered(descriptor);
         }
 
-        if (descriptor.ObjectKind != DalamudObjectKind.Player)
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc)
         {
             changed |= _renderedPlayers.TryRemove(descriptor.Address, out _);
         }
@@ -669,7 +669,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private bool MarkRendered(ActorDescriptor descriptor)
     {
         var changed = false;
-        if (descriptor.ObjectKind == DalamudObjectKind.Player)
+        if (descriptor.ObjectKind == DalamudObjectKind.Pc)
         {
             changed |= _renderedPlayers.TryAdd(descriptor.Address, 1);
             changed |= _renderedCompanions.TryRemove(descriptor.Address, out _);
@@ -1081,7 +1081,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private bool TryBuildCanonicalReplacementKey(ActorDescriptor descriptor, out string replacementKey)
     {
         replacementKey = string.Empty;
-        if (descriptor.ObjectKind != DalamudObjectKind.Player)
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc)
             return false;
 
         var hash = descriptor.HashedContentId;
@@ -1210,7 +1210,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         foreach (var descriptor in descriptors)
         {
-            if (descriptor.ObjectKind == DalamudObjectKind.Player)
+            if (descriptor.ObjectKind == DalamudObjectKind.Pc)
             {
                 playerCount++;
             }
@@ -1225,7 +1225,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 gposeCount++;
             }
 
-            if (descriptor.ObjectKind == DalamudObjectKind.Player && _renderedPlayers.ContainsKey(descriptor.Address))
+            if (descriptor.ObjectKind == DalamudObjectKind.Pc && _renderedPlayers.ContainsKey(descriptor.Address))
             {
                 renderedPlayerCount++;
             }
@@ -1263,7 +1263,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         foreach (var descriptor in descriptors)
         {
-            if (descriptor.ObjectKind == DalamudObjectKind.Player)
+            if (descriptor.ObjectKind == DalamudObjectKind.Pc)
             {
                 if (descriptor.IsLocalPlayer)
                 {
@@ -1629,13 +1629,13 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     }
 
     private static bool IsTrackableDescriptor(ActorDescriptor descriptor)
-        => descriptor.ObjectKind == DalamudObjectKind.Player || descriptor.OwnedKind is not null;
+        => descriptor.ObjectKind == DalamudObjectKind.Pc || descriptor.OwnedKind is not null;
 
     private static bool IsSupportedObjectKind(DalamudObjectKind objectKind)
-        => objectKind is DalamudObjectKind.Player
+        => objectKind is DalamudObjectKind.Pc
             or DalamudObjectKind.BattleNpc
             or DalamudObjectKind.Companion
-            or DalamudObjectKind.MountType;
+            or DalamudObjectKind.Mount;
 
     private bool IsValidTrackingIndex(ushort objectIndex)
     {
@@ -1712,9 +1712,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryBuildTrackableDescriptor(candidateObject, objectKind, out var candidate))
             return false;
 
-        if (trackedDescriptor.ObjectKind == DalamudObjectKind.Player)
+        if (trackedDescriptor.ObjectKind == DalamudObjectKind.Pc)
         {
-            if (candidate.ObjectKind != DalamudObjectKind.Player)
+            if (candidate.ObjectKind != DalamudObjectKind.Pc)
                 return false;
 
             if (!TryBuildCanonicalReplacementKey(trackedDescriptor, out var trackedKey))
@@ -1777,7 +1777,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 continue;
 
             var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
-            if (objectKind != DalamudObjectKind.Player)
+            if (objectKind != DalamudObjectKind.Pc)
                 continue;
 
             if (!IsValidTrackingIndex(gameObject->ObjectIndex))
@@ -1815,7 +1815,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         for (var i = 0; i < players.Count; i++)
         {
             var descriptor = players[i];
-            if (descriptor.ObjectKind != DalamudObjectKind.Player)
+            if (descriptor.ObjectKind != DalamudObjectKind.Pc)
                 continue;
 
             if (descriptor.IsInGpose && !_clientState.IsGPosing)
@@ -1869,7 +1869,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var hashedCid = string.Empty;
 
         var (ownedKind, ownerEntityId) = DetermineOwnedKind(gameObject, address, objectKind, localPlayerAddress, isLocal, localEntityId);
-        if (objectKind == DalamudObjectKind.Player && TryGetHashedCidFromPointerInternal(address, out var resolved))
+        if (objectKind == DalamudObjectKind.Pc && TryGetHashedCidFromPointerInternal(address, out var resolved))
         {
             hashedCid = resolved;
         }
@@ -1888,7 +1888,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (gameObject == null)
             return (null, 0);
 
-        if (objectKind == DalamudObjectKind.Player)
+        if (objectKind == DalamudObjectKind.Pc)
         {
             var entityId = ((Character*)gameObject)->EntityId;
             return (isLocalPlayer ? LightlessObjectKind.Player : null, entityId);
@@ -1905,7 +1905,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (resolvedOwner == 0)
             return (null, ownerId);
 
-        if (objectKind is DalamudObjectKind.MountType or DalamudObjectKind.Companion)
+        if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion)
             return (LightlessObjectKind.MinionOrMount, resolvedOwner);
 
         if (objectKind == DalamudObjectKind.BattleNpc)
@@ -1934,7 +1934,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (obj == null)
             return nint.Zero;
 
-        return (DalamudObjectKind)obj->ObjectKind == DalamudObjectKind.Player ? (nint)obj : nint.Zero;
+        return (DalamudObjectKind)obj->ObjectKind == DalamudObjectKind.Pc ? (nint)obj : nint.Zero;
     }
 
     private static unsafe nint GetObjectAddressByIndex(ushort objectIndex)
@@ -1972,9 +1972,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private static bool ShouldPublishUntrack(ActorDescriptor existing, ActorDescriptor updated)
     {
-        if (existing.ObjectKind == DalamudObjectKind.Player)
+        if (existing.ObjectKind == DalamudObjectKind.Pc)
         {
-            if (updated.ObjectKind != DalamudObjectKind.Player)
+            if (updated.ObjectKind != DalamudObjectKind.Pc)
                 return true;
 
             if (!string.IsNullOrEmpty(existing.HashedContentId)

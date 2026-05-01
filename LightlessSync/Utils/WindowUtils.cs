@@ -10,7 +10,7 @@ namespace LightlessSync.Utils;
 public sealed class WindowBuilder
 {
     private readonly Window _window;
-    private readonly List<Window.TitleBarButton> _titleButtons = new();
+    private readonly List<TitleBarButton> _titleButtons = new();
 
     private WindowBuilder(Window window)
     {
@@ -35,7 +35,7 @@ public sealed class WindowBuilder
 
     public WindowBuilder SetSizeConstraints(Vector2 min, Vector2 max)
     {
-        _window.SizeConstraints = new Window.WindowSizeConstraints
+        _window.SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = min,
             MaximumSize = max,
@@ -51,7 +51,7 @@ public sealed class WindowBuilder
 
     public WindowBuilder AddTitleBarButton(FontAwesomeIcon icon, string tooltip, Action onClick, Vector2? iconOffset = null)
     {
-        _titleButtons.Add(new Window.TitleBarButton
+        _titleButtons.Add(new TitleBarButton
         {
             Icon = icon,
             IconOffset = iconOffset ?? new Vector2(2, 1),

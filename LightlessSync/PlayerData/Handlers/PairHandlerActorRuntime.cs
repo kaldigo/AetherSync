@@ -15,7 +15,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (msg.ObjectKind != DalamudObjectKind.Player)
+        if (msg.ObjectKind != DalamudObjectKind.Pc)
             return;
 
         if (string.IsNullOrEmpty(Ident))
@@ -58,7 +58,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (msg.ObjectKind != DalamudObjectKind.Player)
+        if (msg.ObjectKind != DalamudObjectKind.Pc)
             return;
 
         if (_currentTrackedAddress != msg.Address && _lastKnownAddress != msg.Address)
@@ -81,7 +81,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (msg.ObjectKind != DalamudObjectKind.Player)
+        if (msg.ObjectKind != DalamudObjectKind.Pc)
             return;
 
         if (_currentTrackedAddress != msg.OldAddress && _lastKnownAddress != msg.OldAddress)
@@ -274,7 +274,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (descriptor.ObjectKind != DalamudObjectKind.Player || descriptor.Address == nint.Zero)
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc || descriptor.Address == nint.Zero)
             return false;
 
         if (_actorObjectService.DrawHooksActive
@@ -434,7 +434,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (descriptor.ObjectKind != DalamudObjectKind.Player
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc
             || descriptor.Address == nint.Zero)
         {
             return false;
@@ -480,7 +480,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (resolvedDescriptor.ObjectKind != DalamudObjectKind.Player || resolvedDescriptor.Address == nint.Zero)
+        if (resolvedDescriptor.ObjectKind != DalamudObjectKind.Pc || resolvedDescriptor.Address == nint.Zero)
         {
             return;
         }
@@ -576,7 +576,7 @@ internal sealed partial class PairHandler
         bool requireLiveLookup)
     {
         hashedCid = string.Empty;
-        if (descriptor.ObjectKind != DalamudObjectKind.Player || descriptor.Address == nint.Zero)
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc || descriptor.Address == nint.Zero)
         {
             return false;
         }
