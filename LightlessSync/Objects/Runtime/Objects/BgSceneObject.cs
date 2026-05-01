@@ -6,6 +6,7 @@ using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
 using System.Text;
+using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
 using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
 
@@ -21,7 +22,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
     private readonly IObjectPathResolver _pathResolver;
     private readonly IObjectResourceLoader _resourceLoader;
     private readonly IObjectResourceTracker _resourceTracker;
-    private readonly delegate* unmanaged<SceneBgObject*, uint*, byte*, byte> _setModel;
+    private readonly delegate* unmanaged<SceneBgObject*, ResourceCategory*, byte*, bool> _setModel;
     private string _modelPath = string.Empty;
     private ObjectResourceHandleRegistration _rootHandleRegistration;
 
@@ -55,7 +56,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         _pathResolver = pathResolver;
         _resourceLoader = resourceLoader;
         _resourceTracker = resourceTracker;
-        _setModel = (delegate* unmanaged<SceneBgObject*, uint*, byte*, byte>)bgObjectBinding.SetModelAddress;
+        _setModel = (delegate* unmanaged<SceneBgObject*, ResourceCategory*, byte*, bool>)bgObjectBinding.SetModelAddress;
         _modelPath = modelPath;
         UpdateRegisteredRootHandle(snapshot);
     }
@@ -221,12 +222,14 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
 
         var bgObjectModel = (BgObjectModel)snapshot.Model;
         ObjectResolvedRootPath resolvedResource = _pathResolver.ResolveRootPath(snapshot, ObjectRootPathKind.BgModel, bgObjectModel.ModelPath);
-        if (!ObjectResourceCategoryUtility.TryResolveBgModelResourceCategory(resolvedResource.CreatePath, out uint resourceCategory)
+        if (!ObjectResourceCategoryUtility.TryResolveBgModelResourceCategory(resolvedResource.CreatePath, out uint resourceCategoryValue)
          || !RootResourceExists(resolvedResource))
         {
             LogRejectedModel(resolvedResource);
             return SceneObjectUpdateResult.Rejected;
         }
+
+        var resourceCategory = (ResourceCategory)resourceCategoryValue;
 
         int pathByteCount = Encoding.UTF8.GetByteCount(resolvedResource.CreatePath);
         Span<byte> pathBytes = stackalloc byte[pathByteCount + 1];

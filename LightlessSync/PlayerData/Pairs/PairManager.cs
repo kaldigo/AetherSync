@@ -661,6 +661,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         foreach (var pair in commitResult.PairsToFlush)
         {
+            pair.SetRuntimePaused(pair.IsEffectivelyPaused);
             FlushPendingInboundUpdates(pair);
         }
 
@@ -736,6 +737,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Pair pair;
         bool shouldApplyLastReceivedData;
         bool shouldFlushPending;
+        bool effectivePaused;
         var previousStatus = IndividualPairStatus.None;
         List<string>? previousGroups = null;
         lock (_registryStateLock)
@@ -757,12 +759,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
             pair.UserPair.OwnPermissions = dto.OwnPermissions;
             pair.UserPair.OtherPermissions = dto.OtherPermissions;
-            shouldApplyLastReceivedData = true;
+            effectivePaused = pair.IsEffectivelyPaused;
+            shouldApplyLastReceivedData = !effectivePaused;
             if (!shouldFlushPending && previousGroups is not null)
             {
                 RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
             }
         }
+
+        pair.SetRuntimePaused(effectivePaused);
 
         if (shouldFlushPending)
         {
@@ -1158,7 +1163,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OtherPermissions.IsDisableSounds(),
             pair.UserPair.OtherPermissions.IsDisableVFX());
 
-        if (!pair.IsPaused)
+        var effectivePaused = pair.IsEffectivelyPaused;
+        pair.SetRuntimePaused(effectivePaused);
+        if (!effectivePaused)
         {
             pair.ApplyLastReceivedData();
         }
@@ -1197,7 +1204,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OwnPermissions.IsDisableSounds(),
             pair.UserPair.OwnPermissions.IsDisableVFX());
 
-        if (!pair.IsPaused)
+        var effectivePaused = pair.IsEffectivelyPaused;
+        pair.SetRuntimePaused(effectivePaused);
+        if (!effectivePaused)
         {
             pair.ApplyLastReceivedData();
         }
@@ -2207,7 +2216,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryActivatePairRuntimeByHash(msg.HashedContentId, msg.Address);
             TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressTracked(msg));
@@ -2224,7 +2233,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryRouteRoutedPairHandler(msg.HashedContentId, msg.Address, handler => handler.RouteActorAddressUntracked(msg));
 
@@ -2242,7 +2251,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player)
+        if (msg.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             TryActivatePairRuntimeByHash(msg.HashedContentId, msg.NewAddress);
             if (!TryRouteRoutedPairHandler(msg.HashedContentId, msg.OldAddress, handler => handler.RouteActorAddressReplaced(msg)))

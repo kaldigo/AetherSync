@@ -20,7 +20,7 @@ internal sealed partial class PairHandler
 
         if (_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor))
         {
-            if (descriptor.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Player
+            if (descriptor.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
                 && (descriptor.Address == PlayerCharacter
                     || (!string.IsNullOrEmpty(descriptor.HashedContentId) && IsIdentHash(descriptor.HashedContentId))))
             {

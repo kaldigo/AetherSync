@@ -1,0 +1,203 @@
+using Dalamud.Hooking;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Base;
+using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Instance;
+using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Resource;
+using LightlessSync.Objects.Utils;
+using Microsoft.Extensions.Logging;
+using System.Runtime.InteropServices;
+using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
+
+namespace LightlessSync.Objects.Resources;
+
+[StructLayout(LayoutKind.Explicit)]
+internal struct ObjectGetResourceParameters
+{
+    [FieldOffset(16)] public uint SegmentOffset;
+    [FieldOffset(20)] public uint SegmentLength;
+
+    public bool IsPartialRead
+        => SegmentLength != 0;
+}
+
+internal sealed unsafe class ObjectResourceHooks : IDisposable
+{
+    public delegate ResourceHandle* GetResourceSyncDelegate(
+        ResourceManager* resourceManager,
+        ResourceCategory* categoryId,
+        uint* resourceType,
+        uint* resourceHash,
+        byte* path,
+        ObjectGetResourceParameters* getResourceParameters,
+        byte* file,
+        uint line);
+
+    public delegate ResourceHandle* GetResourceAsyncDelegate(
+        ResourceManager* resourceManager,
+        ResourceCategory* categoryId,
+        uint* resourceType,
+        uint* resourceHash,
+        byte* path,
+        ObjectGetResourceParameters* getResourceParameters,
+        bool hasHandleLock,
+        byte* file,
+        uint line);
+
+    public delegate byte ModelResourceLoadDelegate(ModelResourceHandle* handle, void* contents, byte flag);
+    public delegate byte MaterialResourceSubfileLoadDelegate(MaterialResourceHandle* handle);
+    public delegate byte ApricotResourceLoadDelegate(ResourceHandle* handle, nint unknown0, byte flag);
+    public delegate bool BgObjectLoadAnimationDataDelegate(SceneBgObject* bgObject, byte* modelPath);
+    public delegate void SharedGroupLayoutResourceLoadDelegate(SharedGroupLayoutInstance* instance, ResourceHandle* handle);
+    public delegate void LayoutSharedGroupInsertObjectDelegate(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance);
+    public delegate ResourceHandle* ResourceHandleIncRefDelegate(ResourceHandle* handle);
+    public delegate bool ResourceHandleDecRefDelegate(ResourceHandle* handle);
+    public delegate ulong SchedulerTimelineLoadResourcesDelegate(SchedulerTimeline* timeline);
+    public delegate SchedulerResource* GetCachedScheduleResourceDelegate(
+        SchedulerResourceManagement* resourceManagement,
+        ScheduleResourceLoadData* loadData,
+        byte useMap);
+
+    private readonly ObjectHookInvocationLogger _hookInvocationLogger;
+    private readonly Action[] _enableHooks;
+    private readonly IDisposable[] _hookDisposables;
+
+    public readonly Hook<GetResourceSyncDelegate>? GetResourceSyncHook;
+    public readonly Hook<GetResourceAsyncDelegate>? GetResourceAsyncHook;
+    public readonly Hook<ModelResourceLoadDelegate>? ModelResourceLoadHook;
+    public readonly Hook<MaterialResourceSubfileLoadDelegate>? MaterialResourceLoadTexFilesHook;
+    public readonly Hook<MaterialResourceSubfileLoadDelegate>? MaterialResourceLoadShpkFilesHook;
+    public readonly Hook<ApricotResourceLoadDelegate>? ApricotResourceLoadHook;
+    public readonly Hook<BgObjectLoadAnimationDataDelegate>? BgObjectLoadAnimationDataHook;
+    public readonly Hook<SharedGroupLayoutResourceLoadDelegate>? SharedGroupLayoutResourceLoadHook;
+    public readonly Hook<LayoutSharedGroupInsertObjectDelegate>? LayoutSharedGroupInsertObjectHook;
+    public readonly Hook<ResourceHandleIncRefDelegate>? ResourceHandleIncRefHook;
+    public readonly Hook<ResourceHandleDecRefDelegate>? ResourceHandleDecRefHook;
+    public readonly Hook<SchedulerTimelineLoadResourcesDelegate>? SchedulerTimelineLoadResourcesHook;
+    public readonly Hook<GetCachedScheduleResourceDelegate>? GetCachedScheduleResourceHook;
+
+    public ObjectResourceHooks(
+        ILogger logger,
+        IGameInteropProvider gameInteropProvider,
+        ISigScanner sigScanner,
+        GetResourceSyncDelegate getResourceSyncDetour,
+        GetResourceAsyncDelegate getResourceAsyncDetour,
+        ModelResourceLoadDelegate modelResourceLoadDetour,
+        MaterialResourceSubfileLoadDelegate materialResourceLoadTexFilesDetour,
+        MaterialResourceSubfileLoadDelegate materialResourceLoadShpkFilesDetour,
+        ApricotResourceLoadDelegate apricotResourceLoadDetour,
+        BgObjectLoadAnimationDataDelegate bgObjectLoadAnimationDataDetour,
+        SharedGroupLayoutResourceLoadDelegate sharedGroupLayoutResourceLoadDetour,
+        LayoutSharedGroupInsertObjectDelegate layoutSharedGroupInsertObjectDetour,
+        ResourceHandleIncRefDelegate resourceHandleIncRefDetour,
+        ResourceHandleDecRefDelegate resourceHandleDecRefDetour,
+        SchedulerTimelineLoadResourcesDelegate schedulerTimelineLoadResourcesDetour,
+        GetCachedScheduleResourceDelegate getCachedScheduleResourceDetour)
+    {
+        _hookInvocationLogger = new ObjectHookInvocationLogger(logger);
+
+        GetResourceSyncHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceSync, getResourceSyncDetour, _hookInvocationLogger);
+        GetResourceAsyncHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceAsync, getResourceAsyncDetour, _hookInvocationLogger);
+        ModelResourceLoadHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.ModelLoad, modelResourceLoadDetour, _hookInvocationLogger);
+        MaterialResourceLoadTexFilesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.MaterialTextureLoad, materialResourceLoadTexFilesDetour, _hookInvocationLogger);
+        MaterialResourceLoadShpkFilesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.MaterialShaderLoad, materialResourceLoadShpkFilesDetour, _hookInvocationLogger);
+        ApricotResourceLoadHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.ApricotLoad, apricotResourceLoadDetour, _hookInvocationLogger);
+        BgObjectLoadAnimationDataHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.BgObjectAnimationLoad, bgObjectLoadAnimationDataDetour, _hookInvocationLogger);
+        SharedGroupLayoutResourceLoadHook = ObjectInteropHookUtility.CreateHookFromVtable(logger, gameInteropProvider, ObjectSignatures.SharedGroupLayoutResourceLoad, sharedGroupLayoutResourceLoadDetour, _hookInvocationLogger);
+        LayoutSharedGroupInsertObjectHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.LayoutSharedGroupInsertObject, layoutSharedGroupInsertObjectDetour, _hookInvocationLogger);
+        ResourceHandleIncRefHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceHandleIncRef, resourceHandleIncRefDetour, _hookInvocationLogger);
+        ResourceHandleDecRefHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceHandleDecRef, resourceHandleDecRefDetour, _hookInvocationLogger);
+        SchedulerTimelineLoadResourcesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.SchedulerTimelineLoadResources, schedulerTimelineLoadResourcesDetour, _hookInvocationLogger);
+        GetCachedScheduleResourceHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.CachedScheduleResource, getCachedScheduleResourceDetour, _hookInvocationLogger);
+
+        _enableHooks =
+        [
+            ObjectInteropHookUtility.CreateEnableAction(GetResourceSyncHook),
+            ObjectInteropHookUtility.CreateEnableAction(GetResourceAsyncHook),
+            ObjectInteropHookUtility.CreateEnableAction(ModelResourceLoadHook),
+            ObjectInteropHookUtility.CreateEnableAction(MaterialResourceLoadTexFilesHook),
+            ObjectInteropHookUtility.CreateEnableAction(MaterialResourceLoadShpkFilesHook),
+            ObjectInteropHookUtility.CreateEnableAction(ApricotResourceLoadHook),
+            ObjectInteropHookUtility.CreateEnableAction(BgObjectLoadAnimationDataHook),
+            ObjectInteropHookUtility.CreateEnableAction(SharedGroupLayoutResourceLoadHook),
+            ObjectInteropHookUtility.CreateEnableAction(LayoutSharedGroupInsertObjectHook),
+            ObjectInteropHookUtility.CreateEnableAction(ResourceHandleIncRefHook),
+            ObjectInteropHookUtility.CreateEnableAction(ResourceHandleDecRefHook),
+            ObjectInteropHookUtility.CreateEnableAction(SchedulerTimelineLoadResourcesHook),
+            ObjectInteropHookUtility.CreateEnableAction(GetCachedScheduleResourceHook),
+        ];
+
+        _hookDisposables = ObjectInteropHookUtility.CreateDisposableList(
+            GetResourceSyncHook,
+            GetResourceAsyncHook,
+            ModelResourceLoadHook,
+            MaterialResourceLoadTexFilesHook,
+            MaterialResourceLoadShpkFilesHook,
+            ApricotResourceLoadHook,
+            BgObjectLoadAnimationDataHook,
+            SharedGroupLayoutResourceLoadHook,
+            LayoutSharedGroupInsertObjectHook,
+            ResourceHandleIncRefHook,
+            ResourceHandleDecRefHook,
+            SchedulerTimelineLoadResourcesHook,
+            GetCachedScheduleResourceHook);
+    }
+
+    public bool CanResolveCollectionResources(ObjectRootPathKind kind)
+    {
+        if (!HasCoreCollectionHooks())
+        {
+            return false;
+        }
+
+        return kind switch
+        {
+            ObjectRootPathKind.BgModel => HasModelCollectionHooks()
+                && BgObjectLoadAnimationDataHook != null,
+            ObjectRootPathKind.FurnitureSharedGroup => HasModelCollectionHooks()
+                && ApricotResourceLoadHook != null
+                && SharedGroupLayoutResourceLoadHook != null
+                && LayoutSharedGroupInsertObjectHook != null
+                && SchedulerTimelineLoadResourcesHook != null
+                && GetCachedScheduleResourceHook != null,
+            ObjectRootPathKind.Vfx => ApricotResourceLoadHook != null,
+            _ => false,
+        };
+    }
+
+    public void Enable()
+    {
+        foreach (var enableHook in _enableHooks)
+        {
+            enableHook();
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var hook in _hookDisposables)
+        {
+            hook.Dispose();
+        }
+    }
+
+    private bool HasCoreCollectionHooks()
+        => GetResourceSyncHook != null
+        && GetResourceAsyncHook != null
+        && ResourceHandleDecRefHook != null;
+
+    private bool HasModelCollectionHooks()
+        => ModelResourceLoadHook != null
+        && MaterialResourceLoadTexFilesHook != null
+        && MaterialResourceLoadShpkFilesHook != null;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ScheduleResourceLoadData
+{
+    public byte* Path;
+    public uint Id;
+}

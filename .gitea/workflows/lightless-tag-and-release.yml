@@ -251,7 +251,7 @@ jobs:
           map(
             if .InternalName == $internalName
             then
-              .DalamudApiLevel = $dalamudApiLevel
+              .TestingDalamudApiLevel = $dalamudApiLevel
               | .TestingAssemblyVersion = $assemblyVersion
               | .DownloadLinkTesting = $downloadUrl
             else

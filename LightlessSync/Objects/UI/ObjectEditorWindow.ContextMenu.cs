@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.UI;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI;
@@ -57,7 +58,7 @@ internal sealed partial class ObjectEditorWindow
         return false;
     }
 
-    private static ImRaii.IEndObject BeginContextSubMenu(string id, FontAwesomeIcon icon, string label, bool enabled = true)
+    private static ImRaiiScope.PopupScope BeginContextSubMenu(string id, FontAwesomeIcon icon, string label, bool enabled = true)
     {
         var parentWindowPos = ImGui.GetWindowPos();
         var parentWindowSize = ImGui.GetWindowSize();
@@ -75,7 +76,7 @@ internal sealed partial class ObjectEditorWindow
                 parentWindowPos.X + parentWindowSize.X - (1f * scale),
                 row.Min.Y - style.WindowPadding.Y),
             ImGuiCond.Always);
-        return ImRaii.Popup(popupId, ContextMenuPopupFlags);
+        return ImRaiiScope.Popup(popupId, ContextMenuPopupFlags);
     }
 
     private static ContextMenuRowResult DrawContextMenuRow(

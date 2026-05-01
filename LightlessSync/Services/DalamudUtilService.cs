@@ -59,7 +59,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private static readonly TimeSpan DelayedFrameworkUpdateInterval = TimeSpan.FromMilliseconds(150);
     private string _lastGlobalBlockPlayer = string.Empty;
     private string _lastGlobalBlockReason = string.Empty;
-    private ushort _lastZone = 0;
+    private uint _lastZone = 0;
     private ushort _lastWorldId = 0;
     private uint _lastMapId = 0;
     private bool _sentBetweenAreas = false;
@@ -424,7 +424,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         EnsureIsOnFramework();
         var objTableObj = _objectTable[index];
-        if (objTableObj!.ObjectKind != DalamudObjectKind.Player) return null;
+        if (objTableObj!.ObjectKind != DalamudObjectKind.Pc) return null;
         return (ICharacter)objTableObj;
     }
 
@@ -458,7 +458,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
     {
         foreach (var actor in _objectTable
-                     .Where(a => GposeIndexUtils.IsGposePlayerIndex(a.ObjectIndex) && a.ObjectKind == DalamudObjectKind.Player))
+                     .Where(a => GposeIndexUtils.IsGposePlayerIndex(a.ObjectIndex) && a.ObjectKind == DalamudObjectKind.Pc))
         {
             var character = _objectTable.CreateObjectReference(actor.Address) as ICharacter;
             if (character != null)
@@ -954,7 +954,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             if (localPlayer != null)
             {
                 _lastWorldId = (ushort)localPlayer.CurrentWorld.RowId;
-                _classJobId = localPlayer.ClassJob.RowId;
+                _classJobId = (ushort)localPlayer.ClassJob.RowId;
                 Utils.PtrGuard.CalibrateFromPlayerAddress(localPlayer.Address, IsWine);
             }
 
@@ -1388,7 +1388,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             if (localPlayer != null)
             {
-                _classJobId = localPlayer.ClassJob.RowId;
+                _classJobId = (ushort)localPlayer.ClassJob.RowId;
 
                 var currentWorldId = (ushort)localPlayer.CurrentWorld.RowId;
                 if (currentWorldId != _lastWorldId)

@@ -1,15 +1,18 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Utility.Raii;
+using System.Numerics;
 
 namespace LightlessSync.UI;
 
 internal static class ImRaiiScope
 {
-    public static ImRaii.IEndObject Compose(ImRaii.IEndObject scope, IDisposable outerScope)
-        => new ComposedEndObject(scope, outerScope);
+    public static WindowScope Window(string name, ImGuiWindowFlags flags)
+        => new(name, flags);
 
-    public static ImRaii.IEndObject Window(string name, ImGuiWindowFlags flags)
-        => new CallbackEndObject(ImGui.Begin(name, flags), ImGui.End);
+    public static PopupScope Popup(string id, ImGuiWindowFlags flags)
+        => new(id, flags);
+
+    public static TableScope Table(string id, int columns, ImGuiTableFlags flags, Vector2 cellPadding)
+        => new(id, columns, flags, cellPadding);
 
     public static IDisposable TextWrapPos(float wrapPos = 0f)
     {
@@ -17,42 +20,13 @@ internal static class ImRaiiScope
         return new CallbackDisposable(ImGui.PopTextWrapPos);
     }
 
-    private sealed class ComposedEndObject : ImRaii.IEndObject
+    public ref struct WindowScope
     {
-        private readonly ImRaii.IEndObject _scope;
-        private readonly IDisposable _outerScope;
         private bool _disposed;
 
-        public ComposedEndObject(ImRaii.IEndObject scope, IDisposable outerScope)
+        public WindowScope(string name, ImGuiWindowFlags flags)
         {
-            _scope = scope;
-            _outerScope = outerScope;
-        }
-
-        public bool Success => _scope.Success;
-
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _scope.Dispose();
-            _outerScope.Dispose();
-            _disposed = true;
-        }
-    }
-
-    private sealed class CallbackEndObject : ImRaii.IEndObject
-    {
-        private readonly Action _endAction;
-        private bool _disposed;
-
-        public CallbackEndObject(bool success, Action endAction)
-        {
-            Success = success;
-            _endAction = endAction;
+            Success = ImGui.Begin(name, flags);
         }
 
         public bool Success { get; }
@@ -64,9 +38,101 @@ internal static class ImRaiiScope
                 return;
             }
 
-            _endAction();
+            ImGui.End();
             _disposed = true;
         }
+
+        public static implicit operator bool(WindowScope value)
+            => value.Success;
+
+        public static bool operator true(WindowScope value)
+            => value.Success;
+
+        public static bool operator false(WindowScope value)
+            => !value.Success;
+
+        public static bool operator !(WindowScope value)
+            => !value.Success;
+    }
+
+    public ref struct PopupScope
+    {
+        private bool _disposed;
+
+        public PopupScope(string id, ImGuiWindowFlags flags)
+        {
+            Success = ImGui.BeginPopup(id, flags);
+        }
+
+        public bool Success { get; }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (Success)
+            {
+                ImGui.EndPopup();
+            }
+
+            _disposed = true;
+        }
+
+        public static implicit operator bool(PopupScope value)
+            => value.Success;
+
+        public static bool operator true(PopupScope value)
+            => value.Success;
+
+        public static bool operator false(PopupScope value)
+            => !value.Success;
+
+        public static bool operator !(PopupScope value)
+            => !value.Success;
+    }
+
+    public ref struct TableScope
+    {
+        private bool _disposed;
+
+        public TableScope(string id, int columns, ImGuiTableFlags flags, Vector2 cellPadding)
+        {
+            ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, cellPadding);
+            Success = ImGui.BeginTable(id, columns, flags);
+        }
+
+        public bool Success { get; }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (Success)
+            {
+                ImGui.EndTable();
+            }
+
+            ImGui.PopStyleVar();
+            _disposed = true;
+        }
+
+        public static implicit operator bool(TableScope value)
+            => value.Success;
+
+        public static bool operator true(TableScope value)
+            => value.Success;
+
+        public static bool operator false(TableScope value)
+            => !value.Success;
+
+        public static bool operator !(TableScope value)
+            => !value.Success;
     }
 
     private sealed class CallbackDisposable : IDisposable

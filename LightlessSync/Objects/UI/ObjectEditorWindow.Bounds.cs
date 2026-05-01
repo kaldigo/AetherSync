@@ -90,7 +90,7 @@ internal sealed partial class ObjectEditorWindow
         }
     }
 
-    private static ImRaii.IEndObject BeginBoundsOverlayWindow(string name, ImGuiWindowFlags flags)
+    private static ImRaiiScope.WindowScope BeginBoundsOverlayWindow(string name, ImGuiWindowFlags flags)
         => ImRaiiScope.Window(name, flags);
 
     private void DrawBoundsOverlayBox(

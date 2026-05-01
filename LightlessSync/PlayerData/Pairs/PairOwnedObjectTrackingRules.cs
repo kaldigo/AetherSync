@@ -44,7 +44,7 @@ internal static unsafe class PairOwnedObjectTrackingRules
             return false;
         }
 
-        if (objectKind is DalamudObjectKind.MountType or DalamudObjectKind.Companion)
+        if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion)
         {
             var playerObject = (GameObject*)localPlayerAddress;
             expectedAddress = (nint)GameObjectManager.Instance()->Objects.IndexSorted[playerObject->ObjectIndex + 1].Value;

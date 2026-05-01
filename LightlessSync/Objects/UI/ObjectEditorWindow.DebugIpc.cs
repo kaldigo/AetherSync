@@ -987,7 +987,7 @@ internal sealed partial class ObjectEditorWindow
             new Vector2(-1f, editorHeight));
     }
 
-    private static ImRaii.IEndObject BeginObjectIpcActionTable(string id)
+    private static ImRaiiScope.TableScope BeginObjectIpcActionTable(string id)
     {
         const ImGuiTableFlags flags =
             ImGuiTableFlags.SizingStretchProp
@@ -997,17 +997,16 @@ internal sealed partial class ObjectEditorWindow
           | ImGuiTableFlags.NoSavedSettings
           | ImGuiTableFlags.NoPadOuterX;
 
-        var cellPadding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * ImGuiHelpers.GlobalScale, 4f * ImGuiHelpers.GlobalScale));
-        var table = ImRaii.Table(id, 3, flags);
+        var table = ImRaiiScope.Table(id, 3, flags, new Vector2(8f * ImGuiHelpers.GlobalScale, 4f * ImGuiHelpers.GlobalScale));
         if (!table)
         {
-            return ImRaiiScope.Compose(table, cellPadding);
+            return table;
         }
 
         ImGui.TableSetupColumn("Call", ImGuiTableColumnFlags.WidthStretch, 0.40f);
         ImGui.TableSetupColumn("Input", ImGuiTableColumnFlags.WidthStretch, 0.40f);
         ImGui.TableSetupColumn("Action", ImGuiTableColumnFlags.WidthStretch, 0.20f);
-        return ImRaiiScope.Compose(table, cellPadding);
+        return table;
     }
 
     private static void DrawObjectIpcActionRow(string label, string ipcLabel, Action drawInput, Action drawAction)

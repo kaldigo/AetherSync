@@ -1,10 +1,14 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using LightlessSync.Objects.Interop;
+using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
-using Penumbra.GameData;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using SceneVfxObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.VfxObject;
 
 namespace LightlessSync.Objects.Assets;
 
@@ -18,21 +22,15 @@ internal enum ObjectAssetObservationKind
 
 internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKind Kind, string Path);
 
-internal sealed class ObjectAssetObserver : IDisposable
+internal sealed unsafe class ObjectAssetObserver : IDisposable
 {
-    private const string StaticVfxCreateSig = "E8 ?? ?? ?? ?? F3 0F 10 35 ?? ?? ?? ?? 48 89 43 08";
-    private const string StaticVfxRemoveSig = "40 53 48 83 EC 20 48 8B D9 48 8B 89 ?? ?? ?? ?? 48 85 C9 74 28 33 D2 E8 ?? ?? ?? ?? 48 8B 8B ?? ?? ?? ?? 48 85 C9";
-    private const string ActorVfxCreateSig = "40 53 55 56 57 48 81 EC ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? ?? ?? 0F B6 AC 24 ?? ?? ?? ?? 0F 28 F3 49 8B F8";
-    private const string ActorVfxRemoveSig = "0F 11 48 10 48 8D 05";
-    private const string CallTriggerSig = "E8 ?? ?? ?? ?? 0F B7 43 56";
-
-    private delegate nint GetResourceSyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6);
-    private delegate nint GetResourceAsyncDelegate(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7);
-    private delegate nint StaticVfxCreateDelegate(string path, string pool);
-    private delegate nint StaticVfxRemoveDelegate(nint vfx);
-    private delegate nint ActorVfxCreateDelegate(string path, nint a2, nint a3, float a4, char a5, ushort a6, char a7);
-    private delegate nint ActorVfxRemoveDelegate(nint vfx, char a2);
-    private delegate nint VfxUseTriggerDelegate(nint vfx, uint triggerId);
+    private delegate ResourceHandle* GetResourceSyncDelegate(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* path, ObjectGetResourceParameters* getResourceParameters, byte* file, uint line);
+    private delegate ResourceHandle* GetResourceAsyncDelegate(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* path, ObjectGetResourceParameters* getResourceParameters, bool isUnknown, byte* file, uint line);
+    private delegate SceneVfxObject* StaticVfxCreateDelegate(byte* path, byte* pool);
+    private delegate void StaticVfxRemoveDelegate(nint vfx);
+    private delegate nint ActorVfxCreateDelegate(byte* path, nint a2, nint a3, float a4, byte a5, ushort a6, byte a7);
+    private delegate nint ActorVfxRemoveDelegate(nint vfx, uint freeFlags);
+    private delegate void VfxUseTriggerDelegate(nint vfx, uint triggerId);
 
     private readonly ILogger<ObjectAssetObserver> _logger;
     private readonly ConcurrentQueue<ObjectAssetObservation> _queue = [];
@@ -60,54 +58,45 @@ internal sealed class ObjectAssetObserver : IDisposable
         _logger = logger;
         _observeBatch = observeBatch;
 
-        _getResourceSyncHook = ObjectInteropHookUtility.CreateHook<GetResourceSyncDelegate>(
+        _getResourceSyncHook = ObjectInteropHookUtility.CreateHookFromAddress<GetResourceSyncDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            Sigs.GetResourceSync,
-            GetResourceSyncDetour,
-            "resource sync");
-        _getResourceAsyncHook = ObjectInteropHookUtility.CreateHook<GetResourceAsyncDelegate>(
+            ObjectSignatures.AssetResourceSync,
+            GetResourceSyncDetour);
+        _getResourceAsyncHook = ObjectInteropHookUtility.CreateHookFromAddress<GetResourceAsyncDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            Sigs.GetResourceAsync,
-            GetResourceAsyncDetour,
-            "resource async");
-        _staticVfxCreateHook = ObjectInteropHookUtility.CreateHook<StaticVfxCreateDelegate>(
+            ObjectSignatures.AssetResourceAsync,
+            GetResourceAsyncDetour);
+        _staticVfxCreateHook = ObjectInteropHookUtility.CreateHookFromAddress<StaticVfxCreateDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            StaticVfxCreateSig,
-            StaticVfxCreateDetour,
-            "static vfx create");
+            ObjectSignatures.AssetStaticVfxCreate,
+            StaticVfxCreateDetour);
         _staticVfxRemoveHook = ObjectInteropHookUtility.CreateHook<StaticVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            StaticVfxRemoveSig,
-            StaticVfxRemoveDetour,
-            "static vfx remove");
+            ObjectSignatures.AssetStaticVfxRemove,
+            StaticVfxRemoveDetour);
         _actorVfxCreateHook = ObjectInteropHookUtility.CreateHook<ActorVfxCreateDelegate>(
             _logger,
             gameInteropProvider,
             sigScanner,
-            ActorVfxCreateSig,
-            ActorVfxCreateDetour,
-            "actor vfx create");
+            ObjectSignatures.AssetActorVfxCreate,
+            ActorVfxCreateDetour);
         _actorVfxRemoveHook = ObjectInteropHookUtility.CreateHookFromAddress<ActorVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
-            ResolveRelativeAddress(sigScanner, ActorVfxRemoveSig, 7),
+            ObjectNativeUtility.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
             ActorVfxRemoveDetour,
-            "actor vfx remove");
-        _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHook<VfxUseTriggerDelegate>(
+            ObjectSignatures.AssetActorVfxRemove);
+        _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHookFromAddress<VfxUseTriggerDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
-            CallTriggerSig,
+            ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
             VfxUseTriggerDetour,
-            "vfx trigger");
+            ObjectSignatures.AssetVfxTrigger);
 
         _getResourceSyncHook?.Enable();
         _getResourceAsyncHook?.Enable();
@@ -139,59 +128,59 @@ internal sealed class ObjectAssetObserver : IDisposable
         }
     }
 
-    private nint GetResourceSyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6)
+    private ResourceHandle* GetResourceSyncDetour(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, byte* file, uint line)
     {
         var path = ReadAnsiPath(pathPointer);
-        var result = _getResourceSyncHook!.Original(a1, a2, a3, a4, pathPointer, a6);
+        var result = _getResourceSyncHook!.Original(resourceManager, category, type, hash, pathPointer, getResourceParameters, file, line);
         Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
         return result;
     }
 
-    private nint GetResourceAsyncDetour(nint a1, nint a2, nint a3, nint a4, nint pathPointer, nint a6, byte a7)
+    private ResourceHandle* GetResourceAsyncDetour(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, bool isUnknown, byte* file, uint line)
     {
         var path = ReadAnsiPath(pathPointer);
-        var result = _getResourceAsyncHook!.Original(a1, a2, a3, a4, pathPointer, a6, a7);
+        var result = _getResourceAsyncHook!.Original(resourceManager, category, type, hash, pathPointer, getResourceParameters, isUnknown, file, line);
         Enqueue(ObjectAssetObservationKind.ResourceLoad, path);
         return result;
     }
 
-    private nint StaticVfxCreateDetour(string path, string pool)
+    private SceneVfxObject* StaticVfxCreateDetour(byte* path, byte* pool)
     {
         var result = _staticVfxCreateHook!.Original(path, pool);
-        TrackActiveVfx(result, path);
-        Enqueue(ObjectAssetObservationKind.StaticVfxCreate, path);
+        var normalizedPath = ReadAnsiPath(path);
+        TrackActiveVfx((nint)result, normalizedPath);
+        Enqueue(ObjectAssetObservationKind.StaticVfxCreate, normalizedPath);
         return result;
     }
 
-    private nint StaticVfxRemoveDetour(nint vfx)
+    private void StaticVfxRemoveDetour(nint vfx)
     {
         RemoveTrackedVfx(vfx);
-        return _staticVfxRemoveHook!.Original(vfx);
+        _staticVfxRemoveHook!.Original(vfx);
     }
 
-    private nint ActorVfxCreateDetour(string path, nint a2, nint a3, float a4, char a5, ushort a6, char a7)
+    private nint ActorVfxCreateDetour(byte* path, nint a2, nint a3, float a4, byte a5, ushort a6, byte a7)
     {
         var result = _actorVfxCreateHook!.Original(path, a2, a3, a4, a5, a6, a7);
-        TrackActiveVfx(result, path);
-        Enqueue(ObjectAssetObservationKind.ActorVfxCreate, path);
+        var normalizedPath = ReadAnsiPath(path);
+        TrackActiveVfx(result, normalizedPath);
+        Enqueue(ObjectAssetObservationKind.ActorVfxCreate, normalizedPath);
         return result;
     }
 
-    private nint ActorVfxRemoveDetour(nint vfx, char a2)
+    private nint ActorVfxRemoveDetour(nint vfx, uint freeFlags)
     {
         RemoveTrackedVfx(vfx);
-        return _actorVfxRemoveHook!.Original(vfx, a2);
+        return _actorVfxRemoveHook!.Original(vfx, freeFlags);
     }
 
-    private nint VfxUseTriggerDetour(nint vfx, uint triggerId)
+    private void VfxUseTriggerDetour(nint vfx, uint triggerId)
     {
-        var result = _vfxUseTriggerHook!.Original(vfx, triggerId);
+        _vfxUseTriggerHook!.Original(vfx, triggerId);
         if (TryGetTrackedVfxPath(vfx, out var path))
         {
             Enqueue(ObjectAssetObservationKind.TriggerUse, path);
         }
-
-        return result;
     }
 
     private void TrackActiveVfx(nint vfx, string path)
@@ -294,14 +283,14 @@ internal sealed class ObjectAssetObserver : IDisposable
         }
     }
 
-    private static string ReadAnsiPath(nint pathPointer)
+    private static string ReadAnsiPath(byte* pathPointer)
     {
-        if (pathPointer == nint.Zero)
+        if (pathPointer == null)
         {
             return string.Empty;
         }
 
-        var path = Marshal.PtrToStringAnsi(pathPointer);
+        var path = Marshal.PtrToStringAnsi((nint)pathPointer);
         if (string.IsNullOrWhiteSpace(path) || !IsAscii(path))
         {
             return string.Empty;
@@ -312,24 +301,4 @@ internal sealed class ObjectAssetObserver : IDisposable
 
     private static bool IsAscii(string value)
         => value.All(static c => c <= 0x7F);
-
-    private nint ResolveRelativeAddress(ISigScanner sigScanner, string signature, int offset)
-    {
-        nint start = ObjectInteropHookUtility.TryScan(_logger, sigScanner, signature, "relative hook");
-        if (start == nint.Zero)
-        {
-            return nint.Zero;
-        }
-
-        try
-        {
-            var relativeStart = start + offset;
-            return Marshal.ReadIntPtr(relativeStart + Marshal.ReadInt32(relativeStart) + 4);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "object catalog asset observer could not resolve relative hook target");
-            return nint.Zero;
-        }
-    }
 }
