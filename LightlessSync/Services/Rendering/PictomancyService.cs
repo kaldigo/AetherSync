@@ -10,7 +10,7 @@ public sealed class PictomancyService : IDisposable
 {
     private readonly ILogger<PictomancyService> _logger;
     private readonly IFramework _framework;
-    private bool _initialized;
+    private PctContext? _context;
 
     public PictomancyService(ILogger<PictomancyService> logger, IDalamudPluginInterface pluginInterface, IFramework framework)
     {
@@ -19,8 +19,12 @@ public sealed class PictomancyService : IDisposable
 
         try
         {
-            PctService.Initialize(pluginInterface);
-            _initialized = true;
+            _context = PctService.Initialize(pluginInterface, new PctOptions
+            {
+                EnableKtkOutput = false,
+                EnableVfxRenderer = false,
+            });
+
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("Pictomancy initialized");
         }
@@ -33,22 +37,22 @@ public sealed class PictomancyService : IDisposable
     public void Dispose()
         => FrameworkThreadUtility.RunDuringShutdown(_framework, DisposeInternal);
 
+    public bool IsAvailable => _context != null;
+
     private void DisposeInternal()
     {
-        if (!_initialized)
+        var context = _context;
+        if (context == null)
             return;
 
+        _context = null;
         try
         {
-            PctService.Dispose();
+            context.Dispose();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to dispose Pictomancy");
-        }
-        finally
-        {
-            _initialized = false;
         }
     }
 }
