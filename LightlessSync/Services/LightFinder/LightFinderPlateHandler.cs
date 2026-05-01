@@ -42,6 +42,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly LightlessMediator _mediator;
+    private readonly PictomancyService _pictomancyService;
 
     public LightlessMediator Mediator => _mediator;
 
@@ -80,7 +81,8 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     // Debug counters (read-only from UI)
 #endif
 
-    private bool IsPictomancyRenderer => _configService.Current.LightfinderLabelRenderer == LightfinderLabelRenderer.Pictomancy;
+    private bool IsPictomancyRenderer
+        => _pictomancyService.IsAvailable && _configService.Current.LightfinderLabelRenderer == LightfinderLabelRenderer.Pictomancy;
 
     public LightFinderPlateHandler(
         ILogger<LightFinderPlateHandler> logger,
@@ -102,8 +104,8 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         _mediator = mediator;
         _objectTable = objectTable;
         _pairUiService = pairUiService;
+        _pictomancyService = pictomancyService ?? throw new ArgumentNullException(nameof(pictomancyService));
         _uiBuilder = pluginInterface.UiBuilder ?? throw new ArgumentNullException(nameof(pluginInterface));
-        _ = pictomancyService ?? throw new ArgumentNullException(nameof(pictomancyService));
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
     }
 
