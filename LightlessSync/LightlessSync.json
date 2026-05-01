@@ -1,13 +1,14 @@
 {
-  "Author": "Zura, Celine, Abel",
+  "Author": "Lightless Team",
   "Name": "Lightless Sync",
   "Punchline": "Let others see you as you see yourself.",
   "Description": "This plugin will synchronize your Penumbra mods and current Glamourer state with other paired clients automatically.",
   "InternalName": "LightlessSync",
   "ApplicableVersion": "any",
   "Tags": [
-    "customization"
+    "customization",
+    "sync"
   ],
-  "IconUrl": "https://raw.githubusercontent.com/Light-Public-Syncshells/LightlessSync/refs/heads/main/LightlessSync/icon.png",
-  "RepoUrl": "https://github.com/Light-Public-Syncshells/LightlessSync"
+  "IconUrl": "https://git.lightless-sync.org/Lightless-Sync/LightlessSync/raw/branch/main/LightlessSync/icon.png",
+  "RepoUrl": "https://git.lightless-sync.org/Lightless-Sync/LightlessClient"
 }

@@ -1,3 +1,4 @@
+using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
@@ -355,9 +356,19 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<bool>(nameof(ToggleLocationSharing), dto).ConfigureAwait(false);
     }
 
-    public Task ApplyMoodles(UserData target, string data)
+    public async Task ApplyMoodles(UserData target, string data)
     {
-        throw new NotImplementedException();
+        if (!IsConnected) return;
+        await _lightlessHub!.InvokeAsync(nameof(ApplyMoodles), target, data).ConfigureAwait(false);
+    }
+
+    private async Task RequestApplyMoodles(nint target, string data)
+    {
+       if (!_dalamudUtil.TryGetHashedCIDFromAddress(target, out var hashedCID)) return;
+       var pair = _pairManager.GetPairByHashedCID(hashedCID);
+       if (pair is null) return;
+       if (!pair.IsVisible) return;
+       await ApplyMoodles(pair.UserData, data);
     }
 }
 #pragma warning restore MA0040

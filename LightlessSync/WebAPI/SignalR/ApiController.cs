@@ -131,6 +131,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<CensusUpdateMessage>(this, (msg) => _lastCensus = msg);
         Mediator.Subscribe<PauseMessage>(this, (msg) => _ = PauseAsync(msg.UserData));
         Mediator.Subscribe<UnpauseMessage>(this, (msg) => _ = UnpauseAsync(msg.UserData));
+        Mediator.Subscribe<RequestApplyMoodlesMessage>(this, msg => _ = RequestApplyMoodles(msg.target, msg.data));
 
         ServerState = ServerState.Offline;
         _ = Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token);
@@ -747,6 +748,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         OnGposeLobbyPushPoseData((dto, data) => _ = Client_GposeLobbyPushPoseData(dto, data));
         OnGposeLobbyPushWorldData((dto, data) => _ = Client_GposeLobbyPushWorldData(dto, data));
         OnReceiveLocation((dto, time) => _ = Client_SendLocationToClient(dto, time));
+        OnApplyMoodles(((user, data) => Client_ApplyMoodles(user, data)));
 
         _healthCheckTokenSource?.Cancel();
         _healthCheckTokenSource?.Dispose();

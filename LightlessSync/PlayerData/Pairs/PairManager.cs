@@ -382,6 +382,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         var snapshot = Volatile.Read(ref _registryState);
         return snapshot.PairsByUid.TryGetValue(uid, out var existingPair) ? existingPair : null;
     }
+    
+    public Pair? GetPairByHashedCID(string hashedCID)
+    {
+        var snapshot = Volatile.Read(ref _registryState);
+        return snapshot.AllPairs.FirstOrDefault(p => p.Ident == hashedCID);
+    }
 
     public GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
     {
