@@ -1248,21 +1248,13 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         bool isBroadcasting = _broadcastService.IsBroadcasting;
 
-        if (isBroadcasting)
-        {
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                new SeStringUtils.RichTextEntry("Settings can only be changed while Lightfinder is disabled.", UIColors.Get("LightlessYellow")));
-            ImGuiHelpers.ScaledDummy(4f);
-        }
-
-        if (isBroadcasting)
-            ImGui.BeginDisabled();
-
         bool shellFinderEnabled = _configService.Current.SyncshellFinderEnabled;
         if (ImGui.Checkbox("Enable Syncshell Broadcasting", ref shellFinderEnabled))
         {
             _configService.Current.SyncshellFinderEnabled = shellFinderEnabled;
             _configService.Save();
+            if (isBroadcasting)
+                _ = RefreshLightfinderWithDebounce();
         }
         UiSharedService.AttachToolTip("When enabled and Lightfinder is active, your selected Syncshell will be visible to nearby users.");
 
@@ -1289,6 +1281,9 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                     _configService.Current.SelectedFinderSyncshell = gid;
                     _configService.Save();
                     _ = RefreshSyncshellsAsync();
+
+                    if (isBroadcasting)
+                        _ = RefreshLightfinderWithDebounce();
                 }
 
                 if (!available && ImGui.IsItemHovered())
@@ -1304,9 +1299,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             ImGui.EndCombo();
         }
 
-        if (isBroadcasting)
-            ImGui.EndDisabled();
-
         ImGui.SameLine();
         if (_uiSharedService.IconButton(FontAwesomeIcon.Sync))
             _ = RefreshSyncshellsAsync();
@@ -1319,6 +1311,20 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             Mediator.Publish(new OpenLightfinderSettingsMessage());
         ImGui.PopStyleVar();
         UiSharedService.AttachToolTip("Open Lightfinder settings in the Settings window.");
+    }
+
+    private int _refreshVersion;
+    private Task<bool> RefreshLightfinderWithDebounce()
+    {
+        int v = Interlocked.Increment(ref _refreshVersion);
+        return Task.Run(async () => {
+            await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            if (v != Volatile.Read(ref _refreshVersion))
+                return false; // replaced by another version
+            if (!_broadcastService.IsBroadcasting)
+                return false;
+            return await _broadcastService.RefreshBroadcastAsync(enabled: true).ConfigureAwait(false);
+        });
     }
 
     #endregion
