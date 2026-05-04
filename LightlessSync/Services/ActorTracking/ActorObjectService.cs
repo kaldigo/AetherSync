@@ -326,7 +326,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     public bool TryGetTrackedPlayerByOwnerEntityId(uint ownerEntityId, out ActorDescriptor descriptor)
     {
-        descriptor = default;
         if (!TryGetOwnedActor(ownerEntityId, LightlessObjectKind.Player, out descriptor))
             return false;
 
@@ -1868,7 +1867,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var isLocal = address == localPlayerAddress;
         var hashedCid = string.Empty;
 
-        var (ownedKind, ownerEntityId) = DetermineOwnedKind(gameObject, address, objectKind, localPlayerAddress, isLocal, localEntityId);
+        var (ownedKind, ownerEntityId) = DetermineOwnedKind(gameObject, address, objectKind, localPlayerAddress, localEntityId);
         if (objectKind == DalamudObjectKind.Pc && TryGetHashedCidFromPointerInternal(address, out var resolved))
         {
             hashedCid = resolved;
@@ -1882,7 +1881,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         nint address,
         DalamudObjectKind objectKind,
         nint localPlayerAddress,
-        bool isLocalPlayer,
         uint localEntityId)
     {
         if (gameObject == null)
@@ -1891,7 +1889,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (objectKind == DalamudObjectKind.Pc)
         {
             var entityId = ((Character*)gameObject)->EntityId;
-            return (isLocalPlayer ? LightlessObjectKind.Player : null, entityId);
+            return (LightlessObjectKind.Player, entityId);
         }
 
         var ownerId = ResolveOwnerId(gameObject);
@@ -1951,23 +1949,28 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return obj != null ? (nint)obj : nint.Zero;
     }
 
+    private const uint InvalidObjectId = 0xE0000000u;
+
     private static unsafe uint ResolveOwnerId(GameObject* gameObject)
     {
         if (gameObject == null)
             return 0;
 
-        if (gameObject->OwnerId != 0)
+        if (gameObject->OwnerId != 0 && gameObject->OwnerId != InvalidObjectId)
             return gameObject->OwnerId;
 
         var character = (Character*)gameObject;
         if (character == null)
             return 0;
 
-        if (character->CompanionOwnerId != 0)
+        if (character->CompanionOwnerId != 0 && character->CompanionOwnerId != InvalidObjectId)
             return character->CompanionOwnerId;
 
         var parent = character->GetParentCharacter();
-        return parent != null ? parent->EntityId : 0;
+        if (parent == null)
+            return 0;
+
+        return parent->EntityId != InvalidObjectId ? parent->EntityId : 0;
     }
 
     private static bool ShouldPublishUntrack(ActorDescriptor existing, ActorDescriptor updated)
