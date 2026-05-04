@@ -14,22 +14,33 @@ public static class CachePathUtils
         string? cacheFolder,
         string? disallowedRoot)
     {
-        if (!TryResolveMutationPath(path, cacheFolder, out var resolvedPath, out _))
+        if (!TryResolveMutationPath(path, cacheFolder, out var resolvedPath, out var resolvedCacheFolder))
         {
+            // not inside lightless cache directory
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(disallowedRoot))
         {
+            // no penumbra dir configured
             return true;
         }
 
-        if (TryResolvePath(disallowedRoot, out var resolvedDisallowedRoot))
+        var disallowedForCheck = TryResolvePath(disallowedRoot, out var resolvedDisallowedRoot)
+            ? resolvedDisallowedRoot
+            : disallowedRoot;
+
+        if (IsPathUnder(resolvedPath, disallowedForCheck))
         {
-            return !IsPathUnder(resolvedPath, resolvedDisallowedRoot);
+            // path is inside penumbra dir...
+            // so it's only okay if it's *also* inside our cache dir
+            // (this means the cache dir is inside the penumbra dir)
+            return IsPathUnder(resolvedPath, resolvedCacheFolder);
         }
 
-        return !IsPathUnder(resolvedPath, disallowedRoot);
+        // path is in the lightless cache dir (first check)
+        // and not in the penumbra dir, so it's okay
+        return true;
     }
 
     public static bool TryResolveMutationPath(
