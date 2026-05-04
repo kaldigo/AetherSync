@@ -152,7 +152,6 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _mediator.Subscribe<EnableBroadcastMessage>(this, OnEnableBroadcast);
         _mediator.Subscribe<BroadcastStatusChangedMessage>(this, OnBroadcastStatusChanged);
         _mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, OnTick);
         _mediator.Subscribe<DisconnectedMessage>(this, _ => OnDisconnected());
@@ -243,12 +242,13 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             if (_config.Current.LightfinderAutoEnableOnConnect && !isBroadcasting)
             {
                 _logger.LogInformation("Auto-enabling Lightfinder broadcast after reconnect.");
-                _mediator.Publish(new EnableBroadcastMessage(hashedCid, true));
-
-                _mediator.Publish(new NotificationMessage(
-                    "Broadcast Auto-Enabled",
-                    "Your Lightfinder broadcast has been automatically enabled.",
-                    NotificationType.Info));
+                if (await RefreshBroadcastAsync(hashedCid, true).ConfigureAwait(false))
+                {
+                    _mediator.Publish(new NotificationMessage(
+                        "Broadcast Auto-Enabled",
+                        "Your Lightfinder broadcast has been automatically enabled.",
+                        NotificationType.Info));
+                }
             }
         }
         catch (OperationCanceledException)
@@ -261,58 +261,67 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
         }
     }
 
-    private void OnEnableBroadcast(EnableBroadcastMessage msg)
+    public async Task<bool> RefreshBroadcastAsync(bool enabled)
     {
-        _ = HandleEnableBroadcastAsync(msg);
+        string? hashedCid = await GetLocalHashedCidAsync(nameof(RefreshBroadcastAsync)).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(hashedCid))
+        {
+            _logger.LogWarning("HashedCid missing for RefreshBroadcastAsync");
+            return false;
+        }
+        return await RefreshBroadcastAsync(hashedCid, enabled).ConfigureAwait(false);
     }
 
-    private async Task HandleEnableBroadcastAsync(EnableBroadcastMessage msg)
+    public async Task<bool> RefreshBroadcastAsync(string hashedCid, bool enabled)
     {
+        if (!_apiController.IsConnected)
+        {
+            _logger.LogDebug("RefreshBroadcastAsync skipped, not connected");
+            return false;
+        }
+
+        _waitingForTtlFetch = true;
         try
         {
-            await RequireConnectionAsync(nameof(OnEnableBroadcast), async () =>
+            GroupBroadcastRequestDto? groupDto = null;
+            if (_config.Current.SyncshellFinderEnabled && _config.Current.SelectedFinderSyncshell != null)
             {
-                GroupBroadcastRequestDto? groupDto = null;
-                if (_config.Current.SyncshellFinderEnabled && _config.Current.SelectedFinderSyncshell != null)
+                groupDto = new GroupBroadcastRequestDto
                 {
-                    groupDto = new GroupBroadcastRequestDto
-                    {
-                        HashedCID = msg.HashedCid,
-                        GID = _config.Current.SelectedFinderSyncshell,
-                        Enabled = msg.Enabled,
-                    };
-                }
+                    HashedCID = hashedCid,
+                    GID = _config.Current.SelectedFinderSyncshell,
+                    Enabled = enabled,
+                };
+            }
 
-                await _apiController.SetBroadcastStatus(msg.Enabled, groupDto).ConfigureAwait(false);
+            await _apiController.SetBroadcastStatus(enabled, groupDto).ConfigureAwait(false);
 
-                _logger.LogDebug("Broadcast {Status} for {Cid}", msg.Enabled ? "enabled" : "disabled", msg.HashedCid);
+            _logger.LogDebug("Broadcast {Status} for {Cid}", enabled ? "enabled" : "disabled", hashedCid);
 
-                if (!msg.Enabled)
-                {
-                    ApplyBroadcastDisabled(forcePublish: true);
-                    Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Disabled Lightfinder for Player: {msg.HashedCid}")));
-                    return;
-                }
+            if (!enabled)
+            {
+                ApplyBroadcastDisabled(forcePublish: true);
+                Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Disabled Lightfinder for Player: {hashedCid}")));
+                return true;
+            }
 
-                _waitingForTtlFetch = true;
+            TimeSpan? ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
 
-                TimeSpan? ttl = await GetBroadcastTtlAsync(msg.HashedCid).ConfigureAwait(false);
+            if (TryApplyBroadcastEnabled(ttl, "client request"))
+            {
+                _logger.LogDebug("Fetched TTL from server: {TTL}", ttl);
+                Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Enabled Lightfinder for Player: {hashedCid}")));
+                return true;
+            }
 
-                if (TryApplyBroadcastEnabled(ttl, "client request"))
-                {
-                    _logger.LogDebug("Fetched TTL from server: {TTL}", ttl);
-                    Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Enabled Lightfinder for Player: {msg.HashedCid}")));
-                }
-                else
-                {
-                    ApplyBroadcastDisabled(forcePublish: true);
-                    _logger.LogWarning("No valid TTL returned after enabling broadcast. Disabling.");
-                }
-            });
+            ApplyBroadcastDisabled(forcePublish: true);
+            _logger.LogWarning("No valid TTL returned after enabling broadcast. Disabling.");
+            return false;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to toggle broadcast for {Cid}", msg.HashedCid);
+            _logger.LogError(ex, "Failed to toggle broadcast for {Cid}", hashedCid);
+            return false;
         }
         finally
         {
@@ -447,12 +456,13 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
                 _logger.LogDebug("Toggling broadcast. Server currently broadcasting: {ServerStatus}, setting to: {NewStatus}", isCurrentlyBroadcasting, newStatus);
 
-                _mediator.Publish(new EnableBroadcastMessage(hashedCid, newStatus));
-
-                _mediator.Publish(new NotificationMessage(
-                    newStatus ? "Broadcast Enabled" : "Broadcast Disabled",
-                    newStatus ? "Your Lightfinder broadcast has been enabled." : "Your Lightfinder broadcast has been disabled.",
-                    NotificationType.Info));
+                if (await RefreshBroadcastAsync(hashedCid, newStatus).ConfigureAwait(false))
+                {
+                    _mediator.Publish(new NotificationMessage(
+                        newStatus ? "Broadcast Enabled" : "Broadcast Disabled",
+                        newStatus ? "Your Lightfinder broadcast has been enabled." : "Your Lightfinder broadcast has been disabled.",
+                        NotificationType.Info));
+                }
             }
             catch (Exception ex)
             {
@@ -522,14 +532,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                 if (_config.Current.LightfinderAutoRefresh && _remainingTtl <= _autoRefreshGracePeriod)
                 {
                     _logger.LogInformation("Auto-refreshing Lightfinder before it expires");
-                    var hashedCid = await GetLocalHashedCidAsync(nameof(OnTick)).ConfigureAwait(false);
-                    if (string.IsNullOrEmpty(hashedCid))
-                    {
-                        _logger.LogWarning("Auto-refresh - unable to resolve CID");
-                        return;
-                    }
-                    _waitingForTtlFetch = true; // will be reset by EnableBroadcast
-                    _mediator.Publish(new EnableBroadcastMessage(hashedCid, Enabled: true));
+                    await RefreshBroadcastAsync(enabled: true).ConfigureAwait(false);
                 }
                 else if (_remainingTtl <= TimeSpan.Zero)
                 {
