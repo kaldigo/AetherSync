@@ -243,7 +243,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             {
                 _logger.LogInformation("Auto-enabling Lightfinder broadcast after reconnect.");
                 _mediator.Publish(new EnableBroadcastMessage(hashedCid, true));
-                
+
                 _mediator.Publish(new NotificationMessage(
                     "Broadcast Auto-Enabled",
                     "Your Lightfinder broadcast has been automatically enabled.",
@@ -446,7 +446,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                 _logger.LogDebug("Toggling broadcast. Server currently broadcasting: {ServerStatus}, setting to: {NewStatus}", isCurrentlyBroadcasting, newStatus);
 
                 _mediator.Publish(new EnableBroadcastMessage(hashedCid, newStatus));
-                
+
                 _mediator.Publish(new NotificationMessage(
                     newStatus ? "Broadcast Enabled" : "Broadcast Disabled",
                     newStatus ? "Your Lightfinder broadcast has been enabled." : "Your Lightfinder broadcast has been disabled.",

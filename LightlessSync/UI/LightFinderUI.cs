@@ -67,14 +67,14 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private readonly List<(string Label, string? GID, bool IsAvailable)> _syncshellOptions = new();
     private LightfinderTab _selectedTab = LightfinderTab.NearbySyncshells;
     private string _userUid = string.Empty;
-    
+
     private const float AnimationSpeed = 6f;
     private readonly Dictionary<string, float> _itemAlpha = new(StringComparer.Ordinal);
     private readonly HashSet<string> _currentVisibleItems = new(StringComparer.Ordinal);
     private readonly HashSet<string> _previousVisibleItems = new(StringComparer.Ordinal);
-    
+
     private enum LightfinderTab { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help }
-    
+
 #if DEBUG
     private enum LightfinderTabDebug { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help, Debug }
     private LightfinderTabDebug _selectedTabDebug = LightfinderTabDebug.NearbySyncshells;
@@ -210,9 +210,9 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             new("Help", LightfinderTab.Help)
         };
         UiSharedService.Tab("LightfinderTabs", tabOptions, ref _selectedTab);
-        
+
         ImGuiHelpers.ScaledDummy(4f);
-        
+
         switch (_selectedTab)
         {
             case LightfinderTab.NearbySyncshells:
@@ -838,7 +838,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
                         _joinDto = null;
                         _joinInfo = null;
-                        
+
                     }
                 }
 
@@ -853,7 +853,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                     {
                         _joinDto = null;
                         _joinInfo = null;
-                        
+
                     }
                 }
             }
