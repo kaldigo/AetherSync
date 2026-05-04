@@ -33,6 +33,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
     private DateTime _lastTtlCheck = DateTime.MinValue;
     private DateTime _lastForcedDisableTime = DateTime.MinValue;
     private static readonly TimeSpan _disableCooldown = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan _autoRefreshGracePeriod = TimeSpan.FromMinutes(1);
     public TimeSpan? RemainingTtl => _remainingTtl;
     public TimeSpan? RemainingCooldown
     {
@@ -262,9 +263,14 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
     private void OnEnableBroadcast(EnableBroadcastMessage msg)
     {
-        _ = RequireConnectionAsync(nameof(OnEnableBroadcast), async () =>
+        _ = HandleEnableBroadcastAsync(msg);
+    }
+
+    private async Task HandleEnableBroadcastAsync(EnableBroadcastMessage msg)
+    {
+        try
         {
-            try
+            await RequireConnectionAsync(nameof(OnEnableBroadcast), async () =>
             {
                 GroupBroadcastRequestDto? groupDto = null;
                 if (_config.Current.SyncshellFinderEnabled && _config.Current.SelectedFinderSyncshell != null)
@@ -290,32 +296,28 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
                 _waitingForTtlFetch = true;
 
-                try
-                {
-                    TimeSpan? ttl = await GetBroadcastTtlAsync(msg.HashedCid).ConfigureAwait(false);
+                TimeSpan? ttl = await GetBroadcastTtlAsync(msg.HashedCid).ConfigureAwait(false);
 
-                    if (TryApplyBroadcastEnabled(ttl, "client request"))
-                    {
-                        _logger.LogDebug("Fetched TTL from server: {TTL}", ttl);
-                        Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Enabled Lightfinder for Player: {msg.HashedCid}")));
-                    }
-                    else
-                    {
-                        ApplyBroadcastDisabled(forcePublish: true);
-                        _logger.LogWarning("No valid TTL returned after enabling broadcast. Disabling.");
-                    }
-                }
-                finally
+                if (TryApplyBroadcastEnabled(ttl, "client request"))
                 {
-                    _waitingForTtlFetch = false;
+                    _logger.LogDebug("Fetched TTL from server: {TTL}", ttl);
+                    Mediator.Publish(new EventMessage(new Events.Event(nameof(LightFinderService), Services.Events.EventSeverity.Informational, $"Enabled Lightfinder for Player: {msg.HashedCid}")));
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to toggle broadcast for {Cid}", msg.HashedCid);
-                _waitingForTtlFetch = false;
-            }
-        });
+                else
+                {
+                    ApplyBroadcastDisabled(forcePublish: true);
+                    _logger.LogWarning("No valid TTL returned after enabling broadcast. Disabling.");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to toggle broadcast for {Cid}", msg.HashedCid);
+        }
+        finally
+        {
+            _waitingForTtlFetch = false;
+        }
     }
 
     private void OnBroadcastStatusChanged(BroadcastStatusChangedMessage msg)
@@ -515,9 +517,21 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                 }
 
                 DateTime expiry = _config.Current.BroadcastTtl;
-                TimeSpan remaining = expiry - DateTime.UtcNow;
-                _remainingTtl = remaining > TimeSpan.Zero ? remaining : null;
-                if (_remainingTtl == null)
+                _remainingTtl = expiry - DateTime.UtcNow;
+
+                if (_config.Current.LightfinderAutoRefresh && _remainingTtl <= _autoRefreshGracePeriod)
+                {
+                    _logger.LogInformation("Auto-refreshing Lightfinder before it expires");
+                    var hashedCid = await GetLocalHashedCidAsync(nameof(OnTick)).ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(hashedCid))
+                    {
+                        _logger.LogWarning("Auto-refresh - unable to resolve CID");
+                        return;
+                    }
+                    _waitingForTtlFetch = true; // will be reset by EnableBroadcast
+                    _mediator.Publish(new EnableBroadcastMessage(hashedCid, Enabled: true));
+                }
+                else if (_remainingTtl <= TimeSpan.Zero)
                 {
                     _logger.LogDebug("Broadcast TTL expired. Disabling broadcast locally.");
                     ApplyBroadcastDisabled(forcePublish: true);

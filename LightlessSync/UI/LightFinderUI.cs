@@ -278,7 +278,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                         var statusIcon = isBroadcasting ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.TimesCircle;
                         DrawStatusCell(statusIcon, statusColor, statusText, "Status", infoColor, scale);
 
-                        // Time remaining Cooldown cell
+                        // Time remaining / Cooldown cell
                         string timeValue;
                         string timeSub;
                         Vector4 timeColor;
@@ -290,9 +290,18 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                         }
                         else if (isBroadcasting && _broadcastService.RemainingTtl is { } remaining && remaining > TimeSpan.Zero)
                         {
-                            timeValue = $"{remaining:hh\\:mm\\:ss}";
-                            timeSub = "Time left";
-                            timeColor = UIColors.Get("LightlessYellow");
+                            if (_configService.Current.LightfinderAutoRefresh)
+                            {
+                                timeValue = "∞";
+                                timeSub = "Time left";
+                                timeColor = UIColors.Get("LightlessYellow");
+                            }
+                            else
+                            {
+                                timeValue = $"{remaining:hh\\:mm\\:ss}";
+                                timeSub = "Time left";
+                                timeColor = UIColors.Get("LightlessYellow");
+                            }
                         }
                         else
                         {
