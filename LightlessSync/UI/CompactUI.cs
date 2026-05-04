@@ -205,17 +205,17 @@ public class CompactUi : WindowMediatorSubscriberBase
             .Apply();
 
         InvalidateDrawFolders();
-        
+
         _animatedHeader.Height = 120f;
 
 #if DEBUG
         string dev = "Dev Build";
         var ver = Assembly.GetExecutingAssembly().GetName().Version!;
-        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build})###LightlessSyncMainUI";
+        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision})###LightlessSyncMainUI";
         Toggle();
 #else
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        WindowName = "Lightless Sync " + ver.Major + "." + ver.Minor + "." + ver.Build + "###LightlessSyncMainUI";
+        WindowName = $"Lightless Sync {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
