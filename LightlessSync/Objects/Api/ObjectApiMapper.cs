@@ -522,7 +522,10 @@ internal static class ObjectApiMapper
             model.SharedGroupPath,
             ToDto(model.Color),
             model.Transparency,
-            ToDto(model.OutlineColor)));
+            ToDto(model.OutlineColor),
+            model.HousingRowId,
+            model.ItemRowId,
+            model.AttachmentParentId));
 
     private static WorldObjectModelData ToDto(VfxModel model)
         => new(Vfx: new VfxModelData(
@@ -582,6 +585,9 @@ internal static class ObjectApiMapper
             Color = ToModel(model.Color),
             Transparency = model.Transparency,
             OutlineColor = ToOutlineColor(model.OutlineColor),
+            HousingRowId = model.HousingRowId,
+            ItemRowId = model.ItemRowId,
+            AttachmentParentId = model.AttachmentParentId,
         };
 
     private static FurnitureColorModel ToModel(FurnitureColorData color)

@@ -27,7 +27,6 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
 
     private readonly ILogger<LightFinderNativePlateHandler> _logger;
     private readonly IClientState _clientState;
-    private readonly IObjectTable _objectTable;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly NameplateUpdateHookService _nameplateUpdateHookService;
@@ -49,14 +48,12 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
         IClientState clientState,
         LightlessConfigService configService,
         LightlessMediator mediator,
-        IObjectTable objectTable,
         PairUiService pairUiService,
         NameplateUpdateHookService nameplateUpdateHookService) : base(logger, mediator)
     {
         _logger = logger;
         _clientState = clientState;
         _configService = configService;
-        _objectTable = objectTable;
         _pairUiService = pairUiService;
         _nameplateUpdateHookService = nameplateUpdateHookService;
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
@@ -313,9 +310,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
             if (cid == null || !_activeBroadcastingCids.Contains(cid))
                 continue;
 
-            var local = _objectTable.LocalPlayer;
-            if (!config.LightfinderLabelShowOwn && local != null &&
-                objectInfo->GameObject->GetGameObjectId() == local.GameObjectId)
+            if (!config.LightfinderLabelShowOwn && NativeGameObjectUtils.IsLocalPlayer(objectInfo->GameObject))
                 continue;
 
             var hidePaired = !config.LightfinderLabelShowPaired;

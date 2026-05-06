@@ -5,7 +5,6 @@ using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -42,22 +41,12 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         bool HooksActive,
         bool IsGpose);
 
-    public enum ObjectDrawCondition
-    {
-        None,
-        ObjectZero,
-        DrawObjectZero,
-        RenderFlags,
-        ModelInSlotLoaded,
-        ModelFilesInSlotLoaded,
-    }
-
     public readonly record struct ObjectRuntimeState(
         nint Address,
         ushort ObjectIndex,
-        ObjectDrawCondition DrawCondition)
+        NativeObjectDrawCondition DrawCondition)
     {
-        public bool IsReady => Address != nint.Zero && DrawCondition == ObjectDrawCondition.None;
+        public bool IsReady => Address != nint.Zero && DrawCondition == NativeObjectDrawCondition.None;
     }
 
     private readonly ILogger<ActorObjectService> _logger;
@@ -68,6 +57,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly LightlessMediator _mediator;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly DrawObjectTrackingService _drawObjectTracking;
+    private readonly bool _isWine;
 
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _trackedActors = new();
     private readonly ConcurrentDictionary<nint, byte> _renderedPlayers = new();
@@ -86,6 +76,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private Hook<Character.Delegates.Dtor>? _onDestructorHook;
     private Hook<Companion.Delegates.OnInitialize>? _onCompanionInitializeHook;
     private Hook<Companion.Delegates.Terminate>? _onCompanionTerminateHook;
+    private Hook<Companion.Delegates.Dtor>? _onCompanionDestructorHook;
 
     private bool _hooksActive;
 
@@ -107,6 +98,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _mediator = mediator;
         _performanceCollector = performanceCollector;
         _drawObjectTracking = drawObjectTracking;
+        _isWine = Dalamud.Utility.Util.IsWine();
 
         _mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearTrackingState());
         _mediator.Subscribe<GposeStartMessage>(this, _ => UpdateVisiblePlayersByHashFromSnapshot());
@@ -232,7 +224,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return false;
         }
 
-        return TryGetHashedCidFromPointerInternal(address, out hashedCid);
+        return TryGetHashedCidFromAddressInternal(address, out hashedCid);
     }
 
     public async Task<(bool Success, string HashedCid)> TryGetHashedCidFromAddressAsync(nint address)
@@ -244,13 +236,13 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         if (_framework.IsInFrameworkUpdateThread)
         {
-            var success = TryGetHashedCidFromPointerInternal(address, out var hashedCid);
+            var success = TryGetHashedCidFromAddressInternal(address, out var hashedCid);
             return (success, hashedCid);
         }
 
         return await _framework.RunOnFrameworkThread(() =>
         {
-            var success = TryGetHashedCidFromPointerInternal(address, out var candidate);
+            var success = TryGetHashedCidFromAddressInternal(address, out var candidate);
             return (success, candidate);
         }).ConfigureAwait(false);
     }
@@ -305,6 +297,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     public bool TryGetOwnedActor(uint ownerEntityId, LightlessObjectKind? kindFilter, out ActorDescriptor descriptor)
     {
         descriptor = default;
+        if (!ActorEntityIdUtils.IsValid(ownerEntityId))
+            return false;
+
         if (!Snapshot.ByOwnerEntityId.TryGetValue(ownerEntityId, out var candidates))
             return false;
 
@@ -422,7 +417,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     {
         address = nint.Zero;
         objectIndex = 0;
-        if (ownerEntityId == 0)
+        if (!ActorEntityIdUtils.IsValid(ownerEntityId))
             return false;
 
         var ownedSlotsByOwner = Volatile.Read(ref _ownedSlotsByOwner);
@@ -480,10 +475,11 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     public bool IsLocalOwnerEntity(uint ownerEntityId)
     {
-        if (ownerEntityId == 0)
+        if (!ActorEntityIdUtils.IsValid(ownerEntityId))
             return false;
 
-        return Volatile.Read(ref _ownedSlotState).Player.OwnerEntityId == ownerEntityId;
+        var localOwnerEntityId = Volatile.Read(ref _ownedSlotState).Player.OwnerEntityId;
+        return ActorEntityIdUtils.IsValid(localOwnerEntityId) && localOwnerEntityId == ownerEntityId;
     }
 
     public async Task<bool> WaitForFullyLoadedAsync(
@@ -601,21 +597,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (address == nint.Zero)
             return false;
 
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return false;
-
-        var indexedObject = (GameObject*)address;
-        if (indexedObject == null)
-            return false;
-
-        var objectIndex = indexedObject->ObjectIndex;
-        var objects = manager->Objects.IndexSorted;
-        if (objectIndex >= objects.Length)
-            return false;
-
-        var objectAtIndex = objects[objectIndex].Value;
-        if (objectAtIndex == null || (nint)objectAtIndex != address)
+        if (!TryFindLiveGameObjectByAddress(address, out var objectAtIndex))
             return false;
 
         var objectKind = (DalamudObjectKind)objectAtIndex->ObjectKind;
@@ -697,31 +679,51 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (_hooksActive)
             return;
 
+        var characterInitializeAddress = (nint)Character.StaticVirtualTablePointer->OnInitialize;
         _onInitializeHook = _interop.HookFromAddress<Character.Delegates.OnInitialize>(
-            (nint)Character.StaticVirtualTablePointer->OnInitialize,
+            characterInitializeAddress,
             OnCharacterInitialized);
 
+        var characterTerminateAddress = (nint)Character.StaticVirtualTablePointer->Terminate;
         _onTerminateHook = _interop.HookFromAddress<Character.Delegates.Terminate>(
-            (nint)Character.StaticVirtualTablePointer->Terminate,
+            characterTerminateAddress,
             OnCharacterTerminated);
 
+        var characterDestructorAddress = (nint)Character.StaticVirtualTablePointer->Dtor;
         _onDestructorHook = _interop.HookFromAddress<Character.Delegates.Dtor>(
-            (nint)Character.StaticVirtualTablePointer->Dtor,
+            characterDestructorAddress,
             OnCharacterDisposed);
 
-        _onCompanionInitializeHook = _interop.HookFromAddress<Companion.Delegates.OnInitialize>(
-            (nint)Companion.StaticVirtualTablePointer->OnInitialize,
-            OnCompanionInitialized);
+        var companionInitializeAddress = (nint)Companion.StaticVirtualTablePointer->OnInitialize;
+        if (companionInitializeAddress != characterInitializeAddress)
+        {
+            _onCompanionInitializeHook = _interop.HookFromAddress<Companion.Delegates.OnInitialize>(
+                companionInitializeAddress,
+                OnCompanionInitialized);
+        }
 
-        _onCompanionTerminateHook = _interop.HookFromAddress<Companion.Delegates.Terminate>(
-            (nint)Companion.StaticVirtualTablePointer->Terminate,
-            OnCompanionTerminated);
+        var companionTerminateAddress = (nint)Companion.StaticVirtualTablePointer->Terminate;
+        if (companionTerminateAddress != characterTerminateAddress)
+        {
+            _onCompanionTerminateHook = _interop.HookFromAddress<Companion.Delegates.Terminate>(
+                companionTerminateAddress,
+                OnCompanionTerminated);
+        }
+
+        var companionDestructorAddress = (nint)Companion.StaticVirtualTablePointer->Dtor;
+        if (companionDestructorAddress != characterDestructorAddress)
+        {
+            _onCompanionDestructorHook = _interop.HookFromAddress<Companion.Delegates.Dtor>(
+                companionDestructorAddress,
+                OnCompanionDisposed);
+        }
 
         _onInitializeHook.Enable();
         _onTerminateHook.Enable();
         _onDestructorHook.Enable();
-        _onCompanionInitializeHook.Enable();
-        _onCompanionTerminateHook.Enable();
+        _onCompanionInitializeHook?.Enable();
+        _onCompanionTerminateHook?.Enable();
+        _onCompanionDestructorHook?.Enable();
 
         _hooksActive = true;
         _logger.LogTrace("ActorObjectService hooks enabled.");
@@ -730,20 +732,20 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private unsafe void OnCharacterInitialized(Character* chara)
     {
         ExecuteOriginal(() => _onInitializeHook!.Original(chara), "Error invoking original character initialize.");
-        QueueTrack((GameObject*)chara);
+        TrackLifecycleObject((GameObject*)chara);
     }
 
     private unsafe void OnCharacterTerminated(Character* chara)
     {
         var address = (nint)chara;
-        UntrackImmediately(address);
+        UntrackLifecycleAddress(address);
         ExecuteOriginal(() => _onTerminateHook!.Original(chara), "Error invoking original character terminate.");
     }
 
     private unsafe GameObject* OnCharacterDisposed(Character* chara, byte freeMemory)
     {
         var address = (nint)chara;
-        UntrackImmediately(address);
+        UntrackLifecycleAddress(address);
         try
         {
             return _onDestructorHook!.Original(chara, freeMemory);
@@ -758,26 +760,42 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private unsafe void OnCompanionInitialized(Companion* companion)
     {
         ExecuteOriginal(() => _onCompanionInitializeHook!.Original(companion), "Error invoking original companion initialize.");
-        QueueTrack((GameObject*)companion);
+        TrackLifecycleObject((GameObject*)companion);
     }
 
     private unsafe void OnCompanionTerminated(Companion* companion)
     {
         var address = (nint)companion;
-        UntrackImmediately(address);
+        UntrackLifecycleAddress(address);
         ExecuteOriginal(() => _onCompanionTerminateHook!.Original(companion), "Error invoking original companion terminate.");
     }
 
-    private unsafe void QueueTrack(GameObject* gameObject)
+    private unsafe GameObject* OnCompanionDisposed(Companion* companion, byte freeMemory)
+    {
+        var address = (nint)companion;
+        UntrackLifecycleAddress(address);
+        try
+        {
+            return _onCompanionDestructorHook!.Original(companion, freeMemory);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error invoking original companion destructor.");
+            return null;
+        }
+    }
+
+    private unsafe void TrackLifecycleObject(GameObject* gameObject)
     {
         if (gameObject == null)
             return;
 
         var address = (nint)gameObject;
-        _ = _framework.RunOnFrameworkThread(() => TrackGameObject((GameObject*)address));
+        var objectIndex = gameObject->ObjectIndex;
+        _ = _framework.RunOnFrameworkThread(() => TrackGameObject(address, objectIndex));
     }
 
-    private void UntrackImmediately(nint address)
+    private void UntrackLifecycleAddress(nint address)
     {
         if (address == nint.Zero)
             return;
@@ -792,12 +810,12 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return;
 
         var localPlayerAddress = GetLocalPlayerAddress();
-        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        var localEntityId = localPlayerAddress != nint.Zero ? ActorEntityIdUtils.Normalize(((Character*)localPlayerAddress)->EntityId) : 0;
         var objects = manager->Objects.IndexSorted;
         for (var i = 0; i < objects.Length; i++)
         {
             var gameObject = objects[i].Value;
-            if (gameObject == null)
+            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
                 continue;
 
             var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
@@ -825,6 +843,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return;
 
         TrackDescriptor(descriptor);
+    }
+
+    private unsafe void TrackGameObject(nint address, ushort objectIndex)
+    {
+        if (!NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, address, out var gameObject))
+            return;
+
+        TrackGameObject(gameObject);
     }
 
     private void TrackDescriptor(ActorDescriptor descriptor)
@@ -944,10 +970,12 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         }
 
         var anyMutation = false;
+        var removedByAddress = new Dictionary<nint, ActorDescriptor>();
         foreach (var descriptor in removeByAddress.Values)
         {
             if (RemoveDescriptorInternal(descriptor))
             {
+                removedByAddress[descriptor.Address] = descriptor;
                 anyMutation = true;
             }
         }
@@ -987,6 +1015,11 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         foreach (var descriptor in untrackedDescriptors.Values)
         {
             PublishAddressUntracked(descriptor);
+        }
+
+        foreach (var descriptor in removedByAddress.Values)
+        {
+            PublishOwnedUntracked(descriptor);
         }
 
         foreach (var (oldDescriptor, newDescriptor) in plan.Replacements)
@@ -1036,7 +1069,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!_trackedActors.TryRemove(descriptor.Address, out var removed))
             return false;
 
-        PublishOwnedUntracked(removed);
         _ = ClearRenderedAddress(removed.Address);
         return true;
     }
@@ -1085,8 +1117,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         var hash = descriptor.HashedContentId;
         if (string.IsNullOrEmpty(hash)
-            && descriptor.Address != nint.Zero
-            && TryGetHashedCidFromPointerInternal(descriptor.Address, out var liveHash))
+            && TryGetHashedCidFromDescriptor(descriptor, out var liveHash))
         {
             hash = liveHash;
         }
@@ -1104,7 +1135,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         var snapshot = Snapshot;
         if (snapshot.PlayersByHash.TryGetValue(hash, out var trackedByHash)
-            && TryGetHashedCidFromPointerInternal(trackedByHash.Address, out var trackedHash)
+            && TryGetHashedCidFromDescriptor(trackedByHash, out var trackedHash)
             && !string.IsNullOrEmpty(trackedHash)
             && string.Equals(trackedHash, hash, StringComparison.OrdinalIgnoreCase))
         {
@@ -1120,7 +1151,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         for (var i = 0; i < players.Count; i++)
         {
             var tracked = players[i];
-            if (!TryGetHashedCidFromPointerInternal(tracked.Address, out var liveHash))
+            if (!TryGetHashedCidFromDescriptor(tracked, out var liveHash))
                 continue;
 
             if (string.IsNullOrEmpty(liveHash) || !string.Equals(liveHash, hash, StringComparison.OrdinalIgnoreCase))
@@ -1206,12 +1237,21 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var gposeCount = 0;
         var renderedPlayerCount = 0;
         var renderedCompanionCount = 0;
+        var ownerPlayerByEntityId = new Dictionary<uint, ActorDescriptor>();
 
         foreach (var descriptor in descriptors)
         {
             if (descriptor.ObjectKind == DalamudObjectKind.Pc)
             {
                 playerCount++;
+
+                if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId)
+                    && !string.IsNullOrEmpty(descriptor.HashedContentId)
+                    && (!ownerPlayerByEntityId.TryGetValue(descriptor.OwnerEntityId, out var existingOwner)
+                        || IsBetterNameMatch(descriptor, existingOwner)))
+                {
+                    ownerPlayerByEntityId[descriptor.OwnerEntityId] = descriptor;
+                }
             }
 
             if (descriptor.OwnedKind is not null)
@@ -1251,6 +1291,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var ownedAddresses = new nint[ownedCount];
         var ownedMap = new Dictionary<nint, LightlessObjectKind>(ownedCount);
 
+        var previousOwnedSlotsByOwner = Volatile.Read(ref _ownedSlotsByOwner);
         var ownedSlotsByOwner = new Dictionary<uint, OwnedSlotState>();
         var localOwnerEntityId = 0u;
 
@@ -1303,7 +1344,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             if (descriptor.OwnedKind is not { } ownedKind)
             {
                 descriptorsByAddress[descriptor.Address] = descriptor;
-                if (descriptor.OwnerEntityId != 0)
+                if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
                 {
                     if (!descriptorsByOwnerEntity.TryGetValue(descriptor.OwnerEntityId, out var ownerDescriptors))
                     {
@@ -1320,8 +1361,9 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             ownedAddresses[ownedIndex] = descriptor.Address;
             ownedMap[descriptor.Address] = ownedKind;
 
-            if (descriptor.OwnerEntityId != 0)
+            if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
             {
+                var ownerIdent = ResolveOwnerIdent(descriptor, ownedKind, ownerPlayerByEntityId, previousOwnedSlotsByOwner);
                 if (!ownedSlotsByOwner.TryGetValue(descriptor.OwnerEntityId, out var ownerOwnedSlots))
                 {
                     ownerOwnedSlots = OwnedSlotState.Empty;
@@ -1334,7 +1376,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Player = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, descriptor.HashedContentId),
+                                Player = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
                             };
                         }
                         break;
@@ -1343,7 +1385,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Pet = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, descriptor.HashedContentId),
+                                Pet = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
                             };
                         }
                         break;
@@ -1352,7 +1394,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                MinionOrMount = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, descriptor.HashedContentId),
+                                MinionOrMount = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
                             };
                         }
                         break;
@@ -1361,7 +1403,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                         {
                             ownerOwnedSlots = ownerOwnedSlots with
                             {
-                                Companion = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, descriptor.HashedContentId),
+                                Companion = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
                             };
                         }
                         break;
@@ -1371,7 +1413,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             }
 
             descriptorsByAddress[descriptor.Address] = descriptor;
-            if (descriptor.OwnerEntityId != 0)
+            if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
             {
                 if (!descriptorsByOwnerEntity.TryGetValue(descriptor.OwnerEntityId, out var ownerDescriptors))
                 {
@@ -1391,7 +1433,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             ownerEntityView[ownerEntityId] = ownerDescriptors.ToArray();
         }
 
-        var nextOwnedSlotState = localOwnerEntityId != 0 && ownedSlotsByOwner.TryGetValue(localOwnerEntityId, out var localOwnedSlots)
+        var nextOwnedSlotState = ActorEntityIdUtils.IsValid(localOwnerEntityId) && ownedSlotsByOwner.TryGetValue(localOwnerEntityId, out var localOwnedSlots)
             ? localOwnedSlots
             : OwnedSlotState.Empty;
 
@@ -1408,8 +1450,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var nextActorGeneration = Snapshot.Generation + 1;
         var nextGposeGeneration = CurrentGposeSnapshot.Generation + 1;
 
-        var previousOwnedSlots = Volatile.Read(ref _ownedSlotState);
-        var previousOwnedSlotsByOwner = Volatile.Read(ref _ownedSlotsByOwner);
         Volatile.Write(ref _ownedSlotState, nextOwnedSlotState);
         Volatile.Write(ref _ownedSlotsByOwner, ownedSlotsByOwner);
         Volatile.Write(ref _snapshot, new ActorSnapshot(
@@ -1442,6 +1482,52 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return false;
 
         return candidate.ObjectIndex < current.ObjectIndex;
+    }
+
+    private static string? ResolveOwnerIdent(
+        ActorDescriptor descriptor,
+        LightlessObjectKind ownedKind,
+        IReadOnlyDictionary<uint, ActorDescriptor> ownerPlayerByEntityId,
+        IReadOnlyDictionary<uint, OwnedSlotState> previousOwnedSlotsByOwner)
+    {
+        if (!ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
+            return null;
+
+        if (descriptor.OwnedKind == LightlessObjectKind.Player && !string.IsNullOrEmpty(descriptor.HashedContentId))
+            return descriptor.HashedContentId;
+
+        return ownerPlayerByEntityId.TryGetValue(descriptor.OwnerEntityId, out var ownerDescriptor)
+            && !string.IsNullOrEmpty(ownerDescriptor.HashedContentId)
+            ? ownerDescriptor.HashedContentId
+            : ResolvePreviousOwnerIdent(descriptor, ownedKind, previousOwnedSlotsByOwner);
+    }
+
+    private static string? ResolvePreviousOwnerIdent(
+        ActorDescriptor descriptor,
+        LightlessObjectKind ownedKind,
+        IReadOnlyDictionary<uint, OwnedSlotState> previousOwnedSlotsByOwner)
+    {
+        if (!previousOwnedSlotsByOwner.TryGetValue(descriptor.OwnerEntityId, out var previousSlots))
+            return null;
+
+        var previousSlot = ownedKind switch
+        {
+            LightlessObjectKind.Player => previousSlots.Player,
+            LightlessObjectKind.Pet => previousSlots.Pet,
+            LightlessObjectKind.MinionOrMount => previousSlots.MinionOrMount,
+            LightlessObjectKind.Companion => previousSlots.Companion,
+            _ => OwnedSlotEntry.Empty,
+        };
+
+        if (previousSlot.Address != descriptor.Address
+            || previousSlot.ObjectIndex != descriptor.ObjectIndex
+            || previousSlot.OwnerEntityId != descriptor.OwnerEntityId
+            || string.IsNullOrEmpty(previousSlot.OwnerIdent))
+        {
+            return null;
+        }
+
+        return previousSlot.OwnerIdent;
     }
 
     private void PublishOwnedSlotChanges(IReadOnlyDictionary<uint, OwnedSlotState> previous, IReadOnlyDictionary<uint, OwnedSlotState> current)
@@ -1478,8 +1564,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             current.Address != nint.Zero ? current.ObjectIndex : (ushort)0,
             previous.OwnerEntityId,
             current.OwnerEntityId,
-            previous.HashedContentId,
-            current.HashedContentId);
+            previous.OwnerIdent,
+            current.OwnerIdent);
         if (_framework.IsInFrameworkUpdateThread)
         {
             _mediator.Publish(message);
@@ -1586,25 +1672,29 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             || _onTerminateHook is not null
             || _onDestructorHook is not null
             || _onCompanionInitializeHook is not null
-            || _onCompanionTerminateHook is not null;
+            || _onCompanionTerminateHook is not null
+            || _onCompanionDestructorHook is not null;
 
         _onInitializeHook?.Disable();
         _onTerminateHook?.Disable();
         _onDestructorHook?.Disable();
         _onCompanionInitializeHook?.Disable();
         _onCompanionTerminateHook?.Disable();
+        _onCompanionDestructorHook?.Disable();
 
         _onInitializeHook?.Dispose();
         _onTerminateHook?.Dispose();
         _onDestructorHook?.Dispose();
         _onCompanionInitializeHook?.Dispose();
         _onCompanionTerminateHook?.Dispose();
+        _onCompanionDestructorHook?.Dispose();
 
         _onInitializeHook = null;
         _onTerminateHook = null;
         _onDestructorHook = null;
         _onCompanionInitializeHook = null;
         _onCompanionTerminateHook = null;
+        _onCompanionDestructorHook = null;
 
         _hooksActive = false;
 
@@ -1623,6 +1713,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         Volatile.Write(ref _visiblePlayersByHash, new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase));
         Volatile.Write(ref _visibilityGeneration, 0);
         Volatile.Write(ref _ownedSlotState, OwnedSlotState.Empty);
+        Volatile.Write(ref _ownedSlotsByOwner, new Dictionary<uint, OwnedSlotState>());
         Volatile.Write(ref _snapshot, ActorSnapshot.Empty);
         Volatile.Write(ref _gposeSnapshot, GposeSnapshot.Empty);
     }
@@ -1682,19 +1773,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (address == nint.Zero)
             return false;
 
-        if (Snapshot.ByAddress.TryGetValue(address, out var descriptor))
-        {
-            var candidateAddress = GetObjectAddressByIndex(descriptor.ObjectIndex);
-            if (candidateAddress == address)
-            {
-                gameObject = (GameObject*)candidateAddress;
-                return true;
-            }
-
-            return false;
-        }
-
-        return false;
+        return Snapshot.ByAddress.TryGetValue(address, out var descriptor)
+            && TryGetGameObjectByDescriptor(descriptor, out gameObject);
     }
 
     private unsafe bool TryPromoteAddressMismatchReplacement(ActorDescriptor trackedDescriptor, nint candidateAddress, out nint replacementAddress)
@@ -1765,14 +1845,14 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return false;
 
         var localPlayerAddress = GetLocalPlayerAddress();
-        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        var localEntityId = localPlayerAddress != nint.Zero ? ActorEntityIdUtils.Normalize(((Character*)localPlayerAddress)->EntityId) : 0;
         var objects = manager->Objects.IndexSorted;
         var found = false;
         var best = default(ActorDescriptor);
         for (var i = 0; i < objects.Length; i++)
         {
             var gameObject = objects[i].Value;
-            if (gameObject == null)
+            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
                 continue;
 
             var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
@@ -1844,7 +1924,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return false;
 
         var localPlayerAddress = GetLocalPlayerAddress();
-        var localEntityId = localPlayerAddress != nint.Zero ? ((Character*)localPlayerAddress)->EntityId : 0;
+        var localEntityId = localPlayerAddress != nint.Zero ? ActorEntityIdUtils.Normalize(((Character*)localPlayerAddress)->EntityId) : 0;
         if (BuildDescriptor(gameObject, objectKind, localPlayerAddress, localEntityId) is not { } built)
             return false;
 
@@ -1888,89 +1968,71 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         if (objectKind == DalamudObjectKind.Pc)
         {
-            var entityId = ((Character*)gameObject)->EntityId;
+            var entityId = ActorEntityIdUtils.Normalize(((Character*)gameObject)->EntityId);
             return (LightlessObjectKind.Player, entityId);
         }
 
-        var ownerId = ResolveOwnerId(gameObject);
-        var resolvedOwner = ownerId != 0 ? ownerId : localEntityId;
-
         if (PairOwnedObjectTrackingRules.TryResolveLocalOwnedObjectKind(gameObject, address, objectKind, localPlayerAddress, out var ownedKind))
         {
-            return (ownedKind, resolvedOwner);
+            var ownerId = objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion
+                ? ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)gameObject)
+                : ActorEntityIdUtils.ResolveOwnerId(gameObject);
+            var resolvedOwner = ActorEntityIdUtils.IsValid(ownerId) ? ownerId : localEntityId;
+            return ActorEntityIdUtils.IsValid(resolvedOwner) ? (ownedKind, resolvedOwner) : (null, 0);
         }
 
-        if (resolvedOwner == 0)
-            return (null, ownerId);
-
         if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion)
-            return (LightlessObjectKind.MinionOrMount, resolvedOwner);
+        {
+            var ownerId = ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)gameObject);
+            return ActorEntityIdUtils.IsValid(ownerId) ? (LightlessObjectKind.MinionOrMount, ownerId) : (null, 0);
+        }
 
         if (objectKind == DalamudObjectKind.BattleNpc)
         {
+            var ownerId = ActorEntityIdUtils.ResolveOwnerId(gameObject);
+            if (!ActorEntityIdUtils.IsValid(ownerId))
+                return (null, 0);
+
             var subKind = gameObject->BattleNpcSubKind;
             if (subKind == BattleNpcSubKind.Pet)
-                return (LightlessObjectKind.Pet, resolvedOwner);
+                return (LightlessObjectKind.Pet, ownerId);
             if (subKind == BattleNpcSubKind.Buddy)
-                return (LightlessObjectKind.Companion, resolvedOwner);
+                return (LightlessObjectKind.Companion, ownerId);
         }
 
-        return (null, resolvedOwner);
+        return (null, 0);
     }
 
     private static unsafe nint GetLocalPlayerAddress()
     {
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
+        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
             return nint.Zero;
 
-        var objects = manager->Objects.IndexSorted;
-        if (objects.Length == 0)
-            return nint.Zero;
-
-        var obj = objects[0].Value;
-        if (obj == null)
-            return nint.Zero;
-
-        return (DalamudObjectKind)obj->ObjectKind == DalamudObjectKind.Pc ? (nint)obj : nint.Zero;
+        return (nint)localPlayer;
     }
 
     private static unsafe nint GetObjectAddressByIndex(ushort objectIndex)
+        => NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, nint.Zero, out var obj) ? (nint)obj : nint.Zero;
+
+    private static unsafe bool TryGetGameObjectByDescriptor(ActorDescriptor descriptor, out GameObject* gameObject)
     {
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return nint.Zero;
+        gameObject = null;
+        if (descriptor.Address == nint.Zero)
+            return false;
 
-        var objects = manager->Objects.IndexSorted;
-        if (objectIndex >= objects.Length)
-            return nint.Zero;
-
-        var obj = objects[objectIndex].Value;
-        return obj != null ? (nint)obj : nint.Zero;
+        return NativeGameObjectUtils.TryGetGameObjectByIndex(descriptor.ObjectIndex, descriptor.Address, out gameObject);
     }
 
-    private const uint InvalidObjectId = 0xE0000000u;
-
-    private static unsafe uint ResolveOwnerId(GameObject* gameObject)
+    private unsafe bool TryFindLiveGameObjectByAddress(nint address, out GameObject* gameObject)
     {
-        if (gameObject == null)
-            return 0;
+        gameObject = null;
+        if (address == nint.Zero)
+            return false;
 
-        if (gameObject->OwnerId != 0 && gameObject->OwnerId != InvalidObjectId)
-            return gameObject->OwnerId;
-
-        var character = (Character*)gameObject;
-        if (character == null)
-            return 0;
-
-        if (character->CompanionOwnerId != 0 && character->CompanionOwnerId != InvalidObjectId)
-            return character->CompanionOwnerId;
-
-        var parent = character->GetParentCharacter();
-        if (parent == null)
-            return 0;
-
-        return parent->EntityId != InvalidObjectId ? parent->EntityId : 0;
+        var preferredIndex = Snapshot.ByAddress.TryGetValue(address, out var descriptor)
+            ? descriptor.ObjectIndex
+            : (ushort)0;
+        return NativeGameObjectUtils.TryFindGameObjectByAddress(address, preferredIndex, out gameObject);
     }
 
     private static bool ShouldPublishUntrack(ActorDescriptor existing, ActorDescriptor updated)
@@ -2026,6 +2088,30 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return true;
     }
 
+    private unsafe bool TryGetHashedCidFromAddressInternal(nint address, out string hashedCid)
+    {
+        hashedCid = string.Empty;
+        if (!TryFindLiveGameObjectByAddress(address, out var gameObject))
+            return false;
+
+        if ((DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+            return false;
+
+        return TryGetHashedCidFromPointerInternal((nint)gameObject, out hashedCid);
+    }
+
+    private static unsafe bool TryGetHashedCidFromDescriptor(ActorDescriptor descriptor, out string hashedCid)
+    {
+        hashedCid = string.Empty;
+        if (descriptor.ObjectKind != DalamudObjectKind.Pc)
+            return false;
+
+        if (!TryGetGameObjectByDescriptor(descriptor, out var gameObject))
+            return false;
+
+        return TryGetHashedCidFromPointerInternal((nint)gameObject, out hashedCid);
+    }
+
     private unsafe bool TryGetObjectRuntimeStateInternal(nint address, out ObjectRuntimeState state)
     {
         state = default;
@@ -2035,7 +2121,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (!TryGetGameObjectByAddress(address, out var gameObject))
             return false;
 
-        state = new ObjectRuntimeState(address, gameObject->ObjectIndex, GetObjectDrawCondition(gameObject));
+        state = new ObjectRuntimeState(address, gameObject->ObjectIndex, NativeGameObjectUtils.GetDrawCondition(gameObject, _isWine));
         return true;
     }
 
@@ -2045,28 +2131,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return LoadState.Invalid;
 
         return new LoadState(true, state.IsReady);
-    }
-
-    private static unsafe ObjectDrawCondition GetObjectDrawCondition(GameObject* gameObject)
-    {
-        if (gameObject == null)
-            return ObjectDrawCondition.ObjectZero;
-
-        var drawObject = gameObject->DrawObject;
-        if (drawObject == null)
-            return ObjectDrawCondition.DrawObjectZero;
-
-        if ((ulong)gameObject->RenderFlags == 2048)
-            return ObjectDrawCondition.RenderFlags;
-
-        var characterBase = (CharacterBase*)drawObject;
-        if (characterBase->HasModelInSlotLoaded != 0)
-            return ObjectDrawCondition.ModelInSlotLoaded;
-
-        if (characterBase->HasModelFilesInSlotLoaded != 0)
-            return ObjectDrawCondition.ModelFilesInSlotLoaded;
-
-        return ObjectDrawCondition.None;
     }
 
     private void ExecuteOriginal(Action action, string errorMessage)
@@ -2102,7 +2166,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct OwnedSlotEntry(nint Address, uint OwnerEntityId, ushort ObjectIndex, string? HashedContentId)
+    private readonly record struct OwnedSlotEntry(nint Address, uint OwnerEntityId, ushort ObjectIndex, string? OwnerIdent)
     {
         public static OwnedSlotEntry Empty => new(nint.Zero, 0, ushort.MaxValue, null);
     }

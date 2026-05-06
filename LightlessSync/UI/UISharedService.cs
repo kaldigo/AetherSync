@@ -27,9 +27,6 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
-using System;
-using System.Collections.Generic;
-using System.IdentityModel.Tokens.Jwt;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -60,19 +57,17 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly ITextureProvider _textureProvider;
     private readonly TokenProvider _tokenProvider;
+    private readonly OAuthProviderUiState _discordOAuth = new();
+    private readonly OAuthProviderUiDefinition _discordOAuthDefinition;
+    private readonly OAuthProviderUiState _xivAuthOAuth = new();
+    private readonly OAuthProviderUiDefinition _xivAuthOAuthDefinition;
     private bool _brioExists = false;
     private bool _cacheDirectoryHasOtherFilesThanCache = false;
     private bool _cacheDirectoryIsValidPath = true;
     private bool _customizePlusExists = false;
     private string _customServerName = "";
     private string _customServerUri = "";
-    private Task<Uri?>? _discordOAuthCheck;
-    private Task<string?>? _discordOAuthGetCode;
-    private CancellationTokenSource _discordOAuthGetCts = new();
-    private Task<Dictionary<string, string>>? _discordOAuthUIDs;
-    private Task<Uri?>? _xivAuthOAuthCheck;
-    private Task<string?>? _xivAuthOAuthGetCode;
-    private CancellationTokenSource _xivAuthOAuthGetCts = new();
+    private OAuthUidRefreshState? _oauthUidRefresh;
     private bool _glamourerExists = false;
     private bool _heelsExists = false;
     private bool _honorificExists = false;
@@ -105,6 +100,38 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _localization = localization;
         _serverConfigurationManager = serverManager;
         _tokenProvider = tokenProvider;
+        _discordOAuthDefinition = new(
+            State: _discordOAuth,
+            CheckSupportButtonLabel: "Check if Server supports Discord OAuth2",
+            CheckingCompatibilityText: "Checking OAuth2 compatibility",
+            CompatibleText: "Server is compatible with Discord OAuth2",
+            IncompatibleText: "Server is not compatible with Discord OAuth2",
+            AuthenticateButtonLabel: "Authenticate with Server",
+            BrowserText: "A browser window has been opened, follow it to authenticate. Click the button below if you accidentally closed the window and need to restart the authentication.",
+            CompletedText: "Discord OAuth is completed, status: ",
+            LinkedAccountLabel: "this linked OAuth2 account",
+            CheckConnectionButtonLabel: "Check Discord Connection",
+            StaleText: "The OAuth2 token is stale and expired. Please renew the OAuth2 connection.",
+            RenewConnectionButtonLabel: "Renew OAuth2 connection",
+            CheckEndpointAsync: _serverConfigurationManager.CheckDiscordOAuth,
+            GetTokenAsync: _serverConfigurationManager.GetDiscordOAuthToken,
+            GetLinkedText: server => $"OAuth2 is enabled, linked to: Discord User {_serverConfigurationManager.GetDiscordUserFromToken(server)}");
+        _xivAuthOAuthDefinition = new(
+            State: _xivAuthOAuth,
+            CheckSupportButtonLabel: "Check if Server supports XIVAuth",
+            CheckingCompatibilityText: "Checking XIVAuth compatibility",
+            CompatibleText: "Server is compatible with XIVAuth",
+            IncompatibleText: "Server is not compatible with XIVAuth",
+            AuthenticateButtonLabel: "Authenticate with XIVAuth",
+            BrowserText: "A browser window has been opened, follow it to authenticate with XIVAuth. Click the button below if you accidentally closed the window and need to restart the authentication.",
+            CompletedText: "XIVAuth OAuth is completed, status: ",
+            LinkedAccountLabel: "this linked XIVAuth account",
+            CheckConnectionButtonLabel: "Check XIVAuth Connection",
+            StaleText: "The OAuth2 token is stale and expired. Please renew the XIVAuth connection.",
+            RenewConnectionButtonLabel: "Renew XIVAuth connection",
+            CheckEndpointAsync: _serverConfigurationManager.CheckXIVAuthOAuth,
+            GetTokenAsync: _serverConfigurationManager.GetXIVAuthOAuthToken,
+            GetLinkedText: server => $"XIVAuth is enabled, linked to: {_serverConfigurationManager.GetUserFromOAuthToken(server)}");
         _localization.SetupWithLangCode("en");
 
         _isDirectoryWritable = IsDirectoryWritable(_configService.Current.CacheFolder);
@@ -1590,342 +1617,156 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     }
 
     public void DrawOAuth(ServerStorage selectedServer, float? contentStartX = null)
-    {
-        var oauthToken = selectedServer.OAuthToken;
-        using var indent = ImRaii.PushIndent(contentStartX.HasValue ? 0f : 10f);
-        if (oauthToken == null)
-        {
-            if (_discordOAuthCheck == null)
-            {
-                SetOptionalContentStart(contentStartX);
-                if (IconTextButton(FontAwesomeIcon.QuestionCircle, "Check if Server supports Discord OAuth2"))
-                {
-                    _discordOAuthCheck = _serverConfigurationManager.CheckDiscordOAuth(selectedServer.ServerUri);
-                }
-            }
-            else
-            {
-                if (!_discordOAuthCheck.IsCompleted)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    ColorTextWrapped($"Checking OAuth2 compatibility with {selectedServer.ServerUri}", UIColors.Get("LightlessYellow"));
-                }
-                else
-                {
-                    SetOptionalContentStart(contentStartX);
-                    if (_discordOAuthCheck.Result != null)
-                    {
-                        ColorTextWrapped("Server is compatible with Discord OAuth2", UIColors.Get("LightlessBlue"));
-                    }
-                    else
-                    {
-                        ColorTextWrapped("Server is not compatible with Discord OAuth2", ImGuiColors.DalamudRed);
-                    }
-                }
-            }
-
-            if (_discordOAuthCheck != null && _discordOAuthCheck.IsCompleted && _discordOAuthCheck.Result != null)
-            {
-                if (_discordOAuthGetCode == null)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    if (IconTextButton(FontAwesomeIcon.ArrowRight, "Authenticate with Server"))
-                    {
-                        _discordOAuthGetCode = _serverConfigurationManager.GetDiscordOAuthToken(_discordOAuthCheck.Result, selectedServer.ServerUri, _discordOAuthGetCts.Token);
-                    }
-                }
-                else if (!_discordOAuthGetCode.IsCompleted)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    TextWrapped("A browser window has been opened, follow it to authenticate. Click the button below if you accidentally closed the window and need to restart the authentication.");
-                    SetOptionalContentStart(contentStartX);
-                    if (IconTextButton(FontAwesomeIcon.Ban, "Cancel Authentication"))
-                    {
-                        _discordOAuthGetCts = _discordOAuthGetCts.CancelRecreate();
-                        _discordOAuthGetCode = null;
-                    }
-                }
-                else
-                {
-                    SetOptionalContentStart(contentStartX);
-                    TextWrapped("Discord OAuth is completed, status: ");
-                    ImGui.SameLine();
-                    if (_discordOAuthGetCode.Result != null)
-                    {
-                        selectedServer.OAuthToken = _discordOAuthGetCode.Result;
-                        _discordOAuthGetCode = null;
-                        _serverConfigurationManager.Save();
-                        ColorTextWrapped("Success", UIColors.Get("LightlessBlue"));
-                    }
-                    else
-                    {
-                        ColorTextWrapped("Failed, please check /xllog for more information", ImGuiColors.DalamudRed);
-                    }
-                }
-            }
-        }
-
-        if (oauthToken != null)
-        {
-            if (!_oauthTokenExpiry.TryGetValue(oauthToken, out DateTime tokenExpiry))
-            {
-                try
-                {
-                    var handler = new JwtSecurityTokenHandler();
-                    var jwt = handler.ReadJwtToken(oauthToken);
-                    tokenExpiry = _oauthTokenExpiry[oauthToken] = jwt.ValidTo;
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Could not parse OAuth token, deleting");
-                    selectedServer.OAuthToken = null;
-                    _serverConfigurationManager.Save();
-                }
-            }
-
-            if (tokenExpiry > DateTime.UtcNow)
-            {
-                SetOptionalContentStart(contentStartX);
-                ColorTextWrapped($"OAuth2 is enabled, linked to: Discord User {_serverConfigurationManager.GetDiscordUserFromToken(selectedServer)}", UIColors.Get("LightlessBlue"));
-                SetOptionalContentStart(contentStartX);
-                TextWrapped($"The OAuth2 token will expire on {tokenExpiry:yyyy-MM-dd} and automatically renew itself during login on or after {(tokenExpiry - TimeSpan.FromDays(7)):yyyy-MM-dd}.");
-                SetOptionalContentStart(contentStartX);
-                using (ImRaii.Disabled(!CtrlPressed()))
-                {
-                    if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 token manually") && CtrlPressed())
-                    {
-                        _ = _tokenProvider.TryUpdateOAuth2LoginTokenAsync(selectedServer, forced: true)
-                            .ContinueWith((_) => _apiController.CreateConnectionsAsync());
-                    }
-                }
-                SetOptionalContentStart(contentStartX);
-                DrawHelpText("Hold CTRL to manually refresh your OAuth2 token. Normally you do not need to do this.");
-                ImGuiHelpers.ScaledDummy(10f);
-
-                SetOptionalContentStart(contentStartX);
-                if ((_discordOAuthUIDs == null || _discordOAuthUIDs.IsCompleted)
-                    && IconTextButton(FontAwesomeIcon.Question, "Check Discord Connection"))
-                {
-                    _discordOAuthUIDs = _serverConfigurationManager.GetUIDsWithDiscordToken(selectedServer.ServerUri, oauthToken);
-                }
-                else if (_discordOAuthUIDs != null)
-                {
-                    if (!_discordOAuthUIDs.IsCompleted)
-                    {
-                        SetOptionalContentStart(contentStartX);
-                        ColorTextWrapped("Checking UIDs on Server", UIColors.Get("LightlessYellow"));
-                    }
-                    else
-                    {
-                        var foundUids = _discordOAuthUIDs.Result?.Count ?? 0;
-                        var primaryUid = _discordOAuthUIDs.Result?.FirstOrDefault() ?? new KeyValuePair<string, string>(string.Empty, string.Empty);
-                        var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
-                        if (foundUids > 0)
-                        {
-                            SetOptionalContentStart(contentStartX);
-                            ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
-                                UIColors.Get("LightlessBlue"));
-                        }
-                        else
-                        {
-                            SetOptionalContentStart(contentStartX);
-                            ColorTextWrapped($"Found no UIDs associated to this linked OAuth2 account", ImGuiColors.DalamudRed);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                SetOptionalContentStart(contentStartX);
-                ColorTextWrapped("The OAuth2 token is stale and expired. Please renew the OAuth2 connection.", ImGuiColors.DalamudRed);
-                SetOptionalContentStart(contentStartX);
-                if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 connection"))
-                {
-                    selectedServer.OAuthToken = null;
-                    _serverConfigurationManager.Save();
-                    _ = _serverConfigurationManager.CheckDiscordOAuth(selectedServer.ServerUri)
-                        .ContinueWith(async (urlTask) =>
-                        {
-                            var url = await urlTask.ConfigureAwait(false);
-                            var token = await _serverConfigurationManager.GetDiscordOAuthToken(url!, selectedServer.ServerUri, CancellationToken.None).ConfigureAwait(false);
-                            selectedServer.OAuthToken = token;
-                            _serverConfigurationManager.Save();
-                            await _apiController.CreateConnectionsAsync().ConfigureAwait(false);
-                        });
-                }
-            }
-
-            DrawUnlinkOAuthButton(selectedServer, contentStartX);
-        }
-    }
+        => DrawOAuthProvider(selectedServer, _discordOAuthDefinition, contentStartX);
 
     public void DrawXIVAuthOAuth(ServerStorage selectedServer, float? contentStartX = null)
+        => DrawOAuthProvider(selectedServer, _xivAuthOAuthDefinition, contentStartX);
+
+    private void DrawOAuthProvider(ServerStorage selectedServer, OAuthProviderUiDefinition provider, float? contentStartX)
     {
+        provider.State.EnsureServer(selectedServer.ServerUri);
         var oauthToken = selectedServer.OAuthToken;
         using var indent = ImRaii.PushIndent(contentStartX.HasValue ? 0f : 10f);
         if (oauthToken == null)
         {
-            if (_xivAuthOAuthCheck == null)
+            DrawOAuthLinkFlow(selectedServer, provider, ref oauthToken, contentStartX);
+        }
+
+        if (oauthToken == null)
+            return;
+
+        if (TryGetOAuthTokenExpiry(selectedServer, oauthToken, out var tokenExpiry) && tokenExpiry > DateTime.UtcNow)
+        {
+            DrawLinkedOAuthProvider(selectedServer, provider, tokenExpiry, contentStartX);
+        }
+        else
+        {
+            DrawExpiredOAuthProvider(selectedServer, provider, contentStartX);
+        }
+
+        DrawUnlinkOAuthButton(selectedServer, contentStartX);
+    }
+
+    private void DrawOAuthLinkFlow(ServerStorage selectedServer, OAuthProviderUiDefinition provider, ref string? oauthToken, float? contentStartX)
+    {
+        DrawOAuthCompatibilityCheck(selectedServer, provider, contentStartX);
+        if (provider.State.EndpointTask is not { IsCompletedSuccessfully: true } endpointTask
+            || endpointTask.Result == null)
+            return;
+
+        if (provider.State.TokenTask == null)
+        {
+            SetOptionalContentStart(contentStartX);
+            if (IconTextButton(FontAwesomeIcon.ArrowRight, provider.AuthenticateButtonLabel))
             {
-                SetOptionalContentStart(contentStartX);
-                if (IconTextButton(FontAwesomeIcon.QuestionCircle, "Check if Server supports XIVAuth"))
-                {
-                    _xivAuthOAuthCheck = _serverConfigurationManager.CheckXIVAuthOAuth(selectedServer.ServerUri);
-                }
-            }
-            else
-            {
-                if (!_xivAuthOAuthCheck.IsCompleted)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    ColorTextWrapped($"Checking XIVAuth compatibility with {selectedServer.ServerUri}", UIColors.Get("LightlessYellow"));
-                }
-                else
-                {
-                    SetOptionalContentStart(contentStartX);
-                    if (_xivAuthOAuthCheck.Result != null)
-                    {
-                        ColorTextWrapped("Server is compatible with XIVAuth", UIColors.Get("LightlessBlue"));
-                    }
-                    else
-                    {
-                        ColorTextWrapped("Server is not compatible with XIVAuth", ImGuiColors.DalamudRed);
-                    }
-                }
+                provider.State.TokenTask = provider.GetTokenAsync(
+                    endpointTask.Result,
+                    selectedServer.ServerUri,
+                    provider.State.TokenCts.Token);
             }
 
-            if (_xivAuthOAuthCheck != null && _xivAuthOAuthCheck.IsCompleted && _xivAuthOAuthCheck.Result != null)
+            return;
+        }
+
+        if (!provider.State.TokenTask.IsCompleted)
+        {
+            SetOptionalContentStart(contentStartX);
+            TextWrapped(provider.BrowserText);
+            SetOptionalContentStart(contentStartX);
+            if (IconTextButton(FontAwesomeIcon.Ban, "Cancel Authentication"))
             {
-                if (_xivAuthOAuthGetCode == null)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    if (IconTextButton(FontAwesomeIcon.ArrowRight, "Authenticate with XIVAuth"))
-                    {
-                        _xivAuthOAuthGetCode = _serverConfigurationManager.GetXIVAuthOAuthToken(_xivAuthOAuthCheck.Result, selectedServer.ServerUri, _xivAuthOAuthGetCts.Token);
-                    }
-                }
-                else if (!_xivAuthOAuthGetCode.IsCompleted)
-                {
-                    SetOptionalContentStart(contentStartX);
-                    TextWrapped("A browser window has been opened, follow it to authenticate with XIVAuth. Click the button below if you accidentally closed the window and need to restart the authentication.");
-                    SetOptionalContentStart(contentStartX);
-                    if (IconTextButton(FontAwesomeIcon.Ban, "Cancel Authentication"))
-                    {
-                        _xivAuthOAuthGetCts = _xivAuthOAuthGetCts.CancelRecreate();
-                        _xivAuthOAuthGetCode = null;
-                    }
-                }
-                else
-                {
-                    SetOptionalContentStart(contentStartX);
-                    TextWrapped("XIVAuth OAuth is completed, status: ");
-                    ImGui.SameLine();
-                    if (_xivAuthOAuthGetCode.Result != null)
-                    {
-                        selectedServer.OAuthToken = _xivAuthOAuthGetCode.Result;
-                        _xivAuthOAuthGetCode = null;
-                        _serverConfigurationManager.Save();
-                        ColorTextWrapped("Success", UIColors.Get("LightlessBlue"));
-                    }
-                    else
-                    {
-                        ColorTextWrapped("Failed, please check /xllog for more information", ImGuiColors.DalamudRed);
-                    }
-                }
+                provider.State.CancelTokenRequest();
+            }
+
+            return;
+        }
+
+        SetOptionalContentStart(contentStartX);
+        TextWrapped(provider.CompletedText);
+        ImGui.SameLine();
+        if (provider.State.TokenTask.IsCompletedSuccessfully
+            && TrySaveOAuthToken(selectedServer, provider.State.TokenTask.Result))
+        {
+            oauthToken = selectedServer.OAuthToken;
+            provider.State.TokenTask = null;
+            ColorTextWrapped("Success", UIColors.Get("LightlessBlue"));
+            return;
+        }
+
+        provider.State.TokenTask = null;
+        ColorTextWrapped("Failed, please check /xllog for more information", ImGuiColors.DalamudRed);
+    }
+
+    private void DrawOAuthCompatibilityCheck(ServerStorage selectedServer, OAuthProviderUiDefinition provider, float? contentStartX)
+    {
+        if (provider.State.EndpointTask == null)
+        {
+            SetOptionalContentStart(contentStartX);
+            if (IconTextButton(FontAwesomeIcon.QuestionCircle, provider.CheckSupportButtonLabel))
+            {
+                provider.State.EndpointTask = provider.CheckEndpointAsync(selectedServer.ServerUri);
+            }
+
+            return;
+        }
+
+        SetOptionalContentStart(contentStartX);
+        if (!provider.State.EndpointTask.IsCompleted)
+        {
+            ColorTextWrapped($"{provider.CheckingCompatibilityText} with {selectedServer.ServerUri}", UIColors.Get("LightlessYellow"));
+            return;
+        }
+
+        if (!provider.State.EndpointTask.IsCompletedSuccessfully)
+        {
+            ColorTextWrapped(provider.IncompatibleText, ImGuiColors.DalamudRed);
+            return;
+        }
+
+        ColorTextWrapped(
+            provider.State.EndpointTask.Result != null ? provider.CompatibleText : provider.IncompatibleText,
+            provider.State.EndpointTask.Result != null ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
+    }
+
+    private void DrawLinkedOAuthProvider(ServerStorage selectedServer, OAuthProviderUiDefinition provider, DateTime tokenExpiry, float? contentStartX)
+    {
+        SetOptionalContentStart(contentStartX);
+        ColorTextWrapped(provider.GetLinkedText(selectedServer), UIColors.Get("LightlessBlue"));
+        SetOptionalContentStart(contentStartX);
+        TextWrapped($"The OAuth2 token will expire on {tokenExpiry:yyyy-MM-dd} and automatically renew itself during login on or after {(tokenExpiry - TimeSpan.FromDays(7)):yyyy-MM-dd}.");
+        SetOptionalContentStart(contentStartX);
+        using (ImRaii.Disabled(!CtrlPressed()))
+        {
+            if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 token manually") && CtrlPressed())
+            {
+                _ = RefreshOAuthLoginTokenAndReconnectAsync(selectedServer);
             }
         }
 
-        if (oauthToken != null)
+        SetOptionalContentStart(contentStartX);
+        DrawHelpText("Hold CTRL to manually refresh your OAuth2 token. Normally you do not need to do this.");
+        ImGuiHelpers.ScaledDummy(10f);
+
+        SetOptionalContentStart(contentStartX);
+        if (CanRefreshOAuthUids(selectedServer)
+            && IconTextButton(FontAwesomeIcon.Question, provider.CheckConnectionButtonLabel))
         {
-            if (!_oauthTokenExpiry.TryGetValue(oauthToken, out DateTime tokenExpiry))
-            {
-                try
-                {
-                    var handler = new JwtSecurityTokenHandler();
-                    var jwt = handler.ReadJwtToken(oauthToken);
-                    tokenExpiry = _oauthTokenExpiry[oauthToken] = jwt.ValidTo;
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Could not parse OAuth token, deleting");
-                    selectedServer.OAuthToken = null;
-                    _serverConfigurationManager.Save();
-                }
-            }
+            RefreshOAuthUids(selectedServer);
+        }
 
-            if (tokenExpiry > DateTime.UtcNow)
-            {
-                SetOptionalContentStart(contentStartX);
-                ColorTextWrapped($"XIVAuth is enabled, linked to: {_serverConfigurationManager.GetUserFromOAuthToken(selectedServer)}", UIColors.Get("LightlessBlue"));
-                SetOptionalContentStart(contentStartX);
-                TextWrapped($"The OAuth2 token will expire on {tokenExpiry:yyyy-MM-dd} and automatically renew itself during login on or after {(tokenExpiry - TimeSpan.FromDays(7)):yyyy-MM-dd}.");
-                SetOptionalContentStart(contentStartX);
-                using (ImRaii.Disabled(!CtrlPressed()))
-                {
-                    if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew OAuth2 token manually") && CtrlPressed())
-                    {
-                        _ = _tokenProvider.TryUpdateOAuth2LoginTokenAsync(selectedServer, forced: true)
-                            .ContinueWith((_) => _apiController.CreateConnectionsAsync());
-                    }
-                }
-                SetOptionalContentStart(contentStartX);
-                DrawHelpText("Hold CTRL to manually refresh your OAuth2 token. Normally you do not need to do this.");
-                ImGuiHelpers.ScaledDummy(10f);
+        DrawOAuthUidRefreshStatus(selectedServer, provider.LinkedAccountLabel, contentStartX);
+    }
 
-                SetOptionalContentStart(contentStartX);
-                if ((_discordOAuthUIDs == null || _discordOAuthUIDs.IsCompleted)
-                    && IconTextButton(FontAwesomeIcon.Question, "Check XIVAuth Connection"))
-                {
-                    _discordOAuthUIDs = _serverConfigurationManager.GetUIDsWithDiscordToken(selectedServer.ServerUri, oauthToken);
-                }
-                else if (_discordOAuthUIDs != null)
-                {
-                    if (!_discordOAuthUIDs.IsCompleted)
-                    {
-                        SetOptionalContentStart(contentStartX);
-                        ColorTextWrapped("Checking UIDs on Server", UIColors.Get("LightlessYellow"));
-                    }
-                    else
-                    {
-                        var foundUids = _discordOAuthUIDs.Result?.Count ?? 0;
-                        var primaryUid = _discordOAuthUIDs.Result?.FirstOrDefault() ?? new KeyValuePair<string, string>(string.Empty, string.Empty);
-                        var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
-                        if (foundUids > 0)
-                        {
-                            SetOptionalContentStart(contentStartX);
-                            ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
-                                UIColors.Get("LightlessBlue"));
-                        }
-                        else
-                        {
-                            SetOptionalContentStart(contentStartX);
-                            ColorTextWrapped($"Found no UIDs associated to this linked XIVAuth account", ImGuiColors.DalamudRed);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                SetOptionalContentStart(contentStartX);
-                ColorTextWrapped("The OAuth2 token is stale and expired. Please renew the XIVAuth connection.", ImGuiColors.DalamudRed);
-                SetOptionalContentStart(contentStartX);
-                if (IconTextButton(FontAwesomeIcon.Exclamation, "Renew XIVAuth connection"))
-                {
-                    selectedServer.OAuthToken = null;
-                    _serverConfigurationManager.Save();
-                    _ = _serverConfigurationManager.CheckXIVAuthOAuth(selectedServer.ServerUri)
-                        .ContinueWith(async (urlTask) =>
-                        {
-                            var url = await urlTask.ConfigureAwait(false);
-                            var token = await _serverConfigurationManager.GetXIVAuthOAuthToken(url!, selectedServer.ServerUri, CancellationToken.None).ConfigureAwait(false);
-                            selectedServer.OAuthToken = token;
-                            _serverConfigurationManager.Save();
-                            await _apiController.CreateConnectionsAsync().ConfigureAwait(false);
-                        });
-                }
-            }
-
-            DrawUnlinkOAuthButton(selectedServer, contentStartX);
+    private void DrawExpiredOAuthProvider(ServerStorage selectedServer, OAuthProviderUiDefinition provider, float? contentStartX)
+    {
+        SetOptionalContentStart(contentStartX);
+        ColorTextWrapped(provider.StaleText, ImGuiColors.DalamudRed);
+        SetOptionalContentStart(contentStartX);
+        if (IconTextButton(FontAwesomeIcon.Exclamation, provider.RenewConnectionButtonLabel))
+        {
+            selectedServer.OAuthToken = null;
+            _serverConfigurationManager.Save();
+            _ = RenewOAuthConnectionAsync(selectedServer, provider);
         }
     }
 
@@ -2000,7 +1841,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     public int DrawServiceSelection(bool selectOnChange = false, bool showConnect = true)
     {
-        string[] comboEntries = _serverConfigurationManager.GetServerNames();
+        var comboEntries = _serverConfigurationManager.GetServerDisplayEntries();
 
         if (_serverSelectionIndex == -1)
         {
@@ -2010,32 +1851,29 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         {
             _serverSelectionIndex = 0;
         }
-        for (int i = 0; i < comboEntries.Length; i++)
+
+        using (var combo = BeginCombo("Select Service", comboEntries[_serverSelectionIndex]))
         {
-            if (string.Equals(_serverConfigurationManager.CurrentServer?.ServerName, comboEntries[i], StringComparison.OrdinalIgnoreCase))
-                comboEntries[i] += " [Current]";
-        }
-        if (ImGui.BeginCombo("Select Service", comboEntries[_serverSelectionIndex]))
-        {
-            for (int i = 0; i < comboEntries.Length; i++)
+            if (combo)
             {
-                bool isSelected = _serverSelectionIndex == i;
-                if (ImGui.Selectable(comboEntries[i], isSelected))
+                for (int i = 0; i < comboEntries.Length; i++)
                 {
-                    _serverSelectionIndex = i;
-                    if (selectOnChange)
+                    bool isSelected = _serverSelectionIndex == i;
+                    if (ImGui.Selectable(comboEntries[i], isSelected))
                     {
-                        _serverConfigurationManager.SelectServer(i);
+                        _serverSelectionIndex = i;
+                        if (selectOnChange)
+                        {
+                            _serverConfigurationManager.SelectServer(i);
+                        }
+                    }
+
+                    if (isSelected)
+                    {
+                        ImGui.SetItemDefaultFocus();
                     }
                 }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
             }
-
-            ImGui.EndCombo();
         }
 
         if (showConnect)
@@ -2050,39 +1888,48 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             }
         }
 
-        if (ImGui.TreeNode("Add Custom Service"))
+        using var addCustomServiceTree = ImRaii.TreeNode("Add Custom Service");
+        if (addCustomServiceTree)
         {
             ImGui.SetNextItemWidth(250);
             ImGui.InputText("Custom Service URI", ref _customServerUri, 255);
             ImGui.SetNextItemWidth(250);
             ImGui.InputText("Custom Service Name", ref _customServerName, 255);
-            if (IconTextButton(FontAwesomeIcon.Plus, "Add Custom Service")
-                && !string.IsNullOrEmpty(_customServerUri)
-                && !string.IsNullOrEmpty(_customServerName))
+            var canAddService = _serverConfigurationManager.TryPrepareCustomServer(
+                _customServerUri,
+                _customServerName,
+                out _,
+                out var customServiceMessage);
+            using (ImRaii.Disabled(!canAddService))
             {
-                _serverConfigurationManager.AddServer(new ServerStorage()
+                if (IconTextButton(FontAwesomeIcon.Plus, "Add Custom Service")
+                    && _serverConfigurationManager.TryAddCustomServer(_customServerUri, _customServerName, out _, out _))
                 {
-                    ServerName = _customServerName,
-                    ServerUri = _customServerUri,
-                    UseOAuth2 = true,
-                    AuthProvider = AuthProvider.Discord
-                });
-                _customServerName = string.Empty;
-                _customServerUri = string.Empty;
-                _configService.Save();
+                    _customServerName = string.Empty;
+                    _customServerUri = string.Empty;
+                    _configService.Save();
+                }
             }
-            ImGui.TreePop();
+
+            if (!string.IsNullOrWhiteSpace(_customServerUri) && !string.IsNullOrEmpty(customServiceMessage))
+            {
+                ColorTextWrapped(customServiceMessage, canAddService ? UIColors.Get("LightlessYellow") : ImGuiColors.DalamudRed);
+            }
         }
 
         return _serverSelectionIndex;
     }
 
-    public void DrawUIDComboForAuthentication(int indexOffset, Authentication item, string serverUri, ILogger? logger = null)
+    public void DrawUIDComboForAuthentication(int indexOffset, Authentication item, ServerStorage selectedServer, ILogger? logger = null)
     {
-        using (ImRaii.Disabled(_discordOAuthUIDs == null))
+        var refreshState = GetOAuthUidRefreshState(selectedServer);
+        var hasUidData = refreshState?.Task.IsCompletedSuccessfully == true;
+        using (ImRaii.Disabled(!hasUidData))
         {
-            var aliasPairs = _discordOAuthUIDs?.Result?.Select(t => new UidAliasPair(t.Key, t.Value)).ToList() ?? [new UidAliasPair(item.UID ?? null, null)];
-            var uidComboName = "UID###" + item.CharacterName + item.WorldId + serverUri + indexOffset + aliasPairs.Count;
+            var aliasPairs = hasUidData
+                ? refreshState!.Task.Result.Select(t => new UidAliasPair(t.Key, t.Value)).ToList()
+                : [new UidAliasPair(item.UID ?? null, null)];
+            var uidComboName = "UID###" + item.CharacterName + item.WorldId + selectedServer.ServerUri + indexOffset + aliasPairs.Count;
             DrawCombo(uidComboName, aliasPairs,
                 (v) =>
                 {
@@ -2110,7 +1957,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 aliasPairs.Find(f => string.Equals(f.UID, item.UID, StringComparison.Ordinal)) ?? default);
         }
 
-        if (_discordOAuthUIDs == null)
+        if (!hasUidData)
         {
             AttachToolTip("Use the button above to update your UIDs from the service before you can assign UIDs to characters.");
         }
@@ -2145,31 +1992,19 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         using (ImRaii.Disabled(string.IsNullOrEmpty(selectedServer.OAuthToken)))
         {
-            if ((_discordOAuthUIDs == null || _discordOAuthUIDs.IsCompleted)
+            if (CanRefreshOAuthUids(selectedServer)
                 && IconTextButton(FontAwesomeIcon.ArrowsSpin, "Update UIDs from Service")
                 && !string.IsNullOrEmpty(selectedServer.OAuthToken))
             {
-                _discordOAuthUIDs = _serverConfigurationManager.GetUIDsWithDiscordToken(selectedServer.ServerUri, selectedServer.OAuthToken);
+                RefreshOAuthUids(selectedServer);
             }
         }
-        DateTime tokenExpiry = DateTime.MinValue;
-        if (!string.IsNullOrEmpty(selectedServer.OAuthToken) && !_oauthTokenExpiry.TryGetValue(selectedServer.OAuthToken, out tokenExpiry))
-        {
-            try
-            {
-                var handler = new JwtSecurityTokenHandler();
-                var jwt = handler.ReadJwtToken(selectedServer.OAuthToken);
-                tokenExpiry = _oauthTokenExpiry[selectedServer.OAuthToken] = jwt.ValidTo;
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "Could not parse OAuth token, deleting");
-                selectedServer.OAuthToken = null;
-                _serverConfigurationManager.Save();
-                tokenExpiry = DateTime.MinValue;
-            }
-        }
-        if (string.IsNullOrEmpty(selectedServer.OAuthToken) || tokenExpiry < DateTime.UtcNow)
+
+        DrawOAuthUidRefreshStatus(selectedServer, "this linked OAuth2 account", contentStartX);
+
+        if (string.IsNullOrEmpty(selectedServer.OAuthToken)
+            || !TryGetOAuthTokenExpiry(selectedServer, selectedServer.OAuthToken, out var tokenExpiry)
+            || tokenExpiry < DateTime.UtcNow)
         {
             if (contentStartX.HasValue)
             {
@@ -2178,6 +2013,170 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
             ColorTextWrapped("You have no OAuth token or the OAuth token is expired. Please use the Service Configuration to link your OAuth2 account or refresh the token.", ImGuiColors.DalamudRed);
         }
+    }
+
+    private bool TryGetOAuthTokenExpiry(ServerStorage selectedServer, string oauthToken, out DateTime tokenExpiry)
+    {
+        if (_oauthTokenExpiry.TryGetValue(oauthToken, out tokenExpiry))
+            return true;
+
+        if (ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out var jwt))
+        {
+            tokenExpiry = _oauthTokenExpiry[oauthToken] = jwt.ValidTo;
+            return true;
+        }
+
+        Logger.LogWarning("Could not parse OAuth token, deleting");
+        selectedServer.OAuthToken = null;
+        _serverConfigurationManager.Save();
+        tokenExpiry = DateTime.MinValue;
+        return false;
+    }
+
+    private bool TrySaveOAuthToken(ServerStorage selectedServer, string? oauthToken)
+    {
+        if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out var jwt))
+        {
+            Logger.LogWarning("OAuth flow returned an unreadable token");
+            return false;
+        }
+
+        selectedServer.OAuthToken = oauthToken;
+        _oauthTokenExpiry[oauthToken!] = jwt.ValidTo;
+        _serverConfigurationManager.Save();
+        RefreshOAuthUids(selectedServer);
+        return true;
+    }
+
+    private void RefreshOAuthUids(ServerStorage selectedServer)
+    {
+        if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+            return;
+
+        _oauthUidRefresh = new(
+            selectedServer.ServerUri,
+            selectedServer.OAuthToken,
+            _serverConfigurationManager.GetOAuthUidsAsync(selectedServer.ServerUri, selectedServer.OAuthToken));
+    }
+
+    private void DrawOAuthUidRefreshStatus(ServerStorage selectedServer, string linkedAccountLabel, float? contentStartX)
+    {
+        var refreshState = GetOAuthUidRefreshState(selectedServer);
+        if (refreshState == null)
+            return;
+
+        var refreshTask = refreshState.Task;
+        SetOptionalContentStart(contentStartX);
+        if (!refreshTask.IsCompleted)
+        {
+            ColorTextWrapped("Checking UIDs on Server", UIColors.Get("LightlessYellow"));
+            return;
+        }
+
+        if (!refreshTask.IsCompletedSuccessfully)
+        {
+            ColorTextWrapped("Could not load UIDs from the service", ImGuiColors.DalamudRed);
+            return;
+        }
+
+        var foundUids = refreshTask.Result.Count;
+        var primaryUid = refreshTask.Result.FirstOrDefault();
+        var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
+        if (foundUids > 0)
+        {
+            TryAssignSingleOAuthUidToCurrentCharacter(selectedServer, refreshTask.Result);
+            ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
+                UIColors.Get("LightlessBlue"));
+            return;
+        }
+
+        ColorTextWrapped($"Found no UIDs associated to {linkedAccountLabel}", ImGuiColors.DalamudRed);
+    }
+
+    private bool CanRefreshOAuthUids(ServerStorage selectedServer)
+    {
+        var refreshState = GetOAuthUidRefreshState(selectedServer);
+        return refreshState == null || refreshState.Task.IsCompleted;
+    }
+
+    private OAuthUidRefreshState? GetOAuthUidRefreshState(ServerStorage selectedServer)
+    {
+        if (_oauthUidRefresh == null
+            || string.IsNullOrEmpty(selectedServer.OAuthToken)
+            || !string.Equals(_oauthUidRefresh.ServerUri, selectedServer.ServerUri, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(_oauthUidRefresh.OAuthToken, selectedServer.OAuthToken, StringComparison.Ordinal))
+            return null;
+
+        return _oauthUidRefresh;
+    }
+
+    private void TryAssignSingleOAuthUidToCurrentCharacter(ServerStorage selectedServer, Dictionary<string, string> uids)
+    {
+        if (uids.Count != 1)
+            return;
+
+        var uid = uids.Keys.First();
+        if (string.IsNullOrEmpty(uid))
+            return;
+
+        var characterName = _dalamudUtil.GetPlayerName();
+        var worldId = _dalamudUtil.GetHomeWorldId();
+        if (string.IsNullOrWhiteSpace(characterName) || worldId == 0)
+            return;
+
+        Authentication? currentCharacter = null;
+        foreach (var auth in selectedServer.Authentications)
+        {
+            if (!string.Equals(auth.CharacterName, characterName, StringComparison.Ordinal) || auth.WorldId != worldId)
+                continue;
+
+            if (currentCharacter != null)
+                return;
+
+            currentCharacter = auth;
+        }
+
+        if (currentCharacter == null)
+        {
+            selectedServer.Authentications.Add(new Authentication
+            {
+                CharacterName = characterName,
+                WorldId = worldId,
+                UID = uid,
+                SecretKeyIdx = -1,
+                LastSeenCID = _dalamudUtil.GetCID(),
+            });
+            _serverConfigurationManager.Save();
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(currentCharacter.UID))
+            return;
+
+        currentCharacter.UID = uid;
+        currentCharacter.LastSeenCID = _dalamudUtil.GetCID();
+        _serverConfigurationManager.Save();
+    }
+
+    private async Task RenewOAuthConnectionAsync(ServerStorage selectedServer, OAuthProviderUiDefinition provider)
+    {
+        var url = await provider.CheckEndpointAsync(selectedServer.ServerUri).ConfigureAwait(false);
+        if (url == null)
+            return;
+
+        var oauthToken = await provider.GetTokenAsync(url, selectedServer.ServerUri, CancellationToken.None).ConfigureAwait(false);
+        if (!TrySaveOAuthToken(selectedServer, oauthToken))
+            return;
+
+        await _apiController.CreateConnectionsAsync().ConfigureAwait(false);
+    }
+
+    private async Task RefreshOAuthLoginTokenAndReconnectAsync(ServerStorage selectedServer)
+    {
+        if (!await _tokenProvider.TryUpdateOAuth2LoginTokenAsync(selectedServer, forced: true).ConfigureAwait(false))
+            return;
+
+        await _apiController.CreateConnectionsAsync().ConfigureAwait(false);
     }
 
     private static void SetOptionalContentStart(float? contentStartX)
@@ -2391,13 +2390,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     internal void ResetOAuthTasksState()
     {
-        _discordOAuthCheck = null;
-        _discordOAuthGetCts = _discordOAuthGetCts.CancelRecreate();
-        _discordOAuthGetCode = null;
-        _discordOAuthUIDs = null;
-        _xivAuthOAuthCheck = null;
-        _xivAuthOAuthGetCts = _xivAuthOAuthGetCts.CancelRecreate();
-        _xivAuthOAuthGetCode = null;
+        _discordOAuth.Reset();
+        _xivAuthOAuth.Reset();
+        _oauthUidRefresh = null;
     }
 
     protected override void Dispose(bool disposing)
@@ -2409,8 +2404,8 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         UidFont.Dispose();
         GameFont.Dispose();
         MediumFont.Dispose();
-        _discordOAuthGetCts.Dispose();
-        _xivAuthOAuthGetCts.Dispose();
+        _discordOAuth.Dispose();
+        _xivAuthOAuth.Dispose();
     }
 
     private static void CenterWindow(float width, float height, ImGuiCond cond = ImGuiCond.None)
@@ -2502,6 +2497,60 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     }
 
     public sealed record IconScaleData(Vector2 IconSize, Vector2 NormalizedIconScale, float OffsetX, float IconScaling);
+
+    private sealed class OAuthProviderUiState : IDisposable
+    {
+        public string? ServerUri { get; private set; }
+        public Task<Uri?>? EndpointTask { get; set; }
+        public Task<string?>? TokenTask { get; set; }
+        public CancellationTokenSource TokenCts { get; private set; } = new();
+
+        public void EnsureServer(string serverUri)
+        {
+            if (string.Equals(ServerUri, serverUri, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            Reset();
+            ServerUri = serverUri;
+        }
+
+        public void CancelTokenRequest()
+        {
+            TokenCts = TokenCts.CancelRecreate();
+            TokenTask = null;
+        }
+
+        public void Reset()
+        {
+            ServerUri = null;
+            EndpointTask = null;
+            TokenCts = TokenCts.CancelRecreate();
+            TokenTask = null;
+        }
+
+        public void Dispose()
+            => TokenCts.Dispose();
+    }
+
+    private readonly record struct OAuthProviderUiDefinition(
+        OAuthProviderUiState State,
+        string CheckSupportButtonLabel,
+        string CheckingCompatibilityText,
+        string CompatibleText,
+        string IncompatibleText,
+        string AuthenticateButtonLabel,
+        string BrowserText,
+        string CompletedText,
+        string LinkedAccountLabel,
+        string CheckConnectionButtonLabel,
+        string StaleText,
+        string RenewConnectionButtonLabel,
+        Func<string, Task<Uri?>> CheckEndpointAsync,
+        Func<Uri, string, CancellationToken, Task<string?>> GetTokenAsync,
+        Func<ServerStorage, string> GetLinkedText);
+
+    private sealed record OAuthUidRefreshState(string ServerUri, string OAuthToken, Task<Dictionary<string, string>> Task);
+
     private sealed record UidAliasPair(string? UID, string? Alias);
 
 }

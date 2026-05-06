@@ -736,10 +736,14 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
             if (newActor == null) return;
             await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-            unsafe
+            var newActorAddress = newActor.Address;
+            await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
-                DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)newActor.Address;
-            }
+                unsafe
+                {
+                    DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)newActorAddress;
+                }
+            }).ConfigureAwait(false);
 
             await McdfApplyToGposeTarget().ConfigureAwait(false);
         });

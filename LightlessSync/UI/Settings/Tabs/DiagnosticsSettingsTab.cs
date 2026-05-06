@@ -786,7 +786,7 @@ public sealed class DiagnosticsSettingsTab
                     ["cacheSizeBytes"] = _ctx.CacheMonitor.FileCacheSize,
                     ["cacheSize"] = UiSharedService.ByteToString(_ctx.CacheMonitor.FileCacheSize),
                     ["totalFiles"] = _ctx.CacheMonitor.TotalFilesStorage,
-                    ["cacheEntryCount"] = _ctx.FileCacheManager.GetAllFileCaches().Count,
+                    ["cacheEntryCount"] = _ctx.FileCacheManager.FileCacheEntryCount,
                     ["driveFreeBytes"] = _ctx.CacheMonitor.FileCacheDriveFree,
                     ["isScanRunning"] = _ctx.CacheMonitor.IsScanRunning,
                     ["haltScanLocks"] = _ctx.CacheMonitor.HaltScanLocks

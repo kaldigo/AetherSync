@@ -1,4 +1,5 @@
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Threading;
 
@@ -16,13 +17,24 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
     private int _loggedReloadBypass;
     private int _loggedReloadWithoutScope;
     private int _loggedScopeBypass;
+    private readonly ObjectDisposalState _disposeState = new();
 
     public ObjectResourceIncRefGuard(ILogger logger)
         => _logger = logger;
 
     public Scope EnterScope()
     {
-        _depth.Value++;
+        if (IsDisposing)
+        {
+            return default;
+        }
+
+        if (!ObjectThreadLocalUtility.TryRead(_depth, 0, out var depth)
+            || !ObjectThreadLocalUtility.TryWrite(_depth, depth + 1))
+        {
+            return default;
+        }
+
         return new Scope(this);
     }
 
@@ -35,7 +47,17 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
         ObjectGetResourceParameters* getResourceParameters,
         bool hasHandleLock)
     {
-        var inScope = _depth.Value > 0;
+        if (IsDisposing)
+        {
+            return true;
+        }
+
+        if (!ObjectThreadLocalUtility.TryRead(_depth, 0, out var depth))
+        {
+            return true;
+        }
+
+        var inScope = depth > 0;
         var hasIncRefReloadArguments = TryGetIncRefReloadArguments(
             isSync,
             categoryId,
@@ -64,10 +86,32 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
     }
 
     public void Dispose()
-        => _depth.Dispose();
+    {
+        if (!_disposeState.TryBeginDispose())
+        {
+            return;
+        }
+
+        _depth.Dispose();
+    }
 
     private void Leave()
-        => _depth.Value = Math.Max(0, _depth.Value - 1);
+    {
+        if (IsDisposing)
+        {
+            return;
+        }
+
+        if (!ObjectThreadLocalUtility.TryRead(_depth, 0, out var depth))
+        {
+            return;
+        }
+
+        _ = ObjectThreadLocalUtility.TryWrite(_depth, Math.Max(0, depth - 1));
+    }
+
+    private bool IsDisposing
+        => _disposeState.IsDisposing;
 
     private static bool TryGetIncRefReloadArguments(
         bool isSync,

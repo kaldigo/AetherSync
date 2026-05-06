@@ -362,7 +362,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
                         _serverConfigurationManager.Save();
                     }
 
-                    _uiShared.DrawUIDComboForAuthentication(0, auth, selectedServer.ServerUri);
+                    _uiShared.DrawUIDComboForAuthentication(0, auth, selectedServer);
 
                     using (ImRaii.Disabled(string.IsNullOrEmpty(auth.UID)))
                     {

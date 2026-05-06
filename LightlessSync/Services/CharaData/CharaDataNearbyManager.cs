@@ -183,6 +183,9 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
 
         var ownLocation = _dalamudUtilService.GetMapData();
         var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
+        if (player == null)
+            return;
+
         var currentServer = player.CurrentWorld;
         var playerPos = player.Position;
 

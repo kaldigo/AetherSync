@@ -135,7 +135,7 @@ internal static unsafe class ObjectLayoutInterop
             return false;
         }
 
-        var rootTransform = CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
+        var rootTransform = ObjectShapeMath.CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
         if (!Matrix4x4.Invert(rootTransform, out var inverseRootTransform))
         {
             return false;
@@ -153,7 +153,7 @@ internal static unsafe class ObjectLayoutInterop
         var localCenter = (localMin + localMax) * 0.5f;
         bounds = new OrientedBounds
         {
-            Transform = CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
+            Transform = ObjectShapeMath.CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
             HalfExtents = (localMax - localMin) * 0.5f,
         };
         return true;
@@ -161,13 +161,6 @@ internal static unsafe class ObjectLayoutInterop
 
     private static Quaternion CreateRotation(Vector3 rotationDegrees)
         => ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
-
-    private static Matrix4x4 CreateRigidTransform(Vector3 translation, Quaternion rotation)
-    {
-        var transform = Matrix4x4.CreateFromQuaternion(rotation);
-        transform.Translation = translation;
-        return transform;
-    }
 
     private static void AccumulateSharedGroupLocalBounds(
         ChildNodeContainer* container,
@@ -230,7 +223,7 @@ internal static unsafe class ObjectLayoutInterop
         }
 
         Span<Vector3> worldCorners = stackalloc Vector3[8];
-        CopyOrientedBoundsCorners(bounds, worldCorners);
+        ObjectShapeMath.CopyOrientedBoxCorners(bounds, worldCorners);
         foreach (var worldCorner in worldCorners)
         {
             ExpandBounds(Vector3.Transform(worldCorner, inverseRootTransform), ref hasLocalBounds, ref localMin, ref localMax);
@@ -249,26 +242,6 @@ internal static unsafe class ObjectLayoutInterop
 
         min = Vector3.Min(min, point);
         max = Vector3.Max(max, point);
-    }
-
-    private static void CopyOrientedBoundsCorners(OrientedBounds bounds, Span<Vector3> corners)
-    {
-        Span<Vector3> localCorners =
-        [
-            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-        ];
-
-        for (var index = 0; index < localCorners.Length; ++index)
-        {
-            corners[index] = Vector3.Transform(localCorners[index], bounds.Transform);
-        }
     }
 
     private static bool ShouldSkipSharedGroupBoundsInstance(InstanceType type)

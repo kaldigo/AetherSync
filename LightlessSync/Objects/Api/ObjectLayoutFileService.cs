@@ -1,10 +1,10 @@
 using Dalamud.Plugin.Services;
+using LightlessSync.Objects.Filesystem.Storage;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace LightlessSync.Objects.Api;
 
@@ -46,19 +46,13 @@ internal sealed class ObjectLayoutFileService(
     IObjectLayoutManager layoutManager,
     IObjectContextService contextService,
     IDataManager gameData,
+    IObjectFileSystem fileSystem,
+    IObjectHousingModePolicy housingModePolicy,
     ObjectMakePlaceImportMapper makePlaceImportMapper) : IObjectLayoutFileService
 {
-    private delegate bool ImportPayloadParser(string json, string path, out ObjectLayoutImportPayload payload, out string errorMessage);
+    private readonly record struct ObjectLayoutImportSource(string Json, JsonElement Root, string Path);
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNameCaseInsensitive = true,
-        Converters =
-        {
-            new JsonStringEnumConverter(),
-        },
-    };
+    private delegate bool ImportPayloadParser(ObjectLayoutImportSource source, out ObjectLayoutImportPayload payload, out string errorMessage);
 
     public ObjectLayoutFileExportResult ExportLayout(ObjectLayoutSnapshot? layout, string? path)
     {
@@ -74,8 +68,7 @@ internal sealed class ObjectLayoutFileService(
 
         try
         {
-            EnsureFileDirectory(path);
-            File.WriteAllText(path, JsonSerializer.Serialize(BuildObjectLayoutDocument(layout), JsonOptions));
+            fileSystem.WriteAllTextAtomic(path, ObjectLayoutJsonSerializer.SerializeLayout(layout));
             return ExportSuccess();
         }
         catch (Exception ex)
@@ -94,7 +87,7 @@ internal sealed class ObjectLayoutFileService(
 
         try
         {
-            if (!File.Exists(path))
+            if (!fileSystem.FileExists(path))
             {
                 return ImportFailure("The selected layout file no longer exists.");
             }
@@ -102,6 +95,11 @@ internal sealed class ObjectLayoutFileService(
             if (!TryBuildImportPayload(path, importKind, out var payload, out var errorMessage))
             {
                 return ImportFailure(errorMessage);
+            }
+
+            if (!housingModePolicy.TryValidateLayout(payload.Snapshots, out var housingModeError))
+            {
+                return ImportFailure(housingModeError);
             }
 
             return CreateImportedLayout(payload);
@@ -126,7 +124,7 @@ internal sealed class ObjectLayoutFileService(
     {
         payload = null!;
 
-        var json = File.ReadAllText(path);
+        var json = fileSystem.ReadAllText(path);
         using var rootDocument = JsonDocument.Parse(json);
         var root = rootDocument.RootElement;
         if (!TryResolveImportParser(root, importKind, out var parser, out errorMessage))
@@ -134,45 +132,33 @@ internal sealed class ObjectLayoutFileService(
             return false;
         }
 
-        return parser(json, path, out payload, out errorMessage);
+        return parser(new ObjectLayoutImportSource(json, root, path), out payload, out errorMessage);
     }
 
-    private bool TryParseObjectLayoutImportPayload(string json, string path, out ObjectLayoutImportPayload payload, out string errorMessage)
+    private bool TryParseObjectLayoutImportPayload(ObjectLayoutImportSource source, out ObjectLayoutImportPayload payload, out string errorMessage)
     {
         payload = null!;
 
-        if (!TryDeserializeDocument(json, "The selected layout file is empty or invalid.", out ObjectLayoutFileDocument? document, out errorMessage))
+        if (!ObjectLayoutJsonSerializer.TryDeserializeLayout(source.Root, out ObjectLayoutSnapshot layout, out errorMessage))
         {
-            return false;
-        }
-
-        if (document!.FormatVersion != ObjectLayoutFileDocument.CurrentFormatVersion)
-        {
-            errorMessage = $"Unsupported layout file version: {document.FormatVersion}.";
-            return false;
-        }
-
-        if (!ObjectApiMapper.TryToDetachedSnapshots(document.Objects, out var snapshots))
-        {
-            errorMessage = "The selected layout file contains invalid object data.";
             return false;
         }
 
         payload = new ObjectLayoutImportPayload(
-            ObjectLayoutFileUtility.ResolveImportedLayoutName(document.Name, path),
-            snapshots,
-            document.Folders,
-            document.FolderColors,
+            layout.Name,
+            layout.Objects.Select(static snapshot => snapshot with { LayoutId = null }).ToList(),
+            layout.Folders,
+            layout.FolderColors,
             string.Empty);
         errorMessage = string.Empty;
         return true;
     }
 
-    private bool TryParseMakePlaceImportPayload(string json, string path, out ObjectLayoutImportPayload payload, out string errorMessage)
+    private bool TryParseMakePlaceImportPayload(ObjectLayoutImportSource source, out ObjectLayoutImportPayload payload, out string errorMessage)
     {
         payload = null!;
 
-        if (!TryDeserializeDocument(json, "The selected MakePlace layout file is empty or invalid.", out ObjectMakePlaceLayoutDocument? document, out errorMessage))
+        if (!TryDeserializeDocument(source.Json, "The selected MakePlace layout file is empty or invalid.", out ObjectMakePlaceLayoutDocument? document, out errorMessage))
         {
             return false;
         }
@@ -184,24 +170,16 @@ internal sealed class ObjectLayoutFileService(
             return false;
         }
 
-        return makePlaceImportMapper.TryBuildImportPayload(document!, path, currentContext, currentHouseSize, out payload, out errorMessage);
+        return makePlaceImportMapper.TryBuildImportPayload(document!, source.Path, currentContext, currentHouseSize, out payload, out errorMessage);
     }
 
     private ObjectLayoutFileImportResult CreateImportedLayout(ObjectLayoutImportPayload payload)
     {
-        var createdLayout = layoutManager.CreateLayout(payload.Name);
-        if (!TryApplyImportedLayoutContent(createdLayout.Id, payload))
-        {
-            DeleteImportedLayout(createdLayout.Id);
-            return ImportFailure("Failed to import the selected layout file.");
-        }
-
-        if (!layoutManager.TryGetLayout(createdLayout.Id, out var layout))
-        {
-            DeleteImportedLayout(createdLayout.Id);
-            return ImportFailure("The imported layout could not be resolved after import.");
-        }
-
+        var layout = layoutManager.CreateLayout(
+            payload.Name,
+            payload.Snapshots,
+            payload.Folders,
+            payload.FolderColors);
         return ImportSuccess(layout, payload.SuccessMessage);
     }
 
@@ -268,7 +246,7 @@ internal sealed class ObjectLayoutFileService(
         out string errorMessage)
         where TDocument : class
     {
-        document = JsonSerializer.Deserialize<TDocument>(json, JsonOptions);
+        document = JsonSerializer.Deserialize<TDocument>(json, ObjectLayoutJsonSerializer.JsonOptions);
         if (document is not null)
         {
             errorMessage = string.Empty;
@@ -278,38 +256,6 @@ internal sealed class ObjectLayoutFileService(
         errorMessage = invalidMessage;
         return false;
     }
-
-    private bool TryApplyImportedLayoutContent(Guid layoutId, ObjectLayoutImportPayload payload)
-        => layoutManager.TryReplaceLayoutObjects(layoutId, payload.Snapshots)
-           && layoutManager.TryReplaceLayoutFolders(layoutId, payload.Folders)
-           && layoutManager.TryReplaceLayoutFolderColors(layoutId, payload.FolderColors);
-
-    private static void EnsureFileDirectory(string path)
-    {
-        var directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrWhiteSpace(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-    }
-
-    private static ObjectLayoutFileDocument BuildObjectLayoutDocument(ObjectLayoutSnapshot layout)
-        => new()
-        {
-            FormatVersion = ObjectLayoutFileDocument.CurrentFormatVersion,
-            Name = layout.Name,
-            ExportedAtUtc = DateTime.UtcNow,
-            CreatedAtUtc = layout.CreatedAtUtc,
-            UpdatedAtUtc = layout.UpdatedAtUtc,
-            Objects = layout.Objects.Select(ObjectApiMapper.ToDto).ToList(),
-            Folders = [.. ObjectFolderUtility.OrderFolders(layout.Folders)],
-            FolderColors = new Dictionary<string, string>(
-                ObjectFolderUtility.OrderFolderColorMap(layout.FolderColors, layout.Folders),
-                StringComparer.OrdinalIgnoreCase),
-        };
-
-    private void DeleteImportedLayout(Guid layoutId)
-        => layoutManager.TryDeleteLayout(layoutId);
 
     private static ObjectLayoutFileExportResult ExportSuccess()
         => new(true, string.Empty);

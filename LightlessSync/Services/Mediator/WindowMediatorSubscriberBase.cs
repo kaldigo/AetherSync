@@ -9,20 +9,23 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     protected readonly PerformanceCollectorService _performanceCollectorService;
 
     protected WindowMediatorSubscriberBase(ILogger logger, LightlessMediator mediator, string name,
-        PerformanceCollectorService performanceCollectorService) : base(name)
+        PerformanceCollectorService performanceCollectorService, bool subscribeToUiToggle = true) : base(name)
     {
         _logger = logger;
         Mediator = mediator;
         _performanceCollectorService = performanceCollectorService;
         _logger.LogTrace("Creating {type}", GetType());
 
-        Mediator.Subscribe<UiToggleMessage>(this, (msg) =>
+        if (subscribeToUiToggle)
         {
-            if (msg.UiType == GetType())
+            Mediator.Subscribe<UiToggleMessage>(this, (msg) =>
             {
-                Toggle();
-            }
-        });
+                if (msg.UiType == GetType())
+                {
+                    Toggle();
+                }
+            });
+        }
     }
 
     public LightlessMediator Mediator { get; }

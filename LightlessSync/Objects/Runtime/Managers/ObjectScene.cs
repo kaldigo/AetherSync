@@ -8,6 +8,21 @@ using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 
 namespace LightlessSync.Objects.Runtime;
 
+/// <summary> active scene reload result </summary>
+/// <param name="LoadedAll">true when every desired object is active</param>
+/// <param name="CanApply">true when the current location can receive scene objects</param>
+/// <param name="NeedsRetry">true when a transient load failure left a refresh pending</param>
+internal readonly record struct SceneReloadResult(bool LoadedAll, bool CanApply, bool NeedsRetry)
+{
+    public static SceneReloadResult InvalidLocation { get; } = new(false, false, false);
+
+    public static SceneReloadResult LoadedLocation(bool loadedAll, bool needsRetry)
+        => new(loadedAll, true, needsRetry);
+
+    public bool IsApplied
+        => CanApply && !NeedsRetry;
+}
+
 /// <summary>
 /// Owns the active object scene, including reload flow, framework updates, and bounds publication.
 /// </summary>
@@ -76,8 +91,8 @@ internal interface IObjectScene
     /// <summary>
     /// Reloads the active scene for the current location scope.
     /// </summary>
-    /// <returns>true when all desired objects were loaded successfully.</returns>
-    bool ReloadForCurrentLocation();
+    /// <returns>the scene reload result.</returns>
+    SceneReloadResult ReloadForCurrentLocation();
 
     /// <summary>
     /// Runs one framework update step for the active scene.
@@ -193,7 +208,7 @@ internal sealed class ObjectScene : IObjectScene
     public ObjectTemporaryMutationStatus RunOnSceneThread(Func<ObjectTemporaryMutationStatus> applyRuntimeChanges)
         => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, applyRuntimeChanges);
 
-    public bool ReloadForCurrentLocation()
+    public SceneReloadResult ReloadForCurrentLocation()
         => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, ReloadForCurrentLocationInternal);
 
     public void FrameworkUpdate()
@@ -231,10 +246,10 @@ internal sealed class ObjectScene : IObjectScene
         ReloadForCurrentLocationInternal(currentLocation);
     }
 
-    private bool ReloadForCurrentLocationInternal()
+    private SceneReloadResult ReloadForCurrentLocationInternal()
         => ReloadForCurrentLocationInternal(_contextService.GetCurrentLocationScope());
 
-    private bool ReloadForCurrentLocationInternal(ObjectLocationScope currentLocation)
+    private SceneReloadResult ReloadForCurrentLocationInternal(ObjectLocationScope currentLocation)
     {
         if (!currentLocation.IsValid)
         {
@@ -243,10 +258,10 @@ internal sealed class ObjectScene : IObjectScene
 
         var desiredRequests = _snapshotResolver.GetLoadRequests(currentLocation);
         var activeObjectIds = ReconcileActiveEntries(desiredRequests);
-        var loadedAll = LoadMissingEntries(desiredRequests, activeObjectIds);
+        SceneReloadResult loadResult = LoadMissingEntries(desiredRequests, activeObjectIds);
 
-        _sceneState.SetLoadedLocation(currentLocation, needsRefresh: !loadedAll);
-        return loadedAll;
+        _sceneState.SetLoadedLocation(currentLocation, needsRefresh: loadResult.NeedsRetry);
+        return loadResult;
     }
 
     private static bool SnapshotsMatch(ObjectSceneEntry entry, ObjectSnapshot desiredSnapshot)
@@ -325,11 +340,11 @@ internal sealed class ObjectScene : IObjectScene
             || refreshState.HasLoadedLocation
             || _snapshotResolver.HasAnyLoadState();
 
-    private bool ClearSceneForInvalidLocation()
+    private SceneReloadResult ClearSceneForInvalidLocation()
     {
         _mutationService.ClearAllActiveEntries(removePersistedState: false);
         _sceneState.ClearLoadedLocation(needsRefresh: false);
-        return false;
+        return SceneReloadResult.InvalidLocation;
     }
 
     private HashSet<Guid> ReconcileActiveEntries(IReadOnlyList<ObjectSceneLoadRequest> desiredRequests)
@@ -360,9 +375,10 @@ internal sealed class ObjectScene : IObjectScene
         return activeObjectIds;
     }
 
-    private bool LoadMissingEntries(IReadOnlyList<ObjectSceneLoadRequest> desiredRequests, IReadOnlySet<Guid> activeObjectIds)
+    private SceneReloadResult LoadMissingEntries(IReadOnlyList<ObjectSceneLoadRequest> desiredRequests, IReadOnlySet<Guid> activeObjectIds)
     {
         var loadedAll = true;
+        var needsRetry = false;
         foreach (var request in desiredRequests)
         {
             if (activeObjectIds.Contains(request.Snapshot.Id))
@@ -370,29 +386,38 @@ internal sealed class ObjectScene : IObjectScene
                 continue;
             }
 
-            if (!TryLoadDesiredEntry(request))
+            if (!TryLoadDesiredEntry(request, out string? failureCode))
             {
                 loadedAll = false;
+                needsRetry |= ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failureCode);
             }
         }
 
-        return loadedAll;
+        return SceneReloadResult.LoadedLocation(loadedAll, needsRetry);
     }
 
-    private bool TryLoadDesiredEntry(ObjectSceneLoadRequest request)
+    private bool TryLoadDesiredEntry(ObjectSceneLoadRequest request, out string? failureCode)
     {
+        failureCode = null;
         if (!_objectKindService.CanCreate(request.Snapshot.Kind))
         {
-            _sceneState.SetRuntimeFailure(request.Snapshot.Id, ObjectRuntimeFailureCodes.ServiceMissing);
+            failureCode = ObjectRuntimeFailureCodes.ServiceMissing;
+            _sceneState.SetRuntimeFailure(request.Snapshot.Id, failureCode);
             return false;
         }
 
-        return _mutationService.TryCreateObject(
+        bool loaded = _mutationService.TryCreateObject(
             request.Snapshot,
             out _,
             applyDefaultLayout: false,
             persistSnapshot: false,
             sourceOverride: request.Source);
+        if (!loaded)
+        {
+            _ = _sceneState.TryGetRuntimeFailureCode(request.Snapshot.Id, out failureCode);
+        }
+
+        return loaded;
     }
 
     private ActiveEntryReuseStatus TryReuseActiveEntry(ObjectSceneEntry entry, IReadOnlyDictionary<Guid, ObjectSceneLoadRequest> desiredRequestsById)

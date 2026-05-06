@@ -122,7 +122,7 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
 
         if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsLocalFile
-            && !_fileReadService.TryTrackLocalFilePath(resolvedPath.Path))
+            && !_fileReadService.CanLoadLocalFilePath(resolvedPath.Path))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedLocalFile;
         }

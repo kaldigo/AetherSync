@@ -57,6 +57,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private readonly ThreadLocal<string> _activeCollectionId = new(static () => string.Empty);
     private readonly ObjectResourceIncRefGuard _incRefGuard;
     private readonly ObjectResourceHooks _hooks;
+    private readonly ObjectDisposalState _disposeState = new();
 
     public ObjectResourceLoader(
         ILogger<ObjectResourceLoader> logger,
@@ -96,6 +97,11 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     public IDisposable EnterRootLoadScope(string resourceCollectionId)
     {
+        if (IsDisposing)
+        {
+            return default(LoadScopeToken);
+        }
+
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(resourceCollectionId);
         return normalizedCollectionId.Length == 0
             ? default(LoadScopeToken)
@@ -103,13 +109,42 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     }
 
     public bool CanResolveCollectionResources(ObjectRootPathKind kind)
-        => _hooks.CanResolveCollectionResources(kind);
+        => !IsDisposing && _hooks.CanResolveCollectionResources(kind);
 
     public void Dispose()
     {
+        if (!_disposeState.TryBeginDispose())
+        {
+            return;
+        }
+
         _hooks.Dispose();
         _incRefGuard.Dispose();
         _activeCollectionId.Dispose();
+    }
+
+    private bool IsDisposing
+        => _disposeState.IsDisposing;
+
+    private bool TryReadActiveCollectionId(out string activeCollectionId)
+    {
+        activeCollectionId = string.Empty;
+        if (IsDisposing)
+        {
+            return false;
+        }
+
+        return ObjectThreadLocalUtility.TryRead(_activeCollectionId, string.Empty, out activeCollectionId);
+    }
+
+    private bool TryWriteActiveCollectionId(string collectionId)
+    {
+        if (IsDisposing)
+        {
+            return false;
+        }
+
+        return ObjectThreadLocalUtility.TryWrite(_activeCollectionId, collectionId);
     }
 
     private byte ModelResourceLoadDetour(ModelResourceHandle* handle, void* contents, byte flag)
@@ -154,9 +189,9 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _hooks.LayoutSharedGroupInsertObjectHook!.Original(instance, layoutInstance);
     }
 
-    private ResourceHandle* ResourceHandleIncRefDetour(ResourceHandle* handle)
+    private nint ResourceHandleIncRefDetour(ResourceHandle* handle)
     {
-        if (handle == null || handle->RefCount != 0)
+        if (IsDisposing || handle == null || handle->RefCount != 0)
         {
             return _hooks.ResourceHandleIncRefHook!.Original(handle);
         }
@@ -165,9 +200,9 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return _hooks.ResourceHandleIncRefHook!.Original(handle);
     }
 
-    private bool ResourceHandleDecRefDetour(ResourceHandle* handle)
+    private byte ResourceHandleDecRefDetour(ResourceHandle* handle)
     {
-        if (handle != null && handle->RefCount <= 1)
+        if (!IsDisposing && handle != null && handle->RefCount <= 1)
         {
             _resourceTracker.RemoveTrackedHandle((nint)handle);
         }
@@ -177,18 +212,26 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private ulong SchedulerTimelineLoadResourcesDetour(SchedulerTimeline* timeline)
     {
-        string activeCollectionId = _activeCollectionId.Value ?? string.Empty;
+        if (IsDisposing || !TryReadActiveCollectionId(out string activeCollectionId))
+        {
+            return _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
+        }
+
         LoadScopeToken scope = default;
         if (activeCollectionId.Length == 0)
         {
             scope = EnterSchedulerTimelineResourceScopeToken(timeline);
-            activeCollectionId = _activeCollectionId.Value ?? string.Empty;
+            _ = TryReadActiveCollectionId(out activeCollectionId);
         }
 
         try
         {
             ulong result = _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
-            RegisterSchedulerTimelineResource(timeline, activeCollectionId);
+            if (!IsDisposing)
+            {
+                RegisterSchedulerTimelineResource(timeline, activeCollectionId);
+            }
+
             return result;
         }
         finally
@@ -202,7 +245,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ScheduleResourceLoadData* loadData,
         byte useMap)
     {
-        if ((_activeCollectionId.Value ?? string.Empty).Length > 0)
+        if (TryReadActiveCollectionId(out string activeCollectionId) && activeCollectionId.Length > 0)
         {
             return null;
         }
@@ -227,7 +270,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             resourceHash,
             path,
             getResourceParameters,
-            false,
+            0,
             file,
             line);
 
@@ -238,7 +281,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        bool hasHandleLock,
+        byte hasHandleLock,
         byte* file,
         uint line)
         => GetResourceDetour(
@@ -261,18 +304,19 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        bool hasHandleLock,
+        byte hasHandleLock,
         byte* file,
         uint line)
     {
-        if (_incRefGuard.ShouldBypassRedirect(
-            isSync,
-            categoryId,
-            resourceType,
-            resourceHash,
-            path,
-            getResourceParameters,
-            hasHandleLock))
+        if (IsDisposing
+            || _incRefGuard.ShouldBypassRedirect(
+                isSync,
+                categoryId,
+                resourceType,
+                resourceHash,
+                path,
+                getResourceParameters,
+                hasHandleLock != 0))
         {
             return CallOriginal(
                 isSync,
@@ -341,7 +385,11 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     {
         redirect = default;
 
-        var activeCollectionId = _activeCollectionId.Value ?? string.Empty;
+        if (!TryReadActiveCollectionId(out string activeCollectionId))
+        {
+            return RedirectResolutionStatus.NotFound;
+        }
+
         if (activeCollectionId.Length == 0
             || !_collectionStore.TryGetCollection(activeCollectionId, out var collection))
         {
@@ -373,7 +421,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             }
 
             if (redirectedPath.IsLocalFile
-                && !_fileReadService.TryTrackLocalFilePath(redirectedPath.Path))
+                && !_fileReadService.CanLoadLocalFilePath(redirectedPath.Path))
             {
                 return RedirectResolutionStatus.Rejected;
             }
@@ -393,7 +441,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private LoadScopeToken EnterRegisteredHandleScopeToken(nint resourceHandleAddress)
     {
-        if (resourceHandleAddress == nint.Zero)
+        if (IsDisposing || resourceHandleAddress == nint.Zero)
         {
             return default;
         }
@@ -438,13 +486,17 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private LoadScopeToken EnterCollectionScopeToken(string resourceCollectionId)
     {
-        var previousCollectionId = _activeCollectionId.Value ?? string.Empty;
-        _activeCollectionId.Value = resourceCollectionId;
+        if (!TryReadActiveCollectionId(out string previousCollectionId)
+            || !TryWriteActiveCollectionId(resourceCollectionId))
+        {
+            return default;
+        }
+
         return new LoadScopeToken(this, previousCollectionId);
     }
 
     private void RestoreCollectionScope(string previousCollectionId)
-        => _activeCollectionId.Value = previousCollectionId;
+        => _ = TryWriteActiveCollectionId(previousCollectionId);
 
     private static int ComputeResourceHash(string path, ObjectGetResourceParameters* getResourceParameters)
     {
@@ -488,7 +540,10 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private void RegisterRedirectedHandle(ResourceHandle* resourceHandle, ResolvedRedirect redirect)
     {
-        if (resourceHandle == null || redirect.ResourceCollectionId.Length == 0 || redirect.RedirectedPath.Length == 0)
+        if (IsDisposing
+            || resourceHandle == null
+            || redirect.ResourceCollectionId.Length == 0
+            || redirect.RedirectedPath.Length == 0)
         {
             return;
         }
@@ -500,7 +555,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private void RegisterSchedulerTimelineResource(SchedulerTimeline* timeline, string resourceCollectionId)
     {
-        if (resourceCollectionId.Length == 0)
+        if (IsDisposing || resourceCollectionId.Length == 0)
         {
             return;
         }
@@ -548,7 +603,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         uint* resourceHash,
         byte* path,
         ObjectGetResourceParameters* getResourceParameters,
-        bool hasHandleLock,
+        byte hasHandleLock,
         byte* file,
         uint line)
         => isSync

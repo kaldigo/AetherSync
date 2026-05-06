@@ -1,7 +1,6 @@
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -54,13 +53,11 @@ internal sealed partial class PairHandler
             try
             {
                 var applicationId = Guid.NewGuid();
-                owner._visibleReplayCoordinator.CancelInFlightReplay();
-                owner._applicationCancellationTokenSource?.CancelDispose();
-                owner._applicationCancellationTokenSource = null;
+                if (!wasVisible)
+                {
+                    owner.CancelRuntimeOperations("dispose");
+                }
 
-                owner.LogDownloadCancellation("dispose");
-                owner._downloadCancellationTokenSource?.CancelDispose();
-                owner._downloadCancellationTokenSource = null;
                 owner.ClearDownloadState();
 
                 if (!string.IsNullOrEmpty(name))
@@ -97,10 +94,10 @@ internal sealed partial class PairHandler
                 }
                 else
                 {
-                    // when still visible, revert using the same cleanup shit as pause lol
+                    // when still visible, reuse restored state cleanup before releasing the collection
                     using var cts = new CancellationTokenSource();
                     cts.CancelAfter(TimeSpan.FromSeconds(60));
-                    owner.RevertToRestoredAsync(applicationId, cts.Token).GetAwaiter().GetResult();
+                    owner.RevertToRestoredAsync(applicationId, cts.Token, "dispose").GetAwaiter().GetResult();
 
                     if (releaseTempCollection && owner._ipcManager.Penumbra.APIAvailable)
                     {

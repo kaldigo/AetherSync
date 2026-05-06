@@ -2,7 +2,6 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using LightlessSync.Objects.Assets;
-using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Resources;
@@ -24,12 +23,22 @@ internal interface ISceneObjectFactory
     /// </summary>
     /// <param name="snapshot">The sanitized snapshot to create.</param>
     /// <param name="sceneObject">The created scene object when successful.</param>
+    /// <param name="failureCode">The runtime failure code when creation fails.</param>
     /// <returns>true when the scene object was created.</returns>
-    bool TryCreateSceneObject(ObjectSnapshot snapshot, out ISceneObject sceneObject);
+    bool TryCreateSceneObject(ObjectSnapshot snapshot, out ISceneObject sceneObject, out string failureCode);
 }
 
 internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
 {
+    private readonly record struct SceneObjectCreateResult(ISceneObject? SceneObject, string FailureCode)
+    {
+        public static SceneObjectCreateResult Created(ISceneObject sceneObject)
+            => new(sceneObject, string.Empty);
+
+        public static SceneObjectCreateResult Failed(string failureCode)
+            => new(null, string.IsNullOrWhiteSpace(failureCode) ? ObjectRuntimeFailureCodes.CreateFailed : failureCode);
+    }
+
     private const short FurnitureHelperLayerId = -1;
     private const uint FurnitureHelperInstanceKey = uint.MaxValue;
     private const int FurnitureHelperType = 0xC;
@@ -73,40 +82,45 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         _lightLogger = loggerFactory.CreateLogger<LightSceneObject>();
     }
 
-    public bool TryCreateSceneObject(ObjectSnapshot snapshot, out ISceneObject sceneObject)
+    public bool TryCreateSceneObject(ObjectSnapshot snapshot, out ISceneObject sceneObject, out string failureCode)
     {
-        sceneObject = null!;
-        return snapshot.Kind switch
+        SceneObjectCreateResult result = snapshot.Kind switch
         {
-            ObjectKind.BgObject => TryCreateBgObject(snapshot, out sceneObject),
-            ObjectKind.Furniture => TryCreateFurniture(snapshot, out sceneObject),
-            ObjectKind.Vfx => TryCreateVfx(snapshot, out sceneObject),
-            ObjectKind.Light => TryCreateLight(snapshot, out sceneObject),
-            _ => false,
+            ObjectKind.BgObject => TryCreateBgObject(snapshot),
+            ObjectKind.Furniture => TryCreateFurniture(snapshot),
+            ObjectKind.Vfx => TryCreateVfx(snapshot),
+            ObjectKind.Light => TryCreateLight(snapshot),
+            _ => SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.ServiceMissing),
         };
+
+        sceneObject = result.SceneObject!;
+        failureCode = result.FailureCode;
+        return result.SceneObject is not null;
     }
 
-    private bool TryCreateBgObject(ObjectSnapshot snapshot, out ISceneObject sceneObject)
-    {
-        var bgObject = ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateBgObjectUnsafe(snapshot));
-        sceneObject = bgObject!;
-        return bgObject != null;
-    }
+    private SceneObjectCreateResult TryCreateBgObject(ObjectSnapshot snapshot)
+        => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateBgObjectUnsafe(snapshot));
 
-    private BgSceneObject? TryCreateBgObjectUnsafe(ObjectSnapshot snapshot)
+    private SceneObjectCreateResult TryCreateBgObjectUnsafe(ObjectSnapshot snapshot)
     {
         var bgObjectModel = (BgObjectModel)snapshot.Model;
         if (string.IsNullOrWhiteSpace(bgObjectModel.ModelPath))
         {
             _bgObjectLogger.LogDebug("skipping bgobject create because model path is empty");
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);
         }
 
-        var resolvedResource = _pathResolver.ResolveRootPath(snapshot, ObjectRootPathKind.BgModel, bgObjectModel.ModelPath);
-        if (!RootResourceExists(resolvedResource))
+        if (!TryResolveRootResource(
+                _bgObjectLogger,
+                snapshot,
+                ObjectRootPathKind.BgModel,
+                bgObjectModel.ModelPath,
+                "bgobject",
+                "model",
+                out ObjectResolvedRootPath resolvedResource,
+                out SceneObjectCreateResult failure))
         {
-            LogRejectedRootResource(_bgObjectLogger, "bgobject", "model", resolvedResource);
-            return null;
+            return failure;
         }
 
         var pathByteCount = Encoding.UTF8.GetByteCount(resolvedResource.CreatePath);
@@ -125,7 +139,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         if (bgObject == null)
         {
             _bgObjectLogger.LogWarning("bgobject create returned null for model path {ModelPath}", bgObjectModel.ModelPath);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
         }
 
         var sceneObject = new BgSceneObject(
@@ -149,33 +163,35 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
                 resolvedResource));
     }
 
-    private bool TryCreateFurniture(ObjectSnapshot snapshot, out ISceneObject sceneObject)
-    {
-        var furniture = ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateFurnitureUnsafe(snapshot));
-        sceneObject = furniture!;
-        return furniture != null;
-    }
+    private SceneObjectCreateResult TryCreateFurniture(ObjectSnapshot snapshot)
+        => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateFurnitureUnsafe(snapshot));
 
-    private FurnitureSceneObject? TryCreateFurnitureUnsafe(ObjectSnapshot snapshot)
+    private SceneObjectCreateResult TryCreateFurnitureUnsafe(ObjectSnapshot snapshot)
     {
         var furnitureModel = (FurnitureModel)snapshot.Model;
         if (string.IsNullOrWhiteSpace(furnitureModel.SharedGroupPath))
         {
             _furnitureLogger.LogDebug("skipping furniture create because shared group path is empty");
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);
         }
 
         if (!ObjectPathRules.IsCatalogSharedGroupPath(furnitureModel.SharedGroupPath))
         {
             _furnitureLogger.LogWarning("furniture create rejected invalid shared group path {SharedGroupPath}", furnitureModel.SharedGroupPath);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);
         }
 
-        var resolvedResource = _pathResolver.ResolveRootPath(snapshot, ObjectRootPathKind.FurnitureSharedGroup, furnitureModel.SharedGroupPath);
-        if (!RootResourceExists(resolvedResource))
+        if (!TryResolveRootResource(
+                _furnitureLogger,
+                snapshot,
+                ObjectRootPathKind.FurnitureSharedGroup,
+                furnitureModel.SharedGroupPath,
+                "furniture",
+                "shared group",
+                out ObjectResolvedRootPath resolvedResource,
+                out SceneObjectCreateResult failure))
         {
-            LogRejectedRootResource(_furnitureLogger, "furniture", "shared group", resolvedResource);
-            return null;
+            return failure;
         }
 
         var layoutTransform = ObjectLayoutInterop.CreateTransform(snapshot.Transform);
@@ -201,7 +217,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         if (instance == null)
         {
             _furnitureLogger.LogWarning("furniture helper create failed for shared group path {SharedGroupPath}", furnitureModel.SharedGroupPath);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
         }
 
         var applySharedGroupState = (delegate* unmanaged<SharedGroupLayoutInstance*, byte, void>)_nativeBindings.Furniture.ApplyStateAddress;
@@ -226,14 +242,10 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
                 resolvedResource));
     }
 
-    private bool TryCreateLight(ObjectSnapshot snapshot, out ISceneObject sceneObject)
-    {
-        var light = ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateLightUnsafe(snapshot));
-        sceneObject = light!;
-        return light != null;
-    }
+    private SceneObjectCreateResult TryCreateLight(ObjectSnapshot snapshot)
+        => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateLightUnsafe(snapshot));
 
-    private LightSceneObject? TryCreateLightUnsafe(ObjectSnapshot snapshot)
+    private SceneObjectCreateResult TryCreateLightUnsafe(ObjectSnapshot snapshot)
     {
         var lightModel = (LightModel)snapshot.Model;
 
@@ -246,7 +258,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         if (light == null)
         {
             _lightLogger.LogWarning("light create returned null for type {LightType}", lightModel.LightType);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
         }
 
         var sceneObject = new LightSceneObject(
@@ -260,33 +272,35 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             createdObject => _lightLogger.LogInformation("created light 0x{Address:X}", (ulong)createdObject.Address));
     }
 
-    private bool TryCreateVfx(ObjectSnapshot snapshot, out ISceneObject sceneObject)
-    {
-        var vfx = ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateVfxUnsafe(snapshot));
-        sceneObject = vfx!;
-        return vfx != null;
-    }
+    private SceneObjectCreateResult TryCreateVfx(ObjectSnapshot snapshot)
+        => ObjectFrameworkUtility.RunOnFrameworkThread(_framework, () => TryCreateVfxUnsafe(snapshot));
 
-    private VfxSceneObject? TryCreateVfxUnsafe(ObjectSnapshot snapshot)
+    private SceneObjectCreateResult TryCreateVfxUnsafe(ObjectSnapshot snapshot)
     {
         var vfxModel = (VfxModel)snapshot.Model;
         if (string.IsNullOrWhiteSpace(vfxModel.VfxPath))
         {
             _vfxLogger.LogDebug("skipping vfx create because path is empty");
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);
         }
 
         if (!ObjectPathRules.IsVfxPath(vfxModel.VfxPath))
         {
             _vfxLogger.LogWarning("vfx create rejected invalid path {VfxPath}", vfxModel.VfxPath);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.InvalidAssetPath);
         }
 
-        var resolvedResource = _pathResolver.ResolveRootPath(snapshot, ObjectRootPathKind.Vfx, vfxModel.VfxPath);
-        if (!RootResourceExists(resolvedResource))
+        if (!TryResolveRootResource(
+                _vfxLogger,
+                snapshot,
+                ObjectRootPathKind.Vfx,
+                vfxModel.VfxPath,
+                "vfx",
+                "path",
+                out ObjectResolvedRootPath resolvedResource,
+                out SceneObjectCreateResult failure))
         {
-            LogRejectedRootResource(_vfxLogger, "vfx", "path", resolvedResource);
-            return null;
+            return failure;
         }
 
         var pathByteCount = Encoding.UTF8.GetByteCount(resolvedResource.CreatePath);
@@ -305,7 +319,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         if (vfxObject == null)
         {
             _vfxLogger.LogWarning("vfx create returned null for path {VfxPath}", vfxModel.VfxPath);
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
         }
 
         var sceneObject = new VfxSceneObject(
@@ -362,7 +376,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             _ => snapshot.Model,
         };
 
-    private static TSceneObject? FinalizeSceneObjectCreate<TSceneObject>(
+    private static SceneObjectCreateResult FinalizeSceneObjectCreate<TSceneObject>(
         TSceneObject sceneObject,
         ObjectSnapshot snapshot,
         Action<TSceneObject> onCreated)
@@ -371,11 +385,11 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         if (sceneObject.TryUpdate(snapshot) != SceneObjectUpdateResult.Applied)
         {
             sceneObject.Dispose();
-            return null;
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.UpdateRejected);
         }
 
         onCreated(sceneObject);
-        return sceneObject;
+        return SceneObjectCreateResult.Created(sceneObject);
     }
 
     private static void LogCreatedRootResource(
@@ -429,4 +443,44 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
 
     private bool RootResourceExists(ObjectResolvedRootPath resolvedResource)
         => ObjectResourcePathUtility.Exists(_gameData, resolvedResource);
+
+    private bool TryResolveRootResource(
+        ILogger logger,
+        ObjectSnapshot snapshot,
+        ObjectRootPathKind kind,
+        string requestedPath,
+        string objectType,
+        string pathLabel,
+        out ObjectResolvedRootPath resolvedResource,
+        out SceneObjectCreateResult failure)
+    {
+        resolvedResource = _pathResolver.ResolveRootPath(snapshot, kind, requestedPath);
+        if (RootResourceExists(resolvedResource))
+        {
+            failure = default;
+            return true;
+        }
+
+        LogRejectedRootResource(logger, objectType, pathLabel, resolvedResource);
+        failure = SceneObjectCreateResult.Failed(ResolveRootResourceFailureCode(resolvedResource));
+        return false;
+    }
+
+    private static string ResolveRootResourceFailureCode(ObjectResolvedRootPath resolvedResource)
+    {
+        if (!resolvedResource.IsReady)
+        {
+            return resolvedResource.Status switch
+            {
+                ObjectResolvedRootPathStatus.ResourceHooksUnavailable => ObjectRuntimeFailureCodes.ResourceHooksUnavailable,
+                ObjectResolvedRootPathStatus.InvalidRedirectKind => ObjectRuntimeFailureCodes.InvalidRedirectKind,
+                ObjectResolvedRootPathStatus.UnsupportedLocalFile => ObjectRuntimeFailureCodes.UnsupportedLocalFile,
+                _ => ObjectRuntimeFailureCodes.CreateFailed,
+            };
+        }
+
+        return resolvedResource.Redirected
+            ? ObjectRuntimeFailureCodes.MissingRedirectAsset
+            : ObjectRuntimeFailureCodes.MissingAsset;
+    }
 }

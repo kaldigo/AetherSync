@@ -61,6 +61,9 @@ internal static unsafe class ObjectSignatures
     public const string FurnitureApplyState =
         "E8 ?? ?? ?? ?? 48 8B 8F ?? ?? ?? ?? 0F B6 47";
 
+    public const string HousingFurnitureCullingUpdate =
+        "48 89 5C 24 ?? 56 48 83 EC ?? 33 F6 48 8B D9 89 B1 ?? ?? ?? ?? 48 8B 05";
+
     public const int SharedGroupLayoutResourceListenerVtableRva = 0x2176898;
     public const int ResourceEventListenerLoadVfuncIndex = 3;
 
@@ -80,6 +83,8 @@ internal static unsafe class ObjectSignatures
     public static readonly SignatureHookTarget ResourceTextureOnLoad = new(TexHandleOnLoad, "object resource texture on load");
     public static readonly SignatureHookTarget AssetStaticVfxRemove = new(StaticVfxRemove, "object asset static vfx remove");
     public static readonly SignatureHookTarget AssetActorVfxCreate = new(ActorVfxCreate, "object asset actor vfx create");
+    public static readonly SignatureHookTarget HousingFurnitureCulling =
+        new(HousingFurnitureCullingUpdate, "object housing furniture culling update");
 
     public static readonly RelativeCallHookTarget AssetVfxTrigger = new(CallVfxTrigger, "object asset vfx trigger");
     public static readonly RelativeCallHookTarget FurnitureSnapZero =
@@ -145,6 +150,7 @@ internal static unsafe class ObjectSignatures
         ResourceTextureOnLoad,
         AssetStaticVfxRemove,
         AssetActorVfxCreate,
+        HousingFurnitureCulling,
     ];
 
     private static readonly RelativeCallHookTarget[] RelativeCallHookTargets =

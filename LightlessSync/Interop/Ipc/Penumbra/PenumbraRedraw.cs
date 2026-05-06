@@ -52,27 +52,13 @@ public sealed class PenumbraRedraw : PenumbraBase
             return;
         }
 
-        var redrawSemaphore = _redrawManager.RedrawSemaphore;
-        var semaphoreAcquired = false;
-
-        try
-        {
-            await redrawSemaphore.WaitAsync(token).ConfigureAwait(false);
-            semaphoreAcquired = true;
-
-            await _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
+        await _redrawManager.RunWithRedrawSlotAsync(
+            redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
             {
                 logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedraw", applicationId);
                 _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
-            }, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            if (semaphoreAcquired)
-            {
-                redrawSemaphore.Release();
-            }
-        }
+            }, redrawToken),
+            token).ConfigureAwait(false);
     }
 
     public async Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)

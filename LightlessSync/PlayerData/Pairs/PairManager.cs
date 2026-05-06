@@ -2291,7 +2291,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void HandleOwnedObjectSlotChanged(OwnedObjectSlotChangedMessage msg)
     {
-        if (msg.PreviousOwnerEntityId == 0 && msg.CurrentOwnerEntityId == 0)
+        if (!ActorEntityIdUtils.IsValid(msg.PreviousOwnerEntityId)
+            && !ActorEntityIdUtils.IsValid(msg.CurrentOwnerEntityId))
         {
             return;
         }
@@ -2322,7 +2323,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return TryRouteActiveHandler(pairByIdent, route);
         }
 
-        if (ownerEntityId == 0
+        if (!ActorEntityIdUtils.IsValid(ownerEntityId)
             || !_actorObjectService.TryGetTrackedPlayerByOwnerEntityId(ownerEntityId, out var descriptor)
             || string.IsNullOrWhiteSpace(descriptor.HashedContentId)
             || !_runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))

@@ -4,7 +4,6 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 
 namespace LightlessSync.Interop.Ipc;
 
@@ -12,10 +11,8 @@ public class RedrawManager
 {
     private readonly LightlessMediator _lightlessMediator;
     private readonly DalamudUtilService _dalamudUtil;
-    private readonly ConcurrentDictionary<nint, bool> _penumbraRedrawRequests = [];
+    private readonly SemaphoreSlim _redrawSemaphore = new(2, 2);
     private CancellationTokenSource _disposalCts = new();
-
-    public SemaphoreSlim RedrawSemaphore { get; init; } = new(2, 2);
 
     public RedrawManager(LightlessMediator lightlessMediator, DalamudUtilService dalamudUtil)
     {
@@ -23,11 +20,24 @@ public class RedrawManager
         _dalamudUtil = dalamudUtil;
     }
 
+    public async Task RunWithRedrawSlotAsync(Func<CancellationToken, Task> action, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        await _redrawSemaphore.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await action(token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _redrawSemaphore.Release();
+        }
+    }
+
     public async Task PenumbraRedrawInternalAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, Action<ICharacter> action, CancellationToken token)
     {
         _lightlessMediator.Publish(new PenumbraStartRedrawMessage(handler.Address));
-
-        _penumbraRedrawRequests[handler.Address] = true;
 
         try
         {
@@ -48,7 +58,6 @@ public class RedrawManager
         }
         finally
         {
-            _penumbraRedrawRequests[handler.Address] = false;
             _lightlessMediator.Publish(new PenumbraEndRedrawMessage(handler.Address));
         }
     }

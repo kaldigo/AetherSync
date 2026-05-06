@@ -409,6 +409,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     private readonly IObjectRevisionTracker _revisionTracker;
     private readonly IObjectPlacementResolver _placementResolver;
     private readonly IObjectKindService _objectKindService;
+    private readonly IObjectHousingModePolicy _housingModePolicy;
     private readonly ISceneObjectFactory _sceneObjectFactory;
     private readonly IObjectContextService _contextService;
     private readonly IObjectCollectionManager _objectCollectionManager;
@@ -421,6 +422,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
         IObjectRevisionTracker revisionTracker,
         IObjectPlacementResolver placementResolver,
         IObjectKindService objectKindService,
+        IObjectHousingModePolicy housingModePolicy,
         ISceneObjectFactory sceneObjectFactory,
         IObjectContextService contextService,
         IObjectCollectionManager objectCollectionManager,
@@ -432,6 +434,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
         _revisionTracker = revisionTracker;
         _placementResolver = placementResolver;
         _objectKindService = objectKindService;
+        _housingModePolicy = housingModePolicy;
         _sceneObjectFactory = sceneObjectFactory;
         _contextService = contextService;
         _objectCollectionManager = objectCollectionManager;
@@ -705,16 +708,26 @@ internal sealed class ObjectMutationService : IObjectMutationService
         snapshot = ApplyCreationContext(snapshot);
         if (!_objectKindService.TrySanitizeSnapshot(snapshot, out var sanitizedSnapshot))
         {
+            _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.InvalidObject);
+            id = Guid.Empty;
+            return false;
+        }
+
+        var source = sourceOverride ?? _persistenceState.ResolveSceneSource(sanitizedSnapshot);
+        if (ShouldApplyHousingModePolicy(source)
+            && !_housingModePolicy.TryValidateCreate(sanitizedSnapshot, GetHousingPolicySceneSnapshots(), out var housingModeError))
+        {
+            _logger.LogDebug("object create rejected by housing mode: {Reason}", housingModeError);
+            _sceneState.SetRuntimeFailure(sanitizedSnapshot.Id, ObjectRuntimeFailureCodes.HousingModeRejected);
             id = Guid.Empty;
             return false;
         }
 
         _objectCollectionManager.EnsureCollectionMaterialized(sanitizedSnapshot.CollectionId, [sanitizedSnapshot]);
 
-        var source = sourceOverride ?? _persistenceState.ResolveSceneSource(sanitizedSnapshot);
-        if (!_sceneObjectFactory.TryCreateSceneObject(sanitizedSnapshot, out var sceneObject))
+        if (!_sceneObjectFactory.TryCreateSceneObject(sanitizedSnapshot, out var sceneObject, out string failureCode))
         {
-            _sceneState.SetRuntimeFailure(sanitizedSnapshot.Id, ObjectRuntimeFailureCodes.CreateFailed);
+            _sceneState.SetRuntimeFailure(sanitizedSnapshot.Id, failureCode);
             id = Guid.Empty;
             return false;
         }
@@ -810,8 +823,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
             if (!_objectKindService.CanCreate(snapshot.Kind))
             {
                 _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.ServiceMissing);
-                _sceneState.MarkNeedsRefresh();
-                return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+                return ResolveTemporaryRuntimeFailureStatus(snapshot.Id);
             }
 
             return TryCreateTemporaryEntry(snapshot, source);
@@ -849,13 +861,12 @@ internal sealed class ObjectMutationService : IObjectMutationService
                 return ObjectTemporaryMutationStatus.Success;
 
             case ActiveEntryUpdateStatus.RecreateFailed:
-                _sceneState.MarkNeedsRefresh();
-                return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+                return ResolveTemporaryRuntimeFailureStatus(snapshot.Id);
 
             default:
                 RemoveActiveEntry(entry);
                 _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.UpdateRejected);
-                return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+                return ResolveTemporaryRuntimeFailureStatus(snapshot.Id);
         }
     }
 
@@ -937,7 +948,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
         if (_sceneState.TryGetEntry(snapshot.Id, out var entry))
         {
             if (entry.Source.Kind == ObjectSceneSourceKind.TemporaryLayout
-                || !TrySanitizeUpdatedSnapshot(snapshot, entry.Snapshot, out var nextSnapshot))
+                || !TrySanitizeUpdatedSnapshot(snapshot, entry.Snapshot, out var nextSnapshot)
+                || !_housingModePolicy.TryValidateSnapshot(nextSnapshot, out _))
             {
                 preparedUpdate = default;
                 return false;
@@ -948,7 +960,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
         }
 
         if (!_persistenceState.TryGetPersistedSnapshot(snapshot.Id, out var persistedSnapshot)
-            || !TrySanitizeUpdatedSnapshot(snapshot, persistedSnapshot, out var persistedNextSnapshot))
+            || !TrySanitizeUpdatedSnapshot(snapshot, persistedSnapshot, out var persistedNextSnapshot)
+            || !_housingModePolicy.TryValidateSnapshot(persistedNextSnapshot, out _))
         {
             preparedUpdate = default;
             return false;
@@ -1002,6 +1015,25 @@ internal sealed class ObjectMutationService : IObjectMutationService
         resultSnapshots = batch.ResultSnapshots;
         return true;
     }
+
+    private IReadOnlyList<ObjectSnapshot> GetHousingPolicySceneSnapshots()
+    {
+        Dictionary<Guid, ObjectSnapshot> snapshots = [];
+        foreach (ObjectSnapshot snapshot in _persistenceState.GetPersistedSnapshots())
+        {
+            snapshots[snapshot.Id] = snapshot;
+        }
+
+        foreach (ObjectSceneEntry entry in _sceneState.GetEntriesSnapshot())
+        {
+            snapshots[entry.Snapshot.Id] = entry.Snapshot;
+        }
+
+        return snapshots.Values.ToList();
+    }
+
+    private static bool ShouldApplyHousingModePolicy(ObjectSceneSource source)
+        => source.Kind != ObjectSceneSourceKind.TemporaryLayout;
 
     private bool TryPrepareObjectUpdates(IReadOnlyList<ObjectSnapshot> snapshots, out List<PreparedObjectUpdate> preparedUpdates)
     {
@@ -1356,8 +1388,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
         if (!_objectKindService.CanCreate(snapshot.Kind))
         {
             _sceneState.SetRuntimeFailure(snapshot.Id, ObjectRuntimeFailureCodes.ServiceMissing);
-            _sceneState.MarkNeedsRefresh();
-            return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+            return ResolveTemporaryRuntimeFailureStatus(snapshot.Id);
         }
 
         if (!TryCreateObject(
@@ -1367,10 +1398,24 @@ internal sealed class ObjectMutationService : IObjectMutationService
                 persistSnapshot: false,
                 sourceOverride: source))
         {
-            _sceneState.MarkNeedsRefresh();
-            return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+            return ResolveTemporaryRuntimeFailureStatus(snapshot.Id);
         }
 
         return ObjectTemporaryMutationStatus.Success;
     }
+
+    private ObjectTemporaryMutationStatus ResolveTemporaryRuntimeFailureStatus(Guid id)
+    {
+        if (!HasRetryableRuntimeFailure(id))
+        {
+            return ObjectTemporaryMutationStatus.Success;
+        }
+
+        _sceneState.MarkNeedsRefresh();
+        return ObjectTemporaryMutationStatus.RuntimeApplyFailed;
+    }
+
+    private bool HasRetryableRuntimeFailure(Guid id)
+        => !_sceneState.TryGetRuntimeFailureCode(id, out string? failureCode)
+        || ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failureCode);
 }

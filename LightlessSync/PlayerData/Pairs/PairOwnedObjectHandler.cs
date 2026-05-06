@@ -4,6 +4,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 
@@ -750,7 +751,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
     private async Task<bool> WaitUntilValidDrawObjectAsync(Guid applicationId, CancellationToken token)
     {
         var timeoutAt = Environment.TickCount64 + OwnedObjectDrawWaitTimeoutMs + OwnedObjectFullyLoadedTimeoutMs;
-        var lastDrawCondition = ActorObjectService.ObjectDrawCondition.ObjectZero;
+        var lastDrawCondition = NativeObjectDrawCondition.ObjectZero;
         while (!token.IsCancellationRequested)
         {
             if (!CanApply() || _getPlayerAddress() == nint.Zero)

@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.Utils;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -30,8 +31,8 @@ internal sealed partial class PairHandler
 
             var playerEntityId = PlayerCharacterId;
             if (descriptor.OwnedKind.HasValue
-                && descriptor.OwnerEntityId != 0
-                && playerEntityId != uint.MaxValue
+                && ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId)
+                && ActorEntityIdUtils.IsValid(playerEntityId)
                 && descriptor.OwnerEntityId == playerEntityId)
             {
                 sourceObjectKind = descriptor.OwnedKind.Value;

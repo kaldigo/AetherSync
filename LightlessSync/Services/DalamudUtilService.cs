@@ -27,6 +27,8 @@ using System.Text;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using GameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
+using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 using Map = Lumina.Excel.Sheets.Map;
 using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
@@ -342,15 +344,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         set => TargetSystem.Instance()->GPoseTarget = value;
     }
 
-    private static unsafe bool HasGposeTarget => GposeTarget != null;
-    private static unsafe int GPoseTargetIdx => !HasGposeTarget ? -1 : GposeTarget->ObjectIndex;
-
     public async Task<IGameObject?> GetGposeTargetGameObjectAsync()
     {
-        if (!HasGposeTarget)
+        return await _framework.RunOnFrameworkThread(GetGposeTargetGameObject).ConfigureAwait(false);
+    }
+
+    private unsafe IGameObject? GetGposeTargetGameObject()
+    {
+        var target = GposeTarget;
+        if (target == null)
             return null;
 
-        return await _framework.RunOnFrameworkThread(() => _objectTable[GPoseTargetIdx]).ConfigureAwait(true);
+        var targetIndex = target->ObjectIndex;
+        return NativeGameObjectUtils.TryGetGameObjectByIndex(targetIndex, (nint)target, out var gameObject)
+            ? _objectTable.CreateObjectReference((nint)gameObject)
+            : null;
     }
     public bool IsAnythingDrawing { get; private set; } = false;
     public bool IsInCutscene { get; private set; } = false;
@@ -404,15 +412,17 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }
     }
 
-    public IGameObject? CreateGameObject(IntPtr reference)
+    public unsafe IGameObject? CreateGameObject(IntPtr reference)
     {
         EnsureIsOnFramework();
-        return _objectTable.CreateObjectReference(reference);
+        return NativeGameObjectUtils.TryGetLiveGameObjectByAddress(reference, IsWine, out var gameObject)
+            ? _objectTable.CreateObjectReference((nint)gameObject)
+            : null;
     }
 
     public async Task<IGameObject?> CreateGameObjectAsync(IntPtr reference)
     {
-        return await RunOnFrameworkThread(() => _objectTable.CreateObjectReference(reference)).ConfigureAwait(false);
+        return await RunOnFrameworkThread(() => CreateGameObject(reference)).ConfigureAwait(false);
     }
 
     public void EnsureIsOnFramework()
@@ -420,21 +430,41 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (!_framework.IsInFrameworkUpdateThread) throw new InvalidOperationException("Can only be run on Framework");
     }
 
-    public ICharacter? GetCharacterFromObjectTableByIndex(int index)
+    public unsafe ICharacter? GetCharacterFromObjectTableByIndex(int index)
     {
         EnsureIsOnFramework();
-        var objTableObj = _objectTable[index];
-        if (objTableObj!.ObjectKind != DalamudObjectKind.Pc) return null;
-        return (ICharacter)objTableObj;
+        if (index < 0 || index > ushort.MaxValue)
+            return null;
+
+        if (!NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)index, nint.Zero, out var gameObject)
+            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+        {
+            return null;
+        }
+
+        return _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
     }
 
     public unsafe IntPtr GetCompanionPtr(IntPtr? playerPointer = null)
     {
         EnsureIsOnFramework();
-        var mgr = CharacterManager.Instance();
         playerPointer ??= GetPlayerPtr();
-        if (playerPointer == IntPtr.Zero || (IntPtr)mgr == IntPtr.Zero) return IntPtr.Zero;
-        return (IntPtr)mgr->LookupBuddyByOwnerObject((BattleChara*)playerPointer);
+        if (playerPointer == IntPtr.Zero) return IntPtr.Zero;
+
+        var ownerAddress = playerPointer.Value;
+        if (!TryResolveOwnerEntityId(ownerAddress, out var ownerEntityId, out var ownerObject)) return IntPtr.Zero;
+        if (TryGetTrackedOwnedObject(ownerEntityId, LightlessObjectKind.Companion, out var trackedCompanion))
+        {
+            return trackedCompanion;
+        }
+
+        var mgr = CharacterManager.Instance();
+        if ((IntPtr)mgr == IntPtr.Zero) return IntPtr.Zero;
+
+        var candidate = (IntPtr)mgr->LookupBuddyByOwnerObject((BattleChara*)ownerObject);
+        if (candidate == IntPtr.Zero) return IntPtr.Zero;
+
+        return IsCompanionMatch((GameObject*)candidate, ownerEntityId) ? candidate : IntPtr.Zero;
     }
 
     public async Task<IntPtr> GetCompanionAsync(IntPtr? playerPointer = null)
@@ -447,29 +477,68 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => GetGposeCharacterFromObjectTableByName(name, onlyGposeCharacters)).ConfigureAwait(false);
     }
 
-    public ICharacter? GetGposeCharacterFromObjectTableByName(string name, bool onlyGposeCharacters = false)
+    public unsafe ICharacter? GetGposeCharacterFromObjectTableByName(string name, bool onlyGposeCharacters = false)
     {
         EnsureIsOnFramework();
-        return (ICharacter?)_objectTable
-            .FirstOrDefault(i => (!onlyGposeCharacters || GposeIndexUtils.IsGposePlayerIndex(i.ObjectIndex))
-                && string.Equals(i.Name.ToString(), name, StringComparison.Ordinal));
-    }
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return null;
 
-    public IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
-    {
-        foreach (var actor in _objectTable
-                     .Where(a => GposeIndexUtils.IsGposePlayerIndex(a.ObjectIndex) && a.ObjectKind == DalamudObjectKind.Pc))
+        var objects = manager->Objects.IndexSorted;
+        for (var i = 0; i < objects.Length; i++)
         {
-            var character = _objectTable.CreateObjectReference(actor.Address) as ICharacter;
-            if (character != null)
-                yield return character;
+            var gameObject = objects[i].Value;
+            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
+                continue;
+
+            if ((DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+                continue;
+
+            if (onlyGposeCharacters && !GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex))
+                continue;
+
+            if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
+                continue;
+
+            return _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
         }
+
+        return null;
     }
 
-    public bool GetIsPlayerPresent()
+    public unsafe IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
     {
         EnsureIsOnFramework();
-        return _objectTable.LocalPlayer != null && _objectTable.LocalPlayer.IsValid() && _playerState.IsLoaded;
+        var characters = new List<ICharacter?>();
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return characters;
+
+        var objects = manager->Objects.IndexSorted;
+        for (var i = 0; i < objects.Length; i++)
+        {
+            var gameObject = objects[i].Value;
+            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
+                continue;
+
+            if (!GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex)
+                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+            {
+                continue;
+            }
+
+            var character = _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
+            if (character != null)
+                characters.Add(character);
+        }
+
+        return characters;
+    }
+
+    public unsafe bool GetIsPlayerPresent()
+    {
+        EnsureIsOnFramework();
+        return _playerState.IsLoaded && NativeGameObjectUtils.TryGetLocalPlayer(out _);
     }
 
     public async Task<bool> GetIsPlayerPresentAsync()
@@ -484,7 +553,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (playerPointer == IntPtr.Zero) return IntPtr.Zero;
 
         var playerAddress = playerPointer.Value;
-        return _objectTable.GetObjectAddress(((GameObject*)playerAddress)->ObjectIndex + 1);
+        if (!TryResolveOwnerEntityId(playerAddress, out var ownerEntityId, out var playerObject)) return IntPtr.Zero;
+        if (TryGetTrackedOwnedObject(ownerEntityId, LightlessObjectKind.MinionOrMount, out var trackedMinionOrMount))
+        {
+            return trackedMinionOrMount;
+        }
+
+        var expectedIndex = playerObject->ObjectIndex + 1;
+        if (expectedIndex > ushort.MaxValue
+            || !NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)expectedIndex, nint.Zero, out var candidateObj))
+        {
+            return IntPtr.Zero;
+        }
+
+        var candidate = (IntPtr)candidateObj;
+        return IsMinionOrMountMatch(candidateObj, ownerEntityId) ? candidate : IntPtr.Zero;
     }
 
     public async Task<IntPtr> GetMinionOrMountAsync(IntPtr? playerPointer = null)
@@ -496,15 +579,20 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     {
         EnsureIsOnFramework();
         if (_classJobIdsIgnoredForPets.Contains(_classJobId ?? 0)) return IntPtr.Zero;
-        var mgr = CharacterManager.Instance();
         playerPointer ??= GetPlayerPtr();
-        if (playerPointer == IntPtr.Zero || (IntPtr)mgr == IntPtr.Zero) return IntPtr.Zero;
+        if (playerPointer == IntPtr.Zero) return IntPtr.Zero;
 
         var ownerAddress = playerPointer.Value;
-        var ownerEntityId = ((Character*)ownerAddress)->EntityId;
-        if (ownerEntityId == 0) return IntPtr.Zero;
+        if (!TryResolveOwnerEntityId(ownerAddress, out var ownerEntityId, out var ownerObject)) return IntPtr.Zero;
+        if (TryGetTrackedOwnedObject(ownerEntityId, LightlessObjectKind.Pet, out var trackedPet))
+        {
+            return trackedPet;
+        }
 
-        var candidate = (IntPtr)mgr->LookupPetByOwnerObject((BattleChara*)ownerAddress);
+        var mgr = CharacterManager.Instance();
+        if ((IntPtr)mgr == IntPtr.Zero) return IntPtr.Zero;
+
+        var candidate = (IntPtr)mgr->LookupPetByOwnerObject((BattleChara*)ownerObject);
         if (candidate != IntPtr.Zero)
         {
             var candidateObj = (GameObject*)candidate;
@@ -523,6 +611,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
 
     private static unsafe bool IsPetMatch(GameObject* candidate, uint ownerEntityId)
+        => IsBattleNpcOwnedObjectMatch(candidate, ownerEntityId, BattleNpcSubKind.Pet);
+
+    private static unsafe bool IsCompanionMatch(GameObject* candidate, uint ownerEntityId)
+        => IsBattleNpcOwnedObjectMatch(candidate, ownerEntityId, BattleNpcSubKind.Buddy);
+
+    private static unsafe bool IsBattleNpcOwnedObjectMatch(GameObject* candidate, uint ownerEntityId, BattleNpcSubKind subKind)
     {
         if (candidate == null)
         {
@@ -534,50 +628,81 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return false;
         }
 
-        if (candidate->BattleNpcSubKind != BattleNpcSubKind.Pet)
+        if (candidate->BattleNpcSubKind != subKind)
         {
             return false;
         }
 
-        return ResolveOwnerId(candidate) == ownerEntityId;
+        return ActorEntityIdUtils.ResolveOwnerId(candidate) == ownerEntityId;
     }
 
-    private static unsafe uint ResolveOwnerId(GameObject* gameObject)
+    private static unsafe bool IsMinionOrMountMatch(GameObject* candidate, uint ownerEntityId)
     {
-        if (gameObject == null)
+        if (candidate == null)
         {
-            return 0;
+            return false;
         }
 
-        if (gameObject->OwnerId != 0)
+        if ((DalamudObjectKind)candidate->ObjectKind is not (DalamudObjectKind.Mount or DalamudObjectKind.Companion))
         {
-            return gameObject->OwnerId;
+            return false;
         }
 
-        var character = (Character*)gameObject;
-        if (character == null)
-        {
-            return 0;
-        }
-
-        if (character->CompanionOwnerId != 0)
-        {
-            return character->CompanionOwnerId;
-        }
-
-        var parent = character->GetParentCharacter();
-        return parent != null ? parent->EntityId : 0;
+        return ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)candidate) == ownerEntityId;
     }
 
-    public async Task<IPlayerCharacter> GetPlayerCharacterAsync()
+    private unsafe bool TryResolveOwnerEntityId(nint ownerAddress, out uint ownerEntityId, out GameObject* ownerObject)
+    {
+        ownerEntityId = 0;
+        ownerObject = null;
+        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(ownerAddress, IsWine, out ownerObject)
+            || (DalamudObjectKind)ownerObject->ObjectKind != DalamudObjectKind.Pc)
+        {
+            return false;
+        }
+
+        ownerEntityId = ActorEntityIdUtils.Normalize(ownerObject->EntityId);
+        return ActorEntityIdUtils.IsValid(ownerEntityId);
+    }
+
+    private unsafe bool TryGetTrackedOwnedObject(uint ownerEntityId, LightlessObjectKind objectKind, out IntPtr address)
+    {
+        address = IntPtr.Zero;
+        if (!_actorObjectService.TryGetOwnedObject(ownerEntityId, objectKind, out var trackedAddress, out var objectIndex)
+            || !NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, trackedAddress, out var candidate))
+        {
+            return false;
+        }
+
+        var matches = objectKind switch
+        {
+            LightlessObjectKind.Pet => IsPetMatch(candidate, ownerEntityId),
+            LightlessObjectKind.Companion => IsCompanionMatch(candidate, ownerEntityId),
+            LightlessObjectKind.MinionOrMount => IsMinionOrMountMatch(candidate, ownerEntityId),
+            _ => false,
+        };
+
+        if (!matches)
+        {
+            return false;
+        }
+
+        address = (IntPtr)candidate;
+        return true;
+    }
+
+    public async Task<IPlayerCharacter?> GetPlayerCharacterAsync()
     {
         return await RunOnFrameworkThread(GetPlayerCharacter).ConfigureAwait(false);
     }
 
-    public IPlayerCharacter GetPlayerCharacter()
+    public IPlayerCharacter? GetPlayerCharacter()
     {
         EnsureIsOnFramework();
-        return _objectTable.LocalPlayer!;
+        var playerAddress = GetPlayerPtr();
+        return playerAddress != IntPtr.Zero
+            ? _objectTable.CreateObjectReference(playerAddress) as IPlayerCharacter
+            : null;
     }
 
     public IntPtr GetPlayerCharacterFromCachedTableByIdent(string characterName)
@@ -641,14 +766,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return result.success;
     }
 
-    private bool TryGetHashedCIDFromAddressInternal(nint address, out string hashedCid)
+    private unsafe bool TryGetHashedCIDFromAddressInternal(nint address, out string hashedCid)
     {
         hashedCid = string.Empty;
-        var player = _objectTable.CreateObjectReference(address) as IPlayerCharacter;
-        if (player == null || player.Address != address)
+        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObject)
+            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+        {
+            return false;
+        }
+
+        var cid = ((BattleChara*)gameObject)->Character.ContentId;
+        if (cid == 0)
             return false;
 
-        return TryGetHashedCID(player, out hashedCid);
+        hashedCid = cid.ToString().GetHash256();
+        return true;
     }
 
     public unsafe static string GetHashedCIDFromPlayerPointer(nint ptr)
@@ -656,10 +788,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return ((BattleChara*)ptr)->Character.ContentId.ToString().GetHash256();
     }
 
-    public IntPtr GetPlayerPtr()
+    public unsafe IntPtr GetPlayerPtr()
     {
         EnsureIsOnFramework();
-        return _objectTable.LocalPlayer?.Address ?? IntPtr.Zero;
+        return NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer)
+            ? (IntPtr)localPlayer
+            : IntPtr.Zero;
     }
 
     public async Task<IntPtr> GetPlayerPointerAsync()
@@ -798,13 +932,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public unsafe bool IsGameObjectPresent(IntPtr key)
     {
-        return _objectTable.Any(f => f.Address == key);
+        return NativeGameObjectUtils.TryGetLiveGameObjectByAddress(key, IsWine, out _);
     }
 
-    public bool IsObjectPresent(IGameObject? obj)
+    public unsafe bool IsObjectPresent(IGameObject? obj)
     {
         EnsureIsOnFramework();
-        return obj != null && obj.IsValid();
+        return obj != null && NativeGameObjectUtils.TryGetLiveGameObjectByAddress(obj.Address, IsWine, out _);
     }
 
     public async Task<bool> IsObjectPresentAsync(IGameObject? obj)
@@ -812,14 +946,32 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => IsObjectPresent(obj)).ConfigureAwait(false);
     }
 
-    public IPlayerCharacter? GetPlayerByNameAndWorld(string name, ushort homeWorldId)
+    public unsafe IPlayerCharacter? GetPlayerByNameAndWorld(string name, ushort homeWorldId)
     {
         EnsureIsOnFramework();
-        return _objectTable
-            .OfType<IPlayerCharacter>()
-            .FirstOrDefault(p =>
-                string.Equals(p.Name.TextValue, name, StringComparison.Ordinal) &&
-                p.HomeWorld.RowId == homeWorldId);
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return null;
+
+        var objects = manager->Objects.IndexSorted;
+        for (var i = 0; i < objects.Length; i++)
+        {
+            var gameObject = objects[i].Value;
+            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i)
+                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+                continue;
+
+            var character = (Character*)gameObject;
+            if (character->HomeWorld != homeWorldId)
+                continue;
+
+            if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
+                continue;
+
+            return _objectTable.CreateObjectReference((nint)gameObject) as IPlayerCharacter;
+        }
+
+        return null;
     }
 
     public async Task RunOnFrameworkThread(System.Action act, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
@@ -938,7 +1090,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return Task.CompletedTask;
     }
 
-    private void OnClientLogin()
+    private unsafe void OnClientLogin()
     {
         if (IsLoggedIn)
             return;
@@ -948,14 +1100,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             if (IsLoggedIn)
                 return;
 
-            var localPlayer = _objectTable.LocalPlayer;
             IsLoggedIn = true;
             _lastZone = _clientState.TerritoryType;
-            if (localPlayer != null)
+            if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
             {
-                _lastWorldId = (ushort)localPlayer.CurrentWorld.RowId;
-                _classJobId = (ushort)localPlayer.ClassJob.RowId;
-                Utils.PtrGuard.CalibrateFromPlayerAddress(localPlayer.Address, IsWine);
+                _lastWorldId = localPlayer->CurrentWorld;
+                _classJobId = localPlayer->CharacterData.ClassJob;
+                Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
             }
 
             _cid = RebuildCID();
@@ -1088,70 +1239,51 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return default;
     }
 
-    public string? GetWorldNameFromPlayerAddress(nint address)
+    public unsafe string? GetWorldNameFromPlayerAddress(nint address)
     {
         if (address == nint.Zero) return null;
 
         EnsureIsOnFramework();
-        var playerCharacter = _objectTable.OfType<IPlayerCharacter>().FirstOrDefault(p => p.Address == address);
-        if (playerCharacter == null) return null;
+        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObject)
+            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+        {
+            return null;
+        }
 
-        var worldId = (ushort)playerCharacter.HomeWorld.RowId;
+        var worldId = ((Character*)gameObject)->HomeWorld;
         return WorldData.Value.TryGetValue(worldId, out var worldName) ? worldName : null;
     }
 
     private unsafe void CheckCharacterForDrawing(nint address, string characterName)
     {
-        var gameObj = (GameObject*)address;
-        var drawObj = gameObj->DrawObject;
-        bool isDrawing = false;
-        bool isDrawingChanged = false;
-        if ((nint)drawObj != IntPtr.Zero)
-        {
-            isDrawing = gameObj->RenderFlags == (VisibilityFlags)0b100000000000;
-            if (!isDrawing)
-            {
-                isDrawing = ((CharacterBase*)drawObj)->HasModelInSlotLoaded != 0;
-                if (!isDrawing)
-                {
-                    isDrawing = ((CharacterBase*)drawObj)->HasModelFilesInSlotLoaded != 0;
-                    if (isDrawing && !string.Equals(_lastGlobalBlockPlayer, characterName, StringComparison.Ordinal)
-                        && !string.Equals(_lastGlobalBlockReason, "HasModelFilesInSlotLoaded", StringComparison.Ordinal))
-                    {
-                        _lastGlobalBlockPlayer = characterName;
-                        _lastGlobalBlockReason = "HasModelFilesInSlotLoaded";
-                        isDrawingChanged = true;
-                    }
-                }
-                else
-                {
-                    if (!string.Equals(_lastGlobalBlockPlayer, characterName, StringComparison.Ordinal)
-                        && !string.Equals(_lastGlobalBlockReason, "HasModelInSlotLoaded", StringComparison.Ordinal))
-                    {
-                        _lastGlobalBlockPlayer = characterName;
-                        _lastGlobalBlockReason = "HasModelInSlotLoaded";
-                        isDrawingChanged = true;
-                    }
-                }
-            }
-            else
-            {
-                if (!string.Equals(_lastGlobalBlockPlayer, characterName, StringComparison.Ordinal)
-                    && !string.Equals(_lastGlobalBlockReason, "RenderFlags", StringComparison.Ordinal))
-                {
-                    _lastGlobalBlockPlayer = characterName;
-                    _lastGlobalBlockReason = "RenderFlags";
-                    isDrawingChanged = true;
-                }
-            }
-        }
+        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObj))
+            return;
 
-        if (isDrawingChanged)
+        var drawCondition = NativeGameObjectUtils.GetDrawCondition(gameObj, IsWine);
+        var blockReason = GetGlobalDrawBlockReason(drawCondition);
+        if (blockReason != null)
         {
-            _logger.LogTrace("Global draw block: START => {name} ({reason})", characterName, _lastGlobalBlockReason);
-        }
+            if (!string.Equals(_lastGlobalBlockPlayer, characterName, StringComparison.Ordinal)
+                || !string.Equals(_lastGlobalBlockReason, blockReason, StringComparison.Ordinal))
+            {
+                _lastGlobalBlockPlayer = characterName;
+                _lastGlobalBlockReason = blockReason;
+                _logger.LogTrace("Global draw block: START => {name} ({reason})", characterName, _lastGlobalBlockReason);
+            }
 
-        IsAnythingDrawing |= isDrawing;
+            IsAnythingDrawing = true;
+        }
+    }
+
+    private static string? GetGlobalDrawBlockReason(NativeObjectDrawCondition drawCondition)
+    {
+        return drawCondition switch
+        {
+            NativeObjectDrawCondition.RenderFlags => "RenderFlags",
+            NativeObjectDrawCondition.ModelInSlotLoaded => "HasModelInSlotLoaded",
+            NativeObjectDrawCondition.ModelFilesInSlotLoaded => "HasModelFilesInSlotLoaded",
+            _ => null,
+        };
     }
 
     private void FrameworkOnUpdate(IFramework framework)
@@ -1161,8 +1293,10 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private unsafe void FrameworkOnUpdateInternal()
     {
-        var localPlayer = _objectTable.LocalPlayer;
-        if ((localPlayer?.IsDead ?? false) && _condition[ConditionFlag.BoundByDuty])
+        var localPlayer = NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayerCandidate)
+            ? localPlayerCandidate
+            : null;
+        if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
         {
             return;
         }
@@ -1204,10 +1338,10 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                     {
                         if (!IsAnythingDrawing)
                         {
-                            var localAddress = localPlayer.Address;
+                            var localAddress = (nint)localPlayer;
                             if (localAddress != nint.Zero)
                             {
-                                var localName = localPlayer.Name.TextValue;
+                                var localName = ((GameObject*)localPlayer)->NameString ?? string.Empty;
                                 if (string.IsNullOrEmpty(localName)
                                     && _actorObjectService.TryGetTrackedDescriptor(localAddress, out var localDescriptor))
                                 {
@@ -1236,9 +1370,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                             if (actor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
                                 continue;
 
-                            var obj = _objectTable[actor.ObjectIndex];
-                            if (obj is not IPlayerCharacter player || player.Address != playerAddress)
+                            if (!NativeGameObjectUtils.TryGetGameObjectByIndex(actor.ObjectIndex, playerAddress, out var gameObject)
+                                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+                            {
                                 continue;
+                            }
 
                             if (_blockedCharacterHandler.IsCharacterBlocked(playerAddress, actor.ObjectIndex, out bool firstTime) && firstTime)
                             {
@@ -1249,7 +1385,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                             var charaName = actor.Name;
                             if (string.IsNullOrEmpty(charaName))
                             {
-                                charaName = player.Name.TextValue;
+                                charaName = gameObject->NameString ?? string.Empty;
                             }
 
                             if (!string.IsNullOrEmpty(charaName))
@@ -1388,9 +1524,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             if (localPlayer != null)
             {
-                _classJobId = (ushort)localPlayer.ClassJob.RowId;
+                _classJobId = localPlayer->CharacterData.ClassJob;
 
-                var currentWorldId = (ushort)localPlayer.CurrentWorld.RowId;
+                var currentWorldId = localPlayer->CurrentWorld;
                 if (currentWorldId != _lastWorldId)
                 {
                     var previousWorldId = _lastWorldId;

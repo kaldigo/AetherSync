@@ -24,7 +24,8 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
     private readonly WindowSystem _windowSystem;
 
     private IServiceProvider? _runtimeServices;
-    private ObjectEditorWindow? _objectEditorWindow;
+    private EditorWindow? _editorWindow;
+    private bool _runtimeServicesCreated;
 
     public ObjectStartup(
         ILogger<ObjectStartup> logger,
@@ -47,6 +48,8 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
                 Logger.LogInformation("object subsystem startup is disabled");
                 return;
             case ObjectStartupMode.OnDemand:
+                Logger.LogInformation("object subsystem startup is on demand");
+                return;
             case ObjectStartupMode.Runtime:
                 WarmupData();
                 return;
@@ -59,6 +62,7 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
     public void InitializeRuntimeScope(IServiceProvider runtimeServices)
     {
         _runtimeServices = runtimeServices;
+        _runtimeServicesCreated = false;
 
         if (StartupMode != ObjectStartupMode.Runtime)
         {
@@ -66,19 +70,24 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
         }
 
         _ = runtimeServices.GetRequiredService<ObjectIpcProviders>();
+        _runtimeServicesCreated = true;
         Logger.LogInformation("object subsystem runtime startup initialized");
     }
 
+    public bool HasCreatedRuntimeServices
+        => _runtimeServicesCreated;
+
     public void DisposeRuntimeScope()
     {
-        if (_objectEditorWindow != null)
+        if (_editorWindow != null)
         {
-            _windowSystem.RemoveWindow(_objectEditorWindow);
-            _objectEditorWindow.Dispose();
-            _objectEditorWindow = null;
+            _windowSystem.RemoveWindow(_editorWindow);
+            _editorWindow.Dispose();
+            _editorWindow = null;
         }
 
         _runtimeServices = null;
+        _runtimeServicesCreated = false;
     }
 
     public void Dispose()
@@ -90,20 +99,20 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
     private void WarmupData()
     {
         _serviceProvider.GetRequiredService<IObjectCatalogService>().EnsureWarmup();
-        _serviceProvider.GetRequiredService<IObjectFurnitureStainService>().EnsureWarmup();
+        _serviceProvider.GetRequiredService<IFurnitureStainService>().EnsureWarmup();
         Logger.LogInformation("object subsystem data warmup initialized");
     }
 
     private void HandleUiToggle(UiToggleMessage message)
     {
-        if (message.UiType != typeof(ObjectEditorWindow) || StartupMode == ObjectStartupMode.Disabled)
+        if (message.UiType != typeof(EditorWindow) || StartupMode == ObjectStartupMode.Disabled)
         {
             return;
         }
 
-        if (_objectEditorWindow != null)
+        if (_editorWindow != null)
         {
-            _objectEditorWindow.Toggle();
+            _editorWindow.Toggle();
             return;
         }
 
@@ -113,14 +122,15 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
             return;
         }
 
-        _objectEditorWindow = _runtimeServices.GetService<ObjectEditorWindow>();
-        if (_objectEditorWindow == null)
+        _editorWindow = _runtimeServices.GetService<EditorWindow>();
+        if (_editorWindow == null)
         {
             Logger.LogWarning("object editor requested but the debug object editor is not registered");
             return;
         }
 
-        _objectEditorWindow.IsOpen = true;
-        _windowSystem.AddWindow(_objectEditorWindow);
+        _runtimeServicesCreated = true;
+        _editorWindow.IsOpen = true;
+        _windowSystem.AddWindow(_editorWindow);
     }
 }

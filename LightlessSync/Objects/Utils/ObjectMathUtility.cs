@@ -23,8 +23,45 @@ internal static class ObjectMathUtility
     public static bool HasMeaningfulChange(Vector3 nextValue, Vector3 lastValue)
         => Vector3.DistanceSquared(nextValue, lastValue) >= ChangeEpsilonSquared;
 
+    public static bool IsFinite(Vector3 value)
+        => float.IsFinite(value.X)
+           && float.IsFinite(value.Y)
+           && float.IsFinite(value.Z);
+
+    public static bool IsFinite(Vector4 value)
+        => float.IsFinite(value.X)
+           && float.IsFinite(value.Y)
+           && float.IsFinite(value.Z)
+           && float.IsFinite(value.W);
+
+    public static bool IsFinite(Quaternion value)
+        => float.IsFinite(value.X)
+           && float.IsFinite(value.Y)
+           && float.IsFinite(value.Z)
+           && float.IsFinite(value.W);
+
+    public static bool IsNearlyEqual(float left, float right, float epsilon = ScalarEpsilon)
+        => MathF.Abs(left - right) <= epsilon;
+
+    public static bool IsNearlyEqual(Vector3 left, Vector3 right, float epsilon = ScalarEpsilon)
+        => IsNearlyEqual(left.X, right.X, epsilon)
+           && IsNearlyEqual(left.Y, right.Y, epsilon)
+           && IsNearlyEqual(left.Z, right.Z, epsilon);
+
+    public static bool IsNearlyEqual(Vector4 left, Vector4 right, float epsilon = ScalarEpsilon)
+        => IsNearlyEqual(left.X, right.X, epsilon)
+           && IsNearlyEqual(left.Y, right.Y, epsilon)
+           && IsNearlyEqual(left.Z, right.Z, epsilon)
+           && IsNearlyEqual(left.W, right.W, epsilon);
+
     public static bool IsNearlyZero(float value)
         => MathF.Abs(value) <= ScalarEpsilon;
+
+    public static bool IsNearlyZero(float value, float epsilon)
+        => MathF.Abs(value) <= epsilon;
+
+    public static Vector3 Abs(Vector3 value)
+        => new(MathF.Abs(value.X), MathF.Abs(value.Y), MathF.Abs(value.Z));
 
     public static bool TryNormalize(Vector2 value, out Vector2 normalizedValue)
     {

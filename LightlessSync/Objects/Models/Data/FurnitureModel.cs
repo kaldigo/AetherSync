@@ -18,6 +18,9 @@ internal sealed record FurnitureModel : ObjectData
     public FurnitureColorModel Color { get; init; } = new();
     public float Transparency { get; init; }
     public ObjectOutlineColor OutlineColor { get; init; }
+    public uint HousingRowId { get; init; }
+    public uint ItemRowId { get; init; }
+    public Guid? AttachmentParentId { get; init; }
 
     public bool NeedsVisualState(FurnitureModel? previousModel)
     {

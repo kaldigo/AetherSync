@@ -14,7 +14,7 @@ internal sealed partial class Gizmo
         (GizmoAxis.Y, GizmoAxis.Z),
     ];
 
-    private void DrawTranslationSnapGrid(ImDrawListPtr drawList, in ObjectGizmoContext context, float scale, GizmoAxis preferredAxis)
+    private void DrawTranslationSnapGrid(ImDrawListPtr drawList, in GizmoContext context, float scale, GizmoAxis preferredAxis)
     {
         var snapPolicy = ResolveActiveTransformSnapPolicy(context);
         if (!snapPolicy.PositionEnabled || !ObjectMathUtility.HasLength(snapPolicy.PositionStep))
@@ -71,7 +71,7 @@ internal sealed partial class Gizmo
     }
 
     private static bool TryResolveTranslationSnapGridAxes(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         in ObjectSnapBasis basis,
         Vector3? preferredPlaneNormal,
         GizmoAxis preferredAxis,
@@ -107,7 +107,7 @@ internal sealed partial class Gizmo
     }
 
     private static GizmoAxis ResolveBestCompanionGridAxis(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         in ObjectSnapBasis basis,
         Vector3? preferredPlaneNormal,
         GizmoAxis primaryAxis)
@@ -115,9 +115,9 @@ internal sealed partial class Gizmo
         GizmoAxis bestAxis = GizmoAxis.None;
         var bestScore = float.MinValue;
 
-        for (var index = 0; index < 3; ++index)
+        for (var index = 0; index < GizmoAxisUtility.AxisCount; ++index)
         {
-            var candidateAxis = (GizmoAxis)(index + 1);
+            var candidateAxis = GizmoAxisUtility.FromIndex(index);
             if (candidateAxis == primaryAxis)
             {
                 continue;
@@ -137,7 +137,7 @@ internal sealed partial class Gizmo
     }
 
     private static float ResolveTranslationSnapGridPlaneScore(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         in ObjectSnapBasis basis,
         Vector3? preferredPlaneNormal,
         GizmoAxis primaryAxis,
@@ -166,10 +166,10 @@ internal sealed partial class Gizmo
         return score + MathF.Abs(Vector3.Dot(normalizedPlaneNormal, normalizedCameraDirection));
     }
 
-    private static bool TryProjectSnapGridLine(in ObjectGizmoContext context, Vector3 start, Vector3 end, out Vector2 screenStart, out Vector2 screenEnd)
+    private static bool TryProjectSnapGridLine(in GizmoContext context, Vector3 start, Vector3 end, out Vector2 screenStart, out Vector2 screenEnd)
         => ObjectViewportProjectionUtility.TryProjectWorldLineToViewport(start, end, context.ViewportPos, context.ViewportSize, out screenStart, out screenEnd);
 
-    private Vector3? ResolvePreferredTranslationSnapGridPlaneNormal(in ObjectGizmoContext context)
+    private Vector3? ResolvePreferredTranslationSnapGridPlaneNormal(in GizmoContext context)
     {
         if (!SurfaceDragState.Matches(context.PrimarySnapshot.Id)
             || !TryResolveCurrentPlacementHit(context, out var hit)
@@ -184,7 +184,7 @@ internal sealed partial class Gizmo
     private static Vector3 ResolveSnapGridAxisDirection(GizmoAxis axis, in ObjectSnapBasis basis)
         => ResolveAxisWorldDirection(axis, basis.Rotation, basis.Rotation == Quaternion.Identity);
 
-    private static void DrawProjectedSnapGridLine(ImDrawListPtr drawList, in ObjectGizmoContext context, Vector3 start, Vector3 end, Vector4 color, float thickness)
+    private static void DrawProjectedSnapGridLine(ImDrawListPtr drawList, in GizmoContext context, Vector3 start, Vector3 end, Vector4 color, float thickness)
     {
         if (!TryProjectSnapGridLine(context, start, end, out var screenStart, out var screenEnd))
         {

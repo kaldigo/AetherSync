@@ -2,6 +2,7 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Objects.Assets;
+using LightlessSync.Objects.Filesystem.Watching;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
@@ -71,6 +72,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     private const int PenumbraMaxComplexOptions = PenumbraMaxMultiOptions;
     private const int PenumbraOwnedFileReadRetryCount = 3;
     private const int PenumbraOwnedFileReadRetryDelayMs = 25;
+    private static readonly TimeSpan ModDirectoryWatchDebounceDelay = TimeSpan.FromMilliseconds(650);
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -278,23 +280,26 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     private readonly EventSubscriber<string> _modAdded;
     private readonly EventSubscriber<string> _modDeleted;
     private readonly EventSubscriber<string, string> _modMoved;
+    private readonly IObjectFileWatcherService _fileWatcherService;
     private readonly Lock _stateLock = new();
 
     private IReadOnlyList<ObjectAvailableMod> _installedMods = [];
     private bool _inventoryLoaded;
     private readonly Dictionary<string, CachedModJson> _modJsonCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _resolvedModRootsByDirectory = new(StringComparer.OrdinalIgnoreCase);
-    private FileSystemWatcher? _modDirectoryWatcher;
+    private IObjectFileWatchSubscription? _modDirectoryWatchSubscription;
     private string _watchedModDirectoryRoot = string.Empty;
 
     public PenumbraObjectModDataSource(
         ILogger<PenumbraObjectModDataSource> logger,
         IDalamudPluginInterface pluginInterface,
         IpcCallerPenumbra penumbra,
+        IObjectFileWatcherService fileWatcherService,
         LightlessMediator mediator)
         : base(logger, mediator)
     {
         _penumbra = penumbra;
+        _fileWatcherService = fileWatcherService;
         _getModList = new GetModList(pluginInterface);
         _getModListAdapter = new GetModListAdapter(pluginInterface);
         _modAdded = ModAdded.Subscriber(pluginInterface, modDirectory
@@ -1368,8 +1373,8 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             }
         }
 
-        FileSystemWatcher? previousWatcher;
-        FileSystemWatcher? nextWatcher = null;
+        IObjectFileWatchSubscription? previousWatcher;
+        IObjectFileWatchSubscription? nextWatcher = null;
         lock (_stateLock)
         {
             if (string.Equals(_watchedModDirectoryRoot, nextRoot, StringComparison.OrdinalIgnoreCase))
@@ -1377,84 +1382,85 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
                 return;
             }
 
-            previousWatcher = _modDirectoryWatcher;
+            previousWatcher = _modDirectoryWatchSubscription;
             if (nextRoot.Length > 0)
             {
                 nextWatcher = CreateModDirectoryWatcher(nextRoot);
             }
 
-            _modDirectoryWatcher = nextWatcher;
+            _modDirectoryWatchSubscription = nextWatcher;
             _watchedModDirectoryRoot = nextRoot;
-        }
-
-        if (nextWatcher is not null)
-        {
-            nextWatcher.EnableRaisingEvents = true;
         }
 
         previousWatcher?.Dispose();
     }
 
-    private FileSystemWatcher CreateModDirectoryWatcher(string modDirectoryRoot)
-    {
-        FileSystemWatcher watcher = new(modDirectoryRoot)
-        {
-            IncludeSubdirectories = true,
-            NotifyFilter = NotifyFilters.FileName
-                         | NotifyFilters.DirectoryName
-                         | NotifyFilters.LastWrite
-                         | NotifyFilters.Size,
-        };
-        watcher.Changed += OnWatchedModDirectoryChanged;
-        watcher.Created += OnWatchedModDirectoryChanged;
-        watcher.Deleted += OnWatchedModDirectoryChanged;
-        watcher.Renamed += OnWatchedModDirectoryRenamed;
-        watcher.Error += OnWatchedModDirectoryError;
-        return watcher;
-    }
+    private IObjectFileWatchSubscription CreateModDirectoryWatcher(string modDirectoryRoot)
+        => _fileWatcherService.Watch(
+            new ObjectFileWatchOptions(
+                modDirectoryRoot,
+                "*",
+                IncludeSubdirectories: true,
+                DebounceDelay: ModDirectoryWatchDebounceDelay,
+                NotifyFilter: NotifyFilters.FileName
+                            | NotifyFilters.DirectoryName
+                            | NotifyFilters.LastWrite
+                            | NotifyFilters.Size),
+            OnWatchedModDirectoryChanged);
 
     private void DisposeModDirectoryWatcher()
     {
-        FileSystemWatcher? watcher;
+        IObjectFileWatchSubscription? watcher;
         lock (_stateLock)
         {
-            watcher = _modDirectoryWatcher;
-            _modDirectoryWatcher = null;
+            watcher = _modDirectoryWatchSubscription;
+            _modDirectoryWatchSubscription = null;
             _watchedModDirectoryRoot = string.Empty;
         }
 
         watcher?.Dispose();
     }
 
-    private void OnWatchedModDirectoryChanged(object sender, FileSystemEventArgs args)
-        => InvalidateWatchedModContent(args.FullPath);
-
-    private void OnWatchedModDirectoryRenamed(object sender, RenamedEventArgs args)
+    private void OnWatchedModDirectoryChanged(IReadOnlyList<ObjectFileChange> changes)
     {
-        InvalidateWatchedModContent(args.OldFullPath);
-        InvalidateWatchedModContent(args.FullPath);
-    }
+        if (changes.Any(static change => change.Kind == ObjectFileChangeKind.Error))
+        {
+            ResetModDirectoryWatcher();
+            InvalidateInventory(new ObjectModDataChange(
+                ObjectModDataChangeKind.ModRootChanged,
+                ImmutableHashSet<string>.Empty));
+            return;
+        }
 
-    private void OnWatchedModDirectoryError(object sender, ErrorEventArgs args)
-    {
-        Logger.LogWarning(args.GetException(), "object Penumbra mod watcher failed; rebuilding watcher");
-        ResetModDirectoryWatcher();
-        InvalidateInventory(new ObjectModDataChange(
-            ObjectModDataChangeKind.ModRootChanged,
-            ImmutableHashSet<string>.Empty));
-    }
+        ImmutableHashSet<string>.Builder affectedModDirectories = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ObjectFileChange change in changes)
+        {
+            AddWatchedModDirectory(affectedModDirectories, change.OldPath);
+            AddWatchedModDirectory(affectedModDirectories, change.Path);
+        }
 
-    private void InvalidateWatchedModContent(string fullPath)
-    {
-        string modDirectory = TryResolveWatchedModDirectory(fullPath);
-        if (modDirectory.Length == 0)
+        if (affectedModDirectories.Count == 0)
         {
             return;
         }
 
         InvalidateInventory(new ObjectModDataChange(
             ObjectModDataChangeKind.ModContentChanged,
-            ImmutableHashSet.Create(StringComparer.OrdinalIgnoreCase, modDirectory)));
+            affectedModDirectories.ToImmutable()));
+    }
+
+    private void AddWatchedModDirectory(ImmutableHashSet<string>.Builder affectedModDirectories, string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return;
+        }
+
+        string modDirectory = TryResolveWatchedModDirectory(fullPath);
+        if (modDirectory.Length > 0)
+        {
+            affectedModDirectories.Add(modDirectory);
+        }
     }
 
     private string TryResolveWatchedModDirectory(string fullPath)

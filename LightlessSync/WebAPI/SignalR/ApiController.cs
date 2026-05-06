@@ -269,10 +269,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
             return absoluteUri;
 
-        var httpBaseUrl = _serverManager.CurrentApiUrl
-            .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-            .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase);
-        return new Uri(new Uri(httpBaseUrl), imageUrl);
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+            throw new InvalidOperationException("Current server URI is invalid");
+
+        return new Uri(baseUri, imageUrl);
     }
 
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()

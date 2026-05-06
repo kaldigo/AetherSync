@@ -4,11 +4,11 @@ using System.Diagnostics.CodeAnalysis;
 namespace LightlessSync.Objects;
 
 /// <summary> stores background warmup state for cached object data </summary>
-internal sealed class ObjectWarmupState<TValue>
+internal sealed class ObjectWarmupState<TValue> : IDisposable
     where TValue : class
 {
     private readonly ILogger _logger;
-    private readonly Func<TValue> _buildValue;
+    private readonly Func<CancellationToken, TValue> _buildValue;
     private readonly Lock _stateLock = new();
     private readonly string _loadingStatusText;
     private readonly string _readyStatusText;
@@ -17,15 +17,17 @@ internal sealed class ObjectWarmupState<TValue>
 
     private TValue? _value;
     private Task? _warmupTask;
+    private CancellationTokenSource? _warmupCancellation;
     private string _statusText;
     private bool _hasFailed;
+    private bool _disposed;
     private int _desiredVersion = 1;
     private int _completedVersion;
     private int _buildingVersion;
 
     public ObjectWarmupState(
         ILogger logger,
-        Func<TValue> buildValue,
+        Func<CancellationToken, TValue> buildValue,
         string waitingStatusText,
         string loadingStatusText,
         string readyStatusText,
@@ -42,7 +44,15 @@ internal sealed class ObjectWarmupState<TValue>
     }
 
     public bool IsReady
-        => _value is not null;
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _value is not null;
+            }
+        }
+    }
 
     public bool IsLoading
     {
@@ -85,6 +95,31 @@ internal sealed class ObjectWarmupState<TValue>
         }
     }
 
+    public void Dispose()
+    {
+        CancellationTokenSource? cancellation;
+        Task? warmupTask;
+        lock (_stateLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            cancellation = _warmupCancellation;
+            warmupTask = _warmupTask;
+            _warmupCancellation = null;
+            _warmupTask = null;
+            _value = null;
+            _buildingVersion = 0;
+        }
+
+        cancellation?.Cancel();
+        WaitForWarmup(warmupTask);
+        cancellation?.Dispose();
+    }
+
     public bool TryGetValue([NotNullWhen(true)] out TValue? value)
     {
         lock (_stateLock)
@@ -95,16 +130,15 @@ internal sealed class ObjectWarmupState<TValue>
     }
 
     public TValue GetValue()
+        => GetValue(CancellationToken.None);
+
+    public TValue GetValue(CancellationToken cancellationToken)
     {
         EnsureWarmup();
 
         while (true)
         {
-            if (_value is not null)
-            {
-                return _value;
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             Task? warmupTask;
             lock (_stateLock)
             {
@@ -113,11 +147,15 @@ internal sealed class ObjectWarmupState<TValue>
                     return _value;
                 }
 
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 EnsureWarmupLocked();
                 warmupTask = _warmupTask;
             }
 
-            warmupTask?.GetAwaiter().GetResult();
+            if (warmupTask is not null)
+            {
+                WaitForWarmupValue(warmupTask, cancellationToken);
+            }
         }
     }
 
@@ -125,6 +163,11 @@ internal sealed class ObjectWarmupState<TValue>
     {
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             checked
             {
                 _desiredVersion++;
@@ -136,6 +179,11 @@ internal sealed class ObjectWarmupState<TValue>
 
     private void EnsureWarmupLocked()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_completedVersion >= _desiredVersion && _value is not null)
         {
             return;
@@ -148,30 +196,49 @@ internal sealed class ObjectWarmupState<TValue>
 
         _hasFailed = false;
         _statusText = _loadingStatusText;
-        _buildingVersion = _desiredVersion;
-        _warmupTask = Task.Run(() => WarmupValue(_buildingVersion));
+        StartWarmupLocked(_desiredVersion);
     }
 
-    private void WarmupValue(int buildVersion)
+    private void StartWarmupLocked(int buildVersion)
+    {
+        _warmupCancellation?.Cancel();
+        _warmupCancellation?.Dispose();
+        _warmupCancellation = new CancellationTokenSource();
+        CancellationToken token = _warmupCancellation.Token;
+        _buildingVersion = buildVersion;
+        _warmupTask = Task.Run(() => WarmupValue(buildVersion, token), token);
+    }
+
+    private void WarmupValue(int buildVersion, CancellationToken cancellationToken)
     {
         try
         {
-            StoreReadyValue(_buildValue(), buildVersion);
+            cancellationToken.ThrowIfCancellationRequested();
+            TValue value = _buildValue(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            StoreReadyValue(value, buildVersion);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, _failureLogMessage);
-
             lock (_stateLock)
             {
+                if (_disposed || _buildingVersion != buildVersion)
+                {
+                    return;
+                }
+
                 _hasFailed = true;
                 _statusText = _failedStatusText;
-                if (_buildingVersion == buildVersion)
-                {
-                    _warmupTask = null;
-                    _buildingVersion = 0;
-                }
+                _warmupCancellation?.Dispose();
+                _warmupCancellation = null;
+                _warmupTask = null;
+                _buildingVersion = 0;
             }
+
+            _logger.LogError(ex, _failureLogMessage);
         }
     }
 
@@ -179,6 +246,16 @@ internal sealed class ObjectWarmupState<TValue>
     {
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_buildingVersion != buildVersion)
+            {
+                return;
+            }
+
             _value = value;
             _hasFailed = false;
             _completedVersion = Math.Max(_completedVersion, buildVersion);
@@ -186,14 +263,47 @@ internal sealed class ObjectWarmupState<TValue>
             if (_desiredVersion > buildVersion)
             {
                 _statusText = _loadingStatusText;
-                _buildingVersion = _desiredVersion;
-                _warmupTask = Task.Run(() => WarmupValue(_buildingVersion));
+                StartWarmupLocked(_desiredVersion);
                 return;
             }
 
             _statusText = _readyStatusText;
+            _warmupCancellation?.Dispose();
+            _warmupCancellation = null;
             _warmupTask = null;
             _buildingVersion = 0;
+        }
+    }
+
+    private void WaitForWarmup(Task? warmupTask)
+    {
+        try
+        {
+            warmupTask?.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "failed to stop object warmup");
+        }
+    }
+
+    private static void WaitForWarmupValue(Task warmupTask, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.CanBeCanceled)
+            {
+                warmupTask.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+                return;
+            }
+
+            warmupTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
         }
     }
 }

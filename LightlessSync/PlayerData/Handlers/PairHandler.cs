@@ -157,9 +157,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly Lock         _pauseTransitionGate          = new();
     private readonly Lock         _moodlesSnapshotGate          = new();
     private readonly Lock         _persistentPetModLock         = new();
-    private readonly SemaphoreSlim _metricsComputeGate          = new(1, 1);
-    private readonly SemaphoreSlim _applicationDispatchGate     = new(1, 1);
-    private readonly PlayerCustomizeIdState _playerCustomizeId  = new();
+
+    private readonly SemaphoreSlim            _metricsComputeGate             = new(1, 1);
+    private readonly SemaphoreSlim            _applicationDispatchGate        = new(1, 1);
+    private readonly CancellationTokenSource  _disposeCancellationTokenSource = new();
+    private readonly PlayerCustomizeIdState   _playerCustomizeId              = new();
     private readonly Dictionary<string, FileReplacementData> _persistentPetFileReplacements = new(StringComparer.OrdinalIgnoreCase);
 
     private nint _currentTrackedAddress;
@@ -186,6 +188,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private Task _pauseTransitionTask = Task.CompletedTask;
     private bool _wasRevertedOnPause;
     private bool _isPaused;
+    private int _disposing;
     private DateTime _nextActorLookupUtc = DateTime.MinValue;
     private DateTime _nextHookRepairAttemptUtc = DateTime.MinValue;
     private string? _lastVisibilityLossReason;
@@ -2184,6 +2187,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing)
+        {
+            Volatile.Write(ref _disposing, 1);
+            _disposeCancellationTokenSource.Cancel();
+            CancelRetirementRevert();
+        }
+
         _soundActivityMonitor.Unregister(this);
         base.Dispose(disposing);
         _cleanupService.RunCleanup();
@@ -2194,13 +2204,24 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         _ownedObjectSyncCoordinator.Dispose();
+
+        if (disposing)
+        {
+            _disposeCancellationTokenSource.Dispose();
+        }
     }
+
+    private bool IsHandlerDisposing()
+        => Volatile.Read(ref _disposing) != 0;
 
     private bool IsPluginUnloadActive()
         => FrameworkUnloadUtility.IsPluginUnloadActive(_framework);
 
     private bool IsGameFrameworkDestroying()
         => FrameworkUnloadUtility.IsGameFrameworkDestroying();
+
+    private bool IsExpectedOperationCancellation(CancellationToken token)
+        => token.IsCancellationRequested || IsHandlerDisposing() || IsPluginUnloadActive() || IsGameFrameworkDestroying();
 
     private bool BlockIfBlacklisted(string where, Guid? appBase = null)
     {
@@ -2221,13 +2242,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         // stop any in flight work and prevent retries from spinning
-        DisableSync();
-        LogDownloadCancellation($"blacklist ({where})");
-        _downloadCancellationTokenSource?.CancelDispose();
-        _downloadCancellationTokenSource = null;
-
-        _applicationCancellationTokenSource?.CancelDispose();
-        _applicationCancellationTokenSource = null;
+        DisableSync($"blacklist ({where})");
 
         RecordFailure("User is blacklisted", "Blacklisted");
         SetUploading(false);
@@ -2289,11 +2304,58 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
+    private void CancelDownloadOperation(string? reason = null)
+    {
+        if (reason is not null)
+        {
+            LogDownloadCancellation(reason);
+        }
+
+        _downloadCancellationTokenSource?.CancelDispose();
+        _downloadCancellationTokenSource = null;
+    }
+
+    private void CancelApplicationOperation()
+    {
+        _applicationCancellationTokenSource?.CancelDispose();
+        _applicationCancellationTokenSource = null;
+    }
+
+    private void CancelRuntimeOperations(string downloadReason)
+    {
+        _visibleReplayCoordinator.CancelInFlightReplay();
+        CancelDownloadOperation(downloadReason);
+        CancelApplicationOperation();
+        Interlocked.Exchange(ref _deferredReplayAfterActiveWorkRequested, 0);
+    }
+
+    private void CancelRetirementRevert()
+    {
+        var revertCts = _retirementRevertCancellationTokenSource;
+        _retirementRevertCancellationTokenSource = null;
+
+        try
+        {
+            revertCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // already disposed by the revert task
+        }
+    }
+
     private CancellationTokenSource CreateOperationLinkedTokenSource(CancellationToken upstreamToken = default)
     {
+        if (IsHandlerDisposing())
+        {
+            var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            return canceled;
+        }
+
         return upstreamToken.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(upstreamToken)
-            : new CancellationTokenSource();
+            ? CancellationTokenSource.CreateLinkedTokenSource(upstreamToken, _disposeCancellationTokenSource.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(_disposeCancellationTokenSource.Token);
     }
 
     private void HandlePenumbraInitialized()
@@ -2977,14 +3039,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         HandleVisibilityLossCore("runtime retired", invalidateHandler: !startImmediateRevert);
-        DisableSync();
+        DisableSync("runtime retired");
     }
 
     public void CancelDetachedDisposal()
     {
         ScheduledForDeletion = false;
-        _retirementRevertCancellationTokenSource?.CancelDispose();
-        _retirementRevertCancellationTokenSource = null;
+        CancelRetirementRevert();
     }
 
     /// <summary> immutable input for one download or apply attempt </summary>
@@ -3072,7 +3133,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _activeDownloadSequence = downloadSequence;
             _applyQueue.SignalIdleStateChanged();
 
-            _downloadCancellationTokenSource?.CancelDispose();
+            CancelDownloadOperation();
             _downloadCancellationTokenSource = CreateOperationLinkedTokenSource();
             return (_downloadCancellationTokenSource.Token, downloadSequence);
         }
@@ -3080,11 +3141,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     internal void CancelPendingApply(string reason)
     {
-        LogDownloadCancellation(reason);
-        _downloadCancellationTokenSource?.CancelDispose();
-        _downloadCancellationTokenSource = null;
-        _applicationCancellationTokenSource?.CancelDispose();
-        _applicationCancellationTokenSource = null;
+        CancelDownloadOperation(reason);
+        CancelApplicationOperation();
         _applyQueue.SignalIdleStateChanged();
     }
 
@@ -3152,7 +3210,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     return;
                 }
 
-                _applicationCancellationTokenSource?.Dispose();
+                CancelApplicationOperation();
                 _applicationCancellationTokenSource = CreateOperationLinkedTokenSource(dispatchToken);
                 var token = _applicationCancellationTokenSource.Token;
                 var applyStageContext = applyContext with { Token = token };
@@ -3897,13 +3955,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _visibleReplayCoordinator.ClearReplay();
         _lastVisibilityLossReason = cancellationReason;
         _lastVisibilityLossAt = DateTime.UtcNow;
-        _visibleReplayCoordinator.CancelInFlightReplay();
-        _applicationCancellationTokenSource?.CancelDispose();
-        _applicationCancellationTokenSource = null;
-        Interlocked.Exchange(ref _deferredReplayAfterActiveWorkRequested, 0);
-        LogDownloadCancellation(cancellationReason ?? "visibility lost");
-        _downloadCancellationTokenSource?.CancelDispose();
-        _downloadCancellationTokenSource = null;
+        CancelRuntimeOperations(cancellationReason ?? "visibility lost");
         if (invalidateHandler)
         {
             _charaHandler?.Invalidate();
@@ -3922,18 +3974,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        _retirementRevertCancellationTokenSource?.CancelDispose();
-        _retirementRevertCancellationTokenSource = CreateOperationLinkedTokenSource();
-        var revertCts = _retirementRevertCancellationTokenSource;
+        CancelRetirementRevert();
+        var revertCts = CreateOperationLinkedTokenSource();
+        _retirementRevertCancellationTokenSource = revertCts;
         var applicationId = Guid.NewGuid();
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await RevertToRestoredAsync(applicationId, revertCts.Token).ConfigureAwait(false);
+                await RevertToRestoredAsync(applicationId, revertCts.Token, "retirement").ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (revertCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (IsExpectedOperationCancellation(revertCts.Token))
             {
                 Logger.LogTrace("[{applicationId}] Retirement revert canceled for {handler}", applicationId, GetLogIdentifier());
             }
@@ -3963,7 +4015,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             Logger.LogTrace("Pausing handler {handler}", GetLogIdentifier());
-            DisableSync();
+            DisableSync("pause");
             _wasRevertedOnPause = false;
 
             if (_charaHandler is null || _charaHandler.Address == nint.Zero)
@@ -3976,14 +4028,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             var applicationId = Guid.NewGuid();
-            _applicationCancellationTokenSource?.Dispose();
+            CancelApplicationOperation();
             _applicationCancellationTokenSource = CreateOperationLinkedTokenSource();
             var revertToken = _applicationCancellationTokenSource.Token;
-            _wasRevertedOnPause = await RevertToRestoredAsync(applicationId, revertToken).ConfigureAwait(false);
+            _wasRevertedOnPause = await RevertToRestoredAsync(applicationId, revertToken, "pause").ConfigureAwait(false);
             if (IsPaused())
             {
                 TransitionLifecycleState(PairLifecycleState.Unrendered, "pause");
             }
+        }
+        catch (OperationCanceledException ex) when (IsExpectedOperationCancellation(_applicationCancellationTokenSource?.Token ?? default))
+        {
+            Logger.LogTrace(ex, "Pause canceled for handler {handler}", GetLogIdentifier());
         }
         catch (Exception ex)
         {
@@ -4030,7 +4086,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private async Task<bool> RevertToRestoredAsync(Guid applicationId, CancellationToken cancelToken)
+    private async Task<bool> RevertToRestoredAsync(Guid applicationId, CancellationToken cancelToken, string reason)
     {
         var handler = _charaHandler;
         if (handler is null || handler.Address == nint.Zero)
@@ -4098,13 +4154,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             return reverted;
         }
-        catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (IsExpectedOperationCancellation(cancelToken))
         {
-            Logger.LogTrace("[{applicationId}] Revert canceled for {handler}", applicationId, GetLogIdentifier());
+            Logger.LogTrace("[{applicationId}] Revert canceled for {handler} during {reason}", applicationId, GetLogIdentifier(), reason);
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "Failed to revert handler {handler} during pause", GetLogIdentifier());
+            Logger.LogWarning(ex, "Failed to revert handler {handler} during {reason}", GetLogIdentifier(), reason);
         }
 
         return false;
@@ -4146,15 +4202,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private void DisableSync()
+    private void DisableSync(string downloadReason = "sync disabled")
     {
-        _visibleReplayCoordinator.CancelInFlightReplay();
-        LogDownloadCancellation("sync disabled");
-        _downloadCancellationTokenSource?.CancelDispose();
-        _downloadCancellationTokenSource = null;
-        _applicationCancellationTokenSource?.CancelDispose();
-        _applicationCancellationTokenSource = null;
-        Interlocked.Exchange(ref _deferredReplayAfterActiveWorkRequested, 0);
+        CancelRuntimeOperations(downloadReason);
     }
 
     private void EnableSync()

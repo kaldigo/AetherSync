@@ -74,7 +74,8 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             if (descriptor.OwnedKind is ObjectKind ownedKind)
             {
-                HandleOwnedObjectTracked(new OwnedObjectTrackedMessage(descriptor.Address, ownedKind, descriptor.OwnerEntityId));
+                _ = _dalamudUtil.RunOnFrameworkThread(() =>
+                    HandleOwnedObjectTracked(new OwnedObjectTrackedMessage(descriptor.Address, ownedKind, descriptor.OwnerEntityId)));
             }
         }
 
@@ -594,13 +595,20 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
             lock (_ownedHandlerLock)
             {
-                if (!_cachedFrameAddresses.ContainsKey(descriptor.Address))
+                if (!IsCurrentOwnedDescriptor(descriptor, kind))
                 {
                     Logger.LogDebug("ActorObject handler discarded (stale): addr={address:X}", descriptor.Address);
                     handler.Dispose();
                     return;
                 }
 
+                if (_ownedHandlers.ContainsKey(descriptor.Address))
+                {
+                    handler.Dispose();
+                    return;
+                }
+
+                _cachedFrameAddresses[descriptor.Address] = kind;
                 _ownedHandlers[descriptor.Address] = handler;
             }
 
@@ -610,6 +618,17 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         {
             Logger.LogError(ex, "Failed to create owned handler for {kind} at {address:X}", kind, descriptor.Address);
         }
+    }
+
+    private bool IsCurrentOwnedDescriptor(ActorObjectService.ActorDescriptor expected, ObjectKind kind)
+    {
+        if (!_actorObjectService.TryGetTrackedDescriptor(expected.Address, out var current))
+            return false;
+
+        return current.ObjectIndex == expected.ObjectIndex
+            && current.ObjectKind == expected.ObjectKind
+            && current.OwnedKind == kind
+            && current.OwnerEntityId == expected.OwnerEntityId;
     }
 
     private static string NormalizeGamePath(string path)

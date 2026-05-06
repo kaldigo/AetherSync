@@ -53,6 +53,12 @@ internal interface IObjectResolvedCollectionStore
     ObjectCollectionResolveData RegisterCollection(string collectionId, IEnumerable<ObjectPathRedirection> redirects, bool forceRefresh = false);
 
     /// <summary>
+    /// Gets the current registered object resource collection snapshots.
+    /// </summary>
+    /// <returns>the current registered snapshots</returns>
+    IReadOnlyList<ObjectCollectionResolveData> GetCollections();
+
+    /// <summary>
     /// Tries to resolve one registered object resource collection.
     /// </summary>
     /// <param name="collectionId">the collection id to resolve</param>
@@ -138,6 +144,9 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
         return snapshot;
     }
 
+    public IReadOnlyList<ObjectCollectionResolveData> GetCollections()
+        => Volatile.Read(ref _collections).Values.ToList();
+
     public bool TryGetCollection(string collectionId, out ObjectCollectionResolveData snapshot)
     {
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
@@ -167,13 +176,14 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
     public bool RemoveCollection(string collectionId)
     {
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
-        bool removed = ImmutableInterlocked.TryRemove(ref _collections, normalizedCollectionId, out _);
-        if (removed)
+        if (!ImmutableInterlocked.TryRemove(ref _collections, normalizedCollectionId, out ObjectCollectionResolveData? removedSnapshot)
+            || removedSnapshot == null)
         {
-            RaiseCollectionChanged(new ObjectResolvedCollectionChangedInfo(normalizedCollectionId, 0, Removed: true));
+            return false;
         }
 
-        return removed;
+        RaiseCollectionChanged(new ObjectResolvedCollectionChangedInfo(normalizedCollectionId, removedSnapshot.Revision, Removed: true));
+        return true;
     }
 
     private void RaiseCollectionChanged(ObjectResolvedCollectionChangedInfo info)

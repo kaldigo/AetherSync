@@ -228,7 +228,7 @@ internal sealed class SqpackIndexStore
         _gameVersionService = gameVersionService;
     }
 
-    public SqpackIndexSnapshot Load()
+    public SqpackIndexSnapshot Load(CancellationToken cancellationToken = default)
     {
         lock (_loadLock)
         {
@@ -237,7 +237,7 @@ internal sealed class SqpackIndexStore
                 return _snapshot;
             }
 
-            if (!TryResolveSqpackRoot(out string sqpackRoot))
+            if (!SqpackIndexFileSystem.TryResolveSqpackRoot(out string sqpackRoot))
             {
                 _snapshot = new SqpackIndexSnapshot(
                     string.Empty,
@@ -253,11 +253,13 @@ internal sealed class SqpackIndexStore
             HashSet<SqpackIndex2EntryKey> index2Entries = new();
             HashSet<string> namedPaths = new(StringComparer.OrdinalIgnoreCase);
 
-            foreach (string indexFilePath in EnumerateIndexFiles(sqpackRoot))
+            foreach (string indexFilePath in SqpackIndexFileSystem.EnumerateIndexFiles(sqpackRoot))
             {
-                TryLoadIndexFile(indexFilePath, index1Entries, index2Entries, namedPaths);
+                cancellationToken.ThrowIfCancellationRequested();
+                TryLoadIndexFile(indexFilePath, index1Entries, index2Entries, namedPaths, cancellationToken);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             _snapshot = new SqpackIndexSnapshot(
                 gameVersion,
                 index1Entries,
@@ -282,23 +284,27 @@ internal sealed class SqpackIndexStore
         string indexFilePath,
         ISet<SqpackIndex1EntryKey> index1Entries,
         ISet<SqpackIndex2EntryKey> index2Entries,
-        ISet<string> namedPaths)
+        ISet<string> namedPaths,
+        CancellationToken cancellationToken)
     {
         try
         {
-            SqpackIndexFile sqpackIndexFile = SqpackIndexFile.Read(indexFilePath);
+            SqpackIndexFile sqpackIndexFile = SqpackIndexFile.Read(indexFilePath, cancellationToken);
             foreach (SqpackIndex1EntryKey entry in sqpackIndexFile.Index1Entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _ = index1Entries.Add(entry);
             }
 
             foreach (SqpackIndex2EntryKey entry in sqpackIndexFile.Index2Entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _ = index2Entries.Add(entry);
             }
 
             foreach (SqpackNamedPath namedPath in sqpackIndexFile.NamedPaths)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string normalizedPath = ObjectPathRules.NormalizeGamePath(namedPath.Path);
                 if (!string.IsNullOrWhiteSpace(normalizedPath))
                 {
@@ -306,36 +312,9 @@ internal sealed class SqpackIndexStore
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "failed to read sqpack index file {IndexFilePath}", indexFilePath);
         }
-    }
-
-    private static IEnumerable<string> EnumerateIndexFiles(string sqpackRoot)
-        => Directory.EnumerateFiles(sqpackRoot, "*.index", SearchOption.AllDirectories)
-            .Concat(Directory.EnumerateFiles(sqpackRoot, "*.index2", SearchOption.AllDirectories))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-
-    private static bool TryResolveSqpackRoot(out string sqpackRoot)
-    {
-        sqpackRoot = string.Empty;
-
-        string? executablePath = Process.GetCurrentProcess().MainModule?.FileName;
-        string gameDirectory = executablePath is null
-            ? string.Empty
-            : Path.GetDirectoryName(executablePath) ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(gameDirectory))
-        {
-            return false;
-        }
-
-        sqpackRoot = Path.Combine(gameDirectory, "sqpack");
-        if (!Directory.Exists(sqpackRoot))
-        {
-            return false;
-        }
-
-        return true;
     }
 }

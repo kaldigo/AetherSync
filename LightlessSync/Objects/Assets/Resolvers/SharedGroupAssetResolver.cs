@@ -323,7 +323,7 @@ internal static class SharedGroupAssetResolver
         => new(vector.X, vector.Y, vector.Z);
 
     private static float NormalizeScaleComponent(float value)
-        => !float.IsFinite(value) || MathF.Abs(value) <= 0.0001f
+        => !float.IsFinite(value) || ObjectMathUtility.IsNearlyZero(value, 0.0001f)
             ? 1f
             : value;
 }

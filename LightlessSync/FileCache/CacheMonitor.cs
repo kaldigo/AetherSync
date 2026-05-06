@@ -514,7 +514,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         var oldPrefix = NormalizeDirPrefix(oldDir);
         var newPrefix = NormalizeDirPrefix(newDir);
 
-        var all = _fileDbManager.GetAllFileCaches().ToList();
+        var all = _fileDbManager.GetAllFileCaches();
         var updated = 0;
 
         foreach (var entity in all)

@@ -13,10 +13,43 @@ internal sealed class ObjectSelectionGeometry
     {
         Positions = positions;
         Indices = indices;
+        BoundsCenter = ComputeBoundsCenter(positions);
+        BoundsRadius = ComputeBoundsRadius(positions, BoundsCenter);
     }
 
     public Vector3[] Positions { get; }
     public int[] Indices { get; }
+    public Vector3 BoundsCenter { get; }
+    public float BoundsRadius { get; }
+
+    private static Vector3 ComputeBoundsCenter(Vector3[] positions)
+    {
+        if (positions.Length == 0)
+        {
+            return Vector3.Zero;
+        }
+
+        var min = positions[0];
+        var max = positions[0];
+        for (var index = 1; index < positions.Length; index++)
+        {
+            min = Vector3.Min(min, positions[index]);
+            max = Vector3.Max(max, positions[index]);
+        }
+
+        return (min + max) * 0.5f;
+    }
+
+    private static float ComputeBoundsRadius(Vector3[] positions, Vector3 center)
+    {
+        var radiusSquared = 0f;
+        foreach (var position in positions)
+        {
+            radiusSquared = MathF.Max(radiusSquared, Vector3.DistanceSquared(center, position));
+        }
+
+        return MathF.Sqrt(radiusSquared);
+    }
 }
 
 internal sealed class ObjectSelectionGeometryCache

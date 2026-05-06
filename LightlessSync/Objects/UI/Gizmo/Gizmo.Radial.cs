@@ -19,7 +19,7 @@ internal sealed partial class Gizmo
         }
     }
 
-    private void DrawObjectGizmoWheel(in ObjectGizmoContext context)
+    private void DrawGizmoWheel(in GizmoContext context)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var radius = GizmoConstants.OptionWheelBaseRadius * scale;
@@ -50,10 +50,10 @@ internal sealed partial class Gizmo
             var center = windowPos + new Vector2(radius);
             var mousePos = ImGui.GetIO().MousePos;
 
-            drawList.AddCircleFilled(center, radius, ImGui.GetColorU32(ObjectEditorColors.Color(0.11f, 0.11f, 0.11f, 1f)), 96);
-            drawList.AddCircleFilled(center, innerRadius, ImGui.GetColorU32(ObjectEditorColors.Color(0.11f, 0.11f, 0.11f, 1f)), 72);
-            drawList.AddCircle(center, radius, ImGui.GetColorU32(ObjectEditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 96, 3.5f * scale);
-            drawList.AddCircle(center, innerRadius, ImGui.GetColorU32(ObjectEditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 72, 3f * scale);
+            drawList.AddCircleFilled(center, radius, ImGui.GetColorU32(EditorColors.Color(0.11f, 0.11f, 0.11f, 1f)), 96);
+            drawList.AddCircleFilled(center, innerRadius, ImGui.GetColorU32(EditorColors.Color(0.11f, 0.11f, 0.11f, 1f)), 72);
+            drawList.AddCircle(center, radius, ImGui.GetColorU32(EditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 96, 3.5f * scale);
+            drawList.AddCircle(center, innerRadius, ImGui.GetColorU32(EditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 72, 3f * scale);
 
             var ringInner = innerRadius * 0.92f;
             var ringOuter = radius * 0.98f;
@@ -70,7 +70,7 @@ internal sealed partial class Gizmo
                 var segment = segments[index];
                 var startAngle = baseAngle + (segmentSweep * index);
                 var endAngle = startAngle + segmentSweep;
-                var isHovered = ObjectGizmoRotationMath.IsPointInRingSegment(mousePos, center, ringInner, ringOuter, startAngle, endAngle);
+                var isHovered = GizmoRotationMath.IsPointInRingSegment(mousePos, center, ringInner, ringOuter, startAngle, endAngle);
                 if (isHovered)
                 {
                     hoveredIndex = index;
@@ -92,10 +92,10 @@ internal sealed partial class Gizmo
                 var iconSize = MeasureToolbarIcon(segment.Icon);
 
                 var iconColor = segment.IsActive
-                    ? ObjectEditorColors.Color(0f, 0f, 0f, 0.95f)
+                    ? EditorColors.Color(0f, 0f, 0f, 0.95f)
                     : segment.IsEnabled
-                        ? ObjectEditorColors.Color(1f, 1f, 1f, 0.95f)
-                        : ObjectEditorColors.Color(0.55f, 0.55f, 0.58f, 0.95f);
+                        ? EditorColors.Color(1f, 1f, 1f, 0.95f)
+                        : EditorColors.Color(0.55f, 0.55f, 0.58f, 0.95f);
                 using (ImRaii.PushFont(UiBuilder.IconFont))
                 {
                     drawList.AddText(
@@ -108,10 +108,10 @@ internal sealed partial class Gizmo
             var centerButtonRadius = innerRadius * 0.42f;
             var centerHovered = Vector2.Distance(mousePos, center) <= centerButtonRadius;
             var centerColor = RadialActionsPage
-                ? ObjectEditorColors.Color(0.30f, 0.55f, 0.95f, 1f)
-                : ObjectEditorColors.Color(0.20f, 0.20f, 0.30f, 1f);
+                ? EditorColors.Color(0.30f, 0.55f, 0.95f, 1f)
+                : EditorColors.Color(0.20f, 0.20f, 0.30f, 1f);
             drawList.AddCircleFilled(center, centerButtonRadius, ImGui.GetColorU32(centerColor), 64);
-            drawList.AddCircle(center, centerButtonRadius, ImGui.GetColorU32(ObjectEditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 64, 2f * scale);
+            drawList.AddCircle(center, centerButtonRadius, ImGui.GetColorU32(EditorColors.Color(0.10f, 0.10f, 0.10f, 1f)), 64, 2f * scale);
 
             var centerIcon = RadialActionsPage ? FontAwesomeIcon.Tools : FontAwesomeIcon.LayerGroup;
             var centerText = centerIcon.ToIconString();
@@ -121,7 +121,7 @@ internal sealed partial class Gizmo
             {
                 drawList.AddText(
                     center - (centerIconSize * 0.5f),
-                    ImGui.GetColorU32(RadialActionsPage ? ObjectEditorColors.Color(0f, 0f, 0f, 0.95f) : ObjectEditorColors.Color(1f, 1f, 1f, 0.95f)),
+                    ImGui.GetColorU32(RadialActionsPage ? EditorColors.Color(0f, 0f, 0f, 0.95f) : EditorColors.Color(1f, 1f, 1f, 0.95f)),
                     centerText);
             }
 
@@ -132,11 +132,11 @@ internal sealed partial class Gizmo
 
             if (centerHovered)
             {
-                PendingRadialTooltip = new ObjectGizmoRadialTooltipInfo(mousePos, RadialActionsPage ? "Show Primary Actions" : "Show Object Actions");
+                PendingRadialTooltip = new GizmoRadialTooltipInfo(mousePos, RadialActionsPage ? "Show Primary Actions" : "Show Object Actions");
             }
             else if (hoveredIndex >= 0)
             {
-                PendingRadialTooltip = new ObjectGizmoRadialTooltipInfo(mousePos, segments[hoveredIndex].Tooltip);
+                PendingRadialTooltip = new GizmoRadialTooltipInfo(mousePos, segments[hoveredIndex].Tooltip);
             }
 
             var activated = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
@@ -167,61 +167,61 @@ internal sealed partial class Gizmo
 
     }
 
-    private ObjectGizmoWheelSegment[] BuildPrimaryWheelSegments(in ObjectGizmoContext context)
+    private GizmoWheelSegment[] BuildPrimaryWheelSegments(in GizmoContext context)
     {
         var scaleEnabled = context.ScaleSupported;
         return
         [
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.ArrowsAlt,
                 "Move Gizmo",
-                ObjectEditorColors.TransformModeAccent(GizmoTransformMode.Translation),
+                EditorColors.TransformModeAccent(GizmoTransformMode.Translation),
                 Mode == GizmoTransformMode.Translation,
                 true,
                 () => Mode = GizmoTransformMode.Translation),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.SyncAlt,
                 "Rotate Gizmo",
-                ObjectEditorColors.TransformModeAccent(GizmoTransformMode.Rotation),
+                EditorColors.TransformModeAccent(GizmoTransformMode.Rotation),
                 Mode == GizmoTransformMode.Rotation,
                 true,
                 () => Mode = GizmoTransformMode.Rotation),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.CompressArrowsAlt,
                 scaleEnabled
                     ? "Scale Gizmo"
                     : context.SelectionCount > 1
                         ? "Scale gizmo is only available for one selected bgobject or furniture object"
                         : "Scale gizmo is not available for lights",
-                ObjectEditorColors.TransformModeAccent(GizmoTransformMode.Scale),
+                EditorColors.TransformModeAccent(GizmoTransformMode.Scale),
                 Mode == GizmoTransformMode.Scale,
                 scaleEnabled,
                 () => Mode = GizmoTransformMode.Scale),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Cube,
                 "Local Space",
-                ObjectEditorColors.LightlessOrange,
+                EditorColors.LightlessOrange,
                 BoundsOverlaySpace == BoundsOverlaySpace.Local,
                 true,
                 () => BoundsOverlaySpace = BoundsOverlaySpace.Local),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Globe,
                 "World Space",
-                ObjectEditorColors.LightlessBlue,
+                EditorColors.LightlessBlue,
                 BoundsOverlaySpace == LightlessSync.Objects.Models.BoundsOverlaySpace.World,
                 true,
                 () => BoundsOverlaySpace = LightlessSync.Objects.Models.BoundsOverlaySpace.World),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.BorderAll,
                 Settings.BoundsInteractionSettings.BoundsEnabled ? "Hide Bounds Overlay" : "Show Bounds Overlay",
-                ObjectEditorColors.BoundsOverlayAccent,
+                EditorColors.BoundsOverlayAccent,
                 Settings.BoundsInteractionSettings.BoundsEnabled,
                 true,
                 ToggleBoundsOverlayEnabled),
         ];
     }
 
-    private ObjectGizmoWheelSegment[] BuildSecondaryWheelSegments(in ObjectGizmoContext context)
+    private GizmoWheelSegment[] BuildSecondaryWheelSegments(in GizmoContext context)
     {
         var snapshot = context.PrimarySnapshot;
         var selectedSnapshots = context.SelectedSnapshots;
@@ -250,24 +250,24 @@ internal sealed partial class Gizmo
         var removeLabel = selectionCount == 1 ? "Remove Selected Object" : "Remove Selected Objects";
         return
         [
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Copy,
                 duplicateLabel,
-                ObjectEditorColors.Color(0.35f, 0.75f, 0.95f, 1f),
+                EditorColors.Color(0.35f, 0.75f, 0.95f, 1f),
                 false,
                 true,
                 () => _host.TryDuplicateSelectedObjects(selectedSnapshots)),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Running,
                 canMoveToPlayer ? "Move Selected Object To Player" : "Move to player is only available for one selected object",
-                ObjectEditorColors.Color(0.50f, 0.90f, 0.60f, 1f),
+                EditorColors.Color(0.50f, 0.90f, 0.60f, 1f),
                 false,
                 canMoveToPlayer,
                 () => _host.TryMoveObjectToPlayerWithHistory(snapshot.Id)),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 anyVisible ? FontAwesomeIcon.Eye : FontAwesomeIcon.EyeSlash,
                 visibilityLabel,
-                ObjectEditorColors.Color(0.75f, 0.75f, 0.90f, 1f),
+                EditorColors.Color(0.75f, 0.75f, 0.90f, 1f),
                 anyVisible,
                 true,
                 () => _host.TryApplySelectedSnapshotUpdateWithHistory(
@@ -275,10 +275,10 @@ internal sealed partial class Gizmo
                     visibilityHistoryTitle,
                     selectedSnapshots,
                     entry => entry with { Visible = !anyVisible })),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Recycle,
                 resetLabel,
-                ObjectEditorColors.Color(0.50f, 0.70f, 0.95f, 1f),
+                EditorColors.Color(0.50f, 0.70f, 0.95f, 1f),
                 false,
                 true,
                 () => _host.TryApplySelectedSnapshotUpdateWithHistory(
@@ -294,26 +294,26 @@ internal sealed partial class Gizmo
                         };
                         return entry with { Transform = transform };
                     })),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.Trash,
                 removeLabel,
-                ObjectEditorColors.Color(0.95f, 0.40f, 0.40f, 1f),
+                EditorColors.Color(0.95f, 0.40f, 0.40f, 1f),
                 false,
                 true,
                 () => _host.TryRemoveSelectedObjects(selectedSnapshots)),
-            new ObjectGizmoWheelSegment(
+            new GizmoWheelSegment(
                 FontAwesomeIcon.TimesCircle,
                 "Hide Gizmo",
-                ObjectEditorColors.Color(0.65f, 0.55f, 0.95f, 1f),
+                EditorColors.Color(0.65f, 0.55f, 0.95f, 1f),
                 Mode == GizmoTransformMode.None,
                 true,
                 () => Mode = GizmoTransformMode.None),
         ];
     }
 
-    private void HandleObjectGizmoRadialInput(bool pointerInRegion)
+    private void HandleGizmoRadialInput(bool pointerInRegion)
     {
-        if (IsObjectGizmoWheelOpen() || HasActiveTransformDrag || SurfaceDragState.IsDragging)
+        if (IsGizmoWheelOpen() || HasActiveTransformDrag || SurfaceDragState.IsDragging)
         {
             return;
         }
@@ -351,33 +351,33 @@ internal sealed partial class Gizmo
         if (!enabled)
         {
             return hovered
-                ? ObjectEditorColors.Color(0.20f, 0.20f, 0.22f, 1f)
-                : ObjectEditorColors.Color(0.11f, 0.11f, 0.11f, 1f);
+                ? EditorColors.Color(0.20f, 0.20f, 0.22f, 1f)
+                : EditorColors.Color(0.11f, 0.11f, 0.11f, 1f);
         }
 
         if (!active)
         {
             if (!hovered)
             {
-                return ObjectEditorColors.Color(0.11f, 0.11f, 0.11f, 1f);
+                return EditorColors.Color(0.11f, 0.11f, 0.11f, 1f);
             }
 
             var dim = 0.25f;
-            return ObjectEditorColors.Color(
+            return EditorColors.Color(
                 MathF.Min(accentColor.X * dim, 0.35f),
                 MathF.Min(accentColor.Y * dim, 0.35f),
                 MathF.Min(accentColor.Z * dim, 0.35f),
                 1f);
         }
 
-        return ObjectEditorColors.Color(
+        return EditorColors.Color(
             MathF.Min(accentColor.X * 1.05f, 1f),
             MathF.Min(accentColor.Y * 1.05f, 1f),
             MathF.Min(accentColor.Z * 1.05f, 1f),
             1f);
     }
 
-    private static void DrawObjectGizmoRadialTooltip(in ObjectGizmoRadialTooltipInfo tooltip)
+    private static void DrawGizmoRadialTooltip(in GizmoRadialTooltipInfo tooltip)
     {
         var drawList = ImGui.GetForegroundDrawList();
         var scale = ImGuiHelpers.GlobalScale;
@@ -386,8 +386,8 @@ internal sealed partial class Gizmo
         var textSize = ImGui.CalcTextSize(tooltip.Title);
         var rectMax = rectMin + textSize + (padding * 2f);
 
-        drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(ObjectEditorColors.Color(0.08f, 0.08f, 0.08f, 0.95f)), 0f);
-        drawList.AddRect(rectMin, rectMax, ImGui.GetColorU32(ObjectEditorColors.Color(0.35f, 0.35f, 0.35f, 1f)), 0f, ImDrawFlags.None, 1.4f * scale);
+        drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(EditorColors.Color(0.08f, 0.08f, 0.08f, 0.95f)), 0f);
+        drawList.AddRect(rectMin, rectMax, ImGui.GetColorU32(EditorColors.Color(0.35f, 0.35f, 0.35f, 1f)), 0f, ImDrawFlags.None, 1.4f * scale);
         drawList.AddText(rectMin + padding, ImGui.GetColorU32(ImGuiCol.Text), tooltip.Title);
     }
 }

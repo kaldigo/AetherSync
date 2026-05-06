@@ -13,6 +13,7 @@ using FFXIVClientStructs.Havok.Common.Base.Types;
 using FFXIVClientStructs.Havok.Common.Serialize.Resource;
 using FFXIVClientStructs.Havok.Common.Serialize.Util;
 using LightlessSync.PlayerData.Factories;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Runtime.InteropServices;
@@ -489,12 +490,14 @@ internal sealed partial class PapHavokRuntimeService
         if (TryGetCachedReferencePoses(cacheIdentity, out _))
             return;
 
-        var gameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager.Instance();
-        var localPlayer = gameObjectManager != null ? gameObjectManager->Objects.IndexSorted[0].Value : null;
-        if (localPlayer == null || localPlayer->DrawObject == null)
+        if (!NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
             return;
 
-        var chara = (FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase*)localPlayer->DrawObject;
+        var localPlayerObject = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)localPlayer;
+        if (localPlayerObject->DrawObject == null)
+            return;
+
+        var chara = (FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase*)localPlayerObject->DrawObject;
         var skeleton = chara->Skeleton;
         if (skeleton == null || skeleton->PartialSkeletonCount <= 0)
             return;

@@ -13,19 +13,26 @@ internal static class ObjectTransformMath
     }
 
     public static Quaternion NormalizeQuaternion(Quaternion rotation)
+        => TryNormalizeQuaternion(rotation, out var normalizedRotation)
+            ? normalizedRotation
+            : Quaternion.Identity;
+
+    public static bool TryNormalizeQuaternion(Quaternion rotation, out Quaternion normalizedRotation)
     {
+        normalizedRotation = Quaternion.Identity;
         if (!ObjectMathUtility.HasLength(rotation))
         {
-            return Quaternion.Identity;
+            return false;
         }
 
         rotation = Quaternion.Normalize(rotation);
-        return float.IsFinite(rotation.X)
-            && float.IsFinite(rotation.Y)
-            && float.IsFinite(rotation.Z)
-            && float.IsFinite(rotation.W)
-            ? rotation
-            : Quaternion.Identity;
+        if (!ObjectMathUtility.IsFinite(rotation))
+        {
+            return false;
+        }
+
+        normalizedRotation = rotation;
+        return true;
     }
 
     public static Quaternion AlignUpToNormal(Quaternion rotation, Vector3 normal)

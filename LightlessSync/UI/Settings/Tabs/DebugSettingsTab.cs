@@ -311,7 +311,7 @@ public sealed class DebugSettingsTab
 
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cube, "Open Lightless Objects"))
         {
-            _ctx.Mediator.Publish(new UiToggleMessage(typeof(ObjectEditorWindow)));
+            _ctx.Mediator.Publish(new UiToggleMessage(typeof(EditorWindow)));
         }
 
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Running, "Open Animation Validation Explorer"))

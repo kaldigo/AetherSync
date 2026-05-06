@@ -1,5 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.System.Input;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
 
@@ -7,26 +8,36 @@ namespace LightlessSync.Objects.UI;
 
 internal sealed partial class Gizmo
 {
-    private void BeginObjectGizmoSurfaceDrag(in ObjectGizmoContext context)
+    private void BeginGizmoSurfaceDrag(in GizmoContext context)
     {
-        State.BeginSurfaceDrag(context.SelectedSnapshots, context.BoundsSnapshots, context.PrimarySnapshot, context.PivotPosition);
-        DisposeObjectGizmoSurfaceDragInputSuppressionLease();
+        var objectTargetsEnabled = Settings.SurfaceObjectTargetsEnabled;
+        var objectTargetShape = Settings.SurfaceObjectTargetShape;
+        var surfaceTargets = CaptureSurfaceTargets(context, objectTargetsEnabled, objectTargetShape);
+        State.BeginSurfaceDrag(
+            context.SelectedSnapshots,
+            context.BoundsSnapshots,
+            context.PrimarySnapshot,
+            context.PivotPosition,
+            surfaceTargets,
+            objectTargetsEnabled,
+            objectTargetShape);
+        DisposeSurfaceDragInputSuppressionLease();
         SurfaceDragInputSuppressionLease = _gameInputSuppressionService.BeginKeyboardSuppression(GizmoConstants.SurfaceDragSuppressedKeys);
     }
 
-    private bool HandleObjectGizmoSurfaceDragLifecycle(in ObjectGizmoContext context)
+    private bool HandleGizmoSurfaceDragLifecycle(in GizmoContext context)
     {
         var matchesCurrentTarget = SurfaceDragState.Matches(context.PrimarySnapshot.Id);
         var currentContext = context;
-        if (!HandleActiveObjectGizmoDragLifecycle(
+        if (!HandleActiveGizmoDragLifecycle(
                 matchesCurrentTarget,
                 true,
                 () =>
                 {
-                    HandleObjectGizmoSurfaceDragKeyboardShortcuts(currentContext);
-                    UpdateObjectGizmoSurfaceDrag(currentContext);
+                    HandleGizmoSurfaceDragKeyboardShortcuts(currentContext);
+                    UpdateGizmoSurfaceDrag(currentContext);
                 },
-                CompleteObjectGizmoSurfaceDrag))
+                CompleteGizmoSurfaceDrag))
         {
             return false;
         }
@@ -34,7 +45,7 @@ internal sealed partial class Gizmo
         return true;
     }
 
-    private void UpdateObjectGizmoSurfaceDrag(in ObjectGizmoContext context)
+    private void UpdateGizmoSurfaceDrag(in GizmoContext context)
     {
         if (!TryResolveCurrentPlacementHit(context, out var hit))
         {
@@ -43,14 +54,14 @@ internal sealed partial class Gizmo
 
         if (SurfaceDragState.IsMultiSelection)
         {
-            UpdateMultiObjectGizmoSurfaceDrag(context, hit);
+            UpdateMultiGizmoSurfaceDrag(context, hit);
             return;
         }
 
-        UpdateSingleObjectGizmoSurfaceDrag(context, hit);
+        UpdateSingleGizmoSurfaceDrag(context, hit);
     }
 
-    private void UpdateSingleObjectGizmoSurfaceDrag(in ObjectGizmoContext context, ObjectSurfaceHit hit)
+    private void UpdateSingleGizmoSurfaceDrag(in GizmoContext context, ObjectSurfaceHit hit)
     {
         var result = ResolveSingleSurfaceDragResult(context, hit);
         var transform = ResolveSingleSurfaceDragTransform(result);
@@ -67,9 +78,9 @@ internal sealed partial class Gizmo
         _ = TryApplyAndRecordSingleSurfaceDragTransform(transform);
     }
 
-    private void UpdateMultiObjectGizmoSurfaceDrag(in ObjectGizmoContext context, ObjectSurfaceHit hit)
+    private void UpdateMultiGizmoSurfaceDrag(in GizmoContext context, ObjectSurfaceHit hit)
     {
-        if (!TryResolveMultiObjectGizmoSurfaceDragResult(context, hit, out var result))
+        if (!TryResolveMultiGizmoSurfaceDragResult(context, hit, out var result))
         {
             return;
         }
@@ -88,8 +99,8 @@ internal sealed partial class Gizmo
         _ = TryApplySurfaceDragSelectionResult(result);
     }
 
-    private bool TryResolveMultiObjectGizmoSurfaceDragResult(
-        in ObjectGizmoContext context,
+    private bool TryResolveMultiGizmoSurfaceDragResult(
+        in GizmoContext context,
         ObjectSurfaceHit hit,
         out GizmoSurfaceDragSelectionResult result)
         => GizmoSurfaceDragSolver.TryResolveSelection(
@@ -101,7 +112,7 @@ internal sealed partial class Gizmo
             context.CameraRight,
             out result);
 
-    private void HandleObjectGizmoSurfaceDragKeyboardShortcuts(in ObjectGizmoContext context)
+    private void HandleGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context)
     {
         if (!SurfaceDragState.Matches(context.PrimarySnapshot.Id))
         {
@@ -122,18 +133,18 @@ internal sealed partial class Gizmo
 
         if (SurfaceDragState.IsMultiSelection)
         {
-            HandleMultiObjectGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
+            HandleMultiGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
             return;
         }
 
-        HandleSingleObjectGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
+        HandleSingleGizmoSurfaceDragKeyboardShortcuts(context, yawSteps, pitchSteps);
     }
 
-    private void HandleMultiObjectGizmoSurfaceDragKeyboardShortcuts(in ObjectGizmoContext context, int yawSteps, int pitchSteps)
+    private void HandleMultiGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context, int yawSteps, int pitchSteps)
     {
         SurfaceDragState.AddRotationSteps(yawSteps, pitchSteps);
         if (!TryResolveCurrentPlacementHit(context, out var hit)
-            || !TryResolveMultiObjectGizmoSurfaceDragResult(context, hit, out var result))
+            || !TryResolveMultiGizmoSurfaceDragResult(context, hit, out var result))
         {
             return;
         }
@@ -141,7 +152,7 @@ internal sealed partial class Gizmo
         _ = TryApplySurfaceDragSelectionResult(result);
     }
 
-    private void HandleSingleObjectGizmoSurfaceDragKeyboardShortcuts(in ObjectGizmoContext context, int yawSteps, int pitchSteps)
+    private void HandleSingleGizmoSurfaceDragKeyboardShortcuts(in GizmoContext context, int yawSteps, int pitchSteps)
     {
         SurfaceDragState.AddRotationSteps(yawSteps, pitchSteps);
 
@@ -170,7 +181,7 @@ internal sealed partial class Gizmo
         _ = TryApplyAndRecordSingleSurfaceDragTransform(transform);
     }
 
-    private GizmoSurfaceDragSingleResult ResolveSingleSurfaceDragResult(in ObjectGizmoContext context, ObjectSurfaceHit hit)
+    private GizmoSurfaceDragSingleResult ResolveSingleSurfaceDragResult(in GizmoContext context, ObjectSurfaceHit hit)
         => GizmoSurfaceDragSolver.ResolveSingle(
             hit,
             SurfaceDragState.StartSnapshot,
@@ -253,10 +264,62 @@ internal sealed partial class Gizmo
     private Vector3 ResolveSurfaceDragSelectionRotationDegrees(in GizmoSurfaceDragSelectionResult result)
         => ObjectTransformMath.ToRotationDegrees(result.GroupRotation, SurfaceDragState.LastResolvedRotationDegrees);
 
-    private bool TryResolveCurrentPlacementHit(in ObjectGizmoContext context, out ObjectSurfaceHit hit)
+    private bool TryResolveCurrentPlacementHit(in GizmoContext context, out ObjectSurfaceHit hit)
     {
         hit = new ObjectSurfaceHit(Vector3.Zero, Vector3.Zero);
-        return TryBuildCurrentMouseRay(context.ViewportPos, context.ViewportSize, out var rayOrigin, out var rayDirection)
-               && _placementResolver.TryResolveFromRay(rayOrigin, rayDirection, out hit);
+        if (!TryBuildCurrentMouseRay(context.ViewportPos, context.ViewportSize, out var rayOrigin, out var rayDirection))
+        {
+            return false;
+        }
+
+        bool hasNativeHit = _placementResolver.TryResolveFromRay(rayOrigin, rayDirection, out ObjectSurfaceHit nativeHit);
+        if (SurfaceDragState.ObjectTargetsEnabled
+         && TryResolveObjectPlacementHit(context, rayOrigin, rayDirection, hasNativeHit ? nativeHit.Distance : float.PositiveInfinity, out hit))
+        {
+            return true;
+        }
+
+        hit = nativeHit;
+        return hasNativeHit;
+    }
+
+    private bool TryResolveObjectPlacementHit(
+        in GizmoContext context,
+        Vector3 rayOrigin,
+        Vector3 rayDirection,
+        float maxDistance,
+        out ObjectSurfaceHit hit)
+    {
+        if (SurfaceDragState.ObjectTargetShape == SurfaceObjectTargetShape.Geometry)
+        {
+            return _surfaceTargetService.TryRaycastGeometryTargets(SurfaceDragState.SurfaceTargets, rayOrigin, rayDirection, maxDistance, out hit);
+        }
+
+        return GizmoSurfaceObjectRaycastUtility.TryRaycastObjectBounds(
+            rayOrigin,
+            rayDirection,
+            context.BoundsSnapshots,
+            SurfaceDragState.SelectionEntries,
+            out hit,
+            maxDistance);
+    }
+
+    private ObjectSurfaceTargetSnapshot CaptureSurfaceTargets(
+        in GizmoContext context,
+        bool objectTargetsEnabled,
+        SurfaceObjectTargetShape objectTargetShape)
+    {
+        if (!objectTargetsEnabled || objectTargetShape != SurfaceObjectTargetShape.Geometry)
+        {
+            return ObjectSurfaceTargetSnapshot.Empty;
+        }
+
+        var excludedObjectIds = new HashSet<Guid>(context.SelectedSnapshots.Count);
+        foreach (var snapshot in context.SelectedSnapshots)
+        {
+            excludedObjectIds.Add(snapshot.Id);
+        }
+
+        return _surfaceTargetService.CaptureTargets(excludedObjectIds);
     }
 }

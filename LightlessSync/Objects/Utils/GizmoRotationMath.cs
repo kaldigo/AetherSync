@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace LightlessSync.Objects.Utils;
 
-internal static class ObjectGizmoRotationMath
+internal static class GizmoRotationMath
 {
     internal readonly record struct Projection(
         Vector2 Center,
@@ -44,7 +44,7 @@ internal static class ObjectGizmoRotationMath
     {
         screenPoint = projection.Center;
         isVisible = false;
-        if (axisDirection.LengthSquared() <= 0.0001f
+        if (!ObjectMathUtility.HasLength(axisDirection)
             || projection.WorldRadius <= float.Epsilon
             || projection.ScreenRadius <= float.Epsilon)
         {
@@ -90,7 +90,7 @@ internal static class ObjectGizmoRotationMath
         out float angle)
     {
         angle = 0f;
-        if (axisDirection.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(axisDirection))
         {
             return false;
         }
@@ -269,7 +269,7 @@ internal static class ObjectGizmoRotationMath
         planeX = Vector3.Zero;
         planeY = Vector3.Zero;
 
-        if (axisDirection.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(axisDirection))
         {
             return false;
         }
@@ -280,34 +280,32 @@ internal static class ObjectGizmoRotationMath
             tangent = Vector3.Cross(axisDirection, projection.CameraViewDirection.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f && projection.CameraRight.HasValue)
+        if (!ObjectMathUtility.HasLength(tangent) && projection.CameraRight.HasValue)
         {
             tangent = Vector3.Cross(axisDirection, projection.CameraRight.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f && projection.CameraUp.HasValue)
+        if (!ObjectMathUtility.HasLength(tangent) && projection.CameraUp.HasValue)
         {
             tangent = Vector3.Cross(axisDirection, projection.CameraUp.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(tangent))
         {
             tangent = Vector3.Cross(axisDirection, MathF.Abs(axisDirection.Y) < 0.95f ? Vector3.UnitY : Vector3.UnitX);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.TryNormalize(tangent, out planeX))
         {
             return false;
         }
 
-        planeX = Vector3.Normalize(tangent);
         planeY = Vector3.Cross(axisDirection, planeX);
-        if (planeY.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.TryNormalize(planeY, out planeY))
         {
             return false;
         }
 
-        planeY = Vector3.Normalize(planeY);
         return true;
     }
 

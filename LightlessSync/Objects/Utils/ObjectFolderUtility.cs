@@ -4,12 +4,14 @@ namespace LightlessSync.Objects.Utils;
 
 internal static class ObjectFolderUtility
 {
-    public static string SanitizeFolderPath(string folderPath)
-        => string.Join(
-            "/",
-            folderPath
-                .Replace('\\', '/')
-                .Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    public static string SanitizeFolderPath(string? folderPath)
+        => string.IsNullOrWhiteSpace(folderPath)
+            ? string.Empty
+            : string.Join(
+                "/",
+                folderPath
+                    .Replace('\\', '/')
+                    .Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
     public static IReadOnlyList<string> OrderFolders(IEnumerable<string> folderPaths)
         => folderPaths
