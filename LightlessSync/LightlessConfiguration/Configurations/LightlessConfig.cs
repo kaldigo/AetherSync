@@ -93,7 +93,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool AutoPopulateEmptyNotesFromCharaName { get; set; } = false;
     public int Version { get; set; } = 1;
     public NotificationLocation WarningNotification { get; set; } = NotificationLocation.Both;
-    
+
     // Lightless Notification Configuration
     public bool UseLightlessNotifications { get; set; } = true;
     public bool ShowNotificationProgress { get; set; } = true;
@@ -103,25 +103,25 @@ public class LightlessConfig : ILightlessConfiguration
     public NotificationLocation LightlessPairRequestNotification { get; set; } = NotificationLocation.LightlessUi;
     public NotificationLocation LightlessDownloadNotification { get; set; } = NotificationLocation.TextOverlay;
     public NotificationLocation LightlessPerformanceNotification { get; set; } = NotificationLocation.LightlessUi;
-    
+
     // Basic Settings
     public float NotificationOpacity { get; set; } = 0.95f;
     public int MaxSimultaneousNotifications { get; set; } = 5;
     public bool AutoDismissOnAction { get; set; } = true;
     public bool DismissNotificationOnClick { get; set; } = false;
     public bool ShowNotificationTimestamp { get; set; } = false;
-    
+
     // Position & Layout
     public NotificationCorner NotificationCorner { get; set; } = NotificationCorner.Right;
     public int NotificationOffsetY { get; set; } = 50;
     public int NotificationOffsetX { get; set; } = 0;
     public float NotificationWidth { get; set; } = 350f;
     public float NotificationSpacing { get; set; } = 8f;
-    
+
     // Animation & Effects
     public float NotificationAnimationSpeed { get; set; } = 10f;
     public float NotificationSlideSpeed { get; set; } = 10f;
-    public float NotificationDurationBarWidth { get; set; } = 3f;    
+    public float NotificationDurationBarWidth { get; set; } = 3f;
     // Duration per Type
     public int InfoNotificationDurationSeconds { get; set; } = 10;
     public int WarningNotificationDurationSeconds { get; set; } = 15;
@@ -148,6 +148,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool useColoredUIDs { get; set; } = true;
     public bool BroadcastEnabled { get; set; } = false;
     public bool LightfinderAutoEnableOnConnect { get; set; } = false;
+    public bool LightfinderAutoRefresh { get; set; } = true;
     public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.Pictomancy;
     public short LightfinderLabelOffsetX { get; set; } = 0;
     public short LightfinderLabelOffsetY { get; set; } = 0;

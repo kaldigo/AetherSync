@@ -984,17 +984,40 @@ internal sealed partial class PapHavokRuntimeService
                 changed |= bindingChanged;
             }
 
-            // Truncate "orphaned" bindings exceeding the PAP entry table.
+            // Truncate "orphaned" bindings/animations exceeding the PAP entry table.
             // They can cause crashes in some circumstances.
             if (maxHavokBindingIndex >= 0)
             {
                 var requiredBindingCount = maxHavokBindingIndex + 1;
-                if (animContainer->Bindings.Length > requiredBindingCount)
+
+                // Well-formed PAPs *should* keep these in lockstep. But not all do...
+                var bindingsExceed = animContainer->Bindings.Length > requiredBindingCount;
+                var animationsExceed = animContainer->Animations.Length > requiredBindingCount;
+
+                if (bindingsExceed)
                 {
+                    for (int i = requiredBindingCount; i < animContainer->Bindings.Length; i++)
+                    {
+                        var orphanBinding = animContainer->Bindings[i].ptr;
+                        if (orphanBinding != null)
+                            ((hkReferencedObject*)orphanBinding)->RemoveReference();
+                    }
                     animContainer->Bindings.Length = requiredBindingCount;
-                    animContainer->Animations.Length = requiredBindingCount;
-                    changed = true;
                 }
+
+                if (animationsExceed)
+                {
+                    for (int i = requiredBindingCount; i < animContainer->Animations.Length; i++)
+                    {
+                        var orphanAnimation = animContainer->Animations[i].ptr;
+                        if (orphanAnimation != null)
+                            ((hkReferencedObject*)orphanAnimation)->RemoveReference();
+                    }
+                    animContainer->Animations.Length = requiredBindingCount;
+                }
+
+                if (bindingsExceed || animationsExceed)
+                    changed = true;
             }
 
             if (!changed)
@@ -1691,7 +1714,6 @@ internal sealed partial class PapHavokRuntimeService
                 animation,
                 keptTrackIndices,
                 keptBoneIndices,
-                allocatedHandles,
                 out failureReason);
         }
 
@@ -1892,7 +1914,6 @@ internal sealed partial class PapHavokRuntimeService
                 (hkaAnimation*)interleavedAnimation,
                 keptTrackIndices,
                 keptBoneIndices,
-                allocatedHandles,
                 out failureReason))
         {
             _logger.LogDebug("[PapStrip] interleaved track strip failed: {reason}", failureReason);
@@ -2349,7 +2370,6 @@ internal sealed partial class PapHavokRuntimeService
         hkaAnimation* animation,
         ReadOnlySpan<int> keptTrackIndices,
         ReadOnlySpan<short> keptBoneIndices,
-        List<IntPtr> allocatedHandles,
         out string failureReason)
     {
         failureReason = string.Empty;
@@ -2393,46 +2413,47 @@ internal sealed partial class PapHavokRuntimeService
 
         var frameCount = interleaved->Transforms.Length / oldTrackCount;
         var compactedTransformCount = frameCount * keptTrackIndices.Length;
-        var compactedTransforms = ArrayPool<hkQsTransformf>.Shared.Rent(compactedTransformCount);
-        var compactedTrackIndices = ArrayPool<short>.Shared.Rent(keptBoneIndices.Length);
 
-        try
+        // We're about to remove transforms, which means we need to remove annotation tracks
+        // and partition indices that reference those transforms. There are (possibly) float tracks
+        // after the transform tracks, which our compact functions will move as we remove
+        // annotations tracks/partition indices. But to do so they need to know the boundary
+        // between transforms and floats. To make things easy, we'll *first* remove annotation
+        // tracks and partition indices - so that the boundary between transforms and floats doesn't move.
+        //
+        // TL;DR these need the original layout, so do them first before we mess it up by removing transforms.
+        CompactAnnotationTracksForStrippedTransforms(animation, keptTrackIndices, oldTrackCount);
+        CompactBindingPartitionIndices(binding, keptTrackIndices, oldTrackCount, animation->NumberOfFloatTracks);
+
+        // Finally, the important operation: removing the invalid transform tracks themselves.
+        // We modify the Havok allocated buffers in place. This is a bit tricky, but managing
+        // self-allocated buffers is even trickier here. (We did this previously - it had bugs.)
+        var transforms = interleaved->Transforms.Data;
+        var compactedIdx = 0;
+        for (int frame = 0; frame < frameCount; frame++)
         {
-            var compactedTransformIndex = 0;
-            for (int frame = 0; frame < frameCount; frame++)
+            var frameOffset = frame * oldTrackCount;
+            for (int trackIndex = 0; trackIndex < keptTrackIndices.Length; trackIndex++)
             {
-                var frameOffset = frame * oldTrackCount;
-                for (int trackIndex = 0; trackIndex < keptTrackIndices.Length; trackIndex++)
-                {
-                    compactedTransforms[compactedTransformIndex++] = interleaved->Transforms[frameOffset + keptTrackIndices[trackIndex]];
-                }
+                // Write to frame*kept + trackIndex, and read from frame*old + keptTrackIndices[trackIndex].
+                //
+                // kept <= old (because we never keep more transforms than exist, lol),
+                // and keptTrackIndices[trackIndex] >= trackIndex because we're keeping a strictly
+                // ascending subset of the original indices.
+                //
+                // So, our write <= read, always, which is why this is safe.
+                transforms[compactedIdx++] = transforms[frameOffset + keptTrackIndices[trackIndex]];
             }
-
-            for (int i = 0; i < keptBoneIndices.Length; i++)
-                compactedTrackIndices[i] = keptBoneIndices[i];
-
-            if (!TryCompactAnnotationTracksForStrippedTransforms(animation, keptTrackIndices, oldTrackCount, allocatedHandles, out failureReason))
-                return false;
-
-            if (!TryCompactBindingPartitionIndices(binding, keptTrackIndices, oldTrackCount, animation->NumberOfFloatTracks, allocatedHandles, out failureReason))
-                return false;
-
-            binding->TransformTrackToBoneIndices = CreateArray(
-                binding->TransformTrackToBoneIndices,
-                compactedTrackIndices.AsSpan(0, keptBoneIndices.Length),
-                allocatedHandles);
-            interleaved->Transforms = CreateArray(
-                interleaved->Transforms,
-                compactedTransforms.AsSpan(0, compactedTransformCount),
-                allocatedHandles);
-            animation->NumberOfTransformTracks = keptTrackIndices.Length;
-            return true;
         }
-        finally
-        {
-            ArrayPool<short>.Shared.Return(compactedTrackIndices);
-            ArrayPool<hkQsTransformf>.Shared.Return(compactedTransforms);
-        }
+        interleaved->Transforms.Length = compactedTransformCount;
+
+        var trackToBone = binding->TransformTrackToBoneIndices.Data;
+        for (int i = 0; i < keptBoneIndices.Length; i++)
+            trackToBone[i] = keptBoneIndices[i];
+        binding->TransformTrackToBoneIndices.Length = keptBoneIndices.Length;
+
+        animation->NumberOfTransformTracks = keptTrackIndices.Length;
+        return true;
     }
 
     private unsafe bool TryReplaceBindingAnimationWithCompressedSalvageOutput(
@@ -2443,8 +2464,6 @@ internal sealed partial class PapHavokRuntimeService
         List<IntPtr> allocatedHandles,
         out string failureReason)
     {
-        failureReason = string.Empty;
-
         var outputKind = SelectCompressedSalvageOutputKind(sourceAnimationType);
         if (outputKind == CompressedSalvageOutputKind.Spline)
         {
@@ -2470,107 +2489,85 @@ internal sealed partial class PapHavokRuntimeService
             ? CompressedSalvageOutputKind.Spline
             : CompressedSalvageOutputKind.Interleaved;
 
-    private static unsafe bool TryCompactAnnotationTracksForStrippedTransforms(
+    private static unsafe void CompactAnnotationTracksForStrippedTransforms(
         hkaAnimation* animation,
         ReadOnlySpan<int> keptTrackIndices,
-        int oldTrackCount,
-        List<IntPtr> allocatedHandles,
-        out string failureReason)
+        int oldTrackCount)
     {
-        failureReason = string.Empty;
-
         var annotationTrackCount = animation->AnnotationTracks.Length;
         if (annotationTrackCount == 0)
-            return true;
+            return;
 
+        // Annotations should either be [transform tracks] or [transform tracks][float tracks].
+        // If it's not those, something is wrong, bail here.
         if (annotationTrackCount != oldTrackCount
             && annotationTrackCount != oldTrackCount + animation->NumberOfFloatTracks)
         {
-            animation->AnnotationTracks = CreateArray(
-                animation->AnnotationTracks,
-                ReadOnlySpan<hkaAnnotationTrack>.Empty,
-                allocatedHandles);
-            return true;
+            animation->AnnotationTracks.Length = 0;
+            return;
         }
 
-        var compactedAnnotationTrackCount = keptTrackIndices.Length + Math.Max(0, annotationTrackCount - oldTrackCount);
-        var compactedAnnotationTracks = ArrayPool<hkaAnnotationTrack>.Shared.Rent(compactedAnnotationTrackCount);
-
-        try
-        {
-            var compactedAnnotationIndex = 0;
-            for (int i = 0; i < keptTrackIndices.Length; i++)
-                compactedAnnotationTracks[compactedAnnotationIndex++] = animation->AnnotationTracks[keptTrackIndices[i]];
-
-            for (int i = oldTrackCount; i < annotationTrackCount; i++)
-                compactedAnnotationTracks[compactedAnnotationIndex++] = animation->AnnotationTracks[i];
-
-            animation->AnnotationTracks = CreateArray(
-                animation->AnnotationTracks,
-                compactedAnnotationTracks.AsSpan(0, compactedAnnotationTrackCount),
-                allocatedHandles);
-            return true;
-        }
-        finally
-        {
-            ArrayPool<hkaAnnotationTrack>.Shared.Return(compactedAnnotationTracks);
-        }
+        // Note: memory leak here. Stripped tracks leak inner allocations.
+        // Avoiding this would be ... complicated. TODO: fix this.
+        // (The amount of memory leaked is very very small.)
+        animation->AnnotationTracks.Length = CompactInPlaceWithFloatTail(
+            animation->AnnotationTracks.Data, keptTrackIndices, oldTrackCount, annotationTrackCount);
     }
 
-    private static unsafe bool TryCompactBindingPartitionIndices(
+    // In an animation, PartitionIndices[i] is the partition that transform track i belongs to.
+    // This method removes the indices for tracks we're stripping.
+    private static unsafe void CompactBindingPartitionIndices(
         hkaAnimationBinding* binding,
         ReadOnlySpan<int> keptTrackIndices,
         int oldTrackCount,
-        int floatTrackCount,
-        List<IntPtr> allocatedHandles,
-        out string failureReason)
+        int floatTrackCount)
     {
-        failureReason = string.Empty;
-
         var partitionCount = binding->PartitionIndices.Length;
         if (partitionCount == 0)
-            return true;
+            return;
 
         if (partitionCount != oldTrackCount
             && partitionCount != oldTrackCount + floatTrackCount)
         {
-            binding->PartitionIndices = CreateArray(
-                binding->PartitionIndices,
-                ReadOnlySpan<short>.Empty,
-                allocatedHandles);
-            return true;
+            binding->PartitionIndices.Length = 0;
+            return;
         }
 
-        var compactedPartitionCount = keptTrackIndices.Length + Math.Max(0, partitionCount - oldTrackCount);
-        var compactedPartitionIndices = ArrayPool<short>.Shared.Rent(compactedPartitionCount);
-
-        try
-        {
-            var compactedPartitionIndex = 0;
-            for (int i = 0; i < keptTrackIndices.Length; i++)
-                compactedPartitionIndices[compactedPartitionIndex++] = binding->PartitionIndices[keptTrackIndices[i]];
-
-            for (int i = oldTrackCount; i < partitionCount; i++)
-                compactedPartitionIndices[compactedPartitionIndex++] = binding->PartitionIndices[i];
-
-            binding->PartitionIndices = CreateArray(
-                binding->PartitionIndices,
-                compactedPartitionIndices.AsSpan(0, compactedPartitionCount),
-                allocatedHandles);
-            return true;
-        }
-        finally
-        {
-            ArrayPool<short>.Shared.Return(compactedPartitionIndices);
-        }
+        binding->PartitionIndices.Length = CompactInPlaceWithFloatTail(
+            binding->PartitionIndices.Data, keptTrackIndices, oldTrackCount, partitionCount);
     }
 
-    private static unsafe hkArray<T> CreateArray<T>(
-        hkArray<T> currentArray,
-        ReadOnlySpan<T> data,
-        List<IntPtr> allocatedHandles)
+    // Compact a [transform-tracks][optional float-tracks] buffer in place by
+    // keeping only transform-track entries at keptIndices and shifting the float
+    // tail down to sit immediately after them. Returns the new length.
+    private static unsafe int CompactInPlaceWithFloatTail<T>(
+        T* data,
+        ReadOnlySpan<int> keptIndices,
+        int oldTrackCount,
+        int totalCount)
         where T : unmanaged
-        => CreateArray((uint)currentArray.Flags, data, allocatedHandles);
+    {
+        var idx = 0;
+
+        // Compact [transform-tracks]
+        for (int i = 0; i < keptIndices.Length; i++)
+        {
+            var src = keptIndices[i];
+            if (src != idx)
+                data[idx] = data[src];
+            idx++;
+        }
+
+        // Now move the [optional float-tracks]
+        for (int i = oldTrackCount; i < totalCount; i++)
+        {
+            if (i != idx)
+                data[idx] = data[i];
+            idx++;
+        }
+
+        return idx;
+    }
 
     private static unsafe hkArray<T> CreateArray<T>(
         uint flags,
@@ -2591,9 +2588,12 @@ internal sealed partial class PapHavokRuntimeService
             data.CopyTo(destination);
         }
 
+        // *We* allocate and deallocate Data with Marshal. Tell Havok not to touch it.
+        const uint dontDeallocate = (uint)hkArray<T>.hkArrayFlags.DontDeallocate;
+
         return new hkArray<T>
         {
-            CapacityAndFlags = (int)(flags | (uint)count),
+            CapacityAndFlags = (int)(flags | dontDeallocate | (uint)count),
             Length = count,
             Data = (T*)arrayPtr
         };

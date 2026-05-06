@@ -67,14 +67,14 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private readonly List<(string Label, string? GID, bool IsAvailable)> _syncshellOptions = new();
     private LightfinderTab _selectedTab = LightfinderTab.NearbySyncshells;
     private string _userUid = string.Empty;
-    
+
     private const float AnimationSpeed = 6f;
     private readonly Dictionary<string, float> _itemAlpha = new(StringComparer.Ordinal);
     private readonly HashSet<string> _currentVisibleItems = new(StringComparer.Ordinal);
     private readonly HashSet<string> _previousVisibleItems = new(StringComparer.Ordinal);
-    
+
     private enum LightfinderTab { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help }
-    
+
 #if DEBUG
     private enum LightfinderTabDebug { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help, Debug }
     private LightfinderTabDebug _selectedTabDebug = LightfinderTabDebug.NearbySyncshells;
@@ -210,9 +210,9 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             new("Help", LightfinderTab.Help)
         };
         UiSharedService.Tab("LightfinderTabs", tabOptions, ref _selectedTab);
-        
+
         ImGuiHelpers.ScaledDummy(4f);
-        
+
         switch (_selectedTab)
         {
             case LightfinderTab.NearbySyncshells:
@@ -278,7 +278,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                         var statusIcon = isBroadcasting ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.TimesCircle;
                         DrawStatusCell(statusIcon, statusColor, statusText, "Status", infoColor, scale);
 
-                        // Time remaining Cooldown cell
+                        // Time remaining / Cooldown cell
                         string timeValue;
                         string timeSub;
                         Vector4 timeColor;
@@ -290,9 +290,18 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                         }
                         else if (isBroadcasting && _broadcastService.RemainingTtl is { } remaining && remaining > TimeSpan.Zero)
                         {
-                            timeValue = $"{remaining:hh\\:mm\\:ss}";
-                            timeSub = "Time left";
-                            timeColor = UIColors.Get("LightlessYellow");
+                            if (_configService.Current.LightfinderAutoRefresh)
+                            {
+                                timeValue = "∞";
+                                timeSub = "Time left";
+                                timeColor = UIColors.Get("LightlessYellow");
+                            }
+                            else
+                            {
+                                timeValue = $"{remaining:hh\\:mm\\:ss}";
+                                timeSub = "Time left";
+                                timeColor = UIColors.Get("LightlessYellow");
+                            }
                         }
                         else
                         {
@@ -838,7 +847,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
                         _joinDto = null;
                         _joinInfo = null;
-                        
+
                     }
                 }
 
@@ -853,7 +862,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                     {
                         _joinDto = null;
                         _joinInfo = null;
-                        
+
                     }
                 }
             }
@@ -1239,21 +1248,13 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         bool isBroadcasting = _broadcastService.IsBroadcasting;
 
-        if (isBroadcasting)
-        {
-            _uiSharedService.DrawNoteLine("! ", UIColors.Get("LightlessYellow"),
-                new SeStringUtils.RichTextEntry("Settings can only be changed while Lightfinder is disabled.", UIColors.Get("LightlessYellow")));
-            ImGuiHelpers.ScaledDummy(4f);
-        }
-
-        if (isBroadcasting)
-            ImGui.BeginDisabled();
-
         bool shellFinderEnabled = _configService.Current.SyncshellFinderEnabled;
         if (ImGui.Checkbox("Enable Syncshell Broadcasting", ref shellFinderEnabled))
         {
             _configService.Current.SyncshellFinderEnabled = shellFinderEnabled;
             _configService.Save();
+            if (isBroadcasting)
+                _ = RefreshLightfinderWithDebounce();
         }
         UiSharedService.AttachToolTip("When enabled and Lightfinder is active, your selected Syncshell will be visible to nearby users.");
 
@@ -1280,6 +1281,9 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                     _configService.Current.SelectedFinderSyncshell = gid;
                     _configService.Save();
                     _ = RefreshSyncshellsAsync();
+
+                    if (isBroadcasting)
+                        _ = RefreshLightfinderWithDebounce();
                 }
 
                 if (!available && ImGui.IsItemHovered())
@@ -1295,9 +1299,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             ImGui.EndCombo();
         }
 
-        if (isBroadcasting)
-            ImGui.EndDisabled();
-
         ImGui.SameLine();
         if (_uiSharedService.IconButton(FontAwesomeIcon.Sync))
             _ = RefreshSyncshellsAsync();
@@ -1310,6 +1311,20 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             Mediator.Publish(new OpenLightfinderSettingsMessage());
         ImGui.PopStyleVar();
         UiSharedService.AttachToolTip("Open Lightfinder settings in the Settings window.");
+    }
+
+    private int _refreshVersion;
+    private Task<bool> RefreshLightfinderWithDebounce()
+    {
+        int v = Interlocked.Increment(ref _refreshVersion);
+        return Task.Run(async () => {
+            await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            if (v != Volatile.Read(ref _refreshVersion))
+                return false; // replaced by another version
+            if (!_broadcastService.IsBroadcasting)
+                return false;
+            return await _broadcastService.RefreshBroadcastAsync(enabled: true).ConfigureAwait(false);
+        });
     }
 
     #endregion

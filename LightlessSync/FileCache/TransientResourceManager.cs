@@ -563,9 +563,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         if (msg.Address == nint.Zero)
             return;
 
-        if (!_actorObjectService.IsLocalOwnerEntity(msg.OwnerEntityId))
-            return;
-
         _cachedFrameAddresses.TryRemove(msg.Address, out _);
 
         lock (_ownedHandlerLock)

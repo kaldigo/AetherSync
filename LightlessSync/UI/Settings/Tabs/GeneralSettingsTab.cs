@@ -479,6 +479,7 @@ public sealed class GeneralSettingsTab
         if (lightfinderSection.Visible)
         {
             bool autoEnable = _ctx.ConfigService.Current.LightfinderAutoEnableOnConnect;
+            bool autoRefresh = _ctx.ConfigService.Current.LightfinderAutoRefresh;
             var autoAlign = _ctx.ConfigService.Current.LightfinderAutoAlign;
             var offsetX = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetX;
             var offsetY = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetY;
@@ -496,6 +497,13 @@ public sealed class GeneralSettingsTab
                 _ctx.ConfigService.Save();
             }
             _ctx.UiShared.DrawHelpText("When enabled, Lightfinder will automatically turn on after reconnecting to the Lightless server.");
+
+            if (UiSharedService.ToggleSwitch("Keep Lightfinder enabled until turned off", ref autoRefresh))
+            {
+                _ctx.ConfigService.Current.LightfinderAutoRefresh = autoRefresh;
+                _ctx.ConfigService.Save();
+            }
+            _ctx.UiShared.DrawHelpText("When enabled, the client will automatically refresh Lightfinder, keeping it enabled until turned off.");
 
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 

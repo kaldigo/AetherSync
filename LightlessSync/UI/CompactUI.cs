@@ -39,7 +39,7 @@ namespace LightlessSync.UI;
 public class CompactUi : WindowMediatorSubscriberBase
 {
     #region Constants
-    
+
     private const float CompactUiWidth = 430f;
     private const float InitialFooterHeightEstimate = 82f;
     private const float CompactSidebarRailRounding = 4f;
@@ -58,11 +58,11 @@ public class CompactUi : WindowMediatorSubscriberBase
     private const float CompactSidebarToggleRounding = 6f;
     private const float ConnectButtonHighlightThickness = 14f;
     private const float CompactWarningBannerSpacing = 0f;
-    
+
     #endregion
-    
+
     #region Services
-    
+
     private readonly ApiController _apiController;
     private readonly CharacterAnalyzer _characterAnalyzer;
     private readonly DalamudUtilService _dalamudUtilService;
@@ -80,11 +80,11 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly ITextureProvider _textureProvider;
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
-    
+
     #endregion
-    
+
     #region UI Components
-    
+
     private readonly AnimatedHeader _animatedHeader = new();
     private readonly DotBackdropRenderer _sidebarDotRenderer = new();
     private readonly RenamePairTagUi _renamePairTagUi;
@@ -100,11 +100,11 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly TopTabMenu _tabMenu;
     private readonly OptimizationSummaryCard _optimizationSummaryCard;
     private readonly Banner _freyjaBanner;
-    
+
     #endregion
-    
+
     #region State
-    
+
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
     private List<IDrawFolder> _drawFolders = [];
     private bool _drawFoldersDirty = true;
@@ -121,7 +121,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private bool _showCompactChat;
     private bool _wasOpen;
     private float _windowContentWidth;
-    
+
     #endregion
 
     #region Constructor
@@ -205,17 +205,17 @@ public class CompactUi : WindowMediatorSubscriberBase
             .Apply();
 
         InvalidateDrawFolders();
-        
+
         _animatedHeader.Height = 120f;
 
 #if DEBUG
         string dev = "Dev Build";
         var ver = Assembly.GetExecutingAssembly().GetName().Version!;
-        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build})###LightlessSyncMainUI";
+        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision})###LightlessSyncMainUI";
         Toggle();
 #else
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        WindowName = "Lightless Sync " + ver.Major + "." + ver.Minor + "." + ver.Build + "###LightlessSyncMainUI";
+        WindowName = $"Lightless Sync {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -296,7 +296,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         if (_apiController.ServerState is ServerState.Connected)
         {
             RefreshDrawFoldersIfNeeded();
-            
+
             _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
             _animatedHeader.EnableBottomGradient = true;
             _animatedHeader.GradientHeight = 250f;
@@ -938,13 +938,13 @@ public class CompactUi : WindowMediatorSubscriberBase
                 ImGui.TextColored(uidColor, uidText);
             }
         }
-        
+
         // Get the actual rendered text rect for proper icon alignment
         var uidTextRect = ImGui.GetItemRectMax() - ImGui.GetItemRectMin();
         var uidTextRectMin = ImGui.GetItemRectMin();
         var uidTextHovered = ImGui.IsItemHovered();
         headerItemClicked = ImGui.IsItemClicked();
-        
+
         // Track position for icons next to UID text
         float nextIconX = uidTextRectMin.X + uidTextRect.X + 10f;
         float iconYOffset = (uidTextSize.Y - iconSize.Y) * 0.5f;
@@ -1038,7 +1038,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             if (clicked)
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
         }
-        
+
         // Warning threshold icon (next to lightfinder or UID text)
         if (_apiController.ServerState is ServerState.Connected && analysisSummary.HasData)
         {
@@ -1054,7 +1054,7 @@ public class CompactUi : WindowMediatorSubscriberBase
                 if ((isOverTriHold || isOverVRAMUsage) && _playerPerformanceConfig.Current.WarnOnExceedingThresholds)
                 {
                     ImGui.SetCursorScreenPos(new Vector2(nextIconX, uidTextRectMin.Y + textVerticalOffset));
-                    
+
                     ImGui.InvisibleButton("WarningThresholdIcon", buttonSize);
                     var warningIconPos = ImGui.GetItemRectMin() + new Vector2(0f, iconYOffset);
                     using (_uiSharedService.IconFont.Push())
@@ -1079,7 +1079,7 @@ public class CompactUi : WindowMediatorSubscriberBase
                     {
                         DrawTextTooltip("warning-tris-vram", isHovered, warningMessage);
                     }
-                    
+
                     if (ImGui.IsItemClicked())
                     {
                         _lightlessMediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
@@ -1102,7 +1102,7 @@ public class CompactUi : WindowMediatorSubscriberBase
                 highlightAlphaOverride: 0.05f);
 
             DrawSelfPerfTooltip("self-alias-perf", showCopyHint: true, hoveredThisFrame: uidTextHovered);
-        }   
+        }
 
         if (headerItemClicked)
         {
@@ -1124,7 +1124,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
             // Only show smaller UID line if DisplayName differs from UID (custom vanity name)
             bool hasCustomName = !string.Equals(_apiController.DisplayName, _apiController.UID, StringComparison.OrdinalIgnoreCase);
-            
+
             if (hasCustomName)
             {
                 ImGui.SetCursorPosX(uidStartX);
@@ -1623,7 +1623,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             VisiblePairSortMode.PreferredDirectPairs =>
                 SortVisibleByStatus(entryList, SortByPreferred),
 
-            VisiblePairSortMode.RecentSoundActivity => 
+            VisiblePairSortMode.RecentSoundActivity =>
                 SortByRecentSoundActivity(entryList),
 
             _ =>
