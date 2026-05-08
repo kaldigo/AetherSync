@@ -386,7 +386,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     public Pair? GetPairByHashedCID(string hashedCID)
     {
         var snapshot = Volatile.Read(ref _registryState);
-        return snapshot.AllPairs.FirstOrDefault(p => p.Ident == hashedCID);
+        return snapshot.AllPairs.FirstOrDefault(p => p.MatchesKnownIdent(hashedCID));
     }
 
     public GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
@@ -661,7 +661,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         foreach (var pair in commitResult.PairsToFlush)
         {
-            pair.SetRuntimePaused(pair.IsEffectivelyPaused);
+            _ = pair.SetRuntimePaused(pair.IsEffectivelyPaused);
             FlushPendingInboundUpdates(pair);
         }
 
@@ -767,7 +767,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
 
         if (shouldFlushPending)
         {
@@ -782,7 +782,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (shouldApplyLastReceivedData)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1164,10 +1164,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OtherPermissions.IsDisableVFX());
 
         var effectivePaused = pair.IsEffectivelyPaused;
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
         if (!effectivePaused)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1205,10 +1205,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OwnPermissions.IsDisableVFX());
 
         var effectivePaused = pair.IsEffectivelyPaused;
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
         if (!effectivePaused)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();

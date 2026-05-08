@@ -140,8 +140,7 @@ internal class ContextMenuService : IHostedService
         var snapshot = _pairUiService.GetSnapshot();
         var pair = !string.IsNullOrEmpty(targetHashedCid)
             ? snapshot.PairsByUid.Values.FirstOrDefault(p =>
-                !string.IsNullOrEmpty(p.Ident) &&
-                string.Equals(p.Ident, targetHashedCid, StringComparison.OrdinalIgnoreCase))
+                p.MatchesKnownIdent(targetHashedCid))
             : null;
 
         if (pair is not null)

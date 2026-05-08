@@ -120,18 +120,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         }
     }
 
-    public void CompareNameAndThrow(string name)
-    {
-        if (!string.Equals(Name, name, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Player name not equal to requested name, pointer invalid");
-        }
-        if (Address == IntPtr.Zero)
-        {
-            throw new InvalidOperationException("Player pointer is zero, pointer invalid");
-        }
-    }
-
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {
         _dalamudUtil.EnsureIsOnFramework();

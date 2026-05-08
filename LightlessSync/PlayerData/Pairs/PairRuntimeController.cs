@@ -21,19 +21,22 @@ internal sealed class PairRuntimeController
         public volatile bool Ready;
         public volatile bool Initializing;
         public volatile bool Retiring;
+        public volatile bool PreparingOfflineRetirement;
     }
 
     private readonly ILogger<PairRuntimeController> _logger;
-    private readonly Pair                         _pair;
-    private readonly PairHandlerFactory           _pairHandlerFactory;
-    private readonly PairRuntimeDisposalService _runtimeDisposalService;
-    private readonly Lock                         _lock = new();
+    private readonly Pair                           _pair;
+    private readonly PairHandlerFactory             _pairHandlerFactory;
+    private readonly PairRuntimeDisposalService     _runtimeDisposalService;
+    private readonly Lock                           _lock = new();
     private OnlineUserIdentDto? _onlineState;
+    private string _lastKnownIdent = string.Empty;
     private PairRuntimeSlot? _currentSlot;
     private PairRuntimeSlot? _retiredOfflineSlot;
     private int _applyLatestStateWhenRuntimeReadyScheduled;
 
     private static readonly TimeSpan RuntimeReadyReplayPollInterval = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan OfflineRetirementPauseWaitTimeout = TimeSpan.FromSeconds(30);
     private const int RuntimeReadyReplayTimeoutMs = 10000;
 
     public PairRuntimeController(
@@ -59,6 +62,7 @@ internal sealed class PairRuntimeController
 
     public bool IsOnline => !string.IsNullOrWhiteSpace(GetOnlineState()?.Ident);
     public string Ident => GetOnlineState()?.Ident ?? string.Empty;
+    public string LastKnownIdent => GetLastKnownIdent();
 
     public string SetOnlineState(OnlineUserIdentDto dto)
     {
@@ -67,6 +71,7 @@ internal sealed class PairRuntimeController
         lock (_lock)
         {
             var previousIdent = _onlineState?.Ident ?? string.Empty;
+            _lastKnownIdent = dto.Ident;
             Volatile.Write(ref _onlineState, dto);
             return previousIdent;
         }
@@ -298,7 +303,87 @@ internal sealed class PairRuntimeController
             return;
         }
 
-        detachedSlot.Handler.PrepareForDetachedDisposal();
+        PrepareAndScheduleOfflineRetirement(detachedSlot);
+    }
+
+    private void PrepareAndScheduleOfflineRetirement(PairRuntimeSlot detachedSlot)
+    {
+        if (detachedSlot.Handler.TryGetPendingPauseTransition(out var pauseTransition))
+        {
+            _logger.LogTrace("Waiting for pause transition before retiring offline runtime for {uid}", _pair.UserData.UID);
+            _ = PrepareAndScheduleOfflineRetirementAfterPauseAsync(detachedSlot, pauseTransition);
+            return;
+        }
+
+        if (TryPrepareDetachedSlotForOfflineRetirement(detachedSlot))
+        {
+            ScheduleOfflineRetirement(detachedSlot);
+        }
+    }
+
+    private async Task PrepareAndScheduleOfflineRetirementAfterPauseAsync(PairRuntimeSlot detachedSlot, Task pauseTransition)
+    {
+        try
+        {
+            await pauseTransition.WaitAsync(OfflineRetirementPauseWaitTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogDebug("Timed out waiting for pause transition before retiring offline runtime for {uid}", _pair.UserData.UID);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Pause transition failed before offline retirement for {uid}", _pair.UserData.UID);
+        }
+
+        if (TryPrepareDetachedSlotForOfflineRetirement(detachedSlot))
+        {
+            ScheduleOfflineRetirement(detachedSlot);
+        }
+    }
+
+    private bool TryPrepareDetachedSlotForOfflineRetirement(PairRuntimeSlot detachedSlot)
+    {
+        lock (_lock)
+        {
+            if (!ReferenceEquals(_retiredOfflineSlot, detachedSlot) || !detachedSlot.Retiring)
+            {
+                return false;
+            }
+
+            detachedSlot.PreparingOfflineRetirement = true;
+        }
+
+        try
+        {
+            lock (detachedSlot.LifecycleLock)
+            {
+                lock (_lock)
+                {
+                    if (!ReferenceEquals(_retiredOfflineSlot, detachedSlot) || !detachedSlot.Retiring)
+                    {
+                        return false;
+                    }
+                }
+
+                detachedSlot.Handler.PrepareForDetachedDisposal();
+                return true;
+            }
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                if (ReferenceEquals(_retiredOfflineSlot, detachedSlot))
+                {
+                    detachedSlot.PreparingOfflineRetirement = false;
+                }
+            }
+        }
+    }
+
+    private void ScheduleOfflineRetirement(PairRuntimeSlot detachedSlot)
+    {
         _runtimeDisposalService.ScheduleOfflineRetirement(
             _pair.UserData.UID,
             detachedSlot.Handler.Ident,
@@ -307,6 +392,14 @@ internal sealed class PairRuntimeController
 
     private OnlineUserIdentDto? GetOnlineState()
         => Volatile.Read(ref _onlineState);
+
+    private string GetLastKnownIdent()
+    {
+        lock (_lock)
+        {
+            return _lastKnownIdent;
+        }
+    }
 
     private bool InitializeCachedPlayer(PairRuntimeSlot? slot)
     {
@@ -325,6 +418,7 @@ internal sealed class PairRuntimeController
                 }
             }
 
+            _ = slot.Handler.SetPaused(_pair.IsEffectivelyPaused);
             slot.Handler.Initialize();
             return true;
         }
@@ -361,6 +455,7 @@ internal sealed class PairRuntimeController
         {
             slot.Initializing = false;
             slot.Retiring = true;
+            slot.PreparingOfflineRetirement = false;
         }
 
         if (clearOnlineState)
@@ -376,8 +471,15 @@ internal sealed class PairRuntimeController
         if (_retiredOfflineSlot is { } retiredSlot
             && string.Equals(retiredSlot.Handler.Ident, ident, StringComparison.Ordinal))
         {
+            if (retiredSlot.PreparingOfflineRetirement)
+            {
+                slot = null!;
+                return false;
+            }
+
             _retiredOfflineSlot = null;
             retiredSlot.Retiring = false;
+            retiredSlot.PreparingOfflineRetirement = false;
             retiredSlot.Handler.CancelDetachedDisposal();
             slot = retiredSlot;
             return true;

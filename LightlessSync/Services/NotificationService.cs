@@ -727,7 +727,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 {
                     try
                     {
-                        Mediator.Publish(new CyclePauseMessage(userData));
+                        Mediator.Publish(new UnpauseMessage(userData));
                         DismissNotification(notification);
                         
                         var displayName = GetUserDisplayName(userData, playerName);
