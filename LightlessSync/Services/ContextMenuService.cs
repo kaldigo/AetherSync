@@ -4,6 +4,7 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
@@ -145,6 +146,8 @@ internal class ContextMenuService : IHostedService
 
         if (pair is not null)
         {
+            AddTogglePauseMenuItem(args, pair);
+
             if (!pair.IsDirectlyPaired)
             {
                 _logger.LogTrace("Target player {TargetName}@{World} is not directly paired, add direct pair menu item", target.TargetName, target.TargetHomeWorld.RowId);
@@ -185,6 +188,21 @@ internal class ContextMenuService : IHostedService
 
         AddDirectPairMenuItem(args);
     }
+
+    private void AddTogglePauseMenuItem(IMenuOpenedArgs args, Pair pair)
+    {
+        UiSharedService.AddContextMenuItem(
+            args,
+            name: pair.IsPaused ? "Toggle Unpause State" : "Toggle Pause State",
+            prefixChar: 'L',
+            colorMenuItem: _lightlessPrefixColor,
+            onClick: () => TogglePauseState(pair));
+    }
+
+    private Task TogglePauseState(Pair pair)
+        => pair.IsPaused
+            ? _apiController.UnpauseAsync(pair.UserData)
+            : _apiController.PauseAsync(pair.UserData);
 
     private void AddDirectPairMenuItem(IMenuOpenedArgs args)
     {
