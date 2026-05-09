@@ -193,11 +193,11 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     {
         if (IsDisposing || handle == null || handle->RefCount != 0)
         {
-            return _hooks.ResourceHandleIncRefHook!.Original(handle);
+            return _hooks.ResourceHandleIncRefHook!.OriginalDisposeSafe(handle);
         }
 
         using var scope = _incRefGuard.EnterScope();
-        return _hooks.ResourceHandleIncRefHook!.Original(handle);
+        return _hooks.ResourceHandleIncRefHook!.OriginalDisposeSafe(handle);
     }
 
     private byte ResourceHandleDecRefDetour(ResourceHandle* handle)
@@ -207,7 +207,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             _resourceTracker.RemoveTrackedHandle((nint)handle);
         }
 
-        return _hooks.ResourceHandleDecRefHook!.Original(handle);
+        return _hooks.ResourceHandleDecRefHook!.OriginalDisposeSafe(handle);
     }
 
     private ulong SchedulerTimelineLoadResourcesDetour(SchedulerTimeline* timeline)
@@ -607,7 +607,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         byte* file,
         uint line)
         => isSync
-            ? _hooks.GetResourceSyncHook!.Original(
+            ? _hooks.GetResourceSyncHook!.OriginalDisposeSafe(
                 resourceManager,
                 categoryId,
                 resourceType,
@@ -616,7 +616,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 getResourceParameters,
                 file,
                 line)
-            : _hooks.GetResourceAsyncHook!.Original(
+            : _hooks.GetResourceAsyncHook!.OriginalDisposeSafe(
                 resourceManager,
                 categoryId,
                 resourceType,

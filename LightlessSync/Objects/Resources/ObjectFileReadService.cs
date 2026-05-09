@@ -424,6 +424,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         private delegate nint CreateFileWDelegate(char* fileName, uint access, uint shareMode, nint security, uint creation, uint flags, nint template);
 
         private readonly Hook<CreateFileWDelegate> _createFileHook;
+        private readonly CreateFileWDelegate _createFileOriginal;
         private readonly ThreadLocal<nint> _fileNameStorage = new(SetupStorage, true);
         private readonly ObjectDisposalState _disposeState = new();
 
@@ -435,6 +436,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
                 "CreateFileW",
                 0,
                 CreateFileWDetour);
+            _createFileOriginal = _createFileHook.Original;
             _createFileHook.Enable();
         }
 
@@ -498,11 +500,11 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             if (CheckPointer(fileName, out var actualName))
             {
                 return TryWriteFileName(actualName, out char* translatedPointer)
-                    ? _createFileHook.OriginalDisposeSafe(translatedPointer, access, shareMode, security, creation, flags, template)
+                    ? _createFileOriginal(translatedPointer, access, shareMode, security, creation, flags, template)
                     : InvalidHandleValue;
             }
 
-            return _createFileHook.OriginalDisposeSafe(fileName, access, shareMode, security, creation, flags, template);
+            return _createFileOriginal(fileName, access, shareMode, security, creation, flags, template);
         }
 
         private bool TryWriteFileName(ReadOnlySpan<byte> actualName, out char* fileName)
