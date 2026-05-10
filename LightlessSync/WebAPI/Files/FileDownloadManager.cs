@@ -1738,9 +1738,19 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             continue;
                         }
 
-                        RegisterExpectedManagedCacheCreate(filePath);
-                        await _fileCompactor.WriteAllBytesAsync(filePath, decompressed, ct).ConfigureAwait(false);
-                        PersistFileToStorage(session, fileHash, filePath, repl.GamePath, skipDownscale, skipDecimation, ct);
+                        bool persisted;
+                        {
+                            await using var mutationLease = await _assetReadinessService
+                                .AcquireMutationLeaseAsync(fileHash, repl.Extension, ct)
+                                .ConfigureAwait(false);
+
+                            RegisterExpectedManagedCacheCreate(filePath);
+                            await _fileCompactor.WriteAllBytesAsync(filePath, decompressed, ct, enqueueCompaction: false).ConfigureAwait(false);
+                            persisted = PersistFileToStorage(session, fileHash, filePath, repl.GamePath, skipDownscale, skipDecimation, ct);
+                        }
+
+                        if (persisted)
+                            _fileCompactor.NotifyFileWritten(filePath);
                     }
                     catch (EndOfStreamException)
                     {
@@ -2666,17 +2676,26 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     try
                     {
-                        RegisterExpectedManagedCacheCreate(finalFilename);
-                        var decompressedLength = await DecompressWrappedLz4ToFileAsync(tempFilename, finalFilename, token).ConfigureAwait(false);
-
-                        if (directDownload.TotalRaw > 0 && decompressedLength != directDownload.TotalRaw)
+                        bool persisted;
                         {
-                            throw new InvalidDataException(
-                                $"{directDownload.Hash}: Decompressed size mismatch (expected {directDownload.TotalRaw}, got {decompressedLength})");
+                            await using var mutationLease = await _assetReadinessService
+                                .AcquireMutationLeaseAsync(directDownload.Hash, repl.Extension, token)
+                                .ConfigureAwait(false);
+
+                            RegisterExpectedManagedCacheCreate(finalFilename);
+                            var decompressedLength = await DecompressWrappedLz4ToFileAsync(tempFilename, finalFilename, token).ConfigureAwait(false);
+
+                            if (directDownload.TotalRaw > 0 && decompressedLength != directDownload.TotalRaw)
+                            {
+                                throw new InvalidDataException(
+                                    $"{directDownload.Hash}: Decompressed size mismatch (expected {directDownload.TotalRaw}, got {decompressedLength})");
+                            }
+
+                            persisted = PersistFileToStorage(session, directDownload.Hash, finalFilename, repl.GamePath, skipDownscale, skipDecimation, token);
                         }
 
-                        _fileCompactor.NotifyFileWritten(finalFilename);
-                        PersistFileToStorage(session, directDownload.Hash, finalFilename, repl.GamePath, skipDownscale, skipDecimation, token);
+                        if (persisted)
+                            _fileCompactor.NotifyFileWritten(finalFilename);
 
                         MarkTransferredFiles(session, directDownload.DirectDownloadUrl!, 1);
                         SetStatus(session, directDownload.DirectDownloadUrl!, DownloadStatus.Completed);
