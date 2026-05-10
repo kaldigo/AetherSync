@@ -2450,16 +2450,34 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 return;
             }
 
-            _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
-
             var pair = GetPairByUID(uid);
             if (pair is null || !ShouldActivatePairRuntime(pair))
             {
+                _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
                 continue;
             }
 
-            TryActivatePairRuntime(pair);
+            StartPairRuntimeActivation(pair, uid);
         }
+    }
+
+    private void StartPairRuntimeActivation(Pair pair, string uid)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                TryActivatePairRuntime(pair);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Failed activating pair runtime for {uid}", uid);
+            }
+            finally
+            {
+                _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
+            }
+        });
     }
 
     private void ClearQueuedRuntimeActivations()

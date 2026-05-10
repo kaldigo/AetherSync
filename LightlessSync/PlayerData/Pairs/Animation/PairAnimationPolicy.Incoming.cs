@@ -17,6 +17,7 @@ internal sealed partial class PairAnimationPolicy
     private static readonly string _papRebuildRootDirectory = Path.Combine(Path.GetTempPath(), "lightlesssync", "pap-rebuild");
     private static readonly ConcurrentDictionary<string, AnimationInflightOperation<PapHavokRebuildResult>> _papRebuildSharedInflight = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, PapSharedRebuildCacheEntry> _papRebuildSharedCache = new(StringComparer.Ordinal);
+    private static readonly SemaphoreSlim _papRepairSemaphore = new(1, 1);
     private readonly Func<string>? _getLogIdentifier;
     private readonly string _papRebuildPathScope = Guid.NewGuid().ToString("N");
     private readonly ConcurrentDictionary<string, byte> _blockedPapHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -1441,8 +1442,16 @@ internal sealed partial class PairAnimationPolicy
                 PapRebuildWorkResult rebuildWork;
                 try
                 {
-                    rebuildWork = await GetOrStartPapRebuildAsync(group, cacheKey, token)
-                        .ConfigureAwait(false);
+                    await _papRepairSemaphore.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        rebuildWork = await GetOrStartPapRebuildAsync(group, cacheKey, token)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _papRepairSemaphore.Release();
+                    }
                 }
                 catch (OperationCanceledException)
                 {

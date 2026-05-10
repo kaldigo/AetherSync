@@ -1259,6 +1259,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObj))
             return;
 
+        CheckCharacterForDrawing(gameObj, characterName);
+    }
+
+    private unsafe void CheckCharacterForDrawing(GameObject* gameObj, string characterName)
+    {
         var drawCondition = NativeGameObjectUtils.GetDrawCondition(gameObj, IsWine);
         var blockReason = GetGlobalDrawBlockReason(drawCondition);
         if (blockReason != null)
@@ -1358,42 +1363,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         if (IsAnythingDrawing)
                             return;
 
-                        var playerDescriptors = _actorObjectService.PlayerDescriptors;
-                        for (var i = 0; i < playerDescriptors.Count; i++)
+                        if (_actorObjectService.DrawHooksActive)
                         {
-                            var actor = playerDescriptors[i];
-
-                            var playerAddress = actor.Address;
-                            if (playerAddress == nint.Zero)
-                                continue;
-
-                            if (actor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
-                                continue;
-
-                            if (!NativeGameObjectUtils.TryGetGameObjectByIndex(actor.ObjectIndex, playerAddress, out var gameObject)
-                                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-                            {
-                                continue;
-                            }
-
-                            if (_blockedCharacterHandler.IsCharacterBlocked(playerAddress, actor.ObjectIndex, out bool firstTime) && firstTime)
-                            {
-                                _logger.LogTrace("Skipping character {addr}, blocked/muted", playerAddress.ToString("X"));
-                                continue;
-                            }
-
-                            var charaName = actor.Name;
-                            if (string.IsNullOrEmpty(charaName))
-                            {
-                                charaName = gameObject->NameString ?? string.Empty;
-                            }
-
-                            if (!string.IsNullOrEmpty(charaName))
-                            {
-                                CheckCharacterForDrawing(playerAddress, charaName);
-                                if (IsAnythingDrawing)
-                                    break;
-                            }
+                            CheckRenderedPlayersForDrawing();
+                        }
+                        else
+                        {
+                            CheckTrackedPlayersForDrawing();
                         }
                     }
                 });
@@ -1544,6 +1520,74 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             Mediator.Publish(new PriorityFrameworkUpdateMessage());
         });
+    }
+
+    private void CheckRenderedPlayersForDrawing()
+    {
+        var playerAddresses = _actorObjectService.RenderedPlayerAddresses;
+        if (playerAddresses.Count == 0)
+        {
+            CheckTrackedPlayersForDrawing();
+            return;
+        }
+
+        for (var i = 0; i < playerAddresses.Count; i++)
+        {
+            var playerAddress = playerAddresses[i];
+            if (playerAddress == nint.Zero)
+                continue;
+
+            if (!_actorObjectService.TryGetTrackedDescriptor(playerAddress, out var actor))
+                continue;
+
+            CheckTrackedPlayerForDrawing(actor);
+            if (IsAnythingDrawing)
+                break;
+        }
+    }
+
+    private void CheckTrackedPlayersForDrawing()
+    {
+        var playerDescriptors = _actorObjectService.PlayerDescriptors;
+        for (var i = 0; i < playerDescriptors.Count; i++)
+        {
+            CheckTrackedPlayerForDrawing(playerDescriptors[i]);
+            if (IsAnythingDrawing)
+                break;
+        }
+    }
+
+    private unsafe void CheckTrackedPlayerForDrawing(ActorObjectService.ActorDescriptor actor)
+    {
+        var playerAddress = actor.Address;
+        if (playerAddress == nint.Zero)
+            return;
+
+        if (actor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
+            return;
+
+        if (!NativeGameObjectUtils.TryGetGameObjectByIndex(actor.ObjectIndex, playerAddress, out var gameObject)
+            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
+        {
+            return;
+        }
+
+        if (_blockedCharacterHandler.IsCharacterBlocked(playerAddress, actor.ObjectIndex, out bool firstTime) && firstTime)
+        {
+            _logger.LogTrace("Skipping character {addr}, blocked/muted", playerAddress.ToString("X"));
+            return;
+        }
+
+        var charaName = actor.Name;
+        if (string.IsNullOrEmpty(charaName))
+        {
+            charaName = gameObject->NameString ?? string.Empty;
+        }
+
+        if (!string.IsNullOrEmpty(charaName))
+        {
+            CheckCharacterForDrawing(gameObject, charaName);
+        }
     }
 
     /// <summary>

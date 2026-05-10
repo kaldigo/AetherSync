@@ -3224,6 +3224,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         IAsyncDisposable? concurrencyLease = null;
         var applyTaskDispatched = false;
+        Task? dispatchedApplicationTask = null;
         try
         {
             if (requiresHeavyLimiter)
@@ -3287,6 +3288,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     downloadStageResult.DownloadedTextureHashes,
                     downloadStageResult.DownloadedModelHashes);
                 _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
+                dispatchedApplicationTask = _applicationTask;
                 applyTaskDispatched = true;
                 QueuePapMetadataPrewarm(moddedPaths, token);
                 _applyQueue.SignalIdleStateChanged();
@@ -3303,6 +3305,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             finally
             {
                 _applicationDispatchGate.Release();
+            }
+
+            if (dispatchedApplicationTask is not null)
+            {
+                await dispatchedApplicationTask.ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (downloadToken.IsCancellationRequested)
