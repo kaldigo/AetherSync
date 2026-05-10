@@ -1072,11 +1072,23 @@ internal sealed partial class PairAnimationPolicy
         var config = configService.Current;
         var mode = config.AnimationValidationModeV2;
 
+        if (mode == AnimationValidationMode.Off)
+        {
+            _lastSnapshotBuilder = snapshotBuilder;
+            return 0;
+        }
+
         var objectContexts = BuildPapRebuildObjectContexts(desiredData, modApplyState, animationMappings);
         var papGroups = CollectPapGroups(modApplyState, animationMappings, objectContexts);
 
+        if (papGroups.Count == 0)
+        {
+            _lastSnapshotBuilder = snapshotBuilder;
+            return 0;
+        }
+
         // Parse incoming SKLB files early so the snapshot always has bone counts,
-        // even on early-return paths (no PAPs, Unsafe mode, rebuild path).
+        // even on early-return paths in validate or repair mode.
         // The result is reused later in the standard validation path.
         var earlyParsedBoneIndices = await TryBuildBoneIndicesFromIncomingSklbAsync(
             objectContexts, papAnimationService, logger).ConfigureAwait(false);
@@ -1111,18 +1123,6 @@ internal sealed partial class PairAnimationPolicy
                         snapshotBuilder.AddPairDataSkeleton(bucket, -1);
                 }
             }
-        }
-
-        if (papGroups.Count == 0)
-        {
-            _lastSnapshotBuilder = snapshotBuilder;
-            return 0;
-        }
-
-        if (mode == AnimationValidationMode.Off)
-        {
-            _lastSnapshotBuilder = snapshotBuilder;
-            return 0;
         }
 
         if (mode == AnimationValidationMode.Repair)

@@ -3280,12 +3280,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 var token = _applicationCancellationTokenSource.Token;
                 var applyStageContext = applyContext with { Token = token };
 
-                _applicationTask = ApplyCharacterDataAsync(new ApplyExecutionContext(
+                var executionContext = new ApplyExecutionContext(
                     applyStageContext,
                     handlerForApply,
                     moddedPaths,
                     downloadStageResult.DownloadedTextureHashes,
-                    downloadStageResult.DownloadedModelHashes));
+                    downloadStageResult.DownloadedModelHashes);
+                _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
                 applyTaskDispatched = true;
                 QueuePapMetadataPrewarm(moddedPaths, token);
                 _applyQueue.SignalIdleStateChanged();
