@@ -1,6 +1,5 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Models;
@@ -32,7 +31,6 @@ internal sealed partial class EditorWindow
             .ToList();
 
         DrawObjectCollectionInspectorHero(selectedCollection, selectedSnapshots, assignedSnapshots.Count);
-        DrawObjectCollectionIdentitySection(selectedCollection, assignedSnapshots.Count);
 
         var modsSectionHeight = ResolveRemainingRegionHeight(Scaled(160f), Scaled(4f));
         DrawObjectCollectionModsSection(selectedCollection, modsSectionHeight);
@@ -57,12 +55,11 @@ internal sealed partial class EditorWindow
             ResolveObjectListCardPadding(),
             () =>
             {
-                DrawCardHeader(
-                    "objectCollectionsInspectorHeroHeader",
-                    FontAwesomeIcon.Cubes,
-                    collection.Record.Name,
-                    BuildObjectCollectionInspectorStatus(collection, assignedObjectCount),
+                DrawObjectCollectionInspectorSummary(
+                    collection,
+                    assignedObjectCount,
                     accent,
+                    actionWidth,
                     () =>
                     {
                         if (DrawAccentIconButton("objectCollectionRecompile", FontAwesomeIcon.Redo, "Reresolve this collection", EditorColors.LightlessBlue, actionButtonEdge))
@@ -87,76 +84,180 @@ internal sealed partial class EditorWindow
                                 ApplyObjectCollectionToSelectedObjects(string.Empty, selectedSnapshots);
                             }
                         }
-                    },
-                    actionWidth,
-                    alignTitleToFramePadding: true,
-                    drawAfterTitle: () =>
-                    {
-                        ObjectCollectionHeaderStatus? headerStatus = BuildObjectCollectionHeaderStatus(collection, assignedObjectCount);
-                        if (headerStatus is null)
-                        {
-                            return;
-                        }
-
-                        ImGui.SameLine(0f, Scaled(8f));
-                        bool noteHovered = DrawObjectCollectionHeaderNote(
-                            "objectCollectionsInspectorHeroNote",
-                            headerStatus.IssueText,
-                            accent);
-                        if (noteHovered)
-                        {
-                            DrawObjectCollectionStatusTooltip(headerStatus, accent);
-                        }
                     });
             });
     }
 
-    private void DrawObjectCollectionIdentitySection(
+    private void DrawObjectCollectionInspectorSummary(
         ObjectCollectionSnapshot collection,
-        int assignedObjectCount)
+        int assignedObjectCount,
+        Vector4 accent,
+        float actionWidth,
+        Action drawActions)
     {
-        DrawPanelCard(
-            "objectCollectionsIdentitySection",
-            EditorColors.ButtonDefault with { W = 0.20f },
-            EditorColors.LightlessPurple with { W = 0.14f },
-            Scaled(6f),
-            ScaledVector(8f, 6f),
-            () =>
-            {
-                DrawCardHeader(
-                    "objectCollectionsIdentityHeader",
-                    FontAwesomeIcon.Cubes,
-                    "Collection Details",
-                    "Edit the collection name and review resolved runtime state.",
-                    EditorColors.LightlessPurple,
-                    wrapSubtitle: true);
+        using var table = ImRaii.Table(
+            "##objectCollectionsInspectorSummary",
+            3,
+            ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX | ImGuiTableFlags.NoSavedSettings);
+        if (!table)
+        {
+            return;
+        }
 
-                ImGuiHelpers.ScaledDummy(4f);
+        ImGui.TableSetupColumn("Collection", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("Gap", ImGuiTableColumnFlags.WidthFixed, Scaled(10f));
+        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, actionWidth);
 
-                using var settingsTable = CompactSettingsTable("objectCollectionIdentity");
-                if (!settingsTable)
-                {
-                    return;
-                }
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        DrawObjectCollectionInspectorSummaryContent(collection, assignedObjectCount, accent);
 
-                DrawCompactSettingsLabelCell("Name");
-                bool nameSubmitted = ImGui.InputTextWithHint(
-                    "##objectCollectionNameDraft",
-                    "collection name",
-                    ref _objectCollectionNameDraft,
-                    ObjectCollectionNameMaxLength,
-                    ImGuiInputTextFlags.EnterReturnsTrue);
-                if (nameSubmitted || ImGui.IsItemDeactivatedAfterEdit())
-                {
-                    CommitObjectCollectionName(collection);
-                }
-
-                DrawStateRow("State", ResolveObjectCollectionStateLabel(collection.ResolveState));
-                DrawStateRow("Assigned Objects", assignedObjectCount.ToString());
-                DrawStateRow("Assigned Mods", collection.Record.Entries.Count.ToString());
-                DrawStateRow("Redirects", collection.RedirectCount.ToString());
-                DrawStateRow("Collection Id", collection.Record.CollectionId);
-            });
+        ImGui.TableNextColumn();
+        ImGui.TableNextColumn();
+        drawActions();
     }
 
+    private void DrawObjectCollectionInspectorSummaryContent(
+        ObjectCollectionSnapshot collection,
+        int assignedObjectCount,
+        Vector4 accent)
+    {
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.PushColor(ImGuiCol.Text, accent))
+        {
+            ImGui.TextUnformatted(FontAwesomeIcon.Cubes.ToIconString());
+        }
+
+        ImGui.SameLine(0f, Scaled(8f));
+        using (ImRaii.Group())
+        {
+            DrawObjectCollectionInspectorName(collection, accent);
+            DrawObjectCollectionInspectorStatusLine(collection, assignedObjectCount, accent);
+            DrawObjectCollectionInspectorIdLine(collection.Record.CollectionId);
+        }
+    }
+
+    private void DrawObjectCollectionInspectorName(ObjectCollectionSnapshot collection, Vector4 accent)
+    {
+        if (string.Equals(_editingObjectCollectionNameId, collection.Record.CollectionId, StringComparison.OrdinalIgnoreCase))
+        {
+            DrawObjectCollectionInspectorNameField(collection);
+            return;
+        }
+
+        DrawObjectCollectionInspectorNameLabel(collection, accent);
+    }
+
+    private void DrawObjectCollectionInspectorNameField(ObjectCollectionSnapshot collection)
+    {
+        ImGui.SetNextItemWidth(-1f);
+        if (_focusObjectCollectionNameEdit)
+        {
+            ImGui.SetKeyboardFocusHere();
+            _focusObjectCollectionNameEdit = false;
+        }
+
+        bool nameSubmitted = ImGui.InputTextWithHint(
+            "##objectCollectionNameDraft",
+            "collection name",
+            ref _objectCollectionNameDraft,
+            ObjectCollectionNameMaxLength,
+            ImGuiInputTextFlags.EnterReturnsTrue);
+        if (nameSubmitted || ImGui.IsItemDeactivated())
+        {
+            CommitObjectCollectionName(collection);
+            _editingObjectCollectionNameId = string.Empty;
+        }
+    }
+
+    private void DrawObjectCollectionInspectorNameLabel(ObjectCollectionSnapshot collection, Vector4 accent)
+    {
+        string name = string.IsNullOrWhiteSpace(collection.Record.Name)
+            ? "Unnamed collection"
+            : collection.Record.Name;
+        string editIcon = FontAwesomeIcon.Edit.ToIconString();
+        Vector2 editIconSize;
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        {
+            editIconSize = ImGui.CalcTextSize(editIcon);
+        }
+
+        var gap = Scaled(6f);
+        var availableWidth = Positive(ImGui.GetContentRegionAvail().X);
+        var nameWidth = MathF.Max(ResolveMinimumCardTextWidth(), availableWidth - editIconSize.X - gap);
+        string clippedName = ClipTextToWidth(name, nameWidth);
+
+        using (ImRaii.Group())
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(clippedName);
+            ImGui.SameLine(0f, gap);
+            using (ImRaii.PushFont(UiBuilder.IconFont))
+            using (ImRaii.PushColor(ImGuiCol.Text, accent with { W = 0.78f }))
+            {
+                ImGui.TextUnformatted(editIcon);
+            }
+        }
+
+        if (!ImGui.IsItemHovered())
+        {
+            return;
+        }
+
+        ImGui.SetTooltip("Right click to edit collection name");
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            BeginObjectCollectionNameEdit(collection);
+        }
+    }
+
+    private void BeginObjectCollectionNameEdit(ObjectCollectionSnapshot collection)
+    {
+        _editingObjectCollectionNameId = collection.Record.CollectionId;
+        _focusObjectCollectionNameEdit = true;
+        LoadObjectCollectionNameDraft(collection);
+    }
+
+    private static void DrawObjectCollectionInspectorStatusLine(
+        ObjectCollectionSnapshot collection,
+        int assignedObjectCount,
+        Vector4 accent)
+    {
+        ObjectCollectionHeaderStatus? headerStatus = BuildObjectCollectionHeaderStatus(collection, assignedObjectCount);
+        string badgeText = headerStatus?.IssueText ?? BuildObjectCollectionHeaderBadgeText(collection, assignedObjectCount);
+        bool noteHovered = DrawObjectCollectionHeaderNote(
+            "objectCollectionsInspectorHeroNote",
+            badgeText,
+            accent);
+        if (noteHovered && headerStatus is not null)
+        {
+            DrawObjectCollectionStatusTooltip(headerStatus, accent);
+        }
+
+        ImGui.SameLine(0f, Scaled(7f));
+        ImGui.AlignTextToFramePadding();
+
+        string statusText = BuildObjectCollectionInspectorStatus(collection, assignedObjectCount);
+        var availableWidth = Positive(ImGui.GetContentRegionAvail().X);
+        string clippedStatusText = ClipTextToWidth(statusText, availableWidth);
+        ImGui.TextDisabled(clippedStatusText);
+        if (!string.Equals(clippedStatusText, statusText, StringComparison.Ordinal) && ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip(statusText);
+        }
+    }
+
+    private static void DrawObjectCollectionInspectorIdLine(string collectionId)
+    {
+        ImGui.TextDisabled("id");
+        ImGui.SameLine(0f, Scaled(5f));
+
+        var availableWidth = Positive(ImGui.GetContentRegionAvail().X);
+        string clippedId = ClipTextToWidth(collectionId, availableWidth);
+        ImGui.TextDisabled(clippedId);
+        if (!string.Equals(clippedId, collectionId, StringComparison.Ordinal) && ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip(collectionId);
+        }
+    }
 }

@@ -111,6 +111,62 @@ internal sealed partial class EditorWindow
         _ = _objectCollectionManager.TryUpdateCollection(collection.Record with { Entries = entries }, out _);
     }
 
+    private void UpdateObjectCollectionModGroupSelection(
+        ObjectCollectionSnapshot collection,
+        int index,
+        string groupName,
+        IReadOnlyList<string> selectedOptionNames)
+    {
+        if (index < 0 || index >= collection.Record.Entries.Count)
+        {
+            return;
+        }
+
+        string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
+        if (normalizedGroupName.Length == 0)
+        {
+            return;
+        }
+
+        ObjectCollectionModSettings entry = collection.Record.Entries[index];
+        Dictionary<string, List<string>> settings = CollectionModSettingsUtility.CloneSettings(entry.Settings);
+        CollectionModSettingsUtility.RemoveGroup(settings, normalizedGroupName);
+        if (!CollectionModSettingsUtility.TryNormalizeOptionNames(selectedOptionNames, out List<string> normalizedOptionNames))
+        {
+            return;
+        }
+
+        settings[normalizedGroupName] = normalizedOptionNames;
+
+        UpdateObjectCollectionEntry(collection, index, entry with { Settings = settings });
+    }
+
+    private void ClearObjectCollectionModGroupSelection(
+        ObjectCollectionSnapshot collection,
+        int index,
+        string groupName)
+    {
+        if (index < 0 || index >= collection.Record.Entries.Count)
+        {
+            return;
+        }
+
+        string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
+        if (normalizedGroupName.Length == 0)
+        {
+            return;
+        }
+
+        ObjectCollectionModSettings entry = collection.Record.Entries[index];
+        Dictionary<string, List<string>> settings = CollectionModSettingsUtility.CloneSettings(entry.Settings);
+        if (!CollectionModSettingsUtility.RemoveGroup(settings, normalizedGroupName))
+        {
+            return;
+        }
+
+        UpdateObjectCollectionEntry(collection, index, entry with { Settings = settings });
+    }
+
     private void ApplyObjectCollectionToSelectedObjects(string collectionId, IReadOnlyList<ObjectSnapshot> selectedSnapshots)
     {
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId);
@@ -202,6 +258,12 @@ internal sealed partial class EditorWindow
         _objectCollectionNameDraftCollectionId = collection?.Record.CollectionId ?? string.Empty;
         _objectCollectionNameDraft = collection?.Record.Name ?? string.Empty;
         _objectCollectionNameCommitted = collection?.Record.Name ?? string.Empty;
+        if (_editingObjectCollectionNameId.Length > 0
+         && !string.Equals(_editingObjectCollectionNameId, _objectCollectionNameDraftCollectionId, StringComparison.OrdinalIgnoreCase))
+        {
+            _editingObjectCollectionNameId = string.Empty;
+            _focusObjectCollectionNameEdit = false;
+        }
     }
 
     private bool TryResolveSelectedObjectCollection(

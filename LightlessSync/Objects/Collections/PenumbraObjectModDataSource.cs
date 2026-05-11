@@ -53,6 +53,11 @@ internal interface IObjectModDataSource : IDisposable
     /// <summary> gets the current installed Penumbra mod inventory snapshot </summary>
     IReadOnlyList<ObjectAvailableMod> GetInstalledMods();
 
+    /// <summary> gets editable Penumbra option groups for one assigned mod </summary>
+    /// <param name="entry">the assigned mod settings entry</param>
+    /// <returns>a settings view containing only group types object collections can apply</returns>
+    ObjectCollectionModSettingsView GetModSettings(ObjectCollectionModSettings entry);
+
     /// <summary> resolves effective object redirects for requested paths from assigned Penumbra mods without mutating Penumbra collections </summary>
     /// <param name="collection">the authored object collection to resolve</param>
     /// <param name="requestedPaths">the normalized requested game paths to resolve</param>
@@ -334,6 +339,57 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         lock (_stateLock)
         {
             return _installedMods;
+        }
+    }
+
+    public ObjectCollectionModSettingsView GetModSettings(ObjectCollectionModSettings entry)
+    {
+        switch (_penumbra.State)
+        {
+            case IpcConnectionState.Available:
+                break;
+            case IpcConnectionState.NotReady:
+                return CreateModSettingsView(ObjectCollectionResolveState.WaitingForPenumbra, "Penumbra is not ready yet");
+            case IpcConnectionState.MissingPlugin:
+            case IpcConnectionState.PluginDisabled:
+            case IpcConnectionState.VersionMismatch:
+                return CreateModSettingsView(ObjectCollectionResolveState.Inactive, "Penumbra is not available");
+            default:
+                return CreateModSettingsView(
+                    ObjectCollectionResolveState.ResolveFailed,
+                    $"Penumbra IPC is in the {_penumbra.State} state");
+        }
+
+        try
+        {
+            PenumbraModRootInventory inventory = LoadModRootInventory([entry]);
+            if (!TryResolveModRootPath(
+                    inventory,
+                    entry.ModDirectory,
+                    entry.ModName,
+                    out string modRootPath,
+                    out bool modMissing,
+                    out string failureText))
+            {
+                return modMissing
+                    ? CreateModSettingsView(ObjectCollectionResolveState.ModMissing, "Penumbra mod is missing")
+                    : CreateModSettingsView(ObjectCollectionResolveState.ResolveFailed, failureText);
+            }
+
+            CachedModJson modJson = LoadModJson(modRootPath, CancellationToken.None);
+            IReadOnlyList<ObjectCollectionModSettingsGroup> groups = BuildEditableModSettingsGroups(modJson.Groups, entry);
+            return CreateModSettingsView(
+                ObjectCollectionResolveState.Ready,
+                groups.Count == 0
+                    ? "mod has no editable collection settings"
+                    : $"{groups.Count} editable {(groups.Count == 1 ? "group" : "groups")}",
+                groups);
+        }
+        catch (Exception ex)
+        {
+            return CreateModSettingsView(
+                ObjectCollectionResolveState.ResolveFailed,
+                $"failed to inspect mod settings: {ex.Message}");
         }
     }
 
@@ -698,6 +754,11 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             return CreateResolvedGroupSelection(groupType, explicitSelection.SelectedOptions);
         }
 
+        if (AllowsEmptyExplicitSelection(groupType))
+        {
+            return new ResolvedGroupSelection(true, 0, []);
+        }
+
         warnings.Add(
             $"Penumbra mod '{entry.ModDirectory}' group '{group.Name}' has no valid saved option selections; default group selection was ignored");
         return new ResolvedGroupSelection(false, 0, []);
@@ -967,12 +1028,92 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         return $"Penumbra mod '{entry.ModDirectory}' group '{groupName}' has saved options that no longer exist: {missingOptions}";
     }
 
+    private static IReadOnlyList<ObjectCollectionModSettingsGroup> BuildEditableModSettingsGroups(
+        IReadOnlyList<PenumbraModGroupJson> groups,
+        ObjectCollectionModSettings entry)
+    {
+        List<ObjectCollectionModSettingsGroup> editableGroups = [];
+        foreach (PenumbraModGroupJson group in groups)
+        {
+            if (group.Name.Length == 0)
+            {
+                continue;
+            }
+
+            PenumbraModGroupType groupType = ParseGroupType(group.Type);
+            if (!TryMapEditableGroupKind(groupType, out ObjectCollectionModSettingsGroupKind editableKind))
+            {
+                continue;
+            }
+
+            int optionCount = GetPenumbraLoadedOptionCount(groupType, group);
+            if (optionCount == 0)
+            {
+                continue;
+            }
+
+            ResolvedGroupSelection defaultSelection = ResolveDefaultGroupSelection(groupType, group);
+            bool hasOverride = TryGetSavedGroupOptionNames(entry, group.Name, out List<string>? savedOptionNames);
+            ResolvedGroupSelection currentSelection = defaultSelection;
+            if (hasOverride && savedOptionNames is not null)
+            {
+                List<string> ignoredWarnings = [];
+                currentSelection = ResolveExplicitGroupSelection(groupType, group, entry, savedOptionNames, ignoredWarnings);
+            }
+
+            HashSet<int> defaultIndexes = defaultSelection.SelectedOptions
+                .Select(static option => option.Index)
+                .ToHashSet();
+            HashSet<int> selectedIndexes = currentSelection.SelectedOptions
+                .Select(static option => option.Index)
+                .ToHashSet();
+
+            List<ObjectCollectionModSettingsOption> options = [];
+            for (var optionIndex = 0; optionIndex < optionCount; ++optionIndex)
+            {
+                PenumbraModOptionJson option = group.Options[optionIndex];
+                if (option.Name.Length == 0)
+                {
+                    continue;
+                }
+
+                options.Add(new ObjectCollectionModSettingsOption(
+                    option.Name,
+                    option.Priority,
+                    defaultIndexes.Contains(optionIndex),
+                    selectedIndexes.Contains(optionIndex)));
+            }
+
+            if (options.Count == 0)
+            {
+                continue;
+            }
+
+            editableGroups.Add(new ObjectCollectionModSettingsGroup
+            {
+                Name = group.Name,
+                Kind = editableKind,
+                HasOverride = hasOverride,
+                Options = options,
+            });
+        }
+
+        return editableGroups;
+    }
+
     private static bool TryGetSavedGroupOptionNames(
         ObjectCollectionModSettings entry,
         string groupName,
         [NotNullWhen(true)] out List<string>? optionNames)
     {
-        if (entry.Settings.TryGetValue(groupName, out List<string>? exactOptionNames) && exactOptionNames is not null)
+        string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
+        if (normalizedGroupName.Length == 0)
+        {
+            optionNames = null;
+            return false;
+        }
+
+        if (entry.Settings.TryGetValue(normalizedGroupName, out List<string>? exactOptionNames) && exactOptionNames is not null)
         {
             optionNames = exactOptionNames;
             return true;
@@ -980,7 +1121,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
 
         foreach ((string savedGroupName, List<string> savedOptionNames) in entry.Settings)
         {
-            if (string.Equals(savedGroupName, groupName, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(savedGroupName, normalizedGroupName, StringComparison.OrdinalIgnoreCase))
             {
                 optionNames = savedOptionNames;
                 return true;
@@ -1190,6 +1331,30 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             or PenumbraModGroupType.Complex
             or PenumbraModGroupType.Imc;
 
+    private static bool AllowsEmptyExplicitSelection(PenumbraModGroupType groupType)
+        => groupType is PenumbraModGroupType.Multi
+            or PenumbraModGroupType.Combining
+            or PenumbraModGroupType.Complex;
+
+    private static bool TryMapEditableGroupKind(
+        PenumbraModGroupType groupType,
+        out ObjectCollectionModSettingsGroupKind editableKind)
+    {
+        editableKind = groupType switch
+        {
+            PenumbraModGroupType.Single => ObjectCollectionModSettingsGroupKind.Single,
+            PenumbraModGroupType.Multi => ObjectCollectionModSettingsGroupKind.Multi,
+            PenumbraModGroupType.Combining => ObjectCollectionModSettingsGroupKind.Combining,
+            PenumbraModGroupType.Complex => ObjectCollectionModSettingsGroupKind.Complex,
+            _ => default,
+        };
+
+        return groupType is PenumbraModGroupType.Single
+            or PenumbraModGroupType.Multi
+            or PenumbraModGroupType.Combining
+            or PenumbraModGroupType.Complex;
+    }
+
     private static ResolvedGroupSelection CreateResolvedGroupSelection(
         PenumbraModGroupType groupType,
         IReadOnlyList<SelectedPenumbraModOption> selectedOptions)
@@ -1295,6 +1460,17 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             ResolvedPaths = resolvedPaths
                 ?? ImmutableDictionary<string, ObjectResolvedPath>.Empty,
         });
+
+    private static ObjectCollectionModSettingsView CreateModSettingsView(
+        ObjectCollectionResolveState resolveState,
+        string statusText,
+        IReadOnlyList<ObjectCollectionModSettingsGroup>? groups = null)
+        => new()
+        {
+            ResolveState = resolveState,
+            StatusText = statusText,
+            Groups = groups ?? [],
+        };
 
     private void InvalidateInventory(ObjectModDataChange invalidation)
     {

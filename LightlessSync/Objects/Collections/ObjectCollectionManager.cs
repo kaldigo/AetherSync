@@ -953,26 +953,15 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         Dictionary<string, List<string>> settings = new(StringComparer.Ordinal);
         foreach ((string groupName, List<string>? optionNames) in entry.Settings)
         {
-            string normalizedGroupName = ObjectStringUtility.TrimOrEmpty(groupName);
+            string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
             if (normalizedGroupName.Length == 0)
             {
                 continue;
             }
 
-            if (optionNames is null)
+            if (!CollectionModSettingsUtility.TryNormalizeOptionNames(optionNames, out List<string> normalizedOptions))
             {
                 return false;
-            }
-
-            List<string> normalizedOptions = optionNames
-                .Select(ObjectStringUtility.TrimOrEmpty)
-                .Where(static optionName => optionName.Length > 0)
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(static optionName => optionName, StringComparer.Ordinal)
-                .ToList();
-            if (normalizedOptions.Count == 0)
-            {
-                continue;
             }
 
             settings[normalizedGroupName] = normalizedOptions;

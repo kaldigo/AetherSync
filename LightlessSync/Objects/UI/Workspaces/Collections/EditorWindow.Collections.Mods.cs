@@ -112,12 +112,13 @@ internal sealed partial class EditorWindow
         int index,
         float height)
     {
+        bool expanded = IsObjectCollectionModRowExpanded(collection.Record.CollectionId, entry);
         var startPos = ImGui.GetCursorPos();
         var insetX = Scaled(3f);
         var width = Positive(ImGui.GetContentRegionAvail().X - (insetX * 2f));
 
         ImGui.SetCursorPosX(startPos.X + insetX);
-        _ = ImGui.Selectable(
+        var rowClicked = ImGui.Selectable(
             $"##objectCollectionModEntry:{collection.Record.CollectionId}:{index}",
             false,
             ImGuiSelectableFlags.AllowItemOverlap,
@@ -160,28 +161,39 @@ internal sealed partial class EditorWindow
         var textRight = priorityPos.X - Scaled(10f);
 
         var modLabel = entry.ModName.Length > 0 ? entry.ModName : entry.ModDirectory;
+        var rowLabel = $"{modLabel} | {BuildObjectCollectionModOverrideLabel(entry.Settings.Count)}";
+        var disclosureText = (expanded ? FontAwesomeIcon.ChevronDown : FontAwesomeIcon.ChevronRight).ToIconString();
         var iconText = FontAwesomeIcon.Cubes.ToIconString();
+        Vector2 disclosureSize;
         Vector2 iconSize;
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
+            disclosureSize = ImGui.CalcTextSize(disclosureText);
             iconSize = ImGui.CalcTextSize(iconText);
         }
 
         var textLineHeight = ImGui.GetTextLineHeight();
         var contentStartY = min.Y + ((rowHeight - textLineHeight) * 0.5f);
-        var iconPos = new Vector2(min.X + padX, min.Y + ((rowHeight - iconSize.Y) * 0.5f));
+        var disclosurePos = new Vector2(min.X + padX, min.Y + ((rowHeight - disclosureSize.Y) * 0.5f));
+        var iconPos = new Vector2(
+            disclosurePos.X + disclosureSize.X + Scaled(8f),
+            min.Y + ((rowHeight - iconSize.Y) * 0.5f));
         var labelX = iconPos.X + iconSize.X + Scaled(10f);
         var labelWidth = MathF.Max(ResolveMinimumCardTextWidth(), textRight - labelX);
 
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
+            drawList.AddText(
+                disclosurePos,
+                ImGui.GetColorU32(accent with { W = entry.Enabled ? 0.84f : 0.52f }),
+                disclosureText);
             drawList.AddText(iconPos, ImGui.GetColorU32(accent with { W = entry.Enabled ? 0.92f : 0.60f }), iconText);
         }
 
         drawList.AddText(
             new Vector2(labelX, contentStartY),
             ImGui.GetColorU32(EditorColors.Text with { W = entry.Enabled ? 1f : 0.72f }),
-            ClipTextToWidth(modLabel, labelWidth));
+            ClipTextToWidth(rowLabel, labelWidth));
 
         if (ImGui.IsMouseHoveringRect(new Vector2(labelX, min.Y), new Vector2(textRight, max.Y))
             && !string.IsNullOrWhiteSpace(entry.ModDirectory))
@@ -231,7 +243,22 @@ internal sealed partial class EditorWindow
             return true;
         }
 
+        if (rowClicked && !MouseInAnyObjectCollectionModRowControl(priorityPos, priorityPos + new Vector2(priorityWidth, priorityHeight), enabledPos, removePos, buttonSize))
+        {
+            ToggleObjectCollectionModRowExpanded(collection.Record.CollectionId, entry);
+            expanded = IsObjectCollectionModRowExpanded(collection.Record.CollectionId, entry);
+        }
+
         ImGui.SetCursorPos(cursorAfterRow);
+        if (expanded)
+        {
+            ImGui.Dummy(new Vector2(0f, Scaled(4f)));
+            if (DrawObjectCollectionModSettingsPanel(collection, entry, index))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 }

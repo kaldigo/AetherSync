@@ -199,6 +199,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly Dictionary<string, float>    _catalogFilterScrollMax = new(StringComparer.Ordinal);
     private readonly Dictionary<string, float>    _pendingCatalogFilterScroll = new(StringComparer.Ordinal);
     private readonly HashSet<string>              _collapsedPlacedFolders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string>              _expandedCollectionModRows = new(StringComparer.OrdinalIgnoreCase);
 
     private static bool _scrollableCreateCardPreviewHovered;
 
@@ -236,9 +237,11 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private string _objectCollectionNameDraft = string.Empty;
     private string _objectCollectionNameCommitted = string.Empty;
     private string _objectCollectionNameDraftCollectionId = string.Empty;
+    private string _editingObjectCollectionNameId = string.Empty;
     private string _objectCollectionCreateInput = string.Empty;
     private string _objectCollectionAddModPopupCollectionId = string.Empty;
     private string _objectCollectionModFilter = string.Empty;
+    private bool _focusObjectCollectionNameEdit;
     private Vector2 _objectCollectionAddModPopupAnchorMin;
     private Vector2 _objectCollectionAddModPopupAnchorMax;
 

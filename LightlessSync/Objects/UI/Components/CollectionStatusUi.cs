@@ -86,11 +86,22 @@ internal static class CollectionStatusUi
         }
 
         return new ObjectCollectionHeaderStatus(
-            ResolveObjectCollectionIssueText(collection, assignedObjectCount, statusText),
+            BuildObjectCollectionHeaderBadgeText(collection, assignedObjectCount, statusText),
             statusText,
             collection.Warnings,
             collection.KeepingLastGoodSnapshot);
     }
+
+    public static string BuildObjectCollectionHeaderBadgeText(
+        ObjectCollectionSnapshot collection,
+        int assignedObjectCount)
+        => ResolveObjectCollectionIssueText(collection, assignedObjectCount, collection.StatusText.Trim());
+
+    private static string BuildObjectCollectionHeaderBadgeText(
+        ObjectCollectionSnapshot collection,
+        int assignedObjectCount,
+        string statusText)
+        => ResolveObjectCollectionIssueText(collection, assignedObjectCount, statusText);
 
     public static void DrawObjectCollectionStatusTooltip(ObjectCollectionHeaderStatus status, Vector4 accent)
     {

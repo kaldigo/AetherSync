@@ -28,6 +28,35 @@ internal sealed record ObjectCollectionModSettings
     public Dictionary<string, List<string>> Settings { get; init; } = new(StringComparer.Ordinal);
 }
 
+internal enum ObjectCollectionModSettingsGroupKind
+{
+    Single,
+    Multi,
+    Combining,
+    Complex,
+}
+
+internal readonly record struct ObjectCollectionModSettingsOption(
+    string Name,
+    int Priority,
+    bool DefaultSelected,
+    bool Selected);
+
+internal sealed record ObjectCollectionModSettingsGroup
+{
+    public string Name { get; init; } = string.Empty;
+    public ObjectCollectionModSettingsGroupKind Kind { get; init; }
+    public bool HasOverride { get; init; }
+    public IReadOnlyList<ObjectCollectionModSettingsOption> Options { get; init; } = [];
+}
+
+internal sealed record ObjectCollectionModSettingsView
+{
+    public ObjectCollectionResolveState ResolveState { get; init; } = ObjectCollectionResolveState.Inactive;
+    public string StatusText { get; init; } = string.Empty;
+    public IReadOnlyList<ObjectCollectionModSettingsGroup> Groups { get; init; } = [];
+}
+
 internal sealed record ObjectCollection
 {
     public string CollectionId { get; init; } = string.Empty;
