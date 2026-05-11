@@ -352,6 +352,7 @@ internal sealed class ObjectScene : IObjectScene
         var desiredRequestsById = desiredRequests.ToDictionary(static request => request.Snapshot.Id);
 
         List<ObjectSceneEntry> entriesToDestroy = [];
+        List<ObjectSceneEntry> entriesToReplace = [];
         HashSet<Guid> activeObjectIds = [];
         foreach (var entry in _sceneState.GetEntriesSnapshot())
         {
@@ -359,7 +360,16 @@ internal sealed class ObjectScene : IObjectScene
             if (reuseStatus == ActiveEntryReuseStatus.Recreate)
             {
                 _sceneState.TryRemoveEntry(entry.Snapshot.Id, out _);
-                entriesToDestroy.Add(entry);
+                if (desiredRequestsById.TryGetValue(entry.Snapshot.Id, out var desiredRequest))
+                {
+                    _mutationService.RefreshCollectionUsage(entry.Snapshot, desiredRequest.Snapshot);
+                    entriesToReplace.Add(entry);
+                }
+                else
+                {
+                    entriesToDestroy.Add(entry);
+                }
+
                 continue;
             }
 
@@ -372,6 +382,7 @@ internal sealed class ObjectScene : IObjectScene
 
         _sceneState.ClearRuntimeFailuresExcept(desiredRequestsById.Keys);
         _mutationService.DestroyEntries(entriesToDestroy);
+        _mutationService.DestroyReplacedEntries(entriesToReplace);
         return activeObjectIds;
     }
 
@@ -429,9 +440,18 @@ internal sealed class ObjectScene : IObjectScene
             return ActiveEntryReuseStatus.Recreate;
         }
 
-        long currentCollectionRevision = _collectionStore.GetCollectionRevision(desiredRequest.Snapshot.CollectionId);
+        long currentCollectionRevision = _collectionStore.GetCollectionRevision(
+            desiredRequest.Snapshot.CollectionId,
+            ObjectSnapshotUtility.GetRootResourcePath(desiredRequest.Snapshot));
         if (entry.ResourceCollectionRevision == currentCollectionRevision)
         {
+            return ActiveEntryReuseStatus.Reused;
+        }
+
+        if (entry.ResourceCollectionRevision == ObjectSceneEntry.PendingResourceCollectionRevision
+         && currentCollectionRevision == 0)
+        {
+            UpsertEntryCollectionRevision(entry, currentCollectionRevision);
             return ActiveEntryReuseStatus.Reused;
         }
 
@@ -447,14 +467,17 @@ internal sealed class ObjectScene : IObjectScene
                 return ActiveEntryReuseStatus.Rejected;
         }
 
-        _sceneState.UpsertEntry(new ObjectSceneEntry
+        UpsertEntryCollectionRevision(entry, currentCollectionRevision);
+        return ActiveEntryReuseStatus.Reused;
+    }
+
+    private void UpsertEntryCollectionRevision(ObjectSceneEntry entry, long resourceCollectionRevision)
+        => _sceneState.UpsertEntry(new ObjectSceneEntry
         {
             SceneObject = entry.SceneObject,
             Source = entry.Source,
-            ResourceCollectionRevision = currentCollectionRevision,
+            ResourceCollectionRevision = resourceCollectionRevision,
         });
-        return ActiveEntryReuseStatus.Reused;
-    }
 
     private bool TryCreateInactiveRuntimeStateSnapshot(
         Guid id,

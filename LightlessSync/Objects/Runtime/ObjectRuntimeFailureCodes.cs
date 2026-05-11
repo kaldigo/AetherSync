@@ -56,6 +56,11 @@ internal static class ObjectRuntimeFailureCodes
     public const string UpdateRejected = "update_rejected";
 
     /// <summary>
+    /// Native creation returned a layout instance outside the object runtime contract.
+    /// </summary>
+    public const string NativeLayoutRejected = "native_layout_rejected";
+
+    /// <summary>
     /// Housing mode rejected the object because it violates housing constraints.
     /// </summary>
     public const string HousingModeRejected = "housing_mode_rejected";

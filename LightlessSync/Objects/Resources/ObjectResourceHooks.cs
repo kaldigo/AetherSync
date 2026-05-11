@@ -51,7 +51,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     public delegate byte MaterialResourceSubfileLoadDelegate(MaterialResourceHandle* handle);
     public delegate byte ApricotResourceLoadDelegate(ResourceHandle* handle, nint unknown0, byte flag);
     public delegate bool BgObjectLoadAnimationDataDelegate(SceneBgObject* bgObject, byte* modelPath);
-    public delegate void SharedGroupLayoutResourceLoadDelegate(SharedGroupLayoutInstance* instance, ResourceHandle* handle);
+    public delegate void SharedGroupLayoutResourceLoadDelegate(ResourceEventListener* listener, ResourceHandle* handle);
     public delegate void LayoutSharedGroupInsertObjectDelegate(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance);
     public delegate nint ResourceHandleIncRefDelegate(ResourceHandle* handle);
     public delegate byte ResourceHandleDecRefDelegate(ResourceHandle* handle);
@@ -186,6 +186,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     private bool HasCoreCollectionHooks()
         => GetResourceSyncHook != null
         && GetResourceAsyncHook != null
+        && ResourceHandleIncRefHook != null
         && ResourceHandleDecRefHook != null;
 
     private bool HasModelCollectionHooks()

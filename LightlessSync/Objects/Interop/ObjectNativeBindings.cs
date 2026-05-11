@@ -78,7 +78,7 @@ internal sealed unsafe class ObjectNativeBindings
             sigScanner,
             ObjectSignatures.NativeFurnitureDestroy);
 
-        // writes the shared group mode byte, updates layout world state, and invokes the instance mode callback
+        // writes shared group housing state, updates layout world state, and invokes the collider state callback
         nint applyStateAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
             _logger,
             sigScanner,

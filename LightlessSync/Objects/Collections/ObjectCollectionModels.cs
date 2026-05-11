@@ -13,6 +13,12 @@ internal enum ObjectCollectionResolveState
     ResolveFailed,
 }
 
+internal enum ObjectCollectionMaterializationState
+{
+    Current,
+    Pending,
+}
+
 internal sealed record ObjectCollectionModSettings
 {
     public string ModDirectory { get; init; } = string.Empty;

@@ -1,6 +1,5 @@
-using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Assets;
-using System.IO;
+using LightlessSync.Objects.Models;
 
 namespace LightlessSync.Objects.Utils;
 
@@ -18,6 +17,10 @@ internal static class ObjectSnapshotUtility
 
         return snapshot.CreatedIn.Scope == currentLocation;
     }
+
+    public static bool IsCollectionOnlyChange(ObjectSnapshot previousSnapshot, ObjectSnapshot nextSnapshot)
+        => !string.Equals(previousSnapshot.CollectionId, nextSnapshot.CollectionId, StringComparison.OrdinalIgnoreCase)
+            && previousSnapshot with { CollectionId = nextSnapshot.CollectionId } == nextSnapshot;
 
     public static ObjectSnapshot ApplyPatch(ObjectSnapshot snapshot, ObjectSnapshotPatch patch)
     {

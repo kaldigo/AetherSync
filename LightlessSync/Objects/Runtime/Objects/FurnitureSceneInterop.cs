@@ -31,12 +31,12 @@ internal static unsafe class FurnitureSceneInterop
     {
         ObjectLayoutInterop.ApplyTransform(instance, snapshot.Transform);
         ObjectLayoutInterop.ApplyVisibilityState((ILayoutInstance*)instance, snapshot.Visible);
-        instance->Instances.SetCollidersActive(false);
+        ObjectLayoutInterop.RefreshVisualSharedGroupState(instance);
     }
 
     public static bool TryApplyVisualState(ILogger logger, SharedGroupLayoutInstance* instance, FurnitureModel furnitureModel)
     {
-        if (!IsSharedGroupColorReady(instance))
+        if (!IsSharedGroupReady(instance))
         {
             return false;
         }
@@ -68,7 +68,7 @@ internal static unsafe class FurnitureSceneInterop
     private static bool HasChildInstances(SharedGroupLayoutInstance* instance)
         => (nint)instance->Instances.Instances.First != (nint)instance->Instances.Instances.Last;
 
-    private static bool IsSharedGroupColorReady(SharedGroupLayoutInstance* instance)
+    public static bool IsSharedGroupReady(SharedGroupLayoutInstance* instance)
     {
         if (instance == null)
         {
@@ -120,11 +120,10 @@ internal static unsafe class FurnitureSceneInterop
         if (stainInfo == null)
         {
             logger.LogInformation(
-                "furniture dye is unavailable for shared group 0x{Address:X}; stain info is null; primary path {PrimaryPath}; shared group children {ChildCount}; visible children {VisibleChildCount}",
+                "furniture dye is unavailable for shared group 0x{Address:X}; stain info is null; primary path {PrimaryPath}; shared group children {ChildCount}",
                 (ulong)(nint)instance,
                 GetPrimaryPath(instance),
-                sharedGroupChildCount,
-                GetVisibleChildCount(instance));
+                sharedGroupChildCount);
         }
         else if (instance->TryApplyStain(chosenStainId))
         {
@@ -138,15 +137,14 @@ internal static unsafe class FurnitureSceneInterop
         else
         {
             logger.LogInformation(
-                "furniture dye did not apply for shared group 0x{Address:X}; stain info 0x{StainInfo:X}; default stain {DefaultStain}; chosen stain {ChosenStain}; flags 0x{Flags:X}; primary path {PrimaryPath}; shared group children {ChildCount}; visible children {VisibleChildCount}",
+                "furniture dye did not apply for shared group 0x{Address:X}; stain info 0x{StainInfo:X}; default stain {DefaultStain}; chosen stain {ChosenStain}; flags 0x{Flags:X}; primary path {PrimaryPath}; shared group children {ChildCount}",
                 (ulong)(nint)instance,
                 (ulong)(nint)stainInfo,
                 stainInfo->DefaultStainIndex,
                 stainInfo->ChosenStainIndex,
                 (uint)stainInfo->Flags,
                 GetPrimaryPath(instance),
-                sharedGroupChildCount,
-                GetVisibleChildCount(instance));
+                sharedGroupChildCount);
         }
 
         if (!TryResolveNativeStainColor(instance, chosenStainId, out var stainColor))
@@ -155,10 +153,9 @@ internal static unsafe class FurnitureSceneInterop
         }
 
         logger.LogInformation(
-            "falling back to manual furniture dye apply for shared group 0x{Address:X}; shared group children {ChildCount}; visible children {VisibleChildCount}",
+            "falling back to manual furniture dye apply for shared group 0x{Address:X}; shared group children {ChildCount}",
             (ulong)(nint)instance,
-            sharedGroupChildCount,
-            GetVisibleChildCount(instance));
+            sharedGroupChildCount);
         ApplyCustomStainColor(&instance->Instances, &stainColor);
         return true;
     }
@@ -193,27 +190,15 @@ internal static unsafe class FurnitureSceneInterop
     }
 
     private static int GetSharedGroupChildCount(SharedGroupLayoutInstance* instance)
+        => GetChildCount(&instance->Instances);
+
+    private static int GetChildCount(ChildNodeContainer* container)
     {
-        var first = *(nint*)((nint)instance + 0x90);
-        var last = *(nint*)((nint)instance + 0x98);
-        if (first == 0 || last < first)
-        {
-            return 0;
-        }
-
-        return (int)((last - first) / sizeof(nint));
-    }
-
-    private static int GetVisibleChildCount(SharedGroupLayoutInstance* instance)
-    {
-        var first = (nint)instance->Instances.Instances.First;
-        var last = (nint)instance->Instances.Instances.Last;
-        if (first == 0 || last < first)
-        {
-            return 0;
-        }
-
-        return (int)((last - first) / sizeof(nint));
+        var first = (nint)container->Instances.First;
+        var last = (nint)container->Instances.Last;
+        return first == 0 || last < first
+            ? 0
+            : (int)((last - first) / sizeof(nint));
     }
 
     private static string GetPrimaryPath(SharedGroupLayoutInstance* instance)
@@ -291,10 +276,11 @@ internal static unsafe class FurnitureSceneInterop
                 continue;
             }
 
-            ApplyTransparency(node->Instance->GetGraphics(), transparency);
+            var primaryGraphics = node->Instance->GetGraphics();
+            ApplyTransparency(primaryGraphics, transparency);
 
             var secondaryGraphics = node->Instance->GetGraphics2();
-            if (secondaryGraphics != null && secondaryGraphics != node->Instance->GetGraphics())
+            if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
             {
                 ApplyTransparency(secondaryGraphics, transparency);
             }
@@ -327,10 +313,11 @@ internal static unsafe class FurnitureSceneInterop
                 continue;
             }
 
-            ObjectSceneInterop.ApplyOutlineColor(node->Instance->GetGraphics(), (ObjectHighlightColor)outlineColor);
+            var primaryGraphics = node->Instance->GetGraphics();
+            ObjectSceneInterop.ApplyOutlineColor(primaryGraphics, (ObjectHighlightColor)outlineColor);
 
             var secondaryGraphics = node->Instance->GetGraphics2();
-            if (secondaryGraphics != null && secondaryGraphics != node->Instance->GetGraphics())
+            if (secondaryGraphics != null && secondaryGraphics != primaryGraphics)
             {
                 ObjectSceneInterop.ApplyOutlineColor(secondaryGraphics, (ObjectHighlightColor)outlineColor);
             }

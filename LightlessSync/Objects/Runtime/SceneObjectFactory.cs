@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Interop;
@@ -39,9 +40,9 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             => new(null, string.IsNullOrWhiteSpace(failureCode) ? ObjectRuntimeFailureCodes.CreateFailed : failureCode);
     }
 
-    private const short FurnitureHelperLayerId = -1;
-    private const uint FurnitureHelperInstanceKey = uint.MaxValue;
-    private const int FurnitureHelperType = 0xC;
+    private const short FurnitureVisualLayerId = -1;
+    private const uint FurnitureVisualInstanceKey = uint.MaxValue;
+    private const int FurnitureHelperSubtype = 0x0C;
     private static ReadOnlySpan<byte> VfxPoolName => "Client.System.Scheduler.Instance.VfxObject\0"u8;
 
     private readonly ILogger _bgObjectLogger;
@@ -197,31 +198,43 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         var layoutTransform = ObjectLayoutInterop.CreateTransform(snapshot.Transform);
         var pathBytes = Encoding.UTF8.GetBytes(resolvedResource.CreatePath + '\0');
         var createSharedGroup = (delegate* unmanaged<short, uint, LayoutTransform*, byte*, byte*, byte, uint, int, nint, nint, SharedGroupLayoutInstance*>)_nativeBindings.Furniture.CreateAddress;
+        var destroySharedGroup = (delegate* unmanaged<SharedGroupLayoutInstance**, nint, void>)_nativeBindings.Furniture.DestroyAddress;
+        var applySharedGroupState = (delegate* unmanaged<SharedGroupLayoutInstance*, byte, void>)_nativeBindings.Furniture.ApplyStateAddress;
         SharedGroupLayoutInstance* instance;
         using var resourceLoadScope = _resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId);
         fixed (byte* pathPtr = pathBytes)
         {
             instance = createSharedGroup(
-                FurnitureHelperLayerId,
-                FurnitureHelperInstanceKey,
+                FurnitureVisualLayerId,
+                FurnitureVisualInstanceKey,
                 &layoutTransform,
                 pathPtr,
                 null,
                 1,
                 0,
-                FurnitureHelperType,
+                FurnitureHelperSubtype,
                 0,
                 0);
         }
 
         if (instance == null)
         {
-            _furnitureLogger.LogWarning("furniture helper create failed for shared group path {SharedGroupPath}", furnitureModel.SharedGroupPath);
+            _furnitureLogger.LogWarning("furniture shared group create failed for path {SharedGroupPath}", furnitureModel.SharedGroupPath);
             return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.CreateFailed);
         }
 
-        var applySharedGroupState = (delegate* unmanaged<SharedGroupLayoutInstance*, byte, void>)_nativeBindings.Furniture.ApplyStateAddress;
+        if (!IsVisualSharedGroup(instance, out InstanceType instanceType))
+        {
+            _furnitureLogger.LogError(
+                "furniture create returned native layout type {InstanceType} for path {SharedGroupPath}, destroying rejected instance",
+                instanceType,
+                furnitureModel.SharedGroupPath);
+            DestroyCreatedSharedGroup(destroySharedGroup, instance);
+            return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.NativeLayoutRejected);
+        }
+
         applySharedGroupState(instance, 0);
+        ObjectLayoutInterop.RefreshVisualSharedGroupState(instance);
 
         var sceneObject = new FurnitureSceneObject(
             _framework,
@@ -231,7 +244,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             resolvedResource.ResolvedPath,
             _resourceTracker,
             _emoteGuard,
-            (delegate* unmanaged<SharedGroupLayoutInstance**, nint, void>)_nativeBindings.Furniture.DestroyAddress);
+            destroySharedGroup);
         return FinalizeSceneObjectCreate(
             sceneObject,
             snapshot,
@@ -240,6 +253,22 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
                 "furniture shared group",
                 createdObject.Address,
                 resolvedResource));
+    }
+
+    private static bool IsVisualSharedGroup(SharedGroupLayoutInstance* instance, out InstanceType instanceType)
+    {
+        instanceType = instance != null
+            ? ((ILayoutInstance*)instance)->Id.Type
+            : default;
+        return instanceType == InstanceType.SharedGroup;
+    }
+
+    private static void DestroyCreatedSharedGroup(
+        delegate* unmanaged<SharedGroupLayoutInstance**, nint, void> destroySharedGroup,
+        SharedGroupLayoutInstance* instance)
+    {
+        var mutableInstance = instance;
+        destroySharedGroup(&mutableInstance, 0);
     }
 
     private SceneObjectCreateResult TryCreateLight(ObjectSnapshot snapshot)

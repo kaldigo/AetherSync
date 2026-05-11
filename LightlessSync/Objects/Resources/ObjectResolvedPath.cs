@@ -85,9 +85,12 @@ internal static class ObjectResourcePathUtility
         => ObjectLocalFilePathUtility.NormalizeLocalFilePath(path);
 
     public static string NormalizeTrackedPath(string path)
-        => IsLocalFilePath(path)
-            ? NormalizeLocalFilePath(path)
-            : NormalizeGamePath(path);
+    {
+        string unscopedPath = ObjectScopedResourcePathUtility.Strip(path);
+        return IsLocalFilePath(unscopedPath)
+            ? NormalizeLocalFilePath(unscopedPath)
+            : NormalizeGamePath(unscopedPath);
+    }
 
     public static bool Exists(IDataManager gameData, ObjectResolvedPath resolvedPath)
         => resolvedPath.Kind switch
@@ -105,6 +108,7 @@ internal static class ObjectResourcePathUtility
         string normalizedRequestedPath = NormalizeGamePath(requestedPath);
         return normalizedRequestedPath.Length > 0
             && resolvedPath.Path.Length > 0
+            && IsSupportedResolvedPath(resolvedPath)
             && HasMatchingResourceKind(normalizedRequestedPath, resolvedPath);
     }
 
@@ -118,4 +122,8 @@ internal static class ObjectResourcePathUtility
         return requestedKind != ObjectResourcePathKind.Unknown
             && requestedKind == ObjectPathRules.ClassifyObjectResourcePath(resolvedPath.Path);
     }
+
+    private static bool IsSupportedResolvedPath(ObjectResolvedPath resolvedPath)
+        => resolvedPath.Kind != ObjectResolvedPathKind.LocalFile
+        || !ObjectPathRules.IsSoundPath(resolvedPath.Path);
 }

@@ -27,6 +27,8 @@ internal static unsafe class ObjectSignatures
     public const string TexHandleUpdateCategory = Sigs.TexHandleUpdateCategory;
 
     public const string GetCachedScheduleResource = Sigs.GetCachedScheduleResource;
+    public const string GetResourceCategory =
+        "40 53 48 83 EC ?? 44 0F BE 02";
 
     public const string ModelResourceLoad =
         "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 41 0F B6 F0 48 8B DA 48 8B F9 41 80 F8";
@@ -64,7 +66,7 @@ internal static unsafe class ObjectSignatures
     public const string HousingFurnitureCullingUpdate =
         "48 89 5C 24 ?? 56 48 83 EC ?? 33 F6 48 8B D9 89 B1 ?? ?? ?? ?? 48 8B 05";
 
-    public const int SharedGroupLayoutResourceListenerVtableRva = 0x2176898;
+    public const int SharedGroupResourceEventListenerVtableRva = 0x2176050;
     public const int ResourceEventListenerLoadVfuncIndex = 3;
 
     private static readonly SignatureScanTarget[] SignatureScanTargets =
@@ -97,6 +99,8 @@ internal static unsafe class ObjectSignatures
     public static readonly SignatureDelegateTarget ResourceLoadTexFileLocal = new(LoadTexFileLocal, "object resource texture local load");
     public static readonly SignatureDelegateTarget ResourceUpdateTextureCategory =
         new(TexHandleUpdateCategory, "object resource texture category update");
+    public static readonly SignatureDelegateTarget ResourceCategoryFromPath =
+        new(GetResourceCategory, "object resource category from path");
 
     public static readonly RelativeAddressTarget AssetActorVfxRemove =
         new(ActorVfxRemove, 7, "object asset actor vfx remove");
@@ -138,7 +142,7 @@ internal static unsafe class ObjectSignatures
         new((nint)EmoteManager.MemberFunctionPointers.ExecuteEmote, "object furniture emote execute");
 
     public static readonly VtableHookTarget SharedGroupLayoutResourceLoad =
-        new(SharedGroupLayoutResourceListenerVtableRva, ResourceEventListenerLoadVfuncIndex, "object shared group resource load");
+        new(SharedGroupResourceEventListenerVtableRva, ResourceEventListenerLoadVfuncIndex, "object shared group resource load");
     private static readonly SignatureHookTarget[] SignatureHookTargets =
     [
         ModelLoad,
@@ -166,6 +170,7 @@ internal static unsafe class ObjectSignatures
         ResourceLoadMdlFileLocal,
         ResourceLoadTexFileLocal,
         ResourceUpdateTextureCategory,
+        ResourceCategoryFromPath,
     ];
 
     private static readonly RelativeAddressTarget[] RelativeAddressTargets =

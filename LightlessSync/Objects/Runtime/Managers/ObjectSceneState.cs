@@ -391,6 +391,8 @@ internal sealed class ObjectSceneState : IObjectSceneState
 
 internal sealed class ObjectSceneEntry
 {
+    public const long PendingResourceCollectionRevision = -1;
+
     public required ISceneObject SceneObject { get; init; }
     public required ObjectSceneSource Source { get; init; }
     public long ResourceCollectionRevision { get; init; }

@@ -13,6 +13,7 @@ internal sealed record ObjectCollectionResolveResult
     public bool KeepLastGoodSnapshot { get; init; }
     public IReadOnlyList<string> Warnings { get; init; } = [];
     public IReadOnlyList<ObjectPathRedirection> Redirects { get; init; } = [];
+    public IReadOnlyList<CollectionResourceView> ResourceViews { get; init; } = [];
 }
 
 /// <summary> resolves authored object collections into runtime resource snapshots </summary>
@@ -126,6 +127,7 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
                 ResolveState = ObjectCollectionResolveState.Inactive,
                 StatusText = "assigned Penumbra mods expose no redirects used by the active objects in this collection",
                 Warnings = ObjectCollectionDiagnosticUtility.NormalizeWarnings(warnings),
+                ResourceViews = BuildResourceViews(usageSnapshots, resolvedPaths),
             };
         }
 
@@ -153,6 +155,7 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
                 : $"resolved {redirectBuilder.Count} redirected object resource paths used by {usageSnapshots.Count} objects",
             Warnings = ObjectCollectionDiagnosticUtility.NormalizeWarnings(warnings),
             Redirects = redirectBuilder.ToImmutable(),
+            ResourceViews = BuildResourceViews(usageSnapshots, resolvedPaths),
         };
     }
 
@@ -188,11 +191,73 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         string path)
     {
         string normalizedPath = ObjectPathRules.NormalizeGamePath(path);
-        if (normalizedPath.Length == 0 || !reachablePaths.Add(normalizedPath))
+        if (normalizedPath.Length == 0
+            || !ObjectPathRules.IsSupportedObjectResourcePath(normalizedPath)
+            || !reachablePaths.Add(normalizedPath))
         {
             return;
         }
 
         pendingPaths.Enqueue(normalizedPath);
+    }
+
+    private IReadOnlyList<CollectionResourceView> BuildResourceViews(
+        IReadOnlyList<ObjectSnapshot> usageSnapshots,
+        IReadOnlyDictionary<string, ObjectResolvedPath> resolvedPaths)
+    {
+        Dictionary<string, CollectionResourceView> viewsByRoot = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObjectSnapshot snapshot in usageSnapshots)
+        {
+            string rootPath = ObjectPathRules.NormalizeGamePath(ObjectSnapshotUtility.GetRootResourcePath(snapshot));
+            if (rootPath.Length == 0 || viewsByRoot.ContainsKey(rootPath))
+            {
+                continue;
+            }
+
+            viewsByRoot[rootPath] = new CollectionResourceView(
+                rootPath,
+                ResolveResourceViewRedirects(rootPath, resolvedPaths));
+        }
+
+        return viewsByRoot.Values
+            .OrderBy(static view => view.RootPath, StringComparer.OrdinalIgnoreCase)
+            .ToImmutableArray();
+    }
+
+    private IReadOnlyList<ObjectPathRedirection> ResolveResourceViewRedirects(
+        string rootPath,
+        IReadOnlyDictionary<string, ObjectResolvedPath> resolvedPaths)
+    {
+        HashSet<string> reachablePaths = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> probedPaths = new(StringComparer.OrdinalIgnoreCase);
+        Queue<string> pendingPaths = new();
+        Dictionary<string, ObjectResolvedPath> viewRedirects = new(StringComparer.OrdinalIgnoreCase);
+
+        AddReachablePath(reachablePaths, pendingPaths, rootPath);
+        while (pendingPaths.Count > 0)
+        {
+            HashSet<string> requestedPaths = DrainPendingPaths(pendingPaths, probedPaths);
+            foreach (string requestedPath in requestedPaths)
+            {
+                probedPaths.Add(requestedPath);
+                ObjectResolvedPath effectivePath = resolvedPaths.TryGetValue(requestedPath, out ObjectResolvedPath resolvedPath)
+                    ? resolvedPath
+                    : ObjectResolvedPath.FromGamePath(requestedPath);
+                if (resolvedPaths.TryGetValue(requestedPath, out ObjectResolvedPath redirectedPath))
+                {
+                    viewRedirects[requestedPath] = redirectedPath;
+                }
+
+                foreach (string dependencyPath in _assetIndex.GetCollectionPathDependencies(requestedPath, effectivePath))
+                {
+                    AddReachablePath(reachablePaths, pendingPaths, dependencyPath);
+                }
+            }
+        }
+
+        return viewRedirects
+            .OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value))
+            .ToImmutableArray();
     }
 }
