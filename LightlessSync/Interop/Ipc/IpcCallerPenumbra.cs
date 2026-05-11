@@ -75,7 +75,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
         => _collections.CreateTemporaryCollectionAsync(logger, uid);
 
-    public Task RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
+    public Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
         => _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId);
 
     public Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)

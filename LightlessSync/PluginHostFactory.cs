@@ -798,6 +798,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<CacheSizeTracker>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationMigrator>());
+        services.AddHostedService(sp => sp.GetRequiredService<PenumbraTempCollectionJanitor>());
         services.AddHostedService(sp => sp.GetRequiredService<DalamudUtilService>());
         services.AddHostedService(sp => sp.GetRequiredService<PerformanceCollectorService>());
         services.AddHostedService(sp => sp.GetRequiredService<DtrEntry>());

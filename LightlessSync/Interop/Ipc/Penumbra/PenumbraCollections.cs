@@ -3,6 +3,7 @@ using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
 using System.Diagnostics;
 
@@ -66,20 +67,20 @@ public sealed class PenumbraCollections : PenumbraBase
         return collectionId;
     }
 
-    public async Task RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
+    public async Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
     {
         if (!IsAvailable || collectionId == Guid.Empty)
         {
-            return;
+            return null;
         }
 
-        await DalamudUtil.RunOnFrameworkThread(() =>
+        return await DalamudUtil.RunOnFrameworkThread(() =>
         {
             logger.LogTrace("[{ApplicationId}] Removing temp collection for {CollectionId}", applicationId, collectionId);
             var result = _removeTemporaryCollection.Invoke(collectionId);
             logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
+            return result;
         }).ConfigureAwait(false);
-
     }
 
     public async Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)
