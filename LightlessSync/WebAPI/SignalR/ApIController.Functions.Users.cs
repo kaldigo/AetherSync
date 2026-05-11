@@ -449,7 +449,9 @@ public partial class ApiController
 
     private async Task RequestApplyMoodles(nint target, string data)
     {
-       if (!_dalamudUtil.TryGetHashedCIDFromAddress(target, out var hashedCID)) return;
+       var (success, hashedCID) = await _dalamudUtil.TryGetHashedCIDFromAddressAsync(target).ConfigureAwait(false);
+       if (!success) return;
+
        var pair = _pairManager.GetPairByHashedCID(hashedCID);
        if (pair is null) return;
        if (!pair.IsVisible) return;

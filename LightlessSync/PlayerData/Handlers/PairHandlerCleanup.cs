@@ -86,33 +86,7 @@ internal sealed partial class PairHandler
                     return;
                 }
 
-
-                var releaseTempCollection = true;
-                if (!wasVisible)
-                {
-                    SafeRevertOnDisposalAsync(applicationId, CaptureDisposalCleanupSnapshot(name)).GetAwaiter().GetResult();
-                }
-                else
-                {
-                    // when still visible, reuse restored state cleanup before releasing the collection
-                    using var cts = new CancellationTokenSource();
-                    cts.CancelAfter(TimeSpan.FromSeconds(60));
-                    owner.RevertToRestoredAsync(applicationId, cts.Token, "dispose").GetAwaiter().GetResult();
-
-                    if (releaseTempCollection && owner._ipcManager.Penumbra.APIAvailable)
-                    {
-                        releaseTempCollection = TryRedrawVisibleActorBeforeCollectionRelease(applicationId, cts.Token, name, alias);
-                    }
-                }
-
-                if (releaseTempCollection)
-                {
-                    owner.ResetPenumbraCollection();
-                }
-                else
-                {
-                    owner.Logger.LogWarning("[{applicationId}] Skipping temp collection removal for {name} ({user}) due to unsafe visible actor cleanup state", applicationId, name, alias);
-                }
+                ScheduleDisposalRevertAsync(applicationId, wasVisible, name, alias);
             }
             catch (Exception ex)
             {
@@ -129,7 +103,43 @@ internal sealed partial class PairHandler
             }
         }
 
-        private bool TryRedrawVisibleActorBeforeCollectionRelease(Guid applicationId, CancellationToken token, string name, string alias)
+        private void ScheduleDisposalRevertAsync(Guid applicationId, bool wasVisible, string name, string alias)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (!wasVisible)
+                    {
+                        await SafeRevertOnDisposalAsync(applicationId, CaptureDisposalCleanupSnapshot(name)).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // when still visible, reuse restored state cleanup before releasing the collection
+                        using var cts = new CancellationTokenSource();
+                        cts.CancelAfter(TimeSpan.FromSeconds(60));
+                        await owner.RevertToRestoredAsync(applicationId, cts.Token, "dispose").ConfigureAwait(false);
+
+                        if (owner._ipcManager.Penumbra.APIAvailable)
+                        {
+                            var redrawOk = await TryRedrawVisibleActorBeforeCollectionReleaseAsync(applicationId, name, alias, cts.Token).ConfigureAwait(false);
+                            if (!redrawOk)
+                            {
+                                return;
+                            }
+                        }
+                    }
+
+                    owner.ResetPenumbraCollection();
+                }
+                catch (Exception ex)
+                {
+                    owner.Logger.LogDebug(ex, "Async disposal revert failed for {name} ({user})", name, alias);
+                }
+            });
+        }
+
+        private async Task<bool> TryRedrawVisibleActorBeforeCollectionReleaseAsync(Guid applicationId,  string name, string alias, CancellationToken token)
         {
             var handler = owner._charaHandler;
             if (handler is null || handler.Address == nint.Zero)
@@ -140,8 +150,8 @@ internal sealed partial class PairHandler
 
             try
             {
-                owner._ipcManager.Penumbra.RedrawAsync(owner.Logger, handler, applicationId, token).GetAwaiter().GetResult();
-                var drawCompleted = owner._dalamudUtil.WaitWhileCharacterIsDrawing(owner.Logger, handler, applicationId, 10000, token).GetAwaiter().GetResult();
+                await owner._ipcManager.Penumbra.RedrawAsync(owner.Logger, handler, applicationId, token).ConfigureAwait(false);
+                var drawCompleted = await owner._dalamudUtil.WaitWhileCharacterIsDrawing(owner.Logger, handler, applicationId, 10000, token).ConfigureAwait(false);
                 if (!drawCompleted)
                 {
                     owner.Logger.LogWarning("[{applicationId}] Redraw safety draw wait did not complete for {name} ({user}), skipping temp collection removal", applicationId, name, alias);

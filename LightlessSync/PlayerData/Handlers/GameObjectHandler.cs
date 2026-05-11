@@ -1,4 +1,4 @@
-﻿using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
@@ -141,6 +141,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public void Refresh()
     {
+        if (_dalamudUtil.IsOnFrameworkThread)
+        {
+            CheckAndUpdateObject();
+            return;
+        }
+
         _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
     }
 

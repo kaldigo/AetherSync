@@ -1746,7 +1746,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
                             RegisterExpectedManagedCacheCreate(filePath);
                             await _fileCompactor.WriteAllBytesAsync(filePath, decompressed, ct, enqueueCompaction: false).ConfigureAwait(false);
-                            persisted = PersistFileToStorage(session, fileHash, filePath, repl.GamePath, skipDownscale, skipDecimation, ct);
+                            persisted = await PersistFileToStorageAsync(session, fileHash, filePath, repl.GamePath, skipDownscale, skipDecimation, decompressed, ct).ConfigureAwait(false);
                         }
 
                         if (persisted)
@@ -2691,15 +2691,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                                     $"{directDownload.Hash}: Decompressed size mismatch (expected {directDownload.TotalRaw}, got {decompressedLength})");
                             }
 
-                            persisted = PersistFileToStorage(session, directDownload.Hash, finalFilename, repl.GamePath, skipDownscale, skipDecimation, token);
-                        }
-
-                        if (persisted)
                             _fileCompactor.NotifyFileWritten(finalFilename);
+                            await PersistFileToStorageAsync(session, directDownload.Hash, finalFilename, repl.GamePath, skipDownscale, skipDecimation, null, token).ConfigureAwait(false);
 
-                        MarkTransferredFiles(session, directDownload.DirectDownloadUrl!, 1);
-                        SetStatus(session, directDownload.DirectDownloadUrl!, DownloadStatus.Completed);
-                        Logger.LogDebug("Finished direct download of {hash}.", directDownload.Hash);
+                            MarkTransferredFiles(session, directDownload.DirectDownloadUrl!, 1);
+                            SetStatus(session, directDownload.DirectDownloadUrl!, DownloadStatus.Completed);
+                            Logger.LogDebug("Finished direct download of {hash}.", directDownload.Hash);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -2948,30 +2946,30 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         return await response.Content.ReadFromJsonAsync<List<DownloadFileDto>>(cancellationToken: ct).ConfigureAwait(false) ?? [];
     }
 
-    private bool PersistFileToStorage(
+    private static DateTime GetRandomDayInThePast()
+    {
+        DateTime start = new(1995, 1, 1, 1, 1, 1, DateTimeKind.Local);
+        int range = (DateTime.Today - start).Days;
+        return start.AddDays(Random.Shared.Next(range));
+    }
+
+    private async Task<bool> PersistFileToStorageAsync(
         DownloadSession session,
         string fileHash,
         string filePath,
         string gamePath,
         bool skipDownscale,
         bool skipDecimation,
+        byte[]? decompressedData,
         CancellationToken cancellationToken)
     {
         var fi = new FileInfo(filePath);
         var persisted = false;
 
-        Func<DateTime> RandomDayInThePast()
-        {
-            DateTime start = new(1995, 1, 1, 1, 1, 1, DateTimeKind.Local);
-            Random gen = new();
-            int range = (DateTime.Today - start).Days;
-            return () => start.AddDays(gen.Next(range));
-        }
-
         var accessTimeUtc = GetNextCacheAccessTimeUtc();
-        fi.CreationTime = RandomDayInThePast().Invoke();
+        fi.CreationTime = GetRandomDayInThePast();
         fi.LastAccessTimeUtc = accessTimeUtc;
-        fi.LastWriteTime = RandomDayInThePast().Invoke();
+        fi.LastWriteTime = GetRandomDayInThePast();
 
         try
         {
@@ -2979,7 +2977,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             string computedHash;
             try
             {
-                computedHash = Crypto.ComputeFileHash(filePath, algo);
+                if (decompressedData != null)
+                {
+                    computedHash = Crypto.ComputeHash(decompressedData, algo);
+                }
+                else
+                {
+                    computedHash = await Crypto.ComputeFileHashAsync(filePath, algo, cancellationToken).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {

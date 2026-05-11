@@ -147,6 +147,44 @@ public sealed class PenumbraCollections : PenumbraBase
         }).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Applies a batch of collection changes, including assignment, mod setting, and manipulation data, in a single operation to minimize IPC overhead and ensure consistency.
+    /// </summary>
+    /// <param name="logger">The logger to use for tracing the batch operations.</param>
+    /// <param name="applicationId">The application ID for logging purposes.</param>
+    /// <param name="collectionId">The ID of the collection to apply changes to.</param>
+    /// <param name="objectIndex">The index of the object to assign the collection to.</param>
+    /// <param name="modPaths">A dictionary of mod paths to set for the collection.</param>
+    /// <param name="manipulationData">The manipulation data to set for the collection.</param>
+    /// <returns>Task Completion Status</returns>
+    public async Task ApplyCollectionBatchAsync(
+        ILogger logger,
+        Guid applicationId,
+        Guid collectionId,
+        int objectIndex,
+        Dictionary<string, string> modPaths,
+        string manipulationData)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
+        {
+            return;
+        }
+
+        await DalamudUtil.RunOnFrameworkThread(async () =>
+        {
+            var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
+            logger.LogTrace("[{ApplicationId}] Batch: assign collection {CollectionId} to {ObjectIndex}: {Result}", applicationId, collectionId, objectIndex, assignResult);
+
+            var filesResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
+            logger.LogTrace("[{ApplicationId}] Batch: set files mod for {CollectionId}: {Result}", applicationId, collectionId, filesResult);
+
+            var metaResult = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
+            logger.LogTrace("[{ApplicationId}] Batch: set meta mod for {CollectionId}: {Result}", applicationId, collectionId, metaResult);
+
+            await Task.CompletedTask.ConfigureAwait(false);
+        }).ConfigureAwait(false);
+    }
+
     protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)
     {
     }

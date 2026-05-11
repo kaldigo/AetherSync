@@ -4216,9 +4216,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 var penumbraCollection = EnsurePenumbraCollection();
                 if (penumbraCollection != Guid.Empty)
                 {
-                    await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, actorSnapshot.Value.ObjectIndex).ConfigureAwait(false);
-                    await _ipcManager.Penumbra.SetTemporaryModsAsync(Logger, applicationId, penumbraCollection, new Dictionary<string, string>(StringComparer.Ordinal)).ConfigureAwait(false);
-                    await _ipcManager.Penumbra.SetManipulationDataAsync(Logger, applicationId, penumbraCollection, string.Empty).ConfigureAwait(false);
+                    await _ipcManager.Penumbra.ApplyCollectionBatchAsync(Logger, applicationId, penumbraCollection, actorSnapshot.Value.ObjectIndex, new Dictionary<string, string>(StringComparer.Ordinal), string.Empty).ConfigureAwait(false);
                     StoreAppliedModState(penumbraCollection, new Dictionary<string, string>(StringComparer.Ordinal));
                     StoreAppliedManipulation(penumbraCollection, string.Empty);
                     clearedOwnedPenumbraState = true;

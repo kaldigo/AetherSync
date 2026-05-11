@@ -346,7 +346,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public async Task<IGameObject?> GetGposeTargetGameObjectAsync()
     {
-        return await _framework.RunOnFrameworkThread(GetGposeTargetGameObject).ConfigureAwait(false);
+        return await _framework.Run(GetGposeTargetGameObject).ConfigureAwait(false);
     }
 
     private unsafe IGameObject? GetGposeTargetGameObject()
@@ -756,14 +756,19 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return TryGetHashedCIDFromAddressInternal(address, out hashedCid);
         }
 
-        var result = _framework.RunOnFrameworkThread(() =>
+        return false;
+    }
+
+    public async Task<(bool Success, string HashedCid)> TryGetHashedCIDFromAddressAsync(nint address)
+    {
+        if (address == nint.Zero)
+            return (false, string.Empty);
+
+        return await _framework.Run(() =>
         {
             var success = TryGetHashedCIDFromAddressInternal(address, out var resolved);
             return (success, resolved);
-        }).GetAwaiter().GetResult();
-
-        hashedCid = result.resolved;
-        return result.success;
+        }).ConfigureAwait(false);
     }
 
     private unsafe bool TryGetHashedCIDFromAddressInternal(nint address, out string hashedCid)
@@ -985,7 +990,16 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 return;
             }
 
-            await _framework.RunOnFrameworkThread(act).ConfigureAwait(false);
+            await _framework.Run(act).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+    }
+
+    public async Task RunOnFrameworkThread(Func<Task> asyncAct, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+    {
+        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
+        await _performanceCollector.LogPerformance(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        {
+            await _framework.Run(asyncAct).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -999,7 +1013,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 return func.Invoke();
             }
 
-            return await _framework.RunOnFrameworkThread(func).ConfigureAwait(false);
+            return await _framework.Run(func).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1010,46 +1024,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return Task.CompletedTask;
         }
 
-        if (token.IsCancellationRequested)
-        {
-            return Task.FromCanceled(token);
-        }
-
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var remainingFrames = frameCount;
-        var cleanedUp = 0;
-        CancellationTokenRegistration cancellationRegistration = default;
-
-        void Cleanup()
-        {
-            if (Interlocked.Exchange(ref cleanedUp, 1) != 0)
-            {
-                return;
-            }
-
-            _framework.Update -= OnUpdate;
-            cancellationRegistration.Dispose();
-        }
-
-        void OnUpdate(IFramework _)
-        {
-            if (Interlocked.Decrement(ref remainingFrames) > 0)
-            {
-                return;
-            }
-
-            Cleanup();
-            tcs.TrySetResult();
-        }
-
-        cancellationRegistration = token.Register(() =>
-        {
-            Cleanup();
-            tcs.TrySetCanceled(token);
-        });
-
-        _framework.Update += OnUpdate;
-        return tcs.Task;
+        return _framework.DelayTicks(frameCount, token);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
