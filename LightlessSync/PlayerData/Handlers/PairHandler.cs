@@ -1819,8 +1819,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         CancellationToken token,
         int? penumbraAssignedObjectIndex)
     {
-        List<Task>? customizationTasks = null;
-
         foreach (var change in customizationChanges.EnumerateCustomizationChangesInOrder())
         {
             if (!_customizationLaneOperations.TryGetValue(change, out var customizationLaneOperation))
@@ -1829,23 +1827,15 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 continue;
             }
 
-            customizationTasks ??= [];
-            customizationTasks.Add(customizationLaneOperation(
+            await customizationLaneOperation(
                 handler,
                 objectKind,
                 realization,
                 applicationId,
                 token,
-                penumbraAssignedObjectIndex));
+                penumbraAssignedObjectIndex).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
         }
-
-        if (customizationTasks is null || customizationTasks.Count == 0)
-        {
-            return;
-        }
-
-        await Task.WhenAll(customizationTasks).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
     }
 
     private async Task ApplyCustomizationLaneCustomizeAsync(

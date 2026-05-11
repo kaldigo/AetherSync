@@ -1,6 +1,5 @@
 ﻿using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.PlayerData.Handlers;
-using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -10,14 +9,12 @@ namespace LightlessSync.Interop.Ipc;
 public class RedrawManager
 {
     private readonly LightlessMediator _lightlessMediator;
-    private readonly DalamudUtilService _dalamudUtil;
     private readonly SemaphoreSlim _redrawSemaphore = new(2, 2);
     private CancellationTokenSource _disposalCts = new();
 
-    public RedrawManager(LightlessMediator lightlessMediator, DalamudUtilService dalamudUtil)
+    public RedrawManager(LightlessMediator lightlessMediator)
     {
         _lightlessMediator = lightlessMediator;
-        _dalamudUtil = dalamudUtil;
     }
 
     public async Task RunWithRedrawSlotAsync(Func<CancellationToken, Task> action, CancellationToken token)
@@ -49,7 +46,7 @@ public class RedrawManager
 
             if (!_disposalCts.Token.IsCancellationRequested)
             {
-                var drawCompleted = await _dalamudUtil.WaitWhileCharacterIsDrawing(logger, handler, applicationId, 30000, combinedToken).ConfigureAwait(false);
+                var drawCompleted = await WaitWhileRedrawTargetIsDrawing(logger, handler, applicationId, 30000, combinedToken).ConfigureAwait(false);
                 if (!drawCompleted)
                 {
                     logger.LogDebug("[{applicationId}] Redraw draw wait did not complete for {handler}", applicationId, handler);
@@ -59,6 +56,58 @@ public class RedrawManager
         finally
         {
             _lightlessMediator.Publish(new PenumbraEndRedrawMessage(handler.Address));
+        }
+    }
+
+    private static async Task<bool> WaitWhileRedrawTargetIsDrawing(ILogger logger, GameObjectHandler handler, Guid redrawId, int timeOut, CancellationToken token)
+    {
+        const int tick = 250;
+        int curWaitTime = 0;
+        var stillDrawing = false;
+
+        try
+        {
+            logger.LogTrace("[{redrawId}] Starting wait for {handler} redraw target to draw", redrawId, handler);
+            await Task.Delay(tick, token).ConfigureAwait(false);
+            curWaitTime += tick;
+
+            while (!token.IsCancellationRequested && curWaitTime < timeOut)
+            {
+                stillDrawing = await handler.IsTargetBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false);
+                if (!stillDrawing)
+                {
+                    break;
+                }
+
+                logger.LogTrace("[{redrawId}] Waiting for {handler} redraw target to finish drawing", redrawId, handler);
+                curWaitTime += tick;
+                await Task.Delay(tick, token).ConfigureAwait(false);
+            }
+
+            if (!stillDrawing)
+            {
+                logger.LogTrace("[{redrawId}] Redraw target finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
+                return true;
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                logger.LogTrace("[{redrawId}] Redraw target draw wait canceled after {curWaitTime}ms for {handler}", redrawId, curWaitTime, handler);
+                return false;
+            }
+
+            logger.LogDebug("[{redrawId}] Redraw target draw wait timeout for {handler} after {curWaitTime}ms", redrawId, handler, curWaitTime);
+            return false;
+        }
+        catch (AccessViolationException ex)
+        {
+            logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogTrace("[{redrawId}] Redraw target draw wait canceled for {handler}", redrawId, handler);
+            return false;
         }
     }
 

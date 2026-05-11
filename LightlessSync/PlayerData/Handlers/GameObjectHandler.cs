@@ -149,6 +149,11 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return await _dalamudUtil.RunOnFrameworkThread(IsBeingDrawn).ConfigureAwait(false);
     }
 
+    public async Task<bool> IsTargetBeingDrawnRunOnFrameworkAsync()
+    {
+        return await _dalamudUtil.RunOnFrameworkThread(IsTargetBeingDrawn).ConfigureAwait(false);
+    }
+
     public override string ToString()
     {
         var scope = _isPlayerRelated ? "Local" : "Other";
@@ -443,6 +448,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     {
         EnsureLatestObjectState();
         return _dalamudUtil.IsAnythingDrawing || CurrentDrawCondition != DrawCondition.None;
+    }
+
+    private bool IsTargetBeingDrawn()
+    {
+        EnsureLatestObjectState();
+        return CurrentDrawCondition != DrawCondition.None;
     }
 
     private void EnsureLatestObjectState()
