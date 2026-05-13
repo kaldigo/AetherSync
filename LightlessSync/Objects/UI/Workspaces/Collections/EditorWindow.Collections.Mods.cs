@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Collections;
+using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
 using static LightlessSync.Objects.UI.Components.CollectionStatusUi;
@@ -261,4 +262,45 @@ internal sealed partial class EditorWindow
 
         return false;
     }
+
+    private static string BuildObjectCollectionModOverrideLabel(int overrideCount)
+        => overrideCount == 0
+            ? "default settings"
+            : overrideCount == 1
+                ? "1 override"
+                : $"{overrideCount} overrides";
+
+    private bool IsObjectCollectionModRowExpanded(string collectionId, ObjectCollectionModSettings entry)
+        => _expandedCollectionModRows.Contains(BuildObjectCollectionModRowKey(collectionId, entry));
+
+    private void ToggleObjectCollectionModRowExpanded(string collectionId, ObjectCollectionModSettings entry)
+    {
+        string key = BuildObjectCollectionModRowKey(collectionId, entry);
+        if (!_expandedCollectionModRows.Add(key))
+        {
+            _expandedCollectionModRows.Remove(key);
+        }
+    }
+
+    private static string BuildObjectCollectionModRowKey(string collectionId, ObjectCollectionModSettings entry)
+        => $"{ObjectCollectionKeyUtility.NormalizeCollectionId(collectionId)}:{ObjectCollectionKeyUtility.NormalizeModDirectory(entry.ModDirectory)}";
+
+    private static bool MouseInAnyObjectCollectionModRowControl(
+        Vector2 priorityMin,
+        Vector2 priorityMax,
+        Vector2 enabledPos,
+        Vector2 removePos,
+        float buttonSize)
+    {
+        Vector2 mousePos = ImGui.GetMousePos();
+        return IsPointInsideRect(mousePos, priorityMin, priorityMax)
+            || IsPointInsideRect(mousePos, enabledPos, enabledPos + new Vector2(buttonSize, buttonSize))
+            || IsPointInsideRect(mousePos, removePos, removePos + new Vector2(buttonSize, buttonSize));
+    }
+
+    private static bool IsPointInsideRect(Vector2 point, Vector2 min, Vector2 max)
+        => point.X >= min.X
+            && point.X <= max.X
+            && point.Y >= min.Y
+            && point.Y <= max.Y;
 }
