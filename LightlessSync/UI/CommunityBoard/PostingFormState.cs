@@ -1,0 +1,221 @@
+using LightlessSync.API.Dto.CommunityBoard;
+using LightlessSync.Services.Profiles;
+
+namespace LightlessSync.UI.CommunityBoard;
+
+internal enum PostingLocationKind
+{
+    None,
+    House,
+    Aetheryte,
+    Custom,
+}
+
+internal enum PostingHouseKind
+{
+    Plot,
+    Apartment,
+}
+
+internal sealed class PostingFormState
+{
+    public string Title = string.Empty;
+    public string Description = string.Empty;
+    public DateTime StartLocal = DateTime.Now.AddHours(1);
+    public DateTime EndLocal = DateTime.Now.AddHours(5);
+    public HashSet<int> SelectedTagIds = new();
+    public bool IsNSFW;
+    public bool Open = true;
+
+    public bool AttachGroup;
+    public bool AttachTempGroup;
+    public string? SelectedOwnedGroupGid;
+    public string TempGroupPassword = string.Empty;
+
+    public byte[]? QueuedImage;
+    public string? ExistingImageUrl;
+    public bool ImageError;
+
+    public byte[]? QueuedBanner;
+    public string? ExistingBannerUrl;
+    public bool BannerError;
+
+    public PostingLocationKind LocationKind = PostingLocationKind.None;
+
+    public PostingHouseKind HouseKind = PostingHouseKind.Plot;
+    public ProfileHousingDistrict HouseDistrict = ProfileHousingDistrict.Mist;
+    public int HouseWard = 1;
+    public int HousePlot = 1;
+    public int HouseRoom = 1;
+    public bool ApartmentSubdivision;
+    public bool HouseLocked;
+
+    public uint AetheryteId;
+    public string LocationCustomString = string.Empty;
+
+    public string SubmitError = string.Empty;
+    public bool IsSubmitting;
+
+    public static PostingFormState FromExisting(PostingDto posting)
+    {
+        var state = new PostingFormState
+        {
+            Title = posting.Title,
+            Description = posting.Description,
+            StartLocal = posting.StartTime.LocalDateTime,
+            EndLocal = posting.EndTime.LocalDateTime,
+            IsNSFW = posting.IsNSFW,
+            Open = posting.Open,
+            AttachGroup = posting.HasTempGroup || !string.IsNullOrEmpty(posting.GroupGID),
+            AttachTempGroup = posting.HasTempGroup,
+            SelectedOwnedGroupGid = posting.HasTempGroup ? null : posting.GroupGID,
+            TempGroupPassword = posting.TempGroupPW ?? string.Empty,
+            ExistingImageUrl = posting.ImageUrl,
+            ExistingBannerUrl = posting.BannerImageUrl,
+        };
+
+        if (posting.Tags is { Length: > 0 })
+        {
+            foreach (var id in posting.Tags) state.SelectedTagIds.Add(id);
+        }
+
+        HydrateLocation(state, posting.Location);
+        return state;
+    }
+
+    private static void HydrateLocation(PostingFormState state, PostingLocationDto? loc)
+    {
+        if (loc is null)
+        {
+            state.LocationKind = PostingLocationKind.None;
+            return;
+        }
+
+        switch (loc.Type)
+        {
+            case 0:
+                state.LocationKind = PostingLocationKind.House;
+                state.HouseLocked = loc.IsHouseLocked;
+                state.HouseDistrict = DistrictFromTerritoryId(loc.TerritoryId);
+                state.HouseWard = Math.Clamp((int)Math.Max(1u, loc.WardId), 1, 30);
+                if (loc.HouseId == 100)
+                {
+                    state.HouseKind = PostingHouseKind.Apartment;
+                    state.HouseRoom = Math.Max(1, (int)loc.RoomId);
+                    state.ApartmentSubdivision = loc.Division == 2 || loc.IsSubDivision;
+                }
+                else
+                {
+                    state.HouseKind = PostingHouseKind.Plot;
+                    state.HousePlot = Math.Clamp((int)loc.PlotId, 1, 60);
+                }
+                break;
+            case 1:
+                state.LocationKind = PostingLocationKind.Aetheryte;
+                state.AetheryteId = loc.AetheryteId;
+                break;
+            case 2:
+                state.LocationKind = PostingLocationKind.Custom;
+                state.LocationCustomString = loc.CustomString ?? string.Empty;
+                break;
+            default:
+                state.LocationKind = PostingLocationKind.None;
+                break;
+        }
+    }
+
+    public PostingLocationDto? BuildLocation()
+    {
+        switch (LocationKind)
+        {
+            case PostingLocationKind.None:
+                return null;
+            case PostingLocationKind.House:
+                return BuildHouseLocation();
+            case PostingLocationKind.Aetheryte:
+                if (AetheryteId == 0) return null;
+                return new PostingLocationDto
+                {
+                    Type = 1,
+                    AetheryteId = AetheryteId,
+                };
+            case PostingLocationKind.Custom:
+                if (string.IsNullOrWhiteSpace(LocationCustomString)) return null;
+                return new PostingLocationDto
+                {
+                    Type = 2,
+                    CustomString = LocationCustomString.Trim(),
+                };
+            default:
+                return null;
+        }
+    }
+
+    private PostingLocationDto BuildHouseLocation()
+    {
+        var territory = TerritoryIdForDistrict(HouseDistrict);
+        var ward = (uint)Math.Clamp(HouseWard, 1, 30);
+
+        if (HouseKind == PostingHouseKind.Apartment)
+        {
+            return new PostingLocationDto
+            {
+                Type = 0,
+                TerritoryId = territory,
+                WardId = ward,
+                HouseId = 100,
+                RoomId = (uint)Math.Max(1, HouseRoom),
+                Division = ApartmentSubdivision ? 2u : 1u,
+                IsSubDivision = ApartmentSubdivision,
+                IsHouseLocked = HouseLocked,
+            };
+        }
+
+        var plot = (uint)Math.Clamp(HousePlot, 1, 60);
+        var sub = plot > 30;
+        return new PostingLocationDto
+        {
+            Type = 0,
+            TerritoryId = territory,
+            WardId = ward,
+            PlotId = plot,
+            Division = sub ? 2u : 1u,
+            IsSubDivision = sub,
+            IsHouseLocked = HouseLocked,
+        };
+    }
+
+    public static uint TerritoryIdForDistrict(ProfileHousingDistrict district) => district switch
+    {
+        ProfileHousingDistrict.Mist => 339u,
+        ProfileHousingDistrict.LavenderBeds => 340u,
+        ProfileHousingDistrict.Goblet => 341u,
+        ProfileHousingDistrict.Shirogane => 641u,
+        ProfileHousingDistrict.Empyreum => 979u,
+        _ => 339u,
+    };
+
+    public static ProfileHousingDistrict DistrictFromTerritoryId(uint territoryId) => territoryId switch
+    {
+        339u => ProfileHousingDistrict.Mist,
+        340u => ProfileHousingDistrict.LavenderBeds,
+        341u => ProfileHousingDistrict.Goblet,
+        641u => ProfileHousingDistrict.Shirogane,
+        979u => ProfileHousingDistrict.Empyreum,
+        _ => ProfileHousingDistrict.Mist,
+    };
+
+    public string? BuildImageBase64()
+    {
+        if (QueuedImage is { Length: > 0 })
+            return Convert.ToBase64String(QueuedImage);
+        return null;
+    }
+
+    public string? BuildBannerBase64()
+    {
+        if (QueuedBanner is { Length: > 0 })
+            return Convert.ToBase64String(QueuedBanner);
+        return null;
+    }
+}

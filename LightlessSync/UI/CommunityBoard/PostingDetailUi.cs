@@ -1,0 +1,813 @@
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data;
+using LightlessSync.API.Data.Extensions;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.CommunityBoard;
+using LightlessSync.API.Dto.Group;
+using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.Services;
+using LightlessSync.Services.CommunityBoard;
+using LightlessSync.Services.Profiles;
+using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Services;
+using LightlessSync.UI.Style;
+using LightlessSync.UI.Tags;
+using LightlessSync.Utils;
+using LightlessSync.WebAPI;
+using Microsoft.Extensions.Logging;
+using System.Numerics;
+
+namespace LightlessSync.UI.CommunityBoard;
+
+public class PostingDetailUi : WindowMediatorSubscriberBase
+{
+    private readonly ApiController _apiController;
+    private readonly UiSharedService _uiSharedService;
+    private readonly LightlessConfigService _configService;
+    private readonly CommunityBoardManager _manager;
+    private readonly PairUiService _pairUiService;
+    private readonly AnimatedHeader _animatedHeader = new();
+
+    private PostingDto _posting;
+    private byte[] _lastBytes = Array.Empty<byte>();
+    private byte[] _lastBannerBytes = Array.Empty<byte>();
+    private IDalamudTextureWrap? _textureWrap;
+    private IDalamudTextureWrap? _bannerTextureWrap;
+    private bool _imageFetchInFlight;
+    private bool _bannerFetchInFlight;
+
+    private string _passwordInput = string.Empty;
+    private string _joinError = string.Empty;
+    private bool _isJoining;
+    private bool _isDeleting;
+    private bool _confirmDeleteOpen;
+    private bool _passwordPromptOpen;
+
+    public PostingDetailUi(
+        ILogger<PostingDetailUi> logger,
+        LightlessMediator mediator,
+        UiSharedService uiSharedService,
+        LightlessConfigService configService,
+        ApiController apiController,
+        CommunityBoardManager manager,
+        PairUiService pairUiService,
+        PostingDto posting,
+        PerformanceCollectorService performanceCollectorService)
+        : base(logger, mediator,
+            $"Posting: {TrimTitle(posting.Title)}##LightlessSyncPostingDetail{posting.Guid:N}",
+            performanceCollectorService)
+    {
+        _apiController = apiController;
+        _uiSharedService = uiSharedService;
+        _configService = configService;
+        _manager = manager;
+        _pairUiService = pairUiService;
+        _posting = posting;
+
+        _animatedHeader.Height = 90f;
+        _animatedHeader.EnableBottomGradient = true;
+        _animatedHeader.GradientHeight = 110f;
+        _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
+
+        Flags = ImGuiWindowFlags.NoCollapse;
+        WindowBuilder.For(this)
+            .SetSizeConstraints(new Vector2(720f, 620f), new Vector2(1100f, 1200f))
+            .Apply();
+
+        IsOpen = true;
+
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
+        Mediator.Subscribe<CommunityBoardUpdatedMessage>(this, _ =>
+        {
+            var updated = _manager.FindByGuid(_posting.Guid);
+            if (updated != null)
+                _posting = updated;
+        });
+        Mediator.Subscribe<ClosePostingDetailMessage>(this, msg =>
+        {
+            if (msg.PostingGuid == _posting.Guid)
+                IsOpen = false;
+        });
+    }
+
+    public Guid PostingGuid => _posting.Guid;
+
+    public override void OnClose()
+    {
+        _animatedHeader.ClearParticles();
+        Mediator.Publish(new RemoveWindowMessage(this));
+        base.OnClose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing) return;
+        _textureWrap?.Dispose();
+        _textureWrap = null;
+        _bannerTextureWrap?.Dispose();
+        _bannerTextureWrap = null;
+    }
+
+    private static string TrimTitle(string title)
+        => string.IsNullOrEmpty(title) ? "Untitled" : (title.Length <= 40 ? title : title[..40] + "…");
+
+    protected override void DrawInternal()
+    {
+        EnsureTexture();
+        EnsureBannerTexture();
+
+        var contentWidth = ImGui.GetContentRegionAvail().X;
+        if (_bannerTextureWrap != null)
+        {
+            DrawBanner(contentWidth);
+        }
+        else
+        {
+            _animatedHeader.Draw(contentWidth, (_, _) => { });
+        }
+
+        ImGuiHelpers.ScaledDummy(28f);
+        using (_uiSharedService.UidFont.Push())
+        {
+            var size = ImGui.CalcTextSize(_posting.Title);
+            ImGui.SetCursorPosX((contentWidth - size.X) * 0.5f);
+            ImGui.TextUnformatted(string.IsNullOrEmpty(_posting.Title) ? "Untitled" : _posting.Title);
+        }
+
+        ImGuiHelpers.ScaledDummy(14f);
+        DrawByline();
+        ImGuiHelpers.ScaledDummy(8f);
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(14f);
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var actionBarReserved = 88f * scale;
+        var available = ImGui.GetContentRegionAvail();
+        var bodyHeight = MathF.Max(120f * scale, available.Y - actionBarReserved);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(48f, 8f) * scale))
+        using (var body = ImRaii.Child("##posting_body", new Vector2(-1f, bodyHeight), false, ImGuiWindowFlags.NoBackground))
+        {
+            if (body)
+            {
+                DrawHeroRow();
+                ImGuiHelpers.ScaledDummy(20f);
+
+                if (_posting.Tags is { Length: > 0 })
+                {
+                    DrawSectionLabel("TAGS");
+                    DrawTags();
+                    ImGuiHelpers.ScaledDummy(20f);
+                }
+
+                DrawSectionLabel("DETAILS");
+                DrawDetails();
+                ImGuiHelpers.ScaledDummy(20f);
+
+                DrawDescriptionBlock();
+            }
+        }
+
+        DrawActionBar();
+        DrawDeleteConfirmPopup();
+        DrawPasswordPrompt();
+    }
+
+    private void DrawSectionLabel(string label)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive") with { W = 0.85f }))
+            ImGui.TextUnformatted(label);
+
+        var draw = ImGui.GetWindowDrawList();
+        var lineStart = ImGui.GetCursorScreenPos() + new Vector2(0f, 2f * scale);
+        var lineEnd = lineStart + new Vector2(36f * scale, 0f);
+        draw.AddLine(lineStart, lineEnd, ImGui.GetColorU32(UIColors.Get("LightlessPurpleActive") with { W = 0.5f }), 1.5f * scale);
+        ImGuiHelpers.ScaledDummy(10f);
+    }
+
+    private bool IsOwn => string.Equals(_posting.UserUID, _apiController.UID, StringComparison.Ordinal);
+
+    private void EnsureTexture()
+    {
+        if (string.IsNullOrEmpty(_posting.ImageUrl))
+        {
+            _textureWrap?.Dispose();
+            _textureWrap = null;
+            _lastBytes = Array.Empty<byte>();
+            return;
+        }
+
+        if (_manager.TryGetImageBytes(_posting, out var bytes))
+        {
+            if (!_lastBytes.SequenceEqual(bytes))
+            {
+                _textureWrap?.Dispose();
+                _lastBytes = bytes;
+                _textureWrap = _uiSharedService.LoadImage(bytes);
+            }
+            return;
+        }
+
+        if (_imageFetchInFlight) return;
+        _imageFetchInFlight = true;
+        _ = Task.Run(async () =>
+        {
+            try { await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false); }
+            finally { _imageFetchInFlight = false; }
+        });
+    }
+
+    private void EnsureBannerTexture()
+    {
+        if (string.IsNullOrEmpty(_posting.BannerImageUrl))
+        {
+            _bannerTextureWrap?.Dispose();
+            _bannerTextureWrap = null;
+            _lastBannerBytes = Array.Empty<byte>();
+            return;
+        }
+
+        if (_manager.TryGetBannerBytes(_posting, out var bytes))
+        {
+            if (!_lastBannerBytes.SequenceEqual(bytes))
+            {
+                _bannerTextureWrap?.Dispose();
+                _lastBannerBytes = bytes;
+                _bannerTextureWrap = _uiSharedService.LoadImage(bytes);
+            }
+            return;
+        }
+
+        if (_bannerFetchInFlight) return;
+        _bannerFetchInFlight = true;
+        _ = Task.Run(async () =>
+        {
+            try { await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false); }
+            finally { _bannerFetchInFlight = false; }
+        });
+    }
+
+    private void DrawBanner(float contentWidth)
+    {
+        if (_bannerTextureWrap is null) return;
+        var aspect = _bannerTextureWrap.Size.Y / _bannerTextureWrap.Size.X;
+        var height = MathF.Min(contentWidth * aspect, 220f * ImGuiHelpers.GlobalScale);
+        ImGui.Image(_bannerTextureWrap.Handle, new Vector2(contentWidth, height));
+    }
+
+    private void DrawByline()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var line = $"{_posting.ServerId}  •  {PostingCard.FormatTimeRange(_posting)}";
+        var size = ImGui.CalcTextSize(line);
+        ImGui.SetCursorPosX((ImGui.GetContentRegionAvail().X - size.X) * 0.5f);
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.74f, 0.74f, 0.80f, 0.92f)))
+            ImGui.TextUnformatted(line);
+        ImGuiHelpers.ScaledDummy(scale);
+    }
+
+    private void DrawHeroRow()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var imgSize = 180f * scale;
+        var gap = 20f * scale;
+
+        if (_textureWrap != null)
+        {
+            ImGui.Image(_textureWrap.Handle, new Vector2(imgSize, imgSize));
+        }
+        else
+        {
+            using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.08f, 0.08f, 0.10f, 1f)))
+            using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.20f, 0.20f, 0.25f, 0.45f)))
+            using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f))
+            using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
+            using (ImRaii.Child("##posting_no_image", new Vector2(imgSize, imgSize), true,
+                ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+            {
+                using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.45f))
+                {
+                    var msg = "No image";
+                    var size = ImGui.CalcTextSize(msg);
+                    ImGui.SetCursorPos((new Vector2(imgSize, imgSize) - size) * 0.5f);
+                    ImGui.TextUnformatted(msg);
+                }
+            }
+        }
+
+        ImGui.SameLine(0f, gap);
+
+        using (var col = ImRaii.Child("##posting_summary",
+                   new Vector2(ImGui.GetContentRegionAvail().X, imgSize), false,
+                   ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        {
+            if (!col) return;
+
+            var hasDescription = !string.IsNullOrEmpty(_posting.Description);
+            var summary = hasDescription
+                ? TrimForPreview(_posting.Description, 240)
+                : "(No description provided.)";
+
+            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0f, 6f) * scale))
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, hasDescription ? 1f : 0.55f))
+            {
+                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+                ImGui.TextUnformatted(summary);
+                ImGui.PopTextWrapPos();
+            }
+        }
+    }
+
+    private static string TrimForPreview(string text, int maxChars)
+    {
+        var collapsed = text.Replace("\r", string.Empty).Replace('\n', ' ');
+        if (collapsed.Length <= maxChars) return collapsed;
+        return collapsed[..maxChars].TrimEnd() + "…";
+    }
+
+    private void DrawTags()
+    {
+        if (_posting.Tags is not { Length: > 0 }) return;
+
+        var defs = ProfileTagService.ResolveTags(_posting.Tags);
+        if (defs.Count == 0) return;
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var lineWidth = ImGui.GetContentRegionAvail().X;
+        var cursorX = 0f;
+        var padX = 8f * scale;
+        var padY = 3f * scale;
+        var gap = 6f * scale;
+
+        foreach (var def in defs)
+        {
+            var label = !string.IsNullOrEmpty(def.Text) ? def.Text! : "#";
+            var size = ImGui.CalcTextSize(label);
+            var pillW = size.X + (padX * 2f);
+            if (cursorX > 0f && cursorX + pillW > lineWidth)
+            {
+                ImGui.NewLine();
+                cursorX = 0f;
+            }
+            DrawTagPill(label, def, padX, padY, size);
+            ImGui.SameLine(0f, gap);
+            cursorX += pillW + gap;
+        }
+        ImGui.NewLine();
+    }
+
+    private static void DrawTagPill(string label, ProfileTagDefinition def, float padX, float padY, Vector2 textSize)
+    {
+        var bg = def.BackgroundColor ?? new Vector4(0.18f, 0.18f, 0.21f, 0.95f);
+        var border = def.BorderColor ?? new Vector4(0.40f, 0.40f, 0.50f, 0.65f);
+        var text = def.TextColor ?? new Vector4(1f, 1f, 1f, 1f);
+
+        var draw = ImGui.GetWindowDrawList();
+        var origin = ImGui.GetCursorScreenPos();
+        var size = new Vector2(textSize.X + (padX * 2f), textSize.Y + (padY * 2f));
+        var max = origin + size;
+        draw.AddRectFilled(origin, max, ImGui.GetColorU32(bg), 6f);
+        draw.AddRect(origin, max, ImGui.GetColorU32(border), 6f);
+        draw.AddText(new Vector2(origin.X + padX, origin.Y + padY), ImGui.GetColorU32(text), label);
+        ImGui.Dummy(size);
+    }
+
+    private void DrawDetails()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f, 10f) * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale))
+        {
+            using var table = ImRaii.Table("##posting_details", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX);
+            if (!table) return;
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            DrawLabelValue("World", _posting.ServerId.ToString());
+            ImGui.TableNextColumn();
+            DrawLabelValue("Visibility", _posting.IsNSFW ? "NSFW" : "SFW");
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            DrawLabelValue("Starts", _posting.StartTime.ToLocalTime().ToString("ddd MMM d, h:mm tt"));
+            ImGui.TableNextColumn();
+            DrawLabelValue("Ends", _posting.EndTime.ToLocalTime().ToString("ddd MMM d, h:mm tt"));
+
+            if (HasGroup)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                DrawSyncshellValue();
+                ImGui.TableNextColumn();
+                DrawLabelValue("Status", _posting.Open ? "Open" : "Closed");
+            }
+
+            if (_posting.Location is { } loc)
+            {
+                var locText = FormatLocation(loc);
+                if (!string.IsNullOrEmpty(locText))
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    DrawLabelValue("Location", locText);
+                }
+            }
+        }
+    }
+
+    private static string FormatLocation(API.Dto.CommunityBoard.PostingLocationDto loc)
+    {
+        switch (loc.Type)
+        {
+            case 0:
+                {
+                    var district = PostingFormState.DistrictFromTerritoryId(loc.TerritoryId);
+                    var districtName = district switch
+                    {
+                        ProfileHousingDistrict.LavenderBeds => "Lavender Beds",
+                        _ => district.ToString(),
+                    };
+                    var ward = loc.WardId == 0 ? 1u : loc.WardId;
+                    var sub = loc.IsSubDivision || loc.Division == 2 ? " (subdivision)" : string.Empty;
+                    var locked = loc.IsHouseLocked ? " — locked" : string.Empty;
+                    if (loc.HouseId == 100)
+                        return $"{districtName} Ward {ward} apartment, room {loc.RoomId}{sub}{locked}";
+                    return $"{districtName} Ward {ward} plot {loc.PlotId}{sub}{locked}";
+                }
+            case 1:
+                return loc.AetheryteId == 0 ? string.Empty : $"Aetheryte #{loc.AetheryteId}";
+            case 2:
+                return loc.CustomString ?? string.Empty;
+            default:
+                return string.Empty;
+        }
+    }
+
+    private static void DrawLabelValue(string label, string value)
+    {
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.58f, 0.58f, 0.66f, 0.78f)))
+            ImGui.TextUnformatted(label.ToUpperInvariant());
+        ImGuiHelpers.ScaledDummy(2f);
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.92f, 0.92f, 0.95f, 1f)))
+            ImGui.TextUnformatted(value);
+    }
+
+    private void DrawSyncshellValue()
+    {
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.58f, 0.58f, 0.66f, 0.78f)))
+            ImGui.TextUnformatted("SYNCSHELL");
+        ImGuiHelpers.ScaledDummy(2f);
+
+        var gid = string.IsNullOrEmpty(_posting.GroupGID) ? "(pending)" : _posting.GroupGID!;
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.92f, 0.92f, 0.95f, 1f)))
+            ImGui.TextUnformatted(gid);
+
+        if (_posting.HasTempGroup)
+        {
+            ImGui.SameLine();
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow") with { W = 0.9f }))
+                ImGui.TextUnformatted("(Temporary)");
+        }
+    }
+
+    private void DrawDescriptionBlock()
+    {
+        if (string.IsNullOrEmpty(_posting.Description)) return;
+
+        DrawSectionLabel("DESCRIPTION");
+
+        var scale = ImGuiHelpers.GlobalScale;
+
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.07f, 0.07f, 0.09f, 0.65f)))
+        using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.22f, 0.22f, 0.28f, 0.40f)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(18f, 14f) * scale))
+        using (var box = ImRaii.Child("##posting_desc", new Vector2(-1f, 0f), true,
+                   ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            if (!box) return;
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+            ImGui.TextUnformatted(_posting.Description);
+            ImGui.PopTextWrapPos();
+        }
+    }
+
+    private bool HasGroup => _posting.HasTempGroup || !string.IsNullOrEmpty(_posting.GroupGID);
+
+    private void DrawActionBar()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var inset = 32f * scale;
+        ImGui.Indent(inset);
+        try
+        {
+            ImGuiHelpers.ScaledDummy(8f);
+            ImGui.Separator();
+            ImGuiHelpers.ScaledDummy(12f);
+
+            if (IsOwn)
+            {
+                DrawOwnerActions();
+            }
+            else if (HasGroup || _apiController.IsModeratorOrAdmin)
+            {
+                DrawGuestActions();
+            }
+        }
+        finally
+        {
+            ImGui.Unindent(inset);
+        }
+    }
+
+    private void DrawOwnerActions()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var rightMargin = 32f * scale;
+        var deleteText = _isDeleting ? "Deleting…" : "Delete";
+        var editText = "Edit";
+        var profileText = "Open syncshell profile";
+        var showProfile = !string.IsNullOrEmpty(_posting.GroupGID);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(16f, 8f) * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(10f, 4f) * scale))
+        {
+            var deleteSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.TrashAlt, deleteText);
+            var editSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Edit, editText);
+            var profileSize = showProfile
+                ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.IdBadge, profileText)
+                : 0f;
+            var spacing = ImGui.GetStyle().ItemSpacing.X;
+            var total = deleteSize + editSize + spacing + (showProfile ? profileSize + spacing : 0);
+
+            ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - total - rightMargin);
+
+            if (showProfile)
+            {
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.IdBadge, profileText))
+                {
+                    Mediator.Publish(new GroupProfileOpenStandaloneMessage(new GroupData(_posting.GroupGID!)));
+                }
+                ImGui.SameLine();
+            }
+
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, editText))
+            {
+                Mediator.Publish(new OpenEditPostingMessage(_posting));
+            }
+            ImGui.SameLine();
+
+            using (ImRaii.PushColor(ImGuiCol.Button, new Vector4(0.45f, 0.18f, 0.18f, 0.85f)))
+            using (ImRaii.PushColor(ImGuiCol.ButtonHovered, new Vector4(0.58f, 0.22f, 0.22f, 0.95f)))
+            using (ImRaii.Disabled(_isDeleting))
+            {
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.TrashAlt, deleteText))
+                {
+                    _confirmDeleteOpen = true;
+                    ImGui.OpenPopup("##posting_delete_confirm");
+                }
+            }
+        }
+    }
+
+    private bool IsAlreadyInSyncshell()
+    {
+        if (string.IsNullOrEmpty(_posting.GroupGID)) return false;
+        return _pairUiService.GetSnapshot().Groups
+            .Any(g => string.Equals(g.Group.GID, _posting.GroupGID, StringComparison.Ordinal));
+    }
+
+    private void DrawGuestActions()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var alreadyMember = IsAlreadyInSyncshell();
+        var canShowJoin = !string.IsNullOrEmpty(_posting.GroupGID) || _posting.HasTempGroup;
+        var showProfile = !_posting.HasTempGroup && !string.IsNullOrEmpty(_posting.GroupGID);
+        var showAdminDelete = _apiController.IsModeratorOrAdmin;
+
+        var joinText = _isJoining ? "Joining…" : alreadyMember ? "Joined" : "Join syncshell";
+        var profileText = "Open syncshell profile";
+        var adminDeleteText = _isDeleting ? "Deleting…" : "Admin Delete";
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(16f, 8f) * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(10f, 4f) * scale))
+        {
+            var spacing = ImGui.GetStyle().ItemSpacing.X;
+            var profileSize = showProfile ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.IdBadge, profileText) : 0f;
+            var joinSize = canShowJoin ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.SignInAlt, joinText) : 0f;
+            var adminDeleteSize = showAdminDelete ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.TrashAlt, adminDeleteText) : 0f;
+
+            var total = 0f;
+            if (showProfile) total += profileSize;
+            if (canShowJoin) total += (total > 0 ? spacing : 0) + joinSize;
+            if (showAdminDelete) total += (total > 0 ? spacing : 0) + adminDeleteSize;
+
+            ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - total - (32f * scale));
+
+            if (showProfile)
+            {
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.IdBadge, profileText))
+                {
+                    Mediator.Publish(new GroupProfileOpenStandaloneMessage(new GroupData(_posting.GroupGID!)));
+                }
+            }
+
+            if (canShowJoin)
+            {
+                if (showProfile) ImGui.SameLine();
+                using (ImRaii.Disabled(_isJoining || alreadyMember))
+                {
+                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.SignInAlt, joinText))
+                    {
+                        _joinError = string.Empty;
+                        _passwordInput = string.Empty;
+                        if (_posting.GroupHasPassword)
+                        {
+                            _passwordPromptOpen = true;
+                            ImGui.OpenPopup("##posting_join_pw");
+                        }
+                        else
+                        {
+                            _ = ExecuteJoinAsync(string.Empty);
+                        }
+                    }
+                }
+                if (alreadyMember && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                {
+                    ImGui.SetTooltip("You are already in this Syncshell");
+                }
+            }
+
+            if (showAdminDelete)
+            {
+                if (showProfile || canShowJoin) ImGui.SameLine();
+                using (ImRaii.PushColor(ImGuiCol.Button, new Vector4(0.45f, 0.18f, 0.18f, 0.85f)))
+                using (ImRaii.PushColor(ImGuiCol.ButtonHovered, new Vector4(0.58f, 0.22f, 0.22f, 0.95f)))
+                using (ImRaii.Disabled(_isDeleting))
+                {
+                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.TrashAlt, adminDeleteText))
+                    {
+                        _confirmDeleteOpen = true;
+                        ImGui.OpenPopup("##posting_delete_confirm");
+                    }
+                }
+            }
+        }
+    }
+
+    private void DrawDeleteConfirmPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_delete_confirm", ref _confirmDeleteOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Are you sure you want to delete this posting?");
+        ImGui.TextDisabled("This cannot be undone.");
+        ImGuiHelpers.ScaledDummy(6f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.TrashAlt, "Delete"))
+        {
+            ImGui.CloseCurrentPopup();
+            _confirmDeleteOpen = false;
+            _ = ExecuteDeleteAsync();
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _confirmDeleteOpen = false;
+        }
+    }
+
+    private void DrawPasswordPrompt()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_join_pw", ref _passwordPromptOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted(_posting.HasTempGroup
+            ? "This posting uses a temporary syncshell."
+            : "This syncshell is password protected.");
+        ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
+        ImGui.InputTextWithHint("##posting_pw", "Password", ref _passwordInput, 64, ImGuiInputTextFlags.Password);
+
+        if (!string.IsNullOrEmpty(_joinError))
+        {
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                ImGui.TextWrapped(_joinError);
+        }
+
+        ImGuiHelpers.ScaledDummy(4f);
+
+        using (ImRaii.Disabled(_isJoining || string.IsNullOrEmpty(_passwordInput)))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.SignInAlt, _isJoining ? "Joining…" : "Join"))
+            {
+                _ = ExecuteJoinAsync(_passwordInput);
+            }
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _passwordPromptOpen = false;
+        }
+    }
+
+    private async Task ExecuteDeleteAsync()
+    {
+        if (_isDeleting) return;
+
+        if (!IsOwn && !_apiController.IsModeratorOrAdmin)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Insufficient Permissions",
+                "You don't have permission to delete this posting.",
+                NotificationType.Warning,
+                TimeSpan.FromSeconds(5)));
+            return;
+        }
+
+        _isDeleting = true;
+        try
+        {
+            await _apiController.CommunityBoardDeletePosting(_posting.Guid).ConfigureAwait(false);
+            var world = _manager.LastWorld;
+            if (world != null)
+                await _manager.RefreshAsync(world.Value).ConfigureAwait(false);
+            IsOpen = false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed deleting posting {guid}", _posting.Guid);
+        }
+        finally
+        {
+            _isDeleting = false;
+        }
+    }
+
+    private async Task ExecuteJoinAsync(string password)
+    {
+        if (_isJoining) return;
+        _isJoining = true;
+        _joinError = string.Empty;
+
+        try
+        {
+            if (string.IsNullOrEmpty(_posting.GroupGID))
+            {
+                _joinError = "This posting does not have a syncshell attached.";
+                return;
+            }
+
+            var info = await _apiController.GroupJoin(
+                new GroupPasswordDto(new GroupData(_posting.GroupGID), password)).ConfigureAwait(false);
+
+            if (info is not { Success: true })
+            {
+                _joinError = "Could not join. Check the password and try again.";
+                return;
+            }
+
+            var defaults = _apiController.DefaultPermissions!;
+            var perms = GroupUserPreferredPermissions.NoneSet;
+            perms.SetDisableSounds(defaults.DisableGroupSounds);
+            perms.SetDisableAnimations(defaults.DisableGroupAnimations);
+            perms.SetDisableVFX(defaults.DisableGroupVFX);
+
+            await _apiController.GroupJoinFinalize(new GroupJoinDto(info.Group, password, perms)).ConfigureAwait(false);
+
+            _passwordPromptOpen = false;
+            ImGui.CloseCurrentPopup();
+
+            var label = string.IsNullOrEmpty(info.Group.AliasOrGID) ? "the syncshell" : info.Group.AliasOrGID;
+            Mediator.Publish(new NotificationMessage(
+                "Joined syncshell",
+                $"You're now in {label}.",
+                NotificationType.Info,
+                TimeSpan.FromSeconds(5)));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed joining group from posting {guid}", _posting.Guid);
+            _joinError = "Something went wrong. Please try again.";
+        }
+        finally
+        {
+            _isJoining = false;
+        }
+    }
+}

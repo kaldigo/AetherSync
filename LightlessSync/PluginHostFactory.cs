@@ -151,6 +151,7 @@ internal static class PluginHostFactory
             return ui;
         });
         services.AddSingleton<LightlessProfileManager>();
+        services.AddSingleton<LightlessSync.Services.CommunityBoard.CommunityBoardManager>();
         services.AddSingleton<OptimizationQueueThresholdService>();
         services.AddSingleton<AssetReadinessService>();
         services.AddSingleton<TextureProcessingQueue>();
@@ -657,6 +658,9 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, JoinSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, CreateSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, EventViewerUI>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.CommunityBoardUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.CreatePostingUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.EditPostingUi>();
         services.AddScoped<WindowMediatorSubscriberBase, PerformanceGraphUi>();
         services.AddScoped<WindowMediatorSubscriberBase, CharaDataHubUi>();
         services.AddScoped<WindowMediatorSubscriberBase, UpdateNotesUi>();

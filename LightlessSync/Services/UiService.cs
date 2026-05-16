@@ -4,6 +4,7 @@ using Dalamud.Interface.Windowing;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
 
@@ -171,6 +172,20 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
+        });
+
+        Mediator.Subscribe<OpenPostingDetailMessage>(this, msg =>
+        {
+            var existing = _createdWindows.Find(p => p is PostingDetailUi ui && ui.PostingGuid == msg.Posting.Guid);
+            if (existing is PostingDetailUi found)
+            {
+                found.IsOpen = true;
+                return;
+            }
+
+            var window = _uiFactory.CreatePostingDetailUi(msg.Posting);
+            _createdWindows.Add(window);
+            _windowSystem.AddWindow(window);
         });
 
         Mediator.Subscribe<RemoveWindowMessage>(this, (msg) =>
