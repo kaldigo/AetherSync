@@ -140,9 +140,10 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
                 continue;
             }
 
-            redirectBuilder.Add(new ObjectPathRedirection(
-                requestedPath,
-                resolvedPath));
+            if (ObjectPathRedirectionUtility.TryCreate(requestedPath, resolvedPath, out ObjectPathRedirection redirect))
+            {
+                redirectBuilder.Add(redirect);
+            }
         }
 
         return new ObjectCollectionResolveResult
@@ -190,9 +191,7 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         Queue<string> pendingPaths,
         string path)
     {
-        string normalizedPath = ObjectPathRules.NormalizeGamePath(path);
-        if (normalizedPath.Length == 0
-            || !ObjectPathRules.IsSupportedObjectResourcePath(normalizedPath)
+        if (!ObjectPathRules.TryNormalizeSupportedObjectResourcePath(path, out string normalizedPath)
             || !reachablePaths.Add(normalizedPath))
         {
             return;
@@ -208,8 +207,8 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
         Dictionary<string, CollectionResourceView> viewsByRoot = new(StringComparer.OrdinalIgnoreCase);
         foreach (ObjectSnapshot snapshot in usageSnapshots)
         {
-            string rootPath = ObjectPathRules.NormalizeGamePath(ObjectSnapshotUtility.GetRootResourcePath(snapshot));
-            if (rootPath.Length == 0 || viewsByRoot.ContainsKey(rootPath))
+            if (!ObjectPathRules.TryNormalizeGamePath(ObjectSnapshotUtility.GetRootResourcePath(snapshot), out string rootPath)
+             || viewsByRoot.ContainsKey(rootPath))
             {
                 continue;
             }
@@ -255,9 +254,8 @@ internal sealed class ObjectCollectionResolver : IObjectCollectionResolver
             }
         }
 
-        return viewRedirects
-            .OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value))
-            .ToImmutableArray();
+        return ObjectPathRedirectionUtility.CreateStableList(
+            viewRedirects.Select(static pair =>
+                new ObjectPathRedirection(pair.Key, pair.Value)));
     }
 }

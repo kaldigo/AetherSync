@@ -21,8 +21,7 @@ internal sealed record ObjectCollectionResolveData
 
     public bool TryResolvePath(string requestedPath, out ObjectResolvedPath resolvedPath)
     {
-        string normalizedRequestedPath = ObjectResourcePathUtility.NormalizeGamePath(requestedPath);
-        if (normalizedRequestedPath.Length > 0
+        if (ObjectResourcePathUtility.TryNormalizeGamePath(requestedPath, out string normalizedRequestedPath)
          && Redirects.TryGetValue(normalizedRequestedPath, out ObjectResolvedPath resolvedSource))
         {
             resolvedPath = resolvedSource;
@@ -35,8 +34,7 @@ internal sealed record ObjectCollectionResolveData
 
     public bool TryGetResourceRevision(string rootResourcePath, out long revision)
     {
-        string normalizedRootPath = ObjectResourcePathUtility.NormalizeGamePath(rootResourcePath);
-        if (normalizedRootPath.Length > 0
+        if (ObjectResourcePathUtility.TryNormalizeGamePath(rootResourcePath, out string normalizedRootPath)
          && ResourceRevisions.TryGetValue(normalizedRootPath, out CollectionResourceRevision? resourceRevision)
          && resourceRevision is not null)
         {
@@ -347,8 +345,7 @@ internal sealed class ObjectResolvedCollectionStore : IObjectResolvedCollectionS
             = ImmutableDictionary.CreateBuilder<string, CollectionResourceRevision>(StringComparer.OrdinalIgnoreCase);
         foreach (CollectionResourceView view in resourceViews)
         {
-            string rootPath = ObjectResourcePathUtility.NormalizeGamePath(view.RootPath);
-            if (rootPath.Length == 0)
+            if (!ObjectResourcePathUtility.TryNormalizeGamePath(view.RootPath, out string rootPath))
             {
                 continue;
             }

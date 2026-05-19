@@ -78,7 +78,7 @@ internal sealed class ObjectSelectionGeometryCache
     public bool TryGetGeometry(string modelPath, out ObjectSelectionGeometry geometry)
     {
         geometry = null!;
-        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out var normalizedPath))
         {
             return false;
         }
@@ -97,7 +97,7 @@ internal sealed class ObjectSelectionGeometryCache
 
     public void Touch(string modelPath)
     {
-        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out var normalizedPath))
         {
             return;
         }
@@ -212,12 +212,6 @@ internal sealed class ObjectSelectionGeometryCache
                 previewGeometry.Indices),
             LastTouchedUtc = touchedUtc,
         };
-
-    private static bool TryNormalizeModelPath(string modelPath, out string normalizedPath)
-    {
-        normalizedPath = ObjectResourcePathUtility.NormalizeTrackedPath(modelPath);
-        return !string.IsNullOrWhiteSpace(normalizedPath);
-    }
 
     private void TrimExpiredUnsafe(DateTime nowUtc)
     {

@@ -1,4 +1,4 @@
-using System.Text;
+using LightlessSync.Objects.Utils;
 
 namespace LightlessSync.Objects.UI.Settings;
 
@@ -11,7 +11,7 @@ internal static class SearchService
             return new SearchQuery([]);
         }
 
-        return new SearchQuery(Tokenize(searchText));
+        return new SearchQuery(ObjectSearchTermUtility.BuildSearchTokens(searchText));
     }
 
     public static SearchResult Filter(
@@ -117,92 +117,5 @@ internal static class SearchService
             entry.Definition.Keywords);
 
     private static bool MatchesText(SearchQuery query, params string[] values)
-    {
-        foreach (string token in query.Tokens)
-        {
-            var matched = false;
-            foreach (string value in values)
-            {
-                if (MatchesValue(token, value))
-                {
-                    matched = true;
-                    break;
-                }
-            }
-
-            if (!matched)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool MatchesValue(string token, string value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return false;
-        }
-
-        if (Normalize(value).Contains(token, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        foreach (string valueToken in Tokenize(value))
-        {
-            if (valueToken.Contains(token, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string[] Tokenize(string value)
-    {
-        HashSet<string> tokens = new(StringComparer.Ordinal);
-        StringBuilder builder = new(value.Length);
-        foreach (char character in value)
-        {
-            if (char.IsLetterOrDigit(character))
-            {
-                builder.Append(char.ToLowerInvariant(character));
-                continue;
-            }
-
-            AddToken(tokens, builder);
-        }
-
-        AddToken(tokens, builder);
-        return tokens.ToArray();
-    }
-
-    private static string Normalize(string value)
-    {
-        StringBuilder builder = new(value.Length);
-        foreach (char character in value)
-        {
-            if (char.IsLetterOrDigit(character))
-            {
-                builder.Append(char.ToLowerInvariant(character));
-            }
-        }
-
-        return builder.ToString();
-    }
-
-    private static void AddToken(HashSet<string> tokens, StringBuilder builder)
-    {
-        if (builder.Length == 0)
-        {
-            return;
-        }
-
-        tokens.Add(builder.ToString());
-        builder.Clear();
-    }
+        => ObjectSearchTermUtility.MatchesSearchText(ObjectSearchTermUtility.BuildSearchText(values), query.Tokens);
 }

@@ -284,16 +284,10 @@ internal sealed class ObjectPersistenceState : IObjectPersistenceState
     {
         if (snapshot.LayoutId.HasValue && _layoutManager.GetDefaultLayoutId() == snapshot.LayoutId)
         {
-            return new ObjectSceneSource(
-                ObjectSceneSourceKind.DefaultLayout,
-                snapshot.LayoutId,
-                snapshot.LayoutId.Value.ToString("D"));
+            return ObjectSceneSource.CreateDefaultLayout(snapshot.LayoutId.Value);
         }
 
-        return new ObjectSceneSource(
-            ObjectSceneSourceKind.Standalone,
-            snapshot.LayoutId,
-            string.Empty);
+        return ObjectSceneSource.CreateStandalone(snapshot.LayoutId);
     }
 
     public void UpsertPersistedSnapshot(ObjectSnapshot snapshot)

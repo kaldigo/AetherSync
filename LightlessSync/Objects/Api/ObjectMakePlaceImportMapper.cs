@@ -1,4 +1,4 @@
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using Dalamud.Plugin.Services;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
@@ -9,7 +9,8 @@ namespace LightlessSync.Objects.Api;
 
 internal sealed class ObjectMakePlaceImportMapper(
     IObjectCatalogService catalogService,
-    IObjectKindService objectKindService)
+    IObjectKindService objectKindService,
+    IFramework framework)
 {
     private IndoorFurnitureLookup? _indoorFurnitureLookup;
     private IReadOnlyList<StainSwatch>? _stainSwatches;
@@ -211,19 +212,15 @@ internal sealed class ObjectMakePlaceImportMapper(
             return _stainSwatches;
         }
 
-        List<StainSwatch> swatches = [];
-        for (byte objectStainIndex = 1; objectStainIndex < SharedGroupLayoutInstance.ObjectStainCount; objectStainIndex++)
+        IReadOnlyList<FurnitureStainColor> nativeStainColors = FurnitureStainColorUtility.CaptureNativeColors(framework);
+        List<StainSwatch> swatches = new(nativeStainColors.Count);
+        foreach (FurnitureStainColor nativeStainColor in nativeStainColors)
         {
-            unsafe
-            {
-                var nativeColor = SharedGroupLayoutInstance.GetObjectStainColorByIndex(objectStainIndex);
-                if (nativeColor == null)
-                {
-                    continue;
-                }
-
-                swatches.Add(new StainSwatch(objectStainIndex, nativeColor->R, nativeColor->G, nativeColor->B));
-            }
+            swatches.Add(new StainSwatch(
+                nativeStainColor.StainId,
+                nativeStainColor.Color.R,
+                nativeStainColor.Color.G,
+                nativeStainColor.Color.B));
         }
 
         _stainSwatches = swatches;

@@ -443,15 +443,14 @@ internal sealed class ObjectScene : IObjectScene
         long currentCollectionRevision = _collectionStore.GetCollectionRevision(
             desiredRequest.Snapshot.CollectionId,
             ObjectSnapshotUtility.GetRootResourcePath(desiredRequest.Snapshot));
-        if (entry.ResourceCollectionRevision == currentCollectionRevision)
+        if (entry.ResourceCollection.MatchesCurrentRevision(currentCollectionRevision))
         {
             return ActiveEntryReuseStatus.Reused;
         }
 
-        if (entry.ResourceCollectionRevision == ObjectSceneEntry.PendingResourceCollectionRevision
-         && currentCollectionRevision == 0)
+        if (entry.ResourceCollection.IsPendingWithoutRuntimeRevision(currentCollectionRevision))
         {
-            UpsertEntryCollectionRevision(entry, currentCollectionRevision);
+            UpsertEntryResourceCollection(entry, SceneResourceCollectionState.Current(currentCollectionRevision));
             return ActiveEntryReuseStatus.Reused;
         }
 
@@ -467,16 +466,16 @@ internal sealed class ObjectScene : IObjectScene
                 return ActiveEntryReuseStatus.Rejected;
         }
 
-        UpsertEntryCollectionRevision(entry, currentCollectionRevision);
+        UpsertEntryResourceCollection(entry, SceneResourceCollectionState.Current(currentCollectionRevision));
         return ActiveEntryReuseStatus.Reused;
     }
 
-    private void UpsertEntryCollectionRevision(ObjectSceneEntry entry, long resourceCollectionRevision)
+    private void UpsertEntryResourceCollection(ObjectSceneEntry entry, SceneResourceCollectionState resourceCollection)
         => _sceneState.UpsertEntry(new ObjectSceneEntry
         {
             SceneObject = entry.SceneObject,
             Source = entry.Source,
-            ResourceCollectionRevision = resourceCollectionRevision,
+            ResourceCollection = resourceCollection,
         });
 
     private bool TryCreateInactiveRuntimeStateSnapshot(

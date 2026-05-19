@@ -93,30 +93,23 @@ internal static class ObjectLayoutJsonSerializer
         return true;
     }
 
-    public static ObjectLayoutAutosaveDocument BuildAutosaveDocument(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<string> folders,
-        IReadOnlyDictionary<string, string> folderColors,
-        Guid? defaultLayoutId,
-        string name,
-        long persistentRevision,
-        DateTime savedAtUtc)
+    public static ObjectLayoutAutosaveDocument BuildAutosaveDocument(ObjectPersistentWorkspaceSnapshot workspace)
     {
         IReadOnlyList<string> orderedFolders = ObjectFolderUtility.OrderFolders(
-            folders.Concat(objects.Select(static snapshot => snapshot.FolderPath)));
+            workspace.Folders.Concat(workspace.Objects.Select(static snapshot => snapshot.FolderPath)));
 
         return new ObjectLayoutAutosaveDocument
         {
             DocumentKind = ObjectLayoutAutosaveDocument.DocumentKindValue,
             FormatVersion = ObjectLayoutAutosaveDocument.CurrentFormatVersion,
-            SavedAtUtc = savedAtUtc,
-            PersistentRevision = persistentRevision,
-            DefaultLayoutId = defaultLayoutId,
-            Name = ObjectStringUtility.TrimOrFallback(name, "Current object workspace"),
-            Objects = objects.Select(BuildLayoutFileObject).ToList(),
+            SavedAtUtc = workspace.CapturedAtUtc,
+            PersistentRevision = workspace.Revision,
+            DefaultLayoutId = workspace.DefaultLayoutId,
+            Name = ObjectStringUtility.TrimOrFallback(workspace.Name, "Current object workspace"),
+            Objects = workspace.Objects.Select(BuildLayoutFileObject).ToList(),
             Folders = [.. orderedFolders],
             FolderColors = new Dictionary<string, string>(
-                ObjectFolderUtility.OrderFolderColorMap(folderColors, orderedFolders),
+                ObjectFolderUtility.OrderFolderColorMap(workspace.FolderColors, orderedFolders),
                 StringComparer.OrdinalIgnoreCase),
         };
     }

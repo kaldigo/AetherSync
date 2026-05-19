@@ -70,17 +70,25 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         public bool KeepingLastGoodSnapshot { get; set; }
         public int RedirectCount { get; set; }
         public long MaterializationGeneration { get; set; } = 1;
-        public long LastResolvedMaterializationGeneration { get; set; }
-        public string LastMaterializedUsageSignature { get; set; } = string.Empty;
         public Dictionary<Guid, ObjectSnapshot> TrackedSnapshots { get; } = [];
         public long InvalidationVersion { get; set; } = 1;
-        public long ResolvedInvalidationVersion { get; set; }
         public long UsageGeneration { get; set; } = 1;
-        public string PendingUsageSignature { get; set; } = string.Empty;
-        public long PendingMaterializationGeneration { get; set; }
-        public long PendingInvalidationVersion { get; set; }
-        public bool PendingForceRuntimeRefresh { get; set; }
+        public CollectionMaterializationStamp CurrentMaterialization { get; set; } = CollectionMaterializationStamp.Empty;
+        public CollectionMaterializationStamp PendingMaterialization { get; set; } = CollectionMaterializationStamp.Empty;
+        public bool ForceNextRuntimeRefresh { get; set; }
         public CancellationTokenSource? ResolveCancellation { get; set; }
+    }
+
+    private readonly record struct CollectionMaterializationStamp(
+        string UsageSignature,
+        long MaterializationGeneration,
+        long InvalidationVersion)
+    {
+        public static CollectionMaterializationStamp Empty { get; } = new(string.Empty, 0, 0);
+
+        public bool MatchesUsage(string usageSignature, long materializationGeneration)
+            => MaterializationGeneration == materializationGeneration
+                && string.Equals(UsageSignature, usageSignature, StringComparison.Ordinal);
     }
 
     private const string IdleStatusText = "collection is idle until assigned to an object";
@@ -319,7 +327,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
 
         bool shouldResolve;
         ObjectCollectionMaterializationState materializationState;
-        long invalidationVersion;
+        CollectionMaterializationStamp materializationStamp;
         lock (_stateLock)
         {
             if (!_collections.TryGetValue(normalizedCollectionId, out CollectionState? state))
@@ -327,9 +335,9 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
                 return ObjectCollectionMaterializationState.Current;
             }
 
-            invalidationVersion = state.InvalidationVersion;
-            bool isCurrent = IsMaterializedLocked(state, usage.Signature, invalidationVersion);
-            bool hasPendingResolve = HasPendingResolveLocked(state, usage.Signature, invalidationVersion);
+            materializationStamp = CreateMaterializationStampLocked(state, usage.Signature);
+            bool isCurrent = IsMaterializedLocked(state, materializationStamp);
+            bool hasPendingResolve = HasPendingResolveLocked(state, materializationStamp);
             shouldResolve = forceResolve || (!isCurrent && !hasPendingResolve);
             materializationState = isCurrent && !forceResolve
                 ? ObjectCollectionMaterializationState.Current
@@ -342,7 +350,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
                 state.KeepingLastGoodSnapshot = false;
                 if (forceResolve)
                 {
-                    state.PendingForceRuntimeRefresh = true;
+                    state.ForceNextRuntimeRefresh = true;
                 }
             }
         }
@@ -350,7 +358,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         if (shouldResolve)
         {
             RaiseCollectionsChanged();
-            ScheduleResolve(normalizedCollectionId, usage, invalidationVersion);
+            ScheduleResolve(normalizedCollectionId, usage, materializationStamp);
         }
 
         return materializationState;
@@ -506,13 +514,9 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         state.Warnings = [];
         state.KeepingLastGoodSnapshot = false;
         state.RedirectCount = 0;
-        state.LastResolvedMaterializationGeneration = 0;
-        state.LastMaterializedUsageSignature = string.Empty;
-        state.ResolvedInvalidationVersion = 0;
-        state.PendingUsageSignature = string.Empty;
-        state.PendingMaterializationGeneration = 0;
-        state.PendingInvalidationVersion = 0;
-        state.PendingForceRuntimeRefresh = false;
+        state.CurrentMaterialization = CollectionMaterializationStamp.Empty;
+        state.PendingMaterialization = CollectionMaterializationStamp.Empty;
+        state.ForceNextRuntimeRefresh = false;
     }
 
     private bool ClearTrackedUsageLocked(CollectionState state)
@@ -659,7 +663,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
 
                 if (forceRuntimeRefresh)
                 {
-                    state.PendingForceRuntimeRefresh = true;
+                    state.ForceNextRuntimeRefresh = true;
                 }
 
                 trackedCollectionIds.Add(collectionId);
@@ -672,7 +676,10 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private void ScheduleResolve(string collectionId, CollectionUsage usage, long invalidationVersion)
+    private void ScheduleResolve(
+        string collectionId,
+        CollectionUsage usage,
+        CollectionMaterializationStamp materializationStamp)
     {
         if (IsDisposing)
         {
@@ -681,7 +688,6 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
 
         CancellationTokenSource cancellation;
         CancellationToken cancellationToken;
-        long materializationGeneration;
         lock (_stateLock)
         {
             if (IsDisposing || !_collections.TryGetValue(collectionId, out CollectionState? state))
@@ -693,17 +699,19 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
             cancellation = new CancellationTokenSource();
             cancellationToken = cancellation.Token;
             state.ResolveCancellation = cancellation;
-            state.PendingUsageSignature = usage.Signature;
-            materializationGeneration = state.MaterializationGeneration;
-            state.PendingMaterializationGeneration = materializationGeneration;
-            state.PendingInvalidationVersion = invalidationVersion;
+            state.PendingMaterialization = materializationStamp;
         }
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await ResolveCollectionAsync(collectionId, usage, cancellation, cancellationToken, materializationGeneration, invalidationVersion).ConfigureAwait(false);
+                await ResolveCollectionAsync(
+                    collectionId,
+                    usage,
+                    cancellation,
+                    cancellationToken,
+                    materializationStamp).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -711,7 +719,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
             }
             catch (Exception ex)
             {
-                HandleResolveFailure(collectionId, usage, cancellation, materializationGeneration, invalidationVersion, ex);
+                HandleResolveFailure(collectionId, usage, cancellation, materializationStamp, ex);
             }
             finally
             {
@@ -725,8 +733,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         CollectionUsage usage,
         CancellationTokenSource resolveCancellation,
         CancellationToken cancellationToken,
-        long materializationGeneration,
-        long invalidationVersion)
+        CollectionMaterializationStamp materializationStamp)
     {
         ObjectCollection record;
         lock (_stateLock)
@@ -755,24 +762,18 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         {
             if (IsDisposing
                 || !_collections.TryGetValue(collectionId, out CollectionState? state)
-                || !CanApplyResolveResultLocked(state, usage, resolveCancellation, materializationGeneration, invalidationVersion))
+                || !CanApplyResolveResultLocked(state, usage, resolveCancellation, materializationStamp))
             {
                 return;
             }
 
             bool keepLastGoodSnapshot = resolveResult.KeepLastGoodSnapshot
-                && state.LastResolvedMaterializationGeneration == state.MaterializationGeneration
-                && string.Equals(state.LastMaterializedUsageSignature, usage.Signature, StringComparison.Ordinal)
+                && state.CurrentMaterialization.MatchesUsage(usage.Signature, state.MaterializationGeneration)
                 && _resolvedCollectionStore.TryGetCollection(state.Record.CollectionId, out _);
 
-            state.LastResolvedMaterializationGeneration = materializationGeneration;
-            state.LastMaterializedUsageSignature = usage.Signature;
-            state.ResolvedInvalidationVersion = invalidationVersion;
-            state.PendingUsageSignature = string.Empty;
-            state.PendingMaterializationGeneration = 0;
-            state.PendingInvalidationVersion = 0;
-            forceRuntimeRefresh = state.PendingForceRuntimeRefresh;
-            state.PendingForceRuntimeRefresh = false;
+            AcceptMaterializationLocked(state, materializationStamp);
+            forceRuntimeRefresh = state.ForceNextRuntimeRefresh;
+            state.ForceNextRuntimeRefresh = false;
             state.ResolveState = resolveResult.ResolveState;
             state.StatusText = resolveResult.StatusText;
             state.Warnings = resolveResult.Warnings;
@@ -793,9 +794,9 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
             && _resolvedCollectionStore.TryGetCollection(runtimeCollectionId, out ObjectCollectionResolveData existingRuntimeCollection))
         {
             shouldRegisterRuntimeCollection = true;
-            runtimeRedirects = existingRuntimeCollection.Redirects
-                .Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value))
-                .ToList();
+            runtimeRedirects = ObjectPathRedirectionUtility.CreateStableList(
+                existingRuntimeCollection.Redirects.Select(static pair =>
+                    new ObjectPathRedirection(pair.Key, pair.Value)));
         }
 
         if (shouldRegisterRuntimeCollection)
@@ -822,8 +823,7 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         string collectionId,
         CollectionUsage usage,
         CancellationTokenSource resolveCancellation,
-        long materializationGeneration,
-        long invalidationVersion,
+        CollectionMaterializationStamp materializationStamp,
         Exception ex)
     {
         string runtimeCollectionId = string.Empty;
@@ -831,18 +831,13 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         {
             if (IsDisposing
                 || !_collections.TryGetValue(collectionId, out CollectionState? state)
-                || !CanApplyResolveResultLocked(state, usage, resolveCancellation, materializationGeneration, invalidationVersion))
+                || !CanApplyResolveResultLocked(state, usage, resolveCancellation, materializationStamp))
             {
                 return;
             }
 
-            state.LastResolvedMaterializationGeneration = materializationGeneration;
-            state.LastMaterializedUsageSignature = usage.Signature;
-            state.ResolvedInvalidationVersion = invalidationVersion;
-            state.PendingUsageSignature = string.Empty;
-            state.PendingMaterializationGeneration = 0;
-            state.PendingInvalidationVersion = 0;
-            state.PendingForceRuntimeRefresh = false;
+            AcceptMaterializationLocked(state, materializationStamp);
+            state.ForceNextRuntimeRefresh = false;
             state.ResolveState = ObjectCollectionResolveState.ResolveFailed;
             state.StatusText = $"object collection resolve failed: {ex.Message}";
             state.Warnings = [];
@@ -875,12 +870,11 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
         CollectionState state,
         CollectionUsage usage,
         CancellationTokenSource resolveCancellation,
-        long materializationGeneration,
-        long invalidationVersion)
+        CollectionMaterializationStamp materializationStamp)
     {
         if (!ReferenceEquals(state.ResolveCancellation, resolveCancellation)
-         || state.MaterializationGeneration != materializationGeneration
-         || state.InvalidationVersion != invalidationVersion)
+         || state.MaterializationGeneration != materializationStamp.MaterializationGeneration
+         || state.InvalidationVersion != materializationStamp.InvalidationVersion)
         {
             return false;
         }
@@ -889,16 +883,21 @@ internal sealed class ObjectCollectionManager : DisposableMediatorSubscriberBase
             || string.Equals(BuildTrackedUsageSignatureLocked(state), usage.Signature, StringComparison.Ordinal);
     }
 
-    private static bool HasPendingResolveLocked(CollectionState state, string usageSignature, long invalidationVersion)
-        => state.ResolveCancellation is { IsCancellationRequested: false }
-            && string.Equals(state.PendingUsageSignature, usageSignature, StringComparison.Ordinal)
-            && state.PendingMaterializationGeneration == state.MaterializationGeneration
-            && state.PendingInvalidationVersion == invalidationVersion;
+    private static CollectionMaterializationStamp CreateMaterializationStampLocked(CollectionState state, string usageSignature)
+        => new(usageSignature, state.MaterializationGeneration, state.InvalidationVersion);
 
-    private static bool IsMaterializedLocked(CollectionState state, string usageSignature, long invalidationVersion)
-        => string.Equals(state.LastMaterializedUsageSignature, usageSignature, StringComparison.Ordinal)
-            && state.LastResolvedMaterializationGeneration == state.MaterializationGeneration
-            && state.ResolvedInvalidationVersion == invalidationVersion;
+    private static void AcceptMaterializationLocked(CollectionState state, CollectionMaterializationStamp materializationStamp)
+    {
+        state.CurrentMaterialization = materializationStamp;
+        state.PendingMaterialization = CollectionMaterializationStamp.Empty;
+    }
+
+    private static bool HasPendingResolveLocked(CollectionState state, CollectionMaterializationStamp materializationStamp)
+        => state.ResolveCancellation is { IsCancellationRequested: false }
+            && state.PendingMaterialization == materializationStamp;
+
+    private static bool IsMaterializedLocked(CollectionState state, CollectionMaterializationStamp materializationStamp)
+        => state.CurrentMaterialization == materializationStamp;
 
     private static bool TryNormalizeRecord(ObjectCollection record, out ObjectCollection normalizedRecord)
     {

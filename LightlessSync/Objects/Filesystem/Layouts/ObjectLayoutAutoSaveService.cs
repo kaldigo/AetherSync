@@ -83,15 +83,8 @@ internal sealed class ObjectLayoutAutoSaveService : IObjectLayoutAutoSaveService
     {
         try
         {
-            IReadOnlyList<ObjectSnapshot> snapshots = _persistenceState.GetPersistedSnapshots();
-            ObjectLayoutAutosaveDocument document = ObjectLayoutJsonSerializer.BuildAutosaveDocument(
-                snapshots,
-                _folderService.GetSceneFolders(snapshots),
-                _folderService.GetSceneFolderColors(),
-                _layoutManager.GetDefaultLayoutId(),
-                ResolveAutosaveName(),
-                persistentRevision,
-                savedAtUtc);
+            ObjectPersistentWorkspaceSnapshot workspace = CapturePersistentWorkspace(persistentRevision, savedAtUtc);
+            ObjectLayoutAutosaveDocument document = ObjectLayoutJsonSerializer.BuildAutosaveDocument(workspace);
 
             _fileSystem.WriteAllTextAtomic(
                 _pathService.ObjectAutosaveCurrentPath,
@@ -103,6 +96,21 @@ internal sealed class ObjectLayoutAutoSaveService : IObjectLayoutAutoSaveService
         {
             _logger.LogWarning(ex, "failed to write object layout autosave draft");
         }
+    }
+
+    private ObjectPersistentWorkspaceSnapshot CapturePersistentWorkspace(long persistentRevision, DateTime savedAtUtc)
+    {
+        IReadOnlyList<ObjectSnapshot> snapshots = _persistenceState.GetPersistedSnapshots();
+        return new ObjectPersistentWorkspaceSnapshot
+        {
+            Objects = snapshots,
+            Folders = _folderService.GetSceneFolders(snapshots),
+            FolderColors = _folderService.GetSceneFolderColors(),
+            DefaultLayoutId = _layoutManager.GetDefaultLayoutId(),
+            Name = ResolveAutosaveName(),
+            Revision = persistentRevision,
+            CapturedAtUtc = savedAtUtc,
+        };
     }
 
     private void DeleteAutosaveForEmptyWorkspace(long persistentRevision)

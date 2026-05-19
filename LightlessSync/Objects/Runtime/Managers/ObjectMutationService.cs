@@ -521,22 +521,10 @@ internal sealed class ObjectMutationService : IObjectMutationService
         duplicateId = Guid.Empty;
         duplicateSnapshot = default!;
 
-        if (!TryResolveCurrentSnapshot(id, out var snapshot))
+        if (!TryBuildDuplicateSnapshot(id, out ObjectSnapshot duplicate))
         {
             return false;
         }
-
-        var duplicate = snapshot with
-        {
-            Id = Guid.NewGuid(),
-            Name = _persistenceState.NextName(snapshot.Kind),
-            CreatedAtUtc = DateTime.UtcNow,
-            Transform = snapshot.Transform with
-            {
-                Position = snapshot.Transform.Position + new Vector3(0.5f, 0f, 0.5f),
-            },
-        };
-        duplicate = ApplyCreationContext(duplicate, refresh: true);
 
         if (!TryCreateObject(duplicate, out duplicateId, out duplicateSnapshot))
         {
@@ -569,7 +557,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
 
     public bool TryPatch(Guid id, ObjectSnapshotPatch patch)
     {
-        if (!TryResolveCurrentSnapshot(id, out var snapshot))
+        if (!TryResolveLocalPersistentSnapshot(id, out var snapshot))
         {
             return false;
         }
@@ -684,7 +672,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     {
         if (_sceneState.TryGetEntry(id, out var entry))
         {
-            if (entry.Source.Kind == ObjectSceneSourceKind.TemporaryLayout)
+            if (entry.Source.IsRuntimeOnly)
             {
                 return false;
             }
@@ -714,7 +702,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     public bool TryCreateObject(ObjectSnapshot snapshot, out Guid id, out ObjectSnapshot createdSnapshot, bool applyDefaultLayout = true, bool persistSnapshot = true, ObjectSceneSource? sourceOverride = null)
     {
         createdSnapshot = default!;
-        if (applyDefaultLayout)
+        if (applyDefaultLayout && (!sourceOverride.HasValue || !sourceOverride.Value.IsRuntimeOnly))
         {
             snapshot = _persistenceState.ApplyDefaultLayout(snapshot);
         }
@@ -728,7 +716,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
         }
 
         var source = sourceOverride ?? _persistenceState.ResolveSceneSource(sanitizedSnapshot);
-        if (ShouldApplyHousingModePolicy(source)
+        var persistSceneSnapshot = persistSnapshot && source.IsLocalPersistent;
+        if (source.UsesUserHousingPolicy
             && !_housingModePolicy.TryValidateCreate(sanitizedSnapshot, GetHousingPolicySceneSnapshots(), out var housingModeError))
         {
             _logger.LogDebug("object create rejected by housing mode: {Reason}", housingModeError);
@@ -750,16 +739,16 @@ internal sealed class ObjectMutationService : IObjectMutationService
         {
             SceneObject = sceneObject,
             Source = source,
-            ResourceCollectionRevision = GetResourceCollectionRevision(sanitizedSnapshot),
+            ResourceCollection = GetResourceCollectionState(sanitizedSnapshot),
         });
         RefreshCollectionUsage(null, sanitizedSnapshot);
 
-        if (persistSnapshot)
+        if (persistSceneSnapshot)
         {
             _persistenceState.UpsertPersistedSnapshot(sanitizedSnapshot);
         }
 
-        _revisionTracker.Increment(persistentChanged: persistSnapshot);
+        _revisionTracker.Increment(persistentChanged: persistSceneSnapshot);
         id = sanitizedSnapshot.Id;
         createdSnapshot = sanitizedSnapshot;
         return true;
@@ -838,10 +827,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     public ObjectTemporaryMutationStatus TryApplyTemporaryObjectUpsert(string sourceKey, ObjectSnapshot snapshot, ObjectLocationScope currentLocation)
     {
         var shouldBeActive = currentLocation.IsValid && ObjectSnapshotUtility.MatchesLocation(snapshot, currentLocation);
-        var source = new ObjectSceneSource(
-            ObjectSceneSourceKind.TemporaryLayout,
-            null,
-            sourceKey);
+        var source = ObjectSceneSource.CreateTemporaryLayout(sourceKey);
 
         if (!_sceneState.TryGetEntry(snapshot.Id, out var entry))
         {
@@ -860,7 +846,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
             return TryCreateTemporaryEntry(snapshot, source);
         }
 
-        if (entry.Source.Kind != ObjectSceneSourceKind.TemporaryLayout
+        if (!entry.Source.IsRuntimeOnly
             || !string.Equals(entry.Source.SourceKey, sourceKey, StringComparison.Ordinal))
         {
             _sceneState.MarkNeedsRefresh();
@@ -909,7 +895,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
             return ObjectTemporaryMutationStatus.Success;
         }
 
-        if (entry.Source.Kind != ObjectSceneSourceKind.TemporaryLayout
+        if (!entry.Source.IsRuntimeOnly
             || !string.Equals(entry.Source.SourceKey, sourceKey, StringComparison.Ordinal))
         {
             _sceneState.MarkNeedsRefresh();
@@ -929,7 +915,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     private bool TryBuildDuplicateSnapshot(Guid id, out ObjectSnapshot duplicateSnapshot)
     {
         duplicateSnapshot = default!;
-        if (!TryResolveCurrentSnapshot(id, out var snapshot))
+        if (!TryResolveLocalPersistentSnapshot(id, out var snapshot))
         {
             return false;
         }
@@ -947,11 +933,11 @@ internal sealed class ObjectMutationService : IObjectMutationService
         return true;
     }
 
-    private bool TryResolveRemovableSnapshot(Guid id, out ObjectSnapshot snapshot)
+    private bool TryResolveLocalPersistentSnapshot(Guid id, out ObjectSnapshot snapshot)
     {
         if (_sceneState.TryGetEntry(id, out var entry))
         {
-            if (entry.Source.Kind == ObjectSceneSourceKind.TemporaryLayout)
+            if (entry.Source.IsRuntimeOnly)
             {
                 snapshot = default!;
                 return false;
@@ -964,21 +950,11 @@ internal sealed class ObjectMutationService : IObjectMutationService
         return _persistenceState.TryGetPersistedSnapshot(id, out snapshot);
     }
 
-    private bool TryResolveCurrentSnapshot(Guid id, out ObjectSnapshot snapshot)
-    {
-        if (_sceneState.TryGetObjectSnapshot(id, out snapshot))
-        {
-            return true;
-        }
-
-        return _persistenceState.TryGetPersistedSnapshot(id, out snapshot);
-    }
-
     private bool TryPrepareObjectUpdate(ObjectSnapshot snapshot, out PreparedObjectUpdate preparedUpdate)
     {
         if (_sceneState.TryGetEntry(snapshot.Id, out var entry))
         {
-            if (entry.Source.Kind == ObjectSceneSourceKind.TemporaryLayout
+            if (entry.Source.IsRuntimeOnly
                 || !TrySanitizeUpdatedSnapshot(snapshot, entry.Snapshot, out var nextSnapshot)
                 || !_housingModePolicy.TryValidateSnapshot(nextSnapshot, out _))
             {
@@ -1057,14 +1033,16 @@ internal sealed class ObjectMutationService : IObjectMutationService
 
         foreach (ObjectSceneEntry entry in _sceneState.GetEntriesSnapshot())
         {
+            if (!entry.Source.UsesUserHousingPolicy)
+            {
+                continue;
+            }
+
             snapshots[entry.Snapshot.Id] = entry.Snapshot;
         }
 
         return snapshots.Values.ToList();
     }
-
-    private static bool ShouldApplyHousingModePolicy(ObjectSceneSource source)
-        => source.Kind != ObjectSceneSourceKind.TemporaryLayout;
 
     private bool TryPrepareObjectUpdates(IReadOnlyList<ObjectSnapshot> snapshots, out List<PreparedObjectUpdate> preparedUpdates)
     {
@@ -1111,7 +1089,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
         foreach (var id in ids)
         {
             if (!seenIds.Add(id)
-                || !TryResolveRemovableSnapshot(id, out var removableSnapshot))
+                || !TryResolveLocalPersistentSnapshot(id, out var removableSnapshot))
             {
                 removableSnapshots = [];
                 return false;
@@ -1144,9 +1122,9 @@ internal sealed class ObjectMutationService : IObjectMutationService
         out ObjectSnapshot appliedSnapshot)
     {
         ObjectCollectionMaterializationState collectionState = _objectCollectionManager.EnsureCollectionMaterialized(nextSnapshot.CollectionId, [nextSnapshot]);
-        if (ShouldDeferCollectionOnlyUpdate(collectionState, previousSnapshot, nextSnapshot))
+        if (ShouldStorePendingCollectionAssignment(collectionState, previousSnapshot, nextSnapshot))
         {
-            return ApplyPendingCollectionUpdate(
+            return ApplyPendingCollectionAssignment(
                 entry,
                 previousSnapshot,
                 nextSnapshot,
@@ -1159,15 +1137,11 @@ internal sealed class ObjectMutationService : IObjectMutationService
         {
             case SceneObjectUpdateResult.Applied:
                 UpsertActiveEntryMetadata(entry, sourceOverride ?? entry.Source);
-                if (persistSnapshot)
-                {
-                    _persistenceState.ReplacePersistedSnapshot(previousSnapshot, entry.Snapshot);
-                    _revisionTracker.Increment(persistentChanged: true);
-                }
-
-                RefreshCollectionUsage(previousSnapshot, entry.Snapshot);
-                appliedSnapshot = entry.Snapshot;
-                return ActiveEntryUpdateStatus.Applied;
+                return CompleteActiveEntryUpdate(
+                    entry,
+                    previousSnapshot,
+                    persistSnapshot,
+                    out appliedSnapshot);
 
             case SceneObjectUpdateResult.RequiresRecreate:
                 if (!TryRecreateEntry(entry, nextSnapshot, persistSnapshot, sourceOverride))
@@ -1185,7 +1159,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
         }
     }
 
-    private bool ShouldDeferCollectionOnlyUpdate(
+    private bool ShouldStorePendingCollectionAssignment(
         ObjectCollectionMaterializationState collectionState,
         ObjectSnapshot previousSnapshot,
         ObjectSnapshot nextSnapshot)
@@ -1196,7 +1170,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
                 ObjectSnapshotUtility.GetRootResourcePath(nextSnapshot),
                 out _);
 
-    private ActiveEntryUpdateStatus ApplyPendingCollectionUpdate(
+    private ActiveEntryUpdateStatus ApplyPendingCollectionAssignment(
         ObjectSceneEntry entry,
         ObjectSnapshot previousSnapshot,
         ObjectSnapshot nextSnapshot,
@@ -1213,8 +1187,21 @@ internal sealed class ObjectMutationService : IObjectMutationService
         UpsertActiveEntryMetadata(
             entry,
             sourceOverride ?? entry.Source,
-            ObjectSceneEntry.PendingResourceCollectionRevision);
+            SceneResourceCollectionState.Pending);
 
+        return CompleteActiveEntryUpdate(
+            entry,
+            previousSnapshot,
+            persistSnapshot,
+            out appliedSnapshot);
+    }
+
+    private ActiveEntryUpdateStatus CompleteActiveEntryUpdate(
+        ObjectSceneEntry entry,
+        ObjectSnapshot previousSnapshot,
+        bool persistSnapshot,
+        out ObjectSnapshot appliedSnapshot)
+    {
         if (persistSnapshot)
         {
             _persistenceState.ReplacePersistedSnapshot(previousSnapshot, entry.Snapshot);
@@ -1226,21 +1213,24 @@ internal sealed class ObjectMutationService : IObjectMutationService
         return ActiveEntryUpdateStatus.Applied;
     }
 
-    private void UpsertActiveEntryMetadata(ObjectSceneEntry entry, ObjectSceneSource source, long? resourceCollectionRevision = null)
+    private void UpsertActiveEntryMetadata(
+        ObjectSceneEntry entry,
+        ObjectSceneSource source,
+        SceneResourceCollectionState? resourceCollection = null)
     {
         _sceneState.UpsertEntry(new ObjectSceneEntry
         {
             SceneObject = entry.SceneObject,
             Source = source,
-            ResourceCollectionRevision = resourceCollectionRevision
-                ?? GetResourceCollectionRevision(entry.SceneObject.Snapshot),
+            ResourceCollection = resourceCollection
+                ?? GetResourceCollectionState(entry.SceneObject.Snapshot),
         });
     }
 
-    private long GetResourceCollectionRevision(ObjectSnapshot snapshot)
-        => _collectionStore.GetCollectionRevision(
+    private SceneResourceCollectionState GetResourceCollectionState(ObjectSnapshot snapshot)
+        => SceneResourceCollectionState.Current(_collectionStore.GetCollectionRevision(
             snapshot.CollectionId,
-            ObjectSnapshotUtility.GetRootResourcePath(snapshot));
+            ObjectSnapshotUtility.GetRootResourcePath(snapshot)));
 
     private void RestorePreparedObjectUpdates(IReadOnlyList<PreparedObjectUpdate> appliedUpdates)
     {

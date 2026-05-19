@@ -1,6 +1,5 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using LightlessSync.Objects;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Utils;
@@ -41,15 +40,20 @@ internal interface IFurnitureStainService
 
 internal sealed class FurnitureStainService : IFurnitureStainService, IDisposable
 {
+    private readonly IFramework _framework;
     private readonly IDataManager _gameData;
     private readonly ObjectWarmupState<IReadOnlyList<FurnitureStainOption>> _warmupState;
 
-    public FurnitureStainService(ILogger<FurnitureStainService> logger, IDataManager gameData)
+    public FurnitureStainService(
+        ILogger<FurnitureStainService> logger,
+        IFramework framework,
+        IDataManager gameData)
     {
+        _framework = framework;
         _gameData = gameData;
         _warmupState = new ObjectWarmupState<IReadOnlyList<FurnitureStainOption>>(
             logger,
-            cancellationToken => BuildFurnitureStains(_gameData, cancellationToken),
+            cancellationToken => BuildFurnitureStains(_framework, _gameData, cancellationToken),
             "waiting to load furniture stains",
             "building furniture stains",
             "furniture stains ready",
@@ -81,30 +85,27 @@ internal sealed class FurnitureStainService : IFurnitureStainService, IDisposabl
     public void Dispose()
         => _warmupState.Dispose();
 
-    private static unsafe IReadOnlyList<FurnitureStainOption> BuildFurnitureStains(
+    private static IReadOnlyList<FurnitureStainOption> BuildFurnitureStains(
+        IFramework framework,
         IDataManager gameData,
         CancellationToken cancellationToken)
     {
+        IReadOnlyList<FurnitureStainColor> nativeStainColors = FurnitureStainColorUtility.CaptureNativeColors(framework, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         var sheetStains = BuildSheetFurnitureStains(gameData, cancellationToken);
-        var stains = new List<FurnitureStainOption>
+        var stains = new List<FurnitureStainOption>(nativeStainColors.Count + 1)
         {
             new(0, "Default", new Vector4(0f, 0f, 0f, 1f), false),
         };
 
-        for (byte objectStainIndex = 1; objectStainIndex < SharedGroupLayoutInstance.ObjectStainCount; objectStainIndex++)
+        foreach (FurnitureStainColor nativeStainColor in nativeStainColors)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var nativeColor = SharedGroupLayoutInstance.GetObjectStainColorByIndex(objectStainIndex);
-            if (nativeColor == null)
-            {
-                continue;
-            }
-
-            var match = FindSheetFurnitureStain(*nativeColor, sheetStains);
+            var match = FindSheetFurnitureStain(nativeStainColor.Color, sheetStains);
             stains.Add(new FurnitureStainOption(
-                objectStainIndex,
-                match?.Name ?? $"Object Stain {objectStainIndex}",
-                ObjectColorUtility.ToOpaqueNormalizedColor(*nativeColor),
+                nativeStainColor.StainId,
+                match?.Name ?? $"Object Stain {nativeStainColor.StainId}",
+                ObjectColorUtility.ToOpaqueNormalizedColor(nativeStainColor.Color),
                 match?.IsMetallic ?? false));
         }
 

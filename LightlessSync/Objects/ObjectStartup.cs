@@ -64,14 +64,10 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
         _runtimeServices = runtimeServices;
         _runtimeServicesCreated = false;
 
-        if (StartupMode != ObjectStartupMode.Runtime)
+        if (StartupMode == ObjectStartupMode.Runtime)
         {
-            return;
+            _ = TryInitializeRuntimeServices("runtime startup");
         }
-
-        _ = runtimeServices.GetRequiredService<ObjectIpcProviders>();
-        _runtimeServicesCreated = true;
-        Logger.LogInformation("object subsystem runtime startup initialized");
     }
 
     public bool HasCreatedRuntimeServices
@@ -122,6 +118,11 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
             return;
         }
 
+        if (!TryInitializeRuntimeServices("editor activation"))
+        {
+            return;
+        }
+
         _editorWindow = _runtimeServices.GetService<EditorWindow>();
         if (_editorWindow == null)
         {
@@ -129,8 +130,26 @@ internal sealed class ObjectStartup : MediatorSubscriberBase, IDisposable
             return;
         }
 
-        _runtimeServicesCreated = true;
         _editorWindow.IsOpen = true;
         _windowSystem.AddWindow(_editorWindow);
+    }
+
+    private bool TryInitializeRuntimeServices(string reason)
+    {
+        if (_runtimeServicesCreated)
+        {
+            return true;
+        }
+
+        if (_runtimeServices == null)
+        {
+            Logger.LogWarning("object runtime services requested before runtime scope was initialized");
+            return false;
+        }
+
+        _ = _runtimeServices.GetRequiredService<ObjectIpcProviders>();
+        _runtimeServicesCreated = true;
+        Logger.LogInformation("object subsystem runtime services initialized for {Reason}", reason);
+        return true;
     }
 }

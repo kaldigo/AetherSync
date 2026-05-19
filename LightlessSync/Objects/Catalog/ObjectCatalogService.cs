@@ -197,10 +197,7 @@ internal sealed class ObjectCatalogService : IObjectCatalogService, IDisposable
     }
 
     private static bool TryNormalizeCatalogPath(string path, out string normalizedPath)
-    {
-        normalizedPath = ObjectPathRules.NormalizeGamePath(path);
-        return !string.IsNullOrWhiteSpace(normalizedPath);
-    }
+        => ObjectPathRules.TryNormalizeGamePath(path, out normalizedPath);
 
     public void Dispose()
     {

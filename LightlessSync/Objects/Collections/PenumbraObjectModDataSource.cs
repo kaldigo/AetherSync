@@ -139,8 +139,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             Dictionary<string, string> normalizedData = new(StringComparer.OrdinalIgnoreCase);
             foreach ((string requestedPath, string? mappedPath) in data)
             {
-                string normalizedRequestedPath = ObjectPathRules.NormalizeGamePath(requestedPath);
-                if (normalizedRequestedPath.Length == 0)
+                if (!ObjectPathRules.TryNormalizeGamePath(requestedPath, out string normalizedRequestedPath))
                 {
                     continue;
                 }
@@ -400,7 +399,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        HashSet<string> normalizedRequestedPaths = NormalizeRequestedPaths(requestedPaths);
+        HashSet<string> normalizedRequestedPaths = ObjectPathCollectionUtility.CreateSupportedObjectResourceSet(requestedPaths);
         if (normalizedRequestedPaths.Count == 0)
         {
             return CompleteResolve(
@@ -618,7 +617,9 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             ApplyDataJson(defaultData, requestedPaths, normalizedModRootPath, redirects);
         }
 
-        return redirects.Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value)).ToArray();
+        return ObjectPathRedirectionUtility.CreateStableList(
+            redirects.Select(static pair =>
+                new ObjectPathRedirection(pair.Key, pair.Value)));
     }
 
     private static void ApplyGroupRedirects(
@@ -1428,21 +1429,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         }
 
         return normalizedModRootPath;
-    }
-
-    private static HashSet<string> NormalizeRequestedPaths(IEnumerable<string> requestedPaths)
-    {
-        HashSet<string> normalizedRequestedPaths = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string requestedPath in requestedPaths)
-        {
-            string normalizedRequestedPath = ObjectPathRules.NormalizeGamePath(requestedPath);
-            if (normalizedRequestedPath.Length > 0 && ObjectPathRules.IsSupportedObjectResourcePath(normalizedRequestedPath))
-            {
-                normalizedRequestedPaths.Add(normalizedRequestedPath);
-            }
-        }
-
-        return normalizedRequestedPaths;
     }
 
     private static Task<ObjectModResolveResult> CompleteResolve(
