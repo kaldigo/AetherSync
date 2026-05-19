@@ -73,7 +73,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 
         var display = _dalamudUtil.IsOnFrameworkThread
             ? ToDisplay(entry)
-            : _dalamudUtil.RunOnFrameworkThread(() => ToDisplay(entry)).GetAwaiter().GetResult();
+            : ToDisplayOffThread(entry);
 
         Mediator.Publish(new PairRequestsUpdatedMessage());
         return display;
@@ -90,7 +90,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 
         return _dalamudUtil.IsOnFrameworkThread
             ? [.. entries.Select(ToDisplay)]
-            : _dalamudUtil.RunOnFrameworkThread(() => entries.Select(ToDisplay).ToList()).GetAwaiter().GetResult();
+            : [.. entries.Select(ToDisplayOffThread)];
     }
 
     public bool RemoveRequest(string hashedCid)
@@ -127,6 +127,59 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         var displayName = ResolveDisplayName(entry.HashedCid);
         var message = FormatMessage(entry.MessageTemplate, displayName);
         return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt);
+    }
+
+    private PairRequestDisplay ToDisplayOffThread(PairRequestEntry entry)
+    {
+        // Gets displayed name off the framework thread
+        var displayName = ResolveDisplayNameOffThread(entry.HashedCid);
+        var message = FormatMessage(entry.MessageTemplate, displayName);
+
+        return new PairRequestDisplay(entry.HashedCid, displayName, message, entry.ReceivedAt);
+    }
+
+    private string ResolveDisplayNameOffThread(string hashedCid)
+    {
+        if (string.IsNullOrWhiteSpace(hashedCid))
+        {
+            return string.Empty;
+        }
+
+        // Use cached name if available
+        if (TryGetCachedDisplayName(hashedCid, out var cached))
+        {
+            return cached;
+        }
+
+        // Attempt to find the name from the current pairs snapshot
+        var snapshot = _pairUiService.GetSnapshot();
+        var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
+        if (pair != null)
+        {
+            if (!string.IsNullOrWhiteSpace(pair.PlayerName))
+            {
+                CacheDisplayName(hashedCid, pair.PlayerName);
+                return pair.PlayerName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(pair.UserData.AliasOrUID))
+            {
+                CacheDisplayName(hashedCid, pair.UserData.AliasOrUID);
+                return pair.UserData.AliasOrUID;
+            }
+        }
+
+        // Queue up an fraamework thread to populate the cache if possible.
+        _ = _dalamudUtil.RunOnFrameworkThread(() =>
+        {
+            var resolved = ResolveDisplayNameInternal(hashedCid);
+            if (!string.IsNullOrWhiteSpace(resolved))
+            {
+                CacheDisplayName(hashedCid, resolved);
+            }
+        });
+
+        return string.Empty;
     }
 
     private string ResolveDisplayName(string hashedCid)

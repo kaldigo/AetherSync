@@ -32,28 +32,14 @@ internal static class ObjectLayoutFileUtility
 
     public static bool LooksLikeObjectLayout(JsonElement root)
         => root.ValueKind == JsonValueKind.Object
-           && TryGetPropertyCaseInsensitive(root, nameof(ObjectLayoutFileDocument.FormatVersion), out _)
-           && TryGetPropertyCaseInsensitive(root, nameof(ObjectLayoutFileDocument.Objects), out _);
+           && root.TryGetProperty(nameof(ObjectLayoutFileDocument.DocumentKind), out JsonElement documentKind)
+           && documentKind.ValueKind == JsonValueKind.String
+           && string.Equals(documentKind.GetString(), ObjectLayoutFileDocument.DocumentKindValue, StringComparison.Ordinal)
+           && root.TryGetProperty(nameof(ObjectLayoutFileDocument.FormatVersion), out _)
+           && root.TryGetProperty(nameof(ObjectLayoutFileDocument.Objects), out _);
 
     public static bool LooksLikeMakePlaceLayout(JsonElement root)
         => root.ValueKind == JsonValueKind.Object
-           && (TryGetPropertyCaseInsensitive(root, "interiorFurniture", out _)
-               || TryGetPropertyCaseInsensitive(root, "exteriorFurniture", out _));
-
-    public static bool TryGetPropertyCaseInsensitive(JsonElement element, string propertyName, out JsonElement value)
-    {
-        foreach (var property in element.EnumerateObject())
-        {
-            if (!string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            value = property.Value;
-            return true;
-        }
-
-        value = default;
-        return false;
-    }
+           && (root.TryGetProperty("interiorFurniture", out _)
+               || root.TryGetProperty("exteriorFurniture", out _));
 }

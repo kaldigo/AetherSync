@@ -381,7 +381,7 @@ public class TopTabMenu
             FontAwesomeIcon.Cube,
             "Lightless Objects",
             false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(ObjectEditorWindow))));
+            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(EditorWindow))));
         DrawSidebarSeparator();
 #endif
 

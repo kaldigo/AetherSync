@@ -35,28 +35,32 @@ internal sealed class ObjectAssetStaticDiscovery
 
     public StaticAssetDiscoverySnapshot Discover(
         string gameVersion,
-        StaticAssetDiscoveryReuseInput? reuseInput = null)
+        StaticAssetDiscoveryReuseInput? reuseInput = null,
+        CancellationToken cancellationToken = default)
     {
         SqpackIndexSnapshot? indexSnapshot = null;
         if (reuseInput?.CollisionPaths is null || reuseInput.ResolvedVfxPaths is null)
         {
-            indexSnapshot = _sqpackIndexStore.Load();
+            indexSnapshot = _sqpackIndexStore.Load(cancellationToken);
         }
 
         IReadOnlyList<string> resolvedCollisionPaths = BuildStaticCollisionPaths(
             reuseInput?.CollisionPaths
             ?? indexSnapshot!.NamedPaths
                 .Select(static path => path.Path)
-                .ToArray());
+                .ToArray(),
+            cancellationToken);
 
         IReadOnlyDictionary<string, GameDataBgObjectAsset> resolvedGameDataBgObjectAssets = BuildStaticGameDataBgObjects(
-            reuseInput?.GameDataBgObjects
-            ?? _gameDataBgObjectResolver.Resolve());
+            reuseInput?.GameDataBgObjects ?? _gameDataBgObjectResolver.Resolve(),
+            cancellationToken);
 
-        IReadOnlyDictionary<string, ResolvedVfxPath> resolvedVfxAssets = BuildStaticResolvedVfxPaths(reuseInput?.ResolvedVfxPaths ?? []);
+        IReadOnlyDictionary<string, ResolvedVfxPath> resolvedVfxAssets = BuildStaticResolvedVfxPaths(
+            reuseInput?.ResolvedVfxPaths ?? [],
+            cancellationToken);
         if (reuseInput?.ResolvedVfxPaths is null)
         {
-            resolvedVfxAssets = ResolveDiscoveredVfxPaths(indexSnapshot!);
+            resolvedVfxAssets = ResolveDiscoveredVfxPaths(indexSnapshot!, cancellationToken);
         }
 
         string resolvedGameVersion = !string.IsNullOrWhiteSpace(gameVersion)
@@ -79,26 +83,33 @@ internal sealed class ObjectAssetStaticDiscovery
             resolvedVfxAssets);
     }
 
-    private IReadOnlyDictionary<string, ResolvedVfxPath> ResolveDiscoveredVfxPaths(SqpackIndexSnapshot indexSnapshot)
+    private IReadOnlyDictionary<string, ResolvedVfxPath> ResolveDiscoveredVfxPaths(
+        SqpackIndexSnapshot indexSnapshot,
+        CancellationToken cancellationToken)
     {
         List<ResolvedVfxPath> staticResolvedVfxPaths = [];
         staticResolvedVfxPaths.AddRange(_gameDataVfxResolver.Resolve(indexSnapshot));
 
+        cancellationToken.ThrowIfCancellationRequested();
         RootExlDatasetIndex? rootExlDatasetIndex = _rootExlResolver.Load();
         if (rootExlDatasetIndex is not null)
         {
             staticResolvedVfxPaths.AddRange(_rootExlVfxFamilyResolver.Resolve(rootExlDatasetIndex, indexSnapshot));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         staticResolvedVfxPaths.AddRange(_nativeVfxFamilyResolver.Resolve(indexSnapshot));
-        return BuildStaticResolvedVfxPaths(staticResolvedVfxPaths);
+        return BuildStaticResolvedVfxPaths(staticResolvedVfxPaths, cancellationToken);
     }
 
-    private static IReadOnlyList<string> BuildStaticCollisionPaths(IReadOnlyList<string> paths)
+    private static IReadOnlyList<string> BuildStaticCollisionPaths(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken)
     {
         HashSet<string> collisionPaths = new(StringComparer.OrdinalIgnoreCase);
         foreach (string path in paths)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string normalizedPath = ObjectPathRules.NormalizeGamePath(path);
             if (ObjectPathRules.IsRelevantSqpackCatalogSeedPath(normalizedPath))
             {
@@ -111,11 +122,14 @@ internal sealed class ObjectAssetStaticDiscovery
             .ToArray();
     }
 
-    private static IReadOnlyDictionary<string, GameDataBgObjectAsset> BuildStaticGameDataBgObjects(IReadOnlyList<GameDataBgObjectAsset> assets)
+    private static IReadOnlyDictionary<string, GameDataBgObjectAsset> BuildStaticGameDataBgObjects(
+        IReadOnlyList<GameDataBgObjectAsset> assets,
+        CancellationToken cancellationToken)
     {
         Dictionary<string, GameDataBgObjectAsset> gameDataAssets = new(StringComparer.OrdinalIgnoreCase);
         foreach (GameDataBgObjectAsset asset in assets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string normalizedPath = ObjectPathRules.NormalizeGamePath(asset.ModelPath);
             if (string.IsNullOrWhiteSpace(normalizedPath))
             {
@@ -130,11 +144,14 @@ internal sealed class ObjectAssetStaticDiscovery
         return gameDataAssets;
     }
 
-    private IReadOnlyDictionary<string, ResolvedVfxPath> BuildStaticResolvedVfxPaths(IReadOnlyList<ResolvedVfxPath> assets)
+    private IReadOnlyDictionary<string, ResolvedVfxPath> BuildStaticResolvedVfxPaths(
+        IReadOnlyList<ResolvedVfxPath> assets,
+        CancellationToken cancellationToken)
     {
         Dictionary<string, ResolvedVfxPathAccumulator> resolvedVfxPaths = new(StringComparer.OrdinalIgnoreCase);
         foreach (ResolvedVfxPath asset in assets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _ = VfxResolvedPathUtility.TryMergeResolvedPath(
                 resolvedVfxPaths,
                 _gameData,
@@ -143,6 +160,7 @@ internal sealed class ObjectAssetStaticDiscovery
 
         foreach (ResolvedVfxPathAccumulator resolvedVfxPath in resolvedVfxPaths.Values)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (resolvedVfxPath.Analysis is not null
              || !ObjectPathRules.IsVfxPath(resolvedVfxPath.Path)
              || !_gameData.FileExists(resolvedVfxPath.Path))

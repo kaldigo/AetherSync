@@ -146,6 +146,7 @@ internal sealed record ObjectAssetCacheLoadResult(
 
 internal sealed record ObjectAssetCacheSaveRequest(
     string? GameVersion,
+    string? SqpackIndexFingerprint,
     ObjectAssetCacheSectionSet Sections,
     IReadOnlyList<string> StaticCollisionPaths,
     IReadOnlyList<ObjectAssetCacheStaticBgObject> StaticGameDataBgObjects,
@@ -192,6 +193,7 @@ internal sealed record ObjectAssetCacheManifest(
     int FormatVersion,
     string CacheFileName,
     string? GameVersion,
+    string? SqpackIndexFingerprint,
     DateTime CreatedUtc,
     long PayloadLength,
     string PayloadHash,

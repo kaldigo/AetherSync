@@ -1,3 +1,5 @@
+using LightlessSync.Objects.Filesystem.Configuration;
+using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Utils;
 
@@ -8,6 +10,11 @@ namespace LightlessSync.Objects.Runtime;
 /// </summary>
 internal interface IObjectLayoutManager
 {
+    /// <summary>
+    /// Raised when saved layout files are reloaded from disk.
+    /// </summary>
+    event Action SavedLayoutsReloaded;
+
     /// <summary>
     /// Gets all saved local layouts.
     /// </summary>
@@ -72,6 +79,16 @@ internal interface IObjectLayoutManager
     ObjectLayoutSnapshot CreateLayout(string name);
 
     /// <summary>
+    /// Creates a new saved layout with initial object and folder contents.
+    /// </summary>
+    /// <param name="name">the requested layout name.</param>
+    /// <param name="objects">the initial layout objects.</param>
+    /// <param name="folders">the initial folders.</param>
+    /// <param name="folderColors">the initial folder color map.</param>
+    /// <returns>the created layout snapshot.</returns>
+    ObjectLayoutSnapshot CreateLayout(string name, IReadOnlyList<ObjectSnapshot> objects, IReadOnlyList<string> folders, IReadOnlyDictionary<string, string> folderColors);
+
+    /// <summary>
     /// Replaces the persisted objects for one saved layout.
     /// </summary>
     /// <param name="id">The layout id.</param>
@@ -94,6 +111,15 @@ internal interface IObjectLayoutManager
     /// <param name="folderColors">The replacement folder color map.</param>
     /// <returns>true when the layout exists and was updated.</returns>
     bool TryReplaceLayoutFolderColors(Guid id, IReadOnlyDictionary<string, string> folderColors);
+
+    /// <summary>
+    /// Replaces explicit folders and folder colors for one saved layout in one write.
+    /// </summary>
+    /// <param name="id">The layout id.</param>
+    /// <param name="folders">the replacement folder list.</param>
+    /// <param name="folderColors">the replacement folder color map.</param>
+    /// <returns>true when the layout exists and was updated.</returns>
+    bool TryReplaceLayoutFolderState(Guid id, IReadOnlyList<string> folders, IReadOnlyDictionary<string, string> folderColors);
 
     /// <summary>
     /// Sets the default local layout.
@@ -177,14 +203,15 @@ internal interface IObjectLayoutManager
     bool TryDeleteLayout(Guid id);
 
     /// <summary>
-    /// Clears all saved and temporary layout state.
+    /// Clears object contents and folder metadata from saved layouts.
     /// </summary>
-    void ClearAllLayoutObjects();
+    /// <param name="persistChanges">true when saved layout files should be rewritten with empty contents.</param>
+    void ClearAllLayoutObjects(bool persistChanges);
 
     /// <summary>
-    /// Checks whether any saved or temporary layout objects exist.
+    /// Checks whether any saved layout objects exist.
     /// </summary>
-    /// <returns>true when any layout objects are stored.</returns>
+    /// <returns>true when saved layout objects are stored.</returns>
     bool HasAnyObjects();
 
     /// <summary>
@@ -194,7 +221,7 @@ internal interface IObjectLayoutManager
     bool HasAnyLoadedLayouts();
 }
 
-internal sealed class ObjectLayoutManager : IObjectLayoutManager
+internal sealed class ObjectLayoutManager : IObjectLayoutManager, IDisposable
 {
     private readonly record struct TemporaryWriteContext(
         string SourceKey,
@@ -203,6 +230,8 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
         bool ResetSource);
 
     private readonly Lock _stateLock = new();
+    private readonly IObjectLayoutStore _layoutStore;
+    private readonly IObjectConfigurationService _configurationService;
     private readonly Dictionary<Guid, ObjectLayoutSnapshot> _layouts = [];
     private readonly Dictionary<string, ObjectTemporaryLayoutSnapshot> _temporaryLayouts = [];
     private readonly Dictionary<string, ObjectTemporarySourceState> _temporarySourceStates = [];
@@ -211,6 +240,29 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
 
     private Guid? _defaultLayoutId;
     private int _layoutCounter;
+    private Action? _savedLayoutsReloaded;
+    private bool _disposed;
+
+    public ObjectLayoutManager(
+        IObjectLayoutStore layoutStore,
+        IObjectConfigurationService configurationService)
+    {
+        _layoutStore = layoutStore;
+        _configurationService = configurationService;
+
+        if (ReplaceSavedLayouts(_layoutStore.LoadLayouts(), _configurationService.Current.Layouts.DefaultLayoutId))
+        {
+            _configurationService.Update(static configuration => configuration.Layouts.DefaultLayoutId = null);
+        }
+
+        _layoutStore.LayoutFilesChanged += HandleLayoutFilesChanged;
+    }
+
+    public event Action SavedLayoutsReloaded
+    {
+        add => _savedLayoutsReloaded += value;
+        remove => _savedLayoutsReloaded -= value;
+    }
 
     public IReadOnlyList<ObjectLayoutSnapshot> GetLayouts()
     {
@@ -278,7 +330,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             if (_temporaryLayouts.TryGetValue(sanitizedSourceKey, out var layout))
             {
                 var mappedObjectId = ObjectIdentityUtility.CreateTemporaryObjectId(sanitizedSourceKey, objectId);
-                if (TryFindTemporaryObject(layout.Objects, mappedObjectId, out var foundSnapshot))
+                if (ObjectTemporaryLayoutUtility.TryFindObject(layout.Objects, mappedObjectId, out var foundSnapshot))
                 {
                     snapshot = foundSnapshot;
                     return true;
@@ -346,27 +398,22 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
     }
 
     public ObjectLayoutSnapshot CreateLayout(string name)
+        => CreateLayout(name, [], [], new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+
+    public ObjectLayoutSnapshot CreateLayout(
+        string name,
+        IReadOnlyList<ObjectSnapshot> objects,
+        IReadOnlyList<string> folders,
+        IReadOnlyDictionary<string, string> folderColors)
     {
-        var now = DateTime.UtcNow;
-        var layout = new ObjectLayoutSnapshot
-        {
-            Id = Guid.NewGuid(),
-            Name = SanitizeLayoutName(name),
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now,
-        };
-
-        lock (_stateLock)
-        {
-            _layouts[layout.Id] = layout;
-            _layoutOrder.Add(layout.Id);
-        }
-
+        ObjectLayoutSnapshot layout = BuildCreatedLayout(name, objects, folders, folderColors);
+        AddLayout(layout);
         return layout;
     }
 
     public bool TryReplaceLayoutObjects(Guid id, IReadOnlyList<ObjectSnapshot> objects)
     {
+        ObjectLayoutSnapshot updatedLayout;
         lock (_stateLock)
         {
             if (!_layouts.TryGetValue(id, out var layout))
@@ -374,17 +421,55 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 return false;
             }
 
-            _layouts[id] = layout with
+            updatedLayout = layout with
             {
-                Objects = [.. objects],
+                Objects = objects
+                    .Select(snapshot => snapshot with { LayoutId = id })
+                    .OrderBy(static snapshot => snapshot.CreatedAtUtc)
+                    .ToList(),
                 UpdatedAtUtc = DateTime.UtcNow,
             };
-            return true;
+            _layouts[id] = updatedLayout;
         }
+
+        _layoutStore.SaveLayout(updatedLayout);
+        return true;
+    }
+
+    public bool TryReplaceLayoutFolderState(Guid id, IReadOnlyList<string> folders, IReadOnlyDictionary<string, string> folderColors)
+    {
+        ObjectLayoutSnapshot updatedLayout;
+        lock (_stateLock)
+        {
+            if (!_layouts.TryGetValue(id, out var layout))
+            {
+                return false;
+            }
+
+            IReadOnlyList<string> orderedFolders = ObjectFolderUtility.OrderFolders(folders);
+            IReadOnlyDictionary<string, string> orderedFolderColors = ObjectFolderUtility.OrderFolderColorMap(folderColors, orderedFolders);
+            if (ObjectFolderUtility.FolderListsMatch(layout.Folders, orderedFolders)
+                && ObjectFolderUtility.FolderColorMapsMatch(layout.FolderColors, orderedFolderColors))
+            {
+                return true;
+            }
+
+            updatedLayout = layout with
+            {
+                Folders = orderedFolders,
+                FolderColors = orderedFolderColors,
+                UpdatedAtUtc = DateTime.UtcNow,
+            };
+            _layouts[id] = updatedLayout;
+        }
+
+        _layoutStore.SaveLayout(updatedLayout);
+        return true;
     }
 
     public bool TryReplaceLayoutFolders(Guid id, IReadOnlyList<string> folders)
     {
+        ObjectLayoutSnapshot updatedLayout;
         lock (_stateLock)
         {
             if (!_layouts.TryGetValue(id, out var layout))
@@ -400,18 +485,22 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 return true;
             }
 
-            _layouts[id] = layout with
+            updatedLayout = layout with
             {
                 Folders = orderedFolders,
                 FolderColors = orderedFolderColors,
                 UpdatedAtUtc = DateTime.UtcNow,
             };
-            return true;
+            _layouts[id] = updatedLayout;
         }
+
+        _layoutStore.SaveLayout(updatedLayout);
+        return true;
     }
 
     public bool TryReplaceLayoutFolderColors(Guid id, IReadOnlyDictionary<string, string> folderColors)
     {
+        ObjectLayoutSnapshot updatedLayout;
         lock (_stateLock)
         {
             if (!_layouts.TryGetValue(id, out var layout))
@@ -425,13 +514,16 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 return true;
             }
 
-            _layouts[id] = layout with
+            updatedLayout = layout with
             {
                 FolderColors = orderedFolderColors,
                 UpdatedAtUtc = DateTime.UtcNow,
             };
-            return true;
+            _layouts[id] = updatedLayout;
         }
+
+        _layoutStore.SaveLayout(updatedLayout);
+        return true;
     }
 
     public bool TrySetDefaultLayout(Guid? id)
@@ -444,8 +536,10 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             }
 
             _defaultLayoutId = id;
-            return true;
         }
+
+        _configurationService.Update(configuration => configuration.Layouts.DefaultLayoutId = id);
+        return true;
     }
 
     public ObjectTemporaryMutationResult TryApplyTemporaryLayout(string sourceKey, Guid sessionId, string name, IReadOnlyList<ObjectSnapshot> objects, long revision)
@@ -467,7 +561,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 context,
                 sessionId,
                 name,
-                OrderTemporaryObjects(objects.Select(snapshot => RemapTemporarySnapshot(context.SourceKey, snapshot))),
+                ObjectTemporaryLayoutUtility.OrderObjects(objects.Select(snapshot => ObjectTemporaryLayoutUtility.RemapSnapshot(context.SourceKey, snapshot))),
                 revision);
         }
     }
@@ -487,14 +581,14 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 return error;
             }
 
-            var nextObjects = CreateTemporaryObjectMap(context.ExistingLayout?.Objects);
+            var nextObjects = ObjectTemporaryLayoutUtility.CreateObjectMap(context.ExistingLayout?.Objects);
 
             foreach (var change in changes)
             {
                 switch (change.Kind)
                 {
                     case ObjectTemporaryChangeKind.Upsert when change.Snapshot is not null:
-                        var remappedSnapshot = RemapTemporarySnapshot(context.SourceKey, change.Snapshot);
+                        var remappedSnapshot = ObjectTemporaryLayoutUtility.RemapSnapshot(context.SourceKey, change.Snapshot);
                         nextObjects[remappedSnapshot.Id] = remappedSnapshot;
                         break;
                     case ObjectTemporaryChangeKind.Patch when change.Patch is not null:
@@ -523,7 +617,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 context,
                 sessionId,
                 name,
-                OrderTemporaryObjects(nextObjects.Values),
+                ObjectTemporaryLayoutUtility.OrderObjects(nextObjects.Values),
                 revision);
         }
     }
@@ -544,13 +638,13 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 return error;
             }
 
-            var remappedSnapshot = RemapTemporarySnapshot(context.SourceKey, snapshot);
+            var remappedSnapshot = ObjectTemporaryLayoutUtility.RemapSnapshot(context.SourceKey, snapshot);
             appliedSnapshot = remappedSnapshot;
             return CommitTemporaryLayout(
                 context,
                 sessionId,
                 name,
-                ReplaceTemporaryObject(context.ExistingLayout?.Objects, remappedSnapshot),
+                ObjectTemporaryLayoutUtility.ReplaceObject(context.ExistingLayout?.Objects, remappedSnapshot),
                 revision);
         }
     }
@@ -572,7 +666,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             }
 
             var mappedObjectId = ObjectIdentityUtility.CreateTemporaryObjectId(context.SourceKey, objectId);
-            if (!TryFindTemporaryObject(context.ExistingLayout?.Objects, mappedObjectId, out var existingSnapshot))
+            if (!ObjectTemporaryLayoutUtility.TryFindObject(context.ExistingLayout?.Objects, mappedObjectId, out var existingSnapshot))
             {
                 appliedSnapshot = default!;
                 return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.ObjectNotFound, context.CurrentState.Revision);
@@ -583,7 +677,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 context,
                 sessionId,
                 name,
-                ReplaceTemporaryObject(context.ExistingLayout?.Objects, appliedSnapshot),
+                ObjectTemporaryLayoutUtility.ReplaceObject(context.ExistingLayout?.Objects, appliedSnapshot),
                 revision);
         }
     }
@@ -605,7 +699,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             }
 
             mappedObjectId = ObjectIdentityUtility.CreateTemporaryObjectId(context.SourceKey, objectId);
-            if (!TryFindTemporaryObject(context.ExistingLayout?.Objects, mappedObjectId, out _)
+            if (!ObjectTemporaryLayoutUtility.TryFindObject(context.ExistingLayout?.Objects, mappedObjectId, out _)
                 && !context.ResetSource)
             {
                 return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.ObjectNotFound, context.CurrentState.Revision);
@@ -615,7 +709,7 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                 context,
                 sessionId,
                 string.Empty,
-                RemoveTemporaryObject(context.ExistingLayout?.Objects, mappedObjectId),
+                ObjectTemporaryLayoutUtility.RemoveObject(context.ExistingLayout?.Objects, mappedObjectId),
                 revision);
         }
     }
@@ -664,14 +758,21 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             {
                 _defaultLayoutId = null;
             }
-
-            return true;
         }
+
+        _layoutStore.DeleteLayout(id);
+        if (_configurationService.Current.Layouts.DefaultLayoutId == id)
+        {
+            _configurationService.Update(static configuration => configuration.Layouts.DefaultLayoutId = null);
+        }
+
+        return true;
     }
 
-    public void ClearAllLayoutObjects()
+    public void ClearAllLayoutObjects(bool persistChanges)
     {
         var now = DateTime.UtcNow;
+        List<ObjectLayoutSnapshot> updatedLayouts = [];
 
         lock (_stateLock)
         {
@@ -690,7 +791,18 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
                     Objects = [],
                     UpdatedAtUtc = now,
                 };
+                updatedLayouts.Add(_layouts[layoutId]);
             }
+        }
+
+        if (!persistChanges)
+        {
+            return;
+        }
+
+        foreach (ObjectLayoutSnapshot layout in updatedLayouts)
+        {
+            _layoutStore.SaveLayout(layout);
         }
     }
 
@@ -710,6 +822,58 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
         }
     }
 
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _layoutStore.LayoutFilesChanged -= HandleLayoutFilesChanged;
+    }
+
+    private void HandleLayoutFilesChanged()
+    {
+        Guid? requestedDefaultLayoutId = GetDefaultLayoutId();
+        bool clearedDefaultLayout = ReplaceSavedLayouts(_layoutStore.LoadLayouts(), requestedDefaultLayoutId);
+        if (clearedDefaultLayout)
+        {
+            _configurationService.Update(static configuration => configuration.Layouts.DefaultLayoutId = null);
+        }
+
+        _savedLayoutsReloaded?.Invoke();
+    }
+
+    private bool ReplaceSavedLayouts(IReadOnlyList<ObjectLayoutSnapshot> layouts, Guid? requestedDefaultLayoutId)
+    {
+        bool clearedDefaultLayout = false;
+        lock (_stateLock)
+        {
+            _layouts.Clear();
+            _layoutOrder.Clear();
+            foreach (ObjectLayoutSnapshot layout in layouts)
+            {
+                _layouts[layout.Id] = layout;
+                _layoutOrder.Add(layout.Id);
+            }
+
+            if (requestedDefaultLayoutId.HasValue && _layouts.ContainsKey(requestedDefaultLayoutId.Value))
+            {
+                _defaultLayoutId = requestedDefaultLayoutId;
+            }
+            else
+            {
+                clearedDefaultLayout = _defaultLayoutId.HasValue || requestedDefaultLayoutId.HasValue;
+                _defaultLayoutId = null;
+            }
+
+            _layoutCounter = Math.Max(_layoutCounter, _layouts.Count);
+        }
+
+        return clearedDefaultLayout;
+    }
+
     private string SanitizeLayoutName(string name)
     {
         var trimmed = ObjectStringUtility.TrimOrEmpty(name);
@@ -723,6 +887,44 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
             _layoutCounter++;
             return $"Layout {_layoutCounter:00}";
         }
+    }
+
+    private void AddLayout(ObjectLayoutSnapshot layout)
+    {
+        lock (_stateLock)
+        {
+            _layouts[layout.Id] = layout;
+            _layoutOrder.Add(layout.Id);
+        }
+
+        _layoutStore.SaveLayout(layout);
+    }
+
+    private ObjectLayoutSnapshot BuildCreatedLayout(
+        string name,
+        IReadOnlyList<ObjectSnapshot> objects,
+        IReadOnlyList<string> folders,
+        IReadOnlyDictionary<string, string> folderColors)
+    {
+        var layoutId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        List<ObjectSnapshot> layoutObjects = objects
+            .Select(snapshot => snapshot with { LayoutId = layoutId })
+            .OrderBy(static snapshot => snapshot.CreatedAtUtc)
+            .ToList();
+        IReadOnlyList<string> orderedFolders = ObjectFolderUtility.OrderFolders(
+            folders.Concat(layoutObjects.Select(static snapshot => snapshot.FolderPath)));
+
+        return new ObjectLayoutSnapshot
+        {
+            Id = layoutId,
+            Name = SanitizeLayoutName(name),
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+            Objects = layoutObjects,
+            Folders = orderedFolders,
+            FolderColors = ObjectFolderUtility.OrderFolderColorMap(folderColors, orderedFolders),
+        };
     }
 
     private bool TryPrepareTemporaryWrite(
@@ -817,87 +1019,4 @@ internal sealed class ObjectLayoutManager : IObjectLayoutManager
         }
     }
 
-    private static ObjectSnapshot RemapTemporarySnapshot(string sourceKey, ObjectSnapshot snapshot)
-        => snapshot with
-        {
-            Id = ObjectIdentityUtility.CreateTemporaryObjectId(sourceKey, snapshot.Id),
-            LayoutId = null,
-            CollectionId = snapshot.CollectionId.Length == 0
-                ? string.Empty
-                : ObjectIdentityUtility.CreateTemporaryCollectionId(sourceKey, snapshot.CollectionId),
-        };
-
-    private static Dictionary<Guid, ObjectSnapshot> CreateTemporaryObjectMap(IReadOnlyList<ObjectSnapshot>? objects)
-    {
-        Dictionary<Guid, ObjectSnapshot> result = [];
-        if (objects is null)
-        {
-            return result;
-        }
-
-        foreach (var entry in objects)
-        {
-            result[entry.Id] = entry;
-        }
-
-        return result;
-    }
-
-    private static bool TryFindTemporaryObject(IReadOnlyList<ObjectSnapshot>? objects, Guid objectId, out ObjectSnapshot snapshot)
-    {
-        if (objects is not null)
-        {
-            foreach (var entry in objects)
-            {
-                if (entry.Id == objectId)
-                {
-                    snapshot = entry;
-                    return true;
-                }
-            }
-        }
-
-        snapshot = default!;
-        return false;
-    }
-
-    private static List<ObjectSnapshot> ReplaceTemporaryObject(IReadOnlyList<ObjectSnapshot>? objects, ObjectSnapshot snapshot)
-    {
-        List<ObjectSnapshot> nextObjects = [];
-        if (objects is not null)
-        {
-            foreach (var entry in objects)
-            {
-                if (entry.Id != snapshot.Id)
-                {
-                    nextObjects.Add(entry);
-                }
-            }
-        }
-
-        nextObjects.Add(snapshot);
-        return OrderTemporaryObjects(nextObjects);
-    }
-
-    private static List<ObjectSnapshot> RemoveTemporaryObject(IReadOnlyList<ObjectSnapshot>? objects, Guid objectId)
-    {
-        List<ObjectSnapshot> nextObjects = [];
-        if (objects is not null)
-        {
-            foreach (var entry in objects)
-            {
-                if (entry.Id != objectId)
-                {
-                    nextObjects.Add(entry);
-                }
-            }
-        }
-
-        return OrderTemporaryObjects(nextObjects);
-    }
-
-    private static List<ObjectSnapshot> OrderTemporaryObjects(IEnumerable<ObjectSnapshot> objects)
-        => objects
-            .OrderBy(static snapshot => snapshot.CreatedAtUtc)
-            .ToList();
 }

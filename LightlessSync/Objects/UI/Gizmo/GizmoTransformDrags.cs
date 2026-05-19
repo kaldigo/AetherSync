@@ -25,11 +25,11 @@ internal abstract class GizmoTransformDragSession
 
     public float AxisWorldLength { get; protected set; }
 
-    public ObjectGizmoSelectionEntry[] SelectionEntries { get; protected set; } = [];
+    public GizmoSelectionEntry[] SelectionEntries { get; protected set; } = [];
 
-    public IReadOnlyList<ObjectSnapshot> LastAppliedSnapshots { get; protected set; } = [];
+    private IReadOnlyList<ObjectSnapshot> _lastAppliedSnapshots = [];
 
-    protected ObjectSnapshot? LastAppliedSnapshot { get; private set; }
+    private ObjectSnapshot? _lastAppliedSnapshot;
 
     public ObjectSnapshot StartSnapshot { get; protected set; } = null!;
 
@@ -40,14 +40,14 @@ internal abstract class GizmoTransformDragSession
 
     public void RecordAppliedSnapshot(ObjectSnapshot appliedSnapshot)
     {
-        LastAppliedSnapshot = appliedSnapshot;
-        LastAppliedSnapshots = [];
+        _lastAppliedSnapshot = appliedSnapshot;
+        _lastAppliedSnapshots = [];
     }
 
     public void RecordAppliedSnapshots(IReadOnlyList<ObjectSnapshot> appliedSnapshots)
     {
-        LastAppliedSnapshot = null;
-        LastAppliedSnapshots = appliedSnapshots;
+        _lastAppliedSnapshot = null;
+        _lastAppliedSnapshots = appliedSnapshots;
     }
 
     public bool TryGetHistorySnapshots(out ObjectSnapshot[] beforeSnapshots, out ObjectSnapshot[] afterSnapshots)
@@ -59,14 +59,14 @@ internal abstract class GizmoTransformDragSession
             return false;
         }
 
-        return GizmoSessionSnapshotUtility.TryGetHistorySnapshots(SelectionEntries, LastAppliedSnapshot, LastAppliedSnapshots, out beforeSnapshots, out afterSnapshots);
+        return GizmoSessionSnapshotUtility.TryGetHistorySnapshots(SelectionEntries, _lastAppliedSnapshot, _lastAppliedSnapshots, out beforeSnapshots, out afterSnapshots);
     }
 
     public bool TryResolveAppliedSnapshot(out ObjectSnapshot snapshot)
-        => GizmoSessionSnapshotUtility.TryResolveAppliedSnapshot(ObjectId, LastAppliedSnapshot, LastAppliedSnapshots, out snapshot);
+        => GizmoSessionSnapshotUtility.TryResolveAppliedSnapshot(ObjectId, _lastAppliedSnapshot, _lastAppliedSnapshots, out snapshot);
 
     public Vector3 ResolveReferenceRotationDegrees(Guid objectId)
-        => GizmoSessionSnapshotUtility.ResolveReferenceRotationDegrees(objectId, SelectionEntries, LastAppliedSnapshot, LastAppliedSnapshots, StartSnapshot);
+        => GizmoSessionSnapshotUtility.ResolveReferenceRotationDegrees(objectId, SelectionEntries, _lastAppliedSnapshot, _lastAppliedSnapshots, StartSnapshot);
 
     public abstract void Reset();
 
@@ -93,8 +93,8 @@ internal abstract class GizmoTransformDragSession
             : axisWorldDirection;
         AxisWorldLength = axisWorldLength;
         SelectionEntries = GizmoSelectionTransformUtility.CreateSelectionEntries(selectedSnapshots, pivotPosition);
-        LastAppliedSnapshot = null;
-        LastAppliedSnapshots = [];
+        _lastAppliedSnapshot = null;
+        _lastAppliedSnapshots = [];
         StartSnapshot = primarySnapshot;
         StartPosition = pivotPosition;
     }
@@ -110,8 +110,8 @@ internal abstract class GizmoTransformDragSession
         AxisWorldDirection = default;
         AxisWorldLength = 0f;
         SelectionEntries = [];
-        LastAppliedSnapshot = null;
-        LastAppliedSnapshots = [];
+        _lastAppliedSnapshot = null;
+        _lastAppliedSnapshots = [];
         StartSnapshot = null!;
         StartPosition = default;
     }
@@ -178,8 +178,6 @@ internal sealed class GizmoRotationDragSession : GizmoTransformDragSession
     public override GizmoTransformMode Mode
         => GizmoTransformMode.Rotation;
 
-    public Vector3 LastRotation { get; private set; }
-
     public Quaternion StartRotationQuaternion { get; private set; }
 
     public bool UseWorldSpace { get; private set; }
@@ -217,7 +215,6 @@ internal sealed class GizmoRotationDragSession : GizmoTransformDragSession
             1f,
             GizmoAxisUtility.ToUnitVector(axis),
             1f);
-        LastRotation = primarySnapshot.Transform.RotationDegrees;
         StartRotationQuaternion = pivotRotation;
         UseWorldSpace = useWorldSpace;
         RotationProjection = projection;
@@ -235,16 +232,12 @@ internal sealed class GizmoRotationDragSession : GizmoTransformDragSession
     public void AccumulateRadians(float radians)
         => RotationDragAccumulatedRadians += radians;
 
-    public void RecordAppliedRotation(Vector3 rotationDegrees, float appliedRadians)
-    {
-        LastRotation = rotationDegrees;
-        RotationDragAppliedRadians = appliedRadians;
-    }
+    public void RecordAppliedRotation(float appliedRadians)
+        => RotationDragAppliedRadians = appliedRadians;
 
     public override void Reset()
     {
         ResetCore();
-        LastRotation = default;
         StartRotationQuaternion = Quaternion.Identity;
         UseWorldSpace = false;
         RotationProjection = null;

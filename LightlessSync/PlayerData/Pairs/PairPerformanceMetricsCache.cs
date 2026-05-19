@@ -54,7 +54,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         _flushTimer = new Timer(FlushTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
 
         LoadFromDisk();
-        if (_fileCacheManager.GetAllFileCaches().Count > 0)
+        if (_fileCacheManager.HasFileCaches)
         {
             ReconcileWithFileCache();
         }
@@ -305,10 +305,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     {
         try
         {
-            var validHashes = _fileCacheManager.GetAllFileCaches()
-                .Select(static entry => entry.Hash)
-                .Where(static hash => !string.IsNullOrWhiteSpace(hash))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var validHashes = _fileCacheManager.GetKnownFileHashesSnapshot();
 
             var removedAny = false;
             foreach (var hash in _textureCache.Keys)

@@ -36,15 +36,15 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
     private readonly Dictionary<nint, HashSet<nint>> _trackedInstanceGroups = [];
     private readonly HashSet<nint> _trackedInstances = [];
 
-    private Hook<ExecuteEmoteDelegate>? _executeEmoteHook;
-    private Hook<ResolveSnapDelegate>?  _snapVariantZeroHook;
-    private Hook<ResolveSnapDelegate>?  _snapVariantOneHook;
-    private ExecuteEmoteDelegate?       _executeEmoteOriginal;
-    private ResolveSnapDelegate?        _snapVariantZeroOriginal;
-    private ResolveSnapDelegate?        _snapVariantOneOriginal;
-    private Task?                       _hookInitializationTask;
-    private bool                        _disposeRequested;
-    private bool                        _hooksDisposed;
+    private Hook<ExecuteEmoteDelegate>?  _executeEmoteHook;
+    private Hook<ResolveSnapDelegate>?   _snapVariantZeroHook;
+    private Hook<ResolveSnapDelegate>?   _snapVariantOneHook;
+    private ExecuteEmoteDelegate?        _executeEmoteOriginal;
+    private ResolveSnapDelegate?         _snapVariantZeroOriginal;
+    private ResolveSnapDelegate?         _snapVariantOneOriginal;
+    private readonly ObjectDisposalState _disposeState = new();
+    private Task?                        _hookInitializationTask;
+    private bool                         _hooksDisposed;
 
     public FurnitureEmoteGuard(ILogger<FurnitureEmoteGuard> logger, IGameInteropProvider gameInteropProvider, ISigScanner sigScanner)
     {
@@ -60,7 +60,7 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
         Task hookInitializationTask;
         lock (_hookStateLock)
         {
-            if (_hookInitializationTask != null || _disposeRequested)
+            if (_hookInitializationTask != null || _disposeState.IsDisposing)
             {
                 return;
             }
@@ -288,27 +288,22 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
 
     public void Dispose()
     {
-        lock (_hookStateLock)
+        if (!_disposeState.TryBeginDispose())
         {
-            _disposeRequested = true;
+            return;
         }
 
         DisposeHooksIfRequested();
     }
 
     private bool IsDisposeRequested()
-    {
-        lock (_hookStateLock)
-        {
-            return _disposeRequested;
-        }
-    }
+        => _disposeState.IsDisposing;
 
     private void DisposeHooksIfRequested()
     {
         lock (_hookStateLock)
         {
-            if (!_disposeRequested || _hookInitializationTask is { IsCompleted: false })
+            if (!_disposeState.IsDisposing || _hookInitializationTask is { IsCompleted: false })
             {
                 return;
             }
@@ -337,12 +332,9 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
             snapVariantOneHook  = _snapVariantOneHook;
         }
 
-        executeEmoteHook?.Disable();
-        snapVariantZeroHook?.Disable();
-        snapVariantOneHook?.Disable();
-        executeEmoteHook?.Dispose();
-        snapVariantZeroHook?.Dispose();
-        snapVariantOneHook?.Dispose();
+        ObjectInteropHookUtility.DisposeHook(executeEmoteHook);
+        ObjectInteropHookUtility.DisposeHook(snapVariantZeroHook);
+        ObjectInteropHookUtility.DisposeHook(snapVariantOneHook);
 
         lock (_trackedInstancesLock)
         {

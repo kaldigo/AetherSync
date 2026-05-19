@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace LightlessSync.Objects.Assets.Cache;
@@ -52,25 +51,27 @@ internal sealed class ObjectAssetCacheSerializer
                 section.Count,
                 payloadOffset,
                 section.Payload.Length,
-                ComputeHash(section.Payload.Span)));
+                ObjectAssetHashUtility.ComputeSha256Hex(section.Payload.Span)));
         }
 
         byte[] payload = stream.ToArray();
         return new ObjectAssetCacheSerializedData(
             payload,
             payload.LongLength,
-            ComputeHash(payload),
+            ObjectAssetHashUtility.ComputeSha256Hex(payload),
             serializedSections.ToArray());
     }
 
     public ObjectAssetCacheManifest BuildManifest(
         string? gameVersion,
+        string? sqpackIndexFingerprint,
         ObjectAssetCacheSerializedData serializedData)
         => new(
             ObjectAssetCacheService.SchemaVersion,
             FormatVersion,
             CacheFileName,
             string.IsNullOrWhiteSpace(gameVersion) ? null : gameVersion,
+            string.IsNullOrWhiteSpace(sqpackIndexFingerprint) ? null : sqpackIndexFingerprint,
             DateTime.UtcNow,
             serializedData.PayloadLength,
             serializedData.PayloadHash,
@@ -505,9 +506,6 @@ internal sealed class ObjectAssetCacheSerializer
             .Distinct()
             .OrderBy(static value => value)
             .ToArray();
-
-    internal static string ComputeHash(ReadOnlySpan<byte> value)
-        => Convert.ToHexString(SHA256.HashData(value)).ToLowerInvariant();
 
     internal sealed record ObjectAssetCacheSerializedData(
         byte[] Payload,

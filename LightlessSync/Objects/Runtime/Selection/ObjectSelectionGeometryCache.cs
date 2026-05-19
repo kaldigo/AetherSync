@@ -1,6 +1,6 @@
 using Dalamud.Plugin.Services;
-using LightlessSync.Objects.Assets;
-using LightlessSync.Objects.Catalog;
+using LightlessSync.Objects.Resources;
+using LightlessSync.Objects.Utils;
 using LightlessSync.Services.ModelDecimation;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
@@ -13,10 +13,43 @@ internal sealed class ObjectSelectionGeometry
     {
         Positions = positions;
         Indices = indices;
+        BoundsCenter = ComputeBoundsCenter(positions);
+        BoundsRadius = ComputeBoundsRadius(positions, BoundsCenter);
     }
 
     public Vector3[] Positions { get; }
     public int[] Indices { get; }
+    public Vector3 BoundsCenter { get; }
+    public float BoundsRadius { get; }
+
+    private static Vector3 ComputeBoundsCenter(Vector3[] positions)
+    {
+        if (positions.Length == 0)
+        {
+            return Vector3.Zero;
+        }
+
+        var min = positions[0];
+        var max = positions[0];
+        for (var index = 1; index < positions.Length; index++)
+        {
+            min = Vector3.Min(min, positions[index]);
+            max = Vector3.Max(max, positions[index]);
+        }
+
+        return (min + max) * 0.5f;
+    }
+
+    private static float ComputeBoundsRadius(Vector3[] positions, Vector3 center)
+    {
+        var radiusSquared = 0f;
+        foreach (var position in positions)
+        {
+            radiusSquared = MathF.Max(radiusSquared, Vector3.DistanceSquared(center, position));
+        }
+
+        return MathF.Sqrt(radiusSquared);
+    }
 }
 
 internal sealed class ObjectSelectionGeometryCache
@@ -45,7 +78,7 @@ internal sealed class ObjectSelectionGeometryCache
     public bool TryGetGeometry(string modelPath, out ObjectSelectionGeometry geometry)
     {
         geometry = null!;
-        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out var normalizedPath))
         {
             return false;
         }
@@ -64,7 +97,7 @@ internal sealed class ObjectSelectionGeometryCache
 
     public void Touch(string modelPath)
     {
-        if (!TryNormalizeModelPath(modelPath, out var normalizedPath))
+        if (!ObjectResourcePathUtility.TryNormalizeTrackedPath(modelPath, out var normalizedPath))
         {
             return;
         }
@@ -109,6 +142,11 @@ internal sealed class ObjectSelectionGeometryCache
     {
         try
         {
+            if (ObjectResourcePathUtility.IsLocalFilePath(normalizedPath))
+            {
+                return LoadLocalGeometryEntry(normalizedPath, touchedUtc);
+            }
+
             var file = _gameData.GetFile(normalizedPath);
             if (file is null)
             {
@@ -121,23 +159,10 @@ internal sealed class ObjectSelectionGeometryCache
 
             if (!MdlDecimator.TryLoadPreviewGeometry(file.Data, out var previewGeometry, out var reason))
             {
-                _logger.LogDebug(
-                    "object selection geometry decode failed for {ModelPath}: {Reason}",
-                    normalizedPath,
-                    reason ?? "unknown reason");
-                return new CacheEntry
-                {
-                    LastTouchedUtc = touchedUtc,
-                };
+                return CreateDecodeFailedEntry(normalizedPath, reason, touchedUtc);
             }
 
-            return new CacheEntry
-            {
-                Geometry = new ObjectSelectionGeometry(
-                    previewGeometry.Positions,
-                    previewGeometry.Indices),
-                LastTouchedUtc = touchedUtc,
-            };
+            return CreateGeometryEntry(previewGeometry, touchedUtc);
         }
         catch (Exception ex)
         {
@@ -149,11 +174,44 @@ internal sealed class ObjectSelectionGeometryCache
         }
     }
 
-    private static bool TryNormalizeModelPath(string modelPath, out string normalizedPath)
+    private CacheEntry LoadLocalGeometryEntry(string normalizedPath, DateTime touchedUtc)
     {
-        normalizedPath = ObjectPathRules.NormalizeGamePath(modelPath);
-        return !string.IsNullOrWhiteSpace(normalizedPath);
+        string fileSystemPath = ObjectLocalFilePathUtility.ToFileSystemPath(normalizedPath);
+        if (!File.Exists(fileSystemPath))
+        {
+            _logger.LogDebug("object selection geometry missing local file {ModelPath}", normalizedPath);
+            return new CacheEntry
+            {
+                LastTouchedUtc = touchedUtc,
+            };
+        }
+
+        var data = File.ReadAllBytes(fileSystemPath);
+        return MdlDecimator.TryLoadPreviewGeometry(data, out var previewGeometry, out var reason)
+            ? CreateGeometryEntry(previewGeometry, touchedUtc)
+            : CreateDecodeFailedEntry(normalizedPath, reason, touchedUtc);
     }
+
+    private CacheEntry CreateDecodeFailedEntry(string normalizedPath, string? reason, DateTime touchedUtc)
+    {
+        _logger.LogDebug(
+            "object selection geometry decode failed for {ModelPath}: {Reason}",
+            normalizedPath,
+            reason ?? "unknown reason");
+        return new CacheEntry
+        {
+            LastTouchedUtc = touchedUtc,
+        };
+    }
+
+    private static CacheEntry CreateGeometryEntry(MdlDecimator.PreviewGeometry previewGeometry, DateTime touchedUtc)
+        => new()
+        {
+            Geometry = new ObjectSelectionGeometry(
+                previewGeometry.Positions,
+                previewGeometry.Indices),
+            LastTouchedUtc = touchedUtc,
+        };
 
     private void TrimExpiredUnsafe(DateTime nowUtc)
     {

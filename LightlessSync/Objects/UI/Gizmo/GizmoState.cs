@@ -1,16 +1,16 @@
-using System.Numerics;
-using System.Collections.Generic;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Runtime;
 using LightlessSync.Services;
+using System.Numerics;
 
 namespace LightlessSync.Objects.UI;
 
 /// <summary> transient gizmo runtime state for active interaction and drawing </summary>
 internal sealed class GizmoState
 {
-    public GizmoAxisVisualState[] AxisVisualStates { get; } = new GizmoAxisVisualState[3];
+    public GizmoAxisVisualState[] AxisVisualStates { get; } = new GizmoAxisVisualState[GizmoAxisUtility.AxisCount];
 
-    public Vector2?[] PreviousAxisScreenDirections { get; } = new Vector2?[3];
+    public Vector2?[] PreviousAxisScreenDirections { get; } = new Vector2?[GizmoAxisUtility.AxisCount];
 
     public int InteractionRevision { get; private set; }
 
@@ -30,7 +30,7 @@ internal sealed class GizmoState
 
     public bool RadialActionsPage { get; private set; }
 
-    public ObjectGizmoRadialTooltipInfo? PendingRadialTooltip { get; set; }
+    public GizmoRadialTooltipInfo? PendingRadialTooltip { get; set; }
 
     private GizmoCachedFrame? CachedFrame { get; set; }
 
@@ -61,9 +61,19 @@ internal sealed class GizmoState
         IReadOnlyList<ObjectSnapshot> selectedSnapshots,
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
         ObjectSnapshot primarySnapshot,
-        Vector3 pivotPosition)
+        Vector3 pivotPosition,
+        ObjectSurfaceTargetSnapshot surfaceTargets,
+        bool objectTargetsEnabled,
+        SurfaceObjectTargetShape objectTargetShape)
     {
-        SurfaceDrag.Begin(selectedSnapshots, boundsSnapshots, primarySnapshot, pivotPosition);
+        SurfaceDrag.Begin(
+            selectedSnapshots,
+            boundsSnapshots,
+            primarySnapshot,
+            pivotPosition,
+            surfaceTargets,
+            objectTargetsEnabled,
+            objectTargetShape);
         TouchInteraction();
     }
 

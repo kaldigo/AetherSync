@@ -117,18 +117,10 @@ internal sealed class ObjectFolderService : IObjectFolderService
         var nextDefaultLayoutFolders = ObjectFolderUtility.OrderFolders(state.DefaultLayoutFolders);
         var nextDefaultLayoutFolderColors = ObjectFolderUtility.OrderFolderColorMap(state.DefaultLayoutFolderColors, nextDefaultLayoutFolders);
         ObjectLayoutSnapshot layout = null!;
-        IReadOnlyList<string> previousLayoutFolders = [];
-        IReadOnlyDictionary<string, string> previousLayoutFolderColors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (state.DefaultLayoutId.HasValue
             && !_layoutManager.TryGetLayout(state.DefaultLayoutId.Value, out layout!))
         {
             return false;
-        }
-
-        if (layout is not null)
-        {
-            previousLayoutFolders = layout.Folders;
-            previousLayoutFolderColors = layout.FolderColors;
         }
 
         var changed = false;
@@ -136,28 +128,11 @@ internal sealed class ObjectFolderService : IObjectFolderService
         if (state.DefaultLayoutId.HasValue)
         {
             var layoutId = state.DefaultLayoutId.Value;
-            var layoutFoldersChanged = false;
-            if (!ObjectFolderUtility.FolderListsMatch(layout.Folders, nextDefaultLayoutFolders))
-            {
-                if (!_layoutManager.TryReplaceLayoutFolders(layoutId, nextDefaultLayoutFolders))
-                {
-                    return false;
-                }
-
-                layoutFoldersChanged = true;
-                changed = true;
-            }
-
-            if (layoutFoldersChanged
+            if (!ObjectFolderUtility.FolderListsMatch(layout.Folders, nextDefaultLayoutFolders)
                 || !ObjectFolderUtility.FolderColorMapsMatch(layout.FolderColors, nextDefaultLayoutFolderColors))
             {
-                if (!_layoutManager.TryReplaceLayoutFolderColors(layoutId, nextDefaultLayoutFolderColors))
+                if (!_layoutManager.TryReplaceLayoutFolderState(layoutId, nextDefaultLayoutFolders, nextDefaultLayoutFolderColors))
                 {
-                    if (layoutFoldersChanged)
-                    {
-                        _ = TryRestoreLayoutState(layoutId, previousLayoutFolders, previousLayoutFolderColors);
-                    }
-
                     return false;
                 }
 
@@ -244,14 +219,5 @@ internal sealed class ObjectFolderService : IObjectFolderService
             _standaloneFolders = [];
             _standaloneFolderColors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
-    }
-
-    private bool TryRestoreLayoutState(
-        Guid layoutId,
-        IReadOnlyList<string> folders,
-        IReadOnlyDictionary<string, string> folderColors)
-    {
-        return _layoutManager.TryReplaceLayoutFolders(layoutId, folders)
-            && _layoutManager.TryReplaceLayoutFolderColors(layoutId, folderColors);
     }
 }

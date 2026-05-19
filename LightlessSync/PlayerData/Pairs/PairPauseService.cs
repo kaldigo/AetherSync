@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Extensions;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -6,9 +8,9 @@ namespace LightlessSync.PlayerData.Pairs;
 public sealed class PairPauseService
 {
     private readonly PairManager _pairManager;
-    private readonly ConcurrentDictionary<string, PendingPause> _pending = new(StringComparer.Ordinal);
-    private readonly TimeSpan _timeout = TimeSpan.FromSeconds(5);
+    private readonly ConcurrentDictionary<string, PendingPauseRequest> _pendingLocalRequests = new(StringComparer.Ordinal);
     private readonly ILogger<PairPauseService> _logger;
+    private static readonly TimeSpan PendingRequestTimeout = TimeSpan.FromSeconds(20);
 
     public PairPauseService(
         ILogger<PairPauseService> logger,
@@ -18,68 +20,92 @@ public sealed class PairPauseService
         _pairManager = pairManager;
     }
 
-    public bool IsPaused(Pair pair)
+    public bool TryTrackPauseRequest(string uid, bool requestedPaused)
     {
-        return pair.IsEffectivelyPaused;
-    }
-
-    public bool IsPaused(PairUniqueIdentifier ident)
-    {
-        var pair = _pairManager.GetPairByUID(ident.UserId);
-        return pair is not null && IsPaused(pair);
-    }
-
-    public bool IsEffectivelyPaused(Pair pair) => IsPaused(pair);
-
-    public bool IsEffectivelyPaused(PairUniqueIdentifier ident)
-    {
-        var pair = _pairManager.GetPairByUID(ident.UserId);
-        return pair is not null && IsPaused(pair);
-    }
-
-    public void MarkPauseRequested(string uid, bool paused)
-    {
-        _pending[uid] = new PendingPause(paused, DateTime.UtcNow.Add(_timeout));
         var pair = _pairManager.GetPairByUID(uid);
-        if (pair is not null)
+        if (pair is null)
         {
-            pair.SetRuntimePaused(pair.IsEffectivelyPausedWithOwnPaused(paused));
+            return false;
         }
+
+        var shouldTrack = pair.UserPair.OwnPermissions.IsPaused() != requestedPaused
+            || (TryGetPendingLocalRequest(uid, out var expectedPaused) && expectedPaused != requestedPaused);
+        if (!shouldTrack)
+        {
+            return false;
+        }
+
+        _pendingLocalRequests[uid] = new PendingPauseRequest(requestedPaused, DateTime.UtcNow.Add(PendingRequestTimeout));
+        _ = pair.SetRuntimePaused(pair.IsEffectivelyPausedWithOwnPaused(requestedPaused));
 
         if (_logger.IsEnabled(LogLevel.Trace))
         {
-            _logger.LogTrace("Tracked pause request for {Uid}: {Paused}", uid, paused);
-        }
-    }
-
-    public bool ShouldIgnorePauseUpdate(string uid, bool incomingPaused, out bool expectedPaused)
-    {
-        expectedPaused = false;
-        if (!_pending.TryGetValue(uid, out var pending))
-        {
-            return false;
-        }
-
-        if (pending.ExpiresAt <= DateTime.UtcNow)
-        {
-            _pending.TryRemove(uid, out _);
-            return false;
-        }
-
-        expectedPaused = pending.ExpectedPaused;
-        if (incomingPaused == expectedPaused)
-        {
-            _pending.TryRemove(uid, out _);
-            return false;
-        }
-
-        if (_logger.IsEnabled(LogLevel.Trace))
-        {
-            _logger.LogTrace("Ignoring pause update for {Uid}: incoming {Incoming} (expecting {Expected})", uid, incomingPaused, expectedPaused);
+            _logger.LogTrace("Tracked pause request for {Uid}: {Paused}", uid, requestedPaused);
         }
 
         return true;
     }
 
-    private readonly record struct PendingPause(bool ExpectedPaused, DateTime ExpiresAt);
+    public void CancelPauseRequest(string uid)
+    {
+        _pendingLocalRequests.TryRemove(uid, out _);
+        ReconcileRuntimePaused(uid);
+    }
+
+    public UserPermissions ReconcileSelfPermissionUpdate(string uid, UserPermissions incomingPermissions, UserPermissions currentPermissions)
+    {
+        if (!TryGetPendingLocalRequest(uid, out var expectedPaused))
+        {
+            return incomingPermissions;
+        }
+
+        if (incomingPermissions.IsPaused() == expectedPaused)
+        {
+            _pendingLocalRequests.TryRemove(uid, out _);
+            return incomingPermissions;
+        }
+
+        if (_logger.IsEnabled(LogLevel.Trace))
+        {
+            _logger.LogTrace(
+                "Preserving current pause state for {Uid}: incoming {Incoming} (expecting {Expected})",
+                uid,
+                incomingPermissions.IsPaused(),
+                expectedPaused);
+        }
+
+        var reconciledPermissions = incomingPermissions;
+        reconciledPermissions.SetPaused(currentPermissions.IsPaused());
+        return reconciledPermissions;
+    }
+
+    private bool TryGetPendingLocalRequest(string uid, out bool expectedPaused)
+    {
+        expectedPaused = false;
+        if (!_pendingLocalRequests.TryGetValue(uid, out var pendingRequest))
+        {
+            return false;
+        }
+
+        if (pendingRequest.ExpiresAt <= DateTime.UtcNow)
+        {
+            _pendingLocalRequests.TryRemove(uid, out _);
+            _logger.LogDebug("Pending pause request for {Uid} expired after {TimeoutSeconds}s", uid, PendingRequestTimeout.TotalSeconds);
+            return false;
+        }
+
+        expectedPaused = pendingRequest.ExpectedPaused;
+        return true;
+    }
+
+    private void ReconcileRuntimePaused(string uid)
+    {
+        var pair = _pairManager.GetPairByUID(uid);
+        if (pair is not null)
+        {
+            _ = pair.SetRuntimePaused(pair.IsEffectivelyPaused);
+        }
+    }
+
+    private readonly record struct PendingPauseRequest(bool ExpectedPaused, DateTime ExpiresAt);
 }

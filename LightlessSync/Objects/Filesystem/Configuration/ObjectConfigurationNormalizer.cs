@@ -1,0 +1,59 @@
+namespace LightlessSync.Objects.Filesystem.Configuration;
+
+internal static class ObjectConfigurationNormalizer
+{
+    public static void Normalize(ObjectConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ValidateVersion(configuration.Version);
+
+        ValidateSection(configuration.AssetCapture, nameof(configuration.AssetCapture));
+        ValidateSection(configuration.HousingCulling, nameof(configuration.HousingCulling));
+        ValidateSection(configuration.HousingMode, nameof(configuration.HousingMode));
+        ValidateSection(configuration.Layouts, nameof(configuration.Layouts));
+        ValidateSection(configuration.LayoutAutoSave, nameof(configuration.LayoutAutoSave));
+
+        NormalizeHousingMode(configuration.HousingMode);
+        NormalizeLayoutAutoSave(configuration.LayoutAutoSave);
+    }
+
+    private static void ValidateVersion(int version)
+    {
+        if (version != ObjectConfiguration.CurrentVersion)
+        {
+            throw new InvalidDataException($"unsupported object configuration version {version}");
+        }
+    }
+
+    private static void ValidateSection<TSection>(TSection? section, string sectionName)
+        where TSection : class
+    {
+        if (section is null)
+        {
+            throw new InvalidDataException($"object configuration section '{sectionName}' is missing");
+        }
+    }
+
+    private static void NormalizeHousingMode(HousingModeConfiguration configuration)
+    {
+        ValidateEnum(configuration.Mode, nameof(configuration.Mode));
+        ValidateEnum(configuration.Size, nameof(configuration.Size));
+        ValidateEnum(configuration.Area, nameof(configuration.Area));
+        if (configuration.Size == ObjectHousingSize.Apartment)
+        {
+            configuration.Area = ObjectHousingArea.Indoor;
+        }
+    }
+
+    private static void NormalizeLayoutAutoSave(LayoutAutoSaveConfiguration configuration)
+        => configuration.IntervalSeconds = LayoutAutoSaveConfiguration.ClampIntervalSeconds(configuration.IntervalSeconds);
+
+    private static void ValidateEnum<TEnum>(TEnum value, string propertyName)
+        where TEnum : struct, Enum
+    {
+        if (!Enum.IsDefined(value))
+        {
+            throw new InvalidDataException($"object configuration property '{propertyName}' has invalid value '{value}'");
+        }
+    }
+}

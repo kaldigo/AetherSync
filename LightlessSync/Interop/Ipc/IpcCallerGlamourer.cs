@@ -71,12 +71,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
     {
         if (!APIAvailable || string.IsNullOrEmpty(customization) || _dalamudUtil.IsZoning) return;
 
-        await _redrawManager.RedrawSemaphore.WaitAsync(token).ConfigureAwait(false);
-
-        try
-        {
-
-            await _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
+        await _redrawManager.RunWithRedrawSlotAsync(
+            redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
             {
                 try
                 {
@@ -87,12 +83,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
                 {
                     logger.LogWarning(ex, "[{appid}] Failed to apply Glamourer data", applicationId);
                 }
-            }, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            _redrawManager.RedrawSemaphore.Release();
-        }
+            }, redrawToken),
+            token).ConfigureAwait(false);
     }
 
     public async Task<string> GetCharacterCustomizationAsync(IntPtr character)
@@ -120,10 +112,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
     {
         if (!APIAvailable || _dalamudUtil.IsZoning) return;
 
-        await _redrawManager.RedrawSemaphore.WaitAsync(token).ConfigureAwait(false);
-        try
-        {
-            await _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
+        await _redrawManager.RunWithRedrawSlotAsync(
+            redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
             {
                 try
                 {
@@ -134,12 +124,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
                 {
                     logger.LogWarning(ex, "[{appid}] Error during GlamourerReapply", applicationId);
                 }
-            }, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            _redrawManager.RedrawSemaphore.Release();
-        }
+            }, redrawToken),
+            token).ConfigureAwait(false);
     }
 
     public async Task ReapplyDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
@@ -296,10 +282,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
     public async Task RevertAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
         if ((!APIAvailable) || _dalamudUtil.IsZoning) return;
-        try
-        {
-            await _redrawManager.RedrawSemaphore.WaitAsync(token).ConfigureAwait(false);
-            await _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
+        await _redrawManager.RunWithRedrawSlotAsync(
+            redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, (chara) =>
             {
                 try
                 {
@@ -315,12 +299,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
                 {
                     logger.LogWarning(ex, "[{appid}] Error during GlamourerRevert", applicationId);
                 }
-            }, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            _redrawManager.RedrawSemaphore.Release();
-        }
+            }, redrawToken),
+            token).ConfigureAwait(false);
     }
 
     public async Task RevertByNameAsync(ILogger logger, string name, Guid applicationId)

@@ -819,7 +819,25 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return CreateFileCacheEntity(fi, prefixedPath);
     }
 
+    public bool HasFileCaches => !_fileCaches.IsEmpty;
+
+    public int FileCacheEntryCount => _fileCaches.Values.Sum(static entries => entries.Count);
+
     public List<FileCacheEntity> GetAllFileCaches() => [.. _fileCaches.Values.SelectMany(v => v.Values.Where(e => e != null))];
+
+    public HashSet<string> GetKnownFileHashesSnapshot()
+    {
+        HashSet<string> hashes = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var hash in _fileCaches.Keys)
+        {
+            if (!string.IsNullOrWhiteSpace(hash))
+            {
+                hashes.Add(hash);
+            }
+        }
+
+        return hashes;
+    }
 
     public List<FileCacheEntity> GetAllFileCachesByHash(string hash, bool ignoreCacheEntries = false, bool validate = true)
     {
@@ -3110,7 +3128,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             }
 
             var totalEntries = Math.Max(0, entries.Length - startIndex);
-            Dictionary<string, bool> processedFiles = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> processedFiles = new(StringComparer.OrdinalIgnoreCase);
 
             if (parseEntries && totalEntries > 0)
             {
@@ -3133,13 +3151,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                         var path = splittedEntry[1];
                         var time = splittedEntry[2];
 
-                        if (processedFiles.ContainsKey(path))
+                        if (!processedFiles.Add(path))
                         {
                             _logger.LogWarning("Already processed {file}, ignoring", path);
                             continue;
                         }
-
-                        processedFiles.Add(path, value: true);
 
                         long size = -1;
                         long compressed = -1;

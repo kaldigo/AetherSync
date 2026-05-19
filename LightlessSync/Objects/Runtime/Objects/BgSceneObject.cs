@@ -256,14 +256,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
     }
 
     private bool RootResourceExists(ObjectResolvedRootPath resolvedResource)
-    {
-        if (!resolvedResource.IsReady)
-        {
-            return false;
-        }
-
-        return ObjectResourcePathUtility.Exists(_gameData, resolvedResource);
-    }
+        => ObjectResourcePathUtility.Exists(_gameData, resolvedResource);
 
     private void LogRejectedModel(ObjectResolvedRootPath resolvedResource)
     {

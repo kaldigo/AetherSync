@@ -94,14 +94,16 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
     public ObjectResolvedRootPath ResolveRootPath(ObjectSnapshot snapshot, ObjectRootPathKind kind, string requestedPath)
     {
         string normalizedRequestedPath = ObjectPathRules.NormalizeGamePath(requestedPath);
-        string resourceCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId);
+        string requestedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(snapshot.CollectionId);
+        string resourceCollectionId = string.Empty;
         ObjectResolvedPath resolvedPath = ObjectResolvedPath.FromGamePath(normalizedRequestedPath);
         string createPath = normalizedRequestedPath;
         var status = ObjectResolvedRootPathStatus.Ready;
-        if (resourceCollectionId.Length > 0
-         && _collectionStore.TryGetCollection(resourceCollectionId, out ObjectCollectionResolveData collection)
+        if (requestedCollectionId.Length > 0
+         && _collectionStore.TryGetCollection(requestedCollectionId, out ObjectCollectionResolveData collection)
          && collection.Redirects.Count > 0)
         {
+            resourceCollectionId = requestedCollectionId;
             if (!_resourceLoader.CanResolveCollectionResources(kind))
             {
                 status = ObjectResolvedRootPathStatus.ResourceHooksUnavailable;
@@ -122,7 +124,7 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
 
         if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsLocalFile
-            && !_fileReadService.TryTrackLocalFilePath(resolvedPath.Path))
+            && !_fileReadService.CanLoadLocalFilePath(resolvedPath.Path))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedLocalFile;
         }

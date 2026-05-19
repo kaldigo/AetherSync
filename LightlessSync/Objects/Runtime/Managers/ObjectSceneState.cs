@@ -393,10 +393,35 @@ internal sealed class ObjectSceneEntry
 {
     public required ISceneObject SceneObject { get; init; }
     public required ObjectSceneSource Source { get; init; }
-    public long ResourceCollectionRevision { get; init; }
+    public SceneResourceCollectionState ResourceCollection { get; init; }
 
     public ObjectSnapshot Snapshot
         => SceneObject.Snapshot;
+}
+
+internal enum SceneResourceCollectionStatus
+{
+    Current,
+    Pending,
+}
+
+internal readonly record struct SceneResourceCollectionState(
+    SceneResourceCollectionStatus Status,
+    long Revision)
+{
+    public static SceneResourceCollectionState Pending { get; } = new(SceneResourceCollectionStatus.Pending, 0);
+
+    public static SceneResourceCollectionState Current(long revision)
+        => new(SceneResourceCollectionStatus.Current, NormalizeRevision(revision));
+
+    public bool MatchesCurrentRevision(long revision)
+        => Status == SceneResourceCollectionStatus.Current && Revision == NormalizeRevision(revision);
+
+    public bool IsPendingWithoutRuntimeRevision(long revision)
+        => Status == SceneResourceCollectionStatus.Pending && NormalizeRevision(revision) == 0;
+
+    private static long NormalizeRevision(long revision)
+        => revision < 0 ? 0 : revision;
 }
 
 internal readonly record struct ObjectSceneRefreshState(

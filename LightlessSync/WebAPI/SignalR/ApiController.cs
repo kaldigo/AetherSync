@@ -269,10 +269,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
             return absoluteUri;
 
-        var httpBaseUrl = _serverManager.CurrentApiUrl
-            .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-            .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase);
-        return new Uri(new Uri(httpBaseUrl), imageUrl);
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+            throw new InvalidOperationException("Current server URI is invalid");
+
+        return new Uri(baseUri, imageUrl);
     }
 
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()
@@ -529,72 +529,45 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return CyclePauseAsync(pair.UniqueIdent);
     }
 
-    public Task CyclePauseAsync(PairUniqueIdentifier ident)
+    public async Task CyclePauseAsync(PairUniqueIdentifier ident)
     {
-        var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        _ = Task.Run(async () =>
+        try
         {
-            var token = timeoutCts.Token;
-            try
+            var pair = _pairManager.GetPairByUID(ident.UserId);
+            if (pair is null)
             {
-                var pair = _pairManager.GetPairByUID(ident.UserId);
-                if (pair is null)
-                {
-                    Logger.LogWarning("CyclePauseAsync: pair {uid} not found", ident.UserId);
-                    return;
-                }
-
-                var targetPermissions = pair.UserPair.OwnPermissions;
-                targetPermissions.SetPaused(paused: true);
-                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: true);
-
-                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
-
-                var pauseApplied = false;
-                while (!token.IsCancellationRequested)
-                {
-                    var updated = _pairManager.GetPairByUID(ident.UserId);
-                    if (updated is not null)
-                    {
-                        if (updated.UserPair.OwnPermissions == targetPermissions)
-                        {
-                            pauseApplied = true;
-                            pair = updated;
-                            break;
-                        }
-                    }
-
-                    await Task.Delay(250, token).ConfigureAwait(false);
-                    Logger.LogTrace("Waiting for permissions change for {uid}", ident.UserId);
-                }
-
-                if (!pauseApplied)
-                {
-                    Logger.LogWarning("CyclePauseAsync timed out waiting for pause acknowledgement for {uid}", ident.UserId);
-                    return;
-                }
-
-                targetPermissions.SetPaused(paused: false);
-                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: false);
-                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
-
-                Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
+                Logger.LogWarning("CyclePauseAsync: pair {uid} not found", ident.UserId);
+                return;
             }
-            catch (OperationCanceledException)
+
+            var targetPermissions = pair.UserPair.OwnPermissions;
+            targetPermissions.SetPaused(paused: true);
+
+            if (!await TryUserSetPairPermissionsAsync(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false))
             {
-                Logger.LogDebug("CyclePauseAsync cancelled for {uid}", ident.UserId);
+                Logger.LogWarning("CyclePauseAsync failed to send pause request for {uid}", ident.UserId);
+                return;
             }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "CyclePauseAsync failed for {uid}", ident.UserId);
-            }
-            finally
-            {
-                timeoutCts.Dispose();
-            }
-        }, CancellationToken.None);
 
-        return Task.CompletedTask;
+            pair = _pairManager.GetPairByUID(ident.UserId) ?? pair;
+            targetPermissions = pair.UserPair.OwnPermissions;
+            targetPermissions.SetPaused(paused: false);
+            if (!await TryUserSetPairPermissionsAsync(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false))
+            {
+                Logger.LogWarning("CyclePauseAsync failed to send unpause request for {uid}", ident.UserId);
+                return;
+            }
+
+            Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
+        }
+        catch (OperationCanceledException)
+        {
+            Logger.LogDebug("CyclePauseAsync cancelled for {uid}", ident.UserId);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "CyclePauseAsync failed for {uid}", ident.UserId);
+        }
     }
 
     public async Task PauseAsync(UserData userData)
@@ -618,7 +591,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         var permissions = pair.UserPair.OwnPermissions;
         permissions.SetPaused(paused);
-        _pauseService.MarkPauseRequested(userData.UID, paused);
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
     }
 

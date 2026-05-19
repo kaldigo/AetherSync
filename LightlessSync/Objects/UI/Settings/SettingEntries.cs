@@ -1,0 +1,182 @@
+using LightlessSync.Objects.Filesystem.Configuration;
+using LightlessSync.Objects.UI;
+using LightlessSync.Objects.UI.Settings.Components;
+
+namespace LightlessSync.Objects.UI.Settings;
+
+internal static class SettingEntries
+{
+    private static readonly ChoiceOption<ObjectWorkspaceMode>[] WorkspaceModeOptions =
+    [
+        new(
+            ObjectWorkspaceMode.Normal,
+            "Normal",
+            "normal freeform unrestricted all objects",
+            "Normal freeform and unrestricted mode."),
+        new(
+            ObjectWorkspaceMode.Housing,
+            "Housing",
+            "housing house furniture limit tabletop attachment floating prevention",
+            "Mode to mimic XIV's native housing limits and restrictions. (For house designing purposes mostly)"),
+    ];
+
+    private static readonly ChoiceOption<ObjectHousingSize>[] HousingSizeOptions =
+    [
+        new(ObjectHousingSize.Apartment, "Apartment (150)", "apartment private chamber room 150"),
+        new(ObjectHousingSize.Small, "Small (300/40)", "small cottage 300 40"),
+        new(ObjectHousingSize.Medium, "Medium (450/60)", "medium house 450 60"),
+        new(ObjectHousingSize.Large, "Large (600/80)", "large mansion 600 80"),
+    ];
+
+    private static readonly ChoiceOption<ObjectHousingArea>[] HousingAreaOptions =
+    [
+        new(
+            ObjectHousingArea.Indoor,
+            "Interior",
+            "indoor interior inside",
+            "Uses indoor furnishing limits and restrictions."),
+        new(
+            ObjectHousingArea.Outdoor,
+            "Exterior",
+            "outdoor exterior yard garden",
+            "Uses outdoor furnishing limits and restrictions. (Apartments/Chambers are indoor only)"),
+    ];
+
+    public static ISettingEntry CreateWorkspaceMode()
+        => new ChoiceSettingEntry<ObjectWorkspaceMode>(
+            new SettingDefinition(
+                "workspaceMode",
+                "Workspace Mode",
+                "Switches Objects between Normal and Housing editing modes.",
+                "workspace mode normal housing house"),
+            WorkspaceModeOptions,
+            static context => context.HousingModePolicy.GetState().Mode,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.HousingMode.Mode = value),
+            style: ChoiceRowStyle.Segmented);
+
+    public static ISettingEntry CreateHousingSize()
+        => new ChoiceSettingEntry<ObjectHousingSize>(
+            new SettingDefinition(
+                "housingSize",
+                "House Size",
+                "Selects the set furniture limit depending on size of the housing.",
+                "housing size apartment small medium large furniture limit"),
+            HousingSizeOptions,
+            static context => context.HousingModePolicy.GetState().Size,
+            static (context, value) => context.ConfigurationService.Update(configuration =>
+            {
+                configuration.HousingMode.Size = value;
+                if (value == ObjectHousingSize.Apartment)
+                {
+                    configuration.HousingMode.Area = ObjectHousingArea.Indoor;
+                }
+            }),
+            isEnabled: static context => context.HousingModePolicy.GetState().IsHousingMode);
+
+    public static ISettingEntry CreateHousingArea()
+        => new ChoiceSettingEntry<ObjectHousingArea>(
+            new SettingDefinition(
+                "housingArea",
+                "Housing Area",
+                "Chooses which housing area is currently being edited.",
+                "housing area indoor outdoor interior exterior yard garden"),
+            HousingAreaOptions,
+            static context => context.HousingModePolicy.GetState().Area,
+            static (context, value) => context.ConfigurationService.Update(configuration =>
+            {
+                configuration.HousingMode.Area = configuration.HousingMode.Size == ObjectHousingSize.Apartment
+                    ? ObjectHousingArea.Indoor
+                    : value;
+            }),
+            static (context, value) => value != ObjectHousingArea.Outdoor
+                                      || context.HousingModePolicy.GetState().Size != ObjectHousingSize.Apartment,
+            static context => context.HousingModePolicy.GetState().IsHousingMode,
+            style: ChoiceRowStyle.Segmented);
+
+    public static ISettingEntry CreateRuntimeAssetCapture()
+        => new ToggleSettingEntry(
+            new SettingDefinition(
+                "runtimeAssetCapture",
+                "Runtime Asset Capture",
+                "Allows the object asset index to observe runtime loaded assets after plugin startup.",
+                "asset capture runtime catalog cache"),
+            static context => context.ConfigurationService.Current.AssetCapture.EnableRuntimeCapture,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.AssetCapture.EnableRuntimeCapture = value),
+            static _ => new SettingStatus("Startup", EditorColors.TextDisabled));
+
+    public static ISettingEntry CreateHousingCulling()
+        => new ToggleSettingEntry(
+            new SettingDefinition(
+                "disableFurnitureRenderCulling",
+                "Disable Furniture Render Culling",
+                "Keeps loaded housing furniture slots visible after the client loads them. (Doesn't affect furniture spawned by Objects, since culling doesn't affect them at all)",
+                "housing furniture culling visibility display cap hidden"),
+            static context => context.HousingCullingService.DisableFurnitureDisplayCulling,
+            static (context, value) => context.HousingCullingService.SetDisableFurnitureDisplayCulling(value),
+            ResolveHousingCullingStatus,
+            static context => context.HousingCullingService.IsHookAvailable);
+
+    public static ISettingEntry CreateLayoutAutosaveEnabled()
+        => new ToggleSettingEntry(
+            new SettingDefinition(
+                "layoutAutosaveEnabled",
+                "Enable Autosave",
+                "Writes a separate temporary recovery layout for the current object workspace.",
+                "layout autosave auto save recovery temporary"),
+            static context => context.ConfigurationService.Current.LayoutAutoSave.Enabled,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.LayoutAutoSave.Enabled = value),
+            ResolveLayoutAutosaveStatus);
+
+    public static ISettingEntry CreateLayoutAutosaveInterval()
+        => new IntegerSettingEntry(
+            new SettingDefinition(
+                "layoutAutosaveInterval",
+                "Autosave Interval",
+                "Controls how often the current object workspace recovery layout is written.",
+                "layout autosave interval time seconds minutes recovery"),
+            new IntegerSettingRange(
+                LayoutAutoSaveConfiguration.MinimumIntervalSeconds,
+                LayoutAutoSaveConfiguration.MaximumIntervalSeconds,
+                15),
+            static context => context.ConfigurationService.Current.LayoutAutoSave.IntervalSeconds,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.LayoutAutoSave.IntervalSeconds = value),
+            static (_, value) => $"Every {FormatInterval(value)}",
+            static (_, value) => FormatInterval(value),
+            isEnabled: static context => context.ConfigurationService.Current.LayoutAutoSave.Enabled);
+
+    private static SettingStatus ResolveHousingCullingStatus(DrawContext context)
+        => (context.HousingCullingService.IsHookAvailable, context.HousingCullingService.DisableFurnitureDisplayCulling) switch
+        {
+            (false, _) => new SettingStatus("Unavailable", EditorColors.DimRed),
+            (_, true)  => new SettingStatus("Active", EditorColors.LightlessGreen),
+            _          => new SettingStatus("Ready", EditorColors.TextDisabled),
+        };
+
+    private static SettingStatus ResolveLayoutAutosaveStatus(DrawContext context)
+        => context.ConfigurationService.Current.LayoutAutoSave.Enabled
+            ? new SettingStatus("Active", EditorColors.LightlessGreen)
+            : new SettingStatus("Paused", EditorColors.TextDisabled);
+
+    private static string FormatInterval(int seconds)
+    {
+        if (seconds < 60)
+        {
+            return $"{seconds} sec";
+        }
+
+        var minutes = seconds / 60;
+        var remainingSeconds = seconds % 60;
+        if (remainingSeconds == 0)
+        {
+            return minutes == 1
+                ? "1 min"
+                : $"{minutes} min";
+        }
+
+        return $"{minutes}m {remainingSeconds}s";
+    }
+}

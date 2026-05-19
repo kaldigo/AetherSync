@@ -29,12 +29,18 @@ public sealed record FurnitureColorData(
 /// <param name="Color"> furniture color settings </param>
 /// <param name="Transparency"> transparency multiplier </param>
 /// <param name="OutlineColor"> draw object outline color applied to shared-group graphics </param>
+/// <param name="HousingRowId"> resolved housing furniture row id when known </param>
+/// <param name="ItemRowId"> resolved item row id when known </param>
+/// <param name="AttachmentParentId"> imported MakePlace parent furniture id when this furniture is attached to another furniture item </param>
 [MessagePackObject(keyAsPropertyName: true)]
 public sealed record FurnitureModelData(
     string SharedGroupPath,
     FurnitureColorData Color,
     float Transparency,
-    ObjectOutlineColor OutlineColor);
+    ObjectOutlineColor OutlineColor,
+    uint HousingRowId,
+    uint ItemRowId,
+    Guid? AttachmentParentId);
 
 /// <summary> VFX model data </summary>
 /// <param name="VfxPath"> VFX game path </param>

@@ -4,6 +4,76 @@ namespace LightlessSync.Objects.Utils;
 
 internal static class ObjectSearchTermUtility
 {
+    public static string[] BuildSearchTokens(string searchText)
+    {
+        if (string.IsNullOrWhiteSpace(searchText))
+        {
+            return [];
+        }
+
+        List<string> tokens = [];
+        HashSet<string> seenTokens = new(StringComparer.Ordinal);
+        StringBuilder builder = new(searchText.Length);
+        foreach (char character in searchText)
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(char.ToLowerInvariant(character));
+                continue;
+            }
+
+            AddSearchToken(tokens, seenTokens, builder);
+        }
+
+        AddSearchToken(tokens, seenTokens, builder);
+        return tokens.ToArray();
+    }
+
+    public static string NormalizeSearchText(string searchText)
+    {
+        if (string.IsNullOrWhiteSpace(searchText))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder builder = new(searchText.Length);
+        foreach (char character in searchText)
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(char.ToLowerInvariant(character));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    public static bool MatchesSearchText(string searchText, IReadOnlyList<string> searchTokens)
+        => MatchesNormalizedSearchText(NormalizeSearchText(searchText), searchTokens);
+
+    public static bool MatchesNormalizedSearchText(string normalizedSearchText, IReadOnlyList<string> searchTokens)
+    {
+        if (searchTokens.Count == 0)
+        {
+            return true;
+        }
+
+        if (normalizedSearchText.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (string token in searchTokens)
+        {
+            if (!normalizedSearchText.Contains(token, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public static HashSet<string> CreateSet(params string?[] searchTerms)
     {
         HashSet<string> normalizedSearchTerms = new(StringComparer.OrdinalIgnoreCase);
@@ -113,5 +183,21 @@ internal static class ObjectSearchTermUtility
         }
 
         return builder.ToString();
+    }
+
+    private static void AddSearchToken(List<string> tokens, HashSet<string> seenTokens, StringBuilder builder)
+    {
+        if (builder.Length == 0)
+        {
+            return;
+        }
+
+        string token = builder.ToString();
+        if (seenTokens.Add(token))
+        {
+            tokens.Add(token);
+        }
+
+        builder.Clear();
     }
 }

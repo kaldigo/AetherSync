@@ -36,8 +36,7 @@ internal readonly record struct ObjectResolvedPath
     {
         if (ObjectResourcePathUtility.IsLocalFilePath(path))
         {
-            var normalizedLocalFilePath = ObjectResourcePathUtility.NormalizeLocalFilePath(path);
-            if (normalizedLocalFilePath.Length == 0)
+            if (!ObjectResourcePathUtility.TryNormalizeLocalFilePath(path, out string normalizedLocalFilePath))
             {
                 resolvedPath = default;
                 return false;
@@ -47,8 +46,7 @@ internal readonly record struct ObjectResolvedPath
             return true;
         }
 
-        var normalizedGamePath = ObjectResourcePathUtility.NormalizeGamePath(path);
-        if (normalizedGamePath.Length == 0)
+        if (!ObjectResourcePathUtility.TryNormalizeGamePath(path, out string normalizedGamePath))
         {
             resolvedPath = default;
             return false;
@@ -81,13 +79,28 @@ internal static class ObjectResourcePathUtility
     public static string NormalizeGamePath(string path)
         => ObjectPathRules.NormalizeGamePath(path);
 
+    public static bool TryNormalizeGamePath(string path, out string normalizedPath)
+        => ObjectPathRules.TryNormalizeGamePath(path, out normalizedPath);
+
     public static string NormalizeLocalFilePath(string path)
         => ObjectLocalFilePathUtility.NormalizeLocalFilePath(path);
 
+    public static bool TryNormalizeLocalFilePath(string path, out string normalizedPath)
+        => ObjectLocalFilePathUtility.TryNormalizeLocalFilePath(path, out normalizedPath);
+
     public static string NormalizeTrackedPath(string path)
-        => IsLocalFilePath(path)
-            ? NormalizeLocalFilePath(path)
-            : NormalizeGamePath(path);
+    {
+        string unscopedPath = ObjectScopedResourcePathUtility.Strip(path);
+        return IsLocalFilePath(unscopedPath)
+            ? NormalizeLocalFilePath(unscopedPath)
+            : NormalizeGamePath(unscopedPath);
+    }
+
+    public static bool TryNormalizeTrackedPath(string path, out string normalizedPath)
+    {
+        normalizedPath = NormalizeTrackedPath(path);
+        return normalizedPath.Length > 0;
+    }
 
     public static bool Exists(IDataManager gameData, ObjectResolvedPath resolvedPath)
         => resolvedPath.Kind switch
@@ -102,9 +115,9 @@ internal static class ObjectResourcePathUtility
 
     public static bool IsSupportedRedirection(string requestedPath, ObjectResolvedPath resolvedPath)
     {
-        string normalizedRequestedPath = NormalizeGamePath(requestedPath);
-        return normalizedRequestedPath.Length > 0
+        return TryNormalizeGamePath(requestedPath, out string normalizedRequestedPath)
             && resolvedPath.Path.Length > 0
+            && IsSupportedResolvedPath(resolvedPath)
             && HasMatchingResourceKind(normalizedRequestedPath, resolvedPath);
     }
 
@@ -118,4 +131,8 @@ internal static class ObjectResourcePathUtility
         return requestedKind != ObjectResourcePathKind.Unknown
             && requestedKind == ObjectPathRules.ClassifyObjectResourcePath(resolvedPath.Path);
     }
+
+    private static bool IsSupportedResolvedPath(ObjectResolvedPath resolvedPath)
+        => resolvedPath.Kind != ObjectResolvedPathKind.LocalFile
+        || !ObjectPathRules.IsSoundPath(resolvedPath.Path);
 }

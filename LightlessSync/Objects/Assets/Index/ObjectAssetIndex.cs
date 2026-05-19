@@ -38,13 +38,16 @@ internal interface IObjectAssetIndex
     bool TryGetSharedGroupAssets(string sharedGroupPath, [NotNullWhen(true)] out SharedGroupAssetInfo? sharedGroupAssets);
 
     /// <summary> gets observed bgobject model assets discovered outside the built in lumina paths </summary>
-    IReadOnlyList<ObservedBgAsset> GetObservedBgObjectAssets();
+    /// <param name="cancellationToken">cancels waiting for asset warmup</param>
+    IReadOnlyList<ObservedBgAsset> GetObservedBgObjectAssets(CancellationToken cancellationToken = default);
 
     /// <summary> gets bgobject model assets resolved from static game data sources </summary>
-    IReadOnlyList<GameDataBgObjectAsset> GetGameDataBgObjectAssets();
+    /// <param name="cancellationToken">cancels waiting for asset warmup</param>
+    IReadOnlyList<GameDataBgObjectAsset> GetGameDataBgObjectAssets(CancellationToken cancellationToken = default);
 
     /// <summary> gets standalone vfx assets that currently pass the analysis policy </summary>
-    IReadOnlyList<RuntimeVfxAsset> GetStandaloneVfxAssets();
+    /// <param name="cancellationToken">cancels waiting for asset warmup</param>
+    IReadOnlyList<RuntimeVfxAsset> GetStandaloneVfxAssets(CancellationToken cancellationToken = default);
 
     /// <summary> evaluates standalone placement support for one vfx path </summary>
     /// <param name="vfxPath">the raw or normalized vfx path to inspect</param>
@@ -53,10 +56,12 @@ internal interface IObjectAssetIndex
     bool TryGetStandaloneVfxReport(string vfxPath, [NotNullWhen(true)] out VfxStandaloneReport? report);
 
     /// <summary> gets the current bgobject section version for catalog projection updates </summary>
-    long GetBgObjectSectionVersion();
+    /// <param name="cancellationToken">cancels waiting for asset warmup</param>
+    long GetBgObjectSectionVersion(CancellationToken cancellationToken = default);
 
     /// <summary> gets the current standalone vfx section version for catalog projection updates </summary>
-    long GetStandaloneVfxSectionVersion();
+    /// <param name="cancellationToken">cancels waiting for asset warmup</param>
+    long GetStandaloneVfxSectionVersion(CancellationToken cancellationToken = default);
 
     /// <summary> gets explicit dependencies for one object resource path </summary>
     /// <param name="requestedPath">the original requested game path</param>
@@ -192,14 +197,14 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
 
     public void Dispose()
     {
-        if (Volatile.Read(ref _disposeRequested) != 0)
+        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
         {
             return;
         }
 
         _observer?.Dispose();
-        FlushCache(waitForPendingTask: true);
-        Interlocked.Exchange(ref _disposeRequested, 1);
+        FlushCache();
+        _warmupState.Dispose();
     }
 
     public bool TryGetSharedGroupAssets(string sharedGroupPath, [NotNullWhen(true)] out SharedGroupAssetInfo? sharedGroupAssets)
@@ -237,9 +242,9 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         return true;
     }
 
-    public IReadOnlyList<ObservedBgAsset> GetObservedBgObjectAssets()
+    public IReadOnlyList<ObservedBgAsset> GetObservedBgObjectAssets(CancellationToken cancellationToken = default)
     {
-        var state = _warmupState.GetValue();
+        var state = _warmupState.GetValue(cancellationToken);
         lock (_stateLock)
         {
             if (!state.ObservedBgSnapshotDirty && state.ObservedBgSnapshot is not null)
@@ -254,9 +259,9 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         }
     }
 
-    public IReadOnlyList<GameDataBgObjectAsset> GetGameDataBgObjectAssets()
+    public IReadOnlyList<GameDataBgObjectAsset> GetGameDataBgObjectAssets(CancellationToken cancellationToken = default)
     {
-        var state = _warmupState.GetValue();
+        var state = _warmupState.GetValue(cancellationToken);
         lock (_stateLock)
         {
             if (!state.GameDataBgSnapshotDirty && state.GameDataBgSnapshot is not null)
@@ -271,27 +276,29 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         }
     }
 
-    public long GetBgObjectSectionVersion()
+    public long GetBgObjectSectionVersion(CancellationToken cancellationToken = default)
     {
-        var state = _warmupState.GetValue();
+        var state = _warmupState.GetValue(cancellationToken);
         lock (_stateLock)
         {
             return state.BgObjectSectionVersion;
         }
     }
 
-    public long GetStandaloneVfxSectionVersion()
+    public long GetStandaloneVfxSectionVersion(CancellationToken cancellationToken = default)
     {
-        var state = _warmupState.GetValue();
+        var state = _warmupState.GetValue(cancellationToken);
         lock (_stateLock)
         {
             return state.StandaloneVfxSectionVersion;
         }
     }
 
-    private CatalogAssetState BuildInitialState()
+    private CatalogAssetState BuildInitialState(CancellationToken cancellationToken)
     {
         CatalogAssetState state = new();
+        string currentGameVersion = _cacheInvalidationService.CurrentGameVersion;
+        string currentSqpackIndexFingerprint = _cacheInvalidationService.CurrentSqpackIndexFingerprint;
         ObjectAssetCacheSectionSet requestedSections = _runtimeCaptureEnabled
             ? ObjectAssetCacheSectionSet.All
             : ObjectAssetCacheSectionSet.AllStatic;
@@ -303,6 +310,7 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
             ? _cacheService.Load(cacheManifest, reusableSections)
             : ObjectAssetCacheLoadResult.Empty;
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (_runtimeCaptureEnabled
          && cacheLoadResult.LoadedSections.HasAny(ObjectAssetCacheSectionSet.RuntimeOverlay))
         {
@@ -312,19 +320,20 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         }
 
         ObjectAssetCacheSectionSet loadedStaticSections = cacheLoadResult.LoadedSections & ObjectAssetCacheSectionSet.AllStatic;
-        StaticAssetDiscoveryReuseInput reuseInput = StaticAssetDiscoveryReuseInput.FromCache(
-            cacheLoadResult.Snapshot,
-            loadedStaticSections);
-        StaticAssetDiscoverySnapshot staticDiscoverySnapshot = _staticDiscovery.Discover(
-            _cacheInvalidationService.CurrentGameVersion,
-            reuseInput);
-        ObjectAssetCacheSectionSet overlayDirtySections = ApplyStaticDiscovery(state, staticDiscoverySnapshot);
+        StaticAssetDiscoverySnapshot staticDiscoverySnapshot = ResolveStaticDiscoverySnapshot(
+            currentGameVersion,
+            cacheLoadResult,
+            loadedStaticSections,
+            cancellationToken);
+        ObjectAssetCacheSectionSet overlayDirtySections = ApplyStaticDiscovery(state, staticDiscoverySnapshot, cancellationToken);
+        state.SqpackIndexFingerprint = currentSqpackIndexFingerprint;
         ObjectAssetCacheSectionSet startupDirtySections = (ObjectAssetCacheSectionSet.AllStatic & ~loadedStaticSections) | overlayDirtySections;
         state.DirtyCacheSections = startupDirtySections;
         state.CacheRevision = startupDirtySections == ObjectAssetCacheSectionSet.None ? 0 : 1;
 
         if (startupDirtySections != ObjectAssetCacheSectionSet.None)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             TrySaveCacheImmediately(
                 state,
                 loadedStaticSections != ObjectAssetCacheSectionSet.AllStatic
@@ -341,6 +350,32 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         return state;
     }
 
+    private StaticAssetDiscoverySnapshot ResolveStaticDiscoverySnapshot(
+        string currentGameVersion,
+        ObjectAssetCacheLoadResult cacheLoadResult,
+        ObjectAssetCacheSectionSet loadedStaticSections,
+        CancellationToken cancellationToken)
+    {
+        if (loadedStaticSections == ObjectAssetCacheSectionSet.AllStatic)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _logger.LogInformation(
+                "loaded static object asset discovery snapshot from cache with {CollisionPathCount} sqpack named paths, {GameDataBgObjectCount} game data bgobject models, and {ResolvedVfxCount} resolved vfx paths",
+                cacheLoadResult.Snapshot.StaticCollisionPaths.Count,
+                cacheLoadResult.Snapshot.StaticGameDataBgObjects.Count,
+                cacheLoadResult.Snapshot.StaticResolvedVfxEntries.Count);
+            return StaticAssetDiscoverySnapshot.FromCache(currentGameVersion, cacheLoadResult.Snapshot);
+        }
+
+        StaticAssetDiscoveryReuseInput reuseInput = StaticAssetDiscoveryReuseInput.FromCache(
+            cacheLoadResult.Snapshot,
+            loadedStaticSections);
+        return _staticDiscovery.Discover(
+            currentGameVersion,
+            reuseInput,
+            cancellationToken);
+    }
+
     private void HandleObservationBatch(IReadOnlyList<ObjectAssetObservation> observations)
     {
         if (observations.Count == 0 || Volatile.Read(ref _disposeRequested) != 0)
@@ -348,12 +383,26 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
             return;
         }
 
-        var state = _warmupState.GetValue();
+        CatalogAssetState state;
+        try
+        {
+            state = _warmupState.GetValue();
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposeRequested) != 0)
+        {
+            return;
+        }
+
         var stateChanged = false;
         var projectionChanged = false;
 
         lock (_stateLock)
         {
+            if (Volatile.Read(ref _disposeRequested) != 0)
+            {
+                return;
+            }
+
             foreach (var observation in observations)
             {
                 var result = ApplyObservation(state, observation);
@@ -371,6 +420,11 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         }
 
         if (!stateChanged)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _disposeRequested) != 0)
         {
             return;
         }
@@ -561,7 +615,10 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
         return result;
     }
 
-    private ObjectAssetCacheSectionSet ApplyStaticDiscovery(CatalogAssetState state, StaticAssetDiscoverySnapshot snapshot)
+    private ObjectAssetCacheSectionSet ApplyStaticDiscovery(
+        CatalogAssetState state,
+        StaticAssetDiscoverySnapshot snapshot,
+        CancellationToken cancellationToken)
     {
         state.GameVersion = string.IsNullOrWhiteSpace(snapshot.GameVersion)
             ? _cacheInvalidationService.CurrentGameVersion
@@ -578,6 +635,7 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
 
         foreach (string collisionPath in snapshot.StaticCollisionPaths)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _ = state.StaticCollisionPaths.Add(collisionPath);
             _ = ApplySqpackSeedPath(state, collisionPath);
             seededCollisionPathCount++;
@@ -585,6 +643,7 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
 
         foreach (GameDataBgObjectAsset gameDataBgObjectAsset in snapshot.StaticGameDataBgObjects.Values)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             state.GameDataBgObjects[gameDataBgObjectAsset.ModelPath] = gameDataBgObjectAsset;
         }
         if (snapshot.StaticGameDataBgObjects.Count > 0)
@@ -598,6 +657,7 @@ internal sealed partial class ObjectAssetIndex : IObjectAssetIndex, IDisposable
 
         foreach (ResolvedVfxPath resolvedVfxPath in snapshot.StaticResolvedVfxPaths.Values)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             bool hadRuntimeObservedStandalone = state.VfxAssets.TryGetValue(resolvedVfxPath.Path, out RuntimeVfxAssetState? existingStandalone)
                 && existingStandalone.SeenFromRuntime;
             state.StaticResolvedVfxPaths[resolvedVfxPath.Path] = resolvedVfxPath;

@@ -1,6 +1,5 @@
-using LightlessSync.Objects.Assets;
-using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Utils;
 using System.Numerics;
@@ -53,7 +52,7 @@ internal sealed class ObjectSelectionCollector
 
     public void AddModel(ObjectSnapshot snapshot, string modelPath, Matrix4x4 worldTransform)
     {
-        var normalizedPath = ObjectPathRules.NormalizeGamePath(modelPath);
+        var normalizedPath = ObjectResourcePathUtility.NormalizeTrackedPath(modelPath);
         if (string.IsNullOrWhiteSpace(normalizedPath) || !AssetPathClassifier.IsModelPath(normalizedPath))
         {
             return;

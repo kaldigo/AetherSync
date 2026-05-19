@@ -68,6 +68,13 @@ internal interface ISceneObject : IDisposable
     SceneObjectUpdateResult TryUpdate(ObjectSnapshot snapshot);
 
     /// <summary>
+    /// Applies a collection id only snapshot change while resource materialization is still pending.
+    /// </summary>
+    /// <param name="snapshot">the sanitized snapshot with the pending collection id</param>
+    /// <returns>the update result</returns>
+    SceneObjectUpdateResult TryUpdateCollectionAssignment(ObjectSnapshot snapshot);
+
+    /// <summary>
     /// Attempts to reload collection backed resources without changing the stored object snapshot.
     /// </summary>
     /// <param name="snapshot">the desired active snapshot</param>
@@ -176,6 +183,9 @@ internal abstract class SceneObject : ISceneObject
     public SceneObjectUpdateResult TryUpdate(ObjectSnapshot snapshot)
         => RunOnFrameworkThread(() => TryUpdateUnsafe(snapshot));
 
+    public SceneObjectUpdateResult TryUpdateCollectionAssignment(ObjectSnapshot snapshot)
+        => RunOnFrameworkThread(() => TryUpdateCollectionAssignmentUnsafe(snapshot));
+
     public SceneObjectUpdateResult TryRefreshResources(ObjectSnapshot snapshot)
         => RunOnFrameworkThread(() => RefreshResourcesUnsafe(snapshot));
 
@@ -242,6 +252,17 @@ internal abstract class SceneObject : ISceneObject
         if (applyResult != SceneObjectUpdateResult.Applied)
         {
             return applyResult;
+        }
+
+        Snapshot = snapshot;
+        return SceneObjectUpdateResult.Applied;
+    }
+
+    private SceneObjectUpdateResult TryUpdateCollectionAssignmentUnsafe(ObjectSnapshot snapshot)
+    {
+        if (!ObjectSnapshotUtility.IsCollectionOnlyChange(Snapshot, snapshot))
+        {
+            return SceneObjectUpdateResult.Rejected;
         }
 
         Snapshot = snapshot;

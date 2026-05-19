@@ -117,7 +117,7 @@ internal sealed partial class PairHandler
             return;
 
         _pendingLastKnownAdopt = false;
-        if (IsVisible || IsPaused())
+        if (IsVisible || IsPauseBlockingRuntimeWork())
             return;
 
         if (_lastKnownAddress == nint.Zero)
@@ -224,7 +224,7 @@ internal sealed partial class PairHandler
     private bool TryResolveActorOnDemand(bool allowHooksBootstrap = false)
     {
         // prefer hash lookups and known tracked addresses before visibility loss
-        if (IsPaused())
+        if (IsPauseBlockingRuntimeWork())
             return false;
 
         // in hooks mode, allow only explicit bootstrap callers
@@ -250,7 +250,7 @@ internal sealed partial class PairHandler
 
     private void TryBootstrapActorBindingForOnlineInit()
     {
-        if (_lifecycleState == PairLifecycleState.Reloading || IsPaused())
+        if (_lifecycleState == PairLifecycleState.Reloading || IsPauseBlockingRuntimeWork())
             return;
 
         if (_actorObjectService.HooksActive)
@@ -265,7 +265,7 @@ internal sealed partial class PairHandler
 
     private bool TryBootstrapFromTrackerSnapshot()
     {
-        if (IsPaused() || string.IsNullOrEmpty(Ident))
+        if (IsPauseBlockingRuntimeWork() || string.IsNullOrEmpty(Ident))
             return false;
 
         if (!_actorObjectService.TryGetVisibleActorByHash(Ident, out var descriptor)
@@ -498,7 +498,7 @@ internal sealed partial class PairHandler
 
         TryHandleVisibilityUpdate();
         if (!IsVisible
-            && !IsPaused()
+            && !IsPauseBlockingRuntimeWork()
             && _charaHandler is not null
             && _charaHandler.Address != nint.Zero
             && CanPromoteToVisible(resolvedDescriptor))

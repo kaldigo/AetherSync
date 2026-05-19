@@ -447,8 +447,8 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
     {
         normalizedRedirect = default!;
         redirectRule = default;
-        string normalizedRequestedPath = ObjectResourcePathUtility.NormalizeGamePath(redirect?.RequestedPath ?? string.Empty);
-        if (normalizedRequestedPath.Length == 0 || !seenRequestedPaths.Add(normalizedRequestedPath))
+        if (!ObjectResourcePathUtility.TryNormalizeGamePath(redirect?.RequestedPath ?? string.Empty, out string normalizedRequestedPath)
+         || !seenRequestedPaths.Add(normalizedRequestedPath))
         {
             return false;
         }
@@ -458,7 +458,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
             return false;
         }
 
-        if (!ObjectResourcePathUtility.IsSupportedRedirection(normalizedRequestedPath, resolvedPath))
+        if (!ObjectPathRedirectionUtility.TryCreate(normalizedRequestedPath, resolvedPath, out redirectRule))
         {
             return false;
         }
@@ -468,7 +468,6 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
             RequestedPath = normalizedRequestedPath,
             Replacement = normalizedReplacement,
         };
-        redirectRule = new ObjectPathRedirection(normalizedRequestedPath, resolvedPath);
         return true;
     }
 
@@ -487,8 +486,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         switch (replacement.Kind)
         {
             case ObjectTemporaryCollectionReplacementKind.GamePath:
-                string normalizedGamePath = ObjectResourcePathUtility.NormalizeGamePath(replacement.Path);
-                if (normalizedGamePath.Length == 0)
+                if (!ObjectResourcePathUtility.TryNormalizeGamePath(replacement.Path, out string normalizedGamePath))
                 {
                     resolvedPath = default;
                     return false;
@@ -502,8 +500,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
                 resolvedPath = ObjectResolvedPath.FromGamePath(normalizedGamePath);
                 return true;
             case ObjectTemporaryCollectionReplacementKind.LocalFile:
-                string normalizedLocalFilePath = ObjectResourcePathUtility.NormalizeLocalFilePath(replacement.Path);
-                if (normalizedLocalFilePath.Length == 0)
+                if (!ObjectResourcePathUtility.TryNormalizeLocalFilePath(replacement.Path, out string normalizedLocalFilePath))
                 {
                     resolvedPath = default;
                     return false;

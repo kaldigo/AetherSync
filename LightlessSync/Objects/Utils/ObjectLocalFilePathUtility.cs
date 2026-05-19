@@ -36,6 +36,12 @@ internal static class ObjectLocalFilePathUtility
             : string.Empty;
     }
 
+    public static bool TryNormalizeLocalFilePath(string path, out string normalizedPath)
+    {
+        normalizedPath = NormalizeLocalFilePath(path);
+        return normalizedPath.Length > 0;
+    }
+
     public static bool FileExists(string path)
     {
         string normalizedPath = NormalizeLocalFilePath(path);

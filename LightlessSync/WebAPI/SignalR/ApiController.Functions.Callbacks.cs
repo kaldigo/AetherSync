@@ -312,12 +312,9 @@ public partial class ApiController
                 return;
             }
 
-            var permissions = dto.Permissions;
-            if (_pauseService.ShouldIgnorePauseUpdate(dto.User.UID, permissions.IsPaused(), out _))
-            {
-                permissions.SetPaused(pair.UserPair.OwnPermissions.IsPaused());
+            var permissions = _pauseService.ReconcileSelfPermissionUpdate(dto.User.UID, dto.Permissions, pair.UserPair.OwnPermissions);
+            if (permissions != dto.Permissions)
                 dto = dto with { Permissions = permissions };
-            }
 
             _pairManager.UpdateSelfPairPermissions(dto);
         });

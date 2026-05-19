@@ -17,6 +17,8 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
 
     private SharedGroupLayoutInstance* _instance;
     private DeferredVisualState _deferredVisualState;
+    private SharedGroupChildState _visualChildState;
+    private bool _visualChildReady;
     private string _sharedGroupPath = string.Empty;
     private ObjectResourceHandleRegistration _rootHandleRegistration;
 
@@ -54,6 +56,8 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
         {
             return;
         }
+
+        RefreshVisualChildStateUnsafe();
 
         // shared group child targets can appear after create, so keep the tracked tree fresh
         _emoteGuard.RegisterInstanceTree(_instance);
@@ -148,15 +152,36 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
         _destroySharedGroup(&instance, 0);
 
         _instance = null;
+        _visualChildState = default;
+        _visualChildReady = false;
         _sharedGroupPath = string.Empty;
         _deferredVisualState.Reset();
     }
 
     private void ApplyRuntimeStateUnsafe(ObjectSnapshot snapshot)
-        => FurnitureSceneInterop.ApplyRuntimeState(_instance, snapshot);
+    {
+        FurnitureSceneInterop.ApplyRuntimeState(_instance, snapshot);
+        _visualChildState = ObjectLayoutInterop.GetSharedGroupChildState(_instance);
+        _visualChildReady = FurnitureSceneInterop.IsSharedGroupReady(_instance);
+    }
 
     private bool TryApplyVisualStateUnsafe(FurnitureModel model)
         => FurnitureSceneInterop.TryApplyVisualState(Logger, _instance, model);
+
+    private void RefreshVisualChildStateUnsafe()
+    {
+        SharedGroupChildState childState = ObjectLayoutInterop.GetSharedGroupChildState(_instance);
+        bool childReady = FurnitureSceneInterop.IsSharedGroupReady(_instance);
+        bool collidersActive = ObjectLayoutInterop.HasActiveVisualSharedGroupColliders(_instance);
+        if (childState == _visualChildState && childReady == _visualChildReady && !collidersActive)
+        {
+            return;
+        }
+
+        _visualChildState = childState;
+        _visualChildReady = childReady;
+        ObjectLayoutInterop.RefreshVisualSharedGroupState(_instance);
+    }
 
     private void UpdateRegisteredRootHandle(ObjectSnapshot snapshot)
     {

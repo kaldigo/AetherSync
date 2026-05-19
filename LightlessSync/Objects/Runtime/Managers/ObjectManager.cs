@@ -1,4 +1,5 @@
 using Dalamud.Plugin.Services;
+using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
@@ -57,11 +58,14 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
     private readonly IObjectLayoutManager _layoutManager;
     private readonly IObjectPersistenceState _persistenceState;
     private readonly IObjectFolderService _objectFolderService;
+    private readonly IObjectHousingModePolicy _housingModePolicy;
     private readonly IObjectRevisionTracker _revisionTracker;
     private readonly IObjectMutationService _mutationService;
     private readonly IObjectScene _scene;
     private readonly IObjectResolvedCollectionStore _collectionStore;
+    private readonly IObjectLayoutAutoSaveService _layoutAutoSaveService;
 
+    private int _pendingSavedLayoutReload;
     private bool _disposed;
 
     public ObjectManager(
@@ -70,10 +74,12 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
         IObjectLayoutManager layoutManager,
         IObjectPersistenceState persistenceState,
         IObjectFolderService objectFolderService,
+        IObjectHousingModePolicy housingModePolicy,
         IObjectRevisionTracker revisionTracker,
         IObjectMutationService mutationService,
         IObjectScene scene,
         IObjectResolvedCollectionStore collectionStore,
+        IObjectLayoutAutoSaveService layoutAutoSaveService,
         LightlessMediator mediator)
         : base(logger, mediator)
     {
@@ -81,12 +87,15 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
         _layoutManager = layoutManager;
         _persistenceState = persistenceState;
         _objectFolderService = objectFolderService;
+        _housingModePolicy = housingModePolicy;
         _revisionTracker = revisionTracker;
         _mutationService = mutationService;
         _scene = scene;
         _collectionStore = collectionStore;
+        _layoutAutoSaveService = layoutAutoSaveService;
 
         _framework.Update += HandleFrameworkUpdate;
+        _layoutManager.SavedLayoutsReloaded += HandleSavedLayoutsReloaded;
         _collectionStore.CollectionChanged += HandleResolvedCollectionChanged;
         Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => HandleZoneSwitchStart());
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => HandleZoneSwitchEnd());
@@ -106,18 +115,23 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
         var persistedSnapshots = _persistenceState.GetPersistedSnapshots();
         var shouldPromoteStandaloneObjects = !_layoutManager.GetDefaultLayoutId().HasValue
             && persistedSnapshots.Count > 0;
-        var layout = _layoutManager.CreateLayout(name);
         var layoutSnapshots = persistedSnapshots
             .Select(snapshot => snapshot with
             {
                 Id = shouldPromoteStandaloneObjects ? snapshot.Id : Guid.NewGuid(),
-                LayoutId = layout.Id,
             })
             .ToList();
+        if (!_housingModePolicy.TryValidateLayout(layoutSnapshots, out _))
+        {
+            return false;
+        }
+
         var layoutFolderExport = _objectFolderService.BuildLayoutExport(layoutSnapshots);
-        _layoutManager.TryReplaceLayoutObjects(layout.Id, layoutSnapshots);
-        _layoutManager.TryReplaceLayoutFolders(layout.Id, layoutFolderExport.Folders);
-        _layoutManager.TryReplaceLayoutFolderColors(layout.Id, layoutFolderExport.FolderColors);
+        var layout = _layoutManager.CreateLayout(
+            name,
+            layoutSnapshots,
+            layoutFolderExport.Folders,
+            layoutFolderExport.FolderColors);
 
         if (shouldPromoteStandaloneObjects)
         {
@@ -158,7 +172,7 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
 
             IncrementPersistentSceneRevision();
             IncrementSceneRevision();
-            return _scene.ReloadForCurrentLocation();
+            return _scene.ReloadForCurrentLocation().IsApplied;
         }
 
         var defaultLayoutId = _layoutManager.GetDefaultLayoutId();
@@ -172,6 +186,11 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
             return false;
         }
 
+        if (!_housingModePolicy.TryValidateLayout(layout.Objects, out _))
+        {
+            return false;
+        }
+
         if (!_layoutManager.TrySetDefaultLayout(layout.Id))
         {
             return false;
@@ -179,7 +198,7 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
 
         IncrementPersistentSceneRevision();
         IncrementSceneRevision();
-        return _scene.ReloadForCurrentLocation();
+        return _scene.ReloadForCurrentLocation().IsApplied;
     }
 
     public bool TryDeleteLayout(Guid layoutId)
@@ -198,16 +217,19 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
 
         IncrementSceneRevision();
         return defaultLayoutId == layoutId
-            ? _scene.ReloadForCurrentLocation()
+            ? _scene.ReloadForCurrentLocation().IsApplied
             : true;
     }
 
     public void ClearAll()
+        => ClearAll(persistLayoutChanges: true);
+
+    private void ClearAll(bool persistLayoutChanges)
     {
         var hadPersistentSceneState = _persistenceState.HasPersistentSceneState();
         _mutationService.ClearAllActiveEntries(removePersistedState: false);
         _persistenceState.ClearStandaloneSnapshots();
-        _layoutManager.ClearAllLayoutObjects();
+        _layoutManager.ClearAllLayoutObjects(persistLayoutChanges);
         IncrementSceneRevision(persistentChanged: hadPersistentSceneState);
     }
 
@@ -221,6 +243,7 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
 
         _disposed = true;
         _framework.Update -= HandleFrameworkUpdate;
+        _layoutManager.SavedLayoutsReloaded -= HandleSavedLayoutsReloaded;
         _collectionStore.CollectionChanged -= HandleResolvedCollectionChanged;
 
         if (ObjectFrameworkUtility.IsGameFrameworkDestroying())
@@ -230,7 +253,7 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
             return;
         }
 
-        ClearAll();
+        ClearAll(persistLayoutChanges: false);
 
         base.Dispose(disposing);
     }
@@ -244,7 +267,23 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
     private void HandleFrameworkUpdate(IFramework framework)
     {
         _ = framework;
+        ProcessPendingSavedLayoutReload();
+        _layoutAutoSaveService.FrameworkUpdate();
         _scene.FrameworkUpdate();
+    }
+
+    private void HandleSavedLayoutsReloaded()
+        => Interlocked.Exchange(ref _pendingSavedLayoutReload, 1);
+
+    private void ProcessPendingSavedLayoutReload()
+    {
+        if (Interlocked.Exchange(ref _pendingSavedLayoutReload, 0) == 0)
+        {
+            return;
+        }
+
+        IncrementPersistentSceneRevision();
+        _ = _scene.ReloadForCurrentLocation();
     }
 
     private void HandleZoneSwitchStart()

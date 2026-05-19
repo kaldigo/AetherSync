@@ -1,6 +1,5 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using LightlessSync.Objects;
 using LightlessSync.Objects.Interop;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -18,16 +17,6 @@ internal static class ObjectInteropHookUtility
         TDelegate detour)
         where TDelegate : Delegate
         => CreateHook(logger, gameInteropProvider, sigScanner, target.Signature, detour, target.Label);
-
-    public static Hook<TDelegate>? CreateHook<TDelegate>(
-        ILogger logger,
-        IGameInteropProvider gameInteropProvider,
-        ISigScanner sigScanner,
-        ObjectSignatures.SignatureHookTarget target,
-        TDelegate detour,
-        ObjectHookInvocationLogger invocationLogger)
-        where TDelegate : Delegate
-        => CreateHook(logger, gameInteropProvider, sigScanner, target.Signature, invocationLogger.Wrap(target.Label, detour), target.Label);
 
     public static Hook<TDelegate>? CreateHook<TDelegate>(
         ILogger logger,
@@ -52,15 +41,6 @@ internal static class ObjectInteropHookUtility
         where TDelegate : Delegate
         => CreateHookFromAddress(logger, gameInteropProvider, target.Address, detour, target.Label);
 
-    public static Hook<TDelegate>? CreateHookFromAddress<TDelegate>(
-        ILogger logger,
-        IGameInteropProvider gameInteropProvider,
-        ObjectSignatures.AddressHookTarget target,
-        TDelegate detour,
-        ObjectHookInvocationLogger invocationLogger)
-        where TDelegate : Delegate
-        => CreateHookFromAddress(logger, gameInteropProvider, target.Address, invocationLogger.Wrap(target.Label, detour), target.Label);
-
     public static Hook<TDelegate>? CreateHookFromVtable<TDelegate>(
         ILogger logger,
         IGameInteropProvider gameInteropProvider,
@@ -72,20 +52,6 @@ internal static class ObjectInteropHookUtility
         return functionAddress == nint.Zero
             ? null
             : CreateHookFromAddress(logger, gameInteropProvider, functionAddress, detour, target.Label);
-    }
-
-    public static Hook<TDelegate>? CreateHookFromVtable<TDelegate>(
-        ILogger logger,
-        IGameInteropProvider gameInteropProvider,
-        ObjectSignatures.VtableHookTarget target,
-        TDelegate detour,
-        ObjectHookInvocationLogger invocationLogger)
-        where TDelegate : Delegate
-    {
-        nint functionAddress = ObjectNativeUtility.TryResolveVtableFunction(logger, target);
-        return functionAddress == nint.Zero
-            ? null
-            : CreateHookFromAddress(logger, gameInteropProvider, functionAddress, invocationLogger.Wrap(target.Label, detour), target.Label);
     }
 
     public static Hook<TDelegate>? CreateHookFromAddress<TDelegate>(
@@ -182,8 +148,16 @@ internal static class ObjectInteropHookUtility
         where TDelegate : Delegate
         => () => hook?.Enable();
 
-    public static IDisposable[] CreateDisposableList(params IDisposable?[] disposables)
-        => disposables.Where(static disposable => disposable != null).Cast<IDisposable>().ToArray();
+    public static Action CreateDisposeAction<TDelegate>(Hook<TDelegate>? hook)
+        where TDelegate : Delegate
+        => () => DisposeHook(hook);
+
+    public static void DisposeHook<TDelegate>(Hook<TDelegate>? hook)
+        where TDelegate : Delegate
+    {
+        hook?.Disable();
+        hook?.Dispose();
+    }
 
     private static bool TryValidateExecutableAddress(ILogger logger, nint address, string label, string action)
     {

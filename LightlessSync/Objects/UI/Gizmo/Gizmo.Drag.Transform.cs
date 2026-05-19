@@ -11,15 +11,15 @@ namespace LightlessSync.Objects.UI;
 internal sealed partial class Gizmo
 {
     private static float GetGizmoDragSpeedMultiplier()
-        => ObjectGizmoInputUtility.GetGizmoDragSpeedMultiplier(GizmoConstants.SlowDragMultiplier);
+        => GizmoInputUtility.GetGizmoDragSpeedMultiplier(GizmoConstants.SlowDragMultiplier);
 
-    private bool HandleActiveObjectGizmoDragLifecycle(
+    private bool HandleActiveGizmoDragLifecycle(
         bool matchesCurrentTarget,
         bool captureKeyboard,
         Action updateDrag,
         Action completeDrag)
     {
-        if (IsObjectGizmoWheelOpen())
+        if (IsGizmoWheelOpen())
         {
             if (matchesCurrentTarget)
             {
@@ -50,19 +50,19 @@ internal sealed partial class Gizmo
         return true;
     }
 
-    private bool HandleObjectGizmoDragLifecycle(in ObjectGizmoContext context, GizmoTransformMode mode)
+    private bool HandleGizmoDragLifecycle(in GizmoContext context, GizmoTransformMode mode)
     {
         var matchesCurrentTarget = TryGetMatchingTransformDragState(context.PrimarySnapshot.Id, mode, out var dragState);
-        if (!HandleActiveObjectGizmoDragLifecycle(matchesCurrentTarget, false, () => UpdateObjectGizmoDrag(dragState!), CompleteObjectGizmoDrag))
+        if (!HandleActiveGizmoDragLifecycle(matchesCurrentTarget, false, () => UpdateGizmoDrag(dragState!), CompleteGizmoDrag))
         {
             return false;
         }
 
-        DrawObjectGizmoDragMetrics(context.ScreenPos);
+        DrawGizmoDragMetrics(context.ScreenPos);
         return true;
     }
 
-    private void UpdateObjectGizmoDrag(GizmoTransformDragSession dragState)
+    private void UpdateGizmoDrag(GizmoTransformDragSession dragState)
     {
         switch (dragState)
         {
@@ -78,7 +78,7 @@ internal sealed partial class Gizmo
         }
     }
 
-    private bool TryBuildObjectGizmoMetricInfo(out GizmoMetricInfo info)
+    private bool TryBuildGizmoMetricInfo(out GizmoMetricInfo info)
     {
         info = default;
         if (!TryGetActiveTransformDragState(out var dragState) || dragState.ActiveAxis == GizmoAxis.None)
@@ -126,14 +126,14 @@ internal sealed partial class Gizmo
 
     private float ResolveTranslationMetricValue()
     {
-        if (!ObjectMathUtility.HasLength(TranslationDragState.AxisWorldDirection))
+        if (!ObjectMathUtility.TryNormalize(TranslationDragState.AxisWorldDirection, out var axisWorldDirection))
         {
             return 0f;
         }
 
         return Vector3.Dot(
             TranslationDragState.LastPosition - TranslationDragState.StartPosition,
-            Vector3.Normalize(TranslationDragState.AxisWorldDirection));
+            axisWorldDirection);
     }
 
     private float ResolveScaleMetricValue()
@@ -175,7 +175,7 @@ internal sealed partial class Gizmo
         GizmoTransformDragSession dragState,
         Vector3 nextValue,
         Vector3 lastValue,
-        Func<ObjectGizmoSelectionEntry, ObjectTransform> transformFactory)
+        Func<GizmoSelectionEntry, ObjectTransform> transformFactory)
         => HasDragValueChanged(nextValue, lastValue)
            && TryApplyDragSelectionTransforms(dragState, transformFactory);
 
@@ -200,7 +200,7 @@ internal sealed partial class Gizmo
 
     private bool TryApplyDragSelectionTransforms(
         GizmoTransformDragSession dragState,
-        Func<ObjectGizmoSelectionEntry, ObjectTransform> transformFactory)
+        Func<GizmoSelectionEntry, ObjectTransform> transformFactory)
     {
         var selectionEntries = dragState.SelectionEntries;
         var snapshots = new ObjectSnapshot[selectionEntries.Length];
@@ -235,43 +235,43 @@ internal sealed partial class Gizmo
             selectionIds);
     }
 
-    private void CompleteObjectGizmoDrag()
+    private void CompleteGizmoDrag()
     {
         if (TryGetActiveTransformDragState(out var dragState))
         {
-            TryCommitObjectGizmoDragHistory(dragState);
+            TryCommitGizmoDragHistory(dragState);
         }
 
-        ResetObjectGizmoDrag();
+        ResetGizmoDrag();
     }
 
-    private void ResetObjectGizmoDrag()
+    private void ResetGizmoDrag()
         => State.ResetTransformDragSessions();
 
-    private void CompleteObjectGizmoSurfaceDrag()
+    private void CompleteGizmoSurfaceDrag()
     {
-        TryCommitObjectGizmoSurfaceDragHistory();
-        ResetObjectGizmoSurfaceDrag();
+        TryCommitGizmoSurfaceDragHistory();
+        ResetGizmoSurfaceDrag();
     }
 
-    private void ResetObjectGizmoSurfaceDrag()
+    private void ResetGizmoSurfaceDrag()
     {
-        DisposeObjectGizmoSurfaceDragInputSuppressionLease();
+        DisposeSurfaceDragInputSuppressionLease();
         State.ResetSurfaceDrag();
     }
 
-    private void TryCommitObjectGizmoDragHistory(GizmoTransformDragSession dragState)
+    private void TryCommitGizmoDragHistory(GizmoTransformDragSession dragState)
     {
         if (!dragState.TryGetHistorySnapshots(out var beforeSnapshots, out var afterSnapshots))
         {
             return;
         }
 
-        var (kind, title) = ResolveObjectGizmoDragHistoryMetadata(dragState.Mode, beforeSnapshots.Length);
+        var (kind, title) = ResolveGizmoDragHistoryMetadata(dragState.Mode, beforeSnapshots.Length);
         _ = TryRecordGizmoHistoryAction(kind, title, beforeSnapshots, afterSnapshots);
     }
 
-    private void TryCommitObjectGizmoSurfaceDragHistory()
+    private void TryCommitGizmoSurfaceDragHistory()
     {
         if (!SurfaceDragState.TryGetHistorySnapshots(out var beforeSnapshots, out var afterSnapshots))
         {
@@ -282,7 +282,7 @@ internal sealed partial class Gizmo
         _ = TryRecordGizmoHistoryAction(ObjectHistoryKind.Move, title, beforeSnapshots, afterSnapshots);
     }
 
-    private static (ObjectHistoryKind Kind, string Title) ResolveObjectGizmoDragHistoryMetadata(GizmoTransformMode mode, int selectionCount)
+    private static (ObjectHistoryKind Kind, string Title) ResolveGizmoDragHistoryMetadata(GizmoTransformMode mode, int selectionCount)
         => mode switch
         {
             GizmoTransformMode.Translation => (
@@ -299,13 +299,13 @@ internal sealed partial class Gizmo
                 selectionCount == 1 ? "Transform Object" : "Transform Objects"),
         };
 
-    private void DisposeObjectGizmoSurfaceDragInputSuppressionLease()
+    private void DisposeSurfaceDragInputSuppressionLease()
     {
         SurfaceDragInputSuppressionLease?.Dispose();
         SurfaceDragInputSuppressionLease = null;
     }
 
-    private void BeginLinearGizmoDrag(in ObjectGizmoContext context, GizmoAxis axis, GizmoAxisVisualState state, GizmoTransformMode mode)
+    private void BeginLinearGizmoDrag(in GizmoContext context, GizmoAxis axis, GizmoAxisVisualState state, GizmoTransformMode mode)
     {
         var dragScreenLength = GizmoTranslationMath.ResolveDragScreenLength(
             context.ViewProjection,
@@ -346,7 +346,7 @@ internal sealed partial class Gizmo
             state.WorldLength);
     }
 
-    private void CaptureTranslationGizmoDragPlane(in ObjectGizmoContext context, Vector3 axisWorldDirection)
+    private void CaptureTranslationGizmoDragPlane(in GizmoContext context, Vector3 axisWorldDirection)
     {
         if (!GizmoTranslationMath.TryResolveDragPlaneNormal(
                 axisWorldDirection,
@@ -436,7 +436,7 @@ internal sealed partial class Gizmo
     }
 
     private void BeginRotationGizmoDrag(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         GizmoAxis axis,
         RotationHoverState hoverState,
         in RotationProjectionContext projection)
@@ -454,9 +454,9 @@ internal sealed partial class Gizmo
             projection);
     }
 
-    private static RotationProjectionContext CreateRotationProjectionContext(in ObjectGizmoContext context, float screenRadius)
+    private static RotationProjectionContext CreateRotationProjectionContext(in GizmoContext context, float screenRadius)
     {
-        var projection = new ObjectGizmoRotationMath.Projection(
+        var projection = new GizmoRotationMath.Projection(
             context.ScreenPos,
             screenRadius,
             Math.Max(context.AxisWorldLength, 0.1f),
@@ -471,7 +471,7 @@ internal sealed partial class Gizmo
         return new RotationProjectionContext(
             context.ScreenPos,
             screenRadius,
-            ObjectGizmoRotationMath.ResolveWorldRadius(projection, Math.Max(context.AxisWorldLength, 0.1f)),
+            GizmoRotationMath.ResolveWorldRadius(projection, Math.Max(context.AxisWorldLength, 0.1f)),
             context.PivotPosition,
             context.ViewProjection,
             context.ViewportPos,
@@ -483,9 +483,9 @@ internal sealed partial class Gizmo
             context.CameraUp);
     }
 
-    private static ObjectGizmoRotationMath.Projection CreateRotationMathProjection(in RotationProjectionContext projection)
+    private static GizmoRotationMath.Projection CreateRotationMathProjection(in RotationProjectionContext projection)
     {
-        return new ObjectGizmoRotationMath.Projection(
+        return new GizmoRotationMath.Projection(
             projection.Center,
             projection.ScreenRadius,
             projection.WorldRadius,
@@ -513,11 +513,7 @@ internal sealed partial class Gizmo
         var localDeltaQuaternion = ObjectTransformMath.NormalizeQuaternion(Quaternion.CreateFromAxisAngle(GizmoAxisUtility.ToUnitVector(dragState.ActiveAxis), radiansDelta));
         var groupDeltaQuaternion = dragState.UseWorldSpace
             ? localDeltaQuaternion
-            : ObjectTransformMath.NormalizeQuaternion(Quaternion.CreateFromAxisAngle(
-                Vector3.Normalize(Vector3.Transform(GizmoAxisUtility.ToUnitVector(dragState.ActiveAxis), startRotationQuaternion)),
-                radiansDelta));
-        var nextRotation = ObjectTransformMath.NormalizeQuaternion(groupDeltaQuaternion * startRotationQuaternion);
-        var nextRotationDegrees = ObjectTransformMath.ToRotationDegrees(nextRotation, dragState.ResolveReferenceRotationDegrees(dragState.StartSnapshot.Id));
+            : ResolveLocalRotationDeltaQuaternion(dragState.ActiveAxis, startRotationQuaternion, radiansDelta);
 
         if (ObjectMathUtility.IsNearlyZero(radiansDelta - dragState.RotationDragAppliedRadians)
             || !TryApplyDragSelectionTransforms(dragState, entry =>
@@ -530,7 +526,15 @@ internal sealed partial class Gizmo
             return;
         }
 
-        dragState.RecordAppliedRotation(nextRotationDegrees, radiansDelta);
+        dragState.RecordAppliedRotation(radiansDelta);
+    }
+
+    private static Quaternion ResolveLocalRotationDeltaQuaternion(GizmoAxis axis, Quaternion startRotationQuaternion, float radiansDelta)
+    {
+        Vector3 worldAxis = Vector3.Transform(GizmoAxisUtility.ToUnitVector(axis), startRotationQuaternion);
+        return ObjectMathUtility.TryNormalize(worldAxis, out worldAxis)
+            ? ObjectTransformMath.NormalizeQuaternion(Quaternion.CreateFromAxisAngle(worldAxis, radiansDelta))
+            : Quaternion.Identity;
     }
 
     private bool TryResolveRotationDragDeltaRadians(GizmoRotationDragSession dragState, out float radiansDelta)
@@ -561,7 +565,7 @@ internal sealed partial class Gizmo
         var rotationProjection = dragState.RotationProjection.GetValueOrDefault();
         var axisDirection = ResolveAxisWorldDirection(dragState.ActiveAxis, rotationProjection.Rotation, rotationProjection.UseWorldSpace);
         var mousePos = ImGui.GetIO().MousePos;
-        if (!ObjectGizmoRotationMath.TryFindClosestRingAngle(
+        if (!GizmoRotationMath.TryFindClosestRingAngle(
                 CreateRotationMathProjection(rotationProjection),
                 axisDirection,
                 mousePos,
@@ -579,7 +583,7 @@ internal sealed partial class Gizmo
             return false;
         }
 
-        var angleStep = ObjectGizmoRotationMath.SignedAngleDelta(priorAngle.Value, currentAngle);
+        var angleStep = GizmoRotationMath.SignedAngleDelta(priorAngle.Value, currentAngle);
         if (TryResolveRotationScreenTangentSign(rotationProjection, axisDirection, priorAngle.Value, mousePos - dragState.RotationDragLastMouse, out var screenSign)
             && screenSign != 0
             && MathF.Sign(angleStep) != screenSign)
@@ -605,9 +609,9 @@ internal sealed partial class Gizmo
         Vector3 axisDirection,
         float referenceAngle,
         Vector2 mouseDelta,
-        out float sign)
+        out int sign)
     {
-        sign = 0f;
+        sign = 0;
         if (!ObjectMathUtility.HasLength(mouseDelta))
         {
             return false;
@@ -615,8 +619,8 @@ internal sealed partial class Gizmo
 
         var tangentStep = MathF.Tau / GizmoConstants.RotationRingSegments;
         var rotationProjection = CreateRotationMathProjection(projection);
-        var startPoint = ObjectGizmoRotationMath.ProjectAxisPoint(rotationProjection, axisDirection, referenceAngle);
-        var nextPoint = ObjectGizmoRotationMath.ProjectAxisPoint(rotationProjection, axisDirection, referenceAngle + tangentStep);
+        var startPoint = GizmoRotationMath.ProjectAxisPoint(rotationProjection, axisDirection, referenceAngle);
+        var nextPoint = GizmoRotationMath.ProjectAxisPoint(rotationProjection, axisDirection, referenceAngle + tangentStep);
         var tangent = nextPoint - startPoint;
         if (!ObjectMathUtility.TryNormalize(tangent, out var normalizedTangent))
         {

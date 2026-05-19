@@ -46,11 +46,12 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     void ApplyLastReceivedData(bool forced = false);
     void PrepareForDetachedDisposal();
     void CancelDetachedDisposal();
+    bool TryGetPendingPauseTransition(out Task transitionTask);
     Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
     bool FetchPerformanceMetricsFromCache();
     void LoadCachedCharacterData(CharacterData data);
     void SetUploading(bool uploading);
-    void SetPaused(bool paused);
+    Task SetPaused(bool paused);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

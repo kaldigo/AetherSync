@@ -5,6 +5,17 @@ namespace LightlessSync.Objects.UI;
 
 internal static class GizmoAxisUtility
 {
+    public const int AxisCount = 3;
+
+    public static GizmoAxis FromIndex(int index)
+        => index switch
+        {
+            0 => GizmoAxis.X,
+            1 => GizmoAxis.Y,
+            2 => GizmoAxis.Z,
+            _ => GizmoAxis.None,
+        };
+
     public static int ToIndex(GizmoAxis axis)
         => axis switch
         {

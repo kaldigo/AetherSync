@@ -22,6 +22,15 @@ public class LightlessProfileManager : MediatorSubscriberBase
     private const string _noGroupDescription = "-- Syncshell has no description set --";
     private const string _nsfwDescription = "Profile not displayed - NSFW";
     private const string _loadingData = "Loading Profile Data from server...";
+    private enum ProfileImageFallback
+    {
+        Logo,
+        Banner,
+    }
+
+    private static readonly Lazy<byte[]> _lightlessLogoBytes = new(() => DecodeImageData(_lightlessLogo));
+    private static readonly Lazy<byte[]> _lightlessBannerBytes = new(() => DecodeImageData(_lightlessBanner));
+    private static readonly Lazy<byte[]> _lightlessSupporterBytes = new(() => DecodeImageData(_lightlessSupporter));
     private readonly ApiController _apiController;
     private readonly ILogger<LightlessProfileManager> _logger;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -240,8 +249,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 return;
             }
 
-            var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, _lightlessLogo).ConfigureAwait(false);
-            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, _lightlessBanner).ConfigureAwait(false);
+            var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
+            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
             var profileData = BuildProfileData(
                 data,
                 profile,
@@ -251,10 +260,9 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 housingFromServer ?? existingHousing,
                 worldFromServer ?? existingWorld,
                 timeFromServer ?? existingTime);
-            var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
-                ? _lightlessSupporter
-                : string.Empty;
-            var supporterImageBytes = DecodeImageData(supporterImage);
+            var supporterImageBytes = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
+                ? _lightlessSupporterBytes.Value
+                : Array.Empty<byte>();
             ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
                 profile.Colors.BackgroundColorHex,
                 profile.Colors.AccentColorHex);
@@ -314,8 +322,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 return;
             }
 
-            var profileImageBytes = await GetProfileImageDataAsync(profile.PictureUrl, _lightlessLogo).ConfigureAwait(false);
-            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerUrl, _lightlessBanner).ConfigureAwait(false);
+            var profileImageBytes = await GetProfileImageDataAsync(profile.PictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
+            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
             var housingFromServer = BuildHousingAddress(profile.Housing);
             var worldFromServer = BuildWorldInfo(profile.World);
             var timeFromServer = BuildTimeInfo(profile.Time);
@@ -346,13 +354,21 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
     }
 
-    private async Task<byte[]> GetProfileImageDataAsync(string? imageUrl, string defaultImage)
+    private async Task<byte[]> GetProfileImageDataAsync(string? imageUrl, ProfileImageFallback fallback)
     {
         if (string.IsNullOrWhiteSpace(imageUrl))
-            return DecodeImageData(defaultImage);
+            return GetFallbackImageData(fallback);
 
         return await _apiController.GetProfileImageBytesAsync(imageUrl).ConfigureAwait(false);
     }
+
+    private static byte[] GetFallbackImageData(ProfileImageFallback fallback)
+        => fallback switch
+        {
+            ProfileImageFallback.Logo   => _lightlessLogoBytes.Value,
+            ProfileImageFallback.Banner => _lightlessBannerBytes.Value,
+            _                           => Array.Empty<byte>(),
+        };
 
     private static byte[] DecodeImageData(string imageBase64) => string.IsNullOrEmpty(imageBase64)
         ? Array.Empty<byte>()
@@ -368,10 +384,9 @@ public class LightlessProfileManager : MediatorSubscriberBase
         ProfileWorldInfo? existingWorldOverride = null,
         ProfileTimeInfo? existingTimeOverride = null)
     {
-        var supporterImage = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
-            ? _lightlessSupporter
-            : string.Empty;
-        var supporterImageBytes = DecodeImageData(supporterImage);
+        var supporterImageBytes = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
+            ? _lightlessSupporterBytes.Value
+            : Array.Empty<byte>();
         var existingHousing = existingHousingOverride;
         var existingWorld = existingWorldOverride;
         var existingTime = existingTimeOverride;
@@ -567,8 +582,8 @@ public class LightlessProfileManager : MediatorSubscriberBase
             var profileData = _nsfwProfileData;
             if (!profileBlocked)
             {
-                var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, _lightlessLogo).ConfigureAwait(false);
-                var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, _lightlessBanner).ConfigureAwait(false);
+                var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
+                var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
                 profileData = BuildProfileData(userData, profile, profileTags, profileImageBytes, bannerImageBytes);
             }
 

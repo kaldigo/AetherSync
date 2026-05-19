@@ -4,6 +4,7 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
@@ -27,7 +28,6 @@ internal class ContextMenuService : IHostedService
     private readonly PairUiService _pairUiService;
     private readonly PairRequestService _pairRequestService;
     private readonly ApiController _apiController;
-    private readonly IObjectTable _objectTable;
     private readonly LightlessConfigService _configService;
     private readonly NotificationService _lightlessNotification;
     private readonly LightFinderScannerService _broadcastScannerService;
@@ -44,7 +44,6 @@ internal class ContextMenuService : IHostedService
         ILogger<ContextMenuService> logger,
         DalamudUtilService dalamudUtil,
         ApiController apiController,
-        IObjectTable objectTable,
         LightlessConfigService configService,
         PairRequestService pairRequestService,
         PairUiService pairUiService,
@@ -62,7 +61,6 @@ internal class ContextMenuService : IHostedService
         _logger = logger;
         _dalamudUtil = dalamudUtil;
         _apiController = apiController;
-        _objectTable = objectTable;
         _configService = configService;
         _pairUiService = pairUiService;
         _pairRequestService = pairRequestService;
@@ -131,8 +129,8 @@ internal class ContextMenuService : IHostedService
             return;
         }
 
-        IPlayerCharacter? targetData = GetPlayerFromObjectTable(target);
-        if (targetData == null || targetData.Address == nint.Zero || _objectTable.LocalPlayer == null)
+        IPlayerCharacter? targetData = GetPlayerByMenuTarget(target);
+        if (targetData == null || targetData.Address == nint.Zero || !_dalamudUtil.GetIsPlayerPresent())
         {
             _logger.LogTrace("Target player {TargetName}@{World} not found in object table.", target.TargetName, target.TargetHomeWorld.RowId);
             return;
@@ -142,12 +140,13 @@ internal class ContextMenuService : IHostedService
         var snapshot = _pairUiService.GetSnapshot();
         var pair = !string.IsNullOrEmpty(targetHashedCid)
             ? snapshot.PairsByUid.Values.FirstOrDefault(p =>
-                !string.IsNullOrEmpty(p.Ident) &&
-                string.Equals(p.Ident, targetHashedCid, StringComparison.OrdinalIgnoreCase))
+                p.MatchesKnownIdent(targetHashedCid))
             : null;
 
         if (pair is not null)
         {
+            AddTogglePauseMenuItem(args, pair);
+
             if (!pair.IsDirectlyPaired)
             {
                 _logger.LogTrace("Target player {TargetName}@{World} is not directly paired, add direct pair menu item", target.TargetName, target.TargetHomeWorld.RowId);
@@ -161,7 +160,7 @@ internal class ContextMenuService : IHostedService
 
         //Check if user is directly paired or is own.
         if ((!string.IsNullOrEmpty(targetHashedCid) && VisibleUserHashes.Contains(targetHashedCid))
-            || _objectTable.LocalPlayer?.GameObjectId == target.TargetObjectId
+            || NativeGameObjectUtils.IsLocalPlayerAddress(targetData.Address)
             || !_configService.Current.EnableRightClickMenus)
         {
             _logger.LogTrace("Target player {TargetName}@{World} is already paired or is self, or right-click menus are disabled.", target.TargetName, target.TargetHomeWorld.RowId);
@@ -188,6 +187,21 @@ internal class ContextMenuService : IHostedService
 
         AddDirectPairMenuItem(args);
     }
+
+    private void AddTogglePauseMenuItem(IMenuOpenedArgs args, Pair pair)
+    {
+        UiSharedService.AddContextMenuItem(
+            args,
+            name: pair.IsPaused ? "Toggle Unpause State" : "Toggle Pause State",
+            prefixChar: 'L',
+            colorMenuItem: _lightlessPrefixColor,
+            onClick: () => TogglePauseState(pair));
+    }
+
+    private Task TogglePauseState(Pair pair)
+        => pair.IsPaused
+            ? _apiController.UnpauseAsync(pair.UserData)
+            : _apiController.PauseAsync(pair.UserData);
 
     private void AddDirectPairMenuItem(IMenuOpenedArgs args)
     {
@@ -227,7 +241,7 @@ internal class ContextMenuService : IHostedService
 
         try
         {
-            IPlayerCharacter? targetData = GetPlayerFromObjectTable(target);
+            IPlayerCharacter? targetData = GetPlayerByMenuTarget(target);
 
             if (targetData == null || targetData.Address == nint.Zero)
             {
@@ -297,13 +311,11 @@ internal class ContextMenuService : IHostedService
         return entry.IsBroadcasting && entry.ExpiryTime > DateTime.UtcNow;
     }
 
-    private IPlayerCharacter? GetPlayerFromObjectTable(MenuTargetDefault target)
+    private IPlayerCharacter? GetPlayerByMenuTarget(MenuTargetDefault target)
     {
-        return _objectTable
-            .OfType<IPlayerCharacter>()
-            .FirstOrDefault(p =>
-                string.Equals(p.Name.TextValue, target.TargetName, StringComparison.OrdinalIgnoreCase) &&
-                p.HomeWorld.RowId == target.TargetHomeWorld.RowId);
+        return target.TargetHomeWorld.RowId <= ushort.MaxValue
+            ? _dalamudUtil.GetPlayerByNameAndWorld(target.TargetName, (ushort)target.TargetHomeWorld.RowId)
+            : null;
     }
 
     private bool IsWorldValid(uint worldId)

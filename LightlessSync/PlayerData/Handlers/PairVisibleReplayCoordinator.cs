@@ -118,7 +118,7 @@ internal sealed class PairVisibleReplayCoordinator
         _visibleReplayCancellationTokenSource = _createReplayCancellationSource();
         var replayToken = _visibleReplayCancellationTokenSource.Token;
         var replayApplicationId = applicationId ?? Guid.NewGuid();
-        _ = ApplyReplayWhenReadyAsync(replayApplicationId, replayToken);
+        _ = Task.Run(() => ApplyReplayWhenReadyAsync(replayApplicationId, replayToken), replayToken);
     }
 
     private async Task ApplyReplayWhenReadyAsync(Guid applicationId, CancellationToken token)
@@ -164,6 +164,10 @@ internal sealed class PairVisibleReplayCoordinator
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Deferred visible replay failed for {handler}", _getLogIdentifier());
         }
     }
 

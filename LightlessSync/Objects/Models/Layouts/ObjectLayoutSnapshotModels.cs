@@ -27,6 +27,17 @@ internal sealed record ObjectTemporaryLayoutSnapshot
     public IReadOnlyList<ObjectSnapshot> Objects { get; init; } = [];
 }
 
+internal sealed record ObjectPersistentWorkspaceSnapshot
+{
+    public IReadOnlyList<ObjectSnapshot> Objects { get; init; } = [];
+    public IReadOnlyList<string> Folders { get; init; } = [];
+    public IReadOnlyDictionary<string, string> FolderColors { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public Guid? DefaultLayoutId { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public long Revision { get; init; }
+    public DateTime CapturedAtUtc { get; init; } = DateTime.UtcNow;
+}
+
 internal sealed record ObjectLoadedLayoutSnapshot
 {
     public ObjectLoadedLayoutKind Kind { get; init; }

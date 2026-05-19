@@ -10,6 +10,8 @@ using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 
 namespace LightlessSync.Objects.Interop;
 
+internal readonly record struct SharedGroupChildState(nint First, nint Last);
+
 /// <summary>
 /// Provides native layout instance helpers shared by the object runtime.
 /// </summary>
@@ -52,6 +54,45 @@ internal static unsafe class ObjectLayoutInterop
         instance->SetTransformImpl(&layoutTransform);
         instance->Instances.ApplyTransforms();
     }
+
+    /// <summary>
+    /// Refreshes visual sgb children after load or insert work.
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to update.</param>
+    public static void RefreshVisualSharedGroupState(SharedGroupLayoutInstance* instance)
+    {
+        if (instance == null)
+        {
+            return;
+        }
+
+        instance->Instances.ApplyTransforms();
+        ((ILayoutInstance*)instance)->SetColliderActive(false);
+        instance->Instances.SetCollidersActive(false);
+        RefreshNestedVisualSharedGroupState(&instance->Instances);
+    }
+
+    /// <summary>
+    /// Gets the current visible child vector state for a sgb.
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to inspect.</param>
+    /// <returns>the current child vector bounds.</returns>
+    public static SharedGroupChildState GetSharedGroupChildState(SharedGroupLayoutInstance* instance)
+        => instance == null
+            ? default
+            : new SharedGroupChildState(
+                (nint)instance->Instances.Instances.First,
+                (nint)instance->Instances.Instances.Last);
+
+    /// <summary>
+    /// Checks whether a visual sgb root or child collider is currently active.
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to inspect.</param>
+    /// <returns>true when any root or child collider is active.</returns>
+    public static bool HasActiveVisualSharedGroupColliders(SharedGroupLayoutInstance* instance)
+        => instance != null
+            && (((ILayoutInstance*)instance)->IsColliderActive()
+                || HasActiveChildColliders(&instance->Instances));
 
     /// <summary>
     /// Applies the active and collider state to one layout instance.
@@ -135,7 +176,7 @@ internal static unsafe class ObjectLayoutInterop
             return false;
         }
 
-        var rootTransform = CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
+        var rootTransform = ObjectShapeMath.CreateRigidTransform(instance->Transform.Translation, instance->Transform.Rotation);
         if (!Matrix4x4.Invert(rootTransform, out var inverseRootTransform))
         {
             return false;
@@ -153,7 +194,7 @@ internal static unsafe class ObjectLayoutInterop
         var localCenter = (localMin + localMax) * 0.5f;
         bounds = new OrientedBounds
         {
-            Transform = CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
+            Transform = ObjectShapeMath.CreateRigidTransform(Vector3.Transform(localCenter, rootTransform), instance->Transform.Rotation),
             HalfExtents = (localMax - localMin) * 0.5f,
         };
         return true;
@@ -162,11 +203,44 @@ internal static unsafe class ObjectLayoutInterop
     private static Quaternion CreateRotation(Vector3 rotationDegrees)
         => ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
 
-    private static Matrix4x4 CreateRigidTransform(Vector3 translation, Quaternion rotation)
+    private static void RefreshNestedVisualSharedGroupState(ChildNodeContainer* container)
     {
-        var transform = Matrix4x4.CreateFromQuaternion(rotation);
-        transform.Translation = translation;
-        return transform;
+        foreach (var child in container->Instances)
+        {
+            var node = child.Value;
+            if (node == null || node->Instance == null || node->Instance->Id.Type != InstanceType.SharedGroup)
+            {
+                continue;
+            }
+
+            RefreshVisualSharedGroupState((SharedGroupLayoutInstance*)node->Instance);
+        }
+    }
+
+    private static bool HasActiveChildColliders(ChildNodeContainer* container)
+    {
+        foreach (var child in container->Instances)
+        {
+            var node = child.Value;
+            if (node == null || node->Instance == null)
+            {
+                continue;
+            }
+
+            var instance = node->Instance;
+            if (instance->IsColliderActive())
+            {
+                return true;
+            }
+
+            if (instance->Id.Type == InstanceType.SharedGroup
+                && HasActiveChildColliders(&((SharedGroupLayoutInstance*)instance)->Instances))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void AccumulateSharedGroupLocalBounds(
@@ -230,7 +304,7 @@ internal static unsafe class ObjectLayoutInterop
         }
 
         Span<Vector3> worldCorners = stackalloc Vector3[8];
-        CopyOrientedBoundsCorners(bounds, worldCorners);
+        ObjectShapeMath.CopyOrientedBoxCorners(bounds, worldCorners);
         foreach (var worldCorner in worldCorners)
         {
             ExpandBounds(Vector3.Transform(worldCorner, inverseRootTransform), ref hasLocalBounds, ref localMin, ref localMax);
@@ -249,26 +323,6 @@ internal static unsafe class ObjectLayoutInterop
 
         min = Vector3.Min(min, point);
         max = Vector3.Max(max, point);
-    }
-
-    private static void CopyOrientedBoundsCorners(OrientedBounds bounds, Span<Vector3> corners)
-    {
-        Span<Vector3> localCorners =
-        [
-            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, -bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, -bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-            new Vector3(-bounds.HalfExtents.X, bounds.HalfExtents.Y, bounds.HalfExtents.Z),
-        ];
-
-        for (var index = 0; index < localCorners.Length; ++index)
-        {
-            corners[index] = Vector3.Transform(localCorners[index], bounds.Transform);
-        }
     }
 
     private static bool ShouldSkipSharedGroupBoundsInstance(InstanceType type)

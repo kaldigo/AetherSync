@@ -112,7 +112,7 @@ internal sealed class ObjectTemporarySourceBuilder : IObjectTemporarySourceBuild
                 ObjectCollectionResolveResult result = await _collectionResolver
                     .ResolveAsync(authoredCollection.Record, [snapshot], cancellationToken)
                     .ConfigureAwait(false);
-                resolvedCollection = new ResolvedObjectCollection(result, NormalizeRedirects(result.Redirects));
+                resolvedCollection = new ResolvedObjectCollection(result, ObjectPathRedirectionUtility.CreateStableList(result.Redirects));
                 resolvedCollectionCache[resolveCacheKey] = resolvedCollection;
             }
 
@@ -241,25 +241,6 @@ internal sealed class ObjectTemporarySourceBuilder : IObjectTemporarySourceBuild
 
     private static ResolveCacheKey CreateResolveCacheKey(string collectionId, ObjectKind kind, string rootPath)
         => new(collectionId, kind, rootPath.ToLowerInvariant());
-
-    private static IReadOnlyList<ObjectPathRedirection> NormalizeRedirects(IReadOnlyList<ObjectPathRedirection> redirects)
-    {
-        Dictionary<string, ObjectResolvedPath> redirectMap = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ObjectPathRedirection redirect in redirects)
-        {
-            if (redirect.RequestedPath.Length == 0 || redirect.ResolvedPath.Path.Length == 0)
-            {
-                continue;
-            }
-
-            redirectMap[redirect.RequestedPath] = redirect.ResolvedPath;
-        }
-
-        return redirectMap
-            .OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value))
-            .ToList();
-    }
 
     private static string BuildRedirectSignature(IReadOnlyList<ObjectPathRedirection> redirects)
     {

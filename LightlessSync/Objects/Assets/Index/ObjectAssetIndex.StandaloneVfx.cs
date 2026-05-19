@@ -5,9 +5,9 @@ namespace LightlessSync.Objects.Assets;
 
 internal sealed partial class ObjectAssetIndex
 {
-    public IReadOnlyList<RuntimeVfxAsset> GetStandaloneVfxAssets()
+    public IReadOnlyList<RuntimeVfxAsset> GetStandaloneVfxAssets(CancellationToken cancellationToken = default)
     {
-        CatalogAssetState state = _warmupState.GetValue();
+        CatalogAssetState state = _warmupState.GetValue(cancellationToken);
         lock (_stateLock)
         {
             if (!state.StandaloneVfxSnapshotDirty && state.StandaloneVfxSnapshot is not null)

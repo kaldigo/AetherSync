@@ -75,7 +75,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
         => _collections.CreateTemporaryCollectionAsync(logger, uid);
 
-    public Task RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
+    public Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
         => _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId);
 
     public Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)
@@ -86,6 +86,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
         => _collections.GetCollectionForObjectAsync(objectIndex);
+
+    public Task ApplyCollectionBatchAsync(ILogger logger, Guid applicationId, Guid collectionId, int objectIndex, Dictionary<string, string> modPaths, string manipulationData)
+        => _collections.ApplyCollectionBatchAsync(logger, applicationId, collectionId, objectIndex, modPaths, manipulationData);
 
     public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(ILogger logger, GameObjectHandler handler)
         => _resources.GetCharacterDataAsync(logger, handler);

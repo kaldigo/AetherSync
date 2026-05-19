@@ -3,19 +3,29 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
+using System.Diagnostics;
 
 namespace LightlessSync.Services;
 
-public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriberBase
+public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriberBase, IHostedService
 {
     private readonly IpcManager _ipc;
     private readonly TempCollectionConfigService _config;
     private readonly CancellationTokenSource _cleanupCts = new();
-    private int _ran;
-    private const int CleanupBatchSize = 50;
-    private static readonly TimeSpan CleanupBatchDelay = TimeSpan.FromMilliseconds(50);
-    private static readonly TimeSpan OrphanCleanupDelay = TimeSpan.FromDays(1);
+    private readonly Lock _stateLock = new();
+    private readonly HashSet<Guid> _activeCollections = [];
+    private readonly int _hostProcessId = Environment.ProcessId;
+    private readonly DateTime _hostProcessStartedAtUtc = GetHostProcessStartedAtUtc();
+    private int _cleanupStarted;
+    private const int CleanupBatchSize = 5;
+    private static readonly TimeSpan ProcessStartTimeTolerance = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan StartupPruneDelay = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CleanupDelay = TimeSpan.FromHours(12);
+    private static readonly TimeSpan IpcRetryDelay = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan CleanupBatchDelay = TimeSpan.FromSeconds(2);
 
     public PenumbraTempCollectionJanitor(
         ILogger<PenumbraTempCollectionJanitor> logger,
@@ -25,66 +35,93 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     {
         _ipc = ipc;
         _config = config;
+    }
 
-        Mediator.Subscribe<PenumbraInitializedMessage>(this, _ => CleanupOrphansOnBoot());
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        StartCleanupLoop();
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        TouchActiveCurrentProcessEntries();
+        _cleanupCts.Cancel();
+        return Task.CompletedTask;
     }
 
     public void Register(Guid id)
     {
         if (id == Guid.Empty) return;
-        var changed = false;
-        var config = _config.Current;
-        var entries = EnsureEntriesList(config, ref changed);
-
-        var now = DateTime.UtcNow;
-        var existing = entries.FirstOrDefault(entry => entry.Id == id);
-        if (existing is null)
+        lock (_stateLock)
         {
-            entries.Add(new OrphanableTempCollectionEntry
+            _activeCollections.Add(id);
+
+            var changed = false;
+            var config = _config.Current;
+            var entries = EnsureEntriesList(config, ref changed);
+
+            var now = DateTime.UtcNow;
+            var existing = entries.FirstOrDefault(entry => entry.Id == id);
+            if (existing is null)
             {
-                Id = id,
-                RegisteredAtUtc = now
-            });
-            changed = true;
-        }
-        else if (existing.RegisteredAtUtc == DateTime.MinValue)
-        {
-            existing.RegisteredAtUtc = now;
-            changed = true;
-        }
+                entries.Add(new OrphanableTempCollectionEntry
+                {
+                    Id = id,
+                    RegisteredAtUtc = now,
+                    LastSeenAtUtc = now,
+                    HostProcessId = _hostProcessId,
+                    HostProcessStartedAtUtc = _hostProcessStartedAtUtc
+                });
+                changed = true;
+            }
+            else
+            {
+                changed |= MarkEntryCurrent(existing, now, refreshRegisteredAt: true);
+            }
 
-        if (changed)
-        {
-            _config.Save();
+            if (changed)
+            {
+                _config.Save();
+            }
         }
     }
 
     public void Unregister(Guid id)
     {
         if (id == Guid.Empty) return;
-        var changed = false;
-        var config = _config.Current;
-        var entries = EnsureEntriesList(config, ref changed);
-        changed |= RemoveEntry(entries, id) > 0;
-        if (changed)
+        lock (_stateLock)
         {
-            _config.Save();
+            _activeCollections.Remove(id);
+
+            var changed = false;
+            var config = _config.Current;
+            var entries = EnsureEntriesList(config, ref changed);
+            changed |= RemoveEntry(entries, id) > 0;
+            if (changed)
+            {
+                _config.Save();
+            }
         }
     }
 
-    private void CleanupOrphansOnBoot()
+    private void StartCleanupLoop()
     {
-        if (Interlocked.Exchange(ref _ran, 1) == 1)
-            return;
-
-        if (!_ipc.Penumbra.APIAvailable)
+        if (Interlocked.Exchange(ref _cleanupStarted, 1) == 1)
             return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await CleanupOrphansOnBootAsync(_cleanupCts.Token).ConfigureAwait(false);
+                await Task.Delay(StartupPruneDelay, _cleanupCts.Token).ConfigureAwait(false);
+                PrunePreviousHostEntries();
+
+                while (!_cleanupCts.IsCancellationRequested)
+                {
+                    await Task.Delay(CleanupDelay, _cleanupCts.Token).ConfigureAwait(false);
+                    await RunPeriodicCleanupAsync(_cleanupCts.Token).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -96,39 +133,94 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         });
     }
 
-    private async Task CleanupOrphansOnBootAsync(CancellationToken token)
+    private async Task RunPeriodicCleanupAsync(CancellationToken token)
     {
-        var config = _config.Current;
-        var changed = false;
-        var entries = EnsureEntriesList(config, ref changed);
-        if (entries.Count == 0)
-        {
-            if (changed)
-            {
-                _config.Save();
-            }
-            return;
-        }
-
-        var now = DateTime.UtcNow;
-        changed |= EnsureEntryTimes(entries, now);
-        var cutoff = now - OrphanCleanupDelay;
-        var expired = entries
-            .Where(entry => entry.Id != Guid.Empty && entry.RegisteredAtUtc != DateTime.MinValue && entry.RegisteredAtUtc <= cutoff)
-            .Select(entry => entry.Id)
-            .Distinct()
-            .ToList();
+        List<Guid> expired = PrepareExpiredSameProcessEntries();
         if (expired.Count == 0)
+            return;
+
+        await WaitForPenumbraAsync(token).ConfigureAwait(false);
+        await CleanupExpiredSameProcessEntriesAsync(expired, token).ConfigureAwait(false);
+    }
+
+    private async Task WaitForPenumbraAsync(CancellationToken token)
+    {
+        while (!_ipc.Penumbra.APIAvailable)
         {
+            await Task.Delay(IpcRetryDelay, token).ConfigureAwait(false);
+        }
+    }
+
+    private void PrunePreviousHostEntries()
+    {
+        lock (_stateLock)
+        {
+            var config = _config.Current;
+            var changed = false;
+            var entries = EnsureEntriesList(config, ref changed);
+            if (entries.Count == 0)
+            {
+                if (changed)
+                {
+                    _config.Save();
+                }
+                return;
+            }
+
+            changed |= EnsureEntryTimes(entries, DateTime.UtcNow);
+            changed |= RemovePreviousHostEntries(entries);
+
             if (changed)
             {
                 _config.Save();
             }
-            return;
         }
+    }
 
+    private List<Guid> PrepareExpiredSameProcessEntries()
+    {
+        lock (_stateLock)
+        {
+            var config = _config.Current;
+            var changed = false;
+            var entries = EnsureEntriesList(config, ref changed);
+            if (entries.Count == 0)
+            {
+                if (changed)
+                {
+                    _config.Save();
+                }
+                return [];
+            }
+
+            var now = DateTime.UtcNow;
+            changed |= EnsureEntryTimes(entries, now);
+            changed |= RemovePreviousHostEntries(entries);
+
+            var activeCollections = _activeCollections.ToHashSet();
+            var cutoff = now - CleanupDelay;
+            var expired = entries
+                .Where(entry => entry.Id != Guid.Empty
+                    && !activeCollections.Contains(entry.Id)
+                    && entry.LastSeenAtUtc != DateTime.MinValue
+                    && ToUtc(entry.LastSeenAtUtc) <= cutoff)
+                .Select(entry => entry.Id)
+                .Distinct()
+                .ToList();
+
+            if (changed)
+            {
+                _config.Save();
+            }
+
+            return expired;
+        }
+    }
+
+    private async Task CleanupExpiredSameProcessEntriesAsync(IReadOnlyList<Guid> expired, CancellationToken token)
+    {
         var appId = Guid.NewGuid();
-        Logger.LogInformation("Cleaning up {count} orphaned Lightless temp collections older than {delay}", expired.Count, OrphanCleanupDelay);
+        Logger.LogInformation("Cleaning up {count} same process orphaned Lightless temp collections older than {delay}", expired.Count, CleanupDelay);
 
         List<Guid> removedIds = [];
         foreach (var id in expired)
@@ -138,50 +230,132 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 break;
             }
 
+            if (IsActiveCollection(id))
+            {
+                continue;
+            }
+
             try
             {
-                await _ipc.Penumbra.RemoveTemporaryCollectionAsync(Logger, appId, id).ConfigureAwait(false);
+                PenumbraApiEc? result = await _ipc.Penumbra.RemoveTemporaryCollectionAsync(Logger, appId, id).ConfigureAwait(false);
+                if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+                {
+                    Logger.LogDebug("Keeping orphaned temp collection {id} after cleanup returned {result}", id, result);
+                    continue;
+                }
+
+                removedIds.Add(id);
+                if (removedIds.Count % CleanupBatchSize == 0)
+                {
+                    try
+                    {
+                        await Task.Delay(CleanupBatchDelay, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
             }
             catch (Exception ex)
             {
                 Logger.LogDebug(ex, "Failed removing orphaned temp collection {id}", id);
             }
-
-            removedIds.Add(id);
-            if (removedIds.Count % CleanupBatchSize == 0)
-            {
-                try
-                {
-                    await Task.Delay(CleanupBatchDelay, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
         }
 
         if (removedIds.Count == 0)
         {
-            if (changed)
-            {
-                _config.Save();
-            }
             return;
         }
 
-        foreach (var id in removedIds)
+        lock (_stateLock)
+        {
+            var config = _config.Current;
+            var changed = false;
+            var removedFromConfig = 0;
+            var entries = EnsureEntriesList(config, ref changed);
+            foreach (var id in removedIds)
+            {
+                if (_activeCollections.Contains(id))
+                {
+                    continue;
+                }
+
+                removedFromConfig += RemoveEntry(entries, id);
+            }
+
+            if (changed || removedFromConfig > 0)
+            {
+                _config.Save();
+            }
+        }
+    }
+
+    private bool RemovePreviousHostEntries(List<OrphanableTempCollectionEntry> entries)
+    {
+        var previousHostEntries = entries
+            .Where(IsPreviousHostEntry)
+            .Select(entry => entry.Id)
+            .Distinct()
+            .ToList();
+        if (previousHostEntries.Count == 0)
+        {
+            return false;
+        }
+
+        Logger.LogInformation("Dropping {count} stale Lightless temp collection records from a previous game process", previousHostEntries.Count);
+        foreach (var id in previousHostEntries)
         {
             RemoveEntry(entries, id);
         }
 
-        _config.Save();
+        return true;
+    }
+
+    private bool IsPreviousHostEntry(OrphanableTempCollectionEntry entry)
+    {
+        if (entry.HostProcessStartedAtUtc != DateTime.MinValue)
+        {
+            return entry.HostProcessId != _hostProcessId
+                || !IsSameProcessStart(entry.HostProcessStartedAtUtc, _hostProcessStartedAtUtc);
+        }
+
+        return entry.RegisteredAtUtc != DateTime.MinValue
+            && ToUtc(entry.RegisteredAtUtc) < _hostProcessStartedAtUtc - ProcessStartTimeTolerance;
+    }
+
+    private bool IsActiveCollection(Guid id)
+    {
+        lock (_stateLock)
+        {
+            return _activeCollections.Contains(id);
+        }
+    }
+
+    private static bool IsSameProcessStart(DateTime left, DateTime right)
+        => (ToUtc(left) - ToUtc(right)).Duration() <= ProcessStartTimeTolerance;
+
+    private static DateTime ToUtc(DateTime value)
+        => value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();
+
+    private static DateTime GetHostProcessStartedAtUtc()
+    {
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            return process.StartTime.ToUniversalTime();
+        }
+        catch
+        {
+            return DateTime.UtcNow;
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            TouchActiveCurrentProcessEntries();
             _cleanupCts.Cancel();
             _cleanupCts.Dispose();
         }
@@ -214,6 +388,64 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         return removed;
     }
 
+    private void TouchActiveCurrentProcessEntries()
+    {
+        lock (_stateLock)
+        {
+            if (_activeCollections.Count == 0)
+            {
+                return;
+            }
+
+            var changed = false;
+            var now = DateTime.UtcNow;
+            var config = _config.Current;
+            var entries = EnsureEntriesList(config, ref changed);
+            foreach (var entry in entries)
+            {
+                if (entry is not null && _activeCollections.Contains(entry.Id))
+                {
+                    changed |= MarkEntryCurrent(entry, now, refreshRegisteredAt: false);
+                }
+            }
+
+            if (changed)
+            {
+                _config.Save();
+            }
+        }
+    }
+
+    private bool MarkEntryCurrent(OrphanableTempCollectionEntry entry, DateTime now, bool refreshRegisteredAt)
+    {
+        var changed = false;
+        if ((refreshRegisteredAt || entry.RegisteredAtUtc == DateTime.MinValue) && entry.RegisteredAtUtc != now)
+        {
+            entry.RegisteredAtUtc = now;
+            changed = true;
+        }
+
+        if (entry.LastSeenAtUtc != now)
+        {
+            entry.LastSeenAtUtc = now;
+            changed = true;
+        }
+
+        if (entry.HostProcessId != _hostProcessId)
+        {
+            entry.HostProcessId = _hostProcessId;
+            changed = true;
+        }
+
+        if (!IsSameProcessStart(entry.HostProcessStartedAtUtc, _hostProcessStartedAtUtc))
+        {
+            entry.HostProcessStartedAtUtc = _hostProcessStartedAtUtc;
+            changed = true;
+        }
+
+        return changed;
+    }
+
     private static bool EnsureEntryTimes(List<OrphanableTempCollectionEntry> entries, DateTime now)
     {
         var changed = false;
@@ -227,13 +459,24 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
                 continue;
             }
 
-            if (entry.Id == Guid.Empty || entry.RegisteredAtUtc != DateTime.MinValue)
+            if (entry.Id == Guid.Empty)
             {
                 continue;
             }
 
-            entry.RegisteredAtUtc = now;
-            changed = true;
+            if (entry.RegisteredAtUtc == DateTime.MinValue)
+            {
+                entry.RegisteredAtUtc = now;
+                changed = true;
+            }
+
+            if (entry.LastSeenAtUtc == DateTime.MinValue)
+            {
+                entry.LastSeenAtUtc = entry.RegisteredAtUtc != DateTime.MinValue
+                    ? entry.RegisteredAtUtc
+                    : now;
+                changed = true;
+            }
         }
 
         return changed;

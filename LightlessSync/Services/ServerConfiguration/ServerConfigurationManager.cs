@@ -3,11 +3,9 @@ using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
-using LightlessSync.WebAPI;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
-using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -16,6 +14,8 @@ namespace LightlessSync.Services.ServerConfiguration;
 
 public class ServerConfigurationManager
 {
+    internal const string ServiceUriValidationMessage = "Service URI must be an absolute ws:// or wss:// root address without a path, query, or fragment.";
+
     private readonly ServerConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -44,7 +44,14 @@ public class ServerConfigurationManager
     }
 
     public string CurrentApiUrl => CurrentServer.ServerUri;
-    public ServerStorage CurrentServer => _configService.Current.ServerStorage[CurrentServerIndex];
+    public ServerStorage CurrentServer
+    {
+        get
+        {
+            EnsureMainExists();
+            return _configService.Current.ServerStorage[CurrentServerIndex];
+        }
+    }
     public bool SendCensusData
     {
         get
@@ -75,14 +82,21 @@ public class ServerConfigurationManager
     {
         set
         {
-            _configService.Current.CurrentServer = value;
+            EnsureMainExists();
+            _configService.Current.CurrentServer = Math.Clamp(value, 0, _configService.Current.ServerStorage.Count - 1);
             _configService.Save();
         }
         get
         {
+            EnsureMainExists();
             if (_configService.Current.CurrentServer < 0)
             {
                 _configService.Current.CurrentServer = 0;
+                _configService.Save();
+            }
+            else if (_configService.Current.CurrentServer >= _configService.Current.ServerStorage.Count)
+            {
+                _configService.Current.CurrentServer = Math.Max(0, _configService.Current.ServerStorage.Count - 1);
                 _configService.Save();
             }
 
@@ -105,7 +119,7 @@ public class ServerConfigurationManager
         var worldId = _dalamudUtil.GetHomeWorldId();
         var cid = _dalamudUtil.GetCID();
 
-        var auth = currentServer.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName) && f.WorldId == worldId);
+        var auth = currentServer.Authentications.FindAll(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
         if (auth.Count >= 2)
         {
             _logger.LogTrace("GetOAuth2 accessed, returning null because multiple ({count}) identical characters.", auth.Count);
@@ -198,7 +212,103 @@ public class ServerConfigurationManager
 
     public string[] GetServerApiUrls()
     {
+        EnsureMainExists();
         return _configService.Current.ServerStorage.Select(v => v.ServerUri).ToArray();
+    }
+
+    public string[] GetServerDisplayEntries()
+    {
+        EnsureMainExists();
+        var storage = _configService.Current.ServerStorage;
+        var displayNames = storage.Select(GetServerDisplayName).ToArray();
+        var duplicateNames = displayNames
+            .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var displayEntries = new string[storage.Count];
+        for (var i = 0; i < storage.Count; i++)
+        {
+            var displayName = displayNames[i];
+            if (duplicateNames.Contains(displayName))
+            {
+                displayName += $" ({storage[i].ServerUri})";
+            }
+
+            displayEntries[i] = i == CurrentServerIndex
+                ? displayName + " [Current]"
+                : displayName;
+        }
+
+        return displayEntries;
+    }
+
+    internal bool TryAddCustomServer(string serverUri, string serverName, out int serverIndex, out string message)
+    {
+        serverIndex = -1;
+        if (!TryPrepareCustomServer(serverUri, serverName, out var normalizedUri, out message))
+            return false;
+
+        AddServer(new ServerStorage
+        {
+            ServerName = serverName.Trim(),
+            ServerUri = normalizedUri,
+            UseOAuth2 = true,
+            AuthProvider = AuthProvider.Discord,
+        });
+
+        serverIndex = _configService.Current.ServerStorage.Count - 1;
+        message = string.Empty;
+        return true;
+    }
+
+    internal bool TryPrepareCustomServer(string serverUri, string serverName, out string normalizedUri, out string message)
+        => TryPrepareServiceIdentityCore(
+            serverUri,
+            serverName,
+            except: null,
+            duplicateMessage: "A service entry with this URI already exists.",
+            out normalizedUri,
+            out message);
+
+    internal bool TryPrepareServiceIdentity(ServerStorage server, string serverUri, string serverName, out string normalizedUri, out string message)
+        => TryPrepareServiceIdentityCore(
+            serverUri,
+            serverName,
+            server,
+            duplicateMessage: "A different service entry already uses this URI.",
+            out normalizedUri,
+            out message);
+
+    private bool TryPrepareServiceIdentityCore(
+        string serverUri,
+        string serverName,
+        ServerStorage? except,
+        string duplicateMessage,
+        out string normalizedUri,
+        out string message)
+    {
+        normalizedUri = string.Empty;
+        if (!ServerConfigurationMaintenance.TryNormalizeServiceUri(serverUri, out normalizedUri))
+        {
+            message = ServiceUriValidationMessage;
+            return false;
+        }
+
+        if (HasServerUri(normalizedUri, except))
+        {
+            message = duplicateMessage;
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(serverName))
+        {
+            message = "Service Name cannot be empty.";
+            return false;
+        }
+
+        message = string.Empty;
+        return true;
     }
 
     public ServerStorage GetServerByIndex(int idx)
@@ -216,25 +326,11 @@ public class ServerConfigurationManager
     }
 
     public string GetDiscordUserFromToken(ServerStorage server)
-    {
-        JwtSecurityTokenHandler handler = new JwtSecurityTokenHandler();
-        if (string.IsNullOrEmpty(server.OAuthToken)) return string.Empty;
-        try
-        {
-            var token = handler.ReadJwtToken(server.OAuthToken);
-            return token.Claims.First(f => string.Equals(f.Type, "discord_user", StringComparison.Ordinal)).Value!;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not read jwt, resetting it");
-            server.OAuthToken = null;
-            Save();
-            return string.Empty;
-        }
-    }
+        => GetOAuthTokenClaimValue(server, "discord_user");
 
     public string[] GetServerNames()
     {
+        EnsureMainExists();
         return _configService.Current.ServerStorage.Select(v => v.ServerName).ToArray();
     }
 
@@ -392,13 +488,21 @@ public class ServerConfigurationManager
 
     internal void DeleteServer(ServerStorage selectedServer)
     {
-        if (Array.IndexOf(_configService.Current.ServerStorage.ToArray(), selectedServer) <=
-            _configService.Current.CurrentServer)
+        if (ServerConfigurationMaintenance.IsCanonicalMainService(selectedServer))
+            return;
+
+        var storage = _configService.Current.ServerStorage;
+        var index = storage.IndexOf(selectedServer);
+        if (index < 0)
+            return;
+
+        if (index <= _configService.Current.CurrentServer)
         {
             _configService.Current.CurrentServer--;
         }
 
-        _configService.Current.ServerStorage.Remove(selectedServer);
+        storage.RemoveAt(index);
+        ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger);
         Save();
     }
 
@@ -587,27 +691,10 @@ public class ServerConfigurationManager
 
     private void EnsureMainExists()
     {
-        bool exists = _configService.Current.ServerStorage
-            .Exists(s => string.Equals(s.ServerUri, ApiController.MainServiceUri,
-                StringComparison.OrdinalIgnoreCase));
-        if (!exists)
+        if (ServerConfigurationMaintenance.RepairMainServiceEntries(_configService.Current, _logger))
         {
-            _configService.Current.ServerStorage.Insert(0, new ServerStorage()
-            {
-                ServerUri = ApiController.MainServiceUri,
-                ServerName = ApiController.MainServer,
-                UseOAuth2 = true,
-                AuthProvider = AuthProvider.Discord
-            });
-
-            // We inserted a new element at 0; if we had existing entries,
-            // increment the selection to keep the user's current intact
-            if (_configService.Current.ServerStorage.Count > 1)
-                _configService.Current.CurrentServer++;
-            else
-                _configService.Current.CurrentServer = 0; // our new main
+            Save();
         }
-        Save();
     }
 
     private void TryCreateCurrentNotesStorage()
@@ -634,15 +721,42 @@ public class ServerConfigurationManager
         }
     }
 
-    public async Task<Dictionary<string, string>> GetUIDsWithDiscordToken(string serverUri, string token)
+    private static string GetServerDisplayName(ServerStorage server)
+    {
+        if (!string.IsNullOrWhiteSpace(server.ServerName))
+            return server.ServerName;
+
+        return string.IsNullOrWhiteSpace(server.ServerUri)
+            ? "Unnamed Service"
+            : server.ServerUri;
+    }
+
+    private bool HasServerUri(string normalizedUri, ServerStorage? except)
+    {
+        return _configService.Current.ServerStorage.Any(server =>
+            !ReferenceEquals(server, except)
+            && ServerConfigurationMaintenance.TryNormalizeServiceUri(server.ServerUri, out var existingUri)
+            && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public async Task<Dictionary<string, string>> GetOAuthUidsAsync(string serverUri, string token)
     {
         try
         {
-            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
-            var oauthCheckUri = LightlessAuth.GetUIDsFullPath(new Uri(baseUri));
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out _)
+                || !ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
+                return [];
+
+            var oauthCheckUri = LightlessAuth.GetUIDsFullPath(baseUri);
             using var request = new HttpRequestMessage(HttpMethod.Get, oauthCheckUri);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
             using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Failure getting UIDs, server returned {status}", response.StatusCode);
+                return [];
+            }
+
             var responseStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
             return await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(responseStream).ConfigureAwait(false) ?? [];
         }
@@ -653,105 +767,110 @@ public class ServerConfigurationManager
         }
     }
 
-    public async Task<Uri?> CheckDiscordOAuth(string serverUri)
+    public Task<Uri?> CheckDiscordOAuth(string serverUri)
+        => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
+
+    public Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token)
+        => GetOAuthTokenAsync(discordAuthUri, serverUri, TimeSpan.FromSeconds(60), LightlessAuth.GetDiscordOAuthTokenFullPath, "Discord", token);
+
+    public Task<Uri?> CheckXIVAuthOAuth(string serverUri)
+        => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
+
+    public Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token)
+        => GetOAuthTokenAsync(xivAuthUri, serverUri, TimeSpan.FromSeconds(120), LightlessAuth.GetXIVAuthTokenFullPath, "XIVAuth", token);
+
+    private async Task<Uri?> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
         try
         {
-            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
-            var oauthCheckUri = LightlessAuth.GetDiscordOAuthEndpointFullPath(new Uri(baseUri));
-            var response = await _httpClient.GetFromJsonAsync<Uri?>(oauthCheckUri).ConfigureAwait(false);
-            return response;
+            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
+                return null;
+
+            return await _httpClient.GetFromJsonAsync<Uri?>(endpointFactory(baseUri)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failure checking for Discord Auth");
+            _logger.LogWarning(ex, "Failure checking for {provider}", providerName);
             return null;
         }
     }
 
-    public async Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token)
+    private async Task<string?> GetOAuthTokenAsync(
+        Uri authUri,
+        string serverUri,
+        TimeSpan timeout,
+        Func<Uri, string, Uri> tokenEndpointFactory,
+        string providerName,
+        CancellationToken token)
     {
-        var sessionId = BitConverter.ToString(RandomNumberGenerator.GetBytes(64)).Replace("-", "").ToLower();
-        Util.OpenLink(discordAuthUri.ToString() + "?sessionId=" + sessionId);
+        var sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(64)).ToLowerInvariant();
+        Util.OpenLink(BuildOAuthSessionUri(authUri, sessionId));
 
-        string? discordToken = null;
-        using CancellationTokenSource timeOutCts = new();
-        timeOutCts.CancelAfter(TimeSpan.FromSeconds(60));
+        string? oauthToken = null;
+        using CancellationTokenSource timeOutCts = new(timeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeOutCts.Token, token);
         try
         {
-            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
-            var oauthCheckUri = LightlessAuth.GetDiscordOAuthTokenFullPath(new Uri(baseUri), sessionId);
-            var response = await _httpClient.GetAsync(oauthCheckUri, linkedCts.Token).ConfigureAwait(false);
-            discordToken = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
+                return null;
+
+            using var response = await _httpClient.GetAsync(tokenEndpointFactory(baseUri, sessionId), linkedCts.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Failure getting {provider} token, server returned {status}", providerName, response.StatusCode);
+                return null;
+            }
+
+            oauthToken = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failure getting Discord Token");
+            _logger.LogWarning(ex, "Failure getting {provider} token", providerName);
             return null;
         }
 
-        if (discordToken == null)
+        if (oauthToken == null)
             return null;
 
-        return discordToken;
+        if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauthToken, out _))
+        {
+            _logger.LogWarning("Failure getting {provider} token, server returned an unreadable OAuth token", providerName);
+            return null;
+        }
+
+        return oauthToken;
     }
 
-    public async Task<Uri?> CheckXIVAuthOAuth(string serverUri)
+    private static string BuildOAuthSessionUri(Uri authUri, string sessionId)
     {
-        try
-        {
-            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
-            var oauthCheckUri = LightlessAuth.GetXIVAuthEndpointFullPath(new Uri(baseUri));
-            var response = await _httpClient.GetFromJsonAsync<Uri?>(oauthCheckUri).ConfigureAwait(false);
-            return response;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failure checking for XIVAuth");
-            return null;
-        }
-    }
-
-    public async Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token)
-    {
-        var sessionId = BitConverter.ToString(RandomNumberGenerator.GetBytes(64)).Replace("-", "").ToLower();
-        Util.OpenLink(xivAuthUri.ToString() + "?sessionId=" + sessionId);
-
-        string? xivAuthToken = null;
-        using CancellationTokenSource timeOutCts = new();
-        timeOutCts.CancelAfter(TimeSpan.FromSeconds(120));
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeOutCts.Token, token);
-        try
-        {
-            var baseUri = serverUri.Replace("wss://", "https://").Replace("ws://", "http://");
-            var oauthCheckUri = LightlessAuth.GetXIVAuthTokenFullPath(new Uri(baseUri), sessionId);
-            var response = await _httpClient.GetAsync(oauthCheckUri, linkedCts.Token).ConfigureAwait(false);
-            xivAuthToken = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failure getting XIVAuth Token");
-            return null;
-        }
-
-        if (xivAuthToken == null)
-            return null;
-
-        return xivAuthToken;
+        var builder = new UriBuilder(authUri);
+        var query = builder.Query.TrimStart('?');
+        var sessionQuery = "sessionId=" + Uri.EscapeDataString(sessionId);
+        builder.Query = string.IsNullOrEmpty(query)
+            ? sessionQuery
+            : query + "&" + sessionQuery;
+        return builder.Uri.ToString();
     }
 
     public string GetUserFromOAuthToken(ServerStorage server)
+        => GetOAuthTokenClaimValue(server, "name", "discord_user");
+
+    private string GetOAuthTokenClaimValue(ServerStorage server, params string[] claimTypes)
     {
-        JwtSecurityTokenHandler handler = new JwtSecurityTokenHandler();
         if (string.IsNullOrEmpty(server.OAuthToken)) return string.Empty;
         try
         {
-            var token = handler.ReadJwtToken(server.OAuthToken);
-            // Try XIVAuth claims first, then fall back to Discord
-            var name = token.Claims.FirstOrDefault(f => string.Equals(f.Type, "name", StringComparison.Ordinal))?.Value;
-            if (!string.IsNullOrEmpty(name)) return name;
-            return token.Claims.FirstOrDefault(f => string.Equals(f.Type, "discord_user", StringComparison.Ordinal))?.Value ?? string.Empty;
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out var token))
+                throw new InvalidOperationException("OAuth token is unreadable");
+
+            foreach (var claimType in claimTypes)
+            {
+                var value = token.Claims.FirstOrDefault(f => string.Equals(f.Type, claimType, StringComparison.Ordinal))?.Value;
+                if (!string.IsNullOrEmpty(value))
+                    return value;
+            }
+
+            return string.Empty;
         }
         catch (Exception ex)
         {

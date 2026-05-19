@@ -1,4 +1,4 @@
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+using Dalamud.Plugin.Services;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
@@ -9,7 +9,8 @@ namespace LightlessSync.Objects.Api;
 
 internal sealed class ObjectMakePlaceImportMapper(
     IObjectCatalogService catalogService,
-    IObjectKindService objectKindService)
+    IObjectKindService objectKindService,
+    IFramework framework)
 {
     private IndoorFurnitureLookup? _indoorFurnitureLookup;
     private IReadOnlyList<StainSwatch>? _stainSwatches;
@@ -61,19 +62,26 @@ internal sealed class ObjectMakePlaceImportMapper(
     }
 
     private List<ObjectSnapshot> BuildSnapshots(
-        IReadOnlyList<ObjectMakePlaceFurnitureDocument> furnitureEntries,
+        IReadOnlyList<ObjectMakePlaceFurnitureNode> furnitureEntries,
         float interiorScale,
         ObjectCreationContext currentContext,
         out int skippedFurnitureCount)
     {
         var snapshots = new List<ObjectSnapshot>(furnitureEntries.Count);
+        Dictionary<int, Guid> snapshotIdsByNodeIndex = [];
         skippedFurnitureCount = 0;
 
-        foreach (var entry in furnitureEntries)
+        for (var index = 0; index < furnitureEntries.Count; ++index)
         {
-            if (TryCreateSnapshot(entry, interiorScale, currentContext, out var snapshot))
+            var entry = furnitureEntries[index];
+            Guid? attachmentParentId = entry.HasParent && snapshotIdsByNodeIndex.TryGetValue(entry.ParentIndex, out Guid parentId)
+                ? parentId
+                : null;
+
+            if (TryCreateSnapshot(entry.Furniture, interiorScale, currentContext, attachmentParentId, out var snapshot))
             {
                 snapshots.Add(snapshot);
+                snapshotIdsByNodeIndex[index] = snapshot.Id;
                 continue;
             }
 
@@ -87,10 +95,11 @@ internal sealed class ObjectMakePlaceImportMapper(
         ObjectMakePlaceFurnitureDocument furniture,
         float interiorScale,
         ObjectCreationContext currentContext,
+        Guid? attachmentParentId,
         out ObjectSnapshot snapshot)
     {
         snapshot = null!;
-        if (!TryResolveIndoorFurnitureEntry(furniture, out var catalogEntry))
+        if (!TryResolveIndoorFurnitureMatch(furniture, out var match))
         {
             return false;
         }
@@ -107,14 +116,17 @@ internal sealed class ObjectMakePlaceImportMapper(
         var nextSnapshot = new ObjectSnapshot
         {
             Id = Guid.NewGuid(),
-            Name = ObjectStringUtility.TrimOrFallback(furniture.Name, catalogEntry.Name),
+            Name = ObjectStringUtility.TrimOrFallback(furniture.Name, match.DisplayName),
             Kind = ObjectKind.Furniture,
             CreatedAtUtc = DateTime.UtcNow,
             CreatedIn = currentContext,
             Transform = transform,
             Model = new FurnitureModel
             {
-                SharedGroupPath = catalogEntry.PlacementPath,
+                SharedGroupPath = match.Entry.PlacementPath,
+                HousingRowId = match.Variant.HousingRowId,
+                ItemRowId = match.Variant.ItemRowId,
+                AttachmentParentId = attachmentParentId,
                 Color = new FurnitureColorModel
                 {
                     StainId = stainId,
@@ -131,18 +143,18 @@ internal sealed class ObjectMakePlaceImportMapper(
         return true;
     }
 
-    private bool TryResolveIndoorFurnitureEntry(ObjectMakePlaceFurnitureDocument furniture, out ObjectCatalogEntry entry)
+    private bool TryResolveIndoorFurnitureMatch(ObjectMakePlaceFurnitureDocument furniture, out IndoorFurnitureMatch match)
     {
         var lookup = GetIndoorFurnitureLookup();
 
-        entry = null!;
-        if (furniture.ItemId != 0 && lookup.ByItemId.TryGetValue(furniture.ItemId, out entry!))
+        match = null!;
+        if (furniture.ItemId != 0 && lookup.ByItemId.TryGetValue(furniture.ItemId, out match!))
         {
             return true;
         }
 
         if (!string.IsNullOrWhiteSpace(furniture.Name)
-            && lookup.ByName.TryGetValue(ObjectStringUtility.TrimOrEmpty(furniture.Name), out entry!))
+            && lookup.ByName.TryGetValue(ObjectStringUtility.TrimOrEmpty(furniture.Name), out match!))
         {
             return true;
         }
@@ -157,8 +169,8 @@ internal sealed class ObjectMakePlaceImportMapper(
             return _indoorFurnitureLookup;
         }
 
-        var byItemId = new Dictionary<uint, ObjectCatalogEntry>();
-        var byName = new Dictionary<string, ObjectCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        var byItemId = new Dictionary<uint, IndoorFurnitureMatch>();
+        var byName = new Dictionary<string, IndoorFurnitureMatch>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in catalogService.GetCatalog().Furniture.Entries)
         {
             if (entry.FurnitureInfo is null
@@ -168,10 +180,24 @@ internal sealed class ObjectMakePlaceImportMapper(
                 continue;
             }
 
-            byItemId.TryAdd(entry.FurnitureInfo.ItemRowId, entry);
+            foreach (ObjectCatalogFurnitureVariant variant in entry.FurnitureInfo.Variants)
+            {
+                IndoorFurnitureMatch match = new(entry, variant);
+                if (variant.ItemRowId != 0)
+                {
+                    byItemId.TryAdd(variant.ItemRowId, match);
+                }
+
+                if (!string.IsNullOrWhiteSpace(variant.Name))
+                {
+                    byName.TryAdd(ObjectStringUtility.TrimOrEmpty(variant.Name), match);
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(entry.Name))
             {
-                byName.TryAdd(ObjectStringUtility.TrimOrEmpty(entry.Name), entry);
+                IndoorFurnitureMatch primaryMatch = new(entry, entry.FurnitureInfo.PrimaryVariant);
+                byName.TryAdd(ObjectStringUtility.TrimOrEmpty(entry.Name), primaryMatch);
             }
         }
 
@@ -186,19 +212,15 @@ internal sealed class ObjectMakePlaceImportMapper(
             return _stainSwatches;
         }
 
-        List<StainSwatch> swatches = [];
-        for (byte objectStainIndex = 1; objectStainIndex < SharedGroupLayoutInstance.ObjectStainCount; objectStainIndex++)
+        IReadOnlyList<FurnitureStainColor> nativeStainColors = FurnitureStainColorUtility.CaptureNativeColors(framework);
+        List<StainSwatch> swatches = new(nativeStainColors.Count);
+        foreach (FurnitureStainColor nativeStainColor in nativeStainColors)
         {
-            unsafe
-            {
-                var nativeColor = SharedGroupLayoutInstance.GetObjectStainColorByIndex(objectStainIndex);
-                if (nativeColor == null)
-                {
-                    continue;
-                }
-
-                swatches.Add(new StainSwatch(objectStainIndex, nativeColor->R, nativeColor->G, nativeColor->B));
-            }
+            swatches.Add(new StainSwatch(
+                nativeStainColor.StainId,
+                nativeStainColor.Color.R,
+                nativeStainColor.Color.G,
+                nativeStainColor.Color.B));
         }
 
         _stainSwatches = swatches;
@@ -234,7 +256,8 @@ internal sealed class ObjectMakePlaceImportMapper(
         red = 0;
         green = 0;
         blue = 0;
-        return furniture.Properties.TryGetValue("color", out var colorElement)
+        return furniture.Properties is not null
+               && furniture.Properties.TryGetValue("color", out var colorElement)
                && colorElement.ValueKind == JsonValueKind.String
                && ObjectColorUtility.TryParseHexBytes(colorElement.GetString(), out red, out green, out blue, out _);
     }
@@ -256,8 +279,14 @@ internal sealed class ObjectMakePlaceImportMapper(
     }
 
     private sealed record IndoorFurnitureLookup(
-        IReadOnlyDictionary<uint, ObjectCatalogEntry> ByItemId,
-        IReadOnlyDictionary<string, ObjectCatalogEntry> ByName);
+        IReadOnlyDictionary<uint, IndoorFurnitureMatch> ByItemId,
+        IReadOnlyDictionary<string, IndoorFurnitureMatch> ByName);
+
+    private sealed record IndoorFurnitureMatch(ObjectCatalogEntry Entry, ObjectCatalogFurnitureVariant Variant)
+    {
+        public string DisplayName
+            => ObjectStringUtility.TrimOrFallback(Variant.Name, Entry.Name);
+    }
 
     private readonly record struct StainSwatch(byte StainId, byte Red, byte Green, byte Blue);
 }

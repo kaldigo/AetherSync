@@ -1,9 +1,8 @@
-﻿using Dalamud.Plugin.Services;
-using Dalamud.Game.ClientState.Objects.SubKinds;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.UI.Info;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using ClientObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
 namespace LightlessSync.Interop;
 
@@ -13,13 +12,10 @@ public unsafe class BlockedCharacterHandler
     private readonly Dictionary<CharaData, bool> _blockedCharacterCache = new();
 
     private readonly ILogger<BlockedCharacterHandler> _logger;
-    private readonly IObjectTable _objectTable;
 
-    public BlockedCharacterHandler(ILogger<BlockedCharacterHandler> logger, IGameInteropProvider gameInteropProvider, IObjectTable objectTable)
+    public BlockedCharacterHandler(ILogger<BlockedCharacterHandler> logger)
     {
-        gameInteropProvider.InitializeFromAttributes(this);
         _logger = logger;
-        _objectTable = objectTable;
     }
 
     private CharaData? TryGetIdsFromPlayerPointer(nint ptr, ushort objectIndex)
@@ -27,11 +23,13 @@ public unsafe class BlockedCharacterHandler
         if (ptr == nint.Zero || objectIndex >= GposeIndexUtils.GposeCameraIndex)
             return null;
 
-        var obj = _objectTable[objectIndex];
-        if (obj is not IPlayerCharacter player || player.Address != ptr)
+        if (!NativeGameObjectUtils.TryGetGameObjectByIndex(objectIndex, ptr, out var gameObject)
+            || gameObject->ObjectKind != ClientObjectKind.Pc)
+        {
             return null;
+        }
 
-        var castChar = (BattleChara*)player.Address;
+        var castChar = (BattleChara*)gameObject;
         return new(castChar->Character.AccountId, castChar->Character.ContentId);
     }
 
