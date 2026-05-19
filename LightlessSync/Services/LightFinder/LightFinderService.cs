@@ -280,6 +280,12 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             return false;
         }
 
+        if (_waitingForTtlFetch)
+        {
+            _logger.LogDebug("RefreshBroadcastAsync skipped, request already in flight");
+            return false;
+        }
+
         _waitingForTtlFetch = true;
         try
         {
