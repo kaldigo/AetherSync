@@ -60,9 +60,30 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <SourceRevisionId>build$([System.DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss:fffZ"))</SourceRevisionId>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+
+  <Target Name="SetLightlessSourceRevisionId" BeforeTargets="InitializeSourceControlInformationFromSourceControlManager;InitializeSourceControlInformation" Condition="'$(SourceRevisionId)' == ''">
+    <Exec Condition="'$(Configuration)' == 'Debug' and Exists('$(MSBuildProjectDirectory)/../.git')"
+          Command="git describe --tags --dirty --always --long"
+          WorkingDirectory="$(MSBuildProjectDirectory)/.."
+          ConsoleToMsBuild="true"
+          IgnoreExitCode="true"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_LightlessGitDescribeOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="_LightlessGitDescribeExitCode" />
+    </Exec>
+
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(_LightlessGitDescribeExitCode)' == '0' and '@(_LightlessGitDescribeOutput)' != ''">
+      <SourceRevisionId>@(_LightlessGitDescribeOutput)</SourceRevisionId>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(SourceRevisionId)' == ''">
+      <SourceRevisionId Condition="'$(Configuration)' == 'Debug'">local</SourceRevisionId>
+      <SourceRevisionId Condition="'$(Configuration)' != 'Debug'">build$([System.DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss:fffZ"))</SourceRevisionId>
+    </PropertyGroup>
+  </Target>
 
   <ItemGroup>
     <Reference Include="CheapLoc">

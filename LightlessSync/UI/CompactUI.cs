@@ -210,12 +210,11 @@ public class CompactUi : WindowMediatorSubscriberBase
 
 #if DEBUG
         string dev = "Dev Build";
-        var ver = Assembly.GetExecutingAssembly().GetName().Version!;
-        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision})###LightlessSyncMainUI";
+        WindowName = $"Lightless {dev} ({GetTitlebarBuildVersion()})###LightlessSyncMainUI";
         Toggle();
 #else
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        WindowName = $"Lightless Sync {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
+        WindowName = $"Lightless {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -880,6 +879,49 @@ public class CompactUi : WindowMediatorSubscriberBase
                 DrawCopyHintLine();
             }
         });
+    }
+
+    private static string GetTitlebarBuildVersion()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var informationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informationalVersion))
+        {
+            return FormatTitlebarBuildVersion(informationalVersion);
+        }
+
+        var version = assembly.GetName().Version;
+        return version is null
+            ? "unknown"
+            : $"{version.Major}.{version.Minor}.{version.Build}.{version.Revision}";
+    }
+
+    private static string FormatTitlebarBuildVersion(string informationalVersion)
+    {
+        const string dirtySuffix = "-dirty";
+
+        bool isDirty = informationalVersion.EndsWith(dirtySuffix, StringComparison.Ordinal);
+        if (isDirty)
+        {
+            informationalVersion = informationalVersion[..^dirtySuffix.Length];
+        }
+
+        int metadataIndex = informationalVersion.IndexOf('+', StringComparison.Ordinal);
+        if (metadataIndex < 0 || metadataIndex >= informationalVersion.Length - 1)
+        {
+            return isDirty ? informationalVersion + "*" : informationalVersion;
+        }
+
+        string version = informationalVersion[..metadataIndex];
+        string sourceRevision = informationalVersion[(metadataIndex + 1)..];
+        int hashIndex = sourceRevision.LastIndexOf("-g", StringComparison.Ordinal);
+        int countIndex = hashIndex > 0 ? sourceRevision.LastIndexOf('-', hashIndex - 1) : -1;
+        string displayVersion = countIndex >= 0
+            && int.TryParse(sourceRevision[(countIndex + 1)..hashIndex], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            ? $"{version}-{sourceRevision[(countIndex + 1)..]}"
+            : $"{version}+{sourceRevision}";
+
+        return isDirty ? displayVersion + "*" : displayVersion;
     }
 
     private void DrawUIDHeader()
