@@ -4,14 +4,14 @@ namespace LightlessSync.WebAPI.Files.Models;
 
 public class ProgressableStreamContent : StreamContent
 {
-    private const int _defaultBufferSize = 4096;
+    private const int _defaultBufferSize = 81920;
     private readonly int _bufferSize;
     private readonly IProgress<UploadProgress>? _progress;
     private readonly Stream _streamToWrite;
     private bool _contentConsumed;
 
-    public ProgressableStreamContent(Stream streamToWrite, IProgress<UploadProgress>? downloader)
-        : this(streamToWrite, _defaultBufferSize, downloader)
+    public ProgressableStreamContent(Stream streamToWrite, IProgress<UploadProgress>? progress)
+        : this(streamToWrite, _defaultBufferSize, progress)
     {
     }
 
@@ -49,7 +49,7 @@ public class ProgressableStreamContent : StreamContent
 
         var buffer = new byte[_bufferSize];
         var size = _streamToWrite.Length;
-        var uploaded = 0;
+        long uploaded = 0;
 
         using (_streamToWrite)
         {

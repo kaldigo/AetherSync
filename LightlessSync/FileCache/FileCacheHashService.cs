@@ -13,6 +13,8 @@ public sealed class FileCacheHashService
     private const int WrappedLz4HeaderSize = 8;
     private const int ValidationReadBufferSize = 81920;
 
+    public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
+
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>
     public bool TryValidateWrappedLz4Bytes(string expectedHash, byte[] compressed, out string computedHash, out Exception? error)
     {
@@ -29,6 +31,28 @@ public sealed class FileCacheHashService
         {
             error = ex;
             return false;
+        }
+    }
+
+    /// <summary> validate a wrapped lz4 upload file against the expected content hash </summary>
+    public async Task<HashValidationResult> TryValidateWrappedLz4FileAsync(string expectedHash, string compressedFilePath, CancellationToken token)
+    {
+        try
+        {
+            var algo = Crypto.DetectAlgo(expectedHash);
+            var computedHash = await ComputeWrappedLz4FileHashAsync(compressedFilePath, algo, token).ConfigureAwait(false);
+            return new HashValidationResult(
+                string.Equals(computedHash, expectedHash, StringComparison.OrdinalIgnoreCase),
+                computedHash,
+                null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new HashValidationResult(false, string.Empty, ex);
         }
     }
 

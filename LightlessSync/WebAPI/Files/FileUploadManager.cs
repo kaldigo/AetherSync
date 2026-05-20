@@ -168,15 +168,15 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 token.ThrowIfCancellationRequested();
                 Logger.LogDebug("[{hash}] Compressing", fileDto.Hash);
-                var data = await _fileDbManager.GetCompressedFileData(fileDto.Hash, token).ConfigureAwait(false);
+                using var data = await _fileDbManager.PrepareCompressedUploadAsync(fileDto.Hash, token).ConfigureAwait(false);
 
-                var cacheEntry = _fileDbManager.GetFileCacheByHash(data.Item1);
+                var cacheEntry = _fileDbManager.GetFileCacheByHash(data.Hash);
                 if (cacheEntry != null)
                 {
-                    Logger.LogDebug("[{hash}] Starting upload for {filePath}", data.Item1, cacheEntry.ResolvedFilepath);
+                    Logger.LogDebug("[{hash}] Starting upload for {filePath}", data.Hash, cacheEntry.ResolvedFilepath);
                 }
 
-                await UploadFile(data.Item2, fileDto.Hash, postProgress: false, token).ConfigureAwait(false);
+                await UploadFile(data, fileDto.Hash, postProgress: false, token).ConfigureAwait(false);
             }
             finally
             {
@@ -365,70 +365,91 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         _verifiedUploadedHashes.Clear();
     }
 
-    private async Task UploadFile(byte[] compressedFile, string fileHash, bool postProgress, CancellationToken uploadToken)
+    private async Task UploadFile(FileCacheManager.PreparedCompressedUpload compressedFile, string fileHash, bool postProgress, CancellationToken uploadToken)
     {
         if (!_orchestrator.IsInitialized) throw new InvalidOperationException("FileTransferManager is not initialized");
 
         Logger.LogInformation("[{hash}] Uploading {size}", fileHash, UiSharedService.ByteToString(compressedFile.Length));
 
         uploadToken.ThrowIfCancellationRequested();
+        var useAlternativeUpload = _lightlessConfigService.Current.UseAlternativeFileUpload;
 
         try
         {
-            await UploadFileStream(compressedFile, fileHash, _lightlessConfigService.Current.UseAlternativeFileUpload, postProgress, uploadToken).ConfigureAwait(false);
+            await UploadFileStream(compressedFile, fileHash, useAlternativeUpload, postProgress, uploadToken).ConfigureAwait(false);
             _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (!useAlternativeUpload)
+        {
+            Logger.LogWarning("[{hash}] File upload failed with {type}: {message}. Trying alternative file upload",
+                fileHash,
+                ex.GetType().Name,
+                ex.Message);
+            await UploadAlternativeFileStream(compressedFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            if (!_lightlessConfigService.Current.UseAlternativeFileUpload && ex is not OperationCanceledException)
-            {
-                Logger.LogWarning(ex, "[{hash}] Error during file upload, trying alternative file upload", fileHash);
-                try
-                {
-                    await UploadFileStream(compressedFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
-                    _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
-                    return;
-                }
-                catch (OperationCanceledException fallbackCancellation)
-                {
-                    Logger.LogDebug(fallbackCancellation, "[{hash}] File upload cancelled during alternative upload", fileHash);
-                    throw;
-                }
-                catch (Exception fallbackException)
-                {
-                    Logger.LogWarning(fallbackException, "[{hash}] Alternative file upload failed", fileHash);
-                    throw;
-                }
-            }
-
-            if (ex is OperationCanceledException)
-            {
-                Logger.LogDebug(ex, "[{hash}] File upload cancelled", fileHash);
-                throw;
-            }
-
-            Logger.LogWarning(ex, "[{hash}] File upload failed", fileHash);
-            throw;
+            throw new InvalidOperationException($"File upload failed for {fileHash}.", ex);
         }
     }
 
-    private async Task UploadFileStream(byte[] compressedFile, string fileHash, bool munged, bool postProgress, CancellationToken uploadToken)
+    private async Task UploadAlternativeFileStream(FileCacheManager.PreparedCompressedUpload compressedFile, string fileHash, bool postProgress, CancellationToken uploadToken)
     {
+        try
+        {
+            await UploadFileStream(compressedFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
+            _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception fallbackException)
+        {
+            throw new InvalidOperationException($"Alternative file upload failed for {fileHash}.", fallbackException);
+        }
+    }
+
+    private async Task UploadFileStream(FileCacheManager.PreparedCompressedUpload compressedFile, string fileHash, bool munged, bool postProgress, CancellationToken uploadToken)
+    {
+        Stream uploadStream = compressedFile.OpenRead();
         if (munged)
         {
-            FileDownloadManager.MungeBuffer(compressedFile.AsSpan());
+            uploadStream = new MungedReadStream(uploadStream);
         }
 
-        using var ms = new MemoryStream(compressedFile);
-
-        Stream uploadStream = ms;
         var throttle = GetOrCreateUploadThrottle(out var maxChunkBytes);
         if (throttle != null)
         {
-            uploadStream = new ThrottledReadStream(ms, throttle, maxChunkBytes);
+            uploadStream = new ThrottledReadStream(uploadStream, throttle, maxChunkBytes);
         }
 
-        Progress<UploadProgress>? prog = !postProgress ? null : new((prog) =>
+        var progress = CreateUploadProgress(fileHash, postProgress);
+        using var streamContent = new ProgressableStreamContent(uploadStream, progress);
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+        var uploadUri = munged
+            ? LightlessFiles.ServerFilesUploadMunged(_orchestrator.FilesCdnUri!, fileHash)
+            : LightlessFiles.ServerFilesUploadFullPath(_orchestrator.FilesCdnUri!, fileHash);
+
+        using var response = await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, uploadUri, streamContent, uploadToken).ConfigureAwait(false);
+        Logger.LogDebug("[{hash}] Upload Status: {status}", fileHash, response.StatusCode);
+
+        await EnsureUploadSuccessAsync(response, fileHash, uploadToken).ConfigureAwait(false);
+    }
+
+    private Progress<UploadProgress>? CreateUploadProgress(string fileHash, bool postProgress)
+    {
+        if (!postProgress)
+        {
+            return null;
+        }
+
+        return new Progress<UploadProgress>((progress) =>
         {
             try
             {
@@ -436,7 +457,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 {
                     if (_currentUploadsByHash.TryGetValue(fileHash, out var transfer))
                     {
-                        transfer.Transferred = prog.Uploaded;
+                        transfer.Transferred = progress.Uploaded;
                     }
                     else
                     {
@@ -449,15 +470,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 Logger.LogWarning(ex, "[{hash}] Could not set upload progress", fileHash);
             }
         });
+    }
 
-        var streamContent = new ProgressableStreamContent(uploadStream, prog);
-        streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-
-        using HttpResponseMessage response = !munged
-            ? await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadFullPath(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false)
-            : await _orchestrator.SendRequestStreamAsync(HttpMethod.Post, LightlessFiles.ServerFilesUploadMunged(_orchestrator.FilesCdnUri!, fileHash), streamContent, uploadToken).ConfigureAwait(false);
-        Logger.LogDebug("[{hash}] Upload Status: {status}", fileHash, response.StatusCode);
-
+    private async Task EnsureUploadSuccessAsync(HttpResponseMessage response, string fileHash, CancellationToken uploadToken)
+    {
         if (!response.IsSuccessStatusCode)
         {
             string? responseBody = null;
@@ -617,22 +633,22 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 token.ThrowIfCancellationRequested();
                 Logger.LogDebug("[{hash}] Compressing", transfer.Hash);
-                var data = await _fileDbManager.GetCompressedFileData(transfer.Hash, token).ConfigureAwait(false);
+                using var data = await _fileDbManager.PrepareCompressedUploadAsync(transfer.Hash, token).ConfigureAwait(false);
                 lock (_currentUploadsLock)
                 {
-                    if (_currentUploadsByHash.TryGetValue(data.Item1, out var trackedUpload))
+                    if (_currentUploadsByHash.TryGetValue(data.Hash, out var trackedUpload))
                     {
-                        trackedUpload.Total = data.Item2.Length;
+                        trackedUpload.Total = data.Length;
                     }
                 }
 
-                var cacheEntry = _fileDbManager.GetFileCacheByHash(data.Item1);
+                var cacheEntry = _fileDbManager.GetFileCacheByHash(data.Hash);
                 if (cacheEntry != null)
                 {
-                    Logger.LogDebug("[{hash}] Starting upload for {filePath}", data.Item1, cacheEntry.ResolvedFilepath);
+                    Logger.LogDebug("[{hash}] Starting upload for {filePath}", data.Hash, cacheEntry.ResolvedFilepath);
                 }
 
-                await UploadFile(data.Item2, transfer.Hash, true, token).ConfigureAwait(false);
+                await UploadFile(data, transfer.Hash, true, token).ConfigureAwait(false);
             }
             finally
             {
@@ -707,6 +723,77 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
     }
 
+    private sealed class MungedReadStream : Stream
+    {
+        private readonly Stream _inner;
+
+        public MungedReadStream(Stream inner)
+        {
+            _inner = inner;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = _inner.Read(buffer, offset, count);
+            if (read > 0)
+            {
+                FileDownloadManager.MungeBuffer(buffer.AsSpan(offset, read));
+            }
+
+            return read;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var read = await _inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+            if (read > 0)
+            {
+                FileDownloadManager.MungeBuffer(buffer.AsSpan(offset, read));
+            }
+
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read > 0)
+            {
+                FileDownloadManager.MungeBuffer(buffer.Span[..read]);
+            }
+
+            return read;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
     private sealed class ThrottledReadStream : Stream
     {
         private readonly Stream _inner;
@@ -758,6 +845,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             => _inner.WriteAsync(buffer, cancellationToken);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
 }
