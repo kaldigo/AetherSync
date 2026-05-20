@@ -130,6 +130,7 @@ internal static class PluginHostFactory
         // Core singletons
         services.AddSingleton<LightlessMediator>();
         services.AddSingleton<FileCacheMutationService>();
+        services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
