@@ -668,17 +668,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             var originalSize = new FileInfo(sourcePath).Length;
 
             var raw = await File.ReadAllBytesAsync(sourcePath, token).ConfigureAwait(false);
+            ValidateUploadSourceBytes(hash, entity, sourcePath, raw);
             var compressed = LZ4Wrapper.WrapHC(raw, 0, raw.Length);
-            if (!_hashService.TryValidateWrappedLz4Bytes(hash, compressed, out var computedHash, out var error))
-            {
-                _logger.LogWarning(error,
-                    "Local upload source for {hash} at {path} now hashes to {computedHash}; removing stale file cache entry",
-                    hash,
-                    sourcePath,
-                    string.IsNullOrWhiteSpace(computedHash) ? "(unreadable)" : computedHash);
-                RemoveHashedFile(hash, entity.PrefixedFilePath);
-                throw new InvalidDataException($"Local upload source for {hash} no longer matches its cache hash.");
-            }
 
             var tmpPath = compressedPath + ".tmp";
             try
@@ -1093,20 +1084,28 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var entity = GetFileCacheByHash(fileHash)!;
         var fileCache = entity.ResolvedFilepath;
         var raw = await File.ReadAllBytesAsync(fileCache, uploadToken).ConfigureAwait(false);
+        ValidateUploadSourceBytes(fileHash, entity, fileCache, raw);
         var compressed = LZ4Wrapper.WrapHC(raw, 0, raw.Length);
-        if (!_hashService.TryValidateWrappedLz4Bytes(fileHash, compressed, out var computedHash, out var error))
-        {
-            _logger.LogWarning(error,
-                "Local upload source for {hash} at {path} now hashes to {computedHash}; removing stale file cache entry",
-                fileHash,
-                fileCache,
-                string.IsNullOrWhiteSpace(computedHash) ? "(unreadable)" : computedHash);
-            RemoveHashedFile(fileHash, entity.PrefixedFilePath);
-            throw new InvalidDataException($"Local upload source for {fileHash} no longer matches its cache hash.");
-        }
-
         UpdateSizeInfo(fileHash, original: raw.LongLength, compressed: compressed.LongLength);
         return (fileHash, compressed);
+    }
+
+    private void ValidateUploadSourceBytes(string hash, FileCacheEntity entity, string sourcePath, byte[] raw)
+    {
+        var algo = Crypto.DetectAlgo(hash);
+        var computedHash = FileCacheHashService.ComputeRawBufferHash(raw, algo);
+        if (string.Equals(computedHash, hash, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "Local upload source for {hash} at {path} now hashes to {computedHash}; removing stale file cache entry",
+            hash,
+            sourcePath,
+            computedHash);
+        RemoveHashedFile(hash, entity.PrefixedFilePath);
+        throw new InvalidDataException($"Local upload source for {hash} no longer matches its cache hash.");
     }
 
     public FileCacheEntity? GetFileCacheByHash(string hash)

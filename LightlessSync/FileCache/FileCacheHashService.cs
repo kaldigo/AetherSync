@@ -152,6 +152,10 @@ public sealed class FileCacheHashService
         }
     }
 
+    /// <summary> compute the hash for raw file content bytes </summary>
+    public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
+        => ComputeHashFromBuffer(data, algo);
+
     private static async Task ReadExactlyAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
     {
         var offset = 0;
