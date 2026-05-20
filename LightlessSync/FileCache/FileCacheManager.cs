@@ -1,4 +1,3 @@
-using K4os.Compression.LZ4.Legacy;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
@@ -38,6 +37,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly Lock _mutationSync = new();
     private readonly IpcManager _ipcManager;
     private readonly FileCacheHashService _hashService;
+    private readonly WrappedLz4FileWriter _wrappedLz4FileWriter = new();
     private readonly FileCacheMutationService _mutationPersistenceService;
     private readonly ILogger<FileCacheManager> _logger;
     private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
@@ -743,27 +743,34 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         bool notifyCacheInventory,
         CancellationToken token)
     {
-        var raw = await File.ReadAllBytesAsync(sourcePath, token).ConfigureAwait(false);
-        ValidateUploadSourceBytes(hash, entity, sourcePath, raw);
-        var compressed = LZ4Wrapper.WrapHC(raw, 0, raw.Length);
         var tmpPath = compressedPath + ".tmp";
 
         try
         {
-            await File.WriteAllBytesAsync(tmpPath, compressed, token).ConfigureAwait(false);
+            var result = await _wrappedLz4FileWriter.WriteAsync(hash, sourcePath, tmpPath, token).ConfigureAwait(false);
             File.Move(tmpPath, compressedPath, overwrite: true);
             if (notifyCacheInventory)
             {
                 ReportCachePathRemoved(tmpPath);
                 ReportCachePathAddedOrUpdated(compressedPath);
             }
+
+            return (result.OriginalSize, result.CompressedSize);
+        }
+        catch (WrappedLz4FileWriter.SourceHashMismatchException ex)
+        {
+            _logger.LogWarning(
+                "Local upload source for {hash} at {path} now hashes to {computedHash}; removing stale file cache entry",
+                hash,
+                sourcePath,
+                ex.ComputedHash);
+            RemoveHashedFile(hash, entity.PrefixedFilePath);
+            throw new InvalidDataException($"Local upload source for {hash} no longer matches its cache hash.", ex);
         }
         finally
         {
             TryDeleteUploadTempFile(tmpPath, notifyCacheInventory);
         }
-
-        return (raw.LongLength, compressed.LongLength);
     }
 
     private void TryDeleteCompressedUploadCache(string path)
@@ -1184,24 +1191,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var directory = Path.Combine(Path.GetTempPath(), _temporaryUploadDirectoryName);
         Directory.CreateDirectory(directory);
         return Path.Combine(directory, $"{NormalizeHash(hash)}-{Guid.NewGuid():N}{_compressedCacheExtension}");
-    }
-
-    private void ValidateUploadSourceBytes(string hash, FileCacheEntity entity, string sourcePath, byte[] raw)
-    {
-        var algo = Crypto.DetectAlgo(hash);
-        var computedHash = FileCacheHashService.ComputeRawBufferHash(raw, algo);
-        if (string.Equals(computedHash, hash, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        _logger.LogWarning(
-            "Local upload source for {hash} at {path} now hashes to {computedHash}; removing stale file cache entry",
-            hash,
-            sourcePath,
-            computedHash);
-        RemoveHashedFile(hash, entity.PrefixedFilePath);
-        throw new InvalidDataException($"Local upload source for {hash} no longer matches its cache hash.");
     }
 
     public FileCacheEntity? GetFileCacheByHash(string hash)
