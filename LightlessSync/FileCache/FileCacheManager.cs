@@ -1,4 +1,5 @@
 using LightlessSync.Interop.Ipc;
+using LightlessSync.FileFormats.Lz4;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -126,6 +127,30 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 _owner.TryDeleteTemporaryUploadFile(FilePath);
             }
         }
+    }
+
+    public sealed class PreparedRawUpload
+    {
+        private const int UploadReadBufferSize = 81920;
+
+        internal PreparedRawUpload(string hash, string filePath, long length)
+        {
+            Hash = hash;
+            FilePath = filePath;
+            Length = length;
+        }
+
+        public string Hash { get; }
+        public string FilePath { get; }
+        public long Length { get; }
+
+        public FileStream OpenRead()
+            => new(FilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                UploadReadBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
     }
 
     private readonly record struct ManagedWatcherSuppressionEntry(WatcherChangeTypes ChangeTypes, long ExpiresAtUtcTicks);
@@ -1163,6 +1188,41 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return Path.Combine(_configService.Current.CacheFolder, hash + "." + extension);
     }
 
+    public async Task<PreparedRawUpload> PrepareRawUploadAsync(string fileHash, CancellationToken uploadToken)
+    {
+        fileHash = NormalizeHash(fileHash);
+
+        var entity = GetFileCacheByHash(fileHash);
+        if (entity == null || string.IsNullOrWhiteSpace(entity.ResolvedFilepath))
+        {
+            throw new InvalidOperationException($"No local file cache found for hash {fileHash}.");
+        }
+
+        var sourcePath = entity.ResolvedFilepath;
+        if (!File.Exists(sourcePath))
+        {
+            RemoveHashedFile(fileHash, entity.PrefixedFilePath);
+            throw new FileNotFoundException($"Local upload source for {fileHash} was not found.", sourcePath);
+        }
+
+        var algo = Crypto.DetectAlgo(fileHash);
+        var computedHash = NormalizeHash(await Crypto.ComputeFileHashAsync(sourcePath, algo, uploadToken).ConfigureAwait(false));
+        if (!string.Equals(computedHash, fileHash, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "Local upload source for {hash} at {path} now hashes to {computedHash}, removing stale file cache entry",
+                fileHash,
+                sourcePath,
+                computedHash);
+            RemoveHashedFile(fileHash, entity.PrefixedFilePath);
+            throw new InvalidDataException($"Local upload source for {fileHash} no longer matches its cache hash.");
+        }
+
+        var length = new FileInfo(sourcePath).Length;
+        UpdateSizeInfo(fileHash, original: length);
+        return new PreparedRawUpload(fileHash, sourcePath, length);
+    }
+
     public async Task<PreparedCompressedUpload> PrepareCompressedUploadAsync(string fileHash, CancellationToken uploadToken)
     {
         fileHash = NormalizeHash(fileHash);
@@ -1196,7 +1256,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public FileCacheEntity? GetFileCacheByHash(string hash)
         => GetPreferredFileCacheByHash(hash, cacheOnly: false);
 
-    public bool HasValidCacheEntryByHash(string hash)
+    public bool HasUsableCacheEntryByHash(string hash)
     {
         hash = NormalizeHash(hash);
         if (string.IsNullOrWhiteSpace(hash))
@@ -1412,7 +1472,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     private static bool IsEligiblePreferredEntry(FileCacheEntity entry, bool cacheOnly)
     {
-        if (!cacheOnly && IsCompressedCacheEntry(entry))
+        if (IsCompressedCacheEntry(entry))
         {
             return false;
         }

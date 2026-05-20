@@ -1,9 +1,9 @@
-using K4os.Compression.LZ4;
-using K4os.Compression.LZ4.Legacy;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Files;
 using LightlessSync.API.Routes;
 using LightlessSync.FileCache;
+using LightlessSync.FileFormats.Lls2;
+using LightlessSync.FileFormats.Lz4;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Handlers;
@@ -14,10 +14,7 @@ using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
-using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
-using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Http.Headers;
@@ -1163,99 +1160,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private static async Task CopyExactlyAsync(Stream source, Stream destination, long bytesToCopy, CancellationToken ct)
+    private static Uri WithPreferredDirectDownloadFormat(Uri uri)
+        => LightlessFiles.WithFileFormat(uri, LightlessFiles.FileFormatLls2);
+
+    private async Task<long> DecompressDownloadToFileAsync(string compressedPath, string outputPath, CancellationToken ct)
     {
-        if (bytesToCopy <= 0)
-            return;
-
-        var buffer = ArrayPool<byte>.Shared.Rent(81920);
-        try
+        if (await Lls2FileReader.FileLooksLikeLls2Async(compressedPath, ct).ConfigureAwait(false))
         {
-            long remaining = bytesToCopy;
-            while (remaining > 0)
-            {
-                int read = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), ct).ConfigureAwait(false);
-                if (read == 0) throw new EndOfStreamException();
-                await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                remaining -= read;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    private async Task<long> DecompressWrappedLz4ToFileAsync(string compressedPath, string outputPath, CancellationToken ct)
-    {
-        await using var input = new FileStream(compressedPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-        byte[] header = new byte[8];
-        await ReadExactlyAsync(input, header, ct).ConfigureAwait(false);
-
-        int outputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(0, 4));
-        int inputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
-
-        if (outputLength < 0 || inputLength < 0)
-            throw new InvalidDataException("LZ4 header contained a negative length.");
-
-        long remainingLength = input.Length - 8;
-        if (inputLength > remainingLength)
-            throw new InvalidDataException("LZ4 header length exceeds file size.");
-
-        var dir = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
-
-        if (outputLength == 0)
-        {
-            await using var emptyStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
-            await emptyStream.FlushAsync(ct).ConfigureAwait(false);
-            return 0;
+            return await Lls2FileReader.DecodeFileToFileAsync(compressedPath, outputPath, ct).ConfigureAwait(false);
         }
 
-        if (inputLength >= outputLength)
-        {
-            await using var outputStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-            await CopyExactlyAsync(input, outputStream, inputLength, ct).ConfigureAwait(false);
-            await outputStream.FlushAsync(ct).ConfigureAwait(false);
-            return outputLength;
-        }
-
-        await using var mappedOutputStream = new FileStream(outputPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.SequentialScan);
-        mappedOutputStream.SetLength(outputLength);
-
-        using var inputMap = MemoryMappedFile.CreateFromFile(compressedPath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        using var inputView = inputMap.CreateViewAccessor(8, inputLength, MemoryMappedFileAccess.Read);
-        using var outputMap = MemoryMappedFile.CreateFromFile(mappedOutputStream, null, outputLength, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: true);
-        using var outputView = outputMap.CreateViewAccessor(0, outputLength, MemoryMappedFileAccess.Write);
-
-        unsafe
-        {
-            byte* inputPtr = null;
-            byte* outputPtr = null;
-            try
-            {
-                inputView.SafeMemoryMappedViewHandle.AcquirePointer(ref inputPtr);
-                outputView.SafeMemoryMappedViewHandle.AcquirePointer(ref outputPtr);
-
-                inputPtr += inputView.PointerOffset;
-                outputPtr += outputView.PointerOffset;
-
-                int decoded = LZ4Codec.Decode(inputPtr, inputLength, outputPtr, outputLength);
-                if (decoded != outputLength)
-                    throw new InvalidDataException($"LZ4 decode length mismatch (expected {outputLength}, got {decoded}).");
-            }
-            finally
-            {
-                if (inputPtr != null)
-                    inputView.SafeMemoryMappedViewHandle.ReleasePointer();
-                if (outputPtr != null)
-                    outputView.SafeMemoryMappedViewHandle.ReleasePointer();
-            }
-        }
-
-        outputView.Flush();
-        return outputLength;
+        return await WrappedLz4FileReader.DecodeFileToFileAsync(compressedPath, outputPath, ct).ConfigureAwait(false);
     }
 
     private Dictionary<string, (string Extension, string GamePath)> BuildReplacementLookup(List<FileReplacementData> fileReplacement)
@@ -1673,7 +1588,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             SetStatus(session, statusKey, DownloadStatus.Downloading);
 
-            var requestUrl = LightlessFiles.CacheGetFullPath(transfers[0].DownloadUri, requestId);
+            var requestUrl = LightlessFiles.CacheGetFullPath(transfers[0].DownloadUri, requestId, LightlessFiles.FileFormatLls2);
             await DownloadFileThrottled(requestUrl, tempPath, progress, MungeBuffer, ct, withToken: true, allowResume: false).ConfigureAwait(false);
         }
     }
@@ -1726,7 +1641,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         await ReadExactlyAsync(fileBlockStream, compressed.AsMemory(0, len), ct).ConfigureAwait(false);
 
                         MungeBuffer(compressed);
-                        var decompressed = LZ4Wrapper.Unwrap(compressed);
+                        var decompressed = Lls2FileReader.LooksLikeLls2(compressed)
+                            ? Lls2FileReader.DecodeToArray(compressed)
+                            : WrappedLz4FileReader.DecodeToArray(compressed);
 
                         if (rawSizeLookup.TryGetValue(fileHash, out var expectedRawSize)
                             && expectedRawSize > 0
@@ -1853,7 +1770,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (_fileDbManager.HasValidCacheEntryByHash(hash))
+            if (_fileDbManager.HasUsableCacheEntryByHash(hash))
             {
                 shouldResolvePending = true;
                 continue;
@@ -2474,7 +2391,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     {
                         SetStatus(session, candidate.DirectUrl, DownloadStatus.Downloading);
 
-                        await DownloadFileThrottled(new Uri(candidate.DirectUrl), tempFilename, progress, callback: null, ct, withToken: false, allowResume: true, slowSettings: slowSettings, resumeFromOverride: resumeLength)
+                        await DownloadFileThrottled(WithPreferredDirectDownloadFormat(new Uri(candidate.DirectUrl)), tempFilename, progress, callback: null, ct, withToken: false, allowResume: true, slowSettings: slowSettings, resumeFromOverride: resumeLength)
                             .ConfigureAwait(false);
                     }
 
@@ -2580,7 +2497,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         SetStatus(session, directUrlFallback, DownloadStatus.Downloading);
                         Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, directUrlFallback);
 
-                        await DownloadFileThrottled(new Uri(directUrlFallback), tempFilename, progress, callback: null, ct, withToken: false, allowResume: true, slowSettings: slowSettings, resumeFromOverride: resumeLength)
+                        await DownloadFileThrottled(WithPreferredDirectDownloadFormat(new Uri(directUrlFallback)), tempFilename, progress, callback: null, ct, withToken: false, allowResume: true, slowSettings: slowSettings, resumeFromOverride: resumeLength)
                             .ConfigureAwait(false);
                     }
 
@@ -2676,14 +2593,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     try
                     {
-                        bool persisted;
                         {
                             await using var mutationLease = await _assetReadinessService
                                 .AcquireMutationLeaseAsync(directDownload.Hash, repl.Extension, token)
                                 .ConfigureAwait(false);
 
                             RegisterExpectedManagedCacheCreate(finalFilename);
-                            var decompressedLength = await DecompressWrappedLz4ToFileAsync(tempFilename, finalFilename, token).ConfigureAwait(false);
+                            var decompressedLength = await DecompressDownloadToFileAsync(tempFilename, finalFilename, token).ConfigureAwait(false);
 
                             if (directDownload.TotalRaw > 0 && decompressedLength != directDownload.TotalRaw)
                             {

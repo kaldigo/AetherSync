@@ -1,18 +1,13 @@
-using Blake3;
+using LightlessSync.FileFormats.Lz4;
+using LightlessSync.FileFormats.Shared;
 using LightlessSync.Utils;
 using System.Buffers;
-using System.Buffers.Binary;
-using System.Security.Cryptography;
-using Lz4Codec = K4os.Compression.LZ4.LZ4Codec;
 
 namespace LightlessSync.FileCache;
 
 /// <summary> computes and validates hashes for cached file content </summary>
 public sealed class FileCacheHashService
 {
-    private const int WrappedLz4HeaderSize = 8;
-    private const int ValidationReadBufferSize = 81920;
-
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
 
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>
@@ -64,62 +59,35 @@ public sealed class FileCacheHashService
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            ValidationReadBufferSize,
+            FileFormatStream.DefaultBufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-        var header = new byte[WrappedLz4HeaderSize];
-        await ReadExactlyAsync(stream, header.AsMemory(0, header.Length), token).ConfigureAwait(false);
+        var headerBuffer = new byte[WrappedLz4FileFormat.HeaderSize];
+        await FileFormatStream.ReadExactlyAsync(stream, headerBuffer.AsMemory(0, headerBuffer.Length), token).ConfigureAwait(false);
+        var header = WrappedLz4FileFormat.ReadHeader(stream.Length, headerBuffer);
 
-        var outputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(0, 4));
-        var inputLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
-        if (outputLength < 0 || inputLength < 0)
+        if (header.OutputLength == 0)
         {
-            throw new InvalidDataException("LZ4 header contained a negative length.");
+            return FileContentHash.ComputeBufferHash(ReadOnlySpan<byte>.Empty, algo);
         }
 
-        var remainingLength = stream.Length - WrappedLz4HeaderSize;
-        if (inputLength != remainingLength)
-        {
-            throw new InvalidDataException("LZ4 header length does not match file size.");
-        }
-
-        if (outputLength == 0)
-        {
-            if (inputLength != 0)
-            {
-                throw new InvalidDataException("LZ4 header contained data for an empty output.");
-            }
-
-            return ComputeHashFromBuffer(ReadOnlySpan<byte>.Empty, algo);
-        }
-
-        if (inputLength == 0)
+        if (header.InputLength == 0)
         {
             throw new InvalidDataException("LZ4 header contained a zero compressed length for non-empty data.");
         }
 
-        if (inputLength > outputLength)
+        if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
         {
-            throw new InvalidDataException("LZ4 header raw length exceeds output length.");
+            return await ComputeHashFromStreamAsync(stream, header.OutputLength, algo, token).ConfigureAwait(false);
         }
 
-        if (inputLength == outputLength)
-        {
-            return await ComputeHashFromStreamAsync(stream, outputLength, algo, token).ConfigureAwait(false);
-        }
-
-        var compressedBuffer = ArrayPool<byte>.Shared.Rent(inputLength);
-        var decodedBuffer = ArrayPool<byte>.Shared.Rent(outputLength);
+        var compressedBuffer = ArrayPool<byte>.Shared.Rent(header.InputLength);
+        var decodedBuffer = ArrayPool<byte>.Shared.Rent(header.OutputLength);
         try
         {
-            await ReadExactlyAsync(stream, compressedBuffer.AsMemory(0, inputLength), token).ConfigureAwait(false);
-            var decodedLength = DecodeLz4Block(compressedBuffer, inputLength, decodedBuffer, outputLength);
-            if (decodedLength != outputLength)
-            {
-                throw new InvalidDataException($"LZ4 decode length mismatch (expected {outputLength}, got {decodedLength}).");
-            }
-
-            return ComputeHashFromBuffer(decodedBuffer.AsSpan(0, outputLength), algo);
+            await FileFormatStream.ReadExactlyAsync(stream, compressedBuffer.AsMemory(0, header.InputLength), token).ConfigureAwait(false);
+            Lz4BlockCodec.Decode(compressedBuffer.AsSpan(0, header.InputLength), decodedBuffer.AsSpan(0, header.OutputLength), header.OutputLength);
+            return FileContentHash.ComputeBufferHash(decodedBuffer.AsSpan(0, header.OutputLength), algo);
         }
         finally
         {
@@ -131,44 +99,26 @@ public sealed class FileCacheHashService
     /// <summary> compute the raw content hash from wrapped lz4 bytes </summary>
     public static string ComputeWrappedLz4BufferHash(ReadOnlySpan<byte> compressed, Crypto.HashAlgo algo)
     {
-        if (compressed.Length < WrappedLz4HeaderSize)
-            throw new InvalidDataException("LZ4 data is shorter than the wrapped header.");
+        var header = WrappedLz4FileFormat.ReadHeader(compressed.Length, compressed);
 
-        var outputLength = BinaryPrimitives.ReadInt32LittleEndian(compressed[..4]);
-        var inputLength = BinaryPrimitives.ReadInt32LittleEndian(compressed.Slice(4, 4));
-        if (outputLength < 0 || inputLength < 0)
-            throw new InvalidDataException("LZ4 header contained a negative length.");
-
-        var remainingLength = compressed.Length - WrappedLz4HeaderSize;
-        if (inputLength != remainingLength)
-            throw new InvalidDataException("LZ4 header length does not match file size.");
-
-        if (outputLength == 0)
+        if (header.OutputLength == 0)
         {
-            if (inputLength != 0)
-                throw new InvalidDataException("LZ4 header contained data for an empty output.");
-
-            return ComputeHashFromBuffer(ReadOnlySpan<byte>.Empty, algo);
+            return FileContentHash.ComputeBufferHash(ReadOnlySpan<byte>.Empty, algo);
         }
 
-        if (inputLength == 0)
+        if (header.InputLength == 0)
             throw new InvalidDataException("LZ4 header contained a zero compressed length for non-empty data.");
 
-        var input = compressed.Slice(WrappedLz4HeaderSize, inputLength);
-        if (inputLength > outputLength)
-            throw new InvalidDataException("LZ4 header raw length exceeds output length.");
+        var input = compressed.Slice(WrappedLz4FileFormat.HeaderSize, header.InputLength);
 
-        if (inputLength == outputLength)
-            return ComputeHashFromBuffer(input[..outputLength], algo);
+        if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
+            return FileContentHash.ComputeBufferHash(input[..header.OutputLength], algo);
 
-        var decodedBuffer = ArrayPool<byte>.Shared.Rent(outputLength);
+        var decodedBuffer = ArrayPool<byte>.Shared.Rent(header.OutputLength);
         try
         {
-            var decodedLength = DecodeLz4Block(input, decodedBuffer.AsSpan(0, outputLength));
-            if (decodedLength != outputLength)
-                throw new InvalidDataException($"LZ4 decode length mismatch (expected {outputLength}, got {decodedLength}).");
-
-            return ComputeHashFromBuffer(decodedBuffer.AsSpan(0, outputLength), algo);
+            Lz4BlockCodec.Decode(input, decodedBuffer.AsSpan(0, header.OutputLength), header.OutputLength);
+            return FileContentHash.ComputeBufferHash(decodedBuffer.AsSpan(0, header.OutputLength), algo);
         }
         finally
         {
@@ -178,118 +128,24 @@ public sealed class FileCacheHashService
 
     /// <summary> compute the hash for raw file content bytes </summary>
     public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
-        => ComputeHashFromBuffer(data, algo);
-
-    private static async Task ReadExactlyAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
-    {
-        var offset = 0;
-        while (offset < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer.Slice(offset), token).ConfigureAwait(false);
-            if (read == 0)
-            {
-                throw new EndOfStreamException();
-            }
-
-            offset += read;
-        }
-    }
+        => FileContentHash.ComputeBufferHash(data, algo);
 
     private static async Task<string> ComputeHashFromStreamAsync(Stream stream, long bytesToRead, Crypto.HashAlgo algo, CancellationToken token)
     {
         if (bytesToRead <= 0)
         {
-            return ComputeHashFromBuffer(ReadOnlySpan<byte>.Empty, algo);
+            return FileContentHash.ComputeBufferHash(ReadOnlySpan<byte>.Empty, algo);
         }
 
-        var buffer = ArrayPool<byte>.Shared.Rent(ValidationReadBufferSize);
+        var buffer = ArrayPool<byte>.Shared.Rent(FileFormatStream.DefaultBufferSize);
         try
         {
             var remaining = bytesToRead;
-            return algo switch
-            {
-                Crypto.HashAlgo.Blake3 => await ComputeBlake3FromStreamAsync(stream, buffer, remaining, token).ConfigureAwait(false),
-                Crypto.HashAlgo.Sha1 => await ComputeSha1FromStreamAsync(stream, buffer, remaining, token).ConfigureAwait(false),
-                _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
-            };
+            return await FileContentHash.ComputeStreamHashAsync(stream, buffer, remaining, algo, token).ConfigureAwait(false);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    private static async Task<string> ComputeBlake3FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)
-    {
-        using var hasher = Hasher.New();
-        while (remaining > 0)
-        {
-            var toRead = (int)Math.Min(buffer.Length, remaining);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
-            if (read == 0)
-            {
-                throw new EndOfStreamException();
-            }
-
-            hasher.Update(buffer.AsSpan(0, read));
-            remaining -= read;
-        }
-
-        return hasher.Finalize().ToString();
-    }
-
-    private static async Task<string> ComputeSha1FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)
-    {
-        using var sha1 = SHA1.Create();
-        while (remaining > 0)
-        {
-            var toRead = (int)Math.Min(buffer.Length, remaining);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
-            if (read == 0)
-            {
-                throw new EndOfStreamException();
-            }
-
-            sha1.TransformBlock(buffer, 0, read, outputBuffer: null, 0);
-            remaining -= read;
-        }
-
-        sha1.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-        return Convert.ToHexString(sha1.Hash!);
-    }
-
-    private static string ComputeHashFromBuffer(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
-    {
-        switch (algo)
-        {
-            case Crypto.HashAlgo.Blake3:
-                using (var hasher = Hasher.New())
-                {
-                    hasher.Update(data);
-                    return hasher.Finalize().ToString();
-                }
-            case Crypto.HashAlgo.Sha1:
-                return Convert.ToHexString(SHA1.HashData(data));
-            default:
-                throw new ArgumentOutOfRangeException(nameof(algo), algo, null);
-        }
-    }
-
-    private static unsafe int DecodeLz4Block(byte[] compressedBuffer, int compressedLength, byte[] decodedBuffer, int decodedLength)
-    {
-        fixed (byte* inputPtr = compressedBuffer)
-        fixed (byte* outputPtr = decodedBuffer)
-        {
-            return Lz4Codec.Decode(inputPtr, compressedLength, outputPtr, decodedLength);
-        }
-    }
-
-    private static unsafe int DecodeLz4Block(ReadOnlySpan<byte> compressedBuffer, Span<byte> decodedBuffer)
-    {
-        fixed (byte* inputPtr = compressedBuffer)
-        fixed (byte* outputPtr = decodedBuffer)
-        {
-            return Lz4Codec.Decode(inputPtr, compressedBuffer.Length, outputPtr, decodedBuffer.Length);
         }
     }
 }

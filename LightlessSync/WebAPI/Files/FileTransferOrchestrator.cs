@@ -242,7 +242,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public async Task<HttpResponseMessage> SendRequestStreamAsync(
         HttpMethod method,
         Uri uri,
-        ProgressableStreamContent content,
+        HttpContent content,
         CancellationToken ct,
         bool withToken = true)
     {
