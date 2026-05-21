@@ -27,6 +27,6 @@ public partial class ApiController
     public async Task CommunityBoardDeletePosting(Guid postingGuid)
     {
         CheckConnection();
-        await _lightlessHub!.SendAsync(nameof(CommunityBoardDeletePosting), postingGuid).ConfigureAwait(false);
+        await _lightlessHub!.InvokeAsync(nameof(CommunityBoardDeletePosting), postingGuid).ConfigureAwait(false);
     }
 }

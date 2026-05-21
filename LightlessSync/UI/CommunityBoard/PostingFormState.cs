@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.Services.Profiles;
 
@@ -24,6 +25,7 @@ internal sealed class PostingFormState
     public DateTime StartLocal = DateTime.Now.AddHours(1);
     public DateTime EndLocal = DateTime.Now.AddHours(5);
     public HashSet<int> SelectedTagIds = new();
+    public World SelectedWorld;
     public bool IsNSFW;
     public bool Open = true;
 
@@ -64,6 +66,7 @@ internal sealed class PostingFormState
             Description = posting.Description,
             StartLocal = posting.StartTime.LocalDateTime,
             EndLocal = posting.EndTime.LocalDateTime,
+            SelectedWorld = posting.ServerId,
             IsNSFW = posting.IsNSFW,
             Open = posting.Open,
             AttachGroup = posting.HasTempGroup || !string.IsNullOrEmpty(posting.GroupGID),
@@ -79,11 +82,30 @@ internal sealed class PostingFormState
             foreach (var id in posting.Tags) state.SelectedTagIds.Add(id);
         }
 
-        HydrateLocation(state, posting.Location);
+        ApplyLocation(state, posting.Location);
         return state;
     }
 
-    private static void HydrateLocation(PostingFormState state, PostingLocationDto? loc)
+    public void ApplyFromTemplate(PostingTemplate template)
+    {
+        if (template is null) return;
+        Title = template.Title ?? string.Empty;
+        Description = template.Description ?? string.Empty;
+        IsNSFW = template.IsNSFW;
+
+        SelectedTagIds.Clear();
+        if (template.Tags is { Length: > 0 })
+        {
+            foreach (var id in template.Tags) SelectedTagIds.Add(id);
+        }
+
+        if (template.World.HasValue)
+            SelectedWorld = template.World.Value;
+
+        ApplyLocation(this, template.Location);
+    }
+
+    private static void ApplyLocation(PostingFormState state, PostingLocationDto? loc)
     {
         if (loc is null)
         {
