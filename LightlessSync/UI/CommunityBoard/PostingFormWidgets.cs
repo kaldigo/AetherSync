@@ -2,6 +2,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using Lifestream.Enums;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
@@ -370,6 +372,50 @@ internal static class PostingFormWidgets
         }
 
         ImGui.Checkbox("Locked##posting_house_locked", ref state.HouseLocked);
+
+        if (state.HouseKind == PostingHouseKind.Plot)
+        {
+            if (ImGui.Button("Load Personal Estate"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.PersonalEstate);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.HouseKind = PostingHouseKind.Plot;
+                }
+            }
+            
+            ImGui.SameLine();
+
+            if (ImGui.Button("Load Freecompany Estate"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.FreeCompanyEstate);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.HouseKind = PostingHouseKind.Plot;
+                }
+            }
+        }
+        else if (state.HouseKind == PostingHouseKind.Apartment)
+        {
+            if (ImGui.Button("Load Apartment"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.ApartmentRoom);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.ApartmentSubdivision = houseId.ApartmentDivision != 0;
+                    state.HouseKind = PostingHouseKind.Apartment;
+                }
+            }
+        }
     }
 
     private static void DrawAetheryteLocation(PostingFormState state, float scale)

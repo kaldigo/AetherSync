@@ -170,7 +170,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 DrawDetails();
                 ImGuiHelpers.ScaledDummy(20f);
 
-                DrawDescriptionBlock();
+                //DrawDescriptionBlock();
             }
         }
 
@@ -310,6 +310,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             if (!col) return;
 
+            DrawSectionLabel("DESCRIPTION");
             var hasDescription = !string.IsNullOrEmpty(_posting.Description);
             var summary = hasDescription
                 ? TrimForPreview(_posting.Description, 240)
