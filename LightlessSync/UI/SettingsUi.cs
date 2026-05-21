@@ -308,6 +308,13 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
                 _ => null,
             };
         });
+        Mediator.Subscribe<OpenDiagnosticSettingsMessage>(this, msg =>
+        {
+            IsOpen = true;
+            _selectGeneralTabOnNextDraw = false;
+            _selectedMainTab = MainSettingsTab.Diagnostics;
+            _selectedNavigationSection = "Diagnostics Tools";
+        });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
         Mediator.Subscribe<CutsceneEndMessage>(this, (_) => UiSharedService_GposeEnd());

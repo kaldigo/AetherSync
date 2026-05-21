@@ -50,7 +50,8 @@ public sealed class CommandManagerService : IDisposable
                 "\t /light analyze - Opens the Lightless Character Data Analysis window" + Environment.NewLine +
                 "\t /light settings - Opens the Lightless Settings window" + Environment.NewLine +
                 "\t /light finder - Opens the Lightfinder window" + Environment.NewLine +
-                "\t /light chat - Opens the Lightless Chat window"
+                "\t /light chat - Opens the Lightless Chat window" + Environment.NewLine +
+                "\t /light diag - Opens the Lightless Diagnostics settings window"
         });
     }
 
@@ -139,6 +140,10 @@ public sealed class CommandManagerService : IDisposable
         else if (string.Equals(splitArgs[0], "settings", StringComparison.OrdinalIgnoreCase))
         {
             _mediator.Publish(new UiToggleMessage(typeof(SettingsUi)));
+        }
+        else if (string.Equals(splitArgs[0], "diag", StringComparison.OrdinalIgnoreCase))
+        {
+            _mediator.Publish(new OpenDiagnosticSettingsMessage());
         }
         else if (string.Equals(splitArgs[0], "finder", StringComparison.OrdinalIgnoreCase))
         {
