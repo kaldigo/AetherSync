@@ -2607,9 +2607,22 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                                     $"{directDownload.Hash}: Decompressed size mismatch (expected {directDownload.TotalRaw}, got {decompressedLength})");
                             }
 
-                            _fileCompactor.NotifyFileWritten(finalFilename);
-                            await PersistFileToStorageAsync(session, directDownload.Hash, finalFilename, repl.GamePath, skipDownscale, skipDecimation, null, token).ConfigureAwait(false);
+                            var persisted = await PersistFileToStorageAsync(
+                                session,
+                                directDownload.Hash,
+                                finalFilename,
+                                repl.GamePath,
+                                skipDownscale,
+                                skipDecimation,
+                                null,
+                                token,
+                                completeOwnedDownload: false).ConfigureAwait(false);
 
+                            if (!persisted)
+                                throw new InvalidDataException($"{directDownload.Hash}: Direct download failed persistence validation.");
+
+                            CompleteOwnedDownload(session, directDownload.Hash, true);
+                            _fileCompactor.NotifyFileWritten(finalFilename);
                             MarkTransferredFiles(session, directDownload.DirectDownloadUrl!, 1);
                             SetStatus(session, directDownload.DirectDownloadUrl!, DownloadStatus.Completed);
                             Logger.LogDebug("Finished direct download of {hash}.", directDownload.Hash);
@@ -2877,7 +2890,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         bool skipDownscale,
         bool skipDecimation,
         byte[]? decompressedData,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool completeOwnedDownload = true)
     {
         var fi = new FileInfo(filePath);
         var persisted = false;
@@ -2955,7 +2969,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
         finally
         {
-            CompleteOwnedDownload(session, fileHash, persisted);
+            if (completeOwnedDownload)
+                CompleteOwnedDownload(session, fileHash, persisted);
         }
 
         return persisted;
