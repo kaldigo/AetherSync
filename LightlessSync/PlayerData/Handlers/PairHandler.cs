@@ -151,7 +151,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairApplyChangeSetResolver       _applyChangeSetResolver;
     private readonly PairPlayerDispatchProjection     _playerDispatchProjection;
     private readonly PairRedrawManager                _pairRedrawManager;
-    private readonly DrawObjectTrackingService        _drawObjectTracking;
     private readonly PairApplyMetricsTracker          _applyMetricsTracker;
     private readonly PairVisibleReplayCoordinator     _visibleReplayCoordinator;
     private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
@@ -349,8 +348,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         PapAnimationService papAnimationService,
         LightlessConfigService configService,
         BlacklistService blacklist,
-        SoundActivityMonitor soundActivityMonitor,
-        DrawObjectTrackingService drawObjectTracking) : base(logger, mediator)
+        SoundActivityMonitor soundActivityMonitor) : base(logger, mediator)
     {
         // core services
         _pair                             = pair;
@@ -376,7 +374,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _papAnimationService              = papAnimationService;
         _blacklist                        = blacklist;
         _soundActivityMonitor             = soundActivityMonitor;
-        _drawObjectTracking               = drawObjectTracking;
 
         // pair runtime
         _playerDesiredState       = new PairPlayerDesiredState();
@@ -396,8 +393,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _pairRedrawManager = new PairRedrawManager(
             Logger,
             _ipcManager,
-            _dalamudUtil,
-            _drawObjectTracking);
+            _dalamudUtil);
 
         // apply pipeline
         _applyGuards            = CreateApplyGuards();
@@ -3647,12 +3643,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 _applyMetricsTracker.RecordDrop(lane, "penumbra stage stopped apply", applicationBase);
                 return;
             }
-
-            // Capture the baseline link generation before customization. If Glamourer (or
-            // anything else for that matter) issues a redraw during the customization stage,
-            // the link generation will increment, and the PairRedrawManager will skip issuing
-            // *another* (redundant) hard redraw later.
-            _pairRedrawManager.SetHardRedrawBaseline(handlerForApply.Address);
 
             if (changeSet.HasCustomizationChanges)
             {

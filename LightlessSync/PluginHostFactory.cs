@@ -344,8 +344,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PapAnimationService>(),
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<BlacklistService>(),
-            sp.GetRequiredService<SoundActivityMonitor>(),
-            sp.GetRequiredService<DrawObjectTrackingService>()));
+            sp.GetRequiredService<SoundActivityMonitor>()));
 
         services.AddSingleton(sp => new DtrEntry(
             sp.GetRequiredService<ILogger<DtrEntry>>(),
