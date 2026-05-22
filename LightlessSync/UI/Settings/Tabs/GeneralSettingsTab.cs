@@ -129,7 +129,6 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Behavior", "Show Lightless windows in group pose", "gpose group pose window visibility"),
                 SettingsSearchTarget.ForSection("Behavior", "Enable Particle Effects", "particles effects ui visuals"),
                 SettingsSearchTarget.ForSection("Behavior", "Enable Game Right Click Menu Entries", "context menu right click game ui entries"),
-                SettingsSearchTarget.Create("Display status and visible pair count in Server Info Bar", "dtr connection status visible pair count tooltip uid notes"),
             ],
             "Lightfinder" =>
             [
@@ -181,6 +180,7 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Server Info Bar", "Default status color", "dtr connected color"),
                 SettingsSearchTarget.ForSection("Server Info Bar", "Not Connected status color", "dtr disconnected color"),
                 SettingsSearchTarget.ForSection("Server Info Bar", "Pairs in Range status color", "dtr visible pairs range color"),
+                SettingsSearchTarget.Create("Display status and visible pair count in Server Info Bar", "dtr connection status visible pair count tooltip uid notes"),
             ],
             "Nameplate" =>
             [
@@ -298,9 +298,9 @@ public sealed class GeneralSettingsTab
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Export all your user notes to clipboard"))
             {
                 var snapshot = _ctx.PairUiService.GetSnapshot();
-                ImGui.SetClipboardText(UiSharedService.GetNotes(snapshot.DirectPairs
+                ImGui.SetClipboardText(UiSharedService.GetNotes([.. snapshot.DirectPairs
                     .UnionBy(snapshot.GroupPairs.SelectMany(p => p.Value), p => p.UserData,
-                        LightlessSync.API.Data.Comparer.UserDataComparer.Instance).ToList()));
+                        API.Data.Comparer.UserDataComparer.Instance)]));
             }
 
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileImport, "Import notes from clipboard"))
@@ -365,9 +365,6 @@ public sealed class GeneralSettingsTab
         var showUiInGpose = _ctx.ConfigService.Current.ShowUiInGpose;
         var enableParticleEffects = _ctx.ConfigService.Current.EnableParticleEffects;
         var enableRightClickMenu = _ctx.ConfigService.Current.EnableRightClickMenus;
-        var enableDtrEntry = _ctx.ConfigService.Current.EnableDtrEntry;
-        var showUidInDtrTooltip = _ctx.ConfigService.Current.ShowUidInDtrTooltip;
-        var preferNoteInDtrTooltip = _ctx.ConfigService.Current.PreferNoteInDtrTooltip;
 
         using var behaviorSection = BeginGeneralSection("Behavior", unifiedSection);
         if (behaviorSection.Visible)
@@ -403,8 +400,6 @@ public sealed class GeneralSettingsTab
             }
 
             _ctx.UiShared.DrawHelpText("This will add all Lightless related right click menu entries in the game UI.");
-
-            DrawServerInfoBarBehaviorCard(ref enableDtrEntry, ref showUidInDtrTooltip, ref preferNoteInDtrTooltip);
 
             behaviorSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }
@@ -2080,11 +2075,14 @@ public sealed class GeneralSettingsTab
         var dtrColorsDefault = _ctx.ConfigService.Current.DtrColorsDefault;
         var dtrColorsNotConnected = _ctx.ConfigService.Current.DtrColorsNotConnected;
         var dtrColorsPairsInRange = _ctx.ConfigService.Current.DtrColorsPairsInRange;
+        var enableDtrEntry = _ctx.ConfigService.Current.EnableDtrEntry;
+        var showUidInDtrTooltip = _ctx.ConfigService.Current.ShowUidInDtrTooltip;
+        var preferNoteInDtrTooltip = _ctx.ConfigService.Current.PreferNoteInDtrTooltip;
 
         using var serverInfoSection = BeginGeneralSection("Server Info Bar", unifiedSection);
         if (serverInfoSection.Visible)
         {
-            SubcategoryChip.Draw("Server Info Bar Colors", UIColors.Get("LightlessPurple"));
+            DrawServerInfoBarBehaviorCard(ref enableDtrEntry, ref showUidInDtrTooltip, ref preferNoteInDtrTooltip);
 
             if (UiSharedService.ToggleSwitch("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
             {
