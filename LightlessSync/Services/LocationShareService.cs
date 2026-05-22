@@ -17,7 +17,8 @@ namespace LightlessSync.Services
         private IMemoryCache _locations = new MemoryCache(new MemoryCacheOptions());
         private IMemoryCache _sharingStatus = new MemoryCache(new MemoryCacheOptions());
         private CancellationTokenSource _resetToken = new CancellationTokenSource();
-        
+        private uint? _lastSentInstanceId;
+
         public LocationShareService(ILogger<LocationShareService> logger, LightlessMediator mediator, DalamudUtilService dalamudUtilService, ApiController apiController) : base(logger, mediator)
         {
             _dalamudUtilService = dalamudUtilService;
@@ -26,18 +27,36 @@ namespace LightlessSync.Services
 
             Mediator.Subscribe<DisconnectedMessage>(this, (msg) =>
             {
+                _lastSentInstanceId = null;
                 _resetToken.Cancel();
                 _resetToken.Dispose();
                 _resetToken = new CancellationTokenSource();
             });
             Mediator.Subscribe<ConnectedMessage>(this, (msg) =>
             {
-                _ = _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, apiController.DisplayName), _dalamudUtilService.GetMapData()));
+                PushLocation();
                 _ = RequestAllLocation();
             } );
             Mediator.Subscribe<LocationSharingMessage>(this, UpdateLocationList);
-            Mediator.Subscribe<ZoneSwitchEndMessage>(this,
-                msg => _ = _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), _dalamudUtilService.GetMapData())));
+            Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => PushLocation());
+            Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => CheckInstanceChange());
+        }
+
+        private void PushLocation()
+        {
+            var mapData = _dalamudUtilService.GetMapData();
+            _lastSentInstanceId = mapData.InstanceId;
+            _ = _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), mapData));
+        }
+
+        private void CheckInstanceChange()
+        {
+            if (_lastSentInstanceId is not { } lastInstance) return;
+            if (_dalamudUtilService.IsZoning || !_dalamudUtilService.IsLoggedIn) return;
+
+            if (_dalamudUtilService.GetCurrentInstanceId() == lastInstance) return;
+
+            PushLocation();
         }
 
         private void UpdateLocationList(LocationSharingMessage msg)

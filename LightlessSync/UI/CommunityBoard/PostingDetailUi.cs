@@ -4,11 +4,13 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Utility;
+using Lifestream.Enums;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
@@ -33,6 +35,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly CommunityBoardManager _manager;
     private readonly PairUiService _pairUiService;
+    private readonly IpcCallerLifestream _lifestreamIpc;
     private readonly AnimatedHeader _animatedHeader = new();
 
     private PostingDto _posting;
@@ -57,6 +60,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private bool _saveTemplateConfirmOpen;
     private bool _shouldOpenSaveTemplateConfirm;
 
+    private bool _teleportWarnOpen;
+    private bool _shouldOpenTeleportWarn;
+
     private static readonly Regex UrlRegex = new(@"https?://[^\s<>""]+",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly char[] LinkTrailingTrim = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>'];
@@ -69,6 +75,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         ApiController apiController,
         CommunityBoardManager manager,
         PairUiService pairUiService,
+        IpcCallerLifestream lifestreamIpc,
         PostingDto posting,
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator,
@@ -80,6 +87,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         _configService = configService;
         _manager = manager;
         _pairUiService = pairUiService;
+        _lifestreamIpc = lifestreamIpc;
         _posting = posting;
 
         _animatedHeader.Height = 90f;
@@ -201,10 +209,18 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             ImGui.OpenPopup("##posting_detail_save_template_confirm");
         }
 
+        if (_shouldOpenTeleportWarn)
+        {
+            _shouldOpenTeleportWarn = false;
+            _teleportWarnOpen = true;
+            ImGui.OpenPopup("##posting_teleport_warn");
+        }
+
         DrawDeleteConfirmPopup();
         DrawPasswordPrompt();
         DrawLinkConfirmPopup();
         DrawSaveTemplateConfirmPopup();
+        DrawTeleportWarnPopup();
     }
 
     private void DrawSectionLabel(string label)
@@ -294,6 +310,10 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     {
         var primary = $"{_posting.ServerId}   •   {PostingCard.FormatTimeRange(_posting)}";
 
+        var locMin = Vector2.Zero;
+        var locMax = Vector2.Zero;
+        PostingLocationDto? teleportTarget = null;
+
         using (_uiSharedService.MediumFont.Push())
         {
             DrawCenteredLine(primary, new Vector4(0.84f, 0.84f, 0.90f, 0.96f));
@@ -307,9 +327,19 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                         locText = locText[..80].TrimEnd() + "…";
                     ImGuiHelpers.ScaledDummy(3f);
                     DrawCenteredLine(locText, UIColors.Get("LightlessPurpleActive") with { W = 0.95f });
+
+                    if (CanTeleport(loc))
+                    {
+                        locMin = ImGui.GetItemRectMin();
+                        locMax = ImGui.GetItemRectMax();
+                        teleportTarget = loc;
+                    }
                 }
             }
         }
+
+        if (teleportTarget is { } target)
+            HandleLocationTeleport(target, locMin, locMax);
 
         ImGuiHelpers.ScaledDummy(ImGuiHelpers.GlobalScale);
     }
@@ -321,6 +351,23 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPosX(x);
         using (ImRaii.PushColor(ImGuiCol.Text, color))
             ImGui.TextUnformatted(text);
+    }
+
+    private void HandleLocationTeleport(PostingLocationDto loc, Vector2 min, Vector2 max)
+    {
+        if (!ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByPopup))
+            return;
+        if (!ImGui.IsMouseHoveringRect(min, max))
+            return;
+
+        ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+        var underline = UIColors.Get("LightlessPurpleActive") with { W = 0.95f };
+        ImGui.GetWindowDrawList().AddLine(new Vector2(min.X, max.Y - 1f), new Vector2(max.X, max.Y - 1f),
+            ImGui.GetColorU32(underline), 1f);
+        ImGui.SetTooltip("Click to teleport here");
+
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            OnLocationClicked(loc);
     }
 
     private void DrawHeroRow()
@@ -496,7 +543,11 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                     return $"{districtName} Ward {ward} plot {loc.PlotId}{sub}{locked}";
                 }
             case 1:
-                return loc.AetheryteId == 0 ? string.Empty : $"Aetheryte #{loc.AetheryteId}";
+                {
+                    if (loc.AetheryteId == 0) return string.Empty;
+                    var display = PostingAetheryteCatalog.DisplayFor(loc.AetheryteId) ?? $"Aetheryte #{loc.AetheryteId}";
+                    return loc.InstanceId > 1 ? $"{display} (Instance {loc.InstanceId})" : display;
+                }
             case 2:
                 return loc.CustomString ?? string.Empty;
             default:
@@ -511,6 +562,150 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(2f);
         using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.92f, 0.92f, 0.95f, 1f)))
             ImGui.TextUnformatted(value);
+    }
+
+    private bool CanTeleport(PostingLocationDto loc)
+    {
+        if (!_lifestreamIpc.APIAvailable) return false;
+        return loc.Type switch
+        {
+            0 => BuildHousingAddress(loc) != null,
+            1 => loc.AetheryteId != 0,
+            2 => !string.IsNullOrWhiteSpace(loc.CustomString),
+            _ => false,
+        };
+    }
+
+    private void OnLocationClicked(PostingLocationDto loc)
+    {
+        if (loc.Type == 2)
+        {
+            _shouldOpenTeleportWarn = true;
+            return;
+        }
+        ExecuteTeleport(loc);
+    }
+
+    private void ExecuteTeleport(PostingLocationDto loc)
+    {
+        try
+        {
+            switch (loc.Type)
+            {
+                case 0:
+                    var address = BuildHousingAddress(loc);
+                    if (address != null)
+                        _lifestreamIpc.GoToHousingAddress(address.Value);
+                    break;
+                case 1:
+                    if (loc.AetheryteId != 0)
+                        _lifestreamIpc.AetheryteTeleportById(loc.AetheryteId);
+                    break;
+                case 2:
+                    if (!string.IsNullOrWhiteSpace(loc.CustomString))
+                        _lifestreamIpc.ExecuteLifestreamCommand(loc.CustomString!.Trim());
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Posting teleport failed for {guid}", _posting.Guid);
+        }
+    }
+
+    private AddressBookEntryTuple? BuildHousingAddress(PostingLocationDto loc)
+    {
+        var city = ResidentialKindForTerritory(loc.TerritoryId);
+        if (city == ResidentialAetheryteKind.None) return null;
+
+        var world = (int)_posting.ServerId;
+        if (world == 0) return null;
+
+        var ward = (int)(loc.WardId == 0 ? 1u : loc.WardId);
+        var subdivision = loc.IsSubDivision || loc.Division == 2;
+
+        if (loc.HouseId == 100)
+        {
+            return (
+                Name: string.Empty,
+                World: world,
+                City: (int)city,
+                Ward: ward,
+                PropertyType: 1,
+                Plot: 0,
+                Apartment: (int)loc.RoomId,
+                ApartmentSubdivision: subdivision,
+                AliasEnabled: false,
+                Alias: string.Empty);
+        }
+
+        if (loc.PlotId == 0) return null;
+
+        return (
+            Name: string.Empty,
+            World: world,
+            City: (int)city,
+            Ward: ward,
+            PropertyType: 0,
+            Plot: (int)loc.PlotId,
+            Apartment: 0,
+            ApartmentSubdivision: subdivision,
+            AliasEnabled: false,
+            Alias: string.Empty);
+    }
+
+    private static ResidentialAetheryteKind ResidentialKindForTerritory(uint territoryId) => territoryId switch
+    {
+        339 => ResidentialAetheryteKind.Limsa,
+        340 => ResidentialAetheryteKind.Gridania,
+        341 => ResidentialAetheryteKind.Uldah,
+        641 => ResidentialAetheryteKind.Kugane,
+        979 => ResidentialAetheryteKind.Foundation,
+        _ => ResidentialAetheryteKind.None,
+    };
+
+    private void DrawTeleportWarnPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_teleport_warn", ref _teleportWarnOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Teleport to a custom location?");
+        ImGuiHelpers.ScaledDummy(4f);
+
+        var wrapAt = ImGui.GetCursorPosX() + (420f * ImGuiHelpers.GlobalScale);
+        ImGui.PushTextWrapPos(wrapAt);
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            ImGui.TextUnformatted("This is a custom destination written by the poster. It may not be a valid Lifestream command and whether it works is up to them.");
+        ImGui.PopTextWrapPos();
+
+        var custom = _posting.Location?.CustomString;
+        if (!string.IsNullOrWhiteSpace(custom))
+        {
+            ImGuiHelpers.ScaledDummy(6f);
+            ImGui.PushTextWrapPos(wrapAt);
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue")))
+                ImGui.TextUnformatted(custom);
+            ImGui.PopTextWrapPos();
+        }
+
+        ImGuiHelpers.ScaledDummy(8f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.LocationArrow, "Teleport"))
+        {
+            ImGui.CloseCurrentPopup();
+            _teleportWarnOpen = false;
+            if (_posting.Location is { } loc)
+                ExecuteTeleport(loc);
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _teleportWarnOpen = false;
+        }
     }
 
     private void DrawSyncshellValue()

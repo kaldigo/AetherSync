@@ -53,6 +53,7 @@ internal sealed class PostingFormState
     public bool HouseLocked;
 
     public uint AetheryteId;
+    public uint LocationInstanceId = 1;
     public string LocationCustomString = string.Empty;
 
     public string SubmitError = string.Empty;
@@ -135,6 +136,7 @@ internal sealed class PostingFormState
             case 1:
                 state.LocationKind = PostingLocationKind.Aetheryte;
                 state.AetheryteId = loc.AetheryteId;
+                state.LocationInstanceId = loc.InstanceId == 0 ? 1u : loc.InstanceId;
                 break;
             case 2:
                 state.LocationKind = PostingLocationKind.Custom;
@@ -160,6 +162,7 @@ internal sealed class PostingFormState
                 {
                     Type = 1,
                     AetheryteId = AetheryteId,
+                    InstanceId = LocationInstanceId,
                 };
             case PostingLocationKind.Custom:
                 if (string.IsNullOrWhiteSpace(LocationCustomString)) return null;

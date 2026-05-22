@@ -394,9 +394,6 @@ internal static class PostingFormWidgets
             ImGui.SetNextItemWidth(120f * scale);
             if (ImGui.InputInt("Plot##posting_house_plot", ref plot, 1, 1))
                 state.HousePlot = Math.Clamp(plot, 1, 60);
-
-            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.6f))
-                ImGui.TextUnformatted(plot > 30 ? "Subdivision plot (31–60)." : "Main neighborhood plot (1–30).");
         }
         else
         {
@@ -414,13 +411,41 @@ internal static class PostingFormWidgets
     private static void DrawAetheryteLocation(PostingFormState state, float scale)
     {
         ImGuiHelpers.ScaledDummy(2f);
-        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.65f))
-            ImGui.TextWrapped("Popular aetheryte destinations are coming soon. For now you can enter a raw aetheryte ID.");
 
-        var raw = (int)state.AetheryteId;
-        ImGui.SetNextItemWidth(160f * scale);
-        if (ImGui.InputInt("Aetheryte ID##posting_aetheryte_id", ref raw, 0))
-            state.AetheryteId = (uint)Math.Max(0, raw);
+        var selected = PostingAetheryteCatalog.Find(state.AetheryteId);
+        var preview = selected is { } current ? current.Name : "Select a location";
+
+        ImGui.TextUnformatted("Location");
+        ImGui.SetNextItemWidth(260f * scale);
+        if (ImGui.BeginCombo("##posting_aetheryte_venue", preview))
+        {
+            foreach (var venue in PostingAetheryteCatalog.Venues)
+            {
+                if (ImGui.Selectable($"{venue.Name}##av_{venue.AetheryteId}", venue.AetheryteId == state.AetheryteId))
+                    state.AetheryteId = venue.AetheryteId;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip($"{venue.Zone}, {venue.Region}");
+            }
+            ImGui.EndCombo();
+        }
+
+        if (selected is { } shown)
+        {
+            ImGuiHelpers.ScaledDummy(2f);
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.7f))
+                ImGui.TextUnformatted($"Shown on the posting as: {shown.Zone}, {shown.Region}");
+        }
+
+        ImGuiHelpers.ScaledDummy(4f);
+        ImGui.TextUnformatted("Instance");
+        ImGui.SameLine();
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.55f, 0.55f, 0.60f, 0.85f)))
+            ImGui.TextUnformatted("(1 unless the zone has multiple instances)");
+
+        var instance = (int)state.LocationInstanceId;
+        ImGui.SetNextItemWidth(120f * scale);
+        if (ImGui.InputInt("##posting_aetheryte_instance", ref instance, 1, 1))
+            state.LocationInstanceId = (uint)Math.Clamp(instance, 1, 9);
     }
 
     private static void DrawCustomLocation(PostingFormState state, float scale)
