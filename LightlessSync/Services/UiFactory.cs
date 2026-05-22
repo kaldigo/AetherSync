@@ -1,6 +1,7 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.CommunityBoard;
@@ -31,6 +32,7 @@ public class UiFactory
     private readonly PairFactory _pairFactory;
     private readonly CommunityBoardManager _communityBoardManager;
     private readonly LightlessConfigService _configService;
+    private readonly IpcCallerLifestream _lifestreamIpc;
 
     public UiFactory(
         ILoggerFactory loggerFactory,
@@ -45,7 +47,8 @@ public class UiFactory
         DalamudUtilService dalamudUtilService,
         PairFactory pairFactory,
         CommunityBoardManager communityBoardManager,
-        LightlessConfigService configService)
+        LightlessConfigService configService,
+        IpcCallerLifestream lifestreamIpc)
     {
         _loggerFactory = loggerFactory;
         _lightlessMediator = lightlessMediator;
@@ -60,6 +63,7 @@ public class UiFactory
         _pairFactory = pairFactory;
         _communityBoardManager = communityBoardManager;
         _configService = configService;
+        _lifestreamIpc = lifestreamIpc;
     }
 
     public PostingDetailUi CreatePostingDetailUi(PostingDto posting)
@@ -72,6 +76,7 @@ public class UiFactory
             _apiController,
             _communityBoardManager,
             _pairUiService,
+            _lifestreamIpc,
             posting,
             _performanceCollectorService);
     }

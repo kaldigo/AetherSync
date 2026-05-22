@@ -723,6 +723,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return HousingManager.GetOwnedHouseId(type, sharedEstateIndex);
     }
 
+    public unsafe uint GetCurrentInstanceId()
+    {
+        var uiState = UIState.Instance();
+        return uiState == null ? 0u : uiState->PublicInstance.InstanceId;
+    }
+
     public string LocationToString(LocationInfo location)
     {
         if (location.ServerId is 0 || location.TerritoryId is 0) return String.Empty;
