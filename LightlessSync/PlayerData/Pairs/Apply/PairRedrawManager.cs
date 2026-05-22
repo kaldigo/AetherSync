@@ -4,7 +4,6 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
-using LightlessSync.Services.ActorTracking;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using ApiCharacterData = LightlessSync.API.Data.CharacterData;
@@ -20,8 +19,7 @@ internal readonly record struct PairRedrawQueueResult(
 internal sealed class PairRedrawManager(
     ILogger logger,
     IpcManager ipcManager,
-    DalamudUtilService dalamudUtil,
-    DrawObjectTrackingService drawObjectTracking)
+    DalamudUtilService dalamudUtil)
 {
     private const int DeferredTextureReapplyFrames = 5;
     private readonly Lock _lock = new();
@@ -31,9 +29,6 @@ internal sealed class PairRedrawManager(
     private bool _queuedMinionOrMountRedraw;
     private bool _queuedPetRedraw;
     private bool _queuedCompanionRedraw;
-
-    private nint _hardRedrawBaselineAddress;
-    private long _hardRedrawBaselineGeneration;
 
     public bool HasPendingNextApplyPlayerRedraw
     {
@@ -56,43 +51,6 @@ internal sealed class PairRedrawManager(
             _queuedMinionOrMountRedraw = false;
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
-            ClearHardRedrawBaselineUnsafe();
-        }
-    }
-
-    /// <summary>
-    /// Capture the current link generation as the baseline. In ShouldSkipHardRedraw(),
-    /// we'll check if the link generation has changed since the baseline and skip
-    /// a redundant hard redraw if so.
-    /// </summary>
-    public void SetHardRedrawBaseline(nint gameObjectAddress)
-    {
-        if (gameObjectAddress == nint.Zero)
-        {
-            return;
-        }
-
-        var generation = drawObjectTracking.GetLinkGeneration(gameObjectAddress);
-        lock (_lock)
-        {
-            _hardRedrawBaselineAddress = gameObjectAddress;
-            _hardRedrawBaselineGeneration = generation;
-        }
-    }
-
-    private void ClearHardRedrawBaselineUnsafe()
-    {
-        _hardRedrawBaselineAddress = nint.Zero;
-        _hardRedrawBaselineGeneration = 0L;
-    }
-
-    private (nint Address, long Generation) ConsumeHardRedrawBaseline()
-    {
-        lock (_lock)
-        {
-            var baseline = (_hardRedrawBaselineAddress, _hardRedrawBaselineGeneration);
-            ClearHardRedrawBaselineUnsafe();
-            return baseline;
         }
     }
 
@@ -122,7 +80,6 @@ internal sealed class PairRedrawManager(
             _queuedMinionOrMountRedraw = false;
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
-            ClearHardRedrawBaselineUnsafe();
         }
     }
 
@@ -383,10 +340,6 @@ internal sealed class PairRedrawManager(
         switch (redrawDecision)
         {
             case PairRedrawDecision.HardRedraw:
-                if (ShouldSkipHardRedraw(handler, applicationId))
-                {
-                    break;
-                }
                 await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
                 break;
             case PairRedrawDecision.DeferredSoftReapply:
@@ -397,58 +350,6 @@ internal sealed class PairRedrawManager(
                 await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
                 break;
         }
-    }
-
-    // If the link generation has advanced since the baseline was captured (after
-    // the Penumbra apply stage), then something (probably Glamourer) has already
-    // triggered a redraw. In that case, we can skip issuing a second, redundant redraw.
-    private bool ShouldSkipHardRedraw(GameObjectHandler handler, Guid applicationId)
-    {
-        var (baselineAddress, baselineGeneration) = ConsumeHardRedrawBaseline();
-        if (baselineAddress == nint.Zero)
-        {
-            logger.LogTrace("[{applicationId}] HardRedraw proceeding: no baseline captured", applicationId);
-            return false;
-        }
-
-        if (!drawObjectTracking.HooksActive)
-        {
-            logger.LogTrace(
-                "[{applicationId}] HardRedraw proceeding: draw-object tracking hooks not active",
-                applicationId);
-            return false;
-        }
-
-        // I don't think this is possible, but it doesn't hurt to be defensive. If we're wrong,
-        // it's just an extra redundant redraw anyway.
-        var currentAddress = handler.Address;
-        if (currentAddress == nint.Zero || currentAddress != baselineAddress)
-        {
-            logger.LogTrace(
-                "[{applicationId}] HardRedraw proceeding: game object address changed (baseline={Baseline:X} current={Current:X})",
-                applicationId,
-                baselineAddress,
-                currentAddress);
-            return false;
-        }
-
-        var currentGeneration = drawObjectTracking.GetLinkGeneration(currentAddress);
-        if (currentGeneration <= baselineGeneration)
-        {
-            logger.LogTrace(
-                "[{applicationId}] HardRedraw proceeding: link generation unchanged (baseline={Baseline} current={Current})",
-                applicationId,
-                baselineGeneration,
-                currentGeneration);
-            return false;
-        }
-
-        logger.LogDebug(
-            "[{applicationId}] HardRedraw skipped: link generation advanced {Before}->{After}",
-            applicationId,
-            baselineGeneration,
-            currentGeneration);
-        return true;
     }
 
     private async Task ExecuteOwnedRedrawAsync(

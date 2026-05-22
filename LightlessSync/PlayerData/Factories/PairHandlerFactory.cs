@@ -43,7 +43,6 @@ public sealed class PairHandlerFactory
     private readonly LightlessConfigService _configService;
     private readonly BlacklistService _blacklistService;
     private readonly SoundActivityMonitor _soundActivityMonitor;
-    private readonly DrawObjectTrackingService _drawObjectTracking;
 
     internal PairHandlerFactory(
         ILoggerFactory loggerFactory,
@@ -68,8 +67,7 @@ public sealed class PairHandlerFactory
         PapAnimationService papAnimationService,
         LightlessConfigService configService,
         BlacklistService blacklistService,
-        SoundActivityMonitor soundActivityMonitor,
-        DrawObjectTrackingService drawObjectTracking)
+        SoundActivityMonitor soundActivityMonitor)
     {
         _loggerFactory = loggerFactory;
         _mediator = mediator;
@@ -94,7 +92,6 @@ public sealed class PairHandlerFactory
         _configService = configService;
         _blacklistService = blacklistService;
         _soundActivityMonitor = soundActivityMonitor;
-        _drawObjectTracking = drawObjectTracking;
     }
 
     public IPairHandler Create(Pair pair)
@@ -130,7 +127,6 @@ public sealed class PairHandlerFactory
             _papAnimationService,
             _configService,
             _blacklistService,
-            _soundActivityMonitor,
-            _drawObjectTracking);
+            _soundActivityMonitor);
     }
 }

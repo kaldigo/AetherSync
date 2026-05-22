@@ -91,9 +91,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         return true;
     }
 
-    public long GetLinkGeneration(nint gameObject)
-        => gameObject != nint.Zero && _linkGeneration.TryGetValue(gameObject, out var generation) ? generation : 0L;
-
     public bool HasDrawObjectLinked(nint gameObject)
     {
         if (gameObject == nint.Zero)

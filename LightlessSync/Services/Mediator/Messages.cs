@@ -24,6 +24,7 @@ public record SwitchToMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
+public record OpenDiagnosticSettingsMessage() : MessageBase;
 public record DalamudLoginMessage : MessageBase;
 public record DalamudLogoutMessage : MessageBase;
 public record ActorAddressTrackedMessage(
