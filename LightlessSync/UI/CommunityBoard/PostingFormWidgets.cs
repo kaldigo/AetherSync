@@ -88,10 +88,9 @@ internal static class PostingFormWidgets
         ImGuiHelpers.ScaledDummy(8f);
     }
 
-    public static void DateTimeRow(string label, ref DateTime value, bool disabled = false)
+    public static void DateTimeRow(string label, ref DateTimeOffset value, bool disabled = false)
     {
         using var _ = ImRaii.PushId($"##dt_{label}");
-        var scale = ImGuiHelpers.GlobalScale;
 
         ImGui.TextUnformatted(label);
 
@@ -100,10 +99,9 @@ internal static class PostingFormWidgets
             DateTimeSelectionWidgets.DateTimePickerInLocalZone($"##dtselector_{label}", ref value);
         }
 
-        var delta = value - DateTime.Now;
-        var relative = FormatRelative(delta);
+        var relative = FormatRelative(value - DateTimeOffset.Now);
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.7f))
-            ImGui.TextUnformatted($"{value:dddd, MMMM d yyyy 'at' h:mm tt}  ({relative})");
+            ImGui.TextUnformatted($"{value.ToLocalTime():dddd, MMMM d yyyy 'at' h:mm tt}  ({relative})");
     }
 
     private static string FormatRelative(TimeSpan delta)

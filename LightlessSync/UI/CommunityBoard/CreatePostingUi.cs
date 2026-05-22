@@ -195,9 +195,9 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
             PostingFormWidgets.Section("Schedule", () =>
             {
-                PostingFormWidgets.DateTimeRow("Starts", ref _state.StartLocal);
+                PostingFormWidgets.DateTimeRow("Starts", ref _state.Start);
                 ImGuiHelpers.ScaledDummy(4f);
-                PostingFormWidgets.DateTimeRow("Ends", ref _state.EndLocal);
+                PostingFormWidgets.DateTimeRow("Ends", ref _state.End);
                 ImGuiHelpers.ScaledDummy(2f);
                 using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
                     ImGui.TextWrapped("End time cannot be changed after creation. Choose carefully.");
@@ -490,7 +490,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         var canSubmit = !_state.IsSubmitting
             && !string.IsNullOrWhiteSpace(_state.Title)
             && !string.IsNullOrWhiteSpace(_state.Description)
-            && _state.EndLocal > _state.StartLocal;
+            && _state.End > _state.Start;
 
         var submitText = _state.IsSubmitting ? "Posting…" : "Create";
 
@@ -570,8 +570,8 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
             {
                 Title = _state.Title.Trim(),
                 Description = _state.Description.Trim(),
-                StartTime = ToUtcOffset(_state.StartLocal),
-                EndTime = ToUtcOffset(_state.EndLocal),
+                StartTime = _state.Start.ToUniversalTime(),
+                EndTime = _state.End.ToUniversalTime(),
                 Tags = _state.SelectedTagIds.ToArray(),
                 ServerId = _state.SelectedWorld,
                 IsNSFW = _state.IsNSFW,
@@ -607,12 +607,6 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
             _state.IsSubmitting = false;
             _confirmOpen = false;
         }
-    }
-
-    private static DateTimeOffset ToUtcOffset(DateTime local)
-    {
-        var utc = DateTime.SpecifyKind(local, DateTimeKind.Local).ToUniversalTime();
-        return new DateTimeOffset(utc, TimeSpan.Zero);
     }
 
     private World? ResolvePlayerWorld()

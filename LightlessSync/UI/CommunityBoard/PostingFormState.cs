@@ -22,8 +22,8 @@ internal sealed class PostingFormState
 {
     public string Title = string.Empty;
     public string Description = string.Empty;
-    public DateTime StartLocal = DateTime.Now.AddHours(1);
-    public DateTime EndLocal = DateTime.Now.AddHours(5);
+    public DateTimeOffset Start = DateTimeOffset.UtcNow.AddHours(1);
+    public DateTimeOffset End = DateTimeOffset.UtcNow.AddHours(5);
     public HashSet<int> SelectedTagIds = new();
     public World SelectedWorld;
     public bool IsNSFW;
@@ -65,8 +65,8 @@ internal sealed class PostingFormState
         {
             Title = posting.Title,
             Description = posting.Description,
-            StartLocal = posting.StartTime.LocalDateTime,
-            EndLocal = posting.EndTime.LocalDateTime,
+            Start = posting.StartTime.ToUniversalTime(),
+            End = posting.EndTime.ToUniversalTime(),
             SelectedWorld = posting.ServerId,
             IsNSFW = posting.IsNSFW,
             Open = posting.Open,

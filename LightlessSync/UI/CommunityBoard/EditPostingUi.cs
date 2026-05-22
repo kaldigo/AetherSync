@@ -135,9 +135,9 @@ public class EditPostingUi : WindowMediatorSubscriberBase
 
             PostingFormWidgets.Section("Schedule", () =>
             {
-                PostingFormWidgets.DateTimeRow("Starts", ref _state.StartLocal);
+                PostingFormWidgets.DateTimeRow("Starts", ref _state.Start);
                 ImGuiHelpers.ScaledDummy(4f);
-                PostingFormWidgets.DateTimeRow("Ends", ref _state.EndLocal, disabled: true);
+                PostingFormWidgets.DateTimeRow("Ends", ref _state.End, disabled: true);
                 ImGuiHelpers.ScaledDummy(2f);
                 using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.65f))
                     ImGui.TextWrapped("End time is locked. Start time can still be moved (the 24h limit still applies on the server).");
@@ -220,7 +220,7 @@ public class EditPostingUi : WindowMediatorSubscriberBase
                 Guid = _original.Guid,
                 Title = _state.Title.Trim(),
                 Description = _state.Description.Trim(),
-                StartTime = ToUtcOffset(_state.StartLocal),
+                StartTime = _state.Start.ToUniversalTime(),
                 EndTime = _original.EndTime.ToUniversalTime(),
                 Tags = _state.SelectedTagIds.ToArray(),
                 IsNSFW = _state.IsNSFW,
@@ -256,12 +256,6 @@ public class EditPostingUi : WindowMediatorSubscriberBase
         {
             _state.IsSubmitting = false;
         }
-    }
-
-    private static DateTimeOffset ToUtcOffset(DateTime local)
-    {
-        var utc = DateTime.SpecifyKind(local, DateTimeKind.Local).ToUniversalTime();
-        return new DateTimeOffset(utc, TimeSpan.Zero);
     }
 
     private World? ResolvePlayerWorld()
