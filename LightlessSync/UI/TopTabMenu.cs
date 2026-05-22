@@ -252,7 +252,7 @@ public class TopTabMenu
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
-                if (ImGui.Button(FontAwesomeIcon.Bullhorn.ToIconString(), buttonSize))
+                if (ImGui.Button(FontAwesomeIcon.CalendarCheck.ToIconString(), buttonSize))
                 {
                     _lightlessMediator.Publish(new OpenCommunityBoardMessage());
                 }
@@ -385,7 +385,7 @@ public class TopTabMenu
 
         DrawSidebarActionButton(
             "community_board",
-            FontAwesomeIcon.Bullhorn,
+            FontAwesomeIcon.CalendarCheck,
             "Open Community Board",
             false,
             () => _lightlessMediator.Publish(new OpenCommunityBoardMessage()));
