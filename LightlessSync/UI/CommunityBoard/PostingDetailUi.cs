@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Utility;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Data.Enum;
@@ -21,6 +22,7 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
+using System.Text.RegularExpressions;
 
 namespace LightlessSync.UI.CommunityBoard;
 
@@ -47,6 +49,17 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private bool _isDeleting;
     private bool _confirmDeleteOpen;
     private bool _passwordPromptOpen;
+
+    private string? _pendingLinkUrl;
+    private bool _linkPromptOpen;
+    private bool _shouldOpenLinkPrompt;
+
+    private bool _saveTemplateConfirmOpen;
+    private bool _shouldOpenSaveTemplateConfirm;
+
+    private static readonly Regex UrlRegex = new(@"https?://[^\s<>""]+",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly char[] LinkTrailingTrim = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>'];
 
     public PostingDetailUi(
         ILogger<PostingDetailUi> logger,
@@ -151,8 +164,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var available = ImGui.GetContentRegionAvail();
         var bodyHeight = MathF.Max(120f * scale, available.Y - actionBarReserved);
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(48f, 8f) * scale))
-        using (var body = ImRaii.Child("##posting_body", new Vector2(-1f, bodyHeight), false, ImGuiWindowFlags.NoBackground))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(40f, 18f) * scale))
+        using (var body = ImRaii.Child("##posting_body", new Vector2(-1f, bodyHeight), false,
+                   ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             if (body)
             {
@@ -168,15 +182,29 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
                 DrawSectionLabel("DETAILS");
                 DrawDetails();
-                ImGuiHelpers.ScaledDummy(20f);
-
-                //DrawDescriptionBlock();
             }
         }
 
         DrawActionBar();
+
+        if (_shouldOpenLinkPrompt)
+        {
+            _shouldOpenLinkPrompt = false;
+            _linkPromptOpen = true;
+            ImGui.OpenPopup("##posting_link_confirm");
+        }
+
+        if (_shouldOpenSaveTemplateConfirm)
+        {
+            _shouldOpenSaveTemplateConfirm = false;
+            _saveTemplateConfirmOpen = true;
+            ImGui.OpenPopup("##posting_detail_save_template_confirm");
+        }
+
         DrawDeleteConfirmPopup();
         DrawPasswordPrompt();
+        DrawLinkConfirmPopup();
+        DrawSaveTemplateConfirmPopup();
     }
 
     private void DrawSectionLabel(string label)
@@ -264,19 +292,42 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private void DrawByline()
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var line = $"{_posting.ServerId}  •  {PostingCard.FormatTimeRange(_posting)}";
-        var size = ImGui.CalcTextSize(line);
-        ImGui.SetCursorPosX((ImGui.GetContentRegionAvail().X - size.X) * 0.5f);
-        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.74f, 0.74f, 0.80f, 0.92f)))
-            ImGui.TextUnformatted(line);
-        ImGuiHelpers.ScaledDummy(scale);
+        var primary = $"{_posting.ServerId}   •   {PostingCard.FormatTimeRange(_posting)}";
+
+        using (_uiSharedService.MediumFont.Push())
+        {
+            DrawCenteredLine(primary, new Vector4(0.84f, 0.84f, 0.90f, 0.96f));
+
+            if (_posting.Location is { } loc)
+            {
+                var locText = FormatLocation(loc);
+                if (!string.IsNullOrEmpty(locText))
+                {
+                    if (locText.Length > 80)
+                        locText = locText[..80].TrimEnd() + "…";
+                    ImGuiHelpers.ScaledDummy(3f);
+                    DrawCenteredLine(locText, UIColors.Get("LightlessPurpleActive") with { W = 0.95f });
+                }
+            }
+        }
+
+        ImGuiHelpers.ScaledDummy(ImGuiHelpers.GlobalScale);
+    }
+
+    private static void DrawCenteredLine(string text, Vector4 color)
+    {
+        var size = ImGui.CalcTextSize(text);
+        var x = MathF.Max(0f, (ImGui.GetContentRegionAvail().X - size.X) * 0.5f);
+        ImGui.SetCursorPosX(x);
+        using (ImRaii.PushColor(ImGuiCol.Text, color))
+            ImGui.TextUnformatted(text);
     }
 
     private void DrawHeroRow()
     {
         var scale = ImGuiHelpers.GlobalScale;
         var imgSize = 180f * scale;
+        var descHeight = 280f * scale;
         var gap = 20f * scale;
 
         if (_textureWrap != null)
@@ -304,33 +355,35 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
         ImGui.SameLine(0f, gap);
 
+        var hasDescription = !string.IsNullOrEmpty(_posting.Description);
+
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.07f, 0.07f, 0.09f, 0.65f)))
+        using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.22f, 0.22f, 0.28f, 0.40f)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(16f, 12f) * scale))
         using (var col = ImRaii.Child("##posting_summary",
-                   new Vector2(ImGui.GetContentRegionAvail().X, imgSize), false,
-                   ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+                   new Vector2(ImGui.GetContentRegionAvail().X, descHeight), true,
+                   ImGuiWindowFlags.AlwaysVerticalScrollbar))
         {
             if (!col) return;
-
-            DrawSectionLabel("DESCRIPTION");
-            var hasDescription = !string.IsNullOrEmpty(_posting.Description);
-            var summary = hasDescription
-                ? TrimForPreview(_posting.Description, 240)
-                : "(No description provided.)";
 
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0f, 6f) * scale))
             using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, hasDescription ? 1f : 0.55f))
             {
-                ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
-                ImGui.TextUnformatted(summary);
-                ImGui.PopTextWrapPos();
+                if (hasDescription)
+                {
+                    var wrapAt = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+                    DrawDescriptionWithLinks(_posting.Description, wrapAt);
+                }
+                else
+                {
+                    ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
+                    ImGui.TextUnformatted("(No description provided.)");
+                    ImGui.PopTextWrapPos();
+                }
             }
         }
-    }
-
-    private static string TrimForPreview(string text, int maxChars)
-    {
-        var collapsed = text.Replace("\r", string.Empty).Replace('\n', ' ');
-        if (collapsed.Length <= maxChars) return collapsed;
-        return collapsed[..maxChars].TrimEnd() + "…";
     }
 
     private void DrawTags()
@@ -478,26 +531,133 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawDescriptionBlock()
+    private void DrawDescriptionWithLinks(string text, float wrapAt)
     {
-        if (string.IsNullOrEmpty(_posting.Description)) return;
-
-        DrawSectionLabel("DESCRIPTION");
-
-        var scale = ImGuiHelpers.GlobalScale;
-
-        using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.07f, 0.07f, 0.09f, 0.65f)))
-        using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.22f, 0.22f, 0.28f, 0.40f)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(18f, 14f) * scale))
-        using (var box = ImRaii.Child("##posting_desc", new Vector2(-1f, 0f), true,
-                   ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.AlwaysAutoResize))
+        var lines = text.Replace("\r", string.Empty).Split('\n');
+        for (var i = 0; i < lines.Length; i++)
         {
-            if (!box) return;
-            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
-            ImGui.TextUnformatted(_posting.Description);
+            DrawLineWithLinks(lines[i], wrapAt);
+            if (i < lines.Length - 1)
+                ImGui.Spacing();
+        }
+    }
+
+    private void DrawLineWithLinks(string line, float wrapAt)
+    {
+        if (string.IsNullOrEmpty(line))
+        {
+            ImGui.Spacing();
+            return;
+        }
+
+        var matches = UrlRegex.Matches(line);
+        if (matches.Count == 0)
+        {
+            ImGui.PushTextWrapPos(wrapAt);
+            ImGui.TextUnformatted(line);
             ImGui.PopTextWrapPos();
+            return;
+        }
+
+        ImGui.PushTextWrapPos(wrapAt);
+        var cursor = 0;
+        foreach (Match match in matches)
+        {
+            if (match.Index > cursor)
+            {
+                ImGui.TextUnformatted(line[cursor..match.Index]);
+                ImGui.SameLine(0f, 0f);
+            }
+
+            var raw = match.Value;
+            var trimmed = raw.TrimEnd(LinkTrailingTrim);
+            DrawLink(trimmed);
+            if (trimmed.Length < raw.Length)
+            {
+                ImGui.SameLine(0f, 0f);
+                ImGui.TextUnformatted(raw[trimmed.Length..]);
+            }
+
+            cursor = match.Index + match.Length;
+            if (cursor < line.Length)
+                ImGui.SameLine(0f, 0f);
+        }
+
+        if (cursor < line.Length)
+            ImGui.TextUnformatted(line[cursor..]);
+
+        ImGui.PopTextWrapPos();
+    }
+
+    private void DrawLink(string url)
+    {
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue")))
+        {
+            ImGui.TextUnformatted(url);
+        }
+
+        var min = ImGui.GetItemRectMin();
+        var max = ImGui.GetItemRectMax();
+
+        if (!ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByPopup))
+            return;
+        if (!ImGui.IsMouseHoveringRect(min, max))
+            return;
+
+        ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddLine(new Vector2(min.X, max.Y - 1f), new Vector2(max.X, max.Y - 1f),
+            ImGui.GetColorU32(UIColors.Get("LightlessBlue")), 1f);
+        ImGui.SetTooltip($"Open external link\n{url}");
+
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        {
+            _pendingLinkUrl = url;
+            _shouldOpenLinkPrompt = true;
+        }
+    }
+
+    private void DrawLinkConfirmPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_link_confirm", ref _linkPromptOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Open this external link?");
+        ImGuiHelpers.ScaledDummy(4f);
+
+        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(1f, 0.30f, 0.30f, 1f)))
+            ImGui.TextUnformatted("OPEN AT YOUR OWN RISK!");
+
+        ImGuiHelpers.ScaledDummy(6f);
+
+        var maxWidth = 420f * ImGuiHelpers.GlobalScale;
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + maxWidth);
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue")))
+            ImGui.TextUnformatted(_pendingLinkUrl ?? string.Empty);
+        ImGui.PopTextWrapPos();
+
+        ImGuiHelpers.ScaledDummy(8f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.ExternalLinkAlt, "Open link"))
+        {
+            if (!string.IsNullOrEmpty(_pendingLinkUrl))
+            {
+                try { Util.OpenLink(_pendingLinkUrl); }
+                catch (Exception ex) { _logger.LogWarning(ex, "Failed to open link {url}", _pendingLinkUrl); }
+            }
+            _linkPromptOpen = false;
+            _pendingLinkUrl = null;
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            _linkPromptOpen = false;
+            _pendingLinkUrl = null;
+            ImGui.CloseCurrentPopup();
         }
     }
 
@@ -535,6 +695,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var rightMargin = 32f * scale;
         var deleteText = _isDeleting ? "Deleting…" : "Delete";
         var editText = "Edit";
+        var templateText = "Save template";
         var profileText = "Open syncshell profile";
         var showProfile = !string.IsNullOrEmpty(_posting.GroupGID);
 
@@ -543,11 +704,13 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             var deleteSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.TrashAlt, deleteText);
             var editSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Edit, editText);
+            var templateSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.FileExport, templateText);
             var profileSize = showProfile
                 ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.IdBadge, profileText)
                 : 0f;
             var spacing = ImGui.GetStyle().ItemSpacing.X;
-            var total = deleteSize + editSize + spacing + (showProfile ? profileSize + spacing : 0);
+            var total = deleteSize + editSize + templateSize + (spacing * 2f)
+                + (showProfile ? profileSize + spacing : 0);
 
             ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - total - rightMargin);
 
@@ -559,6 +722,10 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 }
                 ImGui.SameLine();
             }
+
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileExport, templateText))
+                _shouldOpenSaveTemplateConfirm = true;
+            ImGui.SameLine();
 
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, editText))
             {
@@ -576,6 +743,93 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                     ImGui.OpenPopup("##posting_delete_confirm");
                 }
             }
+        }
+    }
+
+    private void PickSaveTemplate()
+    {
+        var defaultName = SanitizeFileName(_posting.Title);
+        _uiSharedService.FileDialogManager.SaveFileDialog(
+            "Save posting template", "JSON{.json}", defaultName, ".json", (success, file) =>
+        {
+            if (!success || string.IsNullOrEmpty(file)) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var template = PostingTemplate.FromPosting(_posting);
+
+                    byte[]? imgBytes = null, bannerBytes = null;
+                    if (_manager.TryGetImageBytes(_posting, out var img) && img.Length > 0)
+                        imgBytes = img;
+                    else if (!string.IsNullOrEmpty(_posting.ImageUrl))
+                        imgBytes = await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false);
+
+                    if (_manager.TryGetBannerBytes(_posting, out var banner) && banner.Length > 0)
+                        bannerBytes = banner;
+                    else if (!string.IsNullOrEmpty(_posting.BannerImageUrl))
+                        bannerBytes = await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false);
+
+                    await PostingTemplate.SaveAsync(file, template, imgBytes, bannerBytes).ConfigureAwait(false);
+                    Mediator.Publish(new NotificationMessage(
+                        "Template saved",
+                        $"Saved posting template to {Path.GetFileName(file)}.",
+                        NotificationType.Info,
+                        TimeSpan.FromSeconds(4)));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to save posting template");
+                    Mediator.Publish(new NotificationMessage(
+                        "Template save failed",
+                        ex.Message,
+                        NotificationType.Warning,
+                        TimeSpan.FromSeconds(5)));
+                }
+            });
+        });
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "posting-template";
+        var invalid = Path.GetInvalidFileNameChars();
+        var clean = new string(name.Where(c => !invalid.Contains(c)).ToArray()).Trim();
+        if (clean.Length > 60) clean = clean[..60].TrimEnd();
+        return string.IsNullOrWhiteSpace(clean) ? "posting-template" : clean;
+    }
+
+    private void DrawSaveTemplateConfirmPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_detail_save_template_confirm", ref _saveTemplateConfirmOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Save posting template");
+        ImGuiHelpers.ScaledDummy(6f);
+
+        var wrapAt = ImGui.GetCursorPosX() + (440f * ImGuiHelpers.GlobalScale);
+        ImGui.PushTextWrapPos(wrapAt);
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            ImGui.TextUnformatted("The image and banner files will be saved next to the JSON.");
+        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON — otherwise they will be ignored.");
+        ImGui.PopTextWrapPos();
+
+        ImGuiHelpers.ScaledDummy(8f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileExport, "Continue"))
+        {
+            ImGui.CloseCurrentPopup();
+            _saveTemplateConfirmOpen = false;
+            PickSaveTemplate();
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _saveTemplateConfirmOpen = false;
         }
     }
 
@@ -747,7 +1001,8 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             await _apiController.CommunityBoardDeletePosting(_posting.Guid).ConfigureAwait(false);
             var world = _manager.LastWorld;
             if (world != null)
-                await _manager.RefreshAsync(world.Value).ConfigureAwait(false);
+                await _manager.RefreshAsync(world.Value, force: true).ConfigureAwait(false);
+            Mediator.Publish(new CommunityBoardUpdatedMessage());
             IsOpen = false;
         }
         catch (Exception ex)

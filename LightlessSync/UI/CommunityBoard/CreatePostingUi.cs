@@ -34,6 +34,14 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
     private PostingFormState _state = new();
     private bool _confirmOpen;
+    private string _templateStatus = string.Empty;
+    private bool _templateStatusIsError;
+    private bool _saveTemplateConfirmOpen;
+    private bool _shouldOpenSaveTemplateConfirm;
+    private bool _shouldOpenImportMissingPrompt;
+    private bool _importMissingPromptOpen;
+    private PostingTemplateLoadResult? _pendingImport;
+    private List<string> _missingImportFiles = new();
 
     public CreatePostingUi(
         ILogger<CreatePostingUi> logger,
@@ -75,7 +83,18 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         _state = new PostingFormState();
+        var playerWorld = ResolvePlayerWorld();
+        if (playerWorld != null)
+            _state.SelectedWorld = playerWorld.Value;
         _confirmOpen = false;
+        _templateStatus = string.Empty;
+        _templateStatusIsError = false;
+        _saveTemplateConfirmOpen = false;
+        _shouldOpenSaveTemplateConfirm = false;
+        _shouldOpenImportMissingPrompt = false;
+        _importMissingPromptOpen = false;
+        _pendingImport = null;
+        _missingImportFiles = new();
         _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
     }
 
@@ -103,17 +122,36 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(14f);
 
         DrawForm();
+
+        if (_shouldOpenSaveTemplateConfirm)
+        {
+            _shouldOpenSaveTemplateConfirm = false;
+            _saveTemplateConfirmOpen = true;
+            ImGui.OpenPopup("##posting_save_template_confirm");
+        }
+        if (_shouldOpenImportMissingPrompt)
+        {
+            _shouldOpenImportMissingPrompt = false;
+            _importMissingPromptOpen = true;
+            ImGui.OpenPopup("##posting_import_missing");
+        }
+
         DrawConfirmPopup();
+        DrawSaveTemplateConfirmPopup();
+        DrawImportMissingPopup();
     }
 
     private void DrawForm()
     {
-        var available = ImGui.GetContentRegionAvail();
         var scale = ImGuiHelpers.GlobalScale;
+        DrawTemplateToolbar(scale);
+
+        var available = ImGui.GetContentRegionAvail();
         var footerHeight = 80f * scale;
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(32f, 8f) * scale))
-        using (var scroll = ImRaii.Child("##posting_form_scroll", new Vector2(available.X, available.Y - footerHeight), false))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(36f, 18f) * scale))
+        using (var scroll = ImRaii.Child("##posting_form_scroll", new Vector2(available.X, available.Y - footerHeight), false,
+                   ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             if (!scroll) return;
 
@@ -125,6 +163,34 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 ImGui.TextUnformatted("Description");
                 ImGui.InputTextMultiline("##posting_desc", ref _state.Description, 1500,
                     new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
+            });
+
+            PostingFormWidgets.Section("World", () =>
+            {
+                var playerWorld = ResolvePlayerWorld();
+                if (playerWorld == null)
+                {
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                        ImGui.TextWrapped("Could not detect your current world. Log in to choose a world.");
+                    return;
+                }
+
+                var visible = FfxivTravelMap.GetVisibleWorlds(playerWorld.Value);
+                if (visible.Count == 0)
+                {
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                        ImGui.TextWrapped("No worlds are available for your region.");
+                    return;
+                }
+
+                if (!visible.Contains(_state.SelectedWorld))
+                    _state.SelectedWorld = playerWorld.Value;
+
+                ImGui.TextUnformatted("Posting world");
+                ImGui.SameLine();
+                using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.55f, 0.55f, 0.60f, 0.85f)))
+                    ImGui.TextUnformatted("(where your event takes place)");
+                PostingFormWidgets.WorldPicker("##posting_world", ref _state.SelectedWorld, visible);
             });
 
             PostingFormWidgets.Section("Schedule", () =>
@@ -162,6 +228,250 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         }
 
         DrawFooter();
+    }
+
+    private void DrawTemplateToolbar(float scale)
+    {
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(32f, 0f) * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 4f) * scale))
+        using (var bar = ImRaii.Child("##posting_template_bar",
+                   new Vector2(-1f, 50f * scale), false, ImGuiWindowFlags.NoBackground))
+        {
+            if (!bar) return;
+
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileImport, "Import template"))
+                PickImportTemplate();
+            ImGui.SameLine();
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileExport, "Save as template"))
+                _shouldOpenSaveTemplateConfirm = true;
+
+            if (!string.IsNullOrEmpty(_templateStatus))
+            {
+                ImGui.SameLine();
+                var color = _templateStatusIsError
+                    ? UIColors.Get("LightlessYellow")
+                    : new Vector4(0.65f, 0.85f, 0.65f, 0.95f);
+                using (ImRaii.PushColor(ImGuiCol.Text, color))
+                    ImGui.TextUnformatted(_templateStatus);
+            }
+        }
+        ImGuiHelpers.ScaledDummy(4f);
+    }
+
+    private void PickImportTemplate()
+    {
+        _uiSharedService.FileDialogManager.OpenFileDialog(
+            "Import posting template", "JSON{.json}", (success, file) =>
+        {
+            if (!success || string.IsNullOrEmpty(file)) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var result = await PostingTemplate.LoadAsync(file).ConfigureAwait(false);
+                    if (result is null)
+                    {
+                        _templateStatus = "Template file could not be parsed.";
+                        _templateStatusIsError = true;
+                        return;
+                    }
+
+                    var missing = new List<string>();
+                    if (!string.IsNullOrEmpty(result.Template.ImageFileName) && result.ImageBytes is null)
+                        missing.Add(result.Template.ImageFileName);
+                    if (!string.IsNullOrEmpty(result.Template.BannerFileName) && result.BannerBytes is null)
+                        missing.Add(result.Template.BannerFileName);
+
+                    if (missing.Count > 0)
+                    {
+                        _pendingImport = result;
+                        _missingImportFiles = missing;
+                        _shouldOpenImportMissingPrompt = true;
+                        return;
+                    }
+
+                    await ApplyImportAsync(result).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to import posting template");
+                    _templateStatus = "Failed to import template.";
+                    _templateStatusIsError = true;
+                }
+            });
+        });
+    }
+
+    private async Task ApplyImportAsync(PostingTemplateLoadResult result)
+    {
+        _state.ApplyFromTemplate(result.Template);
+        var notes = new List<string>();
+
+        if (!string.IsNullOrEmpty(result.Template.ImageFileName))
+        {
+            if (result.ImageBytes is null)
+            {
+                notes.Add($"image '{result.Template.ImageFileName}' missing, skipped");
+                _state.QueuedImage = null;
+                _state.ImageError = false;
+            }
+            else if (await PostingTemplate.ValidateImageBytesAsync(result.ImageBytes, 512, 512)
+                         .ConfigureAwait(false))
+            {
+                _state.QueuedImage = result.ImageBytes;
+                _state.ImageError = false;
+            }
+            else
+            {
+                _state.QueuedImage = null;
+                _state.ImageError = true;
+                notes.Add("image rejected (PNG/JPG/WEBP ≤ 512×512, < 2 MiB)");
+            }
+        }
+
+        if (!string.IsNullOrEmpty(result.Template.BannerFileName))
+        {
+            if (result.BannerBytes is null)
+            {
+                notes.Add($"banner '{result.Template.BannerFileName}' missing, skipped");
+                _state.QueuedBanner = null;
+                _state.BannerError = false;
+            }
+            else if (await PostingTemplate.ValidateImageBytesAsync(result.BannerBytes, 840, 260)
+                         .ConfigureAwait(false))
+            {
+                _state.QueuedBanner = result.BannerBytes;
+                _state.BannerError = false;
+            }
+            else
+            {
+                _state.QueuedBanner = null;
+                _state.BannerError = true;
+                notes.Add("banner rejected (PNG/JPG/WEBP ≤ 840×260, < 2 MiB)");
+            }
+        }
+
+        _templateStatus = notes.Count == 0
+            ? "Template imported."
+            : "Imported — " + string.Join("; ", notes);
+        _templateStatusIsError = notes.Any(n => n.Contains("rejected", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void DrawSaveTemplateConfirmPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_save_template_confirm", ref _saveTemplateConfirmOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Save posting template");
+        ImGuiHelpers.ScaledDummy(6f);
+
+        var wrapAt = ImGui.GetCursorPosX() + (440f * ImGuiHelpers.GlobalScale);
+        ImGui.PushTextWrapPos(wrapAt);
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            ImGui.TextUnformatted("The image and banner files will be saved next to the JSON.");
+        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON — otherwise they will be ignored.");
+        ImGui.PopTextWrapPos();
+
+        ImGuiHelpers.ScaledDummy(8f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.FileExport, "Continue"))
+        {
+            ImGui.CloseCurrentPopup();
+            _saveTemplateConfirmOpen = false;
+            PickSaveTemplate();
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _saveTemplateConfirmOpen = false;
+        }
+    }
+
+    private void DrawImportMissingPopup()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        using var popup = ImRaii.PopupModal("##posting_import_missing", ref _importMissingPromptOpen,
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup) return;
+
+        ImGui.TextUnformatted("Image file(s) missing");
+        ImGuiHelpers.ScaledDummy(4f);
+
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+            ImGui.TextWrapped("The template references the following file(s) that were not found in the same folder:");
+
+        ImGuiHelpers.ScaledDummy(4f);
+        foreach (var file in _missingImportFiles)
+        {
+            ImGui.BulletText(file);
+        }
+        ImGuiHelpers.ScaledDummy(6f);
+        ImGui.TextWrapped("Continue without them, or cancel the import?");
+        ImGuiHelpers.ScaledDummy(8f);
+
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Check, "Continue"))
+        {
+            var pending = _pendingImport;
+            ImGui.CloseCurrentPopup();
+            _importMissingPromptOpen = false;
+            _pendingImport = null;
+            _missingImportFiles = new();
+            if (pending != null)
+                _ = Task.Run(async () => await ApplyImportAsync(pending).ConfigureAwait(false));
+        }
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel"))
+        {
+            ImGui.CloseCurrentPopup();
+            _importMissingPromptOpen = false;
+            _pendingImport = null;
+            _missingImportFiles = new();
+            _templateStatus = "Import cancelled.";
+            _templateStatusIsError = false;
+        }
+    }
+
+    private void PickSaveTemplate()
+    {
+        var defaultName = string.IsNullOrWhiteSpace(_state.Title)
+            ? "posting-template"
+            : SanitizeFileName(_state.Title);
+
+        _uiSharedService.FileDialogManager.SaveFileDialog(
+            "Save posting template", "JSON{.json}", defaultName, ".json", (success, file) =>
+        {
+            if (!success || string.IsNullOrEmpty(file)) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var template = PostingTemplate.FromFormState(_state);
+                    await PostingTemplate.SaveAsync(file, template,
+                        _state.QueuedImage, _state.QueuedBanner).ConfigureAwait(false);
+                    _templateStatus = "Template saved.";
+                    _templateStatusIsError = false;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to save posting template");
+                    _templateStatus = "Failed to save template.";
+                    _templateStatusIsError = true;
+                }
+            });
+        });
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var clean = new string(name.Where(c => !invalid.Contains(c)).ToArray()).Trim();
+        if (clean.Length > 60) clean = clean[..60].TrimEnd();
+        return string.IsNullOrWhiteSpace(clean) ? "posting-template" : clean;
     }
 
     private void DrawFooter()
@@ -242,10 +552,17 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
         try
         {
-            var world = ResolvePlayerWorld();
-            if (world == null)
+            var callerWorld = ResolvePlayerWorld();
+            if (callerWorld == null)
             {
                 _state.SubmitError = "Could not detect your current world. Log in and try again.";
+                return;
+            }
+
+            var visible = FfxivTravelMap.GetVisibleWorlds(callerWorld.Value);
+            if (!visible.Contains(_state.SelectedWorld))
+            {
+                _state.SubmitError = "Select a valid world for this posting.";
                 return;
             }
 
@@ -256,7 +573,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 StartTime = ToUtcOffset(_state.StartLocal),
                 EndTime = ToUtcOffset(_state.EndLocal),
                 Tags = _state.SelectedTagIds.ToArray(),
-                ServerId = world.Value,
+                ServerId = _state.SelectedWorld,
                 IsNSFW = _state.IsNSFW,
                 Open = _state.Open,
                 HasTempGroup = _state.AttachGroup && _state.AttachTempGroup,
@@ -276,7 +593,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            await _manager.RefreshAsync(world.Value).ConfigureAwait(false);
+            await _manager.RefreshAsync(callerWorld.Value, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
             IsOpen = false;
         }

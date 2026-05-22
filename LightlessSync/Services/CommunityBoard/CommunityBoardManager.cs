@@ -9,11 +9,14 @@ namespace LightlessSync.Services.CommunityBoard;
 
 public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
 {
+    public const int RefreshCooldownSeconds = 60;
+
     private readonly ApiController _apiController;
     private readonly ConcurrentDictionary<string, byte[]> _imageBytesByEtag = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private IReadOnlyList<PostingDto> _postings = Array.Empty<PostingDto>();
     private World? _lastWorld;
+    private DateTime _lastRefreshUtc = DateTime.MinValue;
 
     public CommunityBoardManager(ILogger<CommunityBoardManager> logger, LightlessMediator mediator,
         ApiController apiController) : base(logger, mediator)
@@ -32,6 +35,13 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     public IReadOnlyList<PostingDto> Postings => _postings;
     public World? LastWorld => _lastWorld;
 
+    public TimeSpan TimeUntilNextRefresh()
+    {
+        if (_lastRefreshUtc == DateTime.MinValue) return TimeSpan.Zero;
+        var remaining = TimeSpan.FromSeconds(RefreshCooldownSeconds) - (DateTime.UtcNow - _lastRefreshUtc);
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
     public PostingDto? OwnPosting
     {
         get
@@ -42,8 +52,11 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         }
     }
 
-    public async Task RefreshAsync(World callerWorld)
+    public async Task RefreshAsync(World callerWorld, bool force = false)
     {
+        if (!force && TimeUntilNextRefresh() > TimeSpan.Zero)
+            return;
+
         if (!await _refreshLock.WaitAsync(0).ConfigureAwait(false))
             return;
 
@@ -52,6 +65,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
             _lastWorld = callerWorld;
             var list = await _apiController.CommunityBoardGetPostings(callerWorld).ConfigureAwait(false);
             _postings = list ?? new List<PostingDto>();
+            _lastRefreshUtc = DateTime.UtcNow;
             Mediator.Publish(new CommunityBoardUpdatedMessage());
         }
         catch (Exception ex)

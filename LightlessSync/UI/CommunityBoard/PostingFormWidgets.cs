@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using Lifestream.Enums;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
@@ -39,6 +40,43 @@ internal static class PostingFormWidgets
             using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
                 ImGui.TextUnformatted("Title is at the 60 character limit.");
         }
+    }
+
+    public static void WorldPicker(string id, ref World selected, IReadOnlyList<World> visibleWorlds)
+    {
+        var visibleSet = visibleWorlds as HashSet<World> ?? visibleWorlds.ToHashSet();
+        var preview = visibleSet.Contains(selected) ? selected.ToString() : "Select a world";
+
+        ImGui.SetNextItemWidth(-1f);
+        if (!ImGui.BeginCombo(id, preview))
+            return;
+
+        var first = true;
+        foreach (var (datacenter, dcWorlds) in FfxivTravelMap.WorldsByDatacenter)
+        {
+            var worldsHere = dcWorlds.Where(visibleSet.Contains).ToList();
+            if (worldsHere.Count == 0)
+                continue;
+
+            if (!first)
+                ImGuiHelpers.ScaledDummy(3f);
+            first = false;
+
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive") with { W = 0.9f }))
+                ImGui.TextUnformatted(datacenter.ToString().ToUpperInvariant());
+            ImGui.Separator();
+
+            using (ImRaii.PushIndent())
+            {
+                foreach (var world in worldsHere)
+                {
+                    if (ImGui.Selectable($"{world}##wp_{world}", world == selected))
+                        selected = world;
+                }
+            }
+        }
+
+        ImGui.EndCombo();
     }
 
     public static void Section(string label, Action drawBody)
@@ -172,7 +210,8 @@ internal static class PostingFormWidgets
     public static void TagPicker(string id, HashSet<int> selected)
     {
         var lib = ProfileTagService.GetTagLibrary();
-        using var box = ImRaii.Child(id, new Vector2(-1, 160f * ImGuiHelpers.GlobalScale), true);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 12f) * ImGuiHelpers.GlobalScale);
+        using var box = ImRaii.Child(id, new Vector2(-1, 176f * ImGuiHelpers.GlobalScale), true);
         if (!box) return;
 
         var rowWidth = ImGui.GetContentRegionAvail().X;

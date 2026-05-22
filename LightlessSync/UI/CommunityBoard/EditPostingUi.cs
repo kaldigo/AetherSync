@@ -117,8 +117,9 @@ public class EditPostingUi : WindowMediatorSubscriberBase
         var scale = ImGuiHelpers.GlobalScale;
         var footerHeight = 80f * scale;
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(32f, 8f) * scale))
-        using (var scroll = ImRaii.Child("##posting_edit_scroll", new Vector2(available.X, available.Y - footerHeight), false))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(36f, 18f) * scale))
+        using (var scroll = ImRaii.Child("##posting_edit_scroll", new Vector2(available.X, available.Y - footerHeight), false,
+                   ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             if (!scroll) return;
 
@@ -242,7 +243,7 @@ public class EditPostingUi : WindowMediatorSubscriberBase
             _manager.InvalidateImage(_original.Guid);
             var world = ResolvePlayerWorld();
             if (world != null)
-                await _manager.RefreshAsync(world.Value).ConfigureAwait(false);
+                await _manager.RefreshAsync(world.Value, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
             IsOpen = false;
         }

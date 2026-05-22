@@ -64,6 +64,7 @@ public partial class CommunityBoardUi
     {
         var scale = ImGuiHelpers.GlobalScale;
         var visible = ResolveVisibleWorlds();
+        var visibleSet = visible.ToHashSet();
 
         var preview = _worldFilters.Count switch
         {
@@ -80,17 +81,60 @@ public partial class CommunityBoardUi
             _worldFilters.Clear();
         ImGui.Separator();
 
-        foreach (var world in visible)
+        foreach (var (datacenter, dcWorlds) in FfxivTravelMap.WorldsByDatacenter)
         {
-            var selected = _worldFilters.Contains(world);
-            if (ImGui.Checkbox($"{world}##world_filter_{world}", ref selected))
+            var worldsHere = dcWorlds.Where(visibleSet.Contains).ToList();
+            if (worldsHere.Count == 0)
+                continue;
+
+            DrawDatacenterRow(datacenter, worldsHere);
+
+            using (ImRaii.PushIndent())
             {
-                if (selected) _worldFilters.Add(world);
-                else _worldFilters.Remove(world);
+                foreach (var world in worldsHere)
+                {
+                    var selected = _worldFilters.Contains(world);
+                    if (ImGui.Checkbox($"{world}##world_filter_{world}", ref selected))
+                    {
+                        if (selected) _worldFilters.Add(world);
+                        else _worldFilters.Remove(world);
+                    }
+                }
             }
         }
 
         ImGui.EndCombo();
+    }
+
+    private void DrawDatacenterRow(Datacenter datacenter, IReadOnlyList<World> worldsHere)
+    {
+        var selectedCount = worldsHere.Count(_worldFilters.Contains);
+        var allSelected = selectedCount == worldsHere.Count;
+        var label = selectedCount == 0
+            ? datacenter.ToString()
+            : $"{datacenter} ({selectedCount}/{worldsHere.Count})";
+
+        var dcChecked = allSelected;
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessPurpleActive")))
+        {
+            if (ImGui.Checkbox($"{label}##dc_filter_{datacenter}", ref dcChecked))
+            {
+                if (dcChecked)
+                {
+                    foreach (var world in worldsHere) _worldFilters.Add(world);
+                }
+                else
+                {
+                    foreach (var world in worldsHere) _worldFilters.Remove(world);
+                }
+            }
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip(allSelected
+                ? $"Deselect all worlds in {datacenter}."
+                : $"Select all worlds in {datacenter}.");
+        }
     }
 
     private void DrawSearch()
@@ -111,9 +155,26 @@ public partial class CommunityBoardUi
 
     private void DrawRefreshButton()
     {
-        var label = _isManualRefreshing ? "Refreshing…" : "Refresh";
-        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Sync, label))
-            _ = RefreshAsync();
+        var remaining = _manager.TimeUntilNextRefresh();
+        var onCooldown = remaining > TimeSpan.Zero;
+        var seconds = (int)Math.Ceiling(remaining.TotalSeconds);
+
+        var label = _isManualRefreshing
+            ? "Refreshing…"
+            : onCooldown
+                ? $"Refresh ({seconds}s)"
+                : "Refresh";
+
+        using (ImRaii.Disabled(_isManualRefreshing || onCooldown))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Sync, label))
+                _ = RefreshAsync();
+        }
+
+        if (onCooldown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            ImGui.SetTooltip($"To prevent spam, you can refresh again in {seconds}s.");
+        }
     }
 
     private IReadOnlyList<World> ResolveVisibleWorlds()
