@@ -159,14 +159,18 @@ public static class DateTimeSelectionWidgets
         }
         return valueChanged;
     }
-
+    
     public static bool DateTimePickerInLocalZone(string id, ref DateTime dt)
     {
-        var dto = new DateTimeOffset(dt);
+        DateTimeOffset dto = (dt.Kind == DateTimeKind.Utc) 
+            ? new DateTimeOffset(dt) 
+            : new DateTimeOffset(dt, TimeSpan.Zero); 
+
         bool valueChanged = DateTimePickerInLocalZone(id, ref dto);
+    
         if (valueChanged)
         {
-            dt = dto.LocalDateTime;
+            dt = dto.UtcDateTime; 
         }
         return valueChanged;
     }
