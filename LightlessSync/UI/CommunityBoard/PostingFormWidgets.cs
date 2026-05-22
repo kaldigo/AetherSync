@@ -2,6 +2,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using Lifestream.Enums;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.Services.Profiles;
@@ -86,31 +88,6 @@ internal static class PostingFormWidgets
         ImGuiHelpers.ScaledDummy(8f);
     }
 
-    private static readonly string[] MonthLabels =
-    {
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
-    };
-
-    private static readonly string[] HourLabels = BuildHourLabels();
-    private static readonly string[] MinuteLabels = BuildMinuteLabels();
-
-    private static string[] BuildHourLabels()
-    {
-        var labels = new string[24];
-        for (var i = 0; i < 24; i++)
-            labels[i] = i.ToString("00", System.Globalization.CultureInfo.InvariantCulture);
-        return labels;
-    }
-
-    private static string[] BuildMinuteLabels()
-    {
-        var labels = new string[12];
-        for (var i = 0; i < 12; i++)
-            labels[i] = (i * 5).ToString("00", System.Globalization.CultureInfo.InvariantCulture);
-        return labels;
-    }
-
     public static void DateTimeRow(string label, ref DateTime value, bool disabled = false)
     {
         using var _ = ImRaii.PushId($"##dt_{label}");
@@ -120,65 +97,13 @@ internal static class PostingFormWidgets
 
         using (ImRaii.Disabled(disabled))
         {
-            var total = ImGui.GetContentRegionAvail().X;
-            var spacing = ImGui.GetStyle().ItemSpacing.X;
-            var monthWidth = 130f * scale;
-            var dayWidth = 60f * scale;
-            var yearWidth = 75f * scale;
-            var timeWidth = MathF.Max(80f * scale, total - monthWidth - dayWidth - yearWidth - (spacing * 4f) - (110f * scale));
-
-            var monthIdx = value.Month - 1;
-            ImGui.SetNextItemWidth(monthWidth);
-            if (ImGui.Combo("##month", ref monthIdx, MonthLabels, MonthLabels.Length))
-                value = SetSafeDate(value, value.Year, monthIdx + 1, value.Day, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            var dayIdx = value.Day - 1;
-            var daysInMonth = DateTime.DaysInMonth(value.Year, value.Month);
-            var dayLabels = new string[daysInMonth];
-            for (var i = 0; i < daysInMonth; i++)
-                dayLabels[i] = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            ImGui.SetNextItemWidth(dayWidth);
-            if (ImGui.Combo("##day", ref dayIdx, dayLabels, dayLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, dayIdx + 1, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            var year = value.Year;
-            ImGui.SetNextItemWidth(yearWidth);
-            if (ImGui.InputInt("##year", ref year, 0))
-                value = SetSafeDate(value, year, value.Month, value.Day, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            ImGui.TextUnformatted("at");
-            ImGui.SameLine();
-
-            var hour = value.Hour;
-            ImGui.SetNextItemWidth(timeWidth * 0.42f);
-            if (ImGui.Combo("##hour", ref hour, HourLabels, HourLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, value.Day, hour, value.Minute);
-            ImGui.SameLine();
-
-            ImGui.TextUnformatted(":");
-            ImGui.SameLine();
-
-            var minuteIdx = NearestMinuteIndex(value.Minute);
-            ImGui.SetNextItemWidth(timeWidth * 0.42f);
-            if (ImGui.Combo("##min", ref minuteIdx, MinuteLabels, MinuteLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, value.Day, value.Hour, minuteIdx * 5);
+            DateTimeSelectionWidgets.DateTimePickerInLocalZone($"##dtselector_{label}", ref value);
         }
 
         var delta = value - DateTime.Now;
         var relative = FormatRelative(delta);
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.7f))
             ImGui.TextUnformatted($"{value:dddd, MMMM d yyyy 'at' h:mm tt}  ({relative})");
-    }
-
-    private static int NearestMinuteIndex(int minute)
-    {
-        var idx = (int)MathF.Round(minute / 5f);
-        if (idx < 0) idx = 0;
-        if (idx > 11) idx = 11;
-        return idx;
     }
 
     private static string FormatRelative(TimeSpan delta)
@@ -193,17 +118,7 @@ internal static class PostingFormWidgets
             return $"in {(int)delta.TotalHours} h {delta.Minutes} min";
         return $"in {(int)delta.TotalDays} d {delta.Hours} h";
     }
-
-    private static DateTime SetSafeDate(DateTime current, int y, int m, int d, int h, int min)
-    {
-        y = Math.Clamp(y, 1970, 9999);
-        m = Math.Clamp(m, 1, 12);
-        var maxDay = DateTime.DaysInMonth(y, m);
-        d = Math.Clamp(d, 1, maxDay);
-        h = Math.Clamp(h, 0, 23);
-        min = Math.Clamp(min, 0, 59);
-        return new DateTime(y, m, d, h, min, 0, DateTimeKind.Local);
-    }
+    
 
     public static void TagPicker(string id, HashSet<int> selected)
     {
@@ -406,6 +321,50 @@ internal static class PostingFormWidgets
         }
 
         ImGui.Checkbox("Locked##posting_house_locked", ref state.HouseLocked);
+
+        if (state.HouseKind == PostingHouseKind.Plot)
+        {
+            if (ImGui.Button("Load Personal Estate"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.PersonalEstate);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.HouseKind = PostingHouseKind.Plot;
+                }
+            }
+            
+            ImGui.SameLine();
+
+            if (ImGui.Button("Load Freecompany Estate"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.FreeCompanyEstate);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.HouseKind = PostingHouseKind.Plot;
+                }
+            }
+        }
+        else if (state.HouseKind == PostingHouseKind.Apartment)
+        {
+            if (ImGui.Button("Load Apartment"))
+            {
+                var houseId = HousingManager.GetOwnedHouseId(EstateType.ApartmentRoom);
+                if (houseId.TerritoryTypeId != 0xFFFF)
+                {
+                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseWard = houseId.WardIndex + 1;
+                    state.HousePlot = houseId.PlotIndex + 1;
+                    state.ApartmentSubdivision = houseId.ApartmentDivision != 0;
+                    state.HouseKind = PostingHouseKind.Apartment;
+                }
+            }
+        }
     }
 
     private static void DrawAetheryteLocation(PostingFormState state, float scale)

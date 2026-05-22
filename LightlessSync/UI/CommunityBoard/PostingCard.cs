@@ -6,6 +6,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Style;
+using LightlessSync.UI.Tags;
 using System.Globalization;
 using System.Numerics;
 
@@ -15,6 +16,7 @@ internal static class PostingCard
 {
     private const float CardHeight = 120f;
     private const float ImageSize = 96f;
+    private static readonly IReadOnlyDictionary<int, ProfileTagDefinition> _lib = ProfileTagService.GetTagLibrary();
 
     public static bool Draw(string id, PostingDto posting, IDalamudTextureWrap? image, bool isOwn, float? widthOverride = null)
     {
@@ -155,9 +157,30 @@ internal static class PostingCard
 
     private static void DrawBadges(ImDrawListPtr draw, Vector2 origin, Vector2 max, PostingDto posting, bool isOwn, float scale)
     {
+        
+
         var pad = 10f * scale;
         var badgeY = max.Y - pad - (18f * scale);
         var cursorX = max.X - pad;
+
+        var tagCursorX = origin.X + pad * 2 + ImageSize;
+        foreach (int index in posting.Tags.Take(6))
+        {
+            var text = _lib[index].Text ?? "";
+            var color = _lib[index].BorderColor ?? UIColors.Get("LightlessPurple");
+            var badgeWidth = ImGui.CalcTextSize(text).X + (14f * scale);
+            tagCursorX += badgeWidth;
+            DrawBadge(draw, tagCursorX, badgeY, text, color, scale);
+            tagCursorX += 6f * scale;
+        }
+
+        if (posting.Tags.Length > 6)
+        {
+            var badgeWidth = ImGui.CalcTextSize("···").X + (14f * scale);
+            tagCursorX += badgeWidth;
+            DrawBadge(draw, tagCursorX, badgeY, "···", UIColors.Get("LightlessPurple"), scale);
+        }
+        
 
         if (!posting.Open)
         {
