@@ -662,7 +662,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 CacheApplyState,
                 RestoreApplyIntent,
                 () => _charaHandler,
-                ClearDownloadState));
+                ClearDownloadState,
+                () => _playerPerformanceConfigService.Current.OptimizeTexturesBeforeApply,
+                (hashes, token) => _textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
+                _playerPerformanceService.InvalidateEffectiveTextureSizes));
     }
 
     private PairApplyPenumbraStage CreateApplyPenumbraStage()
@@ -3405,7 +3408,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private void ScheduleOptimizationCompletionReapply(Guid applicationBase, CharacterData charaData, IReadOnlyCollection<string> textureHashes, IReadOnlyCollection<string> modelHashes, CancellationToken cancellationToken)
     {
         var config = _playerPerformanceConfigService.Current;
-        var textureOptimizationEnabled = PairOptimizationService.IsTextureOptimizationEnabled(config);
+
+        var textureOptimizationEnabled = PairOptimizationService.IsTextureOptimizationEnabled(config)
+            && !config.OptimizeTexturesBeforeApply; // skip reapply if we optimize before apply
         var modelOptimizationEnabled = config.EnableModelDecimation;
 
         if (!textureOptimizationEnabled && !modelOptimizationEnabled)
@@ -3425,7 +3430,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        CollectOptimizationHashesFromCharacterData(charaData, safeTextureHashes, safeModelHashes);
+        CollectOptimizationHashesFromCharacterData(charaData, safeTextureHashes, safeModelHashes, collectTextureHashes: textureOptimizationEnabled);
 
         var dataHash = charaData.DataHash.Value;
         _ = WaitForOptimizationAndReapplyAsync(applicationBase, safeTextureHashes, safeModelHashes, dataHash, cancellationToken);
@@ -3486,9 +3491,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private static void CollectOptimizationHashesFromCharacterData(
         CharacterData charaData,
         HashSet<string> textureHashes,
-        HashSet<string> modelHashes)
+        HashSet<string> modelHashes,
+        bool collectTextureHashes)
     {
-            foreach (var replacements in charaData.FileReplacements.Values)
+        foreach (var replacements in charaData.FileReplacements.Values)
         {
             foreach (var replacement in replacements)
             {
@@ -3517,7 +3523,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     }
                 }
 
-                if (hasTexturePath)
+                if (hasTexturePath && collectTextureHashes)
                 {
                     textureHashes.Add(replacement.Hash);
                 }

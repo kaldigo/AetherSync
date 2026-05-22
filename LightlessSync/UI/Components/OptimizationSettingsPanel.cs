@@ -66,6 +66,7 @@ public sealed class OptimizationSettingsPanel
                 SettingsSearchTarget.Create("Skip mipmaps for auto-compress", "skip mipmaps mipmap generation auto compress shimmering"),
                 SettingsSearchTarget.Create("Keep original texture files", "keep original textures downscale copy"),
                 SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip texture downscale"),
+                SettingsSearchTarget.Create("Optimize before apply", "synchronous texture optimization compress before apply redraw"),
                 SettingsSearchTarget.Create("Usage Summary", "vram original effective saved downscale usage counters"),
             ],
             OptimizationPanelSection.Model =>
@@ -146,6 +147,7 @@ public sealed class OptimizationSettingsPanel
         const string onlyUncompressedDesc = "When disabled, block-compressed textures can be downscaled too.";
         const string keepOriginalDesc = "Keeps the original texture alongside the downscaled copy.";
         const string skipPreferredDesc = "Leaves textures untouched for preferred/direct pairs.";
+        const string syncTextureDesc = "Finishes texture optimization before a synced character is drawn, instead of optimizing in the background and redrawing afterward. Eliminates the second redraw at the cost of a slightly longer initial apply.";
         DrawSectionIntro(
             FontAwesomeIcon.Images,
             UIColors.Get("LightlessYellow"),
@@ -341,6 +343,22 @@ public sealed class OptimizationSettingsPanel
                     }
                     UiSharedService.AttachToolTip($"{skipPreferredDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.SkipPreferredPairs ? "On" : "Off")}).");
                 }, skipPreferredDesc, searchAccent: UIColors.Get("LightlessYellow"));
+
+                DrawControlRow("Optimize before apply", () =>
+                {
+                    var optimizeBeforeApply = textureConfig.OptimizeTexturesBeforeApply;
+                    if (UiSharedService.ToggleSwitch("##texture-sync-optimize-before-apply", ref optimizeBeforeApply))
+                    {
+                        textureConfig.OptimizeTexturesBeforeApply = optimizeBeforeApply;
+                        _performanceConfigService.Save();
+                    }
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    {
+                        textureConfig.OptimizeTexturesBeforeApply = TextureOptimizationDefaults.OptimizeTexturesBeforeApply;
+                        _performanceConfigService.Save();
+                    }
+                    UiSharedService.AttachToolTip($"{syncTextureDesc}\nRight-click to reset to default ({(TextureOptimizationDefaults.OptimizeTexturesBeforeApply ? "On" : "Off")}).");
+                }, syncTextureDesc, searchAccent: UIColors.Get("LightlessYellow"));
             }
         }
 
