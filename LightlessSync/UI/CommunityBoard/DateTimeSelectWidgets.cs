@@ -162,9 +162,7 @@ public static class DateTimeSelectionWidgets
     
     public static bool DateTimePickerInLocalZone(string id, ref DateTime dt)
     {
-        DateTimeOffset dto = (dt.Kind == DateTimeKind.Utc) 
-            ? new DateTimeOffset(dt) 
-            : new DateTimeOffset(dt, TimeSpan.Zero); 
+        DateTimeOffset dto = new DateTimeOffset(dt);
 
         bool valueChanged = DateTimePickerInLocalZone(id, ref dto);
     
