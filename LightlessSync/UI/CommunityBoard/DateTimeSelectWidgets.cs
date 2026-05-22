@@ -168,7 +168,7 @@ public static class DateTimeSelectionWidgets
     
         if (valueChanged)
         {
-            dt = dto.UtcDateTime; 
+            dt = dto.LocalDateTime; 
         }
         return valueChanged;
     }
