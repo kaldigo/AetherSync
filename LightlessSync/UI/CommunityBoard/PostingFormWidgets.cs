@@ -122,52 +122,57 @@ internal static class PostingFormWidgets
 
         using (ImRaii.Disabled(disabled))
         {
-            var total = ImGui.GetContentRegionAvail().X;
-            var spacing = ImGui.GetStyle().ItemSpacing.X;
-            var monthWidth = 130f * scale;
-            var dayWidth = 60f * scale;
-            var yearWidth = 75f * scale;
-            var timeWidth = MathF.Max(80f * scale, total - monthWidth - dayWidth - yearWidth - (spacing * 4f) - (110f * scale));
-
-            var monthIdx = value.Month - 1;
-            ImGui.SetNextItemWidth(monthWidth);
-            if (ImGui.Combo("##month", ref monthIdx, MonthLabels, MonthLabels.Length))
-                value = SetSafeDate(value, value.Year, monthIdx + 1, value.Day, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            var dayIdx = value.Day - 1;
-            var daysInMonth = DateTime.DaysInMonth(value.Year, value.Month);
-            var dayLabels = new string[daysInMonth];
-            for (var i = 0; i < daysInMonth; i++)
-                dayLabels[i] = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            ImGui.SetNextItemWidth(dayWidth);
-            if (ImGui.Combo("##day", ref dayIdx, dayLabels, dayLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, dayIdx + 1, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            var year = value.Year;
-            ImGui.SetNextItemWidth(yearWidth);
-            if (ImGui.InputInt("##year", ref year, 0))
-                value = SetSafeDate(value, year, value.Month, value.Day, value.Hour, value.Minute);
-            ImGui.SameLine();
-
-            ImGui.TextUnformatted("at");
-            ImGui.SameLine();
-
-            var hour = value.Hour;
-            ImGui.SetNextItemWidth(timeWidth * 0.42f);
-            if (ImGui.Combo("##hour", ref hour, HourLabels, HourLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, value.Day, hour, value.Minute);
-            ImGui.SameLine();
-
-            ImGui.TextUnformatted(":");
-            ImGui.SameLine();
-
-            var minuteIdx = NearestMinuteIndex(value.Minute);
-            ImGui.SetNextItemWidth(timeWidth * 0.42f);
-            if (ImGui.Combo("##min", ref minuteIdx, MinuteLabels, MinuteLabels.Length))
-                value = SetSafeDate(value, value.Year, value.Month, value.Day, value.Hour, minuteIdx * 5);
+            DateTimeSelectionWidgets.DateTimePickerInLocalZone($"##dtselector_{label}", ref value);
         }
+
+        // using (ImRaii.Disabled(disabled))
+        // {
+        //     var total = ImGui.GetContentRegionAvail().X;
+        //     var spacing = ImGui.GetStyle().ItemSpacing.X;
+        //     var monthWidth = 130f * scale;
+        //     var dayWidth = 60f * scale;
+        //     var yearWidth = 75f * scale;
+        //     var timeWidth = MathF.Max(80f * scale, total - monthWidth - dayWidth - yearWidth - (spacing * 4f) - (110f * scale));
+        //
+        //     var monthIdx = value.Month - 1;
+        //     ImGui.SetNextItemWidth(monthWidth);
+        //     if (ImGui.Combo("##month", ref monthIdx, MonthLabels, MonthLabels.Length))
+        //         value = SetSafeDate(value, value.Year, monthIdx + 1, value.Day, value.Hour, value.Minute);
+        //     ImGui.SameLine();
+        //
+        //     var dayIdx = value.Day - 1;
+        //     var daysInMonth = DateTime.DaysInMonth(value.Year, value.Month);
+        //     var dayLabels = new string[daysInMonth];
+        //     for (var i = 0; i < daysInMonth; i++)
+        //         dayLabels[i] = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        //     ImGui.SetNextItemWidth(dayWidth);
+        //     if (ImGui.Combo("##day", ref dayIdx, dayLabels, dayLabels.Length))
+        //         value = SetSafeDate(value, value.Year, value.Month, dayIdx + 1, value.Hour, value.Minute);
+        //     ImGui.SameLine();
+        //
+        //     var year = value.Year;
+        //     ImGui.SetNextItemWidth(yearWidth);
+        //     if (ImGui.InputInt("##year", ref year, 0))
+        //         value = SetSafeDate(value, year, value.Month, value.Day, value.Hour, value.Minute);
+        //     ImGui.SameLine();
+        //
+        //     ImGui.TextUnformatted("at");
+        //     ImGui.SameLine();
+        //
+        //     var hour = value.Hour;
+        //     ImGui.SetNextItemWidth(timeWidth * 0.42f);
+        //     if (ImGui.Combo("##hour", ref hour, HourLabels, HourLabels.Length))
+        //         value = SetSafeDate(value, value.Year, value.Month, value.Day, hour, value.Minute);
+        //     ImGui.SameLine();
+        //
+        //     ImGui.TextUnformatted(":");
+        //     ImGui.SameLine();
+        //
+        //     var minuteIdx = NearestMinuteIndex(value.Minute);
+        //     ImGui.SetNextItemWidth(timeWidth * 0.42f);
+        //     if (ImGui.Combo("##min", ref minuteIdx, MinuteLabels, MinuteLabels.Length))
+        //         value = SetSafeDate(value, value.Year, value.Month, value.Day, value.Hour, minuteIdx * 5);
+        // }
 
         var delta = value - DateTime.Now;
         var relative = FormatRelative(delta);
