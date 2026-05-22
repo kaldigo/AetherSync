@@ -97,6 +97,7 @@ public class LightlessConfig : ILightlessConfiguration
     // Lightless Notification Configuration
     public bool UseLightlessNotifications { get; set; } = true;
     public bool ShowNotificationProgress { get; set; } = true;
+    public bool ShowNotificationInCombat { get; set; } = true;
     public NotificationLocation LightlessInfoNotification { get; set; } = NotificationLocation.LightlessUi;
     public NotificationLocation LightlessWarningNotification { get; set; } = NotificationLocation.LightlessUi;
     public NotificationLocation LightlessErrorNotification { get; set; } = NotificationLocation.ChatAndLightlessUi;

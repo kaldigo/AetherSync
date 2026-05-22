@@ -495,6 +495,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>(),
             notificationManager,
             chatGui,
+            condition,
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<PairUiService>(),

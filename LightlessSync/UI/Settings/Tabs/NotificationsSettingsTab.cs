@@ -436,6 +436,7 @@ public sealed class NotificationsSettingsTab
     private void DrawBasicSettings()
     {
         DrawMaxNotificationsCard();
+        DrawCombatNotifcationsCard();
         DrawNotificationBehaviorCard();
     }
 
@@ -466,6 +467,33 @@ public sealed class NotificationsSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Maximum number of notifications that can be shown at once.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawCombatNotifcationsCard()
+    {
+        const string title = "In combat notifications behavior";
+        var accent  = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        
+        bool showInCombat = _ctx.ConfigService.Current.ShowNotificationInCombat;
+
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##show-in-combat",
+            "Show notifications in combat",
+            ref showInCombat,
+            value =>
+            {
+                _ctx.ConfigService.Current.ShowNotificationInCombat = value;
+                _ctx.ConfigService.Save();
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Toggles the notifications system to be turned on/off during combat.");
 
         EndSettingsCard(title, accent, layout);
     }
