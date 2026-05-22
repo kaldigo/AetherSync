@@ -27,6 +27,7 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -74,6 +75,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private bool _isDirectoryWritable = false;
     private bool _isOneDrive = false;
     private bool _isPenumbraDirectory = false;
+    private bool _isExternalDrive = false;
     private bool _moodlesExists = false;
     private readonly Dictionary<string, DateTime> _oauthTokenExpiry = [];
     private bool _penumbraExists = false;
@@ -135,6 +137,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _localization.SetupWithLangCode("en");
 
         _isDirectoryWritable = IsDirectoryWritable(_configService.Current.CacheFolder);
+        _isExternalDrive = IsPathOnExternalDrive(_configService.Current.CacheFolder);
 
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
             _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", () =>
@@ -661,6 +664,125 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
             return false;
         }
+    }
+
+    private bool IsPathOnExternalDrive(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            if (_dalamudUtil.IsWine)
+            {
+                var resolved = LinuxProcessHelper.ResolvePaths(path).linuxPath;
+                if (!string.IsNullOrEmpty(resolved))
+                {
+                    if (resolved.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) ||
+                        resolved.StartsWith("/run/media/", StringComparison.OrdinalIgnoreCase) ||
+                        resolved.StartsWith("/mnt/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            var root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root)) return false;
+
+            var driveInfo = new DriveInfo(root);
+
+            if (driveInfo.DriveType == DriveType.Removable || driveInfo.DriveType == DriveType.Network)
+            {
+                return true;
+            }
+
+            if (OperatingSystem.IsWindows() && !_dalamudUtil.IsWine && driveInfo.DriveType == DriveType.Fixed)
+            {
+                return IsFixedDriveUsbWindows(root);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed to check if path {path} is on an external drive", path);
+        }
+        return false;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice, uint dwIoControlCode,
+        ref StoragePropertyQuery lpInBuffer, int nInBufferSize,
+        IntPtr lpOutBuffer, int nOutBufferSize,
+        out int lpBytesReturned, IntPtr lpOverlapped);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StoragePropertyQuery
+    {
+        public int PropertyId;
+        public int QueryType;
+        public byte AdditionalParameters;
+    }
+
+    private const uint _ioctlStorageQueryProperty = 0x002D1400;
+    private const uint _fileShareReadWrite = 0x00000003;
+    private const uint _openExisting = 3;
+
+    private const int _busTypeUsb = 7;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private bool IsFixedDriveUsbWindows(string driveLetter)
+    {
+        try
+        {
+            string devicePath = @"\\.\" + driveLetter.TrimEnd('\\');
+            using var handle = CreateFileW(devicePath, 0, _fileShareReadWrite,
+                IntPtr.Zero, _openExisting, 0, IntPtr.Zero);
+
+            if (handle.IsInvalid)
+            {
+                Logger.LogWarning("Failed to open device handle for drive {drive}, error: {err}",
+                    driveLetter, Marshal.GetLastWin32Error());
+                return false;
+            }
+
+            var query = new StoragePropertyQuery
+            {
+                PropertyId = 0,
+                QueryType = 0,
+            };
+
+            int bufferSize = 1024;
+            IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                if (DeviceIoControl(handle, _ioctlStorageQueryProperty,
+                    ref query, Marshal.SizeOf<StoragePropertyQuery>(),
+                    buffer, bufferSize, out _, IntPtr.Zero))
+                {
+                    int busType = Marshal.ReadInt32(buffer, 28);
+                    return busType is _busTypeUsb;
+                }
+                else
+                {
+                    Logger.LogWarning("DeviceIoControl failed for drive {drive}, error: {err}",
+                        driveLetter, Marshal.GetLastWin32Error());
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to check bus type for drive {drive}", driveLetter);
+        }
+        return false;
     }
 
     public static void ScaledNextItemWidth(float width)
@@ -1367,6 +1489,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
                     _isDirectoryWritable = IsDirectoryWritable(path);
                     _cacheDirectoryIsValidPath = PathRegex().IsMatch(path);
+                    _isExternalDrive = IsPathOnExternalDrive(path);
 
                     if (!string.IsNullOrEmpty(path)
                         && Directory.Exists(path)
@@ -1414,6 +1537,12 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
             ColorTextWrapped("Your selected directory contains illegal characters unreadable by FFXIV. " +
                              "Restrict yourself to latin letters (A-Z), underscores (_), dashes (-) and arabic numbers (0-9).", ImGuiColors.DalamudRed);
+        }
+
+        if (_isExternalDrive)
+        {
+            if (contentStartX.HasValue) ImGui.SetCursorPosX(contentStartX.Value);
+            ColorTextWrapped("Warning: The selected storage path is on an external or network drive. This can cause performance issues, stuttering, and slow loading times.", UIColors.Get("LightlessOrange"));
         }
 
         float maxCacheSize = (float)_configService.Current.MaxLocalCacheInGiB;
