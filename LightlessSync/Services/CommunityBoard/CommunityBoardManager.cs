@@ -17,6 +17,14 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     private IReadOnlyList<PostingDto> _postings = Array.Empty<PostingDto>();
     private World? _lastWorld;
     private DateTime _lastRefreshUtc = DateTime.MinValue;
+    private byte[]? _defaultImageBytes;
+    private byte[]? _defaultBannerBytes;
+
+    public byte[] DefaultImageBytes
+        => _defaultImageBytes ??= Convert.FromBase64String(LightlessProfileManager._lightlessLogo);
+
+    public byte[] DefaultBannerBytes
+        => _defaultBannerBytes ??= Convert.FromBase64String(LightlessProfileManager._lightlessBanner);
 
     public CommunityBoardManager(ILogger<CommunityBoardManager> logger, LightlessMediator mediator,
         ApiController apiController) : base(logger, mediator)

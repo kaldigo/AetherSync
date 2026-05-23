@@ -242,9 +242,13 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     {
         if (string.IsNullOrEmpty(_posting.ImageUrl))
         {
-            _textureWrap?.Dispose();
-            _textureWrap = null;
-            _lastBytes = Array.Empty<byte>();
+            var defaultBytes = _manager.DefaultImageBytes;
+            if (!_lastBytes.SequenceEqual(defaultBytes))
+            {
+                _textureWrap?.Dispose();
+                _lastBytes = defaultBytes;
+                _textureWrap = _uiSharedService.LoadImage(defaultBytes);
+            }
             return;
         }
 
@@ -272,9 +276,13 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     {
         if (string.IsNullOrEmpty(_posting.BannerImageUrl))
         {
-            _bannerTextureWrap?.Dispose();
-            _bannerTextureWrap = null;
-            _lastBannerBytes = Array.Empty<byte>();
+            var defaultBytes = _manager.DefaultBannerBytes;
+            if (!_lastBannerBytes.SequenceEqual(defaultBytes))
+            {
+                _bannerTextureWrap?.Dispose();
+                _lastBannerBytes = defaultBytes;
+                _bannerTextureWrap = _uiSharedService.LoadImage(defaultBytes);
+            }
             return;
         }
 

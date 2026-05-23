@@ -30,6 +30,7 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
     private readonly ConcurrentDictionary<Guid, IDalamudTextureWrap?> _cardTextures = new();
     private readonly ConcurrentDictionary<Guid, byte[]> _cardBytes = new();
     private readonly HashSet<Guid> _imageFetchInFlight = new();
+    private IDalamudTextureWrap? _defaultCardTexture;
 
     private readonly HashSet<World> _worldFilters = new();
     private string _searchQuery = string.Empty;
@@ -104,6 +105,8 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         _cardTextures.Clear();
         _cardBytes.Clear();
         _imageFetchInFlight.Clear();
+        _defaultCardTexture?.Dispose();
+        _defaultCardTexture = null;
     }
 
     protected override void DrawInternal()
@@ -198,7 +201,8 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
 
     private IDalamudTextureWrap? EnsureTexture(PostingDto posting)
     {
-        if (string.IsNullOrEmpty(posting.ImageUrl)) return null;
+        if (string.IsNullOrEmpty(posting.ImageUrl))
+            return _defaultCardTexture ??= _uiSharedService.LoadImage(_manager.DefaultImageBytes);
 
         if (_manager.TryGetImageBytes(posting, out var bytes))
         {
