@@ -82,6 +82,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
     public override void OnOpen()
     {
+        PostingFormWidgets.RerollTitleHint();
         _state = new PostingFormState();
         var playerWorld = ResolvePlayerWorld();
         if (playerWorld != null)

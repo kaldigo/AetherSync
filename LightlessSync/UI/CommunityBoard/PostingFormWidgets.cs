@@ -30,7 +30,10 @@ internal static class PostingFormWidgets
         "ie. Cake Eating Contest",
         "ie. Zura's DSR prog",
     ];
-    private static readonly string _titleHint = _titleHints[Random.Shared.Next(_titleHints.Length)];
+    private static string _titleHint = _titleHints[Random.Shared.Next(_titleHints.Length)];
+
+    public static void RerollTitleHint()
+        => _titleHint = _titleHints[Random.Shared.Next(_titleHints.Length)];
 
     public static void TitleInput(string id, ref string title)
     {
