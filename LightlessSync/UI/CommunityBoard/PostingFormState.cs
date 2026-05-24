@@ -97,13 +97,39 @@ internal sealed class PostingFormState
         SelectedTagIds.Clear();
         if (template.Tags is { Length: > 0 })
         {
-            foreach (var id in template.Tags) SelectedTagIds.Add(id);
+            foreach (var id in template.Tags.Take(5)) SelectedTagIds.Add(id);
         }
 
         if (template.World.HasValue)
             SelectedWorld = template.World.Value;
 
+        ApplySchedule(template);
+        ApplySyncshell(template);
+
         ApplyLocation(this, template.Location);
+    }
+
+    private void ApplySchedule(PostingTemplate template)
+    {
+        if (!template.StartTimeOfDay.HasValue || !template.EndTimeOfDay.HasValue) return;
+
+        var today = DateTime.Today;
+        var startLocal = DateTime.SpecifyKind(today.Add(template.StartTimeOfDay.Value), DateTimeKind.Local);
+        var endLocal = DateTime.SpecifyKind(today.Add(template.EndTimeOfDay.Value), DateTimeKind.Local);
+        if (endLocal <= startLocal) endLocal = endLocal.AddDays(1);
+
+        Start = new DateTimeOffset(startLocal).ToUniversalTime();
+        End = new DateTimeOffset(endLocal).ToUniversalTime();
+    }
+
+    private void ApplySyncshell(PostingTemplate template)
+    {
+        AttachGroup = template.AttachGroup;
+        AttachTempGroup = template.AttachGroup && template.AttachTempGroup;
+        SelectedOwnedGroupGid = template.AttachGroup && !template.AttachTempGroup ? template.OwnedGroupGid : null;
+        TempGroupPassword = template.AttachGroup && template.AttachTempGroup
+            ? template.TempGroupPassword ?? string.Empty
+            : string.Empty;
     }
 
     private static void ApplyLocation(PostingFormState state, PostingLocationDto? loc)

@@ -160,9 +160,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 PostingFormWidgets.TitleInput("##posting_title", ref _state.Title);
 
                 ImGuiHelpers.ScaledDummy(4f);
-                ImGui.TextUnformatted("Description");
-                ImGui.InputTextMultiline("##posting_desc", ref _state.Description, 1500,
-                    new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
+                PostingFormWidgets.DescriptionInput("##posting_desc", ref _state.Description);
             });
 
             PostingFormWidgets.Section("World", () =>
@@ -197,10 +195,18 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
             {
                 PostingFormWidgets.DateTimeRow("Starts", ref _state.Start);
                 ImGuiHelpers.ScaledDummy(4f);
+
+                var maxEnd = _state.Start.AddHours(24);
                 PostingFormWidgets.DateTimeRow("Ends", ref _state.End);
+                if (_state.End > maxEnd) _state.End = maxEnd;
+
+                ImGuiHelpers.ScaledDummy(4f);
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Clock, "Set as 24-hour event"))
+                    _state.End = _state.Start.AddHours(24);
+
                 ImGuiHelpers.ScaledDummy(2f);
                 using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
-                    ImGui.TextWrapped("End time cannot be changed after creation. Choose carefully.");
+                    ImGui.TextWrapped("Events can run up to 24 hours. End time cannot be changed after creation.");
             });
 
             PostingFormWidgets.Section("Visibility", () =>
@@ -307,6 +313,21 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         _state.ApplyFromTemplate(result.Template);
         var notes = new List<string>();
 
+        if (_state.AttachGroup && !_state.AttachTempGroup && !string.IsNullOrEmpty(_state.SelectedOwnedGroupGid))
+        {
+            var owned = _pairUiService.GetSnapshot().Groups
+                .Where(g => string.Equals(g.Owner.UID, _apiController.UID, StringComparison.Ordinal))
+                .Select(g => g.Group.GID)
+                .ToHashSet(StringComparer.Ordinal);
+            if (!owned.Contains(_state.SelectedOwnedGroupGid))
+            {
+                notes.Add($"owned syncshell '{_state.SelectedOwnedGroupGid}' not available, syncshell choice cleared");
+                _state.AttachGroup = false;
+                _state.AttachTempGroup = false;
+                _state.SelectedOwnedGroupGid = null;
+            }
+        }
+
         if (!string.IsNullOrEmpty(result.Template.ImageFileName))
         {
             if (result.ImageBytes is null)
@@ -372,7 +393,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         ImGui.PushTextWrapPos(wrapAt);
         using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
             ImGui.TextUnformatted("The image and banner files will be saved next to the JSON.");
-        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON — otherwise they will be ignored.");
+        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON... otherwise they will be ignored.");
         ImGui.PopTextWrapPos();
 
         ImGuiHelpers.ScaledDummy(8f);

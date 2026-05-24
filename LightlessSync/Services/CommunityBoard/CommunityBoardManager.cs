@@ -36,6 +36,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
             _postings = Array.Empty<PostingDto>();
             _imageBytesByEtag.Clear();
             _lastWorld = null;
+            _lastRefreshUtc = DateTime.MinValue;
             Mediator.Publish(new CommunityBoardUpdatedMessage());
         });
     }

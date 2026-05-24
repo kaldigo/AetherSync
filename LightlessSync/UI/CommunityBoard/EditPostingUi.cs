@@ -128,19 +128,21 @@ public class EditPostingUi : WindowMediatorSubscriberBase
                 PostingFormWidgets.TitleInput("##posting_edit_title", ref _state.Title);
 
                 ImGuiHelpers.ScaledDummy(4f);
-                ImGui.TextUnformatted("Description");
-                ImGui.InputTextMultiline("##posting_edit_desc", ref _state.Description, 1500,
-                    new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
+                PostingFormWidgets.DescriptionInput("##posting_edit_desc", ref _state.Description);
             });
 
             PostingFormWidgets.Section("Schedule", () =>
             {
+                var minStart = _state.End.AddHours(-24);
                 PostingFormWidgets.DateTimeRow("Starts", ref _state.Start);
+                if (_state.Start < minStart) _state.Start = minStart;
+                if (_state.Start > _state.End) _state.Start = _state.End;
+
                 ImGuiHelpers.ScaledDummy(4f);
                 PostingFormWidgets.DateTimeRow("Ends", ref _state.End, disabled: true);
                 ImGuiHelpers.ScaledDummy(2f);
                 using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.65f))
-                    ImGui.TextWrapped("End time is locked. Start time can still be moved (the 24h limit still applies on the server).");
+                    ImGui.TextWrapped("End time is locked. Start time can move within the 24-hour window before the end.");
             });
 
             PostingFormWidgets.Section("Visibility", () =>

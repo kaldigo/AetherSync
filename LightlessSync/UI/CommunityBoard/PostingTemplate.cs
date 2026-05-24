@@ -19,6 +19,14 @@ internal sealed class PostingTemplate
     public string? ImageFileName { get; set; }
     public string? BannerFileName { get; set; }
 
+    public TimeSpan? StartTimeOfDay { get; set; }
+    public TimeSpan? EndTimeOfDay { get; set; }
+
+    public bool AttachGroup { get; set; }
+    public bool AttachTempGroup { get; set; }
+    public string? OwnedGroupGid { get; set; }
+    public string? TempGroupPassword { get; set; }
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -36,6 +44,13 @@ internal sealed class PostingTemplate
             Tags = state.SelectedTagIds.ToArray(),
             World = state.SelectedWorld,
             Location = state.BuildLocation(),
+            StartTimeOfDay = state.Start.ToLocalTime().TimeOfDay,
+            EndTimeOfDay = state.End.ToLocalTime().TimeOfDay,
+            AttachGroup = state.AttachGroup,
+            AttachTempGroup = state.AttachGroup && state.AttachTempGroup,
+            OwnedGroupGid = state.AttachGroup && !state.AttachTempGroup ? state.SelectedOwnedGroupGid : null,
+            TempGroupPassword = state.AttachGroup && state.AttachTempGroup && !string.IsNullOrEmpty(state.TempGroupPassword)
+                ? state.TempGroupPassword : null,
         };
     }
 
@@ -49,6 +64,12 @@ internal sealed class PostingTemplate
             Tags = posting.Tags ?? Array.Empty<int>(),
             World = posting.ServerId,
             Location = posting.Location,
+            StartTimeOfDay = posting.StartTime.ToLocalTime().TimeOfDay,
+            EndTimeOfDay = posting.EndTime.ToLocalTime().TimeOfDay,
+            AttachGroup = posting.HasTempGroup || !string.IsNullOrEmpty(posting.GroupGID),
+            AttachTempGroup = posting.HasTempGroup,
+            OwnedGroupGid = posting.HasTempGroup ? null : posting.GroupGID,
+            TempGroupPassword = posting.HasTempGroup ? posting.TempGroupPW : null,
         };
     }
 

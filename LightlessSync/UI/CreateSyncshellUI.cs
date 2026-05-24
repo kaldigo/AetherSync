@@ -26,6 +26,7 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
 
     private bool _errorGroupCreate;
     private bool _isCreating;
+    private bool _usePassword = true;
     private GroupJoinDto? _lastCreatedGroup;
 
     public CreateSyncshellUI(
@@ -43,8 +44,8 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
 
         SizeConstraints = new()
         {
-            MinimumSize = new(540, 360),
-            MaximumSize = new(540, 360)
+            MinimumSize = new(540, 440),
+            MaximumSize = new(540, 440)
         };
 
         _animatedHeader.Height = 85f;
@@ -62,6 +63,7 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
         _lastCreatedGroup = null;
         _errorGroupCreate = false;
         _isCreating = false;
+        _usePassword = true;
     }
 
     protected override void DrawInternal()
@@ -134,9 +136,30 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
             ImGui.TextUnformatted(note);
         }
 
-        ImGuiHelpers.ScaledDummy(25f);
+        ImGuiHelpers.ScaledDummy(18f);
 
-        // Center Create Button
+        var passwordLabel = "Password protect this syncshell?";
+        var labelWidth = ImGui.CalcTextSize(passwordLabel).X + ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X;
+        ImGui.SetCursorPosX((contentWidth - labelWidth) * 0.5f);
+        ImGui.Checkbox(passwordLabel, ref _usePassword);
+
+        if (!_usePassword)
+        {
+            ImGuiHelpers.ScaledDummy(6f);
+            var warning = "WARNING: ANYONE with the syncshell ID will be able to join without a password.";
+            ImGui.SetCursorPosX((contentWidth - formWidth) * 0.5f);
+            using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.30f, 0.10f, 0.10f, 0.30f)))
+            using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f))
+            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10, 8)))
+            using (ImRaii.Child("##noPwWarn", new Vector2(formWidth, ImGui.CalcTextSize(warning).Y + 20f), false,
+                       ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+            {
+                UiSharedService.ColorTextWrapped(warning, UIColors.Get("LightlessYellow"));
+            }
+        }
+
+        ImGuiHelpers.ScaledDummy(14f);
+
         var btnText = _isCreating ? "Creating..." : "Create Syncshell";
         var btnIcon = _isCreating ? FontAwesomeIcon.Spinner : FontAwesomeIcon.Plus;
         var btnWidth = ImGui.CalcTextSize(btnText).X + 35f;
@@ -161,7 +184,7 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
             _isCreating = true;
             _errorGroupCreate = false;
 
-            _lastCreatedGroup = await _apiController.GroupCreate();
+            _lastCreatedGroup = await _apiController.GroupCreate(_usePassword);
         }
         catch (Exception ex)
         {
@@ -209,37 +232,45 @@ public class CreateSyncshellUI : WindowMediatorSubscriberBase
         var boxWidth = MathF.Max(200f, contentWidth - (40f * ImGuiHelpers.GlobalScale));
         ImGui.SetCursorPosX((contentWidth - boxWidth) * 0.5f);
 
+        var hasPassword = !string.IsNullOrEmpty(group.Password);
+        var boxHeight = hasPassword ? 85f : 55f;
+
         using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.18f, 0.14f, 0.04f, 0.35f)))
         using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.55f, 0.40f, 0.08f, 0.40f)))
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f))
         using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(15, 15)))
-        using (ImRaii.Child("##credentialsBox", new Vector2(boxWidth, 85f), true, ImGuiWindowFlags.NoScrollbar))
+        using (ImRaii.Child("##credentialsBox", new Vector2(boxWidth, boxHeight), true, ImGuiWindowFlags.NoScrollbar))
         {
             ImGui.TextDisabled("Syncshell ID:");
             ImGui.SameLine(160f);
             ImGui.TextUnformatted(group.Group.GID);
 
-            ImGuiHelpers.ScaledDummy(4f);
-
-            ImGui.TextDisabled("Syncshell Password:");
-            ImGui.SameLine(160f);
-            ImGui.TextColored(UIColors.Get("LightlessYellow"), group.Password);
-
-            ImGui.SameLine();
-
-            ImGui.SetCursorPosX(ImGui.GetWindowWidth() - 40f);
-            if (_uiSharedService.IconButton(FontAwesomeIcon.Copy))
+            if (hasPassword)
             {
-                ImGui.SetClipboardText(group.Password);
+                ImGuiHelpers.ScaledDummy(4f);
+
+                ImGui.TextDisabled("Syncshell Password:");
+                ImGui.SameLine(160f);
+                ImGui.TextColored(UIColors.Get("LightlessYellow"), group.Password);
+
+                ImGui.SameLine();
+
+                ImGui.SetCursorPosX(ImGui.GetWindowWidth() - 40f);
+                if (_uiSharedService.IconButton(FontAwesomeIcon.Copy))
+                {
+                    ImGui.SetClipboardText(group.Password);
+                }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Copy Password");
             }
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Copy Password");
         }
 
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.6f))
         {
             ImGuiHelpers.ScaledDummy(4f);
-            string pwdNote = "You can change this password later at any time.";
+            var pwdNote = hasPassword
+                ? "You can change this password later at any time."
+                : "No password... anyone with the ID can join. You can add one in the syncshell admin menu later.";
             ImGui.SetCursorPosX((contentWidth - ImGui.CalcTextSize(pwdNote).X) * 0.55f);
             ImGui.TextUnformatted(pwdNote);
         }

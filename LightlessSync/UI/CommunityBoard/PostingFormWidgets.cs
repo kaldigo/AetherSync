@@ -17,6 +17,8 @@ namespace LightlessSync.UI.CommunityBoard;
 internal static class PostingFormWidgets
 {
     public const int MaxTitleLength = 60;
+    public const int MaxDescriptionLength = 1500;
+    public const int MaxSelectedTags = 5;
 
     public static void TitleInput(string id, ref string title)
     {
@@ -39,6 +41,30 @@ internal static class PostingFormWidgets
         {
             using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
                 ImGui.TextUnformatted("Title is at the 60 character limit.");
+        }
+    }
+
+    public static void DescriptionInput(string id, ref string description)
+    {
+        ImGui.TextUnformatted("Description");
+        ImGui.SameLine();
+        var len = description?.Length ?? 0;
+
+        var color = len >= MaxDescriptionLength
+            ? UIColors.Get("LightlessYellow")
+            : len >= MaxDescriptionLength - 150
+                ? UIColors.Get("LightlessYellow") with { W = 0.7f }
+                : new Vector4(0.55f, 0.55f, 0.62f, 0.75f);
+        using (ImRaii.PushColor(ImGuiCol.Text, color))
+            ImGui.TextUnformatted($"({len} / {MaxDescriptionLength})");
+
+        ImGui.InputTextMultiline(id, ref description, MaxDescriptionLength,
+            new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
+
+        if (len >= MaxDescriptionLength)
+        {
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                ImGui.TextUnformatted($"Description is at the {MaxDescriptionLength} character limit.");
         }
     }
 
@@ -120,6 +146,12 @@ internal static class PostingFormWidgets
 
     public static void TagPicker(string id, HashSet<int> selected)
     {
+        var counterColor = selected.Count >= MaxSelectedTags
+            ? UIColors.Get("LightlessYellow")
+            : new Vector4(0.55f, 0.55f, 0.62f, 0.75f);
+        using (ImRaii.PushColor(ImGuiCol.Text, counterColor))
+            ImGui.TextUnformatted($"({selected.Count} / {MaxSelectedTags})");
+
         var lib = ProfileTagService.GetTagLibrary();
         using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 12f) * ImGuiHelpers.GlobalScale);
         using var box = ImRaii.Child(id, new Vector2(-1, 176f * ImGuiHelpers.GlobalScale), true);
@@ -128,6 +160,7 @@ internal static class PostingFormWidgets
         var rowWidth = ImGui.GetContentRegionAvail().X;
         var pillPad = 8f * ImGuiHelpers.GlobalScale;
         var cursorX = 0f;
+        var atLimit = selected.Count >= MaxSelectedTags;
 
         foreach (var (tagId, def) in lib)
         {
@@ -141,6 +174,8 @@ internal static class PostingFormWidgets
             }
 
             var isSelected = selected.Contains(tagId);
+            var disabled = atLimit && !isSelected;
+            using (ImRaii.Disabled(disabled))
             using (ImRaii.PushColor(ImGuiCol.Button, isSelected
                        ? (def.BorderColor ?? new Vector4(0.42f, 0.42f, 0.66f, 0.85f))
                        : new Vector4(0.16f, 0.16f, 0.19f, 0.85f)))
@@ -153,7 +188,7 @@ internal static class PostingFormWidgets
                 if (ImGui.Button($"{(isSelected ? "✓ " : string.Empty)}{label}##pick_{tagId}"))
                 {
                     if (isSelected) selected.Remove(tagId);
-                    else selected.Add(tagId);
+                    else if (selected.Count < MaxSelectedTags) selected.Add(tagId);
                 }
             }
             ImGui.SameLine(0f, 4f);
@@ -190,7 +225,7 @@ internal static class PostingFormWidgets
         else if (editMode && state.AttachGroup)
         {
             using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.6f))
-                ImGui.TextWrapped("Heads up — once you save this posting with a syncshell attached, you won't be able to remove or swap it.");
+                ImGui.TextWrapped("Heads up - once you save this posting with a syncshell attached, you won't be able to remove or swap it.");
         }
 
         if (!state.AttachGroup) return;
@@ -231,6 +266,17 @@ internal static class PostingFormWidgets
         }
         else
         {
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.85f))
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                ImGui.TextWrapped("A temporary syncshell will be created 12 hours before the start time of the posting, or at the moment of posting if the event is sooner (max lifetime 36 hours).");
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.75f))
+            {
+                ImGui.BulletText("It will appear as \"EVT-\" instead of \"LLS-\" in syncshell lists.");
+                ImGui.BulletText("It starts OPEN for invite; you can restrict joining from the syncshell admin menu after it is created.");
+                ImGui.BulletText("There is no user cap for temporary syncshells.");
+            }
+            ImGuiHelpers.ScaledDummy(4f);
+
             ImGui.TextUnformatted("Temporary syncshell password");
             ImGui.SameLine();
             using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(0.55f, 0.55f, 0.60f, 0.85f)))

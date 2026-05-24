@@ -545,7 +545,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                     };
                     var ward = loc.WardId == 0 ? 1u : loc.WardId;
                     var sub = loc.IsSubDivision || loc.Division == 2 ? " (subdivision)" : string.Empty;
-                    var locked = loc.IsHouseLocked ? " — locked" : string.Empty;
+                    var locked = loc.IsHouseLocked ? " - locked" : string.Empty;
                     if (loc.HouseId == 100)
                         return $"{districtName} Ward {ward} apartment, room {loc.RoomId}{sub}{locked}";
                     return $"{districtName} Ward {ward} plot {loc.PlotId}{sub}{locked}";
@@ -1017,7 +1017,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         ImGui.PushTextWrapPos(wrapAt);
         using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
             ImGui.TextUnformatted("The image and banner files will be saved next to the JSON.");
-        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON — otherwise they will be ignored.");
+        ImGui.TextUnformatted("When re-importing, those files must remain in the same folder as the JSON... otherwise they will be ignored.");
         ImGui.PopTextWrapPos();
 
         ImGuiHelpers.ScaledDummy(8f);

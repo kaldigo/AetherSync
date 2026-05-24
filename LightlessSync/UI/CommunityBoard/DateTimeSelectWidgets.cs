@@ -8,6 +8,16 @@ public static class DateTimeSelectionWidgets
 {
     private static readonly Dictionary<uint, DateTimeOffset> _calendarStates = new();
 
+    private static readonly string[] HourLabels = Enumerable.Range(0, 24)
+        .Select(h => h.ToString("00", CultureInfo.InvariantCulture)).ToArray();
+    private static readonly string[] QuarterMinuteLabels = { "00", "15", "30", "45" };
+
+    private static int NearestQuarterIndex(int minute)
+    {
+        var idx = (int)Math.Round(minute / 15f);
+        return Math.Clamp(idx, 0, 3);
+    }
+
     private static bool DatePicker(string id, ref DateTimeOffset selectedDate)
     {
         uint widgetId = ImGui.GetID(id);
@@ -122,23 +132,22 @@ public static class DateTimeSelectionWidgets
             }
             ImGui.Separator();
 
-            int hour = dt.Hour;
-            int minute = dt.Minute;
-            int second = dt.Second;
+            int hour = Math.Clamp(dt.Hour, 0, 23);
+            int minuteIdx = NearestQuarterIndex(dt.Minute);
             bool timeUpdated = false;
 
-            ImGui.PushItemWidth(120);
-            if (ImGui.DragInt("###hour", ref hour, 1f, 0, 23, "%02d")) timeUpdated = true;
+            ImGui.PushItemWidth(70);
+            if (ImGui.Combo("###hour", ref hour, HourLabels, HourLabels.Length)) timeUpdated = true;
             ImGui.SameLine();
             ImGui.TextUnformatted(":");
             ImGui.SameLine();
-            if (ImGui.DragInt("###minute", ref minute, 1f, 0, 59, "%02d")) timeUpdated = true;
+            if (ImGui.Combo("###minute", ref minuteIdx, QuarterMinuteLabels, QuarterMinuteLabels.Length)) timeUpdated = true;
             ImGui.PopItemWidth();
 
             if (timeUpdated)
             {
                 dt = new DateTimeOffset(dt.Year, dt.Month, dt.Day,
-                    Math.Clamp(hour, 0, 23), Math.Clamp(minute, 0, 59), 0,
+                    Math.Clamp(hour, 0, 23), minuteIdx * 15, 0,
                     dt.Offset);
                 valueChanged = true;
             }
