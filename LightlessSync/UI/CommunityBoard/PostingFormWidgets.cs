@@ -20,6 +20,18 @@ internal static class PostingFormWidgets
     public const int MaxDescriptionLength = 1500;
     public const int MaxSelectedTags = 5;
 
+    private static readonly string[] _titleHints =
+    [
+        "ie. Party at Bunny's House!",
+        "ie. Bunny's Bonfire Bonanza!",
+        "ie. Raccoon's Cyberpunk Beach Party",
+        "ie. Goblin Forest Feast",
+        "ie. Honk Music Festival",
+        "ie. Cake Eating Contest",
+        "ie. Zura's DSR prog",
+    ];
+    private static readonly string _titleHint = _titleHints[Random.Shared.Next(_titleHints.Length)];
+
     public static void TitleInput(string id, ref string title)
     {
         ImGui.TextUnformatted("Title");
@@ -35,7 +47,7 @@ internal static class PostingFormWidgets
             ImGui.TextUnformatted($"({len} / {MaxTitleLength})");
 
         ImGui.SetNextItemWidth(-1f);
-        ImGui.InputTextWithHint(id, "What's happening?", ref title, MaxTitleLength);
+        ImGui.InputTextWithHint(id, _titleHint, ref title, MaxTitleLength);
 
         if (len >= MaxTitleLength)
         {

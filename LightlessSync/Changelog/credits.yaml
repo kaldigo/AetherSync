@@ -5,8 +5,6 @@ credits:
         role: "Developer"
       - name: "Cake"
         role: "Developer"
-      - name: "Celine"
-        role: "Developer"
       - name: "Choco"
         role: "Developer"
       - name: "Drovolon"
@@ -24,8 +22,6 @@ credits:
     items:
       - name: "Crow"
         role: "Moderator"
-      - name: "Faith"
-        role: "Moderator"
       - name: "Kiwiwiwi"
         role: "Moderator"
       - name: "Kruwu"
@@ -37,6 +33,14 @@ credits:
       - name: "Metaknight"
         role: "Moderator"
       - name: "Minmoose"
+        role: "Moderator"
+      
+
+  - category: "Lightless Alumnus"
+    items:
+      - name: "Faith"
+        role: "Moderator"
+      - name: "Nihal"
         role: "Moderator"
       - name: "Tani"
         role: "Moderator"
