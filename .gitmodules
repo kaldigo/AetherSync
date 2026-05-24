@@ -16,3 +16,6 @@
 [submodule "Luna"]
 	path = Luna
 	url = https://github.com/Ottermandias/Luna
+[submodule "ASCF"]
+	path = ASCF
+	url = https://github.com/Abelfreyja/ASCF.git

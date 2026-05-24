@@ -171,6 +171,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public bool ServerAlive => ServerState is ServerState.Connected or ServerState.RateLimited or ServerState.Unauthorized or ServerState.Disconnected;
 
     public ServerInfo ServerInfo => _connectionDto?.ServerInfo ?? new ServerInfo();
+    public ServerCapabilitiesDto ServerCapabilities => _connectionDto?.ServerCapabilities ?? new ServerCapabilitiesDto();
 
     public ServerState ServerState
     {
