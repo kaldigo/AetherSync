@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.ImGuiFileDialog;
@@ -43,6 +43,8 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     private bool _filterWorldOnly = false;
     private string _gposeTarget = string.Empty;
     private bool _hasValidGposeTarget;
+    private nint _gposeTargetAddress = nint.Zero;
+    private bool _gposeCheckRunning = false;
     private string _importCode = string.Empty;
     private bool _isHandlingSelf = false;
     private DateTime _lastFavoriteUpdateTime = DateTime.UtcNow;
@@ -101,6 +103,11 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             _sharedWithYouOwnerFilter = msg.UserData.AliasOrUID;
             UpdateFilteredItems();
         });
+        Mediator.Subscribe<FrameworkUpdateMessage>(this, (_msg) =>
+        {
+            if (!IsOpen) return;
+            _ = UpdateGposeTargetAsync();
+        });
     }
 
     private bool _openDataApplicationShared = false;
@@ -132,11 +139,38 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _charaDataNearbyManager.ComputeNearbyData = false;
         _openComboHybridId = null;
         _openComboHybridEntries = null;
+        _gposeTargetAddress = nint.Zero;
+        _gposeTarget = string.Empty;
+        _hasValidGposeTarget = false;
     }
 
     public override void OnOpen()
     {
         _closalCts = _closalCts.CancelRecreate();
+        _ = UpdateGposeTargetAsync();
+    }
+
+    private async Task UpdateGposeTargetAsync()
+    {
+        if (_gposeCheckRunning) return;
+        _gposeCheckRunning = true;
+        try
+        {
+            var (canApply, targetName) = await _charaDataManager.CanApplyInGpose().ConfigureAwait(false);
+            _hasValidGposeTarget = canApply;
+            _gposeTarget = targetName;
+
+            var targetObj = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
+            _gposeTargetAddress = targetObj?.Address ?? nint.Zero;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error updating GPose target");
+        }
+        finally
+        {
+            _gposeCheckRunning = false;
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -168,7 +202,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             UpdateFilteredFavorites();
         }
 
-        (_hasValidGposeTarget, _gposeTarget) = _charaDataManager.CanApplyInGpose().GetAwaiter().GetResult();
+        // Handled asynchronously via FrameworkUpdateMessage cache
 
         if (!_charaDataManager.BrioAvailable)
         {
@@ -386,7 +420,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 UiSharedService.AttachToolTip($"Target the GPose Character {CharaName(actor.Name.TextValue)}");
                 ImGui.AlignTextToFramePadding();
                 var pos = ImGui.GetCursorPosX();
-                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue"), actor.Address == (_dalamudUtilService.GetGposeTargetGameObjectAsync().GetAwaiter().GetResult()?.Address ?? nint.Zero)))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue"), actor.Address == _gposeTargetAddress))
                 {
                     ImGui.TextUnformatted(CharaName(actor.Name.TextValue));
                 }
