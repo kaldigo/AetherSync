@@ -3,6 +3,8 @@ using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.OAuth;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -105,6 +107,9 @@ public class ServerConfigurationManager
     }
 
     public (string OAuthToken, string UID)? GetOAuth2(out bool hasMulti, int serverIdx = -1)
+        => GetOAuth2(out hasMulti, out _, serverIdx);
+
+    public (string OAuthToken, string UID)? GetOAuth2(out bool hasMulti, out OAuthMisconfigReason reason, int serverIdx = -1)
     {
         ServerStorage? currentServer;
         currentServer = serverIdx == -1 ? CurrentServer : GetServerByIndex(serverIdx);
@@ -114,6 +119,7 @@ public class ServerConfigurationManager
             Save();
         }
         hasMulti = false;
+        reason = OAuthMisconfigReason.None;
 
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
@@ -127,9 +133,17 @@ public class ServerConfigurationManager
             return null;
         }
 
+        if (string.IsNullOrEmpty(currentServer.OAuthToken))
+        {
+            _logger.LogTrace("GetOAuth2 accessed, returning null because no OAuth token is set on {server}", currentServer.ServerName);
+            reason = OAuthMisconfigReason.NotSignedIn;
+            return null;
+        }
+
         if (auth.Count == 0)
         {
             _logger.LogTrace("GetOAuth2 accessed, returning null because no set up characters for {chara} on {world}", charaName, worldId);
+            reason = OAuthMisconfigReason.CharacterNotRegistered;
             return null;
         }
 
@@ -140,15 +154,15 @@ public class ServerConfigurationManager
             Save();
         }
 
-        if (!string.IsNullOrEmpty(auth.Single().UID) && !string.IsNullOrEmpty(currentServer.OAuthToken))
+        if (string.IsNullOrEmpty(auth.Single().UID))
         {
-            _logger.LogTrace("GetOAuth2 accessed, returning {key} ({keyValue}) for {chara} on {world}", auth.Single().UID, string.Join("", currentServer.OAuthToken.Take(10)), charaName, worldId);
-            return (currentServer.OAuthToken, auth.Single().UID!);
+            _logger.LogTrace("GetOAuth2 accessed, returning null because no UID is assigned for {chara} on {world}", charaName, worldId);
+            reason = OAuthMisconfigReason.UidNotAssigned;
+            return null;
         }
 
-        _logger.LogTrace("GetOAuth2 accessed, returning null because no UID found for {chara} on {world} or OAuthToken is not configured.", charaName, worldId);
-
-        return null;
+        _logger.LogTrace("GetOAuth2 accessed, returning {key} ({keyValue}) for {chara} on {world}", auth.Single().UID, string.Join("", currentServer.OAuthToken.Take(10)), charaName, worldId);
+        return (currentServer.OAuthToken, auth.Single().UID!);
     }
 
     public string? GetSecretKey(out bool hasMulti, int serverIdx = -1)
@@ -344,6 +358,7 @@ public class ServerConfigurationManager
         var caller = new StackTrace().GetFrame(1)?.GetMethod()?.ReflectedType?.Name ?? "Unknown";
         _logger.LogDebug("{caller} Calling config save", caller);
         _configService.Save();
+        _lightlessMediator.Publish(new LightlessConfigurationSavedMessage());
     }
 
     public void SelectServer(int idx)
@@ -739,59 +754,81 @@ public class ServerConfigurationManager
             && string.Equals(existingUri, normalizedUri, StringComparison.OrdinalIgnoreCase));
     }
 
-    public async Task<Dictionary<string, string>> GetOAuthUidsAsync(string serverUri, string token)
+    // Returns null on any failure (bad token/URI, non-2xx, transport error).
+    //
+    // On 401 specifically, invalidates the OAuth session.
+    public async Task<Dictionary<string, string>?> GetOAuthUidsAsync(ServerStorage server)
     {
         try
         {
-            if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out _)
-                || !ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
-                return [];
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(server.OAuthToken, out _)
+                || !ServerConfigurationMaintenance.TryGetHttpBaseUri(server.ServerUri, out var baseUri))
+                return null;
 
             var oauthCheckUri = LightlessAuth.GetUIDsFullPath(baseUri);
             using var request = new HttpRequestMessage(HttpMethod.Get, oauthCheckUri);
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", server.OAuthToken);
             using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var failure = AuthFailureClassifier.FromResponse(response.StatusCode, body);
+            if (failure.ShouldInvalidateOAuthSession)
+            {
+                _logger.LogWarning("Failure getting UIDs, server returned Unauthorized");
+                InvalidateOAuthSession(server);
+                return null;
+            }
+            if (failure.Kind != AuthFailureKind.None)
             {
                 _logger.LogWarning("Failure getting UIDs, server returned {status}", response.StatusCode);
-                return [];
+                return null;
             }
 
-            var responseStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            return await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(responseStream).ConfigureAwait(false) ?? [];
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(body) ?? [];
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failure getting UIDs");
-            return [];
+            return null;
         }
     }
 
-    public Task<Uri?> CheckDiscordOAuth(string serverUri)
+    public void InvalidateOAuthSession(ServerStorage server)
+    {
+        if (string.IsNullOrEmpty(server.OAuthToken)) return;
+        server.OAuthToken = null;
+        Save();
+    }
+
+    public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
 
     public Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token)
         => GetOAuthTokenAsync(discordAuthUri, serverUri, TimeSpan.FromSeconds(60), LightlessAuth.GetDiscordOAuthTokenFullPath, "Discord", token);
 
-    public Task<Uri?> CheckXIVAuthOAuth(string serverUri)
+    public Task<ProviderCapability> CheckXIVAuthOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
 
     public Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token)
         => GetOAuthTokenAsync(xivAuthUri, serverUri, TimeSpan.FromSeconds(120), LightlessAuth.GetXIVAuthTokenFullPath, "XIVAuth", token);
 
-    private async Task<Uri?> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
+    private async Task<ProviderCapability> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
+        var now = DateTime.UtcNow;
         try
         {
             if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverUri, out var baseUri))
-                return null;
+                return ProviderCapability.OfUnknown(now); // treating as transient
 
-            return await _httpClient.GetFromJsonAsync<Uri?>(endpointFactory(baseUri)).ConfigureAwait(false);
+            var uri = await _httpClient.GetFromJsonAsync<Uri?>(endpointFactory(baseUri)).ConfigureAwait(false);
+            return uri is null
+                ? ProviderCapability.OfUnsupported(now)
+                : ProviderCapability.OfSupported(uri, now);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failure checking for {provider}", providerName);
-            return null;
+            return ProviderCapability.OfUnknown(now);
         }
     }
 

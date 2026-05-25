@@ -13,6 +13,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
@@ -80,6 +81,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly ITextureProvider _textureProvider;
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
+    private readonly OAuth2StatusPanel _oauthPanel;
 
     #endregion
 
@@ -157,7 +159,9 @@ public class CompactUi : WindowMediatorSubscriberBase
         ZoneChatUi zoneChatUi,
         TextureProcessingQueue textureProcessingQueue,
         ModelProcessingQueue modelProcessingQueue,
-        ITextureProvider textureProvider)
+        ITextureProvider textureProvider,
+        OAuth2StatusPanel oauthPanel,
+        OAuth2StateService oauthState)
         : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
@@ -180,6 +184,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         _broadcastService = broadcastService;
         _dalamudUtilService = dalamudUtilService;
         _zoneChatUi = zoneChatUi;
+        _oauthPanel = oauthPanel;
             _tabMenu = new TopTabMenu(
             Mediator,
             _apiController,
@@ -1308,14 +1313,42 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private BannerContent CreateCompactServerStateBannerContent()
     {
-        return new BannerContent(
+        var state = _apiController.ServerState;
+        var baseContent = new BannerContent(
             "compact-warning-server-state",
-            _apiController.ServerState.GetUidText(_apiController.DisplayName),
-            _apiController.ServerState.GetServerError(_apiController.AuthFailureMessage),
-            _apiController.ServerState.GetUidColor())
+            state.GetUidText(_apiController.DisplayName),
+            state.GetServerError(_apiController.AuthFailureMessage),
+            state.GetUidColor());
+
+        var server = _serverManager.CurrentServer;
+        switch (state)
         {
-            Button = CreateCompactConnectBannerButton(),
-        };
+            case ServerState.OAuthNotSignedIn:
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: false) };
+
+            case ServerState.OAuthLoginTokenStale:
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: true) };
+
+            case ServerState.OAuthCharacterNotRegistered:
+                return baseContent with { Button = _oauthPanel.CreateAddCharacterBannerButton(server) };
+
+            case ServerState.OAuthUidNotAssigned:
+                return baseContent with
+                {
+                    CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
+                };
+
+            case ServerState.Unauthorized when server.UseOAuth2:
+                // 401s invalidate the OAuth session, so show the sign-in button now
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: true) };
+
+            case ServerState.Forbidden:
+                // No way to recover from Forbidden, either their Discord/Xivauth account(s) are gone
+                // or they've been banned from the service. But re-signing in isn't going to help.
+                return baseContent;
+        }
+
+        return baseContent with { Button = CreateCompactConnectBannerButton() };
     }
 
     private BannerContent CreateCompactDisconnectedBannerContent()
@@ -1345,7 +1378,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private BannerButton? CreateCompactConnectBannerButton()
     {
-        if (_apiController.ServerState is ServerState.Reconnecting or ServerState.Disconnecting)
+        if (_apiController.ServerState is ServerState.Disconnecting)
         {
             return null;
         }
@@ -1386,7 +1419,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private void DrawConnectButton(float screenY, float textHeight)
     {
-        if (_apiController.ServerState is ServerState.Reconnecting or ServerState.Disconnecting)
+        if (_apiController.ServerState is ServerState.Disconnecting)
         {
             return;
         }

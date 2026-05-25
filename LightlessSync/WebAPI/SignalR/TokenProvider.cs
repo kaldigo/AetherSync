@@ -4,6 +4,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
@@ -143,10 +144,10 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             _logger.LogError(ex, "GetNewToken: Failure to get token");
 
             if (isRenewal)
-                Mediator.Publish(new NotificationMessage("Error refreshing token", "Your authentication token could not be renewed. Try reconnecting to Lightless manually.",
+                Mediator.Publish(new NotificationMessage("Session expired", "Your sign-in session expired. Open Lightless (/light) to sign in again.",
                 NotificationType.Error));
             else
-                Mediator.Publish(new NotificationMessage("Error generating token", "Your authentication token could not be generated. Check Lightless Main UI (/light in chat) to see the error message.",
+                Mediator.Publish(new NotificationMessage("Sign-in failed", "Couldn't sign in to Lightless. Open Lightless (/light) to see the error.",
                 NotificationType.Error));
             Mediator.Publish(new DisconnectedMessage());
             throw new LightlessAuthFailureException(response);
@@ -282,8 +283,11 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         if (!result.IsSuccessStatusCode)
         {
             _logger.LogWarning("Could not renew OAuth2 Login token, error code {error}", result.StatusCode);
-            currentServer.OAuthToken = null;
-            _serverManager.Save();
+            var failure = AuthFailureClassifier.FromResponse(result.StatusCode, body: null);
+            if (failure.ShouldInvalidateOAuthSession)
+            {
+                _serverManager.InvalidateOAuthSession(currentServer);
+            }
             return false;
         }
 

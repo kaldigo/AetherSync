@@ -150,6 +150,7 @@ public record GroupProfileOpenStandaloneMessage(GroupData Group) : MessageBase;
 public record OpenGroupProfileEditorMessage(GroupFullInfoDto Group) : MessageBase;
 public record CloseGroupProfilePreviewMessage(GroupFullInfoDto Group) : MessageBase;
 public record ActiveServerChangedMessage(string ServerUrl) : MessageBase;
+public record LightlessConfigurationSavedMessage : MessageBase;
 public record OpenSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData ProfileData, string HashedCid) : MessageBase;

@@ -134,6 +134,12 @@ internal static class PluginHostFactory
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
+        services.AddSingleton<Services.OAuth.OAuth2TokenInspector>();
+        services.AddSingleton<Services.OAuth.OAuth2CapabilityProbe>();
+        services.AddSingleton<Services.OAuth.OAuth2SignInCoordinator>();
+        services.AddSingleton<Services.OAuth.OAuth2UidDirectory>();
+        services.AddSingleton<Services.OAuth.OAuth2StateService>();
+        services.AddTransient<OAuth2StatusPanel>();
         services.AddSingleton<ProfileTagService>();
         services.AddSingleton<ApiController>();
         services.AddSingleton<PerformanceCollectorService>();
@@ -775,7 +781,6 @@ internal static class PluginHostFactory
             textureProvider,
             sp.GetRequiredService<Dalamud.Localization>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<TokenProvider>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>()));
 
