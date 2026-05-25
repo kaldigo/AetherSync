@@ -730,6 +730,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         if (IsBlacklisted(dto.User.UID))
         {
+            Logger.LogWarning("Dropping server-pushed AddUserPair for blacklisted UID {uid}; pair will be missing from the registry and subsequent updates for this user will fail until they are unblacklisted", dto.User.UID);
             RemovePairCompletely(dto.User.UID);
             return;
         }
