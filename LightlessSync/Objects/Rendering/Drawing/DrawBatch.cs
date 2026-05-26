@@ -43,6 +43,9 @@ internal sealed class DrawBatch
     }
 
     public void AddScreenLine(Vector2 start, Vector2 end, Vector4 color, float thickness)
+        => AddScreenLine(start, end, color, thickness, ScreenLineCaps.Both);
+
+    public void AddScreenLine(Vector2 start, Vector2 end, Vector4 color, float thickness, ScreenLineCaps caps)
     {
         if (!HasVisibleColor(color)
             || thickness <= 0f
@@ -52,8 +55,49 @@ internal sealed class DrawBatch
             return;
         }
 
-        _screenPrimitives.Add(new ScreenPrimitive(ScreenPrimitiveKind.Line, start, end, default, color, thickness));
+        AddScreenLineUnchecked(start, end, color, thickness, caps, start, end);
     }
+
+    public void AddScreenJoinedLine(
+        Vector2 previous,
+        Vector2 start,
+        Vector2 end,
+        Vector2 next,
+        Vector4 color,
+        float thickness,
+        ScreenLineCaps caps)
+    {
+        if (!HasVisibleColor(color)
+            || thickness <= 0f
+            || !ObjectMathUtility.IsFinite(previous)
+            || !ObjectMathUtility.IsFinite(start)
+            || !ObjectMathUtility.IsFinite(end)
+            || !ObjectMathUtility.IsFinite(next))
+        {
+            return;
+        }
+
+        AddScreenLineUnchecked(start, end, color, thickness, caps, previous, next);
+    }
+
+    private void AddScreenLineUnchecked(
+        Vector2 start,
+        Vector2 end,
+        Vector4 color,
+        float thickness,
+        ScreenLineCaps caps,
+        Vector2 previous,
+        Vector2 next)
+        => _screenPrimitives.Add(new ScreenPrimitive(
+            ScreenPrimitiveKind.Line,
+            start,
+            end,
+            default,
+            color,
+            thickness,
+            caps,
+            previous,
+            next));
 
     public void AddScreenTriangle(Vector2 first, Vector2 second, Vector2 third, Vector4 color)
     {
@@ -65,7 +109,7 @@ internal sealed class DrawBatch
             return;
         }
 
-        _screenPrimitives.Add(new ScreenPrimitive(ScreenPrimitiveKind.Triangle, first, second, third, color, 0f));
+        _screenPrimitives.Add(new ScreenPrimitive(ScreenPrimitiveKind.Triangle, first, second, third, color, 0f, ScreenLineCaps.None, default, default));
     }
 
     public void AddScreenRectFilled(Vector2 min, Vector2 max, Vector4 color)
@@ -112,12 +156,23 @@ internal sealed class DrawBatch
         }
 
         var clampedSegments = Math.Clamp(segments, 8, 128);
-        var previous = ResolveCirclePoint(center, radius, 0, clampedSegments);
-        for (var index = 1; index <= clampedSegments; ++index)
+        var previous = ResolveCirclePoint(center, radius, -1, clampedSegments);
+        var start = ResolveCirclePoint(center, radius, 0, clampedSegments);
+        var end = ResolveCirclePoint(center, radius, 1, clampedSegments);
+        for (var index = 0; index < clampedSegments; ++index)
         {
-            var next = ResolveCirclePoint(center, radius, index, clampedSegments);
-            AddScreenLine(previous, next, color, thickness);
-            previous = next;
+            var next = ResolveCirclePoint(center, radius, index + 2, clampedSegments);
+            AddScreenJoinedLine(
+                previous,
+                start,
+                end,
+                next,
+                color,
+                thickness,
+                ScreenLineCaps.None);
+            previous = start;
+            start = end;
+            end = next;
         }
     }
 
@@ -174,4 +229,7 @@ internal readonly record struct ScreenPrimitive(
     Vector2 Second,
     Vector2 Third,
     Vector4 Color,
-    float Thickness);
+    float Thickness,
+    ScreenLineCaps Caps,
+    Vector2 Previous,
+    Vector2 Next);

@@ -1,7 +1,6 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
-using LightlessSync.Objects.Filesystem.Configuration;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
@@ -41,7 +40,7 @@ internal sealed unsafe class PrimitiveService : IDisposable
     private PrimitiveCommandBindings? _bindings;
     private Hook<ContextSetRenderTargetsDelegate>? _setRenderTargetsHook;
     private ContextSetRenderTargetsDelegate? _setRenderTargetsOriginal;
-    private DrawDepthMode _drawDepthMode;
+    private PrimitiveDrawState _drawState;
     private bool _hookDisposeInProgress;
     private bool _resolveFailed;
     private bool _hookFailed;
@@ -65,15 +64,14 @@ internal sealed unsafe class PrimitiveService : IDisposable
 
     public bool Commit(
         PrimitiveCommandList commands,
-        DrawDepthMode depthMode,
-        bool drawOverGameUi)
+        PrimitiveDrawState state)
     {
         if (_disposeState.IsDisposing)
         {
             return false;
         }
 
-        return _commands.Commit(commands, depthMode, drawOverGameUi) && TryEnableHook();
+        return _commands.Commit(commands, state) && TryEnableHook();
     }
 
     public void Dispose()
@@ -287,20 +285,21 @@ internal sealed unsafe class PrimitiveService : IDisposable
 
         try
         {
-            if (!_commands.TryCopyLiveTo(_drawCommands, out _drawDepthMode))
+            if (!_commands.TryCopyLiveTo(_drawCommands, out _drawState))
             {
                 return;
             }
 
-            if (_renderer.Draw(_drawCommands.Lines, _drawCommands.Points, _drawCommands.Screens, _drawDepthMode)
+            if (_renderer.Draw(_drawCommands.Lines, _drawCommands.Points, _drawCommands.Screens, _drawState)
                 && Interlocked.Exchange(ref _loggedDrawSuccess, 1) == 0)
             {
                 _logger.LogInformation(
-                    "native primitive drawing submitted first callback batch with {LineCount} lines, {PointCount} points, {ScreenCount} screen primitives, and {DepthMode} depth mode",
+                    "native primitive drawing submitted first callback batch with {LineCount} lines, {PointCount} points, {ScreenCount} screen primitives, {DepthMode} depth mode, and {AntiAliasing} anti aliasing",
                     _drawCommands.LineCount,
                     _drawCommands.PointCount,
                     _drawCommands.ScreenCount,
-                    _drawDepthMode);
+                    _drawState.DepthMode,
+                    _drawState.AntiAliasing);
             }
         }
         catch (Exception ex) when (Interlocked.Exchange(ref _loggedDrawFailure, 1) == 0)

@@ -27,12 +27,13 @@ internal sealed class PrimitiveGeometryBuilder
         ReadOnlySpan<PointCommand> points,
         ReadOnlySpan<ScreenCommand> screens,
         in PrimitiveProjectionFrame frame,
+        PrimitiveAntiAliasParameters antiAlias,
         ref PrimitiveDrawDiagnostics diagnostics)
     {
         var lineInstanceCount = 0;
         foreach (LineCommand line in lines)
         {
-            AppendLineInstance(line, frame, ref lineInstanceCount, ref diagnostics);
+            AppendLineInstance(line, frame, antiAlias, ref lineInstanceCount, ref diagnostics);
         }
 
         var pointVertexCount = 0;
@@ -41,13 +42,13 @@ internal sealed class PrimitiveGeometryBuilder
             AppendPointVertices(point, frame, ref pointVertexCount, ref diagnostics);
         }
 
-        var screenVertexCount = BuildScreenVertices(screens);
+        var screenVertexCount = BuildScreenVertices(screens, antiAlias);
 
         return new PrimitiveGeometryBuildResult(lineInstanceCount, pointVertexCount, screenVertexCount);
     }
 
-    public PrimitiveGeometryBuildResult BuildScreens(ReadOnlySpan<ScreenCommand> screens)
-        => new(0, 0, BuildScreenVertices(screens));
+    public PrimitiveGeometryBuildResult BuildScreens(ReadOnlySpan<ScreenCommand> screens, PrimitiveAntiAliasParameters antiAlias)
+        => new(0, 0, BuildScreenVertices(screens, antiAlias));
 
     public void ResetStorage()
     {
@@ -59,6 +60,7 @@ internal sealed class PrimitiveGeometryBuilder
     private void AppendLineInstance(
         LineCommand line,
         in PrimitiveProjectionFrame frame,
+        PrimitiveAntiAliasParameters antiAlias,
         ref int lineInstanceCount,
         ref PrimitiveDrawDiagnostics diagnostics)
     {
@@ -84,7 +86,7 @@ internal sealed class PrimitiveGeometryBuilder
             return;
         }
 
-        if (!TryClipLineToViewport(frame, line.Thickness, ref projectedStart, ref projectedEnd, out var clippedToViewport))
+        if (!TryClipLineToViewport(frame, line.Thickness, antiAlias, ref projectedStart, ref projectedEnd, out var clippedToViewport))
         {
             diagnostics.ViewportRejectedLines++;
             return;
@@ -111,12 +113,13 @@ internal sealed class PrimitiveGeometryBuilder
     private static bool TryClipLineToViewport(
         in PrimitiveProjectionFrame frame,
         float thickness,
+        PrimitiveAntiAliasParameters antiAlias,
         ref PrimitiveProjectedPoint start,
         ref PrimitiveProjectedPoint end,
         out bool clipped)
     {
         clipped = false;
-        var padding = MathF.Max(thickness * 0.5f + 2f, 2f);
+        var padding = MathF.Max(thickness * 0.5f + antiAlias.GeometryPadding + 1f, 2f);
         var min = new Vector2(frame.Viewport.X - padding, frame.Viewport.Y - padding);
         var max = new Vector2(
             frame.Viewport.X + frame.Viewport.Width + padding,
@@ -317,20 +320,20 @@ internal sealed class PrimitiveGeometryBuilder
     }
 
     private static PrimitiveVertex CreatePointVertex(PrimitiveProjectedPoint point, Vector2 screen, uint color)
-        => new(screen, point.ViewDepth, point.InvClipW, color);
+        => new(screen, point.ViewDepth, point.InvClipW, color, screen, screen, 0f, 0f);
 
-    private int BuildScreenVertices(ReadOnlySpan<ScreenCommand> screens)
+    private int BuildScreenVertices(ReadOnlySpan<ScreenCommand> screens, PrimitiveAntiAliasParameters antiAlias)
     {
         var screenVertexCount = 0;
         foreach (ScreenCommand screen in screens)
         {
-            AppendScreenPrimitive(screen, ref screenVertexCount);
+            AppendScreenPrimitive(screen, antiAlias, ref screenVertexCount);
         }
 
         return screenVertexCount;
     }
 
-    private void AppendScreenPrimitive(ScreenCommand command, ref int screenVertexCount)
+    private void AppendScreenPrimitive(ScreenCommand command, PrimitiveAntiAliasParameters antiAlias, ref int screenVertexCount)
     {
         switch (command.Kind)
         {
@@ -338,12 +341,30 @@ internal sealed class PrimitiveGeometryBuilder
                 AddScreenTriangle(command.First, command.Second, command.Third, command.Color, ref screenVertexCount);
                 break;
             case ScreenPrimitiveKind.Line:
-                AddScreenLine(command.First, command.Second, command.Thickness, command.Color, ref screenVertexCount);
+                AddScreenLine(
+                    command.Previous,
+                    command.First,
+                    command.Second,
+                    command.Next,
+                    command.Thickness,
+                    command.Color,
+                    command.Caps,
+                    antiAlias,
+                    ref screenVertexCount);
                 break;
         }
     }
 
-    private void AddScreenLine(Vector2 start, Vector2 end, float thickness, uint color, ref int screenVertexCount)
+    private void AddScreenLine(
+        Vector2 previous,
+        Vector2 start,
+        Vector2 end,
+        Vector2 next,
+        float thickness,
+        uint color,
+        ScreenLineCaps caps,
+        PrimitiveAntiAliasParameters antiAlias,
+        ref int screenVertexCount)
     {
         if (thickness <= 0f || !IsRenderableScreenLine(start, end))
         {
@@ -352,16 +373,88 @@ internal sealed class PrimitiveGeometryBuilder
 
         var line = end - start;
         var lengthSquared = line.LengthSquared();
-        var normal = new Vector2(-line.Y, line.X);
-        normal /= MathF.Sqrt(lengthSquared);
-        var offset = normal * (thickness * 0.5f);
-        var first = start + offset;
-        var second = end + offset;
-        var third = end - offset;
-        var fourth = start - offset;
+        var invLength = 1f / MathF.Sqrt(lengthSquared);
+        var direction = line * invLength;
+        var normal = new Vector2(-direction.Y, direction.X);
+        var sideOffset = normal * ((thickness * 0.5f) + antiAlias.GeometryPadding);
+        var hasStartCap = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.Start);
+        var hasEndCap = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.End);
+        var startSideOffset = hasStartCap
+            ? sideOffset
+            : ResolveScreenLineJoinOffset(previous, start, end, sideOffset);
+        var endSideOffset = hasEndCap
+            ? sideOffset
+            : ResolveScreenLineJoinOffset(start, end, next, sideOffset);
+        var startCapOffset = hasStartCap
+            ? direction * antiAlias.GeometryPadding
+            : Vector2.Zero;
+        var endCapOffset = hasEndCap
+            ? direction * antiAlias.GeometryPadding
+            : Vector2.Zero;
+        var first = start - startCapOffset + startSideOffset;
+        var second = end + endCapOffset + endSideOffset;
+        var third = end + endCapOffset - endSideOffset;
+        var fourth = start - startCapOffset - startSideOffset;
 
-        AddScreenTriangle(first, second, third, color, ref screenVertexCount);
-        AddScreenTriangle(first, third, fourth, color, ref screenVertexCount);
+        AddScreenLineTriangle(first, second, third, start, end, thickness, color, caps, ref screenVertexCount);
+        AddScreenLineTriangle(first, third, fourth, start, end, thickness, color, caps, ref screenVertexCount);
+    }
+
+    private static Vector2 ResolveScreenLineJoinOffset(Vector2 previous, Vector2 current, Vector2 next, Vector2 fallback)
+    {
+        if (!ObjectMathUtility.TryNormalize(current - previous, out var previousDirection)
+            || !ObjectMathUtility.TryNormalize(next - current, out var nextDirection)
+            || !ObjectMathUtility.TryNormalize(previousDirection + nextDirection, out var tangent))
+        {
+            return fallback;
+        }
+
+        if (!ObjectMathUtility.TryNormalize(fallback, out var fallbackNormal))
+        {
+            return fallback;
+        }
+
+        var miter = new Vector2(-tangent.Y, tangent.X);
+        var denominator = Vector2.Dot(miter, fallbackNormal);
+        if (MathF.Abs(denominator) < 0.0001f)
+        {
+            return fallback;
+        }
+
+        var fallbackLength = fallback.Length();
+        var length = fallbackLength / denominator;
+        var maxLength = fallbackLength * 4f;
+        if (!float.IsFinite(length) || MathF.Abs(length) > maxLength)
+        {
+            return fallback;
+        }
+
+        var offset = miter * length;
+        return Vector2.Dot(offset, fallbackNormal) < 0f
+            ? -offset
+            : offset;
+    }
+
+    private void AddScreenLineTriangle(
+        Vector2 first,
+        Vector2 second,
+        Vector2 third,
+        Vector2 lineStart,
+        Vector2 lineEnd,
+        float thickness,
+        uint color,
+        ScreenLineCaps caps,
+        ref int screenVertexCount)
+    {
+        if (!IsRenderableScreenTriangle(first, second, third))
+        {
+            return;
+        }
+
+        EnsureCapacity(ref _screenVertices, screenVertexCount + 3);
+        _screenVertices[screenVertexCount++] = CreateScreenLineVertex(first, lineStart, lineEnd, thickness, color, caps);
+        _screenVertices[screenVertexCount++] = CreateScreenLineVertex(second, lineStart, lineEnd, thickness, color, caps);
+        _screenVertices[screenVertexCount++] = CreateScreenLineVertex(third, lineStart, lineEnd, thickness, color, caps);
     }
 
     private void AddScreenTriangle(Vector2 first, Vector2 second, Vector2 third, uint color, ref int screenVertexCount)
@@ -378,7 +471,10 @@ internal sealed class PrimitiveGeometryBuilder
     }
 
     private static PrimitiveVertex CreateScreenVertex(Vector2 screen, uint color)
-        => new(screen, 0f, 1f, color);
+        => new(screen, 0f, 1f, color, screen, screen, 0f, 0f);
+
+    private static PrimitiveVertex CreateScreenLineVertex(Vector2 screen, Vector2 lineStart, Vector2 lineEnd, float thickness, uint color, ScreenLineCaps caps)
+        => new(screen, 0f, 1f, color, lineStart, lineEnd, thickness, (float)caps);
 
     private static bool IsRenderableScreenTriangle(Vector2 first, Vector2 second, Vector2 third)
     {

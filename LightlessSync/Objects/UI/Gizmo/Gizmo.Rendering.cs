@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Rendering;
 using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
@@ -278,37 +279,89 @@ internal sealed partial class Gizmo
     {
         var axisDirection = ResolveAxisWorldDirection(axis, projection.Rotation, projection.UseWorldSpace);
         var rotationMathProjection = CreateRotationMathProjection(projection);
-        Vector2? previousPos = null;
-        var previousVisible = false;
-        var hasPrevious = false;
+        Span<Vector2> projectedPoints = stackalloc Vector2[GizmoConstants.RotationRingSegments + 1];
+        Span<bool> validPoints = stackalloc bool[GizmoConstants.RotationRingSegments + 1];
+        Span<bool> visiblePoints = stackalloc bool[GizmoConstants.RotationRingSegments + 1];
 
         for (var index = 0; index <= GizmoConstants.RotationRingSegments; ++index)
         {
             var angle = index / (float)GizmoConstants.RotationRingSegments * MathF.Tau;
             if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, angle, out var currentPos, out var isVisible))
             {
-                hasPrevious = false;
-                previousPos = null;
-                previousVisible = false;
                 continue;
             }
 
-            if (hasPrevious && previousPos.HasValue)
+            projectedPoints[index] = currentPos;
+            validPoints[index] = true;
+            visiblePoints[index] = isVisible;
+        }
+
+        for (var segment = 1; segment <= GizmoConstants.RotationRingSegments; ++segment)
+        {
+            if (!ShouldDrawRotationSegment(validPoints, visiblePoints, segment, pass, out var segmentVisible))
             {
-                var segmentVisible = previousVisible && isVisible;
-                if ((pass == RotationAxisSegmentPass.Visible) == segmentVisible)
-                {
-                    var color = segmentVisible
-                        ? GetAxisColorVector(axis, isActive, isHovered)
-                        : GetAxisBackgroundColorVector(axis, isActive);
-                    batch.AddScreenLine(previousPos.Value, currentPos, color, thickness);
-                }
+                continue;
             }
 
-            hasPrevious = true;
-            previousPos = currentPos;
-            previousVisible = isVisible;
+            var caps = ResolveRotationSegmentCaps(validPoints, visiblePoints, segment, pass);
+            var color = segmentVisible
+                ? GetAxisColorVector(axis, isActive, isHovered)
+                : GetAxisBackgroundColorVector(axis, isActive);
+            AddJoinedScreenLine(
+                batch,
+                projectedPoints,
+                segment - 1,
+                segment,
+                segment == 1 ? GizmoConstants.RotationRingSegments - 1 : segment - 2,
+                segment == GizmoConstants.RotationRingSegments ? 1 : segment + 1,
+                color,
+                thickness,
+                caps);
         }
+    }
+
+    private static bool ShouldDrawRotationSegment(
+        ReadOnlySpan<bool> validPoints,
+        ReadOnlySpan<bool> visiblePoints,
+        int segment,
+        RotationAxisSegmentPass pass,
+        out bool segmentVisible)
+    {
+        segmentVisible = false;
+        if (!validPoints[segment - 1] || !validPoints[segment])
+        {
+            return false;
+        }
+
+        segmentVisible = visiblePoints[segment - 1] && visiblePoints[segment];
+        return (pass == RotationAxisSegmentPass.Visible) == segmentVisible;
+    }
+
+    private static ScreenLineCaps ResolveRotationSegmentCaps(
+        ReadOnlySpan<bool> validPoints,
+        ReadOnlySpan<bool> visiblePoints,
+        int segment,
+        RotationAxisSegmentPass pass)
+    {
+        var caps = ScreenLineCaps.Both;
+        var previousSegment = segment == 1
+            ? GizmoConstants.RotationRingSegments
+            : segment - 1;
+        var nextSegment = segment == GizmoConstants.RotationRingSegments
+            ? 1
+            : segment + 1;
+
+        if (ShouldDrawRotationSegment(validPoints, visiblePoints, previousSegment, pass, out _))
+        {
+            caps &= ~ScreenLineCaps.Start;
+        }
+
+        if (ShouldDrawRotationSegment(validPoints, visiblePoints, nextSegment, pass, out _))
+        {
+            caps &= ~ScreenLineCaps.End;
+        }
+
+        return caps;
     }
 
     private void DrawRotationDragHighlight(
@@ -335,24 +388,40 @@ internal sealed partial class Gizmo
         var boundaryColor = EditorColors.WithAlpha(highlightColor, GizmoConstants.RotationHighlightSectorBoundaryAlpha);
         var arcThickness = GizmoConstants.RotationRingThickness * scale * GizmoConstants.RotationHighlightThicknessMultiplier;
         var boundaryThickness = GizmoConstants.AxisLineThickness * scale * GizmoConstants.RotationHighlightSectorBoundaryThicknessMultiplier;
-        Vector2? previous = null;
+        Span<Vector2> projectedPoints = stackalloc Vector2[steps + 1];
+        Span<bool> validPoints = stackalloc bool[steps + 1];
         for (var index = 0; index <= steps; ++index)
         {
             var t = index / (float)steps;
             var angle = RotationDragState.RotationDragStartAngle.Value + (deltaRadians * t);
             if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, GizmoRotationMath.NormalizeAngle(angle), out var projected, out _))
             {
-                previous = null;
                 continue;
             }
 
-            if (previous.HasValue)
+            projectedPoints[index] = projected;
+            validPoints[index] = true;
+        }
+
+        for (var segment = 1; segment <= steps; ++segment)
+        {
+            if (!validPoints[segment - 1] || !validPoints[segment])
             {
-                DrawRotationDragSectorFillSegment(batch, projection.Center, previous.Value, projected, fillColor);
-                batch.AddScreenLine(previous.Value, projected, highlightColor, arcThickness);
+                continue;
             }
 
-            previous = projected;
+            var caps = ResolveOpenPathSegmentCaps(validPoints, segment);
+            DrawRotationDragSectorFillSegment(batch, projection.Center, projectedPoints[segment - 1], projectedPoints[segment], fillColor);
+            AddJoinedScreenLine(
+                batch,
+                projectedPoints,
+                segment - 1,
+                segment,
+                segment - 2,
+                segment + 1,
+                highlightColor,
+                arcThickness,
+                caps);
         }
 
         DrawRotationDragSectorBoundary(
@@ -371,6 +440,42 @@ internal sealed partial class Gizmo
             RotationDragState.RotationDragStartAngle.Value + deltaRadians,
             boundaryColor,
             boundaryThickness);
+    }
+
+    private static ScreenLineCaps ResolveOpenPathSegmentCaps(ReadOnlySpan<bool> validPoints, int segment)
+    {
+        var caps = ScreenLineCaps.None;
+        if (segment == 1 || !validPoints[segment - 2])
+        {
+            caps |= ScreenLineCaps.Start;
+        }
+
+        if (segment == validPoints.Length - 1 || !validPoints[segment + 1])
+        {
+            caps |= ScreenLineCaps.End;
+        }
+
+        return caps;
+    }
+
+    private static void AddJoinedScreenLine(
+        DrawBatch batch,
+        ReadOnlySpan<Vector2> points,
+        int startIndex,
+        int endIndex,
+        int previousIndex,
+        int nextIndex,
+        Vector4 color,
+        float thickness,
+        ScreenLineCaps caps)
+    {
+        var previous = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.Start)
+            ? points[startIndex]
+            : points[previousIndex];
+        var next = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.End)
+            ? points[endIndex]
+            : points[nextIndex];
+        batch.AddScreenJoinedLine(previous, points[startIndex], points[endIndex], next, color, thickness, caps);
     }
 
     private static void DrawRotationDragSectorBoundary(

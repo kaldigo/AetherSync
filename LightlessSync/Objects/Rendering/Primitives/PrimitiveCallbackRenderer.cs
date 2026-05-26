@@ -41,7 +41,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
         ReadOnlySpan<LineCommand> lines,
         ReadOnlySpan<PointCommand> points,
         ReadOnlySpan<ScreenCommand> screens,
-        DrawDepthMode depthMode)
+        PrimitiveDrawState state)
     {
         if ((lines.IsEmpty && points.IsEmpty && screens.IsEmpty) || !_resources.TryEnsure())
         {
@@ -80,7 +80,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
             {
                 LogDrawDiagnostics(
                     "missing-projection",
-                    depthMode,
+                    state,
                     diagnostics,
                     viewport,
                     finalTargetSize,
@@ -98,14 +98,15 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
             _loggedProjectionFailure = 0;
         }
 
+        PrimitiveAntiAliasParameters antiAlias = PrimitiveAntiAlias.ResolveParameters(state.AntiAliasing);
         var geometry = hasWorldProjection
-            ? _geometry.Build(lines, points, screens, projectionFrame, ref diagnostics)
-            : _geometry.BuildScreens(screens);
+            ? _geometry.Build(lines, points, screens, projectionFrame, antiAlias, ref diagnostics)
+            : _geometry.BuildScreens(screens, antiAlias);
         if (geometry.IsEmpty)
         {
             LogDrawDiagnostics(
                 "empty",
-                depthMode,
+                state,
                 diagnostics,
                 viewport,
                 finalTargetSize,
@@ -134,7 +135,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
 
         _loggedUploadFailure = 0;
 
-        var needsSceneDepth = geometry.HasWorldPrimitives && NeedsSceneDepth(depthMode);
+        var needsSceneDepth = geometry.HasWorldPrimitives && NeedsSceneDepth(state.DepthMode);
         var sceneDepthSize = PrimitiveTextureSize.Empty;
         using ShaderResourceView? sceneDepthView = needsSceneDepth
             ? TryCreateSceneDepthView(out sceneDepthSize)
@@ -143,7 +144,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
         {
             LogDrawDiagnostics(
                 "missing-depth",
-                depthMode,
+                state,
                 diagnostics,
                 viewport,
                 finalTargetSize,
@@ -158,7 +159,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
         {
             Viewport = new Vector4(viewport.X, viewport.Y, viewport.Width, viewport.Height),
             DepthParams = new Vector4(
-                ToShaderDepthMode(depthMode),
+                ToShaderDepthMode(state.DepthMode),
                 ViewDepthBias,
                 projectionFrame.ReverseDepth ? 1f : 0f,
                 projectionFrame.ForwardPositive ? 1f : 0f),
@@ -167,12 +168,17 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
                 sceneDepthSize.ActualHeight,
                 0f,
                 0f),
+            LineParams = new Vector4(
+                antiAlias.GeometryPadding,
+                antiAlias.TransitionWidth,
+                antiAlias.CapOverlap,
+                0f),
             InverseProjection = projectionFrame.InverseProjection,
         };
 
         LogDrawDiagnostics(
             "draw",
-            depthMode,
+            state,
             diagnostics,
             viewport,
             finalTargetSize,
@@ -183,7 +189,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
 
         try
         {
-            using var state = D3D11RenderStateSnapshot.Capture(
+            using var renderState = D3D11RenderStateSnapshot.Capture(
                 context,
                 pixelConstantBufferCount: 1,
                 pixelShaderResourceViewCount: 1,
@@ -252,7 +258,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
 
     private void LogDrawDiagnostics(
         string reason,
-        DrawDepthMode depthMode,
+        PrimitiveDrawState state,
         in PrimitiveDrawDiagnostics diagnostics,
         RawViewportF viewport,
         PrimitiveTextureSize finalTargetSize,
@@ -267,7 +273,7 @@ internal sealed unsafe class PrimitiveCallbackRenderer : IDisposable
         }
 
         var summary = diagnostics.FormatSummary(
-            depthMode,
+            state,
             viewport,
             finalTargetSize,
             sceneDepthSize,

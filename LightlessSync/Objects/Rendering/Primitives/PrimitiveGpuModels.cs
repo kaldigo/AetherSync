@@ -54,17 +54,29 @@ internal readonly struct PrimitiveVertex
     public readonly float ViewDepth;
     public readonly float InvClipW;
     public readonly uint Color;
+    public readonly Vector2 LineStart;
+    public readonly Vector2 LineEnd;
+    public readonly float Thickness;
+    public readonly float LineCaps;
 
     public PrimitiveVertex(
         Vector2 position,
         float viewDepth,
         float invClipW,
-        uint color)
+        uint color,
+        Vector2 lineStart,
+        Vector2 lineEnd,
+        float thickness,
+        float lineCaps)
     {
         Position  = position;
         ViewDepth = viewDepth;
         InvClipW  = invClipW;
         Color     = color;
+        LineStart = lineStart;
+        LineEnd   = lineEnd;
+        Thickness = thickness;
+        LineCaps  = lineCaps;
     }
 }
 
@@ -88,5 +100,6 @@ internal struct PrimitiveConstants
     public Vector4 Viewport;
     public Vector4 DepthParams;
     public Vector4 DepthTextureSize;
+    public Vector4 LineParams;
     public Matrix4x4 InverseProjection;
 }

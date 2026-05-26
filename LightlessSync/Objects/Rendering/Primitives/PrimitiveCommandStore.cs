@@ -1,4 +1,3 @@
-using LightlessSync.Objects.Filesystem.Configuration;
 using System.Diagnostics;
 
 namespace LightlessSync.Objects.Rendering.Primitives;
@@ -9,17 +8,15 @@ internal sealed class PrimitiveCommandStore(TimeSpan commandLifetime)
     private readonly PrimitiveCommandList _committed = new();
 
     private long _lastCommitTimestamp;
-    private DrawDepthMode _committedDepthMode;
-    private bool _committedDrawOverGameUi;
+    private PrimitiveDrawState _committedState;
 
-    public bool Commit(PrimitiveCommandList commands, DrawDepthMode depthMode, bool drawOverGameUi)
+    public bool Commit(PrimitiveCommandList commands, PrimitiveDrawState state)
     {
         lock (_lock)
         {
             _committed.CopyFrom(commands);
-            _committedDepthMode      = depthMode;
-            _committedDrawOverGameUi = drawOverGameUi;
-            _lastCommitTimestamp     = Stopwatch.GetTimestamp();
+            _committedState      = state;
+            _lastCommitTimestamp = Stopwatch.GetTimestamp();
             return !_committed.IsEmpty;
         }
     }
@@ -34,24 +31,24 @@ internal sealed class PrimitiveCommandStore(TimeSpan commandLifetime)
                 return false;
             }
 
-            drawOverGameUi = _committedDrawOverGameUi;
+            drawOverGameUi = _committedState.DrawOverGameUi;
             return true;
         }
     }
 
-    public bool TryCopyLiveTo(PrimitiveCommandList target, out DrawDepthMode depthMode)
+    public bool TryCopyLiveTo(PrimitiveCommandList target, out PrimitiveDrawState state)
     {
         lock (_lock)
         {
             if (!HasLiveCommandsLocked())
             {
                 target.Clear();
-                depthMode = default;
+                state = default;
                 return false;
             }
 
             target.CopyFrom(_committed);
-            depthMode = _committedDepthMode;
+            state = _committedState;
             return true;
         }
     }
@@ -68,10 +65,7 @@ internal sealed class PrimitiveCommandStore(TimeSpan commandLifetime)
     {
         lock (_lock)
         {
-            _committed.Clear();
-            _lastCommitTimestamp = 0;
-            _committedDepthMode = default;
-            _committedDrawOverGameUi = false;
+            ClearLocked();
         }
     }
 
@@ -87,7 +81,14 @@ internal sealed class PrimitiveCommandStore(TimeSpan commandLifetime)
             return true;
         }
 
-        _committed.Clear();
+        ClearLocked();
         return false;
+    }
+
+    private void ClearLocked()
+    {
+        _committed.Clear();
+        _lastCommitTimestamp = 0;
+        _committedState = default;
     }
 }

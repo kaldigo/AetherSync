@@ -83,10 +83,11 @@ internal sealed class SettingsCatalog
                     FontAwesomeIcon.ProjectDiagram,
                     "Editor Rendering",
                     "Handles how various widgets are rendered based on settings.",
-                    "viewport rendering drawing bounds gizmo native imgui depth occlusion ui hud",
+                    "viewport rendering drawing bounds gizmo native imgui depth occlusion ui hud anti aliasing smoothing",
                     [
                         SettingEntries.CreateDrawMode(),
                         SettingEntries.CreateDrawDepthMode(),
+                        SettingEntries.CreateAntiAliasing(),
                         SettingEntries.CreateDrawOverGameUi(),
                     ]),
             ]);

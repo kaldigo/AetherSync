@@ -257,6 +257,10 @@ internal sealed class PrimitiveRenderResources : IDisposable
                 new InputElement("TEXCOORD", 0, Format.R32_Float, InputElement.AppendAligned, 0),
                 new InputElement("TEXCOORD", 1, Format.R32_Float, InputElement.AppendAligned, 0),
                 new InputElement("COLOR", 0, Format.R8G8B8A8_UNorm, InputElement.AppendAligned, 0),
+                new InputElement("TEXCOORD", 2, Format.R32G32_Float, InputElement.AppendAligned, 0),
+                new InputElement("TEXCOORD", 3, Format.R32G32_Float, InputElement.AppendAligned, 0),
+                new InputElement("TEXCOORD", 4, Format.R32_Float, InputElement.AppendAligned, 0),
+                new InputElement("TEXCOORD", 5, Format.R32_Float, InputElement.AppendAligned, 0),
             ]);
 
     private static BlendState CreateBlendState(Device device)

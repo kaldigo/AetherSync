@@ -52,7 +52,10 @@ internal sealed class NativeRenderer : IRenderer, IDisposable
             return;
         }
 
-        bool nativeActive = TryCommitNativePrimitives(context, batch, rendering.DepthMode, rendering.DrawOverGameUi);
+        bool nativeActive = TryCommitNativePrimitives(
+            context,
+            batch,
+            new PrimitiveDrawState(rendering.DepthMode, rendering.AntiAliasing, rendering.DrawOverGameUi));
         if (!nativeActive && rendering.DrawMode == DrawMode.Automatic)
         {
             _imguiRenderer.Draw(context, batch);
@@ -74,13 +77,13 @@ internal sealed class NativeRenderer : IRenderer, IDisposable
     private RenderingConfiguration ResolveRenderingConfiguration()
         => _configurationService.Current.Rendering;
 
-    private bool TryCommitNativePrimitives(in DrawContext context, DrawBatch batch, DrawDepthMode depthMode, bool drawOverGameUi)
+    private bool TryCommitNativePrimitives(in DrawContext context, DrawBatch batch, PrimitiveDrawState state)
     {
         if (!_encoder.Append(context, batch))
         {
             return false;
         }
 
-        return _primitives.Commit(_encoder.Commands, depthMode, drawOverGameUi);
+        return _primitives.Commit(_encoder.Commands, state);
     }
 }

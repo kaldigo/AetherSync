@@ -12,4 +12,7 @@ internal readonly record struct ScreenCommand(
     Vector2 Second,
     Vector2 Third,
     uint Color,
-    float Thickness);
+    float Thickness,
+    ScreenLineCaps Caps,
+    Vector2 Previous,
+    Vector2 Next);

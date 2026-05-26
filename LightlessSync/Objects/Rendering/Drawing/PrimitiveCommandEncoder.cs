@@ -44,7 +44,10 @@ internal sealed class PrimitiveCommandEncoder
                 primitive.Second,
                 primitive.Third,
                 ToRgba(primitive.Color, context.AlphaMultiplier),
-                primitive.Thickness));
+                primitive.Thickness,
+                primitive.Caps,
+                primitive.Previous,
+                primitive.Next));
         }
 
         return Commands.Count != initialPrimitiveCount;

@@ -215,6 +215,25 @@ internal static class SettingEntries
             style: ChoiceRowStyle.Segmented,
             layout: new SettingRowLayout(SettingsChrome.WiderControlWidth));
 
+    public static ISettingEntry CreateAntiAliasing()
+        => new IntegerSettingEntry(
+            new SettingDefinition(
+                "drawAntiAliasing",
+                "Anti Aliasing",
+                "Anti-aliasing for all native draws. (bounds, gizmo, etc.)",
+                "line smoothing anti aliasing aa bounds grid gizmo native"),
+            new IntegerSettingRange(
+                RenderingConfiguration.MinimumAntiAliasing,
+                RenderingConfiguration.MaximumAntiAliasing,
+                RenderingConfiguration.AntiAliasingStep),
+            static context => context.ConfigurationService.Current.Rendering.AntiAliasing,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Rendering.AntiAliasing = value),
+            static (_, value) => FormatAntiAliasing(value),
+            static (_, value) => FormatAntiAliasing(value),
+            isEnabled: static context => context.ConfigurationService.Current.Rendering.DrawMode != DrawMode.ImGui,
+            layout: new SettingRowLayout(SettingsChrome.WideControlWidth));
+
     public static ISettingEntry CreateDrawOverGameUi()
         => new ToggleSettingEntry(
             new SettingDefinition(
@@ -264,4 +283,9 @@ internal static class SettingEntries
 
         return $"{minutes}m {remainingSeconds}s";
     }
+
+    private static string FormatAntiAliasing(int value)
+        => value <= RenderingConfiguration.MinimumAntiAliasing
+            ? "Off"
+            : $"{RenderingConfiguration.AntiAliasingToPixels(value):0.00} px";
 }

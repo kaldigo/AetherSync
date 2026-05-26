@@ -97,7 +97,7 @@ internal struct PrimitiveDrawDiagnostics
             : "empty";
 
     public string FormatSummary(
-        DrawDepthMode depthMode,
+        PrimitiveDrawState state,
         RawViewportF viewport,
         PrimitiveTextureSize finalTargetSize,
         PrimitiveTextureSize sceneDepthSize,
@@ -107,7 +107,7 @@ internal struct PrimitiveDrawDiagnostics
         float viewDepthBias)
         => string.Join(
             Environment.NewLine + "  ",
-            $"state: mode={depthMode}",
+            FormatState(state),
             FormatInput(),
             FormatProjected(),
             FormatOutput(geometry),
@@ -128,6 +128,9 @@ internal struct PrimitiveDrawDiagnostics
 
     private static string FormatViewport(RawViewportF viewport)
         => $"{Format(viewport.X)},{Format(viewport.Y)} {Format(viewport.Width)}x{Format(viewport.Height)}";
+
+    private static string FormatState(PrimitiveDrawState state)
+        => $"state: occlusion={state.DepthMode}, antiAliasing={Format(RenderingConfiguration.AntiAliasingToPixels(state.AntiAliasing))}px";
 
     private string FormatInput()
         => $"input: lines={InputLines}, points={InputPoints}, screen={InputScreens}";
