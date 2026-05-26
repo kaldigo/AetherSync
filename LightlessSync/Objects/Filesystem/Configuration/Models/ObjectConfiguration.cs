@@ -10,6 +10,7 @@ internal sealed class ObjectConfiguration
     public required HousingModeConfiguration HousingMode { get; set; }
     public required LayoutConfiguration Layouts { get; set; }
     public required LayoutAutoSaveConfiguration LayoutAutoSave { get; set; }
+    public required RenderingConfiguration Rendering { get; set; }
 
     public static ObjectConfiguration CreateDefault()
         => new()
@@ -20,6 +21,7 @@ internal sealed class ObjectConfiguration
             HousingMode = HousingModeConfiguration.CreateDefault(),
             Layouts = LayoutConfiguration.CreateDefault(),
             LayoutAutoSave = LayoutAutoSaveConfiguration.CreateDefault(),
+            Rendering = RenderingConfiguration.CreateDefault(),
         };
 
     public ObjectConfiguration Copy()
@@ -31,5 +33,6 @@ internal sealed class ObjectConfiguration
             HousingMode = HousingMode.Copy(),
             Layouts = Layouts.Copy(),
             LayoutAutoSave = LayoutAutoSave.Copy(),
+            Rendering = Rendering.Copy(),
         };
 }

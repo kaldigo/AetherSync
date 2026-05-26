@@ -1,5 +1,5 @@
-using Dalamud.Bindings.ImGui;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
 
@@ -14,7 +14,7 @@ internal sealed partial class Gizmo
         (GizmoAxis.Y, GizmoAxis.Z),
     ];
 
-    private void DrawTranslationSnapGrid(ImDrawListPtr drawList, in GizmoContext context, float scale, GizmoAxis preferredAxis)
+    private void DrawTranslationSnapGrid(in GizmoContext context, float scale, GizmoAxis preferredAxis)
     {
         var snapPolicy = ResolveActiveTransformSnapPolicy(context);
         if (!snapPolicy.PositionEnabled || !ObjectMathUtility.HasLength(snapPolicy.PositionStep))
@@ -43,6 +43,7 @@ internal sealed partial class Gizmo
         var secondaryColor = GetAxisColorVector(secondaryAxis, false, true);
         var gridOrigin = snapPolicy.ResolveGridOrigin(primaryAxis, secondaryAxis, preferredAxis);
 
+        var batch = _drawManager.BeginPass(DrawPassKind.GizmoSnapGrid, "Gizmo Snap Grid", DrawLayer.Foreground);
         for (var index = -cellsPerSide; index <= cellsPerSide; ++index)
         {
             var offset = index * snapPolicy.PositionStep;
@@ -52,17 +53,13 @@ internal sealed partial class Gizmo
             var secondaryLineColor = secondaryColor with { W = lineAlpha };
             var thickness = (isCenterLine ? GizmoConstants.SnapGridCenterLineThickness : GizmoConstants.SnapGridLineThickness) * scale;
 
-            DrawProjectedSnapGridLine(
-                drawList,
-                context,
+            batch.AddLine(
                 gridOrigin + (secondaryDirection * offset) - (primaryDirection * halfExtent),
                 gridOrigin + (secondaryDirection * offset) + (primaryDirection * halfExtent),
                 primaryLineColor,
                 thickness);
 
-            DrawProjectedSnapGridLine(
-                drawList,
-                context,
+            batch.AddLine(
                 gridOrigin + (primaryDirection * offset) - (secondaryDirection * halfExtent),
                 gridOrigin + (primaryDirection * offset) + (secondaryDirection * halfExtent),
                 secondaryLineColor,
@@ -166,9 +163,6 @@ internal sealed partial class Gizmo
         return score + MathF.Abs(Vector3.Dot(normalizedPlaneNormal, normalizedCameraDirection));
     }
 
-    private static bool TryProjectSnapGridLine(in GizmoContext context, Vector3 start, Vector3 end, out Vector2 screenStart, out Vector2 screenEnd)
-        => ObjectViewportProjectionUtility.TryProjectWorldLineToViewport(start, end, context.ViewportPos, context.ViewportSize, out screenStart, out screenEnd);
-
     private Vector3? ResolvePreferredTranslationSnapGridPlaneNormal(in GizmoContext context)
     {
         if (!SurfaceDragState.Matches(context.PrimarySnapshot.Id)
@@ -183,14 +177,4 @@ internal sealed partial class Gizmo
 
     private static Vector3 ResolveSnapGridAxisDirection(GizmoAxis axis, in ObjectSnapBasis basis)
         => ResolveAxisWorldDirection(axis, basis.Rotation, basis.Rotation == Quaternion.Identity);
-
-    private static void DrawProjectedSnapGridLine(ImDrawListPtr drawList, in GizmoContext context, Vector3 start, Vector3 end, Vector4 color, float thickness)
-    {
-        if (!TryProjectSnapGridLine(context, start, end, out var screenStart, out var screenEnd))
-        {
-            return;
-        }
-
-        drawList.AddLine(screenStart, screenEnd, ImGui.GetColorU32(color), thickness);
-    }
 }

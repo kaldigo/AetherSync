@@ -21,6 +21,8 @@ using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Filesystem.Storage;
 using LightlessSync.Objects.Filesystem.Watching;
 using LightlessSync.Objects.Interop;
+using LightlessSync.Objects.Rendering.Drawing;
+using LightlessSync.Objects.Rendering.Primitives;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI;
@@ -584,6 +586,8 @@ internal static class PluginHostFactory
         services.AddSingleton<ObjectNativeBindings>();
         services.AddSingleton<ObjectHousingCullingService>();
         services.AddSingleton<IObjectHousingCullingService>(sp => sp.GetRequiredService<ObjectHousingCullingService>());
+        services.AddSingleton<PrimitiveCallbackRenderer>();
+        services.AddSingleton<PrimitiveService>();
         services.AddSingleton<FurnitureEmoteGuard>();
         services.AddSingleton<AnimationCacheMutationService>();
         services.AddSingleton<AnimationRuntimeCacheManager>();
@@ -637,6 +641,7 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectHistoryManager, ObjectHistoryManager>();
         services.AddScoped<IHistoryCoordinator, HistoryCoordinator>();
         services.AddScoped<CatalogPreviewService>();
+        services.AddScoped<IRenderer, NativeRenderer>();
         services.AddScoped<EdgeGlowRenderer>();
         services.AddSingleton(sp => new BackdropEffectRegistrationService()
             .Register(static renderer => new BlurEffect(renderer))

@@ -33,7 +33,6 @@ internal enum ObjectCollectionModSettingsGroupKind
     Single,
     Multi,
     Combining,
-    Complex,
 }
 
 internal readonly record struct ObjectCollectionModSettingsOption(

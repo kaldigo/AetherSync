@@ -28,6 +28,10 @@ internal static class ObjectMathUtility
            && float.IsFinite(value.Y)
            && float.IsFinite(value.Z);
 
+    public static bool IsFinite(Vector2 value)
+        => float.IsFinite(value.X)
+           && float.IsFinite(value.Y);
+
     public static bool IsFinite(Vector4 value)
         => float.IsFinite(value.X)
            && float.IsFinite(value.Y)

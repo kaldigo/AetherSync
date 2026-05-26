@@ -25,6 +25,9 @@ internal sealed class ToggleSettingEntry : ISettingEntry
 
     public SettingDefinition Definition { get; }
 
+    public SettingRowLayout Layout
+        => default;
+
     public void DrawRow(DrawContext context, Vector4 accent, bool prominentControl)
     {
         bool value = _readValue(context);

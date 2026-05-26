@@ -75,7 +75,7 @@ internal sealed partial class EditorWindow
             return;
         }
 
-        var childHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+        var childHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         _scrollableCreateCardPreviewHovered |= childHovered;
 
         var viewportMin = ImGui.GetCursorScreenPos();

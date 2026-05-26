@@ -19,6 +19,7 @@ internal static class IntegerRow
         bool prominentControl,
         bool enabled,
         IntegerSettingEditState editState,
+        SettingRowLayout layout,
         out IntegerSettingUpdate update)
     {
         update = default;
@@ -41,6 +42,7 @@ internal static class IntegerRow
             editState,
             rowHeight,
             controlHeight,
+            layout,
             out update);
     }
 
@@ -57,10 +59,11 @@ internal static class IntegerRow
         IntegerSettingEditState editState,
         float rowHeight,
         float controlHeight,
+        SettingRowLayout layout,
         out IntegerSettingUpdate update)
     {
         update = default;
-        float controlWidth = RowChrome.AvailableControlWidth();
+        float controlWidth = RowChrome.ResolveControlWidth(RowChrome.AvailableControlWidth(), layout);
 
         RowChrome.AlignControl(rowHeight, controlHeight, controlWidth);
         bool changed = IntegerRangeControl.Draw(

@@ -10,6 +10,7 @@ internal sealed class ChoiceSettingEntry<TValue> : ISettingEntry
     private readonly Func<DrawContext, TValue, bool> _isOptionEnabled;
     private readonly Func<DrawContext, bool> _isEnabled;
     private readonly ChoiceRowStyle _style;
+    private readonly SettingRowLayout _layout;
 
     public ChoiceSettingEntry(
         SettingDefinition definition,
@@ -18,7 +19,8 @@ internal sealed class ChoiceSettingEntry<TValue> : ISettingEntry
         Action<DrawContext, TValue> writeValue,
         Func<DrawContext, TValue, bool>? isOptionEnabled = null,
         Func<DrawContext, bool>? isEnabled = null,
-        ChoiceRowStyle style = ChoiceRowStyle.Combo)
+        ChoiceRowStyle style = ChoiceRowStyle.Combo,
+        SettingRowLayout layout = default)
     {
         Definition = definition;
         _options = options;
@@ -27,9 +29,13 @@ internal sealed class ChoiceSettingEntry<TValue> : ISettingEntry
         _isOptionEnabled = isOptionEnabled ?? (static (_, _) => true);
         _isEnabled = isEnabled ?? (static _ => true);
         _style = style;
+        _layout = layout;
     }
 
     public SettingDefinition Definition { get; }
+
+    public SettingRowLayout Layout
+        => _layout;
 
     public void DrawRow(DrawContext context, Vector4 accent, bool prominentControl)
     {
@@ -44,14 +50,16 @@ internal sealed class ChoiceSettingEntry<TValue> : ISettingEntry
                 accent,
                 prominentControl,
                 enabled,
-                option => _isOptionEnabled(context, option)),
+                option => _isOptionEnabled(context, option),
+                _layout),
             _ => ChoiceRow.Draw(
                 Definition,
                 _options,
                 ref value,
                 accent,
                 enabled,
-                option => _isOptionEnabled(context, option)),
+                option => _isOptionEnabled(context, option),
+                _layout),
         };
 
         if (changed)

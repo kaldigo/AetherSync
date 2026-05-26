@@ -67,19 +67,19 @@ internal sealed unsafe class ObjectNativeBindings
     private FurnitureBinding CreateFurnitureBinding(ISigScanner sigScanner)
     {
         // builds the descriptor, allocates SharedGroupLayoutInstance, initializes it, then enters native create
-        nint createAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
+        nint createAddress = ObjectNativeAddressResolver.TryResolveJmpCallTarget(
             _logger,
             sigScanner,
             ObjectSignatures.NativeFurnitureCreate);
 
         // handles helper unregister work, then calls cleanup, destructor, and free
-        nint destroyAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
+        nint destroyAddress = ObjectNativeAddressResolver.TryResolveJmpCallTarget(
             _logger,
             sigScanner,
             ObjectSignatures.NativeFurnitureDestroy);
 
         // writes shared group housing state, updates layout world state, and invokes the collider state callback
-        nint applyStateAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(
+        nint applyStateAddress = ObjectNativeAddressResolver.TryResolveJmpCallTarget(
             _logger,
             sigScanner,
             ObjectSignatures.NativeFurnitureApplyState);

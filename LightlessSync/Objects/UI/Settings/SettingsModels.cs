@@ -8,6 +8,7 @@ internal enum SettingsTab
     Assets,
     Housing,
     Layouts,
+    Drawing,
 }
 
 internal sealed record SettingsTabDefinition(
@@ -27,12 +28,17 @@ internal interface ISettingEntry
     /// <summary> search and display metadata for this setting </summary>
     SettingDefinition Definition { get; }
 
+    /// <summary> layout used by settings section chrome </summary>
+    SettingRowLayout Layout { get; }
+
     /// <summary> draws the setting row and control </summary>
     /// <param name="context"> services needed to read and update the setting </param>
     /// <param name="accent"> section accent color </param>
     /// <param name="prominentControl"> true when the row is the only setting in its section </param>
     void DrawRow(DrawContext context, Vector4 accent, bool prominentControl);
 }
+
+internal readonly record struct SettingRowLayout(float? ControlColumnWidth = null);
 
 internal sealed record SettingsSection(
     SettingsTab Tab,

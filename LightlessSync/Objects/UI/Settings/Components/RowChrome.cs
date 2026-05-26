@@ -62,6 +62,12 @@ internal static class RowChrome
     public static float AvailableControlWidth()
         => MathF.Max(1f, ImGui.GetContentRegionAvail().X);
 
+    public static float ResolveControlWidth(float availableWidth, SettingRowLayout layout)
+    {
+        float targetWidth = SettingsChrome.Scaled(layout.ControlColumnWidth ?? SettingsChrome.DefaultControlWidth);
+        return MathF.Max(1f, MathF.Min(availableWidth, targetWidth));
+    }
+
     public static void AlignControl(float rowHeight, float controlHeight, float controlWidth, bool alignRight = false)
     {
         Vector2 cursor = ImGui.GetCursorPos();

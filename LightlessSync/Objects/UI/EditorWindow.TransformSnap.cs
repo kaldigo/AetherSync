@@ -26,9 +26,6 @@ internal sealed partial class EditorWindow
     private static ObjectSnapBasis WorldTransformSnapBasis
         => GizmoSnapBasisUtility.World;
 
-    private static ObjectSnapBasis CreateLocalTransformSnapBasis(Quaternion rotation)
-        => GizmoSnapBasisUtility.CreateLocal(rotation);
-
     private bool IsPositionSnapActive()
         => ResolveTransformSnapActive(TransformSnapSettings.PositionEnabled);
 

@@ -90,11 +90,25 @@ internal static class SectionPanel
         }
 
         ImGui.TableSetupColumn("Setting", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("Control", ImGuiTableColumnFlags.WidthFixed, Scaled(SectionValueColumnWidth));
+        ImGui.TableSetupColumn("Control", ImGuiTableColumnFlags.WidthFixed, Scaled(ResolveControlColumnWidth(result.Entries)));
         foreach (ISettingEntry entry in result.Entries)
         {
             entry.DrawRow(drawContext, accent, prominentControl);
         }
+    }
+
+    private static float ResolveControlColumnWidth(IReadOnlyList<ISettingEntry> entries)
+    {
+        var width = DefaultControlWidth;
+        foreach (ISettingEntry entry in entries)
+        {
+            if (entry.Layout.ControlColumnWidth is { } columnWidth)
+            {
+                width = MathF.Max(width, columnWidth);
+            }
+        }
+
+        return width;
     }
 
     private static void DrawEmptyResults()

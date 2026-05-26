@@ -1,4 +1,5 @@
 using System.Numerics;
+using LightlessSync.Objects.Utils;
 
 namespace LightlessSync.Objects.Models;
 
@@ -11,14 +12,16 @@ internal sealed record BgObjectModel : ObjectData
 
     public bool NeedsVisualState(BgObjectModel? previousModel)
     {
-        if (Transparency != 0f || DyeColor != Vector4.One || IsCoveredFromRain)
+        if (!ObjectMathUtility.IsNearlyZero(Transparency)
+         || !ObjectMathUtility.IsNearlyEqual(DyeColor, Vector4.One)
+         || IsCoveredFromRain)
         {
             return true;
         }
 
         return previousModel is not null
-            && (previousModel.Transparency != Transparency
-                || previousModel.DyeColor != DyeColor
+            && (!ObjectMathUtility.IsNearlyEqual(previousModel.Transparency, Transparency)
+                || !ObjectMathUtility.IsNearlyEqual(previousModel.DyeColor, DyeColor)
                 || previousModel.IsCoveredFromRain != IsCoveredFromRain);
     }
 }

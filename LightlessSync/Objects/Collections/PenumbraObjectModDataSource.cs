@@ -7,7 +7,6 @@ using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using Penumbra.Api.Enums;
 using Penumbra.Api.Helpers;
 using Penumbra.Api.IpcSubscribers;
 using System.Collections.Immutable;
@@ -31,7 +30,6 @@ internal enum PenumbraModGroupType
     Single,
     Multi,
     Combining,
-    Complex,
     Imc,
 }
 
@@ -74,7 +72,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     private const int PenumbraOptionMaskBitCount = sizeof(ulong) * 8;
     private const int PenumbraMaxMultiOptions = 32;
     private const int PenumbraMaxCombiningOptions = 8;
-    private const int PenumbraMaxComplexOptions = PenumbraMaxMultiOptions;
     private const int PenumbraOwnedFileReadRetryCount = 3;
     private const int PenumbraOwnedFileReadRetryDelayMs = 25;
     private static readonly TimeSpan ModDirectoryWatchDebounceDelay = TimeSpan.FromMilliseconds(650);
@@ -638,7 +635,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
                 ApplySimpleGroupRedirects(groupType, group, entry, requestedPaths, normalizedModRootPath, redirects, warnings);
                 return;
             case PenumbraModGroupType.Combining:
-            case PenumbraModGroupType.Complex:
                 ApplyContainerGroupRedirects(groupType, group, entry, requestedPaths, normalizedModRootPath, redirects, warnings);
                 return;
             case PenumbraModGroupType.Imc:
@@ -1314,28 +1310,31 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     }
 
     private static PenumbraModGroupType ParseGroupType(string type)
-        => Enum.TryParse(type, true, out GroupType groupType)
-            ? groupType switch
-            {
-                GroupType.Single => PenumbraModGroupType.Single,
-                GroupType.Multi => PenumbraModGroupType.Multi,
-                GroupType.Combining => PenumbraModGroupType.Combining,
-                GroupType.Complex => PenumbraModGroupType.Complex,
-                GroupType.Imc => PenumbraModGroupType.Imc,
-                _ => PenumbraModGroupType.Unknown,
-            }
-            : PenumbraModGroupType.Unknown;
+    {
+        string normalizedType = ObjectStringUtility.TrimOrEmpty(type);
+        if (normalizedType.Length == 0)
+        {
+            return PenumbraModGroupType.Unknown;
+        }
+
+        return normalizedType.ToLowerInvariant() switch
+        {
+            "single" => PenumbraModGroupType.Single,
+            "multi" => PenumbraModGroupType.Multi,
+            "combining" => PenumbraModGroupType.Combining,
+            "imc" => PenumbraModGroupType.Imc,
+            _ => PenumbraModGroupType.Unknown,
+        };
+    }
 
     private static bool UsesBitmaskSelection(PenumbraModGroupType groupType)
         => groupType is PenumbraModGroupType.Multi
             or PenumbraModGroupType.Combining
-            or PenumbraModGroupType.Complex
             or PenumbraModGroupType.Imc;
 
     private static bool AllowsEmptyExplicitSelection(PenumbraModGroupType groupType)
         => groupType is PenumbraModGroupType.Multi
-            or PenumbraModGroupType.Combining
-            or PenumbraModGroupType.Complex;
+            or PenumbraModGroupType.Combining;
 
     private static bool TryMapEditableGroupKind(
         PenumbraModGroupType groupType,
@@ -1346,14 +1345,12 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             PenumbraModGroupType.Single => ObjectCollectionModSettingsGroupKind.Single,
             PenumbraModGroupType.Multi => ObjectCollectionModSettingsGroupKind.Multi,
             PenumbraModGroupType.Combining => ObjectCollectionModSettingsGroupKind.Combining,
-            PenumbraModGroupType.Complex => ObjectCollectionModSettingsGroupKind.Complex,
             _ => default,
         };
 
         return groupType is PenumbraModGroupType.Single
             or PenumbraModGroupType.Multi
-            or PenumbraModGroupType.Combining
-            or PenumbraModGroupType.Complex;
+            or PenumbraModGroupType.Combining;
     }
 
     private static ResolvedGroupSelection CreateResolvedGroupSelection(
@@ -1408,7 +1405,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         {
             PenumbraModGroupType.Multi => Math.Min(group.Options.Count, PenumbraMaxMultiOptions),
             PenumbraModGroupType.Combining => Math.Min(group.Options.Count, PenumbraMaxCombiningOptions),
-            PenumbraModGroupType.Complex => Math.Min(group.Options.Count, PenumbraMaxComplexOptions),
             PenumbraModGroupType.Imc => Math.Min(group.Options.Count, PenumbraMaxMultiOptions),
             _ => group.Options.Count,
         };

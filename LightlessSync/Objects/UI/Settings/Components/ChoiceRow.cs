@@ -16,13 +16,14 @@ internal static class ChoiceRow
         ref TValue value,
         Vector4 accent,
         bool enabled,
-        Func<TValue, bool> isOptionEnabled)
+        Func<TValue, bool> isOptionEnabled,
+        SettingRowLayout layout)
     {
         float controlHeight = ImGui.GetFrameHeight();
         float rowHeight = RowChrome.ResolveRowHeight(controlHeight);
 
         RowChrome.BeginRow(definition, rowHeight);
-        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight);
+        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight, layout);
     }
 
     private static bool DrawControl<TValue>(
@@ -33,10 +34,14 @@ internal static class ChoiceRow
         bool enabled,
         Func<TValue, bool> isOptionEnabled,
         float rowHeight,
-        float controlHeight)
+        float controlHeight,
+        SettingRowLayout layout)
     {
         string preview = ResolveOptionLabel(options, value);
-        float controlWidth = MathF.Max(Scaled(ComboMinWidth), RowChrome.AvailableControlWidth());
+        float availableControlWidth = RowChrome.AvailableControlWidth();
+        float controlWidth = MathF.Max(
+            Scaled(ComboMinWidth),
+            RowChrome.ResolveControlWidth(availableControlWidth, layout));
 
         RowChrome.AlignControl(rowHeight, controlHeight, controlWidth, alignRight: true);
 

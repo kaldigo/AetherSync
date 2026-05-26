@@ -12,9 +12,12 @@ internal static class ObjectConfigurationNormalizer
         ValidateSection(configuration.HousingMode, nameof(configuration.HousingMode));
         ValidateSection(configuration.Layouts, nameof(configuration.Layouts));
         ValidateSection(configuration.LayoutAutoSave, nameof(configuration.LayoutAutoSave));
+        ValidateSection(configuration.Rendering, nameof(configuration.Rendering));
 
         NormalizeHousingMode(configuration.HousingMode);
         NormalizeLayoutAutoSave(configuration.LayoutAutoSave);
+        ValidateEnum(configuration.Rendering.DrawMode, nameof(configuration.Rendering.DrawMode));
+        ValidateEnum(configuration.Rendering.DepthMode, nameof(configuration.Rendering.DepthMode));
     }
 
     private static void ValidateVersion(int version)
