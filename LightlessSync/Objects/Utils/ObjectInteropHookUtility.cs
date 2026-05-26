@@ -22,12 +22,26 @@ internal static class ObjectInteropHookUtility
         ILogger logger,
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner,
+        ObjectSignatures.JmpCallHookTarget target,
+        TDelegate detour)
+        where TDelegate : Delegate
+    {
+        nint address = ObjectNativeAddressResolver.TryResolveJmpCallTarget(logger, sigScanner, target);
+        return address == nint.Zero
+            ? null
+            : CreateHookFromAddress(logger, gameInteropProvider, address, detour, target);
+    }
+
+    public static Hook<TDelegate>? CreateHook<TDelegate>(
+        ILogger logger,
+        IGameInteropProvider gameInteropProvider,
+        ISigScanner sigScanner,
         string signature,
         TDelegate detour,
         string label)
         where TDelegate : Delegate
     {
-        nint address = TryScan(logger, sigScanner, signature, label);
+        nint address = ObjectNativeAddressResolver.TryScanText(logger, sigScanner, signature, label);
         return address == nint.Zero
             ? null
             : CreateHookFromAddress(logger, gameInteropProvider, address, detour, label);
@@ -48,7 +62,7 @@ internal static class ObjectInteropHookUtility
         TDelegate detour)
         where TDelegate : Delegate
     {
-        nint functionAddress = ObjectNativeUtility.TryResolveVtableFunction(logger, target);
+        nint functionAddress = ObjectNativeAddressResolver.TryResolveVtableFunction(logger, target);
         return functionAddress == nint.Zero
             ? null
             : CreateHookFromAddress(logger, gameInteropProvider, functionAddress, detour, target.Label);
@@ -59,7 +73,7 @@ internal static class ObjectInteropHookUtility
         IGameInteropProvider gameInteropProvider,
         nint address,
         TDelegate detour,
-        ObjectSignatures.RelativeAddressTarget target)
+        ObjectSignatures.RipRelativePointerTarget target)
         where TDelegate : Delegate
         => CreateHookFromAddress(logger, gameInteropProvider, address, detour, target.Label);
 
@@ -68,7 +82,7 @@ internal static class ObjectInteropHookUtility
         IGameInteropProvider gameInteropProvider,
         nint address,
         TDelegate detour,
-        ObjectSignatures.RelativeCallHookTarget target)
+        ObjectSignatures.JmpCallHookTarget target)
         where TDelegate : Delegate
         => CreateHookFromAddress(logger, gameInteropProvider, address, detour, target.Label);
 
@@ -110,7 +124,18 @@ internal static class ObjectInteropHookUtility
         string label)
         where TDelegate : Delegate
     {
-        nint address = TryScan(logger, sigScanner, signature, label);
+        nint address = ObjectNativeAddressResolver.TryScanText(logger, sigScanner, signature, label);
+        return address == nint.Zero
+            ? null
+            : CreateDelegateFromAddress<TDelegate>(logger, address, label);
+    }
+
+    public static TDelegate? CreateDelegateFromAddress<TDelegate>(
+        ILogger logger,
+        nint address,
+        string label)
+        where TDelegate : Delegate
+    {
         if (!TryValidateExecutableAddress(logger, address, label, "create delegate for"))
         {
             return null;
@@ -124,23 +149,6 @@ internal static class ObjectInteropHookUtility
         {
             logger.LogWarning(ex, "failed to create delegate for {Label}", label);
             return null;
-        }
-    }
-
-    public static nint TryScan(
-        ILogger logger,
-        ISigScanner sigScanner,
-        string signature,
-        string label)
-    {
-        try
-        {
-            return sigScanner.ScanText(signature);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "failed to resolve {Label}", label);
-            return nint.Zero;
         }
     }
 

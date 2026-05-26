@@ -20,13 +20,14 @@ internal static class SegmentedChoiceRow
         Vector4 accent,
         bool prominentControl,
         bool enabled,
-        Func<TValue, bool> isOptionEnabled)
+        Func<TValue, bool> isOptionEnabled,
+        SettingRowLayout layout)
     {
         float controlHeight = Scaled(prominentControl ? ProminentButtonHeight : ButtonHeight);
         float rowHeight = RowChrome.ResolveRowHeight(controlHeight);
 
         RowChrome.BeginRow(definition, rowHeight);
-        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight);
+        return DrawControl(definition, options, ref value, accent, enabled, isOptionEnabled, rowHeight, controlHeight, layout);
     }
 
     private static bool DrawControl<TValue>(
@@ -37,14 +38,15 @@ internal static class SegmentedChoiceRow
         bool enabled,
         Func<TValue, bool> isOptionEnabled,
         float rowHeight,
-        float controlHeight)
+        float controlHeight,
+        SettingRowLayout layout)
     {
         if (options.Count == 0)
         {
             return false;
         }
 
-        float controlWidth = RowChrome.AvailableControlWidth();
+        float controlWidth = RowChrome.ResolveControlWidth(RowChrome.AvailableControlWidth(), layout);
 
         RowChrome.AlignControl(rowHeight, controlHeight, controlWidth);
         bool changed = DrawSegments(definition, options, ref value, accent, enabled, controlWidth, controlHeight, isOptionEnabled);

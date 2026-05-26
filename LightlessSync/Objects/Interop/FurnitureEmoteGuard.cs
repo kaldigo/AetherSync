@@ -125,9 +125,9 @@ internal sealed unsafe class FurnitureEmoteGuard : IDisposable
             ExecuteEmoteDetour);
     }
 
-    private Hook<ResolveSnapDelegate>? CreateSnapHook(ObjectSignatures.RelativeCallHookTarget target, ResolveSnapDelegate detour)
+    private Hook<ResolveSnapDelegate>? CreateSnapHook(ObjectSignatures.JmpCallHookTarget target, ResolveSnapDelegate detour)
     {
-        nint functionAddress = ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, _sigScanner, target);
+        nint functionAddress = ObjectNativeAddressResolver.TryResolveJmpCallTarget(_logger, _sigScanner, target);
         return ObjectInteropHookUtility.CreateHookFromAddress(_logger, _gameInteropProvider, functionAddress, detour, target);
     }
 

@@ -12,7 +12,9 @@ internal static class SettingsChrome
     public const float SidebarWidth = 172f;
     public const float HeaderHeight = 36f;
     public const float CategoryRowHeight = 32f;
-    public const float SectionValueColumnWidth = 190f;
+    public const float DefaultControlWidth = 190f;
+    public const float WideControlWidth = 270f;
+    public const float WiderControlWidth = 310f;
     public const float BodyDividerColumnWidth = 9f;
     public const float CompactCardSpacingY = 2f;
     public const int BodyColumnCount = 3;

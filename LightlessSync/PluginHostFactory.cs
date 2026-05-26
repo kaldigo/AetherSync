@@ -21,6 +21,8 @@ using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Filesystem.Storage;
 using LightlessSync.Objects.Filesystem.Watching;
 using LightlessSync.Objects.Interop;
+using LightlessSync.Objects.Rendering.Drawing;
+using LightlessSync.Objects.Rendering.Primitives;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI;
@@ -134,6 +136,12 @@ internal static class PluginHostFactory
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
+        services.AddSingleton<Services.OAuth.OAuth2TokenInspector>();
+        services.AddSingleton<Services.OAuth.OAuth2CapabilityProbe>();
+        services.AddSingleton<Services.OAuth.OAuth2SignInCoordinator>();
+        services.AddSingleton<Services.OAuth.OAuth2UidDirectory>();
+        services.AddSingleton<Services.OAuth.OAuth2StateService>();
+        services.AddTransient<OAuth2StatusPanel>();
         services.AddSingleton<ProfileTagService>();
         services.AddSingleton<ApiController>();
         services.AddSingleton<PerformanceCollectorService>();
@@ -578,6 +586,8 @@ internal static class PluginHostFactory
         services.AddSingleton<ObjectNativeBindings>();
         services.AddSingleton<ObjectHousingCullingService>();
         services.AddSingleton<IObjectHousingCullingService>(sp => sp.GetRequiredService<ObjectHousingCullingService>());
+        services.AddSingleton<PrimitiveCallbackRenderer>();
+        services.AddSingleton<PrimitiveService>();
         services.AddSingleton<FurnitureEmoteGuard>();
         services.AddSingleton<AnimationCacheMutationService>();
         services.AddSingleton<AnimationRuntimeCacheManager>();
@@ -631,6 +641,7 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectHistoryManager, ObjectHistoryManager>();
         services.AddScoped<IHistoryCoordinator, HistoryCoordinator>();
         services.AddScoped<CatalogPreviewService>();
+        services.AddScoped<IRenderer, NativeRenderer>();
         services.AddScoped<EdgeGlowRenderer>();
         services.AddSingleton(sp => new BackdropEffectRegistrationService()
             .Register(static renderer => new BlurEffect(renderer))
@@ -775,7 +786,6 @@ internal static class PluginHostFactory
             textureProvider,
             sp.GetRequiredService<Dalamud.Localization>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<TokenProvider>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>()));
 

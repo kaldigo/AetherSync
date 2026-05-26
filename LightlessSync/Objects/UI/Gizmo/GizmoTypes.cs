@@ -8,6 +8,7 @@ namespace LightlessSync.Objects.UI;
 internal readonly record struct RotationProjectionContext(
     Vector2 Center,
     float ScreenRadius,
+    float VisualRadius,
     float WorldRadius,
     Vector3 WorldPosition,
     Matrix4x4 ViewProjection,
@@ -96,7 +97,8 @@ internal readonly record struct GizmoAxisVisualState(
     Vector3 WorldDirection,
     float WorldLength,
     Vector2 ScreenDirection,
-    float ScreenLength)
+    float ScreenLength,
+    float VisualScale)
 {
     public static readonly GizmoAxisVisualState None = new(
         GizmoAxis.None,
@@ -105,7 +107,8 @@ internal readonly record struct GizmoAxisVisualState(
         default,
         0f,
         default,
-        0f);
+        0f,
+        1f);
 
     public bool IsValid
         => Axis != GizmoAxis.None;

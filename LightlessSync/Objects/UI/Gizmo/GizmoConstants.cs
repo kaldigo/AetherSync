@@ -6,7 +6,9 @@ namespace LightlessSync.Objects.UI;
 internal static class GizmoConstants
 {
     public const float AxisMinScreenLength = 30f;
+    public const float AxisBaseScreenLength = 100f;
     public const float AxisMaxScreenLength = 220f;
+    public const float AxisMaxCompensatedHandleScale = 1.75f;
     public const float AxisLineThickness = 2.5f;
     public const float AxisArrowLength = 18f;
     public const float AxisArrowWidth = 6.5f;
@@ -30,7 +32,9 @@ internal static class GizmoConstants
     public const float ScaleUnitsPerPixel = 0.003f;
 
     public const float RotationRingBaseRadius = 100f;
+    public const float RotationProjectionMinReferenceWorldRadius = 0.1f;
     public const float RotationRingThickness = 2.6f;
+    public const float RotationInteractionPadding = 30f;
     public const float RotationHoverTolerance = 14f;
     public const float RotationHoverIndicatorRadius = 10f;
     public const float RotationHoverIndicatorThickness = 2.2f;
@@ -47,6 +51,7 @@ internal static class GizmoConstants
     public const float RotationSnapTickHiddenAlpha = 0.36f;
     public const float RotationRadiansPerPixel = 1f / 150f;
     public const int RotationRingSegments = 96;
+    public const int RotationProjectionSizeSolveIterations = 2;
 
     public const float TranslationDragPathThickness = 2.6f;
     public const float TranslationDragStartMarkerRadius = 3.5f;

@@ -215,7 +215,7 @@ internal sealed partial class EditorWindow
                 {
                     content();
 
-                    var childHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+                    var childHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
                     var wheelDelta = ImGui.GetIO().MouseWheel;
                     if (childHovered && !_scrollableCreateCardPreviewHovered && MathF.Abs(wheelDelta) > 0f)
                     {

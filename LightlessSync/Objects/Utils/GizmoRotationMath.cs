@@ -4,6 +4,8 @@ namespace LightlessSync.Objects.Utils;
 
 internal static class GizmoRotationMath
 {
+    private const float MinimumWorldRadius = 0.001f;
+
     internal readonly record struct Projection(
         Vector2 Center,
         float ScreenRadius,
@@ -28,12 +30,12 @@ internal static class GizmoRotationMath
             : projection.Center;
     }
 
-    /// <summary> projects one rotation ring point to screen space and reports visibility </summary>
+    /// <summary> projects one rotation ring point to screen space and reports near side visibility </summary>
     /// <param name="projection">the active projection input</param>
     /// <param name="axisDirection">the world space rotation axis direction</param>
     /// <param name="angle">the ring angle in radians</param>
     /// <param name="screenPoint">the projected screen point</param>
-    /// <param name="isVisible">whether the point is in front of the camera</param>
+    /// <param name="isVisible">whether the point is on the camera facing side of the ring</param>
     /// <returns>true when the point projected successfully</returns>
     public static bool TryProjectAxisPoint(
         in Projection projection,
@@ -68,8 +70,7 @@ internal static class GizmoRotationMath
             return false;
         }
 
-        var projectedClip = Vector4.Transform(new Vector4(worldPoint, 1f), projection.ViewProjection);
-        isVisible = projectedClip.W > 0f;
+        isVisible = IsNearCameraSide(projection, worldPoint);
         return true;
     }
 
@@ -167,8 +168,8 @@ internal static class GizmoRotationMath
                 : upRadius;
         }
 
-        return resolvedRadius.HasValue
-            ? Math.Clamp(resolvedRadius.Value, 0.05f, Math.Max(referenceWorldRadius * 8f, 0.5f))
+        return resolvedRadius.HasValue && float.IsFinite(resolvedRadius.Value) && resolvedRadius.Value > 0f
+            ? MathF.Max(resolvedRadius.Value, MinimumWorldRadius)
             : referenceWorldRadius;
     }
 
@@ -307,6 +308,18 @@ internal static class GizmoRotationMath
         }
 
         return true;
+    }
+
+    private static bool IsNearCameraSide(in Projection projection, Vector3 worldPoint)
+    {
+        if (!projection.CameraViewDirection.HasValue
+            || !ObjectMathUtility.TryNormalize(projection.CameraViewDirection.Value, out var cameraDirection))
+        {
+            return true;
+        }
+
+        var offset = worldPoint - projection.WorldPosition;
+        return !ObjectMathUtility.HasLength(offset) || Vector3.Dot(offset, cameraDirection) >= -0.0001f;
     }
 
     private static bool TryResolveWorldRadius(

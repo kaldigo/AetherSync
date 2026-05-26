@@ -31,6 +31,7 @@ internal sealed class SettingsCatalog
                 new(SettingsTab.Assets, "Assets", "asset capture catalog runtime observer cache"),
                 new(SettingsTab.Housing, "Housing", "housing house furniture furnishing culling display visibility mode limit"),
                 new(SettingsTab.Layouts, "Layouts", "layout layouts save autosave recovery draft workspace"),
+                new(SettingsTab.Drawing, "Rendering", "viewport rendering drawing bounds gizmo native imgui depth occlusion"),
             ],
             [
                 new(
@@ -75,6 +76,19 @@ internal sealed class SettingsCatalog
                     [
                         SettingEntries.CreateLayoutAutosaveEnabled(),
                         SettingEntries.CreateLayoutAutosaveInterval(),
+                    ]),
+                new(
+                    SettingsTab.Drawing,
+                    "sceneDrawing",
+                    FontAwesomeIcon.ProjectDiagram,
+                    "Editor Rendering",
+                    "Handles how various widgets are rendered based on settings.",
+                    "viewport rendering drawing bounds gizmo native imgui depth occlusion ui hud anti aliasing smoothing",
+                    [
+                        SettingEntries.CreateDrawMode(),
+                        SettingEntries.CreateDrawDepthMode(),
+                        SettingEntries.CreateAntiAliasing(),
+                        SettingEntries.CreateDrawOverGameUi(),
                     ]),
             ]);
 

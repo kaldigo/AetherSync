@@ -1,10 +1,19 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using RenderCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Camera;
+using RenderManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager;
 using System.Numerics;
 
 namespace LightlessSync.Objects.Utils;
 
 internal static class ObjectViewportProjectionUtility
 {
+    // native render view camera lookup indexes from the manager base, so these offsets include the view table offset
+    private const int MainRenderViewIndex = (int)RenderManager.RenderViews.Main;
+    private const int RenderViewStride = 0x190;
+    private const int RenderViewFlagsOffset = 0x10;
+    private const int RenderViewCameraOffset = 0x148;
+    private const uint RenderViewEnabledFlag = 0x1;
+
     private const float DepthResolveMinEpsilon = 0.05f;
     private const float DepthResolveFarDistance = 100f;
     private const float DepthResolveTolerance = 0.0001f;
@@ -35,6 +44,56 @@ internal static class ObjectViewportProjectionUtility
         return true;
     }
 
+    public static bool TryGetEditorCameraProjection(out Matrix4x4 viewProjection, out Matrix4x4 viewMatrix, out float nearPlane)
+    {
+        if (TryGetMainRenderViewProjection(out viewProjection, out viewMatrix, out _, out nearPlane, out _))
+        {
+            return true;
+        }
+
+        return TryGetActiveCameraProjection(out viewProjection, out viewMatrix, out nearPlane);
+    }
+
+    public static unsafe bool TryGetMainRenderViewProjection(
+        out Matrix4x4 viewProjection,
+        out Matrix4x4 viewMatrix,
+        out Matrix4x4 projectionMatrix,
+        out float nearPlane,
+        out bool reverseDepth)
+    {
+        viewProjection = default;
+        viewMatrix = default;
+        projectionMatrix = default;
+        nearPlane = 0f;
+        reverseDepth = false;
+
+        var manager = RenderManager.Instance();
+        if (manager == null)
+        {
+            return false;
+        }
+
+        var viewAddress = (nint)manager + (MainRenderViewIndex * RenderViewStride);
+        if ((*(uint*)(viewAddress + RenderViewFlagsOffset) & RenderViewEnabledFlag) == 0)
+        {
+            return false;
+        }
+
+        var camera = *(RenderCamera**)(viewAddress + RenderViewCameraOffset);
+        if (camera == null)
+        {
+            return false;
+        }
+
+        viewMatrix = (Matrix4x4)camera->ViewMatrix;
+        viewMatrix.M44 = 1f;
+        projectionMatrix = (Matrix4x4)camera->ProjectionMatrix;
+        viewProjection = Matrix4x4.Multiply(viewMatrix, projectionMatrix);
+        nearPlane = camera->NearPlane;
+        reverseDepth = !camera->StandardZ;
+        return true;
+    }
+
     public static bool TryResolveReverseDepth(
         Matrix4x4 viewProjection,
         Matrix4x4 viewMatrix,
@@ -57,6 +116,30 @@ internal static class ObjectViewportProjectionUtility
             || TryResolveProjectedDepthOrder(projection, -nearDistance, -farDistance, -1f, 1f, out reverseDepth);
     }
 
+    public static bool TryResolveForwardViewDepthSign(
+        Matrix4x4 projection,
+        float nearPlane,
+        bool reverseDepth,
+        out bool forwardPositive)
+    {
+        var nearDistance = MathF.Max(nearPlane + DepthResolveMinEpsilon, DepthResolveMinEpsilon);
+        var farDistance = nearDistance + DepthResolveFarDistance;
+        if (TryProjectedDepthOrderMatches(projection, nearDistance, farDistance, reverseDepth))
+        {
+            forwardPositive = true;
+            return true;
+        }
+
+        if (TryProjectedDepthOrderMatches(projection, -nearDistance, -farDistance, reverseDepth))
+        {
+            forwardPositive = false;
+            return true;
+        }
+
+        forwardPositive = false;
+        return false;
+    }
+
     public static bool TryProjectWorldPointToViewport(
         Matrix4x4 viewProjection,
         Vector3 worldPoint,
@@ -64,18 +147,38 @@ internal static class ObjectViewportProjectionUtility
         Vector2 viewportSize,
         out Vector2 screenPoint)
     {
+        screenPoint = default;
+        if (viewportSize.X <= 0f || viewportSize.Y <= 0f)
+        {
+            return false;
+        }
+
+        if (!TryProjectWorldPointToNdc(viewProjection, worldPoint, out var ndc))
+        {
+            return false;
+        }
+
+        screenPoint = new Vector2(
+            (ndc.X + 1f) * viewportSize.X * 0.5f,
+            (1f - ndc.Y) * viewportSize.Y * 0.5f) + viewportPos;
+        return ObjectMathUtility.IsFinite(screenPoint);
+    }
+
+    public static bool TryProjectWorldPointToNdc(
+        Matrix4x4 viewProjection,
+        Vector3 worldPoint,
+        out Vector3 ndc)
+    {
+        ndc = default;
         var projected = Vector4.Transform(new Vector4(worldPoint, 1f), viewProjection);
         if (!float.IsFinite(projected.W) || projected.W <= float.Epsilon)
         {
-            screenPoint = default;
             return false;
         }
 
         projected *= 1f / projected.W;
-        screenPoint = new Vector2(
-            (projected.X + 1f) * viewportSize.X * 0.5f,
-            (1f - projected.Y) * viewportSize.Y * 0.5f) + viewportPos;
-        return true;
+        ndc = new Vector3(projected.X, projected.Y, projected.Z);
+        return ObjectMathUtility.IsFinite(ndc);
     }
 
     public static bool TryProjectWorldLineToViewport(
@@ -94,19 +197,45 @@ internal static class ObjectViewportProjectionUtility
             return false;
         }
 
+        return TryProjectWorldLineToViewport(
+            viewProjection,
+            viewMatrix,
+            nearPlane,
+            start,
+            end,
+            viewportPos,
+            viewportSize,
+            out screenStart,
+            out screenEnd);
+    }
+
+    public static bool TryProjectWorldLineToViewport(
+        Matrix4x4 viewProjection,
+        Matrix4x4 viewMatrix,
+        float nearPlane,
+        Vector3 start,
+        Vector3 end,
+        Vector2 viewportPos,
+        Vector2 viewportSize,
+        out Vector2 screenStart,
+        out Vector2 screenEnd)
+    {
+        screenStart = default;
+        screenEnd = default;
+
+        if (!TryClipWorldLineToNearPlane(viewMatrix, nearPlane, ref start, ref end))
+        {
+            return false;
+        }
+
+        return TryProjectWorldPointToViewport(viewProjection, start, viewportPos, viewportSize, out screenStart)
+            && TryProjectWorldPointToViewport(viewProjection, end, viewportPos, viewportSize, out screenEnd);
+    }
+
+    public static bool TryClipWorldLineToNearPlane(Matrix4x4 viewMatrix, float nearPlane, ref Vector3 start, ref Vector3 end)
+    {
         var nearClipPlane = new Vector4(viewMatrix.M13, viewMatrix.M23, viewMatrix.M33, viewMatrix.M43 + nearPlane);
-        if (!TryClipLineToPlane(nearClipPlane, ref start, ref end))
-        {
-            return false;
-        }
-
-        if (!TryProjectWorldPointToViewport(viewProjection, start, viewportPos, viewportSize, out screenStart)
-            || !TryProjectWorldPointToViewport(viewProjection, end, viewportPos, viewportSize, out screenEnd))
-        {
-            return false;
-        }
-
-        return true;
+        return TryClipLineToPlane(nearClipPlane, ref start, ref end);
     }
 
     private static bool TryClipLineToPlane(Vector4 plane, ref Vector3 start, ref Vector3 end)
@@ -170,6 +299,20 @@ internal static class ObjectViewportProjectionUtility
 
         reverseDepth = nearDepth > farDepth;
         return true;
+    }
+
+    private static bool TryProjectedDepthOrderMatches(
+        Matrix4x4 projection,
+        float nearViewSpaceDepth,
+        float farViewSpaceDepth,
+        bool reverseDepth)
+    {
+        return TryProjectDepth(projection, nearViewSpaceDepth, out var nearDepth)
+            && TryProjectDepth(projection, farViewSpaceDepth, out var farDepth)
+            && IsDepthInRange(nearDepth, 0f, 1f)
+            && IsDepthInRange(farDepth, 0f, 1f)
+            && MathF.Abs(nearDepth - farDepth) >= DepthResolveTolerance
+            && (nearDepth > farDepth) == reverseDepth;
     }
 
     private static bool TryProjectDepth(Matrix4x4 projection, float viewSpaceDepth, out float depth)

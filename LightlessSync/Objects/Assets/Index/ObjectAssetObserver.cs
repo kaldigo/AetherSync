@@ -88,13 +88,13 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         _actorVfxRemoveHook = ObjectInteropHookUtility.CreateHookFromAddress<ActorVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
-            ObjectNativeUtility.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
+            ObjectNativeAddressResolver.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
             ActorVfxRemoveDetour,
             ObjectSignatures.AssetActorVfxRemove);
         _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHookFromAddress<VfxUseTriggerDelegate>(
             _logger,
             gameInteropProvider,
-            ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
+            ObjectNativeAddressResolver.TryResolveJmpCallTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
             VfxUseTriggerDetour,
             ObjectSignatures.AssetVfxTrigger);
 

@@ -10,6 +10,7 @@ using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Filesystem.Configuration;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI.Settings;
 using LightlessSync.Objects.UI.Services;
@@ -184,6 +185,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly IObjectModDataSource                _objectModDataSource;
     private readonly SettingsPage                        _settingsPage;
     private readonly CatalogPreviewService               _previewService;
+    private readonly IRenderer                           _renderer;
+    private readonly DrawManager                         _drawManager;
     private readonly Gizmo                               _gizmo;
     private readonly EdgeGlowRenderer                    _edgeGlowRenderer;
     private readonly BackdropRenderer                    _windowBackdropRenderer;
@@ -278,6 +281,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         IObjectConfigurationService objectConfigurationService,
         IObjectHousingCullingService housingCullingService,
         CatalogPreviewService previewService,
+        IRenderer renderer,
         EdgeGlowRenderer edgeGlowRenderer,
         BackdropRenderer windowBackdropRenderer,
         UiSharedService uiSharedService)
@@ -302,7 +306,9 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _objectModDataSource            = objectModDataSource;
         _settingsPage                   = new SettingsPage(objectConfigurationService, housingCullingService, housingModePolicy);
         _previewService                 = previewService;
-        _gizmo                          = new Gizmo(this, gameInputSuppressionService, mutationService, placementResolver, surfaceTargetService);
+        _renderer                       = renderer;
+        _drawManager                    = new DrawManager(renderer);
+        _gizmo                          = new Gizmo(this, _drawManager, gameInputSuppressionService, mutationService, placementResolver, surfaceTargetService);
         _edgeGlowRenderer               = edgeGlowRenderer;
         _windowBackdropRenderer         = windowBackdropRenderer;
         _uiSharedService                = uiSharedService;
@@ -323,6 +329,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             _historyCoordinator.DisconnectSelectionHandlers();
             DisposeObjectIpcTester();
             _gizmo.Dispose();
+            (_renderer as IDisposable)?.Dispose();
             _edgeGlowRenderer.Dispose();
             _windowBackdropRenderer.Dispose();
         }
@@ -406,8 +413,10 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             defaultLayoutId,
             gizmoSelected,
             activeSelectedObjects);
-        DrawBoundsOverlay(boundsSnapshots);
-        DrawHousingPlacementOverlay(boundsSnapshots, housingPlacementEvaluations);
+        _drawManager.BeginFrame();
+        SubmitBoundsOverlay(boundsSnapshots);
+        SubmitHousingPlacementOverlay(boundsSnapshots, housingPlacementEvaluations);
+        DrawCurrentWindowLayer();
         _gizmo.Draw(activeSelectedObjects, boundsSnapshots);
     }
 

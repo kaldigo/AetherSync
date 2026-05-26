@@ -1,4 +1,5 @@
 using System.Numerics;
+using LightlessSync.Objects.Utils;
 
 namespace LightlessSync.Objects.Models;
 
@@ -11,9 +12,9 @@ internal sealed record VfxModel : ObjectData
     {
         if (previousModel is null)
         {
-            return Color != Vector4.One;
+            return !ObjectMathUtility.IsNearlyEqual(Color, Vector4.One);
         }
 
-        return previousModel.Color != Color;
+        return !ObjectMathUtility.IsNearlyEqual(previousModel.Color, Color);
     }
 }

@@ -27,6 +27,7 @@ public readonly record struct BannerContent(
 {
     public FontAwesomeIcon TitleIcon { get; init; } = FontAwesomeIcon.ExclamationTriangle;
     public BannerButton? Button { get; init; }
+    public Action? CustomActionRenderer { get; init; }
 }
 
 public sealed class Banner
@@ -221,13 +222,16 @@ public sealed class Banner
 
         var titleRowHeight = titleLineHeight;
         var blockWidth = MathF.Max(titleSize.X, bodySize.X);
-        var buttonSize = content.Button is { } button
+        var hasCustomAction = content.CustomActionRenderer is not null;
+        var buttonSize = !hasCustomAction && content.Button is { } button
             ? GetCenteredButtonSize(button, scale)
             : Vector2.Zero;
         if (buttonSize.X > 0f)
         {
             blockWidth = MathF.Max(blockWidth, buttonSize.X);
         }
+
+        var customActionReservedHeight = hasCustomAction ? DisconnectedActionHeight * 2.5f * scale : 0f;
 
         var contentHeight = titleRowHeight;
         if (bodySize.Y > 0f)
@@ -238,6 +242,10 @@ public sealed class Banner
         if (buttonSize.Y > 0f)
         {
             contentHeight += (DisconnectedBodyButtonGap * scale) + buttonSize.Y;
+        }
+        else if (customActionReservedHeight > 0f)
+        {
+            contentHeight += (DisconnectedBodyButtonGap * scale) + customActionReservedHeight;
         }
 
         var blockStart = contentMin + ((contentSize - new Vector2(blockWidth, contentHeight)) * 0.5f);
@@ -254,17 +262,18 @@ public sealed class Banner
         RegisterBackgroundRipple(contentMin, contentSize, buttonMin, buttonMax);
         _dotBackdropRenderer.Draw(drawList, contentMin, contentSize, CenteredStateDotBackdropStyle, _rippleFieldAnimator, CenteredStateRippleLayout);
 
-        var textStartX = blockStart.X;
+        var wrapRightWindowLocal = (blockStart.X - windowPos.X) + bodyWrapWidth;
+        var titleTextX = blockStart.X + ((blockWidth - titleSize.X) * 0.5f);
         var titleBaseY = blockStart.Y;
         var titleTextY = titleBaseY + ((titleRowHeight - titleSize.Y) * 0.5f);
         var titleColor = content.AccentColor with { W = 0.98f };
         var bodyColor = new Vector4(0.84f, 0.84f, 0.86f, 0.92f);
 
-            ImGui.SetCursorPos(new Vector2(textStartX - windowPos.X, titleTextY - windowPos.Y));
+            ImGui.SetCursorPos(new Vector2(titleTextX - windowPos.X, titleTextY - windowPos.Y));
             using (_uiSharedService.UidFont.Push())
             using (ImRaii.PushColor(ImGuiCol.Text, titleColor))
             {
-                ImGui.PushTextWrapPos((textStartX - windowPos.X) + titleWrapWidth);
+                ImGui.PushTextWrapPos(wrapRightWindowLocal);
                 ImGui.TextUnformatted(content.Title);
                 ImGui.PopTextWrapPos();
             }
@@ -273,15 +282,22 @@ public sealed class Banner
         if (bodySize.Y > 0f)
         {
             currentY += DisconnectedTitleBodyGap * scale;
-            ImGui.SetCursorPos(new Vector2(textStartX - windowPos.X, currentY - windowPos.Y));
+            var bodyTextX = blockStart.X + ((blockWidth - bodySize.X) * 0.5f);
+            ImGui.SetCursorPos(new Vector2(bodyTextX - windowPos.X, currentY - windowPos.Y));
             using var bodyText = ImRaii.PushColor(ImGuiCol.Text, bodyColor);
-            ImGui.PushTextWrapPos((textStartX - windowPos.X) + titleWrapWidth);
+            ImGui.PushTextWrapPos(wrapRightWindowLocal);
             ImGui.TextUnformatted(content.Message);
             ImGui.PopTextWrapPos();
             currentY += bodySize.Y;
         }
 
-        if (content.Button is { } centeredButton)
+        if (content.CustomActionRenderer is { } customRenderer)
+        {
+            currentY += DisconnectedBodyButtonGap * scale;
+            ImGui.SetCursorPos(new Vector2(blockStart.X - windowPos.X, currentY - windowPos.Y));
+            customRenderer();
+        }
+        else if (content.Button is { } centeredButton)
         {
             currentY += DisconnectedBodyButtonGap * scale;
             var centeredButtonMin = buttonMin ?? new Vector2(

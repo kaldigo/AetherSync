@@ -42,6 +42,44 @@ internal static class SettingEntries
             "Uses outdoor furnishing limits and restrictions. (Apartments/Chambers are indoor only)"),
     ];
 
+    private static readonly ChoiceOption<DrawMode>[] DrawModeOptions =
+    [
+        new(
+            DrawMode.Automatic,
+            "Automatic",
+            "automatic native imgui fallback",
+            "Uses Native first and falls back to ImGui when needed."),
+        new(
+            DrawMode.ImGui,
+            "ImGui",
+            "ui imgui dalamud fallback safe",
+            "Draws object widgets with ImGui."),
+        new(
+            DrawMode.Native,
+            "Native",
+            "xiv native game renderer",
+            "Draws object widgets with native game layer rendering."),
+    ];
+
+    private static readonly ChoiceOption<DrawDepthMode>[] DrawDepthModeOptions =
+    [
+        new(
+            DrawDepthMode.AlwaysVisible,
+            "Always Visible",
+            "always visible show through walls",
+            "Keeps object widget draws visible through any scene geometry, including objects."),
+        new(
+            DrawDepthMode.Occluded,
+            "Occluded",
+            "hide behind walls scene occlusion depth",
+            "Lets scene geometry occlude object widget draws."),
+        new(
+            DrawDepthMode.InvertOccluded,
+            "Invert Occluded",
+            "invert color hidden behind walls scene geometry occlusion depth",
+            "Inverts object widget draw color where scene geometry would hide it."),
+    ];
+
     public static ISettingEntry CreateWorkspaceMode()
         => new ChoiceSettingEntry<ObjectWorkspaceMode>(
             new SettingDefinition(
@@ -148,6 +186,67 @@ internal static class SettingEntries
             static (_, value) => FormatInterval(value),
             isEnabled: static context => context.ConfigurationService.Current.LayoutAutoSave.Enabled);
 
+    public static ISettingEntry CreateDrawMode()
+        => new ChoiceSettingEntry<DrawMode>(
+            new SettingDefinition(
+                "drawMode",
+                "Draw Mode",
+                "Mode that determines how object widget draws are rendered.",
+                "bounds outline drawing gizmo draw"),
+            DrawModeOptions,
+            static context => context.ConfigurationService.Current.Rendering.DrawMode,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Rendering.DrawMode = value),
+            style: ChoiceRowStyle.Segmented,
+            layout: new SettingRowLayout(SettingsChrome.WideControlWidth));
+
+    public static ISettingEntry CreateDrawDepthMode()
+        => new ChoiceSettingEntry<DrawDepthMode>(
+            new SettingDefinition(
+                "drawDepth",
+                "Occlusion Mode",
+                "Controls how the render mode for object widgets responds to scene geometry.",
+                "bounds occlude visible behind walls furniture depth"),
+            DrawDepthModeOptions,
+            static context => context.ConfigurationService.Current.Rendering.DepthMode,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Rendering.DepthMode = value),
+            isEnabled: static context => context.ConfigurationService.Current.Rendering.DrawMode != DrawMode.ImGui,
+            style: ChoiceRowStyle.Segmented,
+            layout: new SettingRowLayout(SettingsChrome.WiderControlWidth));
+
+    public static ISettingEntry CreateAntiAliasing()
+        => new IntegerSettingEntry(
+            new SettingDefinition(
+                "drawAntiAliasing",
+                "Anti Aliasing",
+                "Anti-aliasing for all native draws. (bounds, gizmo, etc.)",
+                "line smoothing anti aliasing aa bounds grid gizmo native"),
+            new IntegerSettingRange(
+                RenderingConfiguration.MinimumAntiAliasing,
+                RenderingConfiguration.MaximumAntiAliasing,
+                RenderingConfiguration.AntiAliasingStep),
+            static context => context.ConfigurationService.Current.Rendering.AntiAliasing,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Rendering.AntiAliasing = value),
+            static (_, value) => FormatAntiAliasing(value),
+            static (_, value) => FormatAntiAliasing(value),
+            isEnabled: static context => context.ConfigurationService.Current.Rendering.DrawMode != DrawMode.ImGui,
+            layout: new SettingRowLayout(SettingsChrome.WideControlWidth));
+
+    public static ISettingEntry CreateDrawOverGameUi()
+        => new ToggleSettingEntry(
+            new SettingDefinition(
+                "drawOverGameUi",
+                "Draw Over Game UI",
+                "Controls whether object widgets draw over native game UI.",
+                "outline drawing bounds gizmo native ui hud occlude"),
+            static context => context.ConfigurationService.Current.Rendering.DrawOverGameUi,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Rendering.DrawOverGameUi = value),
+            ResolveDrawOverGameUiStatus,
+            static context => context.ConfigurationService.Current.Rendering.DrawMode != DrawMode.ImGui);
+
     private static SettingStatus ResolveHousingCullingStatus(DrawContext context)
         => (context.HousingCullingService.IsHookAvailable, context.HousingCullingService.DisableFurnitureDisplayCulling) switch
         {
@@ -160,6 +259,11 @@ internal static class SettingEntries
         => context.ConfigurationService.Current.LayoutAutoSave.Enabled
             ? new SettingStatus("Active", EditorColors.LightlessGreen)
             : new SettingStatus("Paused", EditorColors.TextDisabled);
+
+    private static SettingStatus ResolveDrawOverGameUiStatus(DrawContext context)
+        => context.ConfigurationService.Current.Rendering.DrawOverGameUi
+            ? new SettingStatus("Over UI", EditorColors.LightlessBlue)
+            : new SettingStatus("Behind UI", EditorColors.TextDisabled);
 
     private static string FormatInterval(int seconds)
     {
@@ -179,4 +283,9 @@ internal static class SettingEntries
 
         return $"{minutes}m {remainingSeconds}s";
     }
+
+    private static string FormatAntiAliasing(int value)
+        => value <= RenderingConfiguration.MinimumAntiAliasing
+            ? "Off"
+            : $"{RenderingConfiguration.AntiAliasingToPixels(value):0.00} px";
 }

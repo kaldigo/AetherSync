@@ -10,6 +10,7 @@ internal sealed class IntegerSettingEntry : ISettingEntry
     private readonly Func<DrawContext, int, string> _formatValue;
     private readonly Func<DrawContext, int, string> _formatRangeValue;
     private readonly Func<DrawContext, bool> _isEnabled;
+    private readonly SettingRowLayout _layout;
     private readonly IntegerSettingEditState _editState = new();
 
     private int _pendingValue;
@@ -22,7 +23,8 @@ internal sealed class IntegerSettingEntry : ISettingEntry
         Action<DrawContext, int> writeValue,
         Func<DrawContext, int, string> formatValue,
         Func<DrawContext, int, string>? formatRangeValue = null,
-        Func<DrawContext, bool>? isEnabled = null)
+        Func<DrawContext, bool>? isEnabled = null,
+        SettingRowLayout layout = default)
     {
         Definition = definition;
         _range = range;
@@ -31,9 +33,13 @@ internal sealed class IntegerSettingEntry : ISettingEntry
         _formatValue = formatValue;
         _formatRangeValue = formatRangeValue ?? formatValue;
         _isEnabled = isEnabled ?? (static _ => true);
+        _layout = layout;
     }
 
     public SettingDefinition Definition { get; }
+
+    public SettingRowLayout Layout
+        => _layout;
 
     public void DrawRow(DrawContext context, Vector4 accent, bool prominentControl)
     {
@@ -57,6 +63,7 @@ internal sealed class IntegerSettingEntry : ISettingEntry
                 prominentControl,
                 enabled,
                 _editState,
+                _layout,
                 out IntegerSettingUpdate update))
         {
             ApplyUpdate(context, savedValue, update);

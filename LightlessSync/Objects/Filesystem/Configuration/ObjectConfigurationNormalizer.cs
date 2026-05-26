@@ -12,9 +12,11 @@ internal static class ObjectConfigurationNormalizer
         ValidateSection(configuration.HousingMode, nameof(configuration.HousingMode));
         ValidateSection(configuration.Layouts, nameof(configuration.Layouts));
         ValidateSection(configuration.LayoutAutoSave, nameof(configuration.LayoutAutoSave));
+        ValidateSection(configuration.Rendering, nameof(configuration.Rendering));
 
         NormalizeHousingMode(configuration.HousingMode);
         NormalizeLayoutAutoSave(configuration.LayoutAutoSave);
+        NormalizeRendering(configuration.Rendering);
     }
 
     private static void ValidateVersion(int version)
@@ -47,6 +49,13 @@ internal static class ObjectConfigurationNormalizer
 
     private static void NormalizeLayoutAutoSave(LayoutAutoSaveConfiguration configuration)
         => configuration.IntervalSeconds = LayoutAutoSaveConfiguration.ClampIntervalSeconds(configuration.IntervalSeconds);
+
+    private static void NormalizeRendering(RenderingConfiguration configuration)
+    {
+        ValidateEnum(configuration.DrawMode, nameof(configuration.DrawMode));
+        ValidateEnum(configuration.DepthMode, nameof(configuration.DepthMode));
+        configuration.AntiAliasing = RenderingConfiguration.ClampAntiAliasing(configuration.AntiAliasing);
+    }
 
     private static void ValidateEnum<TEnum>(TEnum value, string propertyName)
         where TEnum : struct, Enum

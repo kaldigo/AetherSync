@@ -224,7 +224,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         NameplateService nameplateService,
         ActorObjectService actorObjectService,
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
-        XivDataAnalyzer xivDataAnalyzer) : base(logger, mediator, "Lightless Sync Settings",
+        XivDataAnalyzer xivDataAnalyzer,
+        OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
         performanceCollector)
     {
         _configService = configService;
@@ -279,7 +280,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext);
         _debugTab = new DebugSettingsTab(_settingsContext);
         _performanceTab = new PerformanceSettingsTab(_settingsContext);
-        _serviceTab = new ServiceSettingsTab(_settingsContext);
+        _serviceTab = new ServiceSettingsTab(_settingsContext, oauthStatusPanel);
 
         _animatedHeader.Height = 120f;
         WindowBuilder.For(this)

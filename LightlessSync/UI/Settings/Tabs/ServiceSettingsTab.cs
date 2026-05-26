@@ -7,11 +7,9 @@ using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
-using LightlessSync.UI.Services;
-using LightlessSync.UI.Style;
 using LightlessSync.Utils;
-using LightlessSync.WebAPI;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
@@ -26,6 +24,7 @@ public sealed class ServiceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly ILogger _logger;
+    private readonly OAuth2StatusPanel _oauthPanel;
     private static readonly string[] SectionOrder =
     [
         "Census",
@@ -78,10 +77,11 @@ public sealed class ServiceSettingsTab
         float ContentStartX,
         float ContentWidth);
 
-    public ServiceSettingsTab(SettingsContext ctx)
+    public ServiceSettingsTab(SettingsContext ctx, OAuth2StatusPanel oauthPanel)
     {
         _ctx = ctx;
         _logger = ctx.Logger;
+        _oauthPanel = oauthPanel;
     }
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -144,6 +144,7 @@ public sealed class ServiceSettingsTab
                 SettingsSearchTarget.ForCard("Authentication", "Authentication Method", "auth provider secret key discord oauth xivauth"),
                 SettingsSearchTarget.ForCard("Authentication", "Discord OAuth2", "discord oauth login authentication link"),
                 SettingsSearchTarget.ForCard("Authentication", "XIVAuth", "xivauth oauth login authentication link"),
+                SettingsSearchTarget.ForCard("Authentication", "Reset OAuth Session for this server", "reset oauth session sign out recovery stuck nuclear escape"),
             ],
             "Permission Settings" =>
             [
@@ -846,21 +847,37 @@ public sealed class ServiceSettingsTab
             "Choose how this service authenticates.",
             "XIVAuth is the recommended OAuth option. Secret Key is only for legacy services.");
 
-        AddSettingsCardSectionSpacing(layout.ContentStartX);
-        SetCardContentStart(layout.ContentStartX);
-        switch (authProvider)
+        if (selectedServer.UseOAuth2)
         {
-            case AuthProvider.Discord:
-                _ctx.UiShared.DrawOAuth(selectedServer, layout.ContentStartX);
-                DrawOAuthStatusWarnings(selectedServer, "Discord OAuth2", layout.ContentStartX, layout.ContentWidth);
-                break;
-            case AuthProvider.XIVAuth:
-                _ctx.UiShared.DrawXIVAuthOAuth(selectedServer, layout.ContentStartX);
-                DrawOAuthStatusWarnings(selectedServer, "XIVAuth", layout.ContentStartX, layout.ContentWidth);
-                break;
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            _oauthPanel.Draw(selectedServer, verbose: false);
+
+            DrawResetOAuthSessionAction(selectedServer, layout.ContentStartX);
         }
 
         EndSettingsCard(title, accent, layout);
+    }
+
+    // Escape hatch button for OAuth resets, in case we have a bug and need to direct users to use it.
+    private void DrawResetOAuthSessionAction(ServerStorage selectedServer, float contentStartX)
+    {
+        if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+            return;
+
+        ImGuiHelpers.ScaledDummy(6);
+        SetCardContentStart(contentStartX);
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.PowerOff, "Reset OAuth Session for this server"))
+            {
+                _ctx.ServerConfigurationManager.InvalidateOAuthSession(selectedServer);
+            }
+        }
+        UiSharedService.AttachToolTip(
+            "Clears the stored OAuth login token for this server. Use if you're stuck in an "
+            + "unexpected state and want to start fresh." + UiSharedService.TooltipSeparator
+            + "Hold CTRL and click to confirm.");
     }
 
     private static AuthProvider GetEffectiveAuthProvider(ServerStorage selectedServer)
@@ -869,30 +886,6 @@ public sealed class ServiceSettingsTab
             return AuthProvider.Discord;
 
         return selectedServer.UseOAuth2 ? selectedServer.AuthProvider : AuthProvider.SecretKey;
-    }
-
-    private void DrawOAuthStatusWarnings(ServerStorage selectedServer, string providerLabel, float contentStartX, float contentWidth)
-    {
-        if (string.IsNullOrEmpty(_ctx.ServerConfigurationManager.GetUserFromOAuthToken(selectedServer)))
-        {
-            DrawSettingsCardInfoCallout(
-                contentStartX,
-                contentWidth,
-                ImGuiColors.DalamudRed,
-                $"You enabled {providerLabel} but this service entry is not linked yet.",
-                "Use Check, then Authenticate to complete the link.");
-            return;
-        }
-
-        if (selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
-        {
-            DrawSettingsCardInfoCallout(
-                contentStartX,
-                contentWidth,
-                UIColors.Get("LightlessYellow"),
-                $"You enabled {providerLabel} but no characters have a UID assigned yet.",
-                "Finish that setup in Character Management.");
-        }
     }
 
     private void DrawDeleteServiceCard(ServerStorage selectedServer)

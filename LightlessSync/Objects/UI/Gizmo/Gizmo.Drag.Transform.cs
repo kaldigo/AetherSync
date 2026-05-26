@@ -456,10 +456,11 @@ internal sealed partial class Gizmo
 
     private static RotationProjectionContext CreateRotationProjectionContext(in GizmoContext context, float screenRadius)
     {
+        var referenceWorldRadius = Math.Max(context.AxisWorldLength, GizmoConstants.RotationProjectionMinReferenceWorldRadius);
         var projection = new GizmoRotationMath.Projection(
             context.ScreenPos,
             screenRadius,
-            Math.Max(context.AxisWorldLength, 0.1f),
+            referenceWorldRadius,
             context.PivotPosition,
             context.ViewProjection,
             context.ViewportPos,
@@ -468,10 +469,11 @@ internal sealed partial class Gizmo
             context.CameraRight,
             context.CameraUp);
 
-        return new RotationProjectionContext(
+        var rotationProjection = new RotationProjectionContext(
             context.ScreenPos,
             screenRadius,
-            GizmoRotationMath.ResolveWorldRadius(projection, Math.Max(context.AxisWorldLength, 0.1f)),
+            screenRadius,
+            GizmoRotationMath.ResolveWorldRadius(projection, referenceWorldRadius),
             context.PivotPosition,
             context.ViewProjection,
             context.ViewportPos,
@@ -481,6 +483,8 @@ internal sealed partial class Gizmo
             context.CameraViewDirection,
             context.CameraRight,
             context.CameraUp);
+
+        return ResolveRotationProjectionSize(rotationProjection);
     }
 
     private static GizmoRotationMath.Projection CreateRotationMathProjection(in RotationProjectionContext projection)
@@ -496,6 +500,71 @@ internal sealed partial class Gizmo
             projection.CameraViewDirection,
             projection.CameraRight,
             projection.CameraUp);
+    }
+
+    private static RotationProjectionContext ResolveRotationProjectionSize(in RotationProjectionContext projection)
+    {
+        var resolvedProjection = projection;
+        for (var iteration = 0; iteration < GizmoConstants.RotationProjectionSizeSolveIterations; ++iteration)
+        {
+            if (!TryResolveProjectedRotationRadius(resolvedProjection, out var projectedRadius))
+            {
+                break;
+            }
+
+            var radiusScale = resolvedProjection.ScreenRadius / projectedRadius;
+            if (!float.IsFinite(radiusScale) || radiusScale <= 0f || ObjectMathUtility.IsNearlyEqual(radiusScale, 1f, 0.01f))
+            {
+                break;
+            }
+
+            var worldRadius = resolvedProjection.WorldRadius * radiusScale;
+            if (!float.IsFinite(worldRadius) || worldRadius <= 0f)
+            {
+                break;
+            }
+
+            resolvedProjection = resolvedProjection with
+            {
+                WorldRadius = worldRadius,
+            };
+        }
+
+        return ResolveRotationVisualRadius(resolvedProjection);
+    }
+
+    private static RotationProjectionContext ResolveRotationVisualRadius(in RotationProjectionContext projection)
+    {
+        return TryResolveProjectedRotationRadius(projection, out var visualRadius)
+            ? projection with { VisualRadius = MathF.Max(projection.ScreenRadius, visualRadius) }
+            : projection with { VisualRadius = projection.ScreenRadius };
+    }
+
+    private static bool TryResolveProjectedRotationRadius(in RotationProjectionContext projection, out float radius)
+    {
+        radius = 0f;
+        var rotationMathProjection = CreateRotationMathProjection(projection);
+        for (var index = 0; index < GizmoAxisUtility.AxisCount; ++index)
+        {
+            var axis = GizmoAxisUtility.FromIndex(index);
+            var axisDirection = ResolveAxisWorldDirection(axis, projection.Rotation, projection.UseWorldSpace);
+            for (var segment = 0; segment < GizmoConstants.RotationRingSegments; ++segment)
+            {
+                var angle = segment / (float)GizmoConstants.RotationRingSegments * MathF.Tau;
+                if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, angle, out var point, out _))
+                {
+                    continue;
+                }
+
+                var distance = (point - projection.Center).Length();
+                if (float.IsFinite(distance))
+                {
+                    radius = MathF.Max(radius, distance);
+                }
+            }
+        }
+
+        return radius > float.Epsilon;
     }
 
     private void UpdateRotationGizmoDrag(GizmoRotationDragSession dragState)

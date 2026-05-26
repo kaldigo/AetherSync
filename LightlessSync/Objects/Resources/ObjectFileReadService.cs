@@ -139,12 +139,12 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             sigScanner,
             ObjectSignatures.ResourceUpdateTextureCategory);
 
+        _localFileTracker = new ObjectLocalFileTracker(collectionStore, TryCreateLocalFileInfo);
+
         _readSqPackHook?.Enable();
         _checkFileStateHook?.Enable();
         _loadMdlFileExternHook?.Enable();
         _textureOnLoadHook?.Enable();
-
-        _localFileTracker = new ObjectLocalFileTracker(collectionStore, TryCreateLocalFileInfo);
 
         Mediator.Subscribe<PenumbraInitializedMessage>(this, _ => HandlePenumbraPluginLoaded());
         Mediator.Subscribe<PenumbraDisposedMessage>(this, _ => HandlePenumbraPluginDisposed());

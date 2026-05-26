@@ -2,9 +2,9 @@ using System.Numerics;
 
 namespace LightlessSync.Objects.Models;
 
-internal abstract record ObjectDataPatch
+internal interface ObjectDataPatch
 {
-    public abstract bool HasChanges { get; }
+    bool HasChanges { get; }
 }
 
 internal sealed record BgObjectModelPatch : ObjectDataPatch
@@ -14,7 +14,7 @@ internal sealed record BgObjectModelPatch : ObjectDataPatch
     public Vector4? DyeColor { get; init; }
     public bool? IsCoveredFromRain { get; init; }
 
-    public override bool HasChanges
+    public bool HasChanges
         => ModelPath is not null
            || Transparency.HasValue
            || DyeColor.HasValue
@@ -40,7 +40,7 @@ internal sealed record FurnitureModelPatch : ObjectDataPatch
     public float? Transparency { get; init; }
     public ObjectOutlineColor? OutlineColor { get; init; }
 
-    public override bool HasChanges
+    public bool HasChanges
         => SharedGroupPath is not null
            || Transparency.HasValue
            || OutlineColor.HasValue
@@ -52,7 +52,7 @@ internal sealed record VfxModelPatch : ObjectDataPatch
     public string? VfxPath { get; init; }
     public Vector4? Color { get; init; }
 
-    public override bool HasChanges
+    public bool HasChanges
         => VfxPath is not null
            || Color.HasValue;
 }
@@ -109,7 +109,7 @@ internal sealed record LightModelPatch : ObjectDataPatch
     public LightShapePatch? Shape { get; init; }
     public LightShadowPatch? Shadow { get; init; }
 
-    public override bool HasChanges
+    public bool HasChanges
         => Color.HasValue
            || LightType.HasValue
            || FalloffType.HasValue

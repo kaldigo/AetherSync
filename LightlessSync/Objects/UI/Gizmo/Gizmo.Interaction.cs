@@ -79,7 +79,7 @@ internal sealed partial class Gizmo
         Vector2 mousePos,
         float scale)
     {
-        var padding = new Vector2(projection.ScreenRadius + (30f * scale));
+        var padding = new Vector2(ResolveRotationInteractionRadius(projection, scale));
         var availability = new GizmoInteractionAvailability(
             IsMouseWithinRect(context.ScreenPos - padding, context.ScreenPos + padding),
             IsGizmoDragActive(context.PrimarySnapshot.Id, GizmoTransformMode.Rotation),
@@ -184,8 +184,9 @@ internal sealed partial class Gizmo
         state = GizmoAxisVisualState.None;
 
         var targetLength = context.AxisWorldLength;
-        var minScreenLength = GizmoConstants.AxisMinScreenLength * ImGuiHelpers.GlobalScale;
-        var maxScreenLength = GizmoConstants.AxisMaxScreenLength * ImGuiHelpers.GlobalScale;
+        var scale = ImGuiHelpers.GlobalScale;
+        var maxScreenLength = GizmoConstants.AxisMaxScreenLength * scale;
+        var baseScreenLength = ResolveObjectAwareScreenSize(GizmoConstants.AxisBaseScreenLength, context.AxisWorldLength, scale);
         var worldDirection = ResolveAxisWorldDirection(axis, context.Rotation, useWorldSpace);
         if (!ObjectMathUtility.HasLength(worldDirection))
         {
@@ -220,11 +221,11 @@ internal sealed partial class Gizmo
         }
 
         var drawScreenDirection = fallbackScreenDirection;
-        var drawScreenLength = minScreenLength;
+        var drawScreenLength = baseScreenLength;
         if (projectedScreenDirection.HasValue)
         {
             drawScreenDirection = projectedScreenDirection.Value;
-            drawScreenLength = Math.Clamp(projectedScreenLength, minScreenLength, maxScreenLength);
+            drawScreenLength = Math.Clamp(projectedScreenLength, baseScreenLength, maxScreenLength);
 
             var alignmentBlend = 0f;
             if (context.CameraViewDirection.HasValue)
@@ -240,8 +241,8 @@ internal sealed partial class Gizmo
                 }
             }
 
-            var lengthBlend = projectedScreenLength < minScreenLength && ObjectMathUtility.HasLength(minScreenLength)
-                ? Math.Clamp(1f - (projectedScreenLength / minScreenLength), 0f, 1f)
+            var lengthBlend = projectedScreenLength < baseScreenLength && ObjectMathUtility.HasLength(baseScreenLength)
+                ? Math.Clamp(1f - (projectedScreenLength / baseScreenLength), 0f, 1f)
                 : 0f;
             var blend = MathF.Max(alignmentBlend, lengthBlend);
             if (blend > 0f)
@@ -254,6 +255,7 @@ internal sealed partial class Gizmo
             }
         }
 
+        var visualScale = ResolveCompensatedLinearVisualScale(projectedScreenLength, drawScreenLength, scale);
         var axisScreenEnd = context.ScreenPos + (drawScreenDirection * drawScreenLength);
         state = new GizmoAxisVisualState(
             axis,
@@ -262,9 +264,21 @@ internal sealed partial class Gizmo
             worldDirection,
             targetLength,
             drawScreenDirection,
-            drawScreenLength);
+            drawScreenLength,
+            visualScale);
         CacheAxisScreenDirection(axis, drawScreenDirection);
         return true;
+    }
+
+    private static float ResolveCompensatedLinearVisualScale(float projectedScreenLength, float drawScreenLength, float scale)
+    {
+        if (!ObjectMathUtility.HasLength(projectedScreenLength) || projectedScreenLength >= drawScreenLength)
+        {
+            return scale;
+        }
+
+        var ratio = drawScreenLength / MathF.Max(projectedScreenLength, 1f * scale);
+        return scale * Math.Clamp(ratio, 1f, GizmoConstants.AxisMaxCompensatedHandleScale);
     }
 
     private static bool TryGetLinearGizmoAxisHoverDistance(
@@ -276,8 +290,8 @@ internal sealed partial class Gizmo
     {
         distance = float.MaxValue;
         var interactionStart = GetLinearGizmoInteractionStart(state, scale);
-        var interactionEnd = GetLinearGizmoInteractionEnd(state, mode, scale);
-        var lineHitRadius = ResolveLinearGizmoAxisLineHitRadius(mode, scale);
+        var interactionEnd = GetLinearGizmoInteractionEnd(state, mode, state.VisualScale);
+        var lineHitRadius = ResolveLinearGizmoAxisLineHitRadius(mode, state.VisualScale);
 
         if (TryGetSegmentHitDistance(mousePos, interactionStart, interactionEnd, lineHitRadius, out var lineDistance))
         {
@@ -286,12 +300,12 @@ internal sealed partial class Gizmo
 
         if (mode == GizmoTransformMode.Scale)
         {
-            if (TryGetScaleHandleHitDistance(mousePos, state.ScreenEnd, scale, out var handleDistance))
+            if (TryGetScaleHandleHitDistance(mousePos, state.ScreenEnd, state.VisualScale, out var handleDistance))
             {
                 distance = MathF.Min(distance, handleDistance);
             }
         }
-        else if (TryGetTranslationArrowHitDistance(mousePos, state, scale, out var arrowDistance))
+        else if (TryGetTranslationArrowHitDistance(mousePos, state, state.VisualScale, out var arrowDistance))
         {
             distance = MathF.Min(distance, arrowDistance);
         }
@@ -473,15 +487,17 @@ internal sealed partial class Gizmo
 
         min = new Vector2(float.MaxValue, float.MaxValue);
         max = new Vector2(float.MinValue, float.MinValue);
+        var paddingScale = scale;
         for (var index = 0; index < axisCount; ++index)
         {
             var state = AxisVisualStates[index];
             min = Vector2.Min(min, Vector2.Min(state.ScreenStart, state.ScreenEnd));
             max = Vector2.Max(max, Vector2.Max(state.ScreenStart, state.ScreenEnd));
+            paddingScale = MathF.Max(paddingScale, state.VisualScale);
         }
 
-        min = Vector2.Min(min, screenPos) - new Vector2(35f * scale);
-        max = Vector2.Max(max, screenPos) + new Vector2(35f * scale);
+        min = Vector2.Min(min, screenPos) - new Vector2(35f * paddingScale);
+        max = Vector2.Max(max, screenPos) + new Vector2(35f * paddingScale);
     }
 
     private static Vector3 ResolveAxisWorldDirection(GizmoAxis axis, Quaternion rotation, bool useWorldSpace)

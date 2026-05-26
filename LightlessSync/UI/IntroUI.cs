@@ -9,6 +9,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Components;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
@@ -26,6 +27,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly UiSharedService _uiShared;
+    private readonly OAuth2StatusPanel _oauthPanel;
     private int _currentLanguage;
     private bool _readFirstPage;
 
@@ -37,7 +39,8 @@ public partial class IntroUi : WindowMediatorSubscriberBase
     public IntroUi(ILogger<IntroUi> logger, UiSharedService uiShared, LightlessConfigService configService,
         CacheMonitor fileCacheManager, BtrfsCompressionManager btrfsCompressionManager,
         ServerConfigurationManager serverConfigurationManager, LightlessMediator lightlessMediator,
-        PerformanceCollectorService performanceCollectorService, DalamudUtilService dalamudUtilService) : base(logger, lightlessMediator, "Lightless Sync Setup", performanceCollectorService)
+        PerformanceCollectorService performanceCollectorService, DalamudUtilService dalamudUtilService,
+        OAuth2StatusPanel oauthPanel) : base(logger, lightlessMediator, "Lightless Setup", performanceCollectorService)
     {
         _uiShared = uiShared;
         _configService = configService;
@@ -45,6 +48,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         _btrfsCompressionManager = btrfsCompressionManager;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtilService = dalamudUtilService;
+        _oauthPanel = oauthPanel;
         IsOpen = false;
         ShowCloseButton = false;
         RespectCloseHotkey = false;
@@ -52,7 +56,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
         WindowBuilder.For(this)
             .SetSizeConstraints(new Vector2(600, 400), new Vector2(600, 2000))
             .Apply();
-        
+
 
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) =>
@@ -334,46 +338,21 @@ public partial class IntroUi : WindowMediatorSubscriberBase
             }
             else
             {
-                if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+                _oauthPanel.Draw(selectedServer, verbose: true);
+
+                var playerName = _dalamudUtilService.GetPlayerName();
+                var playerWorld = _dalamudUtilService.GetHomeWorldId();
+                var auth = selectedServer.Authentications.Find(a => string.Equals(a.CharacterName, playerName, StringComparison.Ordinal) && a.WorldId == playerWorld);
+
+                using (ImRaii.Disabled(auth == null || string.IsNullOrEmpty(auth.UID)))
                 {
-                    UiSharedService.TextWrapped("Press the button below to verify the server has OAuth2 capabilities. Afterwards, authenticate using Discord in the Browser window.");
-                    _uiShared.DrawOAuth(selectedServer);
-                }
-                else
-                {
-                    UiSharedService.ColorTextWrapped($"OAuth2 is connected. Linked to: Discord User {_serverConfigurationManager.GetDiscordUserFromToken(selectedServer)}", UIColors.Get("LightlessBlue"));
-                    UiSharedService.TextWrapped("Now press the update UIDs button to get a list of all of your UIDs on the server.");
-                    _uiShared.DrawUpdateOAuthUIDsButton(selectedServer);
-                    var playerName = _dalamudUtilService.GetPlayerName();
-                    var playerWorld = _dalamudUtilService.GetHomeWorldId();
-                    UiSharedService.TextWrapped($"Once pressed, select the UID you want to use for your current character {_dalamudUtilService.GetPlayerName()}. If no UIDs are visible, make sure you are connected to the correct Discord account. " +
-                        $"If that is not the case, use the unlink button below (hold CTRL to unlink).");
-                    _uiShared.DrawUnlinkOAuthButton(selectedServer);
-
-                    var auth = selectedServer.Authentications.Find(a => string.Equals(a.CharacterName, playerName, StringComparison.Ordinal) && a.WorldId == playerWorld);
-                    if (auth == null)
+                    if (_uiShared.IconTextButton(Dalamud.Interface.FontAwesomeIcon.Link, "Connect to Service"))
                     {
-                        auth = new Authentication()
-                        {
-                            CharacterName = playerName,
-                            WorldId = playerWorld
-                        };
-                        selectedServer.Authentications.Add(auth);
-                        _serverConfigurationManager.Save();
+                        _ = Task.Run(() => _uiShared.ApiController.CreateConnectionsAsync());
                     }
-
-                    _uiShared.DrawUIDComboForAuthentication(0, auth, selectedServer);
-
-                    using (ImRaii.Disabled(string.IsNullOrEmpty(auth.UID)))
-                    {
-                        if (_uiShared.IconTextButton(Dalamud.Interface.FontAwesomeIcon.Link, "Connect to Service"))
-                        {
-                            _ = Task.Run(() => _uiShared.ApiController.CreateConnectionsAsync());
-                        }
-                    }
-                    if (string.IsNullOrEmpty(auth.UID))
-                        UiSharedService.AttachToolTip("Select a UID to be able to connect to the service");
                 }
+                if (auth == null || string.IsNullOrEmpty(auth?.UID))
+                    UiSharedService.AttachToolTip("Select a UID to be able to connect to the service");
             }
         }
         else
