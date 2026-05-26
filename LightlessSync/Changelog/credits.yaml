@@ -22,13 +22,13 @@ credits:
     items:
       - name: "Crow"
         role: "Moderator"
+      - name: "Faith"
+        role: "Moderator"
       - name: "Kiwiwiwi"
         role: "Moderator"
       - name: "Kruwu"
         role: "Moderator"
       - name: "Lexi"
-        role: "Moderator"
-      - name: "Maya"
         role: "Moderator"
       - name: "Metaknight"
         role: "Moderator"
@@ -38,7 +38,7 @@ credits:
 
   - category: "Lightless Alumnus"
     items:
-      - name: "Faith"
+      - name: "Maya"
         role: "Moderator"
       - name: "Nihal"
         role: "Moderator"

@@ -157,49 +157,58 @@ internal static class PostingCard
 
     private static void DrawBadges(ImDrawListPtr draw, Vector2 origin, Vector2 max, PostingDto posting, bool isOwn, float scale)
     {
-        
-
         var pad = 10f * scale;
+        var gap = 6f * scale;
         var badgeY = max.Y - pad - (18f * scale);
-        var cursorX = max.X - pad;
+        var imageSize = ImageSize * scale;
 
-        var tagCursorX = origin.X + pad * 2 + ImageSize;
-        foreach (int index in posting.Tags.Take(6))
-        {
-            var text = _lib[index].Text ?? "";
-            var color = _lib[index].BorderColor ?? UIColors.Get("LightlessPurple");
-            var badgeWidth = ImGui.CalcTextSize(text).X + (14f * scale);
-            tagCursorX += badgeWidth;
-            DrawBadge(draw, tagCursorX, badgeY, text, color, scale);
-            tagCursorX += 6f * scale;
-        }
-
-        if (posting.Tags.Length > 6)
-        {
-            var badgeWidth = ImGui.CalcTextSize("···").X + (14f * scale);
-            tagCursorX += badgeWidth;
-            DrawBadge(draw, tagCursorX, badgeY, "···", UIColors.Get("LightlessPurple"), scale);
-        }
-        
-
+        var rightCursorX = max.X - pad;
         if (!posting.Open)
         {
-            cursorX = DrawBadge(draw, cursorX, badgeY, "CLOSED", UIColors.Get("DimRed"), scale);
-            cursorX -= 6f * scale;
+            rightCursorX = DrawBadge(draw, rightCursorX, badgeY, "CLOSED", UIColors.Get("DimRed"), scale);
+            rightCursorX -= gap;
         }
         if (posting.IsNSFW)
         {
-            cursorX = DrawBadge(draw, cursorX, badgeY, "NSFW", UIColors.Get("LightlessYellow"), scale);
-            cursorX -= 6f * scale;
+            rightCursorX = DrawBadge(draw, rightCursorX, badgeY, "NSFW", UIColors.Get("LightlessYellow"), scale);
+            rightCursorX -= gap;
         }
-
         var when = FormatWhen(posting);
         if (!string.IsNullOrEmpty(when))
         {
-            DrawBadge(draw, cursorX, badgeY, when, UIColors.Get("LightlessBlue"), scale);
+            rightCursorX = DrawBadge(draw, rightCursorX, badgeY, when, UIColors.Get("LightlessBlue"), scale);
+            rightCursorX -= gap;
         }
 
-        if (isOwn) return;
+        var tagCursorX = origin.X + (pad * 2f) + imageSize;
+        var tagClipX = rightCursorX;
+        var overflowOrTrimmed = posting.Tags.Length > 6;
+
+        foreach (var index in posting.Tags.Take(6))
+        {
+            if (!_lib.TryGetValue(index, out var def)) continue;
+            var text = def.Text;
+            if (string.IsNullOrEmpty(text)) continue;
+            var color = def.BorderColor ?? UIColors.Get("LightlessPurple");
+            var badgeWidth = ImGui.CalcTextSize(text).X + (14f * scale);
+            var rightEdge = tagCursorX + badgeWidth;
+            if (rightEdge > tagClipX)
+            {
+                overflowOrTrimmed = true;
+                break;
+            }
+            DrawBadge(draw, rightEdge, badgeY, text, color, scale);
+            tagCursorX = rightEdge + gap;
+        }
+
+        if (overflowOrTrimmed)
+        {
+            const string ellipsis = "···";
+            var width = ImGui.CalcTextSize(ellipsis).X + (14f * scale);
+            var rightEdge = tagCursorX + width;
+            if (rightEdge <= tagClipX)
+                DrawBadge(draw, rightEdge, badgeY, ellipsis, UIColors.Get("LightlessPurple"), scale);
+        }
     }
 
     private static float DrawBadge(ImDrawListPtr draw, float rightX, float y, string label, Vector4 accent, float scale)

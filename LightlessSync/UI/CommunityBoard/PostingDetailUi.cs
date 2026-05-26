@@ -1055,17 +1055,22 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var profileText = "Open syncshell profile";
         var adminDeleteText = _isDeleting ? "Deleting…" : "Admin Delete";
 
+        var posterUid = _posting.UserUID;
+        var showPosterUid = showAdminDelete && !string.IsNullOrEmpty(posterUid);
+
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(16f, 8f) * scale))
         using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(10f, 4f) * scale))
         {
             var spacing = ImGui.GetStyle().ItemSpacing.X;
             var profileSize = showProfile ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.IdBadge, profileText) : 0f;
             var joinSize = canShowJoin ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.SignInAlt, joinText) : 0f;
+            var posterUidSize = showPosterUid ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Copy, posterUid) : 0f;
             var adminDeleteSize = showAdminDelete ? _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.TrashAlt, adminDeleteText) : 0f;
 
             var total = 0f;
             if (showProfile) total += profileSize;
             if (canShowJoin) total += (total > 0 ? spacing : 0) + joinSize;
+            if (showPosterUid) total += (total > 0 ? spacing : 0) + posterUidSize;
             if (showAdminDelete) total += (total > 0 ? spacing : 0) + adminDeleteSize;
 
             ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - total - (32f * scale));
@@ -1080,8 +1085,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
             if (canShowJoin)
             {
+                var pendingTemp = _posting.HasTempGroup && string.IsNullOrEmpty(_posting.GroupGID);
                 if (showProfile) ImGui.SameLine();
-                using (ImRaii.Disabled(_isJoining || alreadyMember))
+                using (ImRaii.Disabled(_isJoining || alreadyMember || pendingTemp))
                 {
                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.SignInAlt, joinText))
                     {
@@ -1098,15 +1104,27 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                         }
                     }
                 }
-                if (alreadyMember && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 {
-                    ImGui.SetTooltip("You are already in this Syncshell");
+                    if (pendingTemp)
+                        ImGui.SetTooltip("Syncshell will be available 12 hours prior to the event.");
+                    else if (alreadyMember)
+                        ImGui.SetTooltip("You are already in this Syncshell");
                 }
+            }
+
+            if (showPosterUid)
+            {
+                if (showProfile || canShowJoin) ImGui.SameLine();
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Copy, posterUid))
+                    ImGui.SetClipboardText(posterUid);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip($"Poster UID: {posterUid}\nClick to copy.");
             }
 
             if (showAdminDelete)
             {
-                if (showProfile || canShowJoin) ImGui.SameLine();
+                if (showProfile || canShowJoin || showPosterUid) ImGui.SameLine();
                 using (ImRaii.PushColor(ImGuiCol.Button, new Vector4(0.45f, 0.18f, 0.18f, 0.85f)))
                 using (ImRaii.PushColor(ImGuiCol.ButtonHovered, new Vector4(0.58f, 0.22f, 0.22f, 0.95f)))
                 using (ImRaii.Disabled(_isDeleting))
