@@ -346,7 +346,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public async Task<IGameObject?> GetGposeTargetGameObjectAsync()
     {
-        return await _framework.Run(GetGposeTargetGameObject).ConfigureAwait(false);
+        return await _framework.RunOnFrameworkThread(GetGposeTargetGameObject).ConfigureAwait(false);
     }
 
     private unsafe IGameObject? GetGposeTargetGameObject()
