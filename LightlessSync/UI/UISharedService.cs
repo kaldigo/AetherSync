@@ -214,12 +214,18 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         Action body,
         Vector4? accentOverride = null,
         Vector2? windowPaddingOverride = null,
-        Vector2? itemSpacingOverride = null)
+        Vector2? itemSpacingOverride = null,
+        float unscaledFixedWidth = 0f)
     {
         float scale = ImGuiHelpers.GlobalScale;
-        var accent = accentOverride ?? UIColors.Get("LightlessPurple");
-        var windowPadding = windowPaddingOverride ?? new Vector2(12f, 10f);
-        var itemSpacing = itemSpacingOverride ?? new Vector2(8f, 6f);
+        Vector4 accent = accentOverride ?? UIColors.Get("LightlessPurple");
+        Vector2 windowPadding = windowPaddingOverride ?? new Vector2(12f, 10f);
+        Vector2 itemSpacing = itemSpacingOverride ?? new Vector2(8f, 6f);
+        if (unscaledFixedWidth > 0f)
+        {
+            float scaledWidth = unscaledFixedWidth * scale;
+            ImGui.SetNextWindowSizeConstraints(new Vector2(scaledWidth, 0f), new Vector2(scaledWidth, float.MaxValue));
+        }
 
         using var _rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 10f * scale);
         using var _padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, windowPadding * scale);
@@ -237,15 +243,27 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         body();
     }
 
-    public static void DrawLightlessTooltip(Action Body)
-        => DrawLightlessTooltipCore(Body);
+    public static void DrawLightlessTooltip(Action body)
+        => DrawLightlessTooltipCore(body);
+
+    public static void DrawLightlessTooltipText(
+        string text,
+        Vector4? accentOverride = null,
+        float wrapEms = 0f,
+        bool useColoredSeparator = false,
+        float unscaledFixedWidth = 0f)
+        => DrawLightlessTooltipCore(
+            () => RenderTooltipText(text, wrapEms, useColoredSeparator, accentOverride),
+            accentOverride,
+            unscaledFixedWidth: unscaledFixedWidth);
 
     public static void DrawLightlessTooltip(
         Action body,
         Vector4 accent,
         Vector2? windowPaddingOverride = null,
-        Vector2? itemSpacingOverride = null)
-        => DrawLightlessTooltipCore(body, accent, windowPaddingOverride, itemSpacingOverride);
+        Vector2? itemSpacingOverride = null,
+        float unscaledFixedWidth = 0f)
+        => DrawLightlessTooltipCore(body, accent, windowPaddingOverride, itemSpacingOverride, unscaledFixedWidth);
 
     public static void AttachToolTip(string text)
     {

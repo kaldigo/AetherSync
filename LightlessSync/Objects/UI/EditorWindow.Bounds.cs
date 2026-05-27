@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Bounds;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -12,6 +13,10 @@ namespace LightlessSync.Objects.UI;
 
 internal sealed partial class EditorWindow
 {
+    private readonly HousingPlacementBoundsAnnotationProvider _housingPlacementBoundsAnnotationProvider = new();
+    private readonly BoundsAnnotationRenderer                 _boundsAnnotationRenderer = new();
+    private readonly List<BoundsAnnotation>                   _boundsAnnotations = [];
+
     private void SubmitBoundsOverlay(IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots)
     {
         if (!BoundsInteractionSettings.BoundsEnabled || boundsSnapshots.Count == 0)
@@ -19,8 +24,8 @@ internal sealed partial class EditorWindow
             return;
         }
 
-        var thickness = MathF.Max(1.5f * ImGuiHelpers.GlobalScale, 1f);
-        var batch = _drawManager.BeginPass(DrawPassKind.Bounds, "Bounds", DrawLayer.CurrentWindow);
+        float thickness = MathF.Max(1.5f * ImGuiHelpers.GlobalScale, 1f);
+        DrawBatch batch = _drawManager.BeginPass(DrawPassKind.Bounds, "Bounds", DrawLayer.CurrentWindow);
         AddBoundsDrawPass(batch, boundsSnapshots, thickness, selected: false);
         AddBoundsDrawPass(batch, boundsSnapshots, thickness, selected: true);
     }
@@ -34,9 +39,9 @@ internal sealed partial class EditorWindow
             return;
         }
 
-        var thickness = MathF.Max(2.25f * ImGuiHelpers.GlobalScale, 1.4f);
-        var color = EditorColors.Color(1f, 0.16f, 0.14f, 0.82f);
-        var batch = _drawManager.BeginPass(DrawPassKind.HousingPlacement, "Housing Placement", DrawLayer.CurrentWindow);
+        float thickness = MathF.Max(2.25f * ImGuiHelpers.GlobalScale, 1.4f);
+        Vector4 color = EditorColors.HousingPlacementInvalid;
+        DrawBatch batch = _drawManager.BeginPass(DrawPassKind.HousingPlacement, "Housing Placement", DrawLayer.CurrentWindow);
         foreach (ObjectBoundsSnapshot boundsSnapshot in boundsSnapshots)
         {
             if (!evaluations.TryGetValue(boundsSnapshot.Id, out HousingPlacementEvaluation? evaluation)
@@ -49,14 +54,19 @@ internal sealed partial class EditorWindow
         }
     }
 
-    private void DrawCurrentWindowLayer()
+    private void DrawCurrentWindowLayer(
+        IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
+        IReadOnlyDictionary<Guid, HousingPlacementEvaluation> housingPlacementEvaluations)
     {
-        if (!_drawManager.HasPendingLayer(DrawLayer.CurrentWindow))
+        _boundsAnnotations.Clear();
+        _housingPlacementBoundsAnnotationProvider.Append(housingPlacementEvaluations, _boundsAnnotations);
+
+        if (!_drawManager.HasPendingLayer(DrawLayer.CurrentWindow) && _boundsAnnotations.Count == 0)
         {
             return;
         }
 
-        var viewport = ImGui.GetMainViewport();
+        ImGuiViewportPtr viewport = ImGui.GetMainViewport();
 
         ImGuiHelpers.ForceNextWindowMainViewport();
         ImGui.SetNextWindowPos(viewport.Pos);
@@ -71,13 +81,24 @@ internal sealed partial class EditorWindow
           | ImGuiWindowFlags.NoSavedSettings
           | ImGuiWindowFlags.NoBackground;
 
-        using var overlay = BeginEditorOverlayWindow("##objectEditorOverlay", overlayFlags);
+        using ImRaiiScope.WindowScope overlay = BeginEditorOverlayWindow("##objectEditorOverlay", overlayFlags);
         if (!overlay.Success)
         {
             return;
         }
 
-        _drawManager.DrawLayer(viewport.Pos, viewport.Size, DrawLayer.CurrentWindow);
+        if (!DrawContext.TryCaptureEditor(viewport.Pos, viewport.Size, DrawLayer.CurrentWindow, 1f, out DrawContext context))
+        {
+            return;
+        }
+
+        _drawManager.DrawLayer(context);
+        _boundsAnnotationRenderer.Draw(
+            ImGui.GetWindowDrawList(),
+            boundsSnapshots,
+            _boundsAnnotations,
+            _gizmo.Settings.BoundsOverlaySpace,
+            context);
     }
 
     private void AddBoundsDrawPass(
@@ -86,7 +107,7 @@ internal sealed partial class EditorWindow
         float thickness,
         bool selected)
     {
-        foreach (var boundsSnapshot in boundsSnapshots)
+        foreach (ObjectBoundsSnapshot boundsSnapshot in boundsSnapshots)
         {
             if (!ShouldDrawBoundsSnapshot(boundsSnapshot))
             {
@@ -121,16 +142,8 @@ internal sealed partial class EditorWindow
             return;
         }
 
-        Span<Vector3> worldCorners = stackalloc Vector3[8];
-        if (_gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.Local && boundsSnapshot.LocalBounds.HasValue)
-        {
-            ObjectShapeMath.CopyOrientedBoxCorners(boundsSnapshot.LocalBounds.Value, worldCorners);
-        }
-        else
-        {
-            ObjectShapeMath.CopyAxisAlignedBoxCorners(boundsSnapshot.Min, boundsSnapshot.Max, worldCorners);
-        }
-
+        Span<Vector3> worldCorners = stackalloc Vector3[BoundsOverlayGeometry.BoxCornerCount];
+        BoundsOverlayGeometry.CopyBoxCorners(boundsSnapshot, _gizmo.Settings.BoundsOverlaySpace, worldCorners);
         ShapeBuilder.AddBox(batch, worldCorners, color, thickness);
     }
 

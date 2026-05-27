@@ -23,18 +23,19 @@ internal static class EditorColors
     public static Vector4 LightlessGrey          => UIColors.Get("LightlessGrey");
     public static Vector4 DimRed                 => UIColors.Get("DimRed");
 
-    public static Vector4 Text         => Style(ImGuiCol.Text);
-    public static Vector4 TextDisabled => Style(ImGuiCol.TextDisabled);
-    public static Vector4 Border       => Style(ImGuiCol.Border);
-    public static Vector4 Separator    => Style(ImGuiCol.Separator);
-    public static Vector4 Button       => Style(ImGuiCol.Button);
-    public static Vector4 ButtonActive => Style(ImGuiCol.ButtonActive);
-    public static Vector4 WindowBg     => Style(ImGuiCol.WindowBg);
-    public static Vector4 BoundsOverlayAccent        => LightlessPurple;
-    public static Vector4 GizmoTranslationDragActive => Color(1f, 0.65f, 0.2f, 1f);
-    public static Vector4 GizmoTranslationDragSuppressed => Color(0.55f, 0.55f, 0.58f, 0.25f);
-    public static Vector4 GizmoTranslationDragPath   => Color(0.75f, 0.75f, 0.80f, 0.90f);
-    public static Vector4 GizmoRotationDragHighlight => Color(1f, 0.70f, 0.30f, 0.75f);
+    public static Vector4 Text                            => Style(ImGuiCol.Text);
+    public static Vector4 TextDisabled                    => Style(ImGuiCol.TextDisabled);
+    public static Vector4 Border                          => Style(ImGuiCol.Border);
+    public static Vector4 Separator                       => Style(ImGuiCol.Separator);
+    public static Vector4 Button                          => Style(ImGuiCol.Button);
+    public static Vector4 ButtonActive                    => Style(ImGuiCol.ButtonActive);
+    public static Vector4 WindowBg                        => Style(ImGuiCol.WindowBg);
+    public static Vector4 BoundsOverlayAccent             => LightlessPurple;
+    public static Vector4 HousingPlacementInvalid         => Color(1f, 0.16f, 0.14f, 0.82f);
+    public static Vector4 GizmoTranslationDragActive      => Color(1f, 0.65f, 0.2f, 1f);
+    public static Vector4 GizmoTranslationDragSuppressed  => Color(0.55f, 0.55f, 0.58f, 0.25f);
+    public static Vector4 GizmoTranslationDragPath        => Color(0.75f, 0.75f, 0.80f, 0.90f);
+    public static Vector4 GizmoRotationDragHighlight      => Color(1f, 0.70f, 0.30f, 0.75f);
 
     public const string FolderPurple = "#AD8AF5";
     public const string FolderBlue   = "#A6C2FF";

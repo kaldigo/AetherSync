@@ -52,7 +52,7 @@ internal sealed class DrawManager
     {
         _renderer.BeginFrame();
 
-        for (var idx = 0; idx < _activePassCount; ++idx)
+        for (int idx = 0; idx < _activePassCount; ++idx)
         {
             _passes[idx].Batch.Clear();
         }
@@ -65,17 +65,17 @@ internal sealed class DrawManager
 
     public DrawBatch BeginPass(DrawPassKind kind, string name, DrawLayer layer, int order)
     {
-        var sequence = _activePassCount;
-        var pass     = GetOrCreatePass();
+        int sequence = _activePassCount;
+        DrawPass pass = GetOrCreatePass();
         pass.Reset(kind, name, layer, order, sequence);
         return pass.Batch;
     }
 
     public bool HasPendingLayer(DrawLayer layer)
     {
-        for (var idx = 0; idx < _activePassCount; ++idx)
+        for (int idx = 0; idx < _activePassCount; ++idx)
         {
-            var pass = _passes[idx];
+            DrawPass pass = _passes[idx];
             if (pass.Layer == layer && !pass.Drawn && !pass.Batch.IsEmpty)
             {
                 return true;
@@ -87,11 +87,21 @@ internal sealed class DrawManager
 
     public void DrawLayer(Vector2 viewportPos, Vector2 viewportSize, DrawLayer layer, float alphaMultiplier = 1f)
     {
-        _drawPasses.Clear();
-        for (var idx = 0; idx < _activePassCount; ++idx)
+        if (!DrawContext.TryCaptureEditor(viewportPos, viewportSize, layer, alphaMultiplier, out DrawContext context))
         {
-            var pass = _passes[idx];
-            if (pass.Layer == layer && !pass.Drawn && !pass.Batch.IsEmpty)
+            return;
+        }
+
+        DrawLayer(context);
+    }
+
+    public void DrawLayer(in DrawContext context)
+    {
+        _drawPasses.Clear();
+        for (int idx = 0; idx < _activePassCount; ++idx)
+        {
+            DrawPass pass = _passes[idx];
+            if (pass.Layer == context.Layer && !pass.Drawn && !pass.Batch.IsEmpty)
             {
                 _drawPasses.Add(pass);
             }
@@ -102,18 +112,13 @@ internal sealed class DrawManager
             return;
         }
 
-        if (!DrawContext.TryCaptureEditor(viewportPos, viewportSize, layer, alphaMultiplier, out var context))
-        {
-            return;
-        }
-
         _drawPasses.Sort(static (left, right) =>
         {
-            var order = left.Order.CompareTo(right.Order);
+            int order = left.Order.CompareTo(right.Order);
             return order != 0 ? order : left.Sequence.CompareTo(right.Sequence);
         });
 
-        foreach (var pass in _drawPasses)
+        foreach (DrawPass pass in _drawPasses)
         {
             _renderer.Draw(context, pass.Batch);
             pass.MarkDrawn();
@@ -127,7 +132,7 @@ internal sealed class DrawManager
             return _passes[_activePassCount++];
         }
 
-        var pass = new DrawPass();
+        DrawPass pass = new();
         _passes.Add(pass);
         ++_activePassCount;
         return pass;
