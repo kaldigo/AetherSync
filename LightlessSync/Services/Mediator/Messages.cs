@@ -14,6 +14,7 @@ using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
 using System.Numerics;
 using Penumbra.Api.Enums;
+using LocalFileReplacementData = LightlessSync.PlayerData.Data.LocalFileReplacementData;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -101,10 +102,20 @@ public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
 public record ClearCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
-public record PairOutboundLiveStateDeltaMessage(PairVisualDeltaDto VisualDelta, PairModDeltaDto ModDelta, long Generation) : SameThreadMessage;
-public record PairOutboundLiveStateReseedMessage(CharacterData CharacterData, IReadOnlyCollection<ObjectKind> ChangedObjectKinds, long Generation, PairOutboundRefreshOrigin Origin) : SameThreadMessage;
+public record PairOutboundLiveStateDeltaMessage(
+    PairVisualDeltaDto VisualDelta,
+    PairModDeltaDto ModDelta,
+    long Generation,
+    IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
+public record PairOutboundLiveStateReseedMessage(
+    CharacterData CharacterData,
+    IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
+    long Generation,
+    PairOutboundRefreshOrigin Origin,
+    IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
 public record PairOutboundRetryRequestedMessage(TimeSpan Delay) : MessageBase;
 public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason) : MessageBase;
+public record LocalModdedPathRefreshRequestedMessage : MessageBase;
 public record LocalCharacterDataSnapshotUpdatedMessage(
     IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
     bool VisualStateInvalidated,

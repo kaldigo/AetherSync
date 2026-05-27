@@ -3995,7 +3995,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var normalizedTarget = _textureCompressionService.NormalizeTarget(desiredTarget);
             _textureSelections[row.Key] = normalizedTarget;
 
-            return new TextureCompressionRequest(row.PrimaryFilePath, row.DuplicateFilePaths, normalizedTarget);
+            return new TextureCompressionRequest(row.PrimaryFilePath, Array.Empty<string>(), normalizedTarget);
         }).ToList();
 
         _conversionCancellationTokenSource = _conversionCancellationTokenSource.CancelRecreate();
@@ -4080,6 +4080,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     catch (Exception updateEx)
                     {
                         _logger.LogWarning(updateEx, "Failed to refresh compressed size data after texture conversion.");
+                    }
+                    finally
+                    {
+                        if (!token.IsCancellationRequested)
+                        {
+                            Mediator.Publish(new LocalModdedPathRefreshRequestedMessage());
+                        }
                     }
                 }
             }

@@ -18,7 +18,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 {
     private readonly record struct PairOutboundLiveDelta(
         PairVisualDeltaDto VisualDelta,
-        PairModDeltaDto ModDelta)
+        PairModDeltaDto ModDelta,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements)
     {
         public bool HasChanges
             => VisualDelta.Entries.Count > 0
@@ -27,8 +28,12 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     public readonly record struct FullOutboundSnapshot(
         API.Data.CharacterData CharacterData,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements,
         IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
         long Generation);
+
+    private static readonly IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> EmptyLocalFileReplacements
+        = new Dictionary<ObjectKind, List<LocalFileReplacementData>>();
 
     private static readonly TimeSpan CacheDebounceDelay = TimeSpan.FromMilliseconds(150);
     private readonly Lock _cacheCreateLock = new();
@@ -511,6 +516,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 await _directUpdateLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                 lockAcquired = true;
                 var apiData = await RebuildFullOutboundCharacterDataAsync(objectKindsToCreate, linkedCts.Token).ConfigureAwait(false);
+                var localFileReplacements = _playerData.BuildLocalFileReplacementMap();
 
                 var latestRequestedGeneration = Volatile.Read(ref _latestRequestedGeneration);
                 if (buildTargetGeneration != latestRequestedGeneration)
@@ -532,7 +538,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                PublishPairOutboundStateReseed(apiData, objectKindsToCreate, buildTargetGeneration, PairOutboundRefreshOrigin.DelayedRebuild);
+                PublishPairOutboundStateReseed(apiData, localFileReplacements, objectKindsToCreate, buildTargetGeneration, PairOutboundRefreshOrigin.DelayedRebuild);
                 CommitPublishedGeneration(buildTargetGeneration);
             }
             catch (OperationCanceledException)
@@ -579,7 +585,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                PublishPairOutboundLiveDelta(delta.Value.VisualDelta, delta.Value.ModDelta, buildTargetGeneration);
+                PublishPairOutboundLiveDelta(delta.Value.VisualDelta, delta.Value.ModDelta, delta.Value.LocalFileReplacements, buildTargetGeneration);
             }
             catch (OperationCanceledException)
             {
@@ -714,7 +720,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 await _directUpdateLock.WaitAsync(_runtimeCts.Token).ConfigureAwait(false);
                 lockAcquired = true;
                 var currentApiData = await RebuildFullOutboundCharacterDataAsync(refreshKinds, _runtimeCts.Token).ConfigureAwait(false);
-                PublishPairOutboundStateReseed(currentApiData, refreshKinds, buildTargetGeneration, PairOutboundRefreshOrigin.ImmediateSource);
+                var localFileReplacements = _playerData.BuildLocalFileReplacementMap();
+                PublishPairOutboundStateReseed(currentApiData, localFileReplacements, refreshKinds, buildTargetGeneration, PairOutboundRefreshOrigin.ImmediateSource);
                 TryCommitPublishedGeneration(buildTargetGeneration);
             }
             catch (OperationCanceledException)
@@ -797,8 +804,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 string.Join(", ", refreshKinds));
 
             var currentApiData = await RebuildFullOutboundCharacterDataAsync(refreshKinds, linkedCts.Token).ConfigureAwait(false);
+            var localFileReplacements = _playerData.BuildLocalFileReplacementMap();
             TryCommitPublishedGeneration(generation);
-            return new FullOutboundSnapshot(currentApiData, refreshKinds, generation);
+            return new FullOutboundSnapshot(currentApiData, localFileReplacements, refreshKinds, generation);
         }
         finally
         {
@@ -809,6 +817,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private async Task<PairOutboundLiveDelta?> RefreshPenumbraModdedPathFragmentsAsync(CancellationToken token)
     {
         Dictionary<ObjectKind, List<ApiFileReplacementData>> modChanges = [];
+        Dictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements = [];
 
         foreach (ObjectKind objectKind in Enum.GetValues<ObjectKind>())
         {
@@ -825,6 +834,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             }
 
             modChanges[objectKind] = apiReplacements;
+            localFileReplacements[objectKind] = CharacterData.BuildLocalFileReplacementList(nextReplacements);
         }
 
         if (modChanges.Count == 0)
@@ -837,7 +847,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             new PairModDeltaDto
             {
                 FileReplacements = modChanges,
-            });
+            },
+            localFileReplacements);
     }
 
     private void ReleaseDirectUpdateLock()
@@ -943,7 +954,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
                 return new PairOutboundLiveDelta(
                     new PairVisualDeltaDto(entries),
-                    new PairModDeltaDto());
+                    new PairModDeltaDto(),
+                    EmptyLocalFileReplacements);
             },
             refreshKinds);
     }
@@ -1007,7 +1019,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             {
                 new(objectKind, type, data),
             }),
-            new PairModDeltaDto());
+            new PairModDeltaDto(),
+            EmptyLocalFileReplacements);
     }
 
     private bool ApplyCurrentFileReplacementState(
@@ -1053,18 +1066,41 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     private static bool AreFileReplacementSetsEqual(HashSet<FileReplacement>? currentReplacements, HashSet<FileReplacement> newReplacements)
     {
-        if ((currentReplacements?.Count ?? 0) != newReplacements.Count)
+        var currentCount = currentReplacements?.Count ?? 0;
+        if (currentCount != newReplacements.Count)
         {
             return false;
         }
 
-        if (currentReplacements is null)
+        if (currentCount == 0)
         {
-            return newReplacements.Count == 0;
+            return true;
         }
 
-        return currentReplacements.SetEquals(newReplacements);
+        HashSet<FileReplacementStateKey> currentKeys = [.. currentReplacements!.Select(BuildFileReplacementStateKey)];
+        foreach (var replacement in newReplacements)
+        {
+            if (!currentKeys.Contains(BuildFileReplacementStateKey(replacement)))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
+
+    private static FileReplacementStateKey BuildFileReplacementStateKey(FileReplacement replacement)
+        => new(
+            replacement.Hash.ToLowerInvariant(),
+            replacement.ResolvedPath.ToLowerInvariant(),
+            replacement.IsFileSwap,
+            string.Join("\n", replacement.GamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)));
+
+    private readonly record struct FileReplacementStateKey(
+        string Hash,
+        string ResolvedPath,
+        bool IsFileSwap,
+        string GamePaths);
 
     private async Task<API.Data.CharacterData> RebuildFullOutboundCharacterDataAsync(
         IReadOnlyCollection<ObjectKind> objectKinds,
@@ -1080,18 +1116,23 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         return _playerData.ToAPI();
     }
 
-    private void PublishPairOutboundLiveDelta(PairVisualDeltaDto visualDelta, PairModDeltaDto modDelta, long generation)
+    private void PublishPairOutboundLiveDelta(
+        PairVisualDeltaDto visualDelta,
+        PairModDeltaDto modDelta,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements,
+        long generation)
     {
         if (visualDelta.Entries.Count == 0 && modDelta.FileReplacements.Count == 0)
         {
             return;
         }
 
-        Mediator.Publish(new PairOutboundLiveStateDeltaMessage(visualDelta, modDelta, generation));
+        Mediator.Publish(new PairOutboundLiveStateDeltaMessage(visualDelta, modDelta, generation, localFileReplacements));
     }
 
     private void PublishPairOutboundStateReseed(
         API.Data.CharacterData currentData,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements,
         IReadOnlyCollection<ObjectKind> changedObjectKinds,
         long generation,
         PairOutboundRefreshOrigin origin)
@@ -1101,7 +1142,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             return;
         }
 
-        Mediator.Publish(new PairOutboundLiveStateReseedMessage(currentData, changedObjectKinds, generation, origin));
+        Mediator.Publish(new PairOutboundLiveStateReseedMessage(currentData, changedObjectKinds, generation, origin, localFileReplacements));
     }
 
     private bool TryGetTrackedObjectKind(nint address, out ObjectKind objectKind)

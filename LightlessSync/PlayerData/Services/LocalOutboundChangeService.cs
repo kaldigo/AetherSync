@@ -79,6 +79,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         Mediator.Subscribe<PetNamesMessage>(this, msg => QueuePetNames(msg.PetNicknamesData));
         Mediator.Subscribe<TransientResourceChangedMessage>(this, msg => QueueTransientResource(msg.Address));
         Mediator.Subscribe<PenumbraModSettingChangedMessage>(this, msg => QueuePenumbraModSettingChange(msg.Change));
+        Mediator.Subscribe<LocalModdedPathRefreshRequestedMessage>(this, _ => QueuePenumbraModdedPathRefresh());
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
     }
 
@@ -201,8 +202,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         {
             if (PenumbraModSettingRules.RequiresOutboundModdedPathRefresh(change))
             {
-                _hasPenumbraModdedPathChange = true;
-                RefreshDebounceLocked(PairChangeType.ModdedPaths);
+                QueuePenumbraModdedPathRefreshLocked();
             }
 
             if (PenumbraModSettingRules.RequiresOutboundManipulationRefresh(change))
@@ -211,6 +211,20 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
                 RefreshDebounceLocked(PairChangeType.Manipulation);
             }
         }
+    }
+
+    private void QueuePenumbraModdedPathRefresh()
+    {
+        lock (_pendingLock)
+        {
+            QueuePenumbraModdedPathRefreshLocked();
+        }
+    }
+
+    private void QueuePenumbraModdedPathRefreshLocked()
+    {
+        _hasPenumbraModdedPathChange = true;
+        RefreshDebounceLocked(PairChangeType.ModdedPaths);
     }
 
     private void HandleFrameworkUpdate()

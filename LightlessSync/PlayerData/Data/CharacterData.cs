@@ -111,4 +111,34 @@ public class CharacterData
             .. fileSwaps.OrderBy(static replacement => replacement.FileSwapPath, StringComparer.OrdinalIgnoreCase),
         ];
     }
+
+    public Dictionary<ObjectKind, List<LocalFileReplacementData>> BuildLocalFileReplacementMap()
+    {
+        Dictionary<ObjectKind, List<LocalFileReplacementData>> fileReplacements = new(FileReplacements.Count);
+        foreach (KeyValuePair<ObjectKind, HashSet<FileReplacement>> item in FileReplacements.OrderBy(static item => item.Key))
+        {
+            var localReplacements = BuildLocalFileReplacementList(item.Value);
+            if (localReplacements.Count > 0)
+            {
+                fileReplacements.Add(item.Key, localReplacements);
+            }
+        }
+
+        return fileReplacements;
+    }
+
+    public static List<LocalFileReplacementData> BuildLocalFileReplacementList(IEnumerable<FileReplacement> replacements)
+    {
+        return replacements
+            .Where(static replacement => replacement.HasFileReplacement
+                && !replacement.IsFileSwap
+                && !string.IsNullOrWhiteSpace(replacement.Hash)
+                && !string.IsNullOrWhiteSpace(replacement.ResolvedPath))
+            .Select(static replacement => new LocalFileReplacementData(
+                replacement.Hash,
+                replacement.ResolvedPath))
+            .OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static replacement => replacement.ResolvedPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
 }

@@ -434,7 +434,8 @@ internal sealed class PairOutboundUpdateService : IDisposable
                 snapshot.CharacterData,
                 snapshot.ChangedObjectKinds,
                 snapshot.Generation,
-                PairOutboundRefreshOrigin.FullResend));
+                PairOutboundRefreshOrigin.FullResend,
+                snapshot.LocalFileReplacements));
 
             var queuedHeldUsers = _outboundDistributionCoordinator.QueueHeldUsersForFullSync(recipients);
             if (queuedHeldUsers <= 0)
