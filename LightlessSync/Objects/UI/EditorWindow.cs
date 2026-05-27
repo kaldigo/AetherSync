@@ -14,6 +14,7 @@ using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI.Settings;
 using LightlessSync.Objects.UI.Services;
+using LightlessSync.Objects.UI.TitleBar;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -191,6 +192,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly EdgeGlowRenderer                    _edgeGlowRenderer;
     private readonly BackdropRenderer                    _windowBackdropRenderer;
     private readonly UiSharedService                     _uiSharedService;
+    private readonly EditorTitleBarIndicatorService      _titleBarIndicatorService;
+    private readonly TitleBarWindowMetrics               _titleBarWindowMetrics = new();
     private IReadOnlyList<FurnitureStainOption>          _furnitureStains = [];
 
     private readonly BgObjectCreateState          _bgObjectCreate = new();
@@ -312,6 +315,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _edgeGlowRenderer               = edgeGlowRenderer;
         _windowBackdropRenderer         = windowBackdropRenderer;
         _uiSharedService                = uiSharedService;
+        _titleBarIndicatorService       = new EditorTitleBarIndicatorService(
+            new HousingFurnitureLimitIndicatorProvider(housingModePolicy));
 
         RespectCloseHotkey = true;
         ShowCloseButton = true;
@@ -347,6 +352,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
 
     public override void PostDraw()
     {
+        DrawTitleBarIndicators();
+
         _windowBackgroundColorScope?.Dispose();
         _windowBackgroundColorScope = null;
 
@@ -355,6 +362,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
 
     protected override void DrawInternal()
     {
+        _titleBarWindowMetrics.UpdateFromCurrentWindow();
         _objectCatalog.EnsureWarmup();
         _furnitureStainService.EnsureWarmup();
 
@@ -416,7 +424,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _drawManager.BeginFrame();
         SubmitBoundsOverlay(boundsSnapshots);
         SubmitHousingPlacementOverlay(boundsSnapshots, housingPlacementEvaluations);
-        DrawCurrentWindowLayer();
+        DrawCurrentWindowLayer(boundsSnapshots, housingPlacementEvaluations);
         _gizmo.Draw(activeSelectedObjects, boundsSnapshots);
     }
 
@@ -447,6 +455,30 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
                 DrawVerticalToolbarLayout(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId, selected, activeSelectedObjects, toolbarOnLeft: false);
                 break;
         }
+    }
+
+    private void DrawTitleBarIndicators()
+    {
+        _titleBarWindowMetrics.TryUpdateFromWindowName(WindowName);
+        if (!_titleBarWindowMetrics.TryGet(out Vector2 windowPos, out Vector2 windowSize))
+        {
+            return;
+        }
+
+        IReadOnlyList<ObjectSnapshot> objects = _sceneView.GetPlacedObjectSnapshots();
+        TitleBarIndicatorContext context = TitleBarIndicatorContext.Create(objects);
+        IReadOnlyList<TitleBarIndicator> indicators = _titleBarIndicatorService.Build(context);
+        TitleBarIndicatorRenderer.Draw(
+            ImGui.GetForegroundDrawList(),
+            windowPos,
+            windowSize,
+            WindowName ?? string.Empty,
+            Flags,
+            ShowCloseButton,
+            AllowPinning,
+            AllowClickthrough,
+            TitleBarButtons,
+            indicators);
     }
 
     private void DrawHorizontalToolbarLayout(

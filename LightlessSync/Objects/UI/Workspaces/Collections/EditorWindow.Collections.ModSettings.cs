@@ -63,7 +63,7 @@ internal sealed partial class EditorWindow
                 lineEndY = centerY;
                 drawList.AddLine(
                     new Vector2(lineX, centerY),
-                    new Vector2(lineX + Scaled(8f), centerY),
+                    new Vector2(groupStart.X, centerY),
                     ImGui.GetColorU32(lineColor),
                     Scaled(1f));
 

@@ -240,7 +240,7 @@ internal sealed partial class EditorWindow
             return false;
         }
 
-        var furnitureCount = _sceneView.GetPlacedObjectSnapshots().Count(static snapshot => snapshot.Kind == ObjectKind.Furniture);
+        int furnitureCount = HousingFurnitureCounter.Count(_sceneView.GetPlacedObjectSnapshots());
         return furnitureCount < state.FurnitureLimit;
     }
 
