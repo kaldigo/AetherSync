@@ -136,7 +136,11 @@ public class CharacterData
                 && !string.IsNullOrWhiteSpace(replacement.ResolvedPath))
             .Select(static replacement => new LocalFileReplacementData(
                 replacement.Hash,
-                replacement.ResolvedPath))
+                replacement.ResolvedPath,
+                [.. replacement.GamePaths
+                    .Where(static path => !string.IsNullOrWhiteSpace(path))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)]))
             .OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
             .ThenBy(static replacement => replacement.ResolvedPath, StringComparer.OrdinalIgnoreCase)
             .ToList();

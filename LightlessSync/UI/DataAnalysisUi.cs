@@ -1225,7 +1225,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 var duplicatePaths = entry.FilePaths.Skip(1).ToList();
                 var primaryGamePath = entry.GamePaths.FirstOrDefault() ?? string.Empty;
                 var classificationPath = string.IsNullOrEmpty(primaryGamePath) ? primaryFile : primaryGamePath;
-                var mapKind = _textureMetadataHelper.DetermineMapKind(primaryGamePath, primaryFile);
+                var mapKind = DetermineTextureRowMapKind(entry.GamePaths, primaryFile);
                 var category = TextureMetadataHelper.DetermineCategory(classificationPath);
                 var slot = TextureMetadataHelper.DetermineSlot(category, classificationPath);
                 var format = entry.Format.Value;
@@ -1272,6 +1272,37 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         return new TextureRowBuildResult(rows, validKeys);
     }
 
+    private TextureMapKind DetermineTextureRowMapKind(IReadOnlyList<string> gamePaths, string primaryFile)
+    {
+        TextureMapKind? detected = null;
+        foreach (var gamePath in gamePaths)
+        {
+            if (string.IsNullOrWhiteSpace(gamePath))
+            {
+                continue;
+            }
+
+            var kind = _textureMetadataHelper.DetermineMapKind(gamePath, primaryFile);
+            if (kind == TextureMapKind.Unknown)
+            {
+                continue;
+            }
+
+            if (detected is null)
+            {
+                detected = kind;
+                continue;
+            }
+
+            if (detected.Value != kind)
+            {
+                return TextureMapKind.Unknown;
+            }
+        }
+
+        return detected ?? _textureMetadataHelper.DetermineMapKind(gamePaths.FirstOrDefault(), primaryFile);
+    }
+
     private void InvalidateTextureRows()
     {
         _textureRowsDirty = true;
@@ -1300,10 +1331,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             var entryClone = new Dictionary<string, CharacterAnalyzer.FileDataEntry>(entries.Count, entries.Comparer);
 
-            foreach (var (hash, entry) in entries)
+            foreach (var (entryKey, entry) in entries)
             {
-                entryClone[hash] = new CharacterAnalyzer.FileDataEntry(
-                    hash: hash,
+                entryClone[entryKey] = new CharacterAnalyzer.FileDataEntry(
+                    hash: entry.Hash,
                     fileType: entry.FileType,
                     gamePaths: entry.GamePaths?.ToList() ?? [],
                     filePaths: entry.FilePaths?.ToList() ?? [],
@@ -4390,7 +4421,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         foreach (var objectEntries in _characterAnalyzer.LastAnalysis.Values)
         {
-            if (objectEntries.TryGetValue(hash, out var entry))
+            var entry = objectEntries.Values.FirstOrDefault(candidate => string.Equals(candidate.Hash, hash, StringComparison.OrdinalIgnoreCase));
+            if (entry is not null)
             {
                 return entry;
             }

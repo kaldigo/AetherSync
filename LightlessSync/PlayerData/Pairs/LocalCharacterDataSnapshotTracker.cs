@@ -198,5 +198,7 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
     }
 
     private static List<LocalFileReplacementData> CloneLocalFileReplacementList(IEnumerable<LocalFileReplacementData> replacements)
-        => replacements.ToList();
+        => replacements
+            .Select(static replacement => replacement with { GamePaths = [.. replacement.GamePaths] })
+            .ToList();
 }

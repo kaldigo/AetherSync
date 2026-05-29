@@ -233,6 +233,22 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             .TrimEnd(Path.DirectorySeparatorChar);
     }
 
+    private static string BuildLocalPathEntryKey(string hash, string filePath)
+        => $"{hash}|{NormalizePathForCompare(filePath)}";
+
+    private static void RemoveAnalysisEntriesByHash(Dictionary<string, FileDataEntry> analysis, string hash)
+    {
+        var keysToRemove = analysis
+            .Where(entry => string.Equals(entry.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
+            .Select(static entry => entry.Key)
+            .ToList();
+
+        foreach (var key in keysToRemove)
+        {
+            analysis.Remove(key);
+        }
+    }
+
     private async Task RefreshEntryByHashAsync(string hash, string? sourcePath, CancellationToken token, bool force)
     {
         if (string.IsNullOrWhiteSpace(hash))
@@ -431,7 +447,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             _currentLocalFileReplacements[objectKind] = localReplacementCopy;
         }
 
-        var analysisByHash = LastAnalysis.TryGetValue(objectKind, out var existingAnalysis)
+        var analysisByEntryKey = LastAnalysis.TryGetValue(objectKind, out var existingAnalysis)
             ? existingAnalysis
             : new Dictionary<string, FileDataEntry>(StringComparer.OrdinalIgnoreCase);
 
@@ -439,7 +455,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         {
             if (!currentGroups.ContainsKey(removedHash))
             {
-                analysisByHash.Remove(removedHash);
+                RemoveAnalysisEntriesByHash(analysisByEntryKey, removedHash);
             }
         }
 
@@ -448,24 +464,22 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             var rebuiltEntries = await BuildFileDataEntriesAsync(changedReplacements, localReplacements, token).ConfigureAwait(false);
             foreach (var hash in changedHashes)
             {
-                if (rebuiltEntries.TryGetValue(hash, out var rebuiltEntry))
-                {
-                    analysisByHash[hash] = rebuiltEntry;
-                }
-                else
-                {
-                    analysisByHash.Remove(hash);
-                }
+                RemoveAnalysisEntriesByHash(analysisByEntryKey, hash);
+            }
+
+            foreach (var (entryKey, rebuiltEntry) in rebuiltEntries)
+            {
+                analysisByEntryKey[entryKey] = rebuiltEntry;
             }
         }
 
-        if (analysisByHash.Count == 0)
+        if (analysisByEntryKey.Count == 0)
         {
             LastAnalysis.Remove(objectKind);
         }
         else
         {
-            LastAnalysis[objectKind] = analysisByHash;
+            LastAnalysis[objectKind] = analysisByEntryKey;
         }
 
         return true;
@@ -477,7 +491,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         CancellationToken token)
     {
         Dictionary<string, FileDataEntry> data = new(StringComparer.OrdinalIgnoreCase);
-        var activePathsByHash = BuildActivePathsByHash(localReplacements);
+        var activeReplacementsByHash = BuildActiveReplacementsByHash(localReplacements);
         foreach (var fileEntry in replacements)
         {
             token.ThrowIfCancellationRequested();
@@ -492,62 +506,102 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 continue;
             }
 
-            activePathsByHash.TryGetValue(fileEntry.Hash, out var activePaths);
-            var distinctFilePaths = BuildDistinctFilePaths(activePaths, fileCacheEntries);
-            var resolved = distinctFilePaths.FirstOrDefault() ?? fileCacheEntries[0].ResolvedFilepath;
-
-            var extWithDot = Path.GetExtension(resolved);
-            var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
-
-            long tris;
-            if (string.Equals(ext, "mdl", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrWhiteSpace(resolved)
-                && File.Exists(resolved))
+            if (activeReplacementsByHash.TryGetValue(fileEntry.Hash, out var activeReplacements))
             {
-                tris = _xivDataAnalyzer.RefreshTrianglesForPath(fileEntry.Hash, resolved);
-            }
-            else
-            {
-                tris = await _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash).ConfigureAwait(false);
-            }
+                foreach (var activeReplacement in activeReplacements)
+                {
+                    var filePaths = BuildDistinctFilePaths([activeReplacement.ResolvedPath], Array.Empty<FileCacheEntity>());
+                    if (filePaths.Count == 0)
+                    {
+                        continue;
+                    }
 
-            long orig = 0, comp = 0;
-            var first = fileCacheEntries[0];
-            if (first.Size > 0) orig = first.Size.Value;
-            if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
-            if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-            {
-                orig = new FileInfo(resolved).Length;
+                    data[BuildLocalPathEntryKey(fileEntry.Hash, activeReplacement.ResolvedPath)] =
+                        await BuildFileDataEntryAsync(
+                            fileEntry,
+                            BuildLocalGamePaths(activeReplacement, fileEntry),
+                            filePaths,
+                            fileCacheEntries,
+                            token).ConfigureAwait(false);
+                }
+
+                continue;
             }
 
-            if (_fileCacheManager.TryGetSizeInfo(fileEntry.Hash, out var cached))
-            {
-                if (orig <= 0 && cached.Original > 0) orig = cached.Original;
-                if (comp <= 0 && cached.Compressed > 0) comp = cached.Compressed;
-            }
-
-            if (comp <= 0 && orig > 0 && !string.Equals(ext, "tex", StringComparison.OrdinalIgnoreCase))
-            {
-                comp = orig;
-            }
-
-            data[fileEntry.Hash] = new FileDataEntry(
-                fileEntry.Hash,
-                ext,
-                [.. fileEntry.GamePaths],
-                distinctFilePaths,
-                orig,
-                comp,
-                tris,
-                fileCacheEntries);
+            var distinctFilePaths = BuildDistinctFilePaths(null, fileCacheEntries);
+            data[fileEntry.Hash] =
+                await BuildFileDataEntryAsync(
+                    fileEntry,
+                    [.. fileEntry.GamePaths],
+                    distinctFilePaths,
+                    fileCacheEntries,
+                    token).ConfigureAwait(false);
         }
 
         return data;
     }
 
-    private static Dictionary<string, List<string>> BuildActivePathsByHash(IReadOnlyCollection<LocalFileReplacementData> localReplacements)
+    private async Task<FileDataEntry> BuildFileDataEntryAsync(
+        FileReplacementData fileEntry,
+        List<string> gamePaths,
+        List<string> filePaths,
+        IReadOnlyList<FileCacheEntity> fileCacheEntries,
+        CancellationToken token)
     {
-        Dictionary<string, List<string>> activePathsByHash = new(StringComparer.OrdinalIgnoreCase);
+        token.ThrowIfCancellationRequested();
+
+        var resolved = filePaths.FirstOrDefault() ?? fileCacheEntries[0].ResolvedFilepath;
+
+        var extWithDot = Path.GetExtension(resolved);
+        var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
+
+        long tris;
+        if (string.Equals(ext, "mdl", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(resolved)
+            && File.Exists(resolved))
+        {
+            tris = _xivDataAnalyzer.RefreshTrianglesForPath(fileEntry.Hash, resolved);
+        }
+        else
+        {
+            tris = await _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash).ConfigureAwait(false);
+        }
+
+        long orig = 0, comp = 0;
+        var first = fileCacheEntries[0];
+        if (first.Size > 0) orig = first.Size.Value;
+        if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
+        if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+        {
+            orig = new FileInfo(resolved).Length;
+        }
+
+        if (_fileCacheManager.TryGetSizeInfo(fileEntry.Hash, out var cached))
+        {
+            if (orig <= 0 && cached.Original > 0) orig = cached.Original;
+            if (comp <= 0 && cached.Compressed > 0) comp = cached.Compressed;
+        }
+
+        if (comp <= 0 && orig > 0 && !string.Equals(ext, "tex", StringComparison.OrdinalIgnoreCase))
+        {
+            comp = orig;
+        }
+
+        return new FileDataEntry(
+            fileEntry.Hash,
+            ext,
+            gamePaths,
+            filePaths,
+            orig,
+            comp,
+            tris,
+            fileCacheEntries);
+    }
+
+    private static Dictionary<string, List<LocalFileReplacementData>> BuildActiveReplacementsByHash(
+        IReadOnlyCollection<LocalFileReplacementData> localReplacements)
+    {
+        Dictionary<string, List<LocalFileReplacementData>> activeReplacementsByHash = new(StringComparer.OrdinalIgnoreCase);
         foreach (var replacement in localReplacements)
         {
             if (string.IsNullOrWhiteSpace(replacement.Hash)
@@ -557,19 +611,56 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 continue;
             }
 
-            if (!activePathsByHash.TryGetValue(replacement.Hash, out var activePaths))
+            if (!activeReplacementsByHash.TryGetValue(replacement.Hash, out var activeReplacements))
             {
-                activePaths = [];
-                activePathsByHash[replacement.Hash] = activePaths;
+                activeReplacements = [];
+                activeReplacementsByHash[replacement.Hash] = activeReplacements;
             }
 
-            if (!activePaths.Contains(replacement.ResolvedPath, StringComparer.OrdinalIgnoreCase))
+            var pathKey = NormalizePathForCompare(replacement.ResolvedPath);
+            var existingIndex = activeReplacements.FindIndex(
+                existing => string.Equals(NormalizePathForCompare(existing.ResolvedPath), pathKey, StringComparison.OrdinalIgnoreCase));
+            if (existingIndex < 0)
             {
-                activePaths.Add(replacement.ResolvedPath);
+                activeReplacements.Add(replacement with { GamePaths = NormalizeGamePaths(replacement.GamePaths) });
+                continue;
             }
+
+            var existing = activeReplacements[existingIndex];
+            activeReplacements[existingIndex] = existing with
+            {
+                GamePaths = NormalizeGamePaths(existing.GamePaths.Concat(replacement.GamePaths)),
+            };
         }
 
-        return activePathsByHash;
+        foreach (var replacements in activeReplacementsByHash.Values)
+        {
+            replacements.Sort(static (left, right) => string.Compare(left.ResolvedPath, right.ResolvedPath, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return activeReplacementsByHash;
+    }
+
+    private static List<string> BuildLocalGamePaths(LocalFileReplacementData activeReplacement, FileReplacementData fileEntry)
+    {
+        var gamePaths = NormalizeGamePaths(activeReplacement.GamePaths).ToList();
+        return gamePaths.Count > 0 ? gamePaths : [.. fileEntry.GamePaths];
+    }
+
+    private static string[] NormalizeGamePaths(IEnumerable<string>? gamePaths)
+    {
+        if (gamePaths is null)
+        {
+            return [];
+        }
+
+        return
+        [
+            .. gamePaths
+                .Where(static path => !string.IsNullOrWhiteSpace(path))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase),
+        ];
     }
 
     private static List<string> BuildDistinctFilePaths(
@@ -622,7 +713,9 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
     }
 
     private static List<LocalFileReplacementData> CloneLocalFileReplacementData(IEnumerable<LocalFileReplacementData> replacements)
-        => replacements.ToList();
+        => replacements
+            .Select(static replacement => replacement with { GamePaths = [.. replacement.GamePaths] })
+            .ToList();
 
     private static Dictionary<string, List<FileReplacementData>> GroupFileReplacementsByHash(IReadOnlyCollection<FileReplacementData>? replacements)
     {
@@ -731,10 +824,14 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
 
     private static LocalFileReplacementKey BuildLocalFileReplacementKey(LocalFileReplacementData replacement)
         => new(
-            replacement.Hash.ToLowerInvariant(),
-            NormalizePathForCompare(replacement.ResolvedPath).ToLowerInvariant());
+            (replacement.Hash ?? string.Empty).ToLowerInvariant(),
+            NormalizePathForCompare(replacement.ResolvedPath).ToLowerInvariant(),
+            BuildGamePathKey(replacement.GamePaths));
 
-    private readonly record struct LocalFileReplacementKey(string Hash, string ResolvedPath);
+    private static string BuildGamePathKey(IEnumerable<string> gamePaths)
+        => string.Join("\n", NormalizeGamePaths(gamePaths).Select(static path => path.ToLowerInvariant()));
+
+    private readonly record struct LocalFileReplacementKey(string Hash, string ResolvedPath, string GamePaths);
 
     private void RecalculateSummary()
     {
