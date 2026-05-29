@@ -8,6 +8,7 @@ internal static class ClientAscfOptions
 {
     private const AscfRawHashAlgorithms StoredIdentityHash = AscfRawHashAlgorithms.Blake3;
     private const AscfRawHashAlgorithms UploadResultHashes = AscfRawHashAlgorithms.Sha1 | AscfRawHashAlgorithms.Blake3;
+    private const int DownloadDecodeWorkerCount = 1;
     private static int UploadCompressionWorkerCount { get; } = Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
 
     public static AscfWriterOptions UploadWriter { get; } = new()
@@ -21,6 +22,8 @@ internal static class ClientAscfOptions
     {
         ResultHashAlgorithms = AscfRawHashAlgorithms.None,
         RequiredStoredHashAlgorithms = StoredIdentityHash,
+        ParallelDecodeWorkerCount = DownloadDecodeWorkerCount,
+        MaxParallelDecodeWorkerCount = DownloadDecodeWorkerCount,
         ParallelDecodeMode = AscfParallelDecodeMode.OrderedWrite,
     };
 

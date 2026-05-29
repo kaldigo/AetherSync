@@ -22,6 +22,7 @@ namespace LightlessSync.WebAPI.Files;
 public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 {
     private const string _binaryContentType = "application/octet-stream";
+    private static readonly JsonSerializerOptions HttpJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly FileCacheManager _fileDbManager;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -261,8 +262,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         if (!response.IsSuccessStatusCode)
         {
-            Logger.LogWarning("FilesSend returned HTTP {status} for {count} hashes", response.StatusCode, hashes.Count);
-            response.EnsureSuccessStatusCode();
+            var errorBody = await FileHttpResponseDiagnostics.ReadTrimmedBodyAsync(response.Content, ct).ConfigureAwait(false);
+            Logger.LogWarning(
+                "FilesSend returned HTTP {status} for {count} hashes: {body}",
+                response.StatusCode,
+                hashes.Count,
+                errorBody);
+            throw new HttpRequestException(
+                $"FilesSend returned HTTP {(int)response.StatusCode} ({response.StatusCode}) for {hashes.Count} hashes: {errorBody}",
+                null,
+                response.StatusCode);
         }
 
         var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -278,7 +287,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         try
         {
-            var result = JsonSerializer.Deserialize<List<UploadFileDto>>(content);
+            var result = JsonSerializer.Deserialize<List<UploadFileDto>>(content, HttpJsonOptions);
             if (result is null)
             {
                 Logger.LogWarning(
@@ -293,8 +302,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
         catch (JsonException ex)
         {
+            var body = FileHttpResponseDiagnostics.TrimBody(content);
+            Logger.LogWarning(
+                ex,
+                "FilesSend returned unreadable payload for {count} hashes (status={status}, length={length}): {body}",
+                hashes.Count,
+                response.StatusCode,
+                content.Length,
+                body);
             throw new JsonException(
-                $"FilesSend returned unreadable payload for {hashes.Count} hashes (status={response.StatusCode}, length={content.Length})",
+                $"FilesSend returned unreadable payload for {hashes.Count} hashes (status={response.StatusCode}, length={content.Length}): {body}",
                 ex);
         }
     }
