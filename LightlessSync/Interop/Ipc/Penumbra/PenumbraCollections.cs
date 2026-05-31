@@ -1,5 +1,6 @@
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -130,6 +131,56 @@ public sealed class PenumbraCollections : PenumbraBase
         {
             var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
             logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
+        }).ConfigureAwait(false);
+    }
+
+    public async Task<bool> ApplyManipulationDataForHandlerAsync(
+        ILogger logger,
+        Guid applicationId,
+        Guid collectionId,
+        string manipulationData,
+        GameObjectHandler handler,
+        int? assignedObjectIndex,
+        bool updateManipulationData)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
+        {
+            return false;
+        }
+
+        return await DalamudUtil.RunOnFrameworkThread(() =>
+        {
+            var gameObject = handler.GetGameObject();
+            if (gameObject is null)
+            {
+                logger.LogTrace("[{ApplicationId}] Skipping manipulation apply for {Handler}: game object unavailable",
+                    applicationId,
+                    handler);
+                return false;
+            }
+
+            var objectIndex = gameObject.ObjectIndex;
+            if (!assignedObjectIndex.HasValue || assignedObjectIndex.Value != objectIndex)
+            {
+                var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
+                logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex} before temp meta apply: {Result}",
+                    applicationId,
+                    collectionId,
+                    objectIndex,
+                    assignResult);
+            }
+
+            if (!updateManipulationData)
+            {
+                logger.LogTrace("[{ApplicationId}] Skipping temp meta mod for {CollectionId}: data already applied",
+                    applicationId,
+                    collectionId);
+                return true;
+            }
+
+            var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
+            logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
+            return true;
         }).ConfigureAwait(false);
     }
 

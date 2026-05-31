@@ -84,6 +84,16 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
         => _collections.SetManipulationDataAsync(logger, applicationId, collectionId, manipulationData);
 
+    public Task<bool> ApplyManipulationDataForHandlerAsync(
+        ILogger logger,
+        Guid applicationId,
+        Guid collectionId,
+        string manipulationData,
+        GameObjectHandler handler,
+        int? assignedObjectIndex,
+        bool updateManipulationData)
+        => _collections.ApplyManipulationDataForHandlerAsync(logger, applicationId, collectionId, manipulationData, handler, assignedObjectIndex, updateManipulationData);
+
     public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
         => _collections.GetCollectionForObjectAsync(objectIndex);
 

@@ -1917,38 +1917,33 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        var gameObject = await _dalamudUtil.RunOnFrameworkThread(() => handler.GetGameObject()).ConfigureAwait(false);
-        if (gameObject is null)
+        var manipulationData = realization.GetSharedValue(PairChangeType.Manipulation);
+        var updateManipulationData = !IsManipulationAlreadyApplied(penumbraCollection, manipulationData);
+        if (!updateManipulationData)
         {
-            Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: game object unavailable",
+            Logger.LogTrace("[{applicationId}] Skipping manipulation data rewrite for {handler}: data already applied to current temp collection",
                 applicationId,
                 GetLogIdentifier());
-            return;
         }
-
-        var manipulationData = realization.GetSharedValue(PairChangeType.Manipulation);
-        var needsCollectionAssign = !penumbraAssignedObjectIndex.HasValue || penumbraAssignedObjectIndex.Value != gameObject.ObjectIndex;
 
         token.ThrowIfCancellationRequested();
-        if (needsCollectionAssign)
-        {
-            await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, gameObject.ObjectIndex).ConfigureAwait(false);
-        }
-
-        if (IsManipulationAlreadyApplied(penumbraCollection, manipulationData))
-        {
-            Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: data already applied to current temp collection",
-                applicationId,
-                GetLogIdentifier());
-            return;
-        }
-
-        await _ipcManager.Penumbra.SetManipulationDataAsync(
+        var applied = await _ipcManager.Penumbra.ApplyManipulationDataForHandlerAsync(
             Logger,
             applicationId,
             penumbraCollection,
-            manipulationData).ConfigureAwait(false);
-        StoreAppliedManipulation(penumbraCollection, manipulationData);
+            manipulationData,
+            handler,
+            penumbraAssignedObjectIndex,
+            updateManipulationData).ConfigureAwait(false);
+        if (!applied)
+        {
+            return;
+        }
+
+        if (updateManipulationData)
+        {
+            StoreAppliedManipulation(penumbraCollection, manipulationData);
+        }
     }
 
     private async Task ApplyCustomizationLaneMoodlesAsync(
