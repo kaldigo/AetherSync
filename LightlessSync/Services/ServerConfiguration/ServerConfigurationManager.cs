@@ -542,6 +542,9 @@ public class ServerConfigurationManager
         return null;
     }
 
+    internal IReadOnlyDictionary<string, string> GetCurrentUidNotes()
+        => CurrentNotesStorage().UidServerComments;
+
     internal HashSet<string> GetServerAvailablePairTags() => CurrentPairTagStorage().ServerAvailablePairTags;
 
     internal HashSet<string> GetServerAvailableSyncshellTags() => CurrentSyncshellTagStorage().ServerAvailableSyncshellTags;

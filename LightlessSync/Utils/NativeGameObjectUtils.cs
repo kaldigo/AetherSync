@@ -16,6 +16,8 @@ public enum NativeObjectDrawCondition
 
 internal static unsafe class NativeGameObjectUtils
 {
+    private const VisibilityFlags LoadingRenderFlag = (VisibilityFlags)0x800;
+
     public const ulong InvalidGameObjectId = ulong.MaxValue;
 
     public static bool IsValidObjectTableEntry(GameObject* gameObject, int objectIndex)
@@ -134,7 +136,7 @@ internal static unsafe class NativeGameObjectUtils
         if (!PtrGuard.LooksLikePtr(drawObjectAddress, isWine))
             return NativeObjectDrawCondition.DrawObjectZero;
 
-        if (gameObject->RenderFlags != VisibilityFlags.None)
+        if (IsLoadingRenderFlags(gameObject->RenderFlags))
             return NativeObjectDrawCondition.RenderFlags;
 
         if (!PtrGuard.TryRead(drawObjectAddress, isWine, out CharacterBase characterBase))
@@ -148,4 +150,7 @@ internal static unsafe class NativeGameObjectUtils
 
         return NativeObjectDrawCondition.None;
     }
+
+    public static bool IsLoadingRenderFlags(VisibilityFlags renderFlags)
+        => (renderFlags & LoadingRenderFlag) != VisibilityFlags.None;
 }

@@ -54,7 +54,7 @@ public class DrawGroupedGroupFolder : IDrawFolder
         using var id = ImRaii.PushId(_id);
 
         var drawPairs = DrawPairs;
-        var onlinePairs = CountOnlinePairs(drawPairs);
+        var onlinePairs = OnlinePairs;
         var totalPairs = TotalPairs;
         var hasPairs = drawPairs.Count > 0;
 
@@ -198,12 +198,12 @@ public class DrawGroupedGroupFolder : IDrawFolder
         _onlinePairBuffer.Clear();
         foreach (var pair in drawPairs)
         {
-            if (!pair.Pair.IsOnline)
+            if (!pair.UiEntry.IsOnline)
             {
                 continue;
             }
 
-            _onlinePairBuffer.Add(pair.Pair.UserData.UID);
+            _onlinePairBuffer.Add(pair.UiEntry.Ident.UserId);
         }
 
         return _onlinePairBuffer.Count;

@@ -549,6 +549,32 @@ public class Pair
         return UserPair.Groups.Any() || UserPair.IndividualPairStatus != IndividualPairStatus.None;
     }
 
+    internal PairDisplayRuntimeState GetDisplayRuntimeState(bool includePerformanceMetrics, bool includeSoundActivity)
+    {
+        if (!_runtime.TryLeaseCachedPlayer(out var lease))
+        {
+            return PairDisplayRuntimeState.Empty;
+        }
+
+        using (lease)
+        {
+            var handler = lease.Handler;
+            var soundActivityAt = includeSoundActivity && handler is PairHandler pairHandler
+                ? pairHandler.GetRecentSoundActivity()?.LastObservedAtUtc
+                : null;
+
+            return new PairDisplayRuntimeState(
+                handler.IsVisible,
+                handler.PlayerName ?? string.Empty,
+                includePerformanceMetrics ? handler.LastAppliedDataBytes : -1L,
+                includePerformanceMetrics ? handler.LastAppliedDataTris : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L,
+                soundActivityAt);
+        }
+    }
+
     internal void UpdateUserPair(UserFullPairDto userPair)
     {
         ArgumentNullException.ThrowIfNull(userPair);
@@ -641,4 +667,17 @@ public class Pair
     internal bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
         => _runtime.TryLeaseCachedPlayer(out lease);
 
+}
+
+internal readonly record struct PairDisplayRuntimeState(
+    bool IsVisible,
+    string PlayerName,
+    long LastAppliedDataBytes,
+    long LastAppliedDataTris,
+    long LastAppliedApproximateEffectiveTris,
+    long LastAppliedApproximateVramBytes,
+    long LastAppliedApproximateEffectiveVramBytes,
+    DateTime? LastSoundActivityAt)
+{
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
 }

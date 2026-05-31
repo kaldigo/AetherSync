@@ -172,16 +172,7 @@ public class DrawEntityFactory
     {
         try
         {
-            var snapshot = _pairUiService.GetSnapshot();
-            return snapshot.PairsByUid.Values
-                .Select(pair =>
-                {
-                    var groups = snapshot.PairsWithGroups.TryGetValue(pair, out var value)
-                        ? value
-                        : Array.Empty<GroupFullInfoDto>();
-                    return BuildUiEntry(pair, groups);
-                })
-                .ToList();
+            return BuildEntries(_pairUiService.GetSnapshot());
         }
         catch (Exception ex)
         {
@@ -190,28 +181,73 @@ public class DrawEntityFactory
         }
     }
 
-    private PairUiEntry BuildUiEntry(Pair pair, IReadOnlyList<GroupFullInfoDto> groups)
+    public IReadOnlyList<PairUiEntry> GetAllEntries(PairCollectionView snapshot)
     {
-        var entry = new PairDisplayEntry(pair, groups);
-
-        var alias = entry.User.AliasOrUID;
-        if (string.IsNullOrWhiteSpace(alias))
+        try
         {
-            alias = entry.Ident.UserId;
+            return BuildEntries(snapshot);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to build pair display entries.");
+            return Array.Empty<PairUiEntry>();
+        }
+    }
+
+    private IReadOnlyList<PairUiEntry> BuildEntries(PairCollectionView snapshot)
+    {
+        var includePerformanceMetrics = UsesPerformanceMetricSort(_configService.Current.VisiblePairSortMode);
+        var includeSoundActivity = _configService.Current.ShowRecentSoundActivityInPairList
+            && (_configService.Current.VisiblePairSortMode == VisiblePairSortMode.RecentSoundActivity
+                || _configService.Current.OnlinePairSortMode == OnlinePairSortMode.RecentSoundActivity);
+        var notes = _serverConfigurationManager.GetCurrentUidNotes();
+
+        var entries = new List<PairUiEntry>(snapshot.PairsByUid.Count);
+        foreach (var pair in snapshot.PairsByUid.Values)
+        {
+            var groups = snapshot.PairsWithGroups.TryGetValue(pair, out var value)
+                ? value
+                : Array.Empty<GroupFullInfoDto>();
+            entries.Add(BuildUiEntry(pair, groups, notes, includePerformanceMetrics, includeSoundActivity));
         }
 
-        var displayName = !string.IsNullOrWhiteSpace(pair.PlayerName)
-            ? pair.PlayerName!
+        return entries;
+    }
+
+    private PairUiEntry BuildUiEntry(
+        Pair pair,
+        IReadOnlyList<GroupFullInfoDto> groups,
+        IReadOnlyDictionary<string, string> notes,
+        bool includePerformanceMetrics,
+        bool includeSoundActivity)
+    {
+        var entry = new PairDisplayEntry(pair, groups);
+        var userPair = pair.UserPair;
+        var userData = pair.UserData;
+        var uid = userData.UID;
+        var runtimeState = pair.GetDisplayRuntimeState(includePerformanceMetrics, includeSoundActivity);
+
+        var alias = userData.AliasOrUID;
+        if (string.IsNullOrWhiteSpace(alias))
+        {
+            alias = uid;
+        }
+
+        var displayName = !string.IsNullOrWhiteSpace(runtimeState.PlayerName)
+            ? runtimeState.PlayerName
             : alias;
 
-        var note = _serverConfigurationManager.GetNoteForUid(entry.Ident.UserId) ?? string.Empty;
-        var ownPaused = entry.SelfPermissions.IsPaused();
-        var otherPaused = entry.OtherPermissions.IsPaused();
+        var note = notes.TryGetValue(uid, out var configuredNote) && !string.IsNullOrEmpty(configuredNote)
+            ? configuredNote
+            : string.Empty;
+        var ownPermissions = userPair.OwnPermissions;
+        var otherPermissions = userPair.OtherPermissions;
+        var ownPaused = ownPermissions.IsPaused();
+        var otherPaused = otherPermissions.IsPaused();
         var maskAsOffline = otherPaused && !ownPaused;
         var isPaused = ownPaused;
-        var isOnline = entry.IsOnline && !maskAsOffline;
-        var isVisible = entry.IsVisible && !maskAsOffline;
-        var recentSoundActivity = pair.RecentSoundActivity;
+        var isOnline = pair.IsOnline && !maskAsOffline;
+        var isVisible = runtimeState.IsVisible && !maskAsOffline;
 
         return new PairUiEntry(
             entry,
@@ -220,18 +256,24 @@ public class DrawEntityFactory
             note,
             isVisible,
             isOnline,
-            entry.IsDirectlyPaired,
-            entry.IsOneSided,
-            entry.HasAnyConnection,
+            pair.IsDirectlyPaired,
+            pair.IsOneSidedPair,
+            pair.HasAnyConnection(),
             isPaused,
-            entry.SelfPermissions,
-            entry.OtherPermissions,
-            entry.PairStatus,
-            pair.LastAppliedDataBytes,
-            pair.LastAppliedDataTris,
-            pair.LastAppliedApproximateEffectiveTris,
-            pair.LastAppliedApproximateVRAMBytes,
-            pair.LastAppliedApproximateEffectiveVRAMBytes,
-            recentSoundActivity?.LastObservedAtUtc);
+            ownPermissions,
+            otherPermissions,
+            userPair.IndividualPairStatus,
+            runtimeState.LastAppliedDataBytes,
+            runtimeState.LastAppliedDataTris,
+            runtimeState.LastAppliedApproximateEffectiveTris,
+            runtimeState.LastAppliedApproximateVramBytes,
+            runtimeState.LastAppliedApproximateEffectiveVramBytes,
+            runtimeState.LastSoundActivityAt);
     }
+
+    private static bool UsesPerformanceMetricSort(VisiblePairSortMode sortMode)
+        => sortMode is VisiblePairSortMode.VramUsage
+            or VisiblePairSortMode.EffectiveVramUsage
+            or VisiblePairSortMode.TriangleCount
+            or VisiblePairSortMode.EffectiveTriangleCount;
 }
