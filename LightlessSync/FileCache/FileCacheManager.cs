@@ -5,6 +5,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -41,6 +42,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly IpcManager _ipcManager;
     private readonly FileCacheHashService _hashService;
     private readonly FileCacheMutationService _mutationPersistenceService;
+    private readonly FileTransferOrchestrator _fileTransferOrchestrator;
     private readonly ILogger<FileCacheManager> _logger;
     private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
     private readonly Timer _checkpointTimer;
@@ -65,7 +67,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
     private const int UploadReadBufferSize = 81920;
     private const int MaxValidationDecompressionParallelism = 2;
-    private const Crypto.HashAlgo PrimaryFileHashAlgorithm = Crypto.HashAlgo.Blake3;
+
+    private Crypto.HashAlgo PrimaryFileHashAlgorithm
+        => _fileTransferOrchestrator.SupportsAscfUpload ? Crypto.HashAlgo.Blake3 : Crypto.HashAlgo.Sha1;
 
     private static bool IsCompressedCacheEntry(FileCacheEntity entity)
         => entity.ResolvedFilepath?.EndsWith(_compressedCacheExtension, StringComparison.OrdinalIgnoreCase) ?? false;
@@ -223,7 +227,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         LightlessConfigService configService,
         LightlessMediator lightlessMediator,
         FileCacheHashService hashService,
-        FileCacheMutationService mutationPersistenceService)
+        FileCacheMutationService mutationPersistenceService,
+        FileTransferOrchestrator fileTransferOrchestrator)
     {
         _logger = logger;
         _ipcManager = ipcManager;
@@ -231,6 +236,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         _lightlessMediator = lightlessMediator;
         _hashService = hashService;
         _mutationPersistenceService = mutationPersistenceService;
+        _fileTransferOrchestrator = fileTransferOrchestrator;
         _csvPath = Path.Combine(configService.ConfigurationDirectory, "FileCache.csv");
         _checkpointTimer = new Timer(CheckpointTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
         _lightlessMediator.Subscribe<DownloadStartedMessage>(this, OnDownloadStarted);
@@ -585,15 +591,13 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private static bool IsSupportedHashLength(string hash)
         => hash.Length is 40 or 64;
 
-    private static bool IsLegacySha1Hash(string hash)
-        => hash.Length == 40;
-
     private static string NormalizeHash(string hash)
         => string.IsNullOrWhiteSpace(hash) ? string.Empty : hash.Trim().ToUpperInvariant();
 
-    private static bool ShouldPromoteToPrimaryIdentity(FileCacheEntity fileCache)
+    private bool ShouldRefreshToPrimaryIdentity(FileCacheEntity fileCache)
         => !fileCache.PreservesLookupHashOnContentChange
-            && IsLegacySha1Hash(fileCache.Hash);
+            && IsSupportedHashLength(fileCache.Hash)
+            && Crypto.DetectAlgo(fileCache.Hash) != PrimaryFileHashAlgorithm;
 
     private static bool IsDerivedCachePath(string prefixedPath)
     {
@@ -1714,7 +1718,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return string.Empty;
         }
 
-        if (!ShouldPromoteToPrimaryIdentity(fileCache))
+        if (!ShouldRefreshToPrimaryIdentity(fileCache))
         {
             return fileCache.Hash;
         }
