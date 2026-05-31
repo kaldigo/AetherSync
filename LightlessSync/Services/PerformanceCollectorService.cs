@@ -3,6 +3,7 @@ using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
@@ -11,6 +12,7 @@ namespace LightlessSync.Services;
 public sealed class PerformanceCollectorService : IHostedService
 {
     private const string _counterSplit = "=>";
+    private static readonly TimeSpan SlowCounterLogThreshold = TimeSpan.FromMilliseconds(50);
     private readonly ILogger<PerformanceCollectorService> _logger;
     private readonly LightlessConfigService _lightlessConfigService;
     public ConcurrentDictionary<string, RollingList<(TimeOnly, long)>> PerformanceCounters { get; } = new(StringComparer.Ordinal);
@@ -26,26 +28,71 @@ public sealed class PerformanceCollectorService : IHostedService
     {
         if (!_lightlessConfigService.Current.LogPerformance) return func.Invoke();
 
-        var owner = sender.GetType().Name;
-        var counter = counterName.BuildMessage();
-        var cn = string.Concat(owner, _counterSplit, counter);
+        var cn = BuildCounterName(sender, counterName);
+        var list = GetCounterList(cn, maxEntries);
 
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-            list = PerformanceCounters[cn] = new(maxEntries);
-
-        var dt = DateTime.UtcNow.Ticks;
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             return func.Invoke();
         }
         finally
         {
-            var elapsed = DateTime.UtcNow.Ticks - dt;
-#if DEBUG
-            if (TimeSpan.FromTicks(elapsed) > TimeSpan.FromMilliseconds(10))
-                _logger.LogWarning(">10ms spike on {counterName}: {time}", cn, TimeSpan.FromTicks(elapsed));
-#endif
-            list.Add((TimeOnly.FromDateTime(DateTime.Now), elapsed));
+            stopwatch.Stop();
+            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
+        }
+    }
+
+    public Task LogPerformanceAsync(object sender, LightlessInterpolatedStringHandler counterName, Func<Task> func, int maxEntries = 10000)
+    {
+        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
+    }
+
+    private async Task LogPerformanceAsync(object sender, string counterName, Func<Task> func, int maxEntries)
+    {
+        if (!_lightlessConfigService.Current.LogPerformance)
+        {
+            await func.Invoke().ConfigureAwait(false);
+            return;
+        }
+
+        var cn = BuildCounterName(sender, counterName);
+        var list = GetCounterList(cn, maxEntries);
+
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            await func.Invoke().ConfigureAwait(false);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
+        }
+    }
+
+    public Task<T> LogPerformanceAsync<T>(object sender, LightlessInterpolatedStringHandler counterName, Func<Task<T>> func, int maxEntries = 10000)
+    {
+        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
+    }
+
+    private async Task<T> LogPerformanceAsync<T>(object sender, string counterName, Func<Task<T>> func, int maxEntries)
+    {
+        if (!_lightlessConfigService.Current.LogPerformance)
+            return await func.Invoke().ConfigureAwait(false);
+
+        var cn = BuildCounterName(sender, counterName);
+        var list = GetCounterList(cn, maxEntries);
+
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            return await func.Invoke().ConfigureAwait(false);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
         }
     }
 
@@ -53,27 +100,54 @@ public sealed class PerformanceCollectorService : IHostedService
     {
         if (!_lightlessConfigService.Current.LogPerformance) { act.Invoke(); return; }
 
-        var owner = sender.GetType().Name;
-        var counter = counterName.BuildMessage();
-        var cn = string.Concat(owner, _counterSplit, counter);
+        var cn = BuildCounterName(sender, counterName);
+        var list = GetCounterList(cn, maxEntries);
 
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-            list = PerformanceCounters[cn] = new(maxEntries);
-
-        var dt = DateTime.UtcNow.Ticks;
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             act.Invoke();
         }
         finally
         {
-            var elapsed = DateTime.UtcNow.Ticks - dt;
-#if DEBUG
-            if (TimeSpan.FromTicks(elapsed) > TimeSpan.FromMilliseconds(10))
-                _logger.LogWarning(">10ms spike on {counterName}: {time}", cn, TimeSpan.FromTicks(elapsed));
-#endif
-            list.Add((TimeOnly.FromDateTime(DateTime.Now), elapsed));
+            stopwatch.Stop();
+            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
         }
+    }
+
+    private static string BuildCounterName(object sender, LightlessInterpolatedStringHandler counterName)
+    {
+        var owner = sender.GetType().Name;
+        var counter = counterName.BuildMessage();
+        return string.Concat(owner, _counterSplit, counter);
+    }
+
+    private static string BuildCounterName(object sender, string counterName)
+    {
+        var owner = sender.GetType().Name;
+        return string.Concat(owner, _counterSplit, counterName);
+    }
+
+    private RollingList<(TimeOnly, long)> GetCounterList(string cn, int maxEntries)
+    {
+        if (!PerformanceCounters.TryGetValue(cn, out var list))
+            list = PerformanceCounters[cn] = new(maxEntries);
+
+        return list;
+    }
+
+    private void RecordCounterElapsed(string cn, RollingList<(TimeOnly, long)> list, TimeSpan elapsed)
+    {
+#if DEBUG
+        if (elapsed > TimeSpan.FromMilliseconds(10))
+            _logger.LogWarning(">10ms spike on {counterName}: {time}", cn, elapsed);
+#endif
+        if (elapsed >= SlowCounterLogThreshold)
+        {
+            _logger.LogDebug("Slow performance counter {counterName}: {elapsedMs:0.###}ms", cn, elapsed.TotalMilliseconds);
+        }
+
+        list.Add((TimeOnly.FromDateTime(DateTime.Now), elapsed.Ticks));
     }
 
     public Task StartAsync(CancellationToken cancellationToken)

@@ -982,38 +982,53 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public async Task RunOnFrameworkThread(System.Action act, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
     {
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        await _performanceCollector.LogPerformance(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        if (_framework.IsInFrameworkUpdateThread)
         {
-            if (_framework.IsInFrameworkUpdateThread)
-            {
-                act();
-                return;
-            }
+            _performanceCollector.LogPerformance(this, $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}", act);
+            return;
+        }
 
-            await _framework.Run(act).ConfigureAwait(false);
+        await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        {
+            await _framework.Run(() => _performanceCollector.LogPerformance(
+                this,
+                $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
+                act)).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
     public async Task RunOnFrameworkThread(Func<Task> asyncAct, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
     {
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        await _performanceCollector.LogPerformance(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        if (_framework.IsInFrameworkUpdateThread)
         {
-            await _framework.Run(asyncAct).ConfigureAwait(false);
+            await _performanceCollector.LogPerformanceAsync(this, $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", asyncAct).ConfigureAwait(false);
+            return;
+        }
+
+        await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        {
+            await _framework.Run(() => _performanceCollector.LogPerformanceAsync(
+                this,
+                $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}",
+                asyncAct)).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
     public async Task<T> RunOnFrameworkThread<T>(Func<T> func, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
     {
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        return await _performanceCollector.LogPerformance(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        if (_framework.IsInFrameworkUpdateThread)
         {
-            if (_framework.IsInFrameworkUpdateThread)
-            {
-                return func.Invoke();
-            }
+            return _performanceCollector.LogPerformance(this, $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
+        }
 
-            return await _framework.Run(func).ConfigureAwait(false);
+        return await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
+        {
+            return await _framework.Run(() => _performanceCollector.LogPerformance(
+                this,
+                $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
+                func)).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1490,7 +1505,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 _lastWorldId = 0;
             }
 
-            if (!IsInCombat || !IsPerforming || !IsInInstance)
+            if (!IsInCombat && !IsPerforming && !IsInInstance)
                 Mediator.Publish(new FrameworkUpdateMessage());
 
             Mediator.Publish(new PriorityFrameworkUpdateMessage());
