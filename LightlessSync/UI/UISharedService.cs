@@ -1452,7 +1452,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                     foreach (var file in files)
                     {
                         var fileName = Path.GetFileNameWithoutExtension(file);
-                        if (fileName.Length != 40 && !string.Equals(fileName, "desktop", StringComparison.OrdinalIgnoreCase))
+                        if (fileName.Length is not (40 or 64) && !string.Equals(fileName, "desktop", StringComparison.OrdinalIgnoreCase))
                         {
                             _cacheDirectoryHasOtherFilesThanCache = true;
                             Logger.LogWarning("Found illegal file in {path}: {file}", path, file);

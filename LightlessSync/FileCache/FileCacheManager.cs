@@ -65,6 +65,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
     private const int UploadReadBufferSize = 81920;
     private const int MaxValidationDecompressionParallelism = 2;
+    private const Crypto.HashAlgo PrimaryFileHashAlgorithm = Crypto.HashAlgo.Blake3;
 
     private static bool IsCompressedCacheEntry(FileCacheEntity entity)
         => entity.ResolvedFilepath?.EndsWith(_compressedCacheExtension, StringComparison.OrdinalIgnoreCase) ?? false;
@@ -584,8 +585,15 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private static bool IsSupportedHashLength(string hash)
         => hash.Length is 40 or 64;
 
+    private static bool IsLegacySha1Hash(string hash)
+        => hash.Length == 40;
+
     private static string NormalizeHash(string hash)
         => string.IsNullOrWhiteSpace(hash) ? string.Empty : hash.Trim().ToUpperInvariant();
+
+    private static bool ShouldPromoteToPrimaryIdentity(FileCacheEntity fileCache)
+        => !fileCache.PreservesLookupHashOnContentChange
+            && IsLegacySha1Hash(fileCache.Hash);
 
     private static bool IsDerivedCachePath(string prefixedPath)
     {
@@ -1653,7 +1661,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
             if (_fileCachesByPrefixedPath.TryGetValue(normalized, out var existing))
             {
-                var hash = GetValidatedFileCache(existing)?.Hash ?? string.Empty;
+                var hash = GetCurrentIdentityHash(existing, originalPath);
                 hashesByNormalizedPath[normalized] = hash;
                 result[originalPath] = hash;
                 continue;
@@ -1664,7 +1672,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             {
                 if (_fileCachesByPrefixedPath.TryGetValue(normalized, out existing))
                 {
-                    var cachedHash = GetValidatedFileCache(existing)?.Hash ?? string.Empty;
+                    var cachedHash = GetCurrentIdentityHash(existing, originalPath);
                     hashesByNormalizedPath[normalized] = cachedHash;
                     result[originalPath] = cachedHash;
                     continue;
@@ -1691,6 +1699,28 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         return result;
+    }
+
+    private string GetCurrentIdentityHash(FileCacheEntity existing, string originalPath)
+    {
+        var fileCache = GetValidatedFileCache(existing);
+        if (fileCache == null)
+        {
+            fileCache = CreateFileEntry(originalPath) ?? CreateCacheEntry(originalPath);
+        }
+
+        if (fileCache == null)
+        {
+            return string.Empty;
+        }
+
+        if (!ShouldPromoteToPrimaryIdentity(fileCache))
+        {
+            return fileCache.Hash;
+        }
+
+        RefreshFileMetadata(fileCache);
+        return GetFileCacheByPath(fileCache.ResolvedFilepath)?.Hash ?? fileCache.Hash;
     }
 
     public void RemoveHashedFile(string hash, string prefixedFilePath, bool removeDerivedFiles = true)
@@ -1796,7 +1826,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         {
             var fi = new FileInfo(fileCache.ResolvedFilepath);
             var referenceHash = string.IsNullOrWhiteSpace(oldContentHash) ? oldHash : oldContentHash;
-            var algo = Crypto.DetectAlgo(referenceHash);
+            var algo = fileCache.PreservesLookupHashOnContentChange
+                ? Crypto.DetectAlgo(referenceHash)
+                : PrimaryFileHashAlgorithm;
             var computedHash = Crypto.ComputeFileHash(fileCache.ResolvedFilepath, algo);
             contentChanged = !string.Equals(oldContentHash, computedHash, StringComparison.OrdinalIgnoreCase);
             fileCache.Size = fi.Length;
@@ -2687,7 +2719,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private FileCacheEntity? CreateFileCacheEntity(FileInfo fileInfo, string prefixedPath, string? hash = null, string? contentHash = null)
     {
         hash = string.IsNullOrWhiteSpace(hash)
-            ? Crypto.ComputeFileHash(fileInfo.FullName, Crypto.HashAlgo.Sha1)
+            ? Crypto.ComputeFileHash(fileInfo.FullName, PrimaryFileHashAlgorithm)
             : NormalizeHash(hash);
         contentHash = string.IsNullOrWhiteSpace(contentHash) ? hash : NormalizeHash(contentHash);
         var entity = new FileCacheEntity(hash, prefixedPath, fileInfo.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture), fileInfo.Length, contentHash: contentHash);

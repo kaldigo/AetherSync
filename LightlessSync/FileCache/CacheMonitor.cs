@@ -772,7 +772,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                                     }
 
                                     var val = f.Split('\\')[^1];
-                                    return val.Length == 40 || (val.Split('.').FirstOrDefault()?.Length ?? 0) == 40;
+                                    return val.Length is 40 or 64 || (val.Split('.').FirstOrDefault()?.Length ?? 0) is 40 or 64;
                                 });
 
         if (ct.IsCancellationRequested) return;
