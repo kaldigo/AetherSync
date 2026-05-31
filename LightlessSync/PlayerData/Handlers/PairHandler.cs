@@ -3170,7 +3170,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         Interlocked.Increment(ref _applyDispatchPendingCount);
         _applyQueue.SignalIdleStateChanged();
-        _ = DownloadAndApplyCharacterAsync(downloadContext).ConfigureAwait(false);
+        _ = Task.Run(() => DownloadAndApplyCharacterAsync(downloadContext));
     }
 
     private (CancellationToken DownloadToken, int DownloadSequence) PrepareHeavyDownloadExecution(bool requiresModdedPathUpdate)

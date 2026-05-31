@@ -331,7 +331,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private void SubscribeMediatorMessages()
     {
         Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
-        Mediator.Subscribe<CutsceneEndMessage>(this, _ => ReapplyPairData());
+        Mediator.Subscribe<CutsceneEndMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
         Mediator.Subscribe<ActorAddressUntrackedMessage>(this, HandleActorAddressUntracked);
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
@@ -1294,6 +1294,21 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             activePairs,
             new ParallelOptions { MaxDegreeOfParallelism = Math.Min(ReapplyParallelism, activePairs.Length) },
             pair => pair.ApplyLastReceivedData(forced: true));
+    }
+
+    private void QueueReapplyPairData()
+        => _ = Task.Run(ReapplyPairDataSafely);
+
+    private void ReapplyPairDataSafely()
+    {
+        try
+        {
+            ReapplyPairData();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to reapply pair data after cutscene end");
+        }
     }
 
     private void FlushPendingInboundUpdates(Pair pair)
