@@ -17,6 +17,7 @@ public enum ServerState
     OAuthNotSignedIn,
     OAuthCharacterNotRegistered,
     OAuthUidNotAssigned,
+    OAuthUidNotOnAccount,
     OAuthLoginTokenStale,
     NoAutoLogon
 }

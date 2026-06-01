@@ -1362,6 +1362,12 @@ public class CompactUi : WindowMediatorSubscriberBase
                     CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
                 };
 
+            case ServerState.OAuthUidNotOnAccount:
+                return baseContent with
+                {
+                    CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
+                };
+
             case ServerState.Unauthorized when server.UseOAuth2:
                 // 401s invalidate the OAuth session, so show the sign-in button now
                 return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: true) };

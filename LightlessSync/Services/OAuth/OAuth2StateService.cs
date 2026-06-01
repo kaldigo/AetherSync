@@ -89,8 +89,13 @@ public sealed class OAuth2StateService : DisposableMediatorSubscriberBase
         if (_signIn.IsSigningIn(server)) return OAuth2UiState.SigningIn;
         if (string.IsNullOrEmpty(server.OAuthToken)) return OAuth2UiState.Disconnected;
         if (_token.IsStale(server)) return OAuth2UiState.Stale;
-        if (_uid.GetCurrentCharacterAuth(server) is not { UID.Length: > 0 })
+        var currentAuth = _uid.GetCurrentCharacterAuth(server);
+        if (currentAuth is not { UID.Length: > 0 })
             return OAuth2UiState.LinkedNoUid;
+
+        if (_uid.GetState(server) is UidFetchState.Loaded loaded
+            && !loaded.Uids.Contains(currentAuth.UID, StringComparer.Ordinal))
+            return OAuth2UiState.LinkedWrongUid;
         return OAuth2UiState.Linked;
     }
 

@@ -55,11 +55,11 @@ public sealed class OAuth2StatusPanel
         switch (uiState)
         {
             case OAuth2UiState.Unknown:
-                ImGui.TextUnformatted("Checking what sign-in methods this server supports…");
+                UiSharedService.TextWrapped("Checking what sign-in methods this server supports…");
                 break;
 
             case OAuth2UiState.Unsupported:
-                ImGui.TextColored(ImGuiColors.DalamudRed, "This server doesn't support OAuth sign-in.");
+                UiSharedService.ColorTextWrapped("This server doesn't support OAuth sign-in.", ImGuiColors.DalamudRed);
                 break;
 
             case OAuth2UiState.Disconnected:
@@ -72,6 +72,10 @@ public sealed class OAuth2StatusPanel
 
             case OAuth2UiState.LinkedNoUid:
                 DrawLinkedNoUid(server, centered);
+                break;
+
+            case OAuth2UiState.LinkedWrongUid:
+                DrawWrongUid(server, centered);
                 break;
 
             case OAuth2UiState.Linked:
@@ -120,7 +124,7 @@ public sealed class OAuth2StatusPanel
     private void DrawDisconnected(ServerStorage server, bool verbose, bool centered)
     {
         if (verbose)
-            ImGui.TextUnformatted("Sign in to your Lightless account.");
+            UiSharedService.TextWrapped("Sign in to your Lightless account.");
 
         var cap = _state.GetCapability(server);
         if (cap is null) return;
@@ -155,13 +159,13 @@ public sealed class OAuth2StatusPanel
         var failure = _state.GetLastSignInFailure(server);
         if (failure is not null)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, $"Sign-in didn't complete: {failure.Reason}");
+            UiSharedService.ColorTextWrapped($"Sign-in didn't complete: {failure.Reason}", ImGuiColors.DalamudRed);
         }
     }
 
     private void DrawSigningIn(ServerStorage server, bool centered)
     {
-        ImGui.TextUnformatted("Opened a browser window. Complete sign-in there.");
+        UiSharedService.TextWrapped("Opened a browser window. Complete sign-in there.");
         if (_ui.IconTextButton(FontAwesomeIcon.Ban, "Cancel sign-in", center: centered ? true : null))
             _state.CancelSignIn(server);
     }
@@ -175,13 +179,13 @@ public sealed class OAuth2StatusPanel
 
         if (fetchState is null or UidFetchState.InFlight)
         {
-            ImGui.TextUnformatted("Loading your UIDs from the server…");
+            UiSharedService.TextWrapped("Loading your UIDs from the server…");
             return;
         }
 
         if (fetchState is UidFetchState.Failed)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, "Couldn't fetch your UIDs from the server.");
+            UiSharedService.ColorTextWrapped("Couldn't fetch your UIDs from the server.", ImGuiColors.DalamudRed);
             if (_ui.IconTextButton(FontAwesomeIcon.Sync, "Retry"))
                 _ = _state.RefreshUidsAsync(server);
             return;
@@ -191,11 +195,11 @@ public sealed class OAuth2StatusPanel
 
         if (uids.Count == 0)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, $"No UIDs are linked to your {providerName} account on this server.");
+            UiSharedService.ColorTextWrapped($"No UIDs are linked to your {providerName} account on this server.", ImGuiColors.DalamudRed);
             ImGui.NewLine();
-            ImGui.TextColored(ImGuiColors.DalamudRed, "If this is the wrong account, sign out and sign in again.");
+            UiSharedService.ColorTextWrapped("If this is the wrong account, sign out and sign in again.", ImGuiColors.DalamudRed);
             ImGui.NewLine();
-            ImGui.TextUnformatted($"Signed in as {username}");
+            UiSharedService.TextWrapped($"Signed in as {username}");
             DrawAccountActions(server);
             return;
         }
@@ -230,12 +234,52 @@ public sealed class OAuth2StatusPanel
             ImGui.EndCombo();
         }
 
-        ImGui.TextUnformatted("Each UID has its own syncshells and pairs.");
-        ImGui.TextUnformatted("Multiple characters can use the same UID.");
+        UiSharedService.TextWrapped("Each UID has its own syncshells and pairs.");
+        UiSharedService.TextWrapped("Multiple characters can use the same UID.");
 
         ImGui.NewLine();
 
-        ImGui.TextUnformatted($"Signed in as {username}");
+        UiSharedService.TextWrapped($"Signed in as {username}");
+        DrawAccountActions(server);
+    }
+
+    private void DrawWrongUid(ServerStorage server, bool centered)
+    {
+        var username = _state.GetLinkedUsername(server) ?? "<unknown>";
+        var current = _state.GetCurrentCharacterAuth(server)?.UID ?? string.Empty;
+
+        UiSharedService.ColorTextWrapped(
+            $"This character is set to UID {current}, which isn't on this account.",
+            ImGuiColors.DalamudRed);
+        ImGui.NewLine();
+
+        var uids = _state.GetCachedUids(server) ?? [];
+        var scale = Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale;
+        var comboWidth = MathF.Min(ImGui.GetContentRegionAvail().X, 260f * scale);
+        if (centered)
+        {
+            var contentMin = ImGui.GetWindowContentRegionMin().X;
+            var contentMax = ImGui.GetWindowContentRegionMax().X;
+            ImGui.SetCursorPosX((contentMin + contentMax) * 0.5f - comboWidth * 0.5f);
+        }
+
+        ImGui.SetNextItemWidth(comboWidth);
+        if (ImGui.BeginCombo("##uidPickerWrong", string.Empty))
+        {
+            foreach (var uid in uids)
+            {
+                if (ImGui.Selectable(uid, uid == current))
+                    _state.SetUidForCurrentCharacter(server, uid);
+                var inUseBy = _state.GetCharactersUsingUid(server, uid);
+                UiSharedService.AttachToolTip(inUseBy.Count > 0
+                    ? "Used by:\n" + string.Join("\n", inUseBy)
+                    : "Not assigned to any character yet.");
+            }
+            ImGui.EndCombo();
+        }
+
+        ImGui.NewLine();
+        UiSharedService.TextWrapped($"Signed in as {username}");
         DrawAccountActions(server);
     }
 
@@ -246,7 +290,7 @@ public sealed class OAuth2StatusPanel
         var uid = auth?.UID ?? string.Empty;
         var shortUid = uid.Length > 12 ? uid[..12] + "…" : uid;
 
-        ImGui.TextUnformatted($"Linked as {username} · UID {shortUid}");
+        UiSharedService.TextWrapped($"Linked as {username} · UID {shortUid}");
         DrawAccountActions(server);
     }
 

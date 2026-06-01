@@ -436,6 +436,19 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 }
                 return;
             }
+
+            var accountUids = await _serverManager.GetOAuthUidsAsync(_serverManager.CurrentServer).ConfigureAwait(false);
+            if (accountUids is not null && !accountUids.ContainsKey(oauth2.Value.UID))
+            {
+                Logger.LogWarning("Assigned UID {uid} is not on the signed-in account; refusing to connect", oauth2.Value.UID);
+                _connectionDto = null;
+                await StopConnectionAsync(ServerState.OAuthUidNotOnAccount).ConfigureAwait(false);
+                if (_connectionCancellationTokenSource != null)
+                {
+                    await _connectionCancellationTokenSource.CancelAsync().ConfigureAwait(false);
+                }
+                return;
+            }
         }
 
         await StopConnectionAsync(ServerState.Disconnected).ConfigureAwait(false);

@@ -13,6 +13,7 @@ public enum OAuth2UiState
     Disconnected,
     SigningIn,
     LinkedNoUid,
+    LinkedWrongUid,
     Linked,
     Stale,
 }
