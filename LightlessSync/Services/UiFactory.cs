@@ -1,9 +1,14 @@
 using LightlessSync.API.Data;
+using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
+using LightlessSync.Interop.Ipc;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.CommunityBoard;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Tags;
 using LightlessSync.WebAPI;
 using LightlessSync.UI.Services;
@@ -25,6 +30,9 @@ public class UiFactory
     private readonly ProfileTagService _profileTagService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly PairFactory _pairFactory;
+    private readonly CommunityBoardManager _communityBoardManager;
+    private readonly LightlessConfigService _configService;
+    private readonly IpcCallerLifestream _lifestreamIpc;
 
     public UiFactory(
         ILoggerFactory loggerFactory,
@@ -37,7 +45,10 @@ public class UiFactory
         PerformanceCollectorService performanceCollectorService,
         ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
-        PairFactory pairFactory)
+        PairFactory pairFactory,
+        CommunityBoardManager communityBoardManager,
+        LightlessConfigService configService,
+        IpcCallerLifestream lifestreamIpc)
     {
         _loggerFactory = loggerFactory;
         _lightlessMediator = lightlessMediator;
@@ -50,6 +61,24 @@ public class UiFactory
         _profileTagService = profileTagService;
         _dalamudUtilService = dalamudUtilService;
         _pairFactory = pairFactory;
+        _communityBoardManager = communityBoardManager;
+        _configService = configService;
+        _lifestreamIpc = lifestreamIpc;
+    }
+
+    public PostingDetailUi CreatePostingDetailUi(PostingDto posting)
+    {
+        return new PostingDetailUi(
+            _loggerFactory.CreateLogger<PostingDetailUi>(),
+            _lightlessMediator,
+            _uiSharedService,
+            _configService,
+            _apiController,
+            _communityBoardManager,
+            _pairUiService,
+            _lifestreamIpc,
+            posting,
+            _performanceCollectorService);
     }
 
     public SyncshellAdminUI CreateSyncshellAdminUi(GroupFullInfoDto dto)

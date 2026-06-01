@@ -160,6 +160,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public string DisplayName => _connectionDto?.User.AliasOrUID ?? string.Empty;
 
     public bool HasVanity => _connectionDto?.HasVanity ?? false;
+    public bool IsAdmin => _connectionDto?.IsAdmin ?? false;
+    public bool IsModerator => _connectionDto?.IsModerator ?? false;
+    public bool IsModeratorOrAdmin => IsAdmin || IsModerator;
     public string TextColorHex => _connectionDto?.TextColorHex ?? string.Empty;
     public string TextGlowColorHex => _connectionDto?.TextGlowColorHex ?? string.Empty;
 

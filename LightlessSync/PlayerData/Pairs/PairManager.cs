@@ -2103,7 +2103,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private static GroupFullInfoDto CloneGroupInfoSnapshot(GroupFullInfoDto group)
         => new(
-            new GroupData(group.Group.GID, group.Group.Alias, group.Group.CreatedAt),
+            new GroupData(group.Group.GID, group.Group.Alias, group.Group.CreatedAt, group.Group.HasPassword),
             new UserData(
                 group.Owner.UID,
                 group.Owner.Alias,

@@ -5,8 +5,6 @@ credits:
         role: "Developer"
       - name: "Cake"
         role: "Developer"
-      - name: "Celine"
-        role: "Developer"
       - name: "Choco"
         role: "Developer"
       - name: "Drovolon"
@@ -32,11 +30,17 @@ credits:
         role: "Moderator"
       - name: "Lexi"
         role: "Moderator"
-      - name: "Maya"
-        role: "Moderator"
       - name: "Metaknight"
         role: "Moderator"
       - name: "Minmoose"
+        role: "Moderator"
+      
+
+  - category: "Lightless Alumnus"
+    items:
+      - name: "Maya"
+        role: "Moderator"
+      - name: "Nihal"
         role: "Moderator"
       - name: "Tani"
         role: "Moderator"

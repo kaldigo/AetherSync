@@ -809,7 +809,8 @@ public class DrawUserPair
 
                 var popupId = $"LocationPopup_{_pair.UserData.UID}";
                 
-                if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && shareLocation && !string.IsNullOrEmpty(location))
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && shareLocation && !string.IsNullOrEmpty(location)
+                    && _lifestreamIpc.APIAvailable)
                 {
                     ImGui.OpenPopup(popupId);
                 }
@@ -829,8 +830,11 @@ public class DrawUserPair
                                     _uiSharedService.IconText(FontAwesomeIcon.LocationArrow);
                                     ImGui.SameLine();
                                     ImGui.TextUnformatted(location);
-                                    UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
-                                    ImGui.TextUnformatted("Click to teleport to this location");
+                                    if (_lifestreamIpc.APIAvailable)
+                                    {
+                                        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                                        ImGui.TextUnformatted("Click to teleport to this location");
+                                    }
                                 }
                                 else
                                 {

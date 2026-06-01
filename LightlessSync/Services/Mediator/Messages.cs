@@ -3,6 +3,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
+using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
@@ -215,5 +216,11 @@ public record MapChangedMessage(uint MapId) : MessageBase;
 public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
 public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;
 public record RequestApplyMoodlesMessage(nint target, string data) : MessageBase;
+public record OpenCommunityBoardMessage : MessageBase;
+public record OpenCreatePostingMessage : MessageBase;
+public record OpenEditPostingMessage(PostingDto Posting) : MessageBase;
+public record OpenPostingDetailMessage(PostingDto Posting) : MessageBase;
+public record ClosePostingDetailMessage(Guid PostingGuid) : MessageBase;
+public record CommunityBoardUpdatedMessage : MessageBase;
 #pragma warning restore S2094
 #pragma warning restore MA0048 // File name must match type name
