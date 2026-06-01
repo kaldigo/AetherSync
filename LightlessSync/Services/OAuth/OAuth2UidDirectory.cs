@@ -155,14 +155,6 @@ public sealed class OAuth2UidDirectory : IDisposable
 
             var auth = GetCurrentCharacterAuth(server);
 
-            // UID was deleted server-side -> clear it
-            if (auth is { UID.Length: > 0 } && !list.Contains(auth.UID))
-            {
-                auth.UID = string.Empty;
-                _serverConfigurationManager.Save();
-            }
-
-            // Exactly one UID and current character is unassigned -> auto-assign it
             if (auth is not null && string.IsNullOrEmpty(auth.UID) && list.Count == 1)
             {
                 auth.UID = list[0];
