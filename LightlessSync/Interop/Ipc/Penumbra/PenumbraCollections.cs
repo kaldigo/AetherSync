@@ -120,6 +120,60 @@ public sealed class PenumbraCollections : PenumbraBase
         }).ConfigureAwait(false);
     }
 
+    public async Task ApplyTemporaryFilesForObjectAsync(
+        ILogger logger,
+        Guid applicationId,
+        Guid collectionId,
+        int objectIndex,
+        Dictionary<string, string> modPaths,
+        bool updateModPaths)
+    {
+        if (!IsAvailable || collectionId == Guid.Empty)
+        {
+            return;
+        }
+
+        await DalamudUtil.RunOnFrameworkThread(() =>
+        {
+            var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
+            logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex} before temp files apply: {Result}",
+                applicationId,
+                collectionId,
+                objectIndex,
+                assignResult);
+
+            if (!updateModPaths)
+            {
+                return;
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            var addResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
+            stopwatch.Stop();
+
+            if (stopwatch.Elapsed >= TemporaryModApplyWarningThreshold)
+            {
+                logger.LogWarning(
+                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
+                    applicationId,
+                    collectionId,
+                    stopwatch.Elapsed.TotalMilliseconds,
+                    modPaths.Count,
+                    addResult);
+            }
+            else
+            {
+                logger.LogTrace(
+                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
+                    applicationId,
+                    collectionId,
+                    stopwatch.Elapsed.TotalMilliseconds,
+                    modPaths.Count,
+                    addResult);
+            }
+        }).ConfigureAwait(false);
+    }
+
     public async Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
     {
         if (!IsAvailable || collectionId == Guid.Empty)

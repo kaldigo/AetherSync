@@ -84,7 +84,13 @@ internal sealed class PairApplyPenumbraStage(
 
         token.ThrowIfCancellationRequested();
         logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
-        await ipcManager.Penumbra.AssignTemporaryCollectionAsync(logger, penumbraCollection, objectIndex.Value).ConfigureAwait(false);
+        await ipcManager.Penumbra.ApplyTemporaryFilesForObjectAsync(
+            logger,
+            applicationId,
+            penumbraCollection,
+            objectIndex.Value,
+            appliedModdedPaths,
+            !modStateAlreadyApplied).ConfigureAwait(false);
 
         if (modStateAlreadyApplied)
         {
@@ -94,12 +100,6 @@ internal sealed class PairApplyPenumbraStage(
                 logIdentifier);
             return new PairApplyPenumbraStageResult(true, objectIndex.Value);
         }
-
-        await ipcManager.Penumbra.SetTemporaryModsAsync(
-            logger,
-            applicationId,
-            penumbraCollection,
-            appliedModdedPaths).ConfigureAwait(false);
 
         runtime.StoreAppliedModState(penumbraCollection, appliedModdedPaths);
         token.ThrowIfCancellationRequested();

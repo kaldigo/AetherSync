@@ -1668,7 +1668,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
                 using var requestIdResponse = await _orchestrator.SendRequestAsync(
                     HttpMethod.Post,
-                    LightlessFiles.RequestEnqueueFullPath(transfers[0].DownloadUri),
+                    LightlessFiles.RequestEnqueueFullPath(transfers[0].DownloadUri, GetPreferredDownloadFormat()),
                     transfers.Select(t => t.Hash),
                     ct).ConfigureAwait(false);
 
@@ -2540,7 +2540,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         using var requestIdResponse = await _orchestrator.SendRequestAsync(
             HttpMethod.Post,
-            LightlessFiles.RequestEnqueueFullPath(chunk.Items[0].DownloadUri),
+            LightlessFiles.RequestEnqueueFullPath(chunk.Items[0].DownloadUri, GetPreferredDownloadFormat()),
             chunk.Items.Select(c => c.Hash),
             ct).ConfigureAwait(false);
 
@@ -3069,7 +3069,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         using var requestIdResponse = await _orchestrator.SendRequestAsync(
             HttpMethod.Post,
-            LightlessFiles.RequestEnqueueFullPath(directDownload.DownloadUri),
+            LightlessFiles.RequestEnqueueFullPath(directDownload.DownloadUri, GetPreferredDownloadFormat()),
             new[] { directDownload.Hash },
             ct).ConfigureAwait(false);
 

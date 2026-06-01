@@ -81,6 +81,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)
         => _collections.SetTemporaryModsAsync(logger, applicationId, collectionId, modPaths);
 
+    public Task ApplyTemporaryFilesForObjectAsync(ILogger logger, Guid applicationId, Guid collectionId, int objectIndex, Dictionary<string, string> modPaths, bool updateModPaths)
+        => _collections.ApplyTemporaryFilesForObjectAsync(logger, applicationId, collectionId, objectIndex, modPaths, updateModPaths);
+
     public Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
         => _collections.SetManipulationDataAsync(logger, applicationId, collectionId, manipulationData);
 
