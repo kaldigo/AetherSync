@@ -1,10 +1,9 @@
-using Dalamud.Game.ClientState.Objects.Enums;
-using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.NativeWrapper;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using LightlessSync.LightlessConfiguration;
@@ -14,6 +13,7 @@ using Microsoft.Extensions.Logging;
 using System.Numerics;
 using static LightlessSync.UI.DtrEntry;
 using LSeStringBuilder = Lumina.Text.SeStringBuilder;
+using ClientObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
 namespace LightlessSync.Services;
 
@@ -26,7 +26,6 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly IClientState _clientState;
     private readonly IGameGui _gameGui;
-    private readonly IObjectTable _objectTable;
     private readonly PairUiService _pairUiService;
     private readonly NameplateUpdateHookService _nameplateUpdateHookService;
 
@@ -34,7 +33,6 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
         LightlessConfigService configService,
         IClientState clientState,
         IGameGui gameGui,
-        IObjectTable objectTable,
         LightlessMediator lightlessMediator,
         PairUiService pairUiService,
         NameplateUpdateHookService nameplateUpdateHookService) : base(logger, lightlessMediator)
@@ -43,7 +41,6 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
         _configService = configService;
         _clientState = clientState;
         _gameGui = gameGui;
-        _objectTable = objectTable;
         _pairUiService = pairUiService;
         _nameplateUpdateHookService = nameplateUpdateHookService;
 
@@ -71,17 +68,17 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
     /// <summary>
     /// Determine if the player should be colored based on conditions (isFriend, IsInParty)
     /// </summary>
-    /// <param name="playerCharacter">Player character that will be checked</param>
+    /// <param name="character">Player character that will be checked</param>
     /// <param name="playerHash">Hashed content-id for the target player</param>
     /// <param name="visibleUserHashes">All visible user hashes in the current snapshot</param>
-    /// <returns>PLayer should or shouldnt be colored based on the result. True means colored</returns>
-    private bool ShouldColorPlayer(IPlayerCharacter playerCharacter, string playerHash, HashSet<string> visibleUserHashes)
+    /// <returns>Whether the player should be colored</returns>
+    private bool ShouldColorPlayer(Character* character, string playerHash, HashSet<string> visibleUserHashes)
     {
         if (string.IsNullOrEmpty(playerHash) || !visibleUserHashes.Contains(playerHash))
             return false;
 
-        var isInParty = playerCharacter.StatusFlags.HasFlag(StatusFlags.PartyMember);
-        var isFriend = playerCharacter.StatusFlags.HasFlag(StatusFlags.Friend);
+        var isInParty = character->IsPartyMember;
+        var isFriend = character->IsFriend;
 
         bool partyColorAllowed = _configService.Current.overridePartyColor && isInParty;
         bool friendColorAllowed = _configService.Current.overrideFriendColor && isFriend;
@@ -104,8 +101,8 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
         if (namePlateInfo == null || battleChara == null)
             return;
 
-        var obj = _objectTable.FirstOrDefault(o => o.Address == (nint)battleChara);
-        if (obj is not IPlayerCharacter player)
+        var gameObject = (GameObject*)battleChara;
+        if (gameObject->ObjectKind != ClientObjectKind.Pc)
             return;
 
         var snapshot = _pairUiService.GetSnapshot();
@@ -114,13 +111,13 @@ public unsafe class NameplateService : DisposableMediatorSubscriberBase
                     .Select(u => u.Ident)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var playerHash = DalamudUtilService.GetHashedCIDFromPlayerPointer(player.Address);
+        var playerHash = DalamudUtilService.GetHashedCIDFromPlayerPointer((nint)battleChara);
 
         //Check if player should be colored
-        if (!ShouldColorPlayer(player, playerHash, visibleUserHashes))
+        if (!ShouldColorPlayer((Character*)battleChara, playerHash, visibleUserHashes))
             return;
 
-        var originalName = player.Name.ToString();
+        var originalName = gameObject->NameString ?? string.Empty;
 
         //Check if not null of the name
         if (string.IsNullOrEmpty(originalName))

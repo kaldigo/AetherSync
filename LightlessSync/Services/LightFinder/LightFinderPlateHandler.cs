@@ -37,7 +37,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private readonly ILogger<LightFinderPlateHandler> _logger;
     private readonly IAddonLifecycle _addonLifecycle;
     private readonly IGameGui _gameGui;
-    private readonly IObjectTable _objectTable;
     private readonly IClientState _clientState;
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
@@ -91,7 +90,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         IClientState clientState,
         LightlessConfigService configService,
         LightlessMediator mediator,
-        IObjectTable objectTable,
         PairUiService pairUiService,
         IDalamudPluginInterface pluginInterface,
         PictomancyService pictomancyService)
@@ -102,7 +100,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         _clientState = clientState;
         _configService = configService;
         _mediator = mediator;
-        _objectTable = objectTable;
         _pairUiService = pairUiService;
         _pictomancyService = pictomancyService ?? throw new ArgumentNullException(nameof(pictomancyService));
         _uiBuilder = pluginInterface.UiBuilder ?? throw new ArgumentNullException(nameof(pluginInterface));
@@ -347,9 +344,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             if (cid == null || !_activeBroadcastingCids.Contains(cid))
                 continue;
 
-            var local = _objectTable.LocalPlayer;
-            if (!currentConfig.LightfinderLabelShowOwn && local != null &&
-                objectInfo->GameObject->GetGameObjectId() == local.GameObjectId)
+            if (!currentConfig.LightfinderLabelShowOwn && NativeGameObjectUtils.IsLocalPlayer(objectInfo->GameObject))
                 continue;
 
             var hidePaired = !currentConfig.LightfinderLabelShowPaired;

@@ -10,10 +10,10 @@ internal sealed class GizmoSettings
 
     public static readonly ObjectBoundsSelectedColors DefaultSelectedBoundsColors =
         new(
-            BgObject: ObjectEditorColors.LightlessOrange,
-            Furniture: ObjectEditorColors.LightlessBlue,
-            Light: ObjectEditorColors.LightlessGreen,
-            Vfx: ObjectEditorColors.LightlessYellow);
+            BgObject: EditorColors.LightlessOrange,
+            Furniture: EditorColors.LightlessBlue,
+            Light: EditorColors.LightlessGreen,
+            Vfx: EditorColors.LightlessYellow);
 
     public static readonly ObjectBoundsInteractionSettings DefaultBoundsInteractionSettings =
         new(
@@ -30,6 +30,10 @@ internal sealed class GizmoSettings
     public GizmoTransformMode Mode { get; set; } = GizmoTransformMode.Translation;
 
     public bool SurfaceAlignToNormal { get; set; }
+
+    public bool SurfaceObjectTargetsEnabled { get; set; } = true;
+
+    public SurfaceObjectTargetShape SurfaceObjectTargetShape { get; set; } = SurfaceObjectTargetShape.Bounds;
 
     public ObjectTransformSnapSettings TransformSnapSettings { get; set; } = DefaultTransformSnapSettings;
 
@@ -50,3 +54,9 @@ internal readonly record struct ObjectBoundsSelectedColors(
     Vector4 Furniture,
     Vector4 Light,
     Vector4 Vfx);
+
+internal enum SurfaceObjectTargetShape
+{
+    Bounds,
+    Geometry,
+}

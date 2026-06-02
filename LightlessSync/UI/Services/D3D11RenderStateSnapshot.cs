@@ -13,6 +13,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
     private readonly int[] _vertexStrides;
     private readonly int[] _vertexOffsets;
     private readonly VertexShader? _vertexShader;
+    private readonly Buffer[] _vertexConstantBuffers;
+    private readonly HullShader? _hullShader;
+    private readonly DomainShader? _domainShader;
+    private readonly GeometryShader? _geometryShader;
     private readonly PixelShader? _pixelShader;
     private readonly Buffer[] _pixelConstantBuffers;
     private readonly ShaderResourceView[] _pixelShaderResourceViews;
@@ -36,6 +40,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
         int[] vertexStrides,
         int[] vertexOffsets,
         VertexShader? vertexShader,
+        Buffer[] vertexConstantBuffers,
+        HullShader? hullShader,
+        DomainShader? domainShader,
+        GeometryShader? geometryShader,
         PixelShader? pixelShader,
         Buffer[] pixelConstantBuffers,
         ShaderResourceView[] pixelShaderResourceViews,
@@ -58,6 +66,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
         _vertexStrides = vertexStrides;
         _vertexOffsets = vertexOffsets;
         _vertexShader = vertexShader;
+        _vertexConstantBuffers = vertexConstantBuffers;
+        _hullShader = hullShader;
+        _domainShader = domainShader;
+        _geometryShader = geometryShader;
         _pixelShader = pixelShader;
         _pixelConstantBuffers = pixelConstantBuffers;
         _pixelShaderResourceViews = pixelShaderResourceViews;
@@ -81,16 +93,23 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
         DeviceContext context,
         int pixelConstantBufferCount,
         int pixelShaderResourceViewCount,
+        int vertexConstantBufferCount = 1,
+        int vertexBufferCount = 1,
         bool captureScissorRectangles = false)
     {
+        vertexBufferCount = Math.Max(vertexBufferCount, 1);
         var inputLayout = context.InputAssembler.InputLayout;
         var primitiveTopology = context.InputAssembler.PrimitiveTopology;
-        Buffer[] vertexBuffers = [null!];
-        int[] vertexStrides = [0];
-        int[] vertexOffsets = [0];
-        context.InputAssembler.GetVertexBuffers(0, 1, vertexBuffers, vertexStrides, vertexOffsets);
+        var vertexBuffers = new Buffer[vertexBufferCount];
+        var vertexStrides = new int[vertexBufferCount];
+        var vertexOffsets = new int[vertexBufferCount];
+        context.InputAssembler.GetVertexBuffers(0, vertexBufferCount, vertexBuffers, vertexStrides, vertexOffsets);
 
         var vertexShader = context.VertexShader.Get();
+        var vertexConstantBuffers = context.VertexShader.GetConstantBuffers(0, vertexConstantBufferCount);
+        var hullShader = context.HullShader.Get();
+        var domainShader = context.DomainShader.Get();
+        var geometryShader = context.GeometryShader.Get();
         var pixelShader = context.PixelShader.Get();
         var pixelConstantBuffers = context.PixelShader.GetConstantBuffers(0, pixelConstantBufferCount);
         var pixelShaderResourceViews = context.PixelShader.GetShaderResources(0, pixelShaderResourceViewCount);
@@ -112,6 +131,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
             vertexStrides,
             vertexOffsets,
             vertexShader,
+            vertexConstantBuffers,
+            hullShader,
+            domainShader,
+            geometryShader,
             pixelShader,
             pixelConstantBuffers,
             pixelShaderResourceViews,
@@ -134,6 +157,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
         _context.InputAssembler.PrimitiveTopology = _primitiveTopology;
         _context.InputAssembler.SetVertexBuffers(0, _vertexBuffers, _vertexStrides, _vertexOffsets);
         _context.VertexShader.Set(_vertexShader);
+        _context.VertexShader.SetConstantBuffers(0, _vertexConstantBuffers);
+        _context.HullShader.Set(_hullShader);
+        _context.DomainShader.Set(_domainShader);
+        _context.GeometryShader.Set(_geometryShader);
         _context.PixelShader.Set(_pixelShader);
         _context.PixelShader.SetConstantBuffers(0, _pixelConstantBuffers);
         _context.PixelShader.SetShaderResources(0, _pixelShaderResourceViews);
@@ -154,6 +181,10 @@ internal sealed class D3D11RenderStateSnapshot : IDisposable
 
         DisposeArray(_vertexBuffers);
         _vertexShader?.Dispose();
+        DisposeArray(_vertexConstantBuffers);
+        _hullShader?.Dispose();
+        _domainShader?.Dispose();
+        _geometryShader?.Dispose();
         _pixelShader?.Dispose();
         DisposeArray(_pixelConstantBuffers);
         DisposeArray(_pixelShaderResourceViews);

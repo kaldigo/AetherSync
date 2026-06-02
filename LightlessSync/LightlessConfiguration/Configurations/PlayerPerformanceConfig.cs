@@ -33,6 +33,7 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool SkipUncompressedTextureCompressionMipMaps { get; set; } = TextureOptimizationDefaults.SkipUncompressedTextureCompressionMipMaps;
     public bool KeepOriginalTextureFiles { get; set; } = TextureOptimizationDefaults.KeepOriginalTextureFiles;
     public bool SkipTextureDownscaleForPreferredPairs { get; set; } = TextureOptimizationDefaults.SkipPreferredPairs;
+    public bool OptimizeTexturesBeforeApply { get; set; } = TextureOptimizationDefaults.OptimizeTexturesBeforeApply;
     public int TextureQueueWorkerCount { get; set; } = OptimizationQueueThresholds.Defaults.TextureQueueWorkerCount;
     public int TextureDownscaleConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.TextureDownscaleConcurrency;
     public int TextureCompressionConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.TextureCompressionConcurrency;

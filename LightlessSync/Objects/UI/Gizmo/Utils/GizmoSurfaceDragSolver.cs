@@ -23,11 +23,10 @@ internal static class GizmoSurfaceDragSolver
         Quaternion startRotationQuaternion,
         IReadOnlyList<GizmoSurfaceDragRotationStep> rotationSteps,
         Vector3? cameraRight,
-        in ObjectGizmoSelectionEntry primaryEntry,
+        in GizmoSelectionEntry primaryEntry,
         bool alignToSurfaceNormal)
     {
         var rotationQuaternion = ObjectTransformMath.NormalizeQuaternion(startRotationQuaternion);
-        var rotationDegrees = startSnapshot.Transform.RotationDegrees;
         var position = hit.Point;
 
         if (TryResolveSurfaceNormal(hit, out var surfaceNormal))
@@ -39,21 +38,18 @@ internal static class GizmoSurfaceDragSolver
             }
 
             rotationQuaternion = ResolveRotationSequence(rotationQuaternion, rotationSteps, rotationSurfaceNormal, cameraRight);
-            rotationDegrees = ObjectTransformMath.ToRotationDegrees(rotationQuaternion);
             var minimumSupport = ResolveEntrySurfaceSupport(primaryEntry, rotationQuaternion, surfaceNormal);
             position = hit.Point - (surfaceNormal * minimumSupport);
         }
         else
         {
             rotationQuaternion = ResolveRotationSequence(rotationQuaternion, rotationSteps, null, cameraRight);
-            rotationDegrees = ObjectTransformMath.ToRotationDegrees(rotationQuaternion);
         }
 
         return new GizmoSurfaceDragSingleResult(
             startSnapshot.Transform with
             {
                 Position = position,
-                RotationDegrees = rotationDegrees,
             },
             rotationQuaternion);
     }
@@ -61,7 +57,7 @@ internal static class GizmoSurfaceDragSolver
     public static bool TryResolveSelection(
         ObjectSurfaceHit hit,
         Quaternion startRotationQuaternion,
-        IReadOnlyList<ObjectGizmoSelectionEntry> selectionEntries,
+        IReadOnlyList<GizmoSelectionEntry> selectionEntries,
         bool alignToSurfaceNormal,
         IReadOnlyList<GizmoSurfaceDragRotationStep> rotationSteps,
         Vector3? cameraRight,
@@ -83,7 +79,7 @@ internal static class GizmoSurfaceDragSolver
                 groupRotation = ObjectTransformMath.AlignUpToNormal(groupRotation, surfaceNormal);
             }
 
-            groupRotation = ResolveSelectionGroupRotation(
+            groupRotation = ResolveRotationSequence(
                 groupRotation,
                 rotationSteps,
                 rotationSurfaceNormal,
@@ -95,7 +91,7 @@ internal static class GizmoSurfaceDragSolver
         }
         else
         {
-            groupRotation = ResolveSelectionGroupRotation(
+            groupRotation = ResolveRotationSequence(
                 groupRotation,
                 rotationSteps,
                 null,
@@ -105,13 +101,6 @@ internal static class GizmoSurfaceDragSolver
         result = new GizmoSurfaceDragSelectionResult(pivotPosition, groupRotation);
         return true;
     }
-
-    private static Quaternion ResolveSelectionGroupRotation(
-        Quaternion startRotation,
-        IReadOnlyList<GizmoSurfaceDragRotationStep> rotationSteps,
-        Vector3? surfaceNormal,
-        Vector3? cameraRight)
-        => ResolveRotationSequence(startRotation, rotationSteps, surfaceNormal, cameraRight);
 
     private static Quaternion ResolveRotationSequence(
         Quaternion startRotation,
@@ -170,7 +159,7 @@ internal static class GizmoSurfaceDragSolver
     }
 
     private static float ResolveSelectionSurfaceSupportOffset(
-        IReadOnlyList<ObjectGizmoSelectionEntry> selectionEntries,
+        IReadOnlyList<GizmoSelectionEntry> selectionEntries,
         Quaternion groupDelta,
         Vector3 surfaceNormal)
     {
@@ -186,7 +175,7 @@ internal static class GizmoSurfaceDragSolver
         return float.IsFinite(minimumSupport) ? minimumSupport : 0f;
     }
 
-    private static float ResolveEntrySurfaceSupport(ObjectGizmoSelectionEntry entry, Quaternion rotation, Vector3 surfaceNormal)
+    private static float ResolveEntrySurfaceSupport(GizmoSelectionEntry entry, Quaternion rotation, Vector3 surfaceNormal)
     {
         if (!entry.HasBoundsData)
         {

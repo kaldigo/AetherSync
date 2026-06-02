@@ -11,12 +11,12 @@ internal sealed partial class Gizmo
     private static float ResolveCenterInteractionRadius(float scale)
         => GizmoConstants.CenterInteractionRadius * scale;
 
-    private int BuildLinearGizmoAxisVisualStates(in ObjectGizmoContext context, bool useWorldSpace)
+    private int BuildLinearGizmoAxisVisualStates(in GizmoContext context, bool useWorldSpace)
     {
         var axisCount = 0;
-        for (var index = 0; index < 3; ++index)
+        for (var index = 0; index < GizmoAxisUtility.AxisCount; ++index)
         {
-            var axis = (GizmoAxis)(index + 1);
+            var axis = GizmoAxisUtility.FromIndex(index);
             if (!TryBuildGizmoAxisVisual(context, axis, useWorldSpace, out var state))
             {
                 continue;
@@ -29,7 +29,7 @@ internal sealed partial class Gizmo
     }
 
     private GizmoLinearInteractionState ResolveLinearInteractionState(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         GizmoTransformMode mode,
         int axisCount,
         Vector2 mousePos,
@@ -38,9 +38,9 @@ internal sealed partial class Gizmo
         TryGetGizmoInteractionBounds(axisCount, context.ScreenPos, scale, out var boundsMin, out var boundsMax);
         var availability = new GizmoInteractionAvailability(
             IsMouseWithinRect(boundsMin, boundsMax),
-            IsObjectGizmoDragActive(context.PrimarySnapshot.Id, mode),
-            IsObjectGizmoSurfaceDragActive(context.PrimarySnapshot.Id),
-            IsObjectGizmoWheelOpen());
+            IsGizmoDragActive(context.PrimarySnapshot.Id, mode),
+            IsGizmoSurfaceDragActive(context.PrimarySnapshot.Id),
+            IsGizmoWheelOpen());
 
         var hoveredAxis = GizmoAxis.None;
         var hoveredState = GizmoAxisVisualState.None;
@@ -74,17 +74,17 @@ internal sealed partial class Gizmo
     }
 
     private GizmoRotationInteractionState ResolveRotationInteractionState(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         in RotationProjectionContext projection,
         Vector2 mousePos,
         float scale)
     {
-        var padding = new Vector2(projection.ScreenRadius + (30f * scale));
+        var padding = new Vector2(ResolveRotationInteractionRadius(projection, scale));
         var availability = new GizmoInteractionAvailability(
             IsMouseWithinRect(context.ScreenPos - padding, context.ScreenPos + padding),
-            IsObjectGizmoDragActive(context.PrimarySnapshot.Id, GizmoTransformMode.Rotation),
-            IsObjectGizmoSurfaceDragActive(context.PrimarySnapshot.Id),
-            IsObjectGizmoWheelOpen());
+            IsGizmoDragActive(context.PrimarySnapshot.Id, GizmoTransformMode.Rotation),
+            IsGizmoSurfaceDragActive(context.PrimarySnapshot.Id),
+            IsGizmoWheelOpen());
 
         var hoverState = RotationHoverState.None(float.MaxValue);
         if (availability.CanResolveHover)
@@ -152,9 +152,9 @@ internal sealed partial class Gizmo
     {
         hoverState = RotationHoverState.None(GizmoConstants.RotationHoverTolerance * scale);
 
-        for (var index = 0; index < 3; ++index)
+        for (var index = 0; index < GizmoAxisUtility.AxisCount; ++index)
         {
-            TryUpdateRotationAxisHoverState(projection, (GizmoAxis)(index + 1), mousePos, ref hoverState);
+            TryUpdateRotationAxisHoverState(projection, GizmoAxisUtility.FromIndex(index), mousePos, ref hoverState);
         }
 
         return hoverState.Axis != GizmoAxis.None && hoverState.Distance <= GizmoConstants.RotationHoverTolerance * scale;
@@ -176,7 +176,7 @@ internal sealed partial class Gizmo
     }
 
     private bool TryBuildGizmoAxisVisual(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         GizmoAxis axis,
         bool useWorldSpace,
         out GizmoAxisVisualState state)
@@ -184,8 +184,9 @@ internal sealed partial class Gizmo
         state = GizmoAxisVisualState.None;
 
         var targetLength = context.AxisWorldLength;
-        var minScreenLength = GizmoConstants.AxisMinScreenLength * ImGuiHelpers.GlobalScale;
-        var maxScreenLength = GizmoConstants.AxisMaxScreenLength * ImGuiHelpers.GlobalScale;
+        var scale = ImGuiHelpers.GlobalScale;
+        var maxScreenLength = GizmoConstants.AxisMaxScreenLength * scale;
+        var baseScreenLength = ResolveObjectAwareScreenSize(GizmoConstants.AxisBaseScreenLength, context.AxisWorldLength, scale);
         var worldDirection = ResolveAxisWorldDirection(axis, context.Rotation, useWorldSpace);
         if (!ObjectMathUtility.HasLength(worldDirection))
         {
@@ -220,11 +221,11 @@ internal sealed partial class Gizmo
         }
 
         var drawScreenDirection = fallbackScreenDirection;
-        var drawScreenLength = minScreenLength;
+        var drawScreenLength = baseScreenLength;
         if (projectedScreenDirection.HasValue)
         {
             drawScreenDirection = projectedScreenDirection.Value;
-            drawScreenLength = Math.Clamp(projectedScreenLength, minScreenLength, maxScreenLength);
+            drawScreenLength = Math.Clamp(projectedScreenLength, baseScreenLength, maxScreenLength);
 
             var alignmentBlend = 0f;
             if (context.CameraViewDirection.HasValue)
@@ -240,20 +241,21 @@ internal sealed partial class Gizmo
                 }
             }
 
-            var lengthBlend = projectedScreenLength < minScreenLength && ObjectMathUtility.HasLength(minScreenLength)
-                ? Math.Clamp(1f - (projectedScreenLength / minScreenLength), 0f, 1f)
+            var lengthBlend = projectedScreenLength < baseScreenLength && ObjectMathUtility.HasLength(baseScreenLength)
+                ? Math.Clamp(1f - (projectedScreenLength / baseScreenLength), 0f, 1f)
                 : 0f;
             var blend = MathF.Max(alignmentBlend, lengthBlend);
             if (blend > 0f)
             {
                 var blendedDirection = Vector2.Lerp(drawScreenDirection, fallbackScreenDirection, blend);
-                if (ObjectMathUtility.HasLength(blendedDirection))
+                if (ObjectMathUtility.TryNormalize(blendedDirection, out var normalizedDirection))
                 {
-                    drawScreenDirection = Vector2.Normalize(blendedDirection);
+                    drawScreenDirection = normalizedDirection;
                 }
             }
         }
 
+        var visualScale = ResolveCompensatedLinearVisualScale(projectedScreenLength, drawScreenLength, scale);
         var axisScreenEnd = context.ScreenPos + (drawScreenDirection * drawScreenLength);
         state = new GizmoAxisVisualState(
             axis,
@@ -262,9 +264,21 @@ internal sealed partial class Gizmo
             worldDirection,
             targetLength,
             drawScreenDirection,
-            drawScreenLength);
+            drawScreenLength,
+            visualScale);
         CacheAxisScreenDirection(axis, drawScreenDirection);
         return true;
+    }
+
+    private static float ResolveCompensatedLinearVisualScale(float projectedScreenLength, float drawScreenLength, float scale)
+    {
+        if (!ObjectMathUtility.HasLength(projectedScreenLength) || projectedScreenLength >= drawScreenLength)
+        {
+            return scale;
+        }
+
+        var ratio = drawScreenLength / MathF.Max(projectedScreenLength, 1f * scale);
+        return scale * Math.Clamp(ratio, 1f, GizmoConstants.AxisMaxCompensatedHandleScale);
     }
 
     private static bool TryGetLinearGizmoAxisHoverDistance(
@@ -276,8 +290,8 @@ internal sealed partial class Gizmo
     {
         distance = float.MaxValue;
         var interactionStart = GetLinearGizmoInteractionStart(state, scale);
-        var interactionEnd = GetLinearGizmoInteractionEnd(state, mode, scale);
-        var lineHitRadius = ResolveLinearGizmoAxisLineHitRadius(mode, scale);
+        var interactionEnd = GetLinearGizmoInteractionEnd(state, mode, state.VisualScale);
+        var lineHitRadius = ResolveLinearGizmoAxisLineHitRadius(mode, state.VisualScale);
 
         if (TryGetSegmentHitDistance(mousePos, interactionStart, interactionEnd, lineHitRadius, out var lineDistance))
         {
@@ -286,12 +300,12 @@ internal sealed partial class Gizmo
 
         if (mode == GizmoTransformMode.Scale)
         {
-            if (TryGetScaleHandleHitDistance(mousePos, state.ScreenEnd, scale, out var handleDistance))
+            if (TryGetScaleHandleHitDistance(mousePos, state.ScreenEnd, state.VisualScale, out var handleDistance))
             {
                 distance = MathF.Min(distance, handleDistance);
             }
         }
-        else if (TryGetTranslationArrowHitDistance(mousePos, state, scale, out var arrowDistance))
+        else if (TryGetTranslationArrowHitDistance(mousePos, state, state.VisualScale, out var arrowDistance))
         {
             distance = MathF.Min(distance, arrowDistance);
         }
@@ -353,7 +367,7 @@ internal sealed partial class Gizmo
         for (var index = 0; index <= GizmoConstants.RotationRingSegments; ++index)
         {
             var currentAngle = (index / (float)GizmoConstants.RotationRingSegments) * (MathF.PI * 2f);
-            if (!ObjectGizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, currentAngle, out var currentPos, out var isVisible))
+            if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, currentAngle, out var currentPos, out var isVisible))
             {
                 hasPrevious = false;
                 previousPos = null;
@@ -380,7 +394,7 @@ internal sealed partial class Gizmo
                             ? normalizedTangent
                             : Vector2.UnitX;
                         screenPoint = projectedPoint;
-                        angle = ObjectGizmoRotationMath.NormalizeAngle(previousAngle + ((currentAngle - previousAngle) * t));
+                        angle = GizmoRotationMath.NormalizeAngle(previousAngle + ((currentAngle - previousAngle) * t));
                     }
                 }
             }
@@ -394,7 +408,7 @@ internal sealed partial class Gizmo
     }
 
     private static Vector2 ResolveAxisFallbackScreenDirection(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         GizmoAxis axis,
         Vector2? projectedScreenDirection,
         Vector2? previousScreenDirection)
@@ -432,12 +446,12 @@ internal sealed partial class Gizmo
         {
             GizmoAxis.X => Vector2.UnitX,
             GizmoAxis.Y => -Vector2.UnitY,
-            GizmoAxis.Z => Vector2.Normalize(new Vector2(0.85f, -0.65f)),
+            GizmoAxis.Z => ResolveFallbackZScreenDirection(),
             _ => Vector2.Zero,
         };
     }
 
-    private static Vector2? TryProjectCameraPlaneScreenDirection(in ObjectGizmoContext context, Vector3? worldDirection)
+    private static Vector2? TryProjectCameraPlaneScreenDirection(in GizmoContext context, Vector3? worldDirection)
     {
         if (!worldDirection.HasValue || !ObjectMathUtility.HasLength(worldDirection.Value))
         {
@@ -473,15 +487,17 @@ internal sealed partial class Gizmo
 
         min = new Vector2(float.MaxValue, float.MaxValue);
         max = new Vector2(float.MinValue, float.MinValue);
+        var paddingScale = scale;
         for (var index = 0; index < axisCount; ++index)
         {
             var state = AxisVisualStates[index];
             min = Vector2.Min(min, Vector2.Min(state.ScreenStart, state.ScreenEnd));
             max = Vector2.Max(max, Vector2.Max(state.ScreenStart, state.ScreenEnd));
+            paddingScale = MathF.Max(paddingScale, state.VisualScale);
         }
 
-        min = Vector2.Min(min, screenPos) - new Vector2(35f * scale);
-        max = Vector2.Max(max, screenPos) + new Vector2(35f * scale);
+        min = Vector2.Min(min, screenPos) - new Vector2(35f * paddingScale);
+        max = Vector2.Max(max, screenPos) + new Vector2(35f * paddingScale);
     }
 
     private static Vector3 ResolveAxisWorldDirection(GizmoAxis axis, Quaternion rotation, bool useWorldSpace)
@@ -500,7 +516,7 @@ internal sealed partial class Gizmo
 
     private static Vector2 GetLinearGizmoInteractionStart(GizmoAxisVisualState state, float scale)
     {
-        if (!ObjectMathUtility.HasLength(state.ScreenDirection))
+        if (!ObjectMathUtility.TryNormalize(state.ScreenDirection, out var screenDirection))
         {
             return state.ScreenStart;
         }
@@ -510,12 +526,12 @@ internal sealed partial class Gizmo
             MathF.Max(0f, state.ScreenLength - 1f));
         return inset <= 0f
             ? state.ScreenStart
-            : state.ScreenStart + (Vector2.Normalize(state.ScreenDirection) * inset);
+            : state.ScreenStart + (screenDirection * inset);
     }
 
     private static Vector2 GetLinearGizmoInteractionEnd(GizmoAxisVisualState state, GizmoTransformMode mode, float scale)
     {
-        if (!ObjectMathUtility.HasLength(state.ScreenDirection))
+        if (!ObjectMathUtility.TryNormalize(state.ScreenDirection, out var screenDirection))
         {
             return state.ScreenEnd;
         }
@@ -529,7 +545,7 @@ internal sealed partial class Gizmo
         trimAmount = MathF.Min(trimAmount, MathF.Max(0f, state.ScreenLength - 1f));
         return trimAmount <= 0f
             ? state.ScreenEnd
-            : state.ScreenEnd - (Vector2.Normalize(state.ScreenDirection) * trimAmount);
+            : state.ScreenEnd - (screenDirection * trimAmount);
     }
 
     private static float ResolveLinearGizmoAxisLineHitRadius(GizmoTransformMode mode, float scale)
@@ -557,12 +573,11 @@ internal sealed partial class Gizmo
     private static bool TryGetTranslationArrowHitDistance(Vector2 point, in GizmoAxisVisualState state, float scale, out float distance)
     {
         distance = float.MaxValue;
-        if (!ObjectMathUtility.HasLength(state.ScreenDirection))
+        if (!ObjectMathUtility.TryNormalize(state.ScreenDirection, out var direction))
         {
             return false;
         }
 
-        var direction = Vector2.Normalize(state.ScreenDirection);
         var normal = new Vector2(-direction.Y, direction.X);
         var arrowLength = GizmoConstants.AxisArrowLength * scale;
         var arrowWidth = GizmoConstants.AxisArrowWidth * scale;
@@ -642,7 +657,7 @@ internal sealed partial class Gizmo
 
     private static Vector2 GetTrimmedGizmoEndpoint(GizmoAxisVisualState state, float scale)
     {
-        if (!ObjectMathUtility.HasLength(state.ScreenDirection))
+        if (!ObjectMathUtility.TryNormalize(state.ScreenDirection, out var screenDirection))
         {
             return state.ScreenEnd;
         }
@@ -650,6 +665,11 @@ internal sealed partial class Gizmo
         var trimAmount = MathF.Min(GizmoConstants.AxisArrowLength * scale, MathF.Max(0f, state.ScreenLength - 1f));
         return trimAmount <= 0f
             ? state.ScreenEnd
-            : state.ScreenEnd - (Vector2.Normalize(state.ScreenDirection) * trimAmount);
+            : state.ScreenEnd - (screenDirection * trimAmount);
     }
+
+    private static Vector2 ResolveFallbackZScreenDirection()
+        => ObjectMathUtility.TryNormalize(new Vector2(0.85f, -0.65f), out var direction)
+            ? direction
+            : Vector2.UnitX;
 }

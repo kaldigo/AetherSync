@@ -55,9 +55,6 @@ internal sealed class PairApplyPenumbraStage(
             return new PairApplyPenumbraStageResult(false, null);
         }
 
-        logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
-        await ipcManager.Penumbra.AssignTemporaryCollectionAsync(logger, penumbraCollection, objectIndex.Value).ConfigureAwait(false);
-
         runtime.SplitPapMappings(moddedPaths, out var withoutPap, out var papOnly);
         var appliedModdedPaths = withoutPap;
 
@@ -83,7 +80,19 @@ internal sealed class PairApplyPenumbraStage(
             }
         }
 
-        if (runtime.IsModStateAlreadyApplied(penumbraCollection, appliedModdedPaths))
+        var modStateAlreadyApplied = runtime.IsModStateAlreadyApplied(penumbraCollection, appliedModdedPaths);
+
+        token.ThrowIfCancellationRequested();
+        logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
+        await ipcManager.Penumbra.ApplyTemporaryFilesForObjectAsync(
+            logger,
+            applicationId,
+            penumbraCollection,
+            objectIndex.Value,
+            appliedModdedPaths,
+            !modStateAlreadyApplied).ConfigureAwait(false);
+
+        if (modStateAlreadyApplied)
         {
             logger.LogTrace(
                 "[{applicationId}] Skipping temp files rewrite for {handler}: mod state already applied",
@@ -91,12 +100,6 @@ internal sealed class PairApplyPenumbraStage(
                 logIdentifier);
             return new PairApplyPenumbraStageResult(true, objectIndex.Value);
         }
-
-        await ipcManager.Penumbra.SetTemporaryModsAsync(
-            logger,
-            applicationId,
-            penumbraCollection,
-            appliedModdedPaths).ConfigureAwait(false);
 
         runtime.StoreAppliedModState(penumbraCollection, appliedModdedPaths);
         token.ThrowIfCancellationRequested();

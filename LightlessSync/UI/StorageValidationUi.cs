@@ -135,9 +135,6 @@ public class StorageValidationUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        if (_uiShared.IsInGpose)
-            return;
-
         ImGuiHelpers.ScaledDummy(5);
 
         if (_validationTask == null || !_validationTask.IsCompleted)

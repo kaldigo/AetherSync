@@ -3,6 +3,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.CharaData;
+using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration.Models;
@@ -14,6 +15,7 @@ using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
 using System.Numerics;
 using Penumbra.Api.Enums;
+using LocalFileReplacementData = LightlessSync.PlayerData.Data.LocalFileReplacementData;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -24,6 +26,7 @@ public record SwitchToMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
+public record OpenDiagnosticSettingsMessage() : MessageBase;
 public record DalamudLoginMessage : MessageBase;
 public record DalamudLogoutMessage : MessageBase;
 public record ActorAddressTrackedMessage(
@@ -100,10 +103,20 @@ public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
 public record ClearCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
-public record PairOutboundLiveStateDeltaMessage(PairVisualDeltaDto VisualDelta, PairModDeltaDto ModDelta, long Generation) : SameThreadMessage;
-public record PairOutboundLiveStateReseedMessage(CharacterData CharacterData, IReadOnlyCollection<ObjectKind> ChangedObjectKinds, long Generation, PairOutboundRefreshOrigin Origin) : SameThreadMessage;
+public record PairOutboundLiveStateDeltaMessage(
+    PairVisualDeltaDto VisualDelta,
+    PairModDeltaDto ModDelta,
+    long Generation,
+    IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
+public record PairOutboundLiveStateReseedMessage(
+    CharacterData CharacterData,
+    IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
+    long Generation,
+    PairOutboundRefreshOrigin Origin,
+    IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
 public record PairOutboundRetryRequestedMessage(TimeSpan Delay) : MessageBase;
 public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason) : MessageBase;
+public record LocalModdedPathRefreshRequestedMessage : MessageBase;
 public record LocalCharacterDataSnapshotUpdatedMessage(
     IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
     bool VisualStateInvalidated,
@@ -149,6 +162,7 @@ public record GroupProfileOpenStandaloneMessage(GroupData Group) : MessageBase;
 public record OpenGroupProfileEditorMessage(GroupFullInfoDto Group) : MessageBase;
 public record CloseGroupProfilePreviewMessage(GroupFullInfoDto Group) : MessageBase;
 public record ActiveServerChangedMessage(string ServerUrl) : MessageBase;
+public record LightlessConfigurationSavedMessage : MessageBase;
 public record OpenSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData ProfileData, string HashedCid) : MessageBase;
@@ -202,5 +216,11 @@ public record MapChangedMessage(uint MapId) : MessageBase;
 public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
 public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;
 public record RequestApplyMoodlesMessage(nint target, string data) : MessageBase;
+public record OpenCommunityBoardMessage : MessageBase;
+public record OpenCreatePostingMessage : MessageBase;
+public record OpenEditPostingMessage(PostingDto Posting) : MessageBase;
+public record OpenPostingDetailMessage(PostingDto Posting) : MessageBase;
+public record ClosePostingDetailMessage(Guid PostingGuid) : MessageBase;
+public record CommunityBoardUpdatedMessage : MessageBase;
 #pragma warning restore S2094
 #pragma warning restore MA0048 // File name must match type name

@@ -10,7 +10,12 @@ internal static class ObjectShapeMath
     public static Matrix4x4 CreateRigidTransform(Vector3 position, Vector3 rotationDegrees)
     {
         var rotation = ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
-        var transform = Matrix4x4.CreateFromQuaternion(rotation);
+        return CreateRigidTransform(position, rotation);
+    }
+
+    public static Matrix4x4 CreateRigidTransform(Vector3 position, Quaternion rotation)
+    {
+        var transform = Matrix4x4.CreateFromQuaternion(ObjectTransformMath.NormalizeQuaternion(rotation));
         transform.Translation = position;
         return transform;
     }
@@ -82,12 +87,11 @@ internal static class ObjectShapeMath
 
     public static float ComputeOrientedBoundsSupportExtent(Quaternion rotation, Vector3 halfExtents, Vector3 normal)
     {
-        if (normal.LengthSquared() <= float.Epsilon)
+        if (!ObjectMathUtility.TryNormalize(normal, out var normalizedNormal))
         {
             return 0f;
         }
 
-        var normalizedNormal = Vector3.Normalize(normal);
         var axisX = Vector3.Transform(Vector3.UnitX, rotation);
         var axisY = Vector3.Transform(Vector3.UnitY, rotation);
         var axisZ = Vector3.Transform(Vector3.UnitZ, rotation);

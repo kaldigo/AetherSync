@@ -51,6 +51,11 @@ internal sealed class ObjectPlacementResolver : IObjectPlacementResolver
             }
 
             var player = _dalamudUtilService.GetPlayerCharacter();
+            if (player == null)
+            {
+                return (Success: false, Transform: new ObjectTransform());
+            }
+
             var forward = new Vector3(MathF.Sin(player.Rotation), 0f, MathF.Cos(player.Rotation));
             var placementPosition = player.Position + (forward * PlacementDistance);
             var placementRotation = new Vector3(0f, player.Rotation * (180f / MathF.PI), 0f);

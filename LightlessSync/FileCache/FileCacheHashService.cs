@@ -1,0 +1,87 @@
+using ASCF.Lz4;
+using LightlessSync.FileFormats.Ascf;
+using LightlessSync.FileFormats.Shared;
+using LightlessSync.Utils;
+
+namespace LightlessSync.FileCache;
+
+/// <summary> computes and validates hashes for cached file content </summary>
+public sealed class FileCacheHashService
+{
+    public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
+
+    /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>
+    public bool TryValidateWrappedLz4Bytes(string expectedHash, byte[] compressed, out string computedHash, out Exception? error)
+    {
+        computedHash = string.Empty;
+        error = null;
+
+        try
+        {
+            var algo = Crypto.DetectAlgo(expectedHash);
+            computedHash = ComputeWrappedLz4BufferHash(compressed, algo);
+            return string.Equals(computedHash, expectedHash, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            return false;
+        }
+    }
+
+    /// <summary> validate a wrapped lz4 upload file against the expected content hash </summary>
+    public async Task<HashValidationResult> TryValidateWrappedLz4FileAsync(string expectedHash, string compressedFilePath, CancellationToken token)
+    {
+        try
+        {
+            var algo = Crypto.DetectAlgo(expectedHash);
+            var computedHash = await ComputeWrappedLz4FileHashAsync(compressedFilePath, algo, token).ConfigureAwait(false);
+            return new HashValidationResult(
+                string.Equals(computedHash, expectedHash, StringComparison.OrdinalIgnoreCase),
+                computedHash,
+                null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new HashValidationResult(false, string.Empty, ex);
+        }
+    }
+
+    /// <summary> compute the raw content hash from a wrapped lz4 file </summary>
+    public static async Task<string> ComputeWrappedLz4FileHashAsync(string compressedFilePath, Crypto.HashAlgo algo, CancellationToken token)
+    {
+        var info = new FileInfo(compressedFilePath);
+        var header = await WrappedLz4FileFormat
+            .TryReadHeaderAsync(compressedFilePath, info.Length, ClientAscfOptions.Lz4.BufferSize, ClientAscfOptions.Lz4, token)
+            .ConfigureAwait(false)
+            ?? throw new InvalidDataException("Wrapped LZ4 header is invalid.");
+        var algorithm = ClientAscfOptions.GetRawHashAlgorithm(algo);
+        var result = await WrappedLz4FileFormat
+            .ComputeRawHashesAsync(
+                compressedFilePath,
+                header,
+                algorithm,
+                ClientAscfOptions.Lz4.BufferSize,
+                ClientAscfOptions.Lz4.CopyBufferSize,
+                token)
+            .ConfigureAwait(false);
+
+        return result.Hashes.RequireHash(algorithm);
+    }
+
+    /// <summary> compute the raw content hash from wrapped lz4 bytes </summary>
+    public static string ComputeWrappedLz4BufferHash(ReadOnlySpan<byte> compressed, Crypto.HashAlgo algo)
+    {
+        var algorithm = ClientAscfOptions.GetRawHashAlgorithm(algo);
+        var result = WrappedLz4FileFormat.ComputeRawHashes(compressed, algorithm, ClientAscfOptions.Lz4);
+        return result.Hashes.RequireHash(algorithm);
+    }
+
+    /// <summary> compute the hash for raw file content bytes </summary>
+    public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
+        => FileContentHash.ComputeBufferHash(data, algo);
+}

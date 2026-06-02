@@ -4,9 +4,9 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Headers;
 
 namespace LightlessSync.WebAPI.SignalR;
@@ -61,9 +61,10 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
                 if (!_serverManager.CurrentServer.UseOAuth2)
                 {
-                    tokenUri = LightlessAuth.AuthFullPath(new Uri(_serverManager.CurrentApiUrl
-                        .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-                        .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase)));
+                    if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+                        throw new InvalidOperationException("Current server URI is invalid");
+
+                    tokenUri = LightlessAuth.AuthFullPath(baseUri);
                     var secretKey = _serverManager.GetSecretKey(out _)!;
                     var auth = secretKey.GetHash256();
                     _logger.LogInformation("Sending SecretKey Request to server with auth {auth}", string.Join("", identifier.SecretKeyOrOAuth.Take(10)));
@@ -75,9 +76,10 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                 }
                 else
                 {
-                    tokenUri = LightlessAuth.AuthWithOauthFullPath(new Uri(_serverManager.CurrentApiUrl
-                        .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-                        .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase)));
+                    if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+                        throw new InvalidOperationException("Current server URI is invalid");
+
+                    tokenUri = LightlessAuth.AuthWithOauthFullPath(baseUri);
                     HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenUri.ToString());
                     request.Content = new FormUrlEncodedContent([
                         new KeyValuePair<string, string>("uid", identifier.UID),
@@ -92,9 +94,10 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             {
                 _logger.LogDebug("GetNewToken: Renewal");
 
-                tokenUri = LightlessAuth.RenewTokenFullPath(new Uri(_serverManager.CurrentApiUrl
-                    .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-                    .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase)));
+                if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+                    throw new InvalidOperationException("Current server URI is invalid");
+
+                tokenUri = LightlessAuth.RenewTokenFullPath(baseUri);
                 HttpRequestMessage request = new(HttpMethod.Get, tokenUri.ToString());
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _tokenCache[identifier]);
                 result = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
@@ -102,44 +105,57 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             response = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
             result.EnsureSuccessStatusCode();
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(response, out var jwtToken))
+            {
+                _tokenCache.TryRemove(identifier, out _);
+                throw new InvalidOperationException("Server returned an unreadable authentication token");
+            }
+
+            var expirationClaim = jwtToken.Claims.SingleOrDefault(c => string.Equals(c.Type, "expiration_date", StringComparison.Ordinal));
+            if (expirationClaim != null && long.TryParse(expirationClaim.Value, out var expirationTicks))
+            {
+                _logger.LogDebug("GetNewToken: Valid until {date}, ValidClaim until {date}", jwtToken.ValidTo,
+                    new DateTime(expirationTicks, DateTimeKind.Utc));
+            }
+            else
+            {
+                _logger.LogDebug("GetNewToken: Valid until {date}", jwtToken.ValidTo);
+            }
+
+            var dateTimeMinus10 = DateTime.UtcNow.Subtract(TimeSpan.FromMinutes(10));
+            var dateTimePlus10 = DateTime.UtcNow.Add(TimeSpan.FromMinutes(10));
+            var tokenTime = jwtToken.ValidTo.Subtract(TimeSpan.FromHours(6));
+            if (tokenTime <= dateTimeMinus10 || tokenTime >= dateTimePlus10)
+            {
+                _tokenCache.TryRemove(identifier, out _);
+                Mediator.Publish(new NotificationMessage("Invalid system clock", "The clock of your computer is invalid. " +
+                    "Lightless will not function properly if the time zone is not set correctly. " +
+                    "Please set your computer's time zone correctly and keep your clock synchronized.",
+                    NotificationType.Error));
+                throw new InvalidOperationException($"JwtToken is behind DateTime.UtcNow, DateTime.UtcNow is possibly wrong. DateTime.UtcNow is {DateTime.UtcNow}, JwtToken.ValidTo is {jwtToken.ValidTo}");
+            }
+
             _tokenCache[identifier] = response;
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
             _tokenCache.TryRemove(identifier, out _);
 
             _logger.LogError(ex, "GetNewToken: Failure to get token");
 
-            if (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
-            {
-                if (isRenewal)
-                    Mediator.Publish(new NotificationMessage("Error refreshing token", "Your authentication token could not be renewed. Try reconnecting to Lightless manually.",
-                    NotificationType.Error));
-                else
-                    Mediator.Publish(new NotificationMessage("Error generating token", "Your authentication token could not be generated. Check Lightless Main UI (/light in chat) to see the error message.",
-                    NotificationType.Error));
-                Mediator.Publish(new DisconnectedMessage());
-                throw new LightlessAuthFailureException(response);
-            }
-
-            throw;
+            if (isRenewal)
+                Mediator.Publish(new NotificationMessage("Session expired", "Your sign-in session expired. Open Lightless (/light) to sign in again.",
+                NotificationType.Error));
+            else
+                Mediator.Publish(new NotificationMessage("Sign-in failed", "Couldn't sign in to Lightless. Open Lightless (/light) to see the error.",
+                NotificationType.Error));
+            Mediator.Publish(new DisconnectedMessage());
+            throw new LightlessAuthFailureException(response);
         }
-
-        var handler = new JwtSecurityTokenHandler();
-        var jwtToken = handler.ReadJwtToken(response);
-        _logger.LogDebug("GetNewToken: Valid until {date}, ValidClaim until {date}", jwtToken.ValidTo,
-                new DateTime(long.Parse(jwtToken.Claims.Single(c => string.Equals(c.Type, "expiration_date", StringComparison.Ordinal)).Value), DateTimeKind.Utc));
-        var dateTimeMinus10 = DateTime.UtcNow.Subtract(TimeSpan.FromMinutes(10));
-        var dateTimePlus10 = DateTime.UtcNow.Add(TimeSpan.FromMinutes(10));
-        var tokenTime = jwtToken.ValidTo.Subtract(TimeSpan.FromHours(6));
-        if (tokenTime <= dateTimeMinus10 || tokenTime >= dateTimePlus10)
+        catch (HttpRequestException)
         {
             _tokenCache.TryRemove(identifier, out _);
-            Mediator.Publish(new NotificationMessage("Invalid system clock", "The clock of your computer is invalid. " +
-                "Lightless will not function properly if the time zone is not set correctly. " +
-                "Please set your computers time zone correctly and keep your clock synchronized with the internet.",
-                NotificationType.Error));
-            throw new InvalidOperationException($"JwtToken is behind DateTime.UtcNow, DateTime.UtcNow is possibly wrong. DateTime.UtcNow is {DateTime.UtcNow}, JwtToken.ValidTo is {jwtToken.ValidTo}");
+            throw;
         }
         return response;
     }
@@ -180,14 +196,9 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
         catch (Exception ex)
         {
-            if (_lastJwtIdentifier == null)
-            {
-                _logger.LogError("GetIdentifier: No last identifier found, aborting");
-                return null;
-            }
-
-            _logger.LogWarning(ex, "GetIdentifier: Could not get JwtIdentifier for some reason or another, reusing last identifier {identifier}", _lastJwtIdentifier);
-            jwtIdentifier = _lastJwtIdentifier;
+            _lastJwtIdentifier = null;
+            _logger.LogWarning(ex, "GetIdentifier: Could not get JwtIdentifier, aborting current token request");
+            return null;
         }
 
         _logger.LogDebug("GetIdentifier: Using identifier {identifier}", jwtIdentifier);
@@ -215,15 +226,20 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         bool renewal = false;
         if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
         {
-            var handler = new JwtSecurityTokenHandler();
-            var jwt = handler.ReadJwtToken(token);
-            if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromMinutes(5)) > DateTime.UtcNow)
+            if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
+            {
+                _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
+                _tokenCache.TryRemove(jwtIdentifier, out _);
+            }
+            else if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromMinutes(5)) > DateTime.UtcNow)
             {
                 return token;
             }
-
-            _logger.LogDebug("GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}", jwt.ValidTo, DateTime.UtcNow);
-            renewal = true;
+            else
+            {
+                _logger.LogDebug("GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}", jwt.ValidTo, DateTime.UtcNow);
+                renewal = true;
+            }
         }
         else
         {
@@ -239,20 +255,26 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         var oauth2 = _serverManager.GetOAuth2(out _);
         if (oauth2 == null) return false;
 
-        var handler = new JwtSecurityTokenHandler();
-        var jwt = handler.ReadJwtToken(oauth2.Value.OAuthToken);
+        if (!ServerConfigurationMaintenance.TryReadOAuthToken(oauth2.Value.OAuthToken, out var jwt))
+        {
+            currentServer.OAuthToken = null;
+            _serverManager.Save();
+            return false;
+        }
+
         if (!forced)
         {
-            if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromDays(7)) > DateTime.Now)
+            if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromDays(7)) > DateTime.UtcNow)
                 return true;
 
             if (jwt.ValidTo < DateTime.UtcNow)
                 return false;
         }
 
-        var tokenUri = LightlessAuth.RenewOAuthTokenFullPath(new Uri(currentServer.ServerUri
-            .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-            .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase)));
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(currentServer.ServerUri, out var baseUri))
+            return false;
+
+        var tokenUri = LightlessAuth.RenewOAuthTokenFullPath(baseUri);
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenUri.ToString());
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauth2.Value.OAuthToken);
         _logger.LogInformation("Sending Request to server with auth {auth}", string.Join("", oauth2.Value.OAuthToken.Take(10)));
@@ -261,12 +283,23 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         if (!result.IsSuccessStatusCode)
         {
             _logger.LogWarning("Could not renew OAuth2 Login token, error code {error}", result.StatusCode);
+            var failure = AuthFailureClassifier.FromResponse(result.StatusCode, body: null);
+            if (failure.ShouldInvalidateOAuthSession)
+            {
+                _serverManager.InvalidateOAuthSession(currentServer);
+            }
+            return false;
+        }
+
+        var newToken = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
+        if (!ServerConfigurationMaintenance.TryReadOAuthToken(newToken, out _))
+        {
+            _logger.LogWarning("Could not renew OAuth2 Login token, service returned an unreadable token");
             currentServer.OAuthToken = null;
             _serverManager.Save();
             return false;
         }
 
-        var newToken = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
         currentServer.OAuthToken = newToken;
         _serverManager.Save();
 

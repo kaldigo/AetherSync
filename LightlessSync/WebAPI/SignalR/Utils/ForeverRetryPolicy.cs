@@ -16,6 +16,27 @@ public class ForeverRetryPolicy : IRetryPolicy
 
     public TimeSpan? NextRetryDelay(RetryContext retryContext)
     {
+        // No point to retry these failures
+        var failure = AuthFailureClassifier.FromException(retryContext.RetryReason);
+        if (failure.IsTerminal)
+        {
+            _mediator.Publish(new NotificationMessage("Account not accepted",
+                "The server didn't accept this account. Open Lightless (/light) for details.",
+                NotificationType.Warning, TimeSpan.FromSeconds(10)));
+            _mediator.Publish(new DisconnectedMessage());
+            _sentDisconnected = true;
+            return null;
+        }
+        if (failure.ShouldInvalidateOAuthSession)
+        {
+            _mediator.Publish(new NotificationMessage("Sign-in expired",
+                "Your sign-in token is no longer valid. You'll need to sign in again.",
+                NotificationType.Warning, TimeSpan.FromSeconds(10)));
+            _mediator.Publish(new DisconnectedMessage());
+            _sentDisconnected = true;
+            return null;
+        }
+
         TimeSpan timeToWait = TimeSpan.FromSeconds(new Random().Next(10, 20));
         if (retryContext.PreviousRetryCount == 0)
         {

@@ -91,6 +91,7 @@ internal sealed partial class ObjectAssetIndex
     private sealed class CatalogAssetState
     {
         public string GameVersion { get; set; } = string.Empty;
+        public string SqpackIndexFingerprint { get; set; } = string.Empty;
         public PathKnowledgeBase KnowledgeBase { get; } = new();
         public HashSet<string> StaticCollisionPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, SharedGroupAssetInfo> SharedGroups { get; } = new(StringComparer.OrdinalIgnoreCase);

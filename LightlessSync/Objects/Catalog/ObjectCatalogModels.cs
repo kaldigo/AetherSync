@@ -1,5 +1,6 @@
 using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Utils;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
 
@@ -14,33 +15,272 @@ internal enum ObjectCatalogKind
 
 internal readonly record struct ObjectCatalogFilterCount(string Label, int Count);
 
-internal sealed record ObjectCatalogFurnitureInfo(
+internal readonly record struct ObjectCatalogFurnitureResult(
+    ObjectCatalogEntry Entry,
+    ObjectCatalogFurnitureVariant Variant);
+
+internal sealed record ObjectCatalogFurnitureVariant(
+    uint HousingRowId,
     uint ItemRowId,
+    string Name,
     uint IconId,
-    ushort ModelKey,
     byte DyeCount,
+    HousingFurnitureMetadata HousingMetadata,
     string Category,
     string Placement,
-    string Usage,
     bool DestroyOnRemoval)
 {
     private string? _searchText;
+    private string? _normalizedSearchText;
 
     public string SearchText
         => _searchText ??= BuildSearchText();
 
+    public bool MatchesToken(string normalizedToken)
+        => NormalizedSearchText.Contains(normalizedToken, StringComparison.Ordinal);
+
+    private string NormalizedSearchText
+        => _normalizedSearchText ??= ObjectSearchTermUtility.NormalizeSearchText(SearchText);
+
     private string BuildSearchText()
         => ObjectSearchTermUtility.BuildSearchText(
         [
-            ItemRowId.ToString(),
-            IconId.ToString(),
-            ModelKey.ToString(),
-            DyeCount.ToString(),
+            HousingRowId.ToString(CultureInfo.InvariantCulture),
+            ItemRowId.ToString(CultureInfo.InvariantCulture),
+            Name,
+            IconId.ToString(CultureInfo.InvariantCulture),
+            DyeCount.ToString(CultureInfo.InvariantCulture),
+            HousingMetadata.SearchText,
             Category,
             Placement,
-            Usage,
             DestroyOnRemoval ? "destroy on removal" : "persistent",
         ]);
+}
+
+internal sealed class ObjectCatalogFurnitureInfo
+{
+    private readonly ObjectCatalogFurnitureVariant[] _variants;
+    private string? _searchText;
+
+    public ObjectCatalogFurnitureInfo(ushort modelKey, ObjectCatalogFurnitureVariant primaryVariant)
+    {
+        ModelKey       = modelKey;
+        PrimaryVariant = primaryVariant;
+        _variants      = [primaryVariant];
+    }
+
+    private ObjectCatalogFurnitureInfo(
+        ushort modelKey,
+        ObjectCatalogFurnitureVariant primaryVariant,
+        ObjectCatalogFurnitureVariant[] variants)
+    {
+        ModelKey       = modelKey;
+        PrimaryVariant = primaryVariant;
+        _variants      = variants;
+    }
+
+    public ushort ModelKey { get; }
+
+    public ObjectCatalogFurnitureVariant PrimaryVariant { get; }
+
+    public IReadOnlyList<ObjectCatalogFurnitureVariant> Variants
+        => _variants;
+
+    public HousingFurnitureMetadata HousingMetadata
+        => PrimaryVariant.HousingMetadata;
+
+    public string SearchText
+        => _searchText ??= BuildSearchText();
+
+    public ObjectCatalogFurnitureInfo AddVariant(ObjectCatalogFurnitureVariant variant)
+    {
+        if (HasHousingRowId(variant.HousingRowId))
+        {
+            return this;
+        }
+
+        ObjectCatalogFurnitureVariant[] variants = new ObjectCatalogFurnitureVariant[_variants.Length + 1];
+        Array.Copy(_variants, variants, _variants.Length);
+        variants[^1] = variant;
+        return new ObjectCatalogFurnitureInfo(ModelKey, PrimaryVariant, variants);
+    }
+
+    public ObjectCatalogFurnitureInfo AddVariants(IEnumerable<ObjectCatalogFurnitureVariant> variants)
+    {
+        ObjectCatalogFurnitureInfo info = this;
+        foreach (ObjectCatalogFurnitureVariant variant in variants)
+        {
+            info = info.AddVariant(variant);
+        }
+
+        return info;
+    }
+
+    public IEnumerable<string> EnumerateCategories()
+    {
+        foreach (ObjectCatalogFurnitureVariant variant in _variants)
+        {
+            if (!string.IsNullOrWhiteSpace(variant.Category))
+            {
+                yield return variant.Category;
+            }
+        }
+    }
+
+    public bool TryResolveVariantByItemRowId(
+        uint itemRowId,
+        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant)
+    {
+        if (itemRowId == 0)
+        {
+            variant = null;
+            return false;
+        }
+
+        foreach (ObjectCatalogFurnitureVariant candidate in _variants)
+        {
+            if (candidate.ItemRowId == itemRowId)
+            {
+                variant = candidate;
+                return true;
+            }
+        }
+
+        variant = null;
+        return false;
+    }
+
+    public bool TryResolveVariantByHousingRowId(
+        uint housingRowId,
+        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant)
+    {
+        if (housingRowId == 0)
+        {
+            variant = null;
+            return false;
+        }
+
+        foreach (ObjectCatalogFurnitureVariant candidate in _variants)
+        {
+            if (candidate.HousingRowId == housingRowId)
+            {
+                variant = candidate;
+                return true;
+            }
+        }
+
+        variant = null;
+        return false;
+    }
+
+    public bool TryResolveVariant(
+        uint housingRowId,
+        uint itemRowId,
+        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant)
+        => TryResolveVariantByHousingRowId(housingRowId, out variant)
+        || TryResolveVariantByItemRowId(itemRowId, out variant);
+
+    private string BuildSearchText()
+        => ObjectSearchTermUtility.BuildSearchText(BuildSearchTerms());
+
+    private bool HasHousingRowId(uint housingRowId)
+    {
+        foreach (ObjectCatalogFurnitureVariant variant in _variants)
+        {
+            if (variant.HousingRowId == housingRowId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private IEnumerable<string> BuildSearchTerms()
+    {
+        yield return ModelKey.ToString(CultureInfo.InvariantCulture);
+        foreach (ObjectCatalogFurnitureVariant variant in _variants)
+        {
+            yield return variant.SearchText;
+        }
+    }
+}
+
+internal enum HousingFurnitureArea
+{
+    Indoor,
+    Outdoor,
+}
+
+internal enum HousingPlacementSurface
+{
+    Floor,
+    Tabletop,
+    Wall,
+}
+
+internal readonly record struct HousingPileFootprint(ushort Width, ushort Depth, ushort Height)
+{
+    public bool HasArea
+        => Width != 0 && Depth != 0;
+}
+
+internal sealed record HousingFurnitureMetadata(
+    HousingFurnitureArea Area,
+    byte HousingItemCategory,
+    byte UsageType,
+    byte PlaceLimitType,
+    byte AquariumTier,
+    uint PlacementRowId,
+    HousingPileFootprint? PileFootprint)
+{
+    private const byte TabletopCategory = 0x0e;
+    private const byte WallMountedCategory = 0x0f;
+
+    private string? _searchText;
+
+    public bool IsIndoor
+        => Area == HousingFurnitureArea.Indoor;
+
+    public bool IsOutdoor
+        => Area == HousingFurnitureArea.Outdoor;
+
+    public bool IsTabletop
+        => HousingItemCategory == TabletopCategory;
+
+    public bool IsWallMounted
+        => HousingItemCategory == WallMountedCategory;
+
+    public bool RequiresAquariumFootprintValidation
+        => AquariumTier != 0;
+
+    public bool HasAquariumFootprint
+        => PileFootprint is { HasArea: true };
+
+    public HousingPlacementSurface Surface
+        => IsWallMounted
+            ? HousingPlacementSurface.Wall
+            : IsTabletop
+                ? HousingPlacementSurface.Tabletop
+                : HousingPlacementSurface.Floor;
+
+    public string SearchText
+        => _searchText ??= ObjectSearchTermUtility.BuildSearchText(BuildSearchTerms());
+
+    private IEnumerable<string> BuildSearchTerms()
+    {
+        yield return Area.ToString();
+        yield return Surface.ToString();
+
+        if (RequiresAquariumFootprintValidation)
+        {
+            yield return "aquarium";
+            yield return "aquarium tier " + AquariumTier.ToString(CultureInfo.InvariantCulture);
+            yield return HasAquariumFootprint
+                ? "aquarium showcase footprint"
+                : "aquarium footprint";
+        }
+    }
 }
 
 internal sealed record ObjectCatalogBgObjectInfo(
@@ -84,7 +324,8 @@ internal enum ObjectCatalogSearchProfile
 
 internal sealed record ObjectCatalogEntry
 {
-    private readonly string _searchText;
+    private readonly string _normalizedSearchText;
+    private readonly string _normalizedFurnitureSharedSearchText;
 
     public ObjectCatalogEntry(
         ObjectCatalogKind kind,
@@ -110,7 +351,29 @@ internal sealed record ObjectCatalogEntry
         BgObjectInfo      = bgObjectInfo;
         PreviewModels     = ResolvePreviewModels(kind, placementPath, previewModels, previewModelPaths);
         PreviewModelPaths = ResolvePreviewModelPaths(PreviewModels, previewModelPaths);
-        _searchText       = BuildSearchText(source, rowId, name, placementPath, assetPath, furnitureInfo, bgObjectInfo, PreviewModelPaths, additionalSearchTerms, searchProfile);
+        string baseSearchText = BuildSearchText(
+            source,
+            rowId,
+            name,
+            placementPath,
+            assetPath,
+            bgObjectInfo,
+            PreviewModelPaths,
+            additionalSearchTerms,
+            searchProfile);
+        string furnitureSharedSearchText = furnitureInfo is not null
+            ? BuildFurnitureSharedSearchText(
+                source,
+                placementPath,
+                assetPath,
+                PreviewModelPaths,
+                additionalSearchTerms)
+            : baseSearchText;
+        string searchText = furnitureInfo is not null
+            ? ObjectSearchTermUtility.BuildSearchText([baseSearchText, furnitureInfo.SearchText])
+            : baseSearchText;
+        _normalizedSearchText = ObjectSearchTermUtility.NormalizeSearchText(searchText);
+        _normalizedFurnitureSharedSearchText = ObjectSearchTermUtility.NormalizeSearchText(furnitureSharedSearchText);
     }
 
     public ObjectCatalogKind Kind { get; }
@@ -129,9 +392,63 @@ internal sealed record ObjectCatalogEntry
             ? PlacementPath
             : AssetPath;
 
-    public bool Matches(string filter)
-        => string.IsNullOrWhiteSpace(filter)
-            || _searchText.Contains(filter, StringComparison.OrdinalIgnoreCase);
+    public bool Matches(IReadOnlyList<string> searchTokens)
+        => ObjectSearchTermUtility.MatchesNormalizedSearchText(_normalizedSearchText, searchTokens);
+
+    public bool TryResolveFurnitureFilterVariant(
+        IReadOnlyList<string> searchTokens,
+        string category,
+        [NotNullWhen(true)] out ObjectCatalogFurnitureVariant? variant)
+    {
+        if (FurnitureInfo is not { } furnitureInfo)
+        {
+            variant = null;
+            return false;
+        }
+
+        if (MatchesFurnitureVariant(furnitureInfo.PrimaryVariant, searchTokens, category))
+        {
+            variant = furnitureInfo.PrimaryVariant;
+            return true;
+        }
+
+        foreach (ObjectCatalogFurnitureVariant candidate in furnitureInfo.Variants)
+        {
+            if (ReferenceEquals(candidate, furnitureInfo.PrimaryVariant)
+             || !MatchesFurnitureVariant(candidate, searchTokens, category))
+            {
+                continue;
+            }
+
+            variant = candidate;
+            return true;
+        }
+
+        variant = null;
+        return false;
+    }
+
+    private bool MatchesFurnitureVariant(
+        ObjectCatalogFurnitureVariant variant,
+        IReadOnlyList<string> searchTokens,
+        string category)
+    {
+        if (category.Length > 0 && !string.Equals(variant.Category, category, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (string token in searchTokens)
+        {
+            if (!_normalizedFurnitureSharedSearchText.Contains(token, StringComparison.Ordinal)
+             && !variant.MatchesToken(token))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static string BuildSearchText(
         string source,
@@ -139,7 +456,6 @@ internal sealed record ObjectCatalogEntry
         string name,
         string placementPath,
         string assetPath,
-        ObjectCatalogFurnitureInfo? furnitureInfo,
         ObjectCatalogBgObjectInfo? bgObjectInfo,
         IReadOnlyList<string> previewModelPaths,
         IReadOnlyList<string>? additionalSearchTerms,
@@ -154,7 +470,7 @@ internal sealed record ObjectCatalogEntry
             if (searchProfile != ObjectCatalogSearchProfile.Vfx)
             {
                 yield return source;
-                yield return rowId.ToString();
+                yield return rowId.ToString(CultureInfo.InvariantCulture);
             }
 
             yield return placementPath;
@@ -173,14 +489,39 @@ internal sealed record ObjectCatalogEntry
                 }
             }
 
-            if (furnitureInfo is not null)
-            {
-                yield return furnitureInfo.SearchText;
-            }
-
             if (bgObjectInfo is not null)
             {
                 yield return bgObjectInfo.SearchText;
+            }
+        }
+    }
+
+    private static string BuildFurnitureSharedSearchText(
+        string source,
+        string placementPath,
+        string assetPath,
+        IReadOnlyList<string> previewModelPaths,
+        IReadOnlyList<string>? additionalSearchTerms)
+    {
+        return ObjectSearchTermUtility.BuildSearchText(EnumerateSearchTerms());
+
+        IEnumerable<string?> EnumerateSearchTerms()
+        {
+            yield return source;
+            yield return placementPath;
+            yield return assetPath;
+
+            foreach (string previewModelPath in previewModelPaths)
+            {
+                yield return previewModelPath;
+            }
+
+            if (additionalSearchTerms is not null)
+            {
+                foreach (string additionalTerm in additionalSearchTerms)
+                {
+                    yield return additionalTerm;
+                }
             }
         }
     }
@@ -228,22 +569,24 @@ internal sealed class ObjectCatalogSection
 {
     private readonly Lock _cacheLock = new();
     private readonly ObjectCatalogEntry[] _entries;
+    private readonly ObjectCatalogFurnitureResult[] _defaultFurnitureResults;
     private readonly ObjectCatalogFilterCount[] _sourceFilters;
     private readonly ObjectCatalogFilterCount[] _categoryFilters;
     private string _cachedSourceFilterText = string.Empty;
     private string _cachedSourceGroup = string.Empty;
     private ObjectCatalogEntry[]? _cachedSourceEntries;
-    private string _cachedCategoryFilterText = string.Empty;
-    private string _cachedCategoryGroup = string.Empty;
-    private ObjectCatalogEntry[]? _cachedCategoryEntries;
+    private string _cachedFurnitureFilterText = string.Empty;
+    private string _cachedFurnitureCategory = string.Empty;
+    private ObjectCatalogFurnitureResult[]? _cachedFurnitureResults;
 
     public ObjectCatalogSection(ObjectCatalogKind kind, string displayName, IReadOnlyList<ObjectCatalogEntry> entries)
     {
         Kind = kind;
         DisplayName = displayName;
         _entries = entries as ObjectCatalogEntry[] ?? entries.ToArray();
+        _defaultFurnitureResults = BuildDefaultFurnitureResults(_entries);
         _sourceFilters = BuildFilterCounts(_entries, static entry => entry.Source);
-        _categoryFilters = BuildFilterCounts(_entries, static entry => entry.FurnitureInfo?.Category);
+        _categoryFilters = BuildCategoryFilterCounts(_entries);
     }
 
     public ObjectCatalogKind Kind { get; }
@@ -272,7 +615,7 @@ internal sealed class ObjectCatalogSection
             }
         }
 
-        ObjectCatalogEntry[] filteredEntries = FilterEntries(_entries, normalizedFilter, normalizedSource, null);
+        ObjectCatalogEntry[] filteredEntries = FilterEntries(_entries, normalizedFilter, normalizedSource);
         lock (_cacheLock)
         {
             _cachedSourceFilterText = normalizedFilter;
@@ -282,41 +625,42 @@ internal sealed class ObjectCatalogSection
         }
     }
 
-    public IReadOnlyList<ObjectCatalogEntry> FilterByCategory(string filter, string category)
+    public IReadOnlyList<ObjectCatalogFurnitureResult> FilterFurniture(string filter, string category)
     {
         string normalizedFilter = ObjectStringUtility.TrimOrEmpty(filter);
         string normalizedCategory = ObjectStringUtility.TrimOrEmpty(category);
-        if (normalizedFilter.Length == 0 && normalizedCategory.Length == 0)
+        string[] searchTokens = ObjectSearchTermUtility.BuildSearchTokens(normalizedFilter);
+        if (searchTokens.Length == 0 && normalizedCategory.Length == 0)
         {
-            return _entries;
+            return _defaultFurnitureResults;
         }
 
         lock (_cacheLock)
         {
-            if (string.Equals(_cachedCategoryFilterText, normalizedFilter, StringComparison.Ordinal)
-             && string.Equals(_cachedCategoryGroup, normalizedCategory, StringComparison.Ordinal)
-             && _cachedCategoryEntries is not null)
+            if (string.Equals(_cachedFurnitureFilterText, normalizedFilter, StringComparison.Ordinal)
+             && string.Equals(_cachedFurnitureCategory, normalizedCategory, StringComparison.Ordinal)
+             && _cachedFurnitureResults is not null)
             {
-                return _cachedCategoryEntries;
+                return _cachedFurnitureResults;
             }
         }
 
-        ObjectCatalogEntry[] filteredEntries = FilterEntries(_entries, normalizedFilter, null, normalizedCategory);
+        ObjectCatalogFurnitureResult[] filteredEntries = FilterFurnitureResults(_entries, searchTokens, normalizedCategory);
         lock (_cacheLock)
         {
-            _cachedCategoryFilterText = normalizedFilter;
-            _cachedCategoryGroup = normalizedCategory;
-            _cachedCategoryEntries = filteredEntries;
-            return _cachedCategoryEntries;
+            _cachedFurnitureFilterText = normalizedFilter;
+            _cachedFurnitureCategory = normalizedCategory;
+            _cachedFurnitureResults = filteredEntries;
+            return _cachedFurnitureResults;
         }
     }
 
     private static ObjectCatalogEntry[] FilterEntries(
         ObjectCatalogEntry[] entries,
         string filter,
-        string? source,
-        string? category)
+        string? source)
     {
+        string[] searchTokens = ObjectSearchTermUtility.BuildSearchTokens(filter);
         List<ObjectCatalogEntry> filteredEntries = [];
         foreach (ObjectCatalogEntry entry in entries)
         {
@@ -327,14 +671,7 @@ internal sealed class ObjectCatalogSection
                 continue;
             }
 
-            if (category is not null
-             && category.Length > 0
-             && !string.Equals(entry.FurnitureInfo?.Category, category, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (filter.Length > 0 && !entry.Matches(filter))
+            if (searchTokens.Length > 0 && !entry.Matches(searchTokens))
             {
                 continue;
             }
@@ -343,6 +680,39 @@ internal sealed class ObjectCatalogSection
         }
 
         return filteredEntries.ToArray();
+    }
+
+    private static ObjectCatalogFurnitureResult[] BuildDefaultFurnitureResults(ObjectCatalogEntry[] entries)
+    {
+        List<ObjectCatalogFurnitureResult> results = [];
+        foreach (ObjectCatalogEntry entry in entries)
+        {
+            if (entry.FurnitureInfo is not { } furnitureInfo)
+            {
+                continue;
+            }
+
+            results.Add(new ObjectCatalogFurnitureResult(entry, furnitureInfo.PrimaryVariant));
+        }
+
+        return results.ToArray();
+    }
+
+    private static ObjectCatalogFurnitureResult[] FilterFurnitureResults(
+        ObjectCatalogEntry[] entries,
+        IReadOnlyList<string> searchTokens,
+        string category)
+    {
+        List<ObjectCatalogFurnitureResult> results = [];
+        foreach (ObjectCatalogEntry entry in entries)
+        {
+            if (entry.TryResolveFurnitureFilterVariant(searchTokens, category, out ObjectCatalogFurnitureVariant? variant))
+            {
+                results.Add(new ObjectCatalogFurnitureResult(entry, variant));
+            }
+        }
+
+        return results.ToArray();
     }
 
     private static ObjectCatalogFilterCount[] BuildFilterCounts(
@@ -358,11 +728,45 @@ internal sealed class ObjectCatalogSection
                 continue;
             }
 
-            counts[label] = counts.TryGetValue(label, out int count)
-                ? count + 1
-                : 1;
+            IncrementFilterCount(counts, label);
         }
 
+        return MaterializeFilterCounts(counts);
+    }
+
+    private static ObjectCatalogFilterCount[] BuildCategoryFilterCounts(ObjectCatalogEntry[] entries)
+    {
+        Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> entryCategories = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObjectCatalogEntry entry in entries)
+        {
+            entryCategories.Clear();
+            if (entry.FurnitureInfo is null)
+            {
+                continue;
+            }
+
+            foreach (string category in entry.FurnitureInfo.EnumerateCategories())
+            {
+                if (!entryCategories.Add(category))
+                {
+                    continue;
+                }
+
+                IncrementFilterCount(counts, category);
+            }
+        }
+
+        return MaterializeFilterCounts(counts);
+    }
+
+    private static void IncrementFilterCount(Dictionary<string, int> counts, string label)
+        => counts[label] = counts.TryGetValue(label, out int count)
+            ? count + 1
+            : 1;
+
+    private static ObjectCatalogFilterCount[] MaterializeFilterCounts(Dictionary<string, int> counts)
+    {
         if (counts.Count == 0)
         {
             return [];
@@ -449,19 +853,45 @@ internal sealed class ObjectCatalogData
     }
 
     public IReadOnlyList<string> ResolvePreviewModelPaths(ObjectCatalogKind kind, string placementPath)
-    {
-        CatalogState state = Volatile.Read(ref _state);
-        return state.EntriesByPlacementPath.TryGetValue(new ObjectCatalogEntryKey(kind, placementPath), out ObjectCatalogEntry? entry)
+        => TryResolveEntry(kind, placementPath, out ObjectCatalogEntry? entry)
             ? entry.PreviewModelPaths
             : [];
-    }
 
     public IReadOnlyList<PreviewModelInfo> ResolvePreviewModels(ObjectCatalogKind kind, string placementPath)
-    {
-        CatalogState state = Volatile.Read(ref _state);
-        return state.EntriesByPlacementPath.TryGetValue(new ObjectCatalogEntryKey(kind, placementPath), out ObjectCatalogEntry? entry)
+        => TryResolveEntry(kind, placementPath, out ObjectCatalogEntry? entry)
             ? entry.PreviewModels
             : [];
+
+    public bool TryResolveEntry(
+        ObjectCatalogKind kind,
+        string placementPath,
+        [NotNullWhen(true)] out ObjectCatalogEntry? entry)
+    {
+        CatalogState state = Volatile.Read(ref _state);
+        return state.EntriesByPlacementPath.TryGetValue(new ObjectCatalogEntryKey(kind, placementPath), out entry);
+    }
+
+    public bool TryResolveFurnitureMetadata(
+        string sharedGroupPath,
+        uint housingRowId,
+        uint itemRowId,
+        [NotNullWhen(true)] out HousingFurnitureMetadata? metadata)
+    {
+        if (!TryResolveEntry(ObjectCatalogKind.Furniture, sharedGroupPath, out ObjectCatalogEntry? entry)
+            || entry.FurnitureInfo is not { } furnitureInfo)
+        {
+            metadata = null;
+            return false;
+        }
+
+        if (furnitureInfo.TryResolveVariant(housingRowId, itemRowId, out ObjectCatalogFurnitureVariant? housingVariant))
+        {
+            metadata = housingVariant.HousingMetadata;
+            return true;
+        }
+
+        metadata = furnitureInfo.HousingMetadata;
+        return true;
     }
 
     private static CatalogState BuildState(

@@ -41,6 +41,12 @@ internal static class ObjectPathRules
     public static string NormalizeGamePath(string path)
         => ObjectStringUtility.TrimOrEmpty(path).Replace('\\', '/').TrimStart('/');
 
+    public static bool TryNormalizeGamePath(string path, out string normalizedPath)
+    {
+        normalizedPath = NormalizeGamePath(path);
+        return normalizedPath.Length > 0;
+    }
+
     public static bool IsCatalogModelPath(string modelPath)
         => !string.IsNullOrWhiteSpace(modelPath)
             && (modelPath.StartsWith("bg/", StringComparison.OrdinalIgnoreCase)
@@ -164,6 +170,18 @@ internal static class ObjectPathRules
 
     public static bool IsSupportedObjectResourcePath(string path)
         => ClassifyObjectResourcePath(path) != ObjectResourcePathKind.Unknown;
+
+    public static bool TryNormalizeSupportedObjectResourcePath(string path, out string normalizedPath)
+    {
+        if (TryNormalizeGamePath(path, out normalizedPath)
+         && IsSupportedObjectResourcePath(normalizedPath))
+        {
+            return true;
+        }
+
+        normalizedPath = string.Empty;
+        return false;
+    }
 
     public static IEnumerable<string> CollectBgModelAnimationResourcePaths(string modelPath)
     {

@@ -1,9 +1,11 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
+using LightlessSync.PlayerData.Data;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -18,7 +20,7 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
         Mediator.Subscribe<PairOutboundLiveStateDeltaMessage>(this, HandleDelta);
     }
 
-    public CharacterData? CurrentSnapshot
+    public ApiCharacterData? CurrentSnapshot
     {
         get
         {
@@ -27,20 +29,30 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
                 return CurrentSnapshotUnsafe?.DeepClone();
             }
         }
-        private set
+    }
+
+    public IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> CurrentLocalFileReplacements
+    {
+        get
         {
             lock (_snapshotLock)
             {
-                CurrentSnapshotUnsafe = value;
+                return CloneLocalFileReplacements(CurrentLocalFileReplacementsUnsafe);
             }
         }
     }
 
-    private CharacterData? CurrentSnapshotUnsafe { get; set; }
+    private ApiCharacterData? CurrentSnapshotUnsafe { get; set; }
+    private Dictionary<ObjectKind, List<LocalFileReplacementData>> CurrentLocalFileReplacementsUnsafe { get; } = [];
 
     private void HandleReseed(PairOutboundLiveStateReseedMessage message)
     {
-        CurrentSnapshot = message.CharacterData.DeepClone();
+        lock (_snapshotLock)
+        {
+            CurrentSnapshotUnsafe = message.CharacterData.DeepClone();
+            ReplaceLocalFileReplacements(CurrentLocalFileReplacementsUnsafe, message.LocalFileReplacements);
+        }
+
         Mediator.Publish(new LocalCharacterDataSnapshotUpdatedMessage(
             message.ChangedObjectKinds,
             VisualStateInvalidated: true,
@@ -52,8 +64,9 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
     {
         lock (_snapshotLock)
         {
-            var snapshot = CurrentSnapshotUnsafe ??= new CharacterData();
+            var snapshot = CurrentSnapshotUnsafe ??= new ApiCharacterData();
             ApplyDelta(snapshot, message.VisualDelta, message.ModDelta);
+            ApplyLocalFileReplacementDelta(CurrentLocalFileReplacementsUnsafe, message.LocalFileReplacements);
         }
 
         var visualStateInvalidated = message.VisualDelta.Types != PairChangeType.None;
@@ -65,7 +78,7 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
             IsReseed: false));
     }
 
-    private static void ApplyDelta(CharacterData snapshot, PairVisualDeltaDto visualDelta, PairModDeltaDto modDelta)
+    private static void ApplyDelta(ApiCharacterData snapshot, PairVisualDeltaDto visualDelta, PairModDeltaDto modDelta)
     {
         foreach (var entry in visualDelta.Entries)
         {
@@ -144,4 +157,48 @@ public sealed class LocalCharacterDataSnapshotTracker : DisposableMediatorSubscr
 
         return changedObjectKinds;
     }
+
+    private static void ReplaceLocalFileReplacements(
+        Dictionary<ObjectKind, List<LocalFileReplacementData>> target,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> source)
+    {
+        target.Clear();
+        foreach (var (objectKind, replacements) in source)
+        {
+            target[objectKind] = CloneLocalFileReplacementList(replacements);
+        }
+    }
+
+    private static void ApplyLocalFileReplacementDelta(
+        Dictionary<ObjectKind, List<LocalFileReplacementData>> target,
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> delta)
+    {
+        foreach (var (objectKind, replacements) in delta)
+        {
+            if (replacements.Count == 0)
+            {
+                target.Remove(objectKind);
+                continue;
+            }
+
+            target[objectKind] = CloneLocalFileReplacementList(replacements);
+        }
+    }
+
+    private static Dictionary<ObjectKind, List<LocalFileReplacementData>> CloneLocalFileReplacements(
+        IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> source)
+    {
+        Dictionary<ObjectKind, List<LocalFileReplacementData>> clone = new(source.Count);
+        foreach (var (objectKind, replacements) in source)
+        {
+            clone[objectKind] = CloneLocalFileReplacementList(replacements);
+        }
+
+        return clone;
+    }
+
+    private static List<LocalFileReplacementData> CloneLocalFileReplacementList(IEnumerable<LocalFileReplacementData> replacements)
+        => replacements
+            .Select(static replacement => replacement with { GamePaths = [.. replacement.GamePaths] })
+            .ToList();
 }

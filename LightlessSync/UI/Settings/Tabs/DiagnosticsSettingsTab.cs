@@ -60,7 +60,7 @@ public sealed class DiagnosticsSettingsTab
     internal static string GetSearchSectionKeywords(string sectionKey)
         => sectionKey switch
         {
-            "Basic Information" => "diagnostics basic information version uid service environment",
+            "Basic Information" => "diagnostics basic information version uid service environment connection state oauth auth failure",
             "Diagnostics Tools" => "diagnostics tools report copy export logs troubleshoot",
             "Storage Operations" => "diagnostics storage operations cache validation rebuild",
             "Network Operations" => "diagnostics network operations service connection",
@@ -74,6 +74,8 @@ public sealed class DiagnosticsSettingsTab
             [
                 SettingsSearchTarget.ForSection("Basic Information", "Plugin Version", "version stable testing diagnostics"),
                 SettingsSearchTarget.ForSection("Basic Information", "Server Connection", "connected disconnected server diagnostics"),
+                SettingsSearchTarget.ForSection("Basic Information", "Connection State", "connection state auth oauth diagnostics stuck"),
+                SettingsSearchTarget.ForSection("Basic Information", "Last Server Reply", "last server reply auth failure 401 unauthorized diagnostics"),
                 SettingsSearchTarget.ForSection("Basic Information", "UID", "uid user id diagnostics"),
                 SettingsSearchTarget.ForSection("Basic Information", "Penumbra Mod Directory", "penumbra mod directory path diagnostics"),
                 SettingsSearchTarget.ForSection("Basic Information", "Lightless Storage", "cache folder storage path diagnostics"),
@@ -182,7 +184,7 @@ public sealed class DiagnosticsSettingsTab
         SetCardContentStart(layout.ContentStartX);
         DrawDiagnosticsBasicInfo();
 
-        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, 
+        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
             "General technical information about your plugin installation, connection, and data state.");
 
         EndSettingsCard(title, accent, layout);
@@ -190,7 +192,6 @@ public sealed class DiagnosticsSettingsTab
 
     private void DrawDiagnosticsToolsSection()
     {
-        const string title = "Diagnostics Tools";
         var accent = UIColors.Get("LightlessPurple");
 
         var reportLayout = BeginSettingsCard("Diagnostics Report");
@@ -280,6 +281,16 @@ public sealed class DiagnosticsSettingsTab
                 DrawTableRow("UID", _ctx.ApiController.UID ?? "Unknown");
             }
 
+            var snapshot = _ctx.ApiController.GetAuthDiagnosticSnapshot();
+            DrawTableRow("Connection State", $"{snapshot.ServerState} (for {FormatDuration(snapshot.TimeInServerState)})");
+            if (snapshot.LastFailureStatus is not null || !string.IsNullOrEmpty(snapshot.LastFailureReason))
+            {
+                var statusText = snapshot.LastFailureStatus is { } status ? $"{(int)status} {status}" : "Network error";
+                var reason = string.IsNullOrEmpty(snapshot.LastFailureReason) ? string.Empty : $" -- {snapshot.LastFailureReason}";
+                var age = snapshot.TimeSinceLastFailure is { } since ? FormatDuration(since) + " ago" : "moments ago";
+                DrawTableRow("Last Server Reply", $"{statusText}{reason} · {age}");
+            }
+
             DrawTableRow("Penumbra Mod Directory", _ctx.IpcManager.Penumbra.ModDirectory ?? "Not available");
             DrawTableRow("Lightless Storage", _ctx.ConfigService.Current.CacheFolder);
             DrawTableRow("Storage Size", _ctx.CacheMonitor.FileCacheSize >= 0
@@ -331,6 +342,15 @@ public sealed class DiagnosticsSettingsTab
         ImGui.TextUnformatted(label);
         ImGui.TableNextColumn();
         ImGui.TextUnformatted(value);
+    }
+
+    private static string FormatDuration(TimeSpan t)
+    {
+        if (t.TotalSeconds < 1) return "just now";
+        if (t.TotalSeconds < 60) return $"{(int)t.TotalSeconds}s";
+        if (t.TotalMinutes < 60) return $"{(int)t.TotalMinutes}m";
+        if (t.TotalHours < 24) return $"{(int)t.TotalHours}h";
+        return $"{(int)t.TotalDays}d";
     }
 
     private static void DrawEnabledDisabledText(bool enabled)
@@ -786,7 +806,7 @@ public sealed class DiagnosticsSettingsTab
                     ["cacheSizeBytes"] = _ctx.CacheMonitor.FileCacheSize,
                     ["cacheSize"] = UiSharedService.ByteToString(_ctx.CacheMonitor.FileCacheSize),
                     ["totalFiles"] = _ctx.CacheMonitor.TotalFilesStorage,
-                    ["cacheEntryCount"] = _ctx.FileCacheManager.GetAllFileCaches().Count,
+                    ["cacheEntryCount"] = _ctx.FileCacheManager.FileCacheEntryCount,
                     ["driveFreeBytes"] = _ctx.CacheMonitor.FileCacheDriveFree,
                     ["isScanRunning"] = _ctx.CacheMonitor.IsScanRunning,
                     ["haltScanLocks"] = _ctx.CacheMonitor.HaltScanLocks
@@ -819,6 +839,7 @@ public sealed class DiagnosticsSettingsTab
                 ["isWine"] = isWine,
                 ["ptrGuard"] = Utils.PtrGuard.GetDiagnosticInfo(isWine),
                 ["connectionState"] = _ctx.ApiController.GetDiagnosticInfo(),
+                ["blacklistedUids"] = _ctx.BlacklistService.GetAll(),
                 ["shardHealth"] = _ctx.ShardHealthTracker.GetDiagnosticInfo(),
                 ["downloadSessionStats"] = _ctx.DownloadSessionStats.GetDiagnosticInfo(),
                 ["downloadState"] = _ctx.FileTransferOrchestrator.GetDiagnosticInfo(),

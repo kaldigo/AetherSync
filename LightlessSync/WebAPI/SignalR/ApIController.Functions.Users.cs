@@ -1,9 +1,11 @@
 using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
+using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Text;
@@ -266,15 +268,38 @@ public partial class ApiController
 
     public async Task SetBulkPermissions(BulkPermissionsDto dto)
     {
-        CheckConnection();
+        await TrySetBulkPermissionsAsync(dto).ConfigureAwait(false);
+    }
 
+    private async Task<bool> TrySetBulkPermissionsAsync(BulkPermissionsDto dto)
+    {
+        List<string> trackedPauseRequestUids = [];
         try
         {
+            CheckConnection();
+            trackedPauseRequestUids = TrackBulkPauseRequests(dto);
             await _lightlessHub!.InvokeAsync(nameof(SetBulkPermissions), dto).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException ex)
+        {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
+            if (IsExpectedConnectionCancellation())
+            {
+                Logger.LogDebug(ex, "Set permissions cancelled during connection shutdown");
+            }
+            else
+            {
+                Logger.LogWarning(ex, "Set permissions cancelled");
+            }
+
+            return false;
         }
         catch (Exception ex)
         {
+            CancelTrackedPauseRequests(trackedPauseRequestUids);
             Logger.LogWarning(ex, "Failed to set permissions");
+            return false;
         }
     }
 
@@ -286,11 +311,71 @@ public partial class ApiController
 
     public async Task UserSetPairPermissions(UserPermissionsDto userPermissions)
     {
-        await SetBulkPermissions(new(new(StringComparer.Ordinal)
-        {
-                { userPermissions.User.UID, userPermissions.Permissions }
-            }, new(StringComparer.Ordinal))).ConfigureAwait(false);
+        await TryUserSetPairPermissionsAsync(userPermissions).ConfigureAwait(false);
     }
+
+    private Task<bool> TryUserSetPairPermissionsAsync(UserPermissionsDto userPermissions)
+    {
+        return TrySetBulkPermissionsAsync(new(new(StringComparer.Ordinal)
+        {
+            { userPermissions.User.UID, userPermissions.Permissions }
+        }, new(StringComparer.Ordinal)));
+    }
+
+    private List<string> TrackBulkPauseRequests(BulkPermissionsDto dto)
+    {
+        var trackedUids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (uid, permissions) in dto.AffectedUsers)
+        {
+            TrackPauseRequest(uid, permissions.IsPaused(), trackedUids);
+        }
+
+        if (dto.AffectedGroups.Count == 0)
+        {
+            return trackedUids.ToList();
+        }
+
+        var snapshot = _pairManager.GetCollectionView();
+        foreach (var (gid, permissions) in dto.AffectedGroups)
+        {
+            if (!snapshot.GroupsByGid.TryGetValue(gid, out var groupInfo)
+                || !snapshot.GroupPairs.TryGetValue(groupInfo, out var groupPairs))
+            {
+                continue;
+            }
+
+            foreach (var pair in groupPairs)
+            {
+                if (pair.UserPair.OwnPermissions.IsSticky())
+                {
+                    continue;
+                }
+
+                TrackPauseRequest(pair.UserData.UID, permissions.IsPaused(), trackedUids);
+            }
+        }
+
+        return trackedUids.ToList();
+    }
+
+    private void TrackPauseRequest(string uid, bool paused, HashSet<string> trackedUids)
+    {
+        if (_pauseService.TryTrackPauseRequest(uid, paused))
+            trackedUids.Add(uid);
+    }
+
+    private void CancelTrackedPauseRequests(IEnumerable<string> trackedUids)
+    {
+        foreach (var uid in trackedUids)
+        {
+            _pauseService.CancelPauseRequest(uid);
+        }
+    }
+
+    private bool IsExpectedConnectionCancellation()
+        => _connectionCancellationTokenSource.IsCancellationRequested
+            || (_serverManager.CurrentServer?.FullPause ?? false)
+            || ServerState is ServerState.Disconnecting or ServerState.Disconnected or ServerState.Offline;
 
     public async Task UserSetProfile(UserProfileDto userDescription)
     {
@@ -364,7 +449,9 @@ public partial class ApiController
 
     private async Task RequestApplyMoodles(nint target, string data)
     {
-       if (!_dalamudUtil.TryGetHashedCIDFromAddress(target, out var hashedCID)) return;
+       var (success, hashedCID) = await _dalamudUtil.TryGetHashedCIDFromAddressAsync(target).ConfigureAwait(false);
+       if (!success) return;
+
        var pair = _pairManager.GetPairByHashedCID(hashedCID);
        if (pair is null) return;
        if (!pair.IsVisible) return;

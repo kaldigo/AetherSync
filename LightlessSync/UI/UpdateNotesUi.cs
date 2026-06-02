@@ -81,9 +81,6 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        if (_uiShared.IsInGpose)
-            return;
-
         CenterWindow();
         DrawHeader();
         ImGuiHelpers.ScaledDummy(6);

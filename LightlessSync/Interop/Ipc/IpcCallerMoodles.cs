@@ -47,7 +47,6 @@ public sealed class IpcCallerMoodles : IpcServiceBase
         _requestApplyMoodles = pi.GetIpcSubscriber<nint, string, object>("Moodles.RequestApplyMoodles");
         _applyMoodlesToPlayer = pi.GetIpcSubscriber<string, object>("Moodles.ApplyMoodlesByString");
 
-        _moodlesOnChange.Subscribe(OnMoodlesChange);
         _requestApplyMoodles.Subscribe(OnRequestedApply);
         CheckAPI();
         Mediator.Subscribe<ApplyMoodlesMessage>(this, (msg) => ApplyMoodlesToPlayer(msg.source, msg.data));

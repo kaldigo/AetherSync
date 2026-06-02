@@ -1,17 +1,18 @@
-﻿using System.Net;
+﻿using System.Buffers;
+using System.Net;
 
 namespace LightlessSync.WebAPI.Files.Models;
 
 public class ProgressableStreamContent : StreamContent
 {
-    private const int _defaultBufferSize = 4096;
+    private const int _defaultBufferSize = 81920;
     private readonly int _bufferSize;
     private readonly IProgress<UploadProgress>? _progress;
     private readonly Stream _streamToWrite;
     private bool _contentConsumed;
 
-    public ProgressableStreamContent(Stream streamToWrite, IProgress<UploadProgress>? downloader)
-        : this(streamToWrite, _defaultBufferSize, downloader)
+    public ProgressableStreamContent(Stream streamToWrite, IProgress<UploadProgress>? progress)
+        : this(streamToWrite, _defaultBufferSize, progress)
     {
     }
 
@@ -43,28 +44,38 @@ public class ProgressableStreamContent : StreamContent
         base.Dispose(disposing);
     }
 
-    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
     {
         PrepareContent();
 
-        var buffer = new byte[_bufferSize];
+        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
         var size = _streamToWrite.Length;
-        var uploaded = 0;
+        long uploaded = 0;
 
-        using (_streamToWrite)
+        try
         {
-            while (true)
+            using (_streamToWrite)
             {
-                var length = await _streamToWrite.ReadAsync(buffer).ConfigureAwait(false);
-                if (length <= 0)
+                while (true)
                 {
-                    break;
-                }
+                    var length = await _streamToWrite.ReadAsync(buffer.AsMemory(0, _bufferSize), cancellationToken).ConfigureAwait(false);
+                    if (length <= 0)
+                    {
+                        break;
+                    }
 
-                uploaded += length;
-                _progress?.Report(new UploadProgress(uploaded, size));
-                await stream.WriteAsync(buffer.AsMemory(0, length)).ConfigureAwait(false);
+                    uploaded += length;
+                    _progress?.Report(new UploadProgress(uploaded, size));
+                    await stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

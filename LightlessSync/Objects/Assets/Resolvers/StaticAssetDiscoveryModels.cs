@@ -16,28 +16,34 @@ internal sealed record StaticAssetDiscoveryReuseInput(
                 : null,
             loadedSections.Contains(ObjectAssetCacheSectionKind.StaticBgObjects)
                 ? snapshot.StaticGameDataBgObjects
-                    .Select(static asset => new GameDataBgObjectAsset(
-                        asset.ModelPath,
-                        asset.Source,
-                        asset.RowId,
-                        asset.SourcePath,
-                        asset.TerritoryIds,
-                        asset.TerritoryNames,
-                        asset.SearchTerms))
+                    .Select(ToGameDataBgObjectAsset)
                     .ToArray()
                 : null,
             loadedSections.Contains(ObjectAssetCacheSectionKind.StaticResolvedVfx)
                 ? snapshot.StaticResolvedVfxEntries
-                    .Select(static asset => new ResolvedVfxPath(
-                        asset.Path,
-                        asset.Family,
-                        asset.Evidence,
-                        asset.Sources,
-                        asset.Contracts,
-                        asset.SearchTerms,
-                        asset.Analysis))
+                    .Select(ToResolvedVfxPath)
                     .ToArray()
                 : null);
+
+    internal static GameDataBgObjectAsset ToGameDataBgObjectAsset(ObjectAssetCacheStaticBgObject asset)
+        => new(
+            asset.ModelPath,
+            asset.Source,
+            asset.RowId,
+            asset.SourcePath,
+            asset.TerritoryIds,
+            asset.TerritoryNames,
+            asset.SearchTerms);
+
+    internal static ResolvedVfxPath ToResolvedVfxPath(ObjectAssetCacheResolvedVfxEntry asset)
+        => new(
+            asset.Path,
+            asset.Family,
+            asset.Evidence,
+            asset.Sources,
+            asset.Contracts,
+            asset.SearchTerms,
+            asset.Analysis);
 }
 
 internal sealed record StaticAssetDiscoverySnapshot(
@@ -46,6 +52,17 @@ internal sealed record StaticAssetDiscoverySnapshot(
     IReadOnlyDictionary<string, GameDataBgObjectAsset> StaticGameDataBgObjects,
     IReadOnlyDictionary<string, ResolvedVfxPath> StaticResolvedVfxPaths)
 {
+    public static StaticAssetDiscoverySnapshot FromCache(string gameVersion, ObjectAssetCacheSnapshot snapshot)
+        => new(
+            gameVersion,
+            snapshot.StaticCollisionPaths,
+            snapshot.StaticGameDataBgObjects
+                .Select(StaticAssetDiscoveryReuseInput.ToGameDataBgObjectAsset)
+                .ToDictionary(static asset => asset.ModelPath, static asset => asset, StringComparer.OrdinalIgnoreCase),
+            snapshot.StaticResolvedVfxEntries
+                .Select(StaticAssetDiscoveryReuseInput.ToResolvedVfxPath)
+                .ToDictionary(static asset => asset.Path, static asset => asset, StringComparer.OrdinalIgnoreCase));
+
     public PathKnowledgeBase BuildKnowledgeBase()
     {
         PathKnowledgeBase knowledgeBase = new();

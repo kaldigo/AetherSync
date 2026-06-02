@@ -225,7 +225,7 @@ internal static class ObjectSelectionTransformMath
             TryProjectDirectionOntoPlane(projectedCameraRight, surfaceNormal, out tangentAxis);
         }
 
-        if (tangentAxis.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(tangentAxis))
         {
             var fallbackAxis = MathF.Abs(Vector3.Dot(surfaceNormal, Vector3.UnitY)) < 0.95f
                 ? Vector3.UnitY
@@ -233,12 +233,11 @@ internal static class ObjectSelectionTransformMath
             tangentAxis = Vector3.Cross(surfaceNormal, fallbackAxis);
         }
 
-        if (tangentAxis.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.TryNormalize(tangentAxis, out tangentAxis))
         {
             return false;
         }
 
-        tangentAxis = Vector3.Normalize(tangentAxis);
         return true;
     }
 

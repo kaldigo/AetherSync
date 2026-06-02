@@ -1,19 +1,9 @@
-using System.Text.Json;
-using Microsoft.Extensions.Logging;
 using LightlessSync.Objects.Filesystem.Storage;
+using LightlessSync.Objects.Utils;
+using Microsoft.Extensions.Logging;
+using System.Text.Json;
 
 namespace LightlessSync.Objects.Filesystem.Configuration;
-
-internal sealed class ObjectConfiguration
-{
-    public int Version { get; set; } = 1;
-    public ObjectAssetCaptureConfiguration AssetCapture { get; set; } = new();
-}
-
-internal sealed class ObjectAssetCaptureConfiguration
-{
-    public bool EnableRuntimeCapture { get; set; }
-}
 
 /// <summary> loads and saves config </summary>
 internal interface IObjectConfigurationService
@@ -23,19 +13,20 @@ internal interface IObjectConfigurationService
 
     /// <summary> saves the current config </summary>
     void Save();
+
+    /// <summary> updates and saves the current config under the service lock </summary>
+    /// <param name="update"> mutation to apply to the current config </param>
+    void Update(Action<ObjectConfiguration> update);
 }
 
 internal sealed class ObjectConfigurationService : IObjectConfigurationService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true,
-    };
+    private static readonly JsonSerializerOptions JsonOptions = ObjectJsonSerializerOptionsUtility.CreateStrictIndented(JsonNamingPolicy.CamelCase);
 
     private readonly ILogger<ObjectConfigurationService> _logger;
-    private readonly IObjectStoragePathService _pathService;
-    private readonly IObjectFileSystem _fileSystem;
-    private readonly Lock _lock = new();
+    private readonly IObjectStoragePathService           _pathService;
+    private readonly IObjectFileSystem                   _fileSystem;
+    private readonly Lock                                _lock = new();
 
     private ObjectConfiguration _current;
 
@@ -44,10 +35,10 @@ internal sealed class ObjectConfigurationService : IObjectConfigurationService
         IObjectStoragePathService pathService,
         IObjectFileSystem fileSystem)
     {
-        _logger = logger;
+        _logger      = logger;
         _pathService = pathService;
-        _fileSystem = fileSystem;
-        _current = LoadOrCreate();
+        _fileSystem  = fileSystem;
+        _current     = LoadOrCreate();
     }
 
     public ObjectConfiguration Current
@@ -56,7 +47,7 @@ internal sealed class ObjectConfigurationService : IObjectConfigurationService
         {
             lock (_lock)
             {
-                return _current;
+                return _current.Copy();
             }
         }
     }
@@ -65,38 +56,70 @@ internal sealed class ObjectConfigurationService : IObjectConfigurationService
     {
         lock (_lock)
         {
+            SaveCurrentLocked();
+        }
+    }
+
+    public void Update(Action<ObjectConfiguration> update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+
+        lock (_lock)
+        {
+            ObjectConfiguration next = _current.Copy();
+            update(next);
+            ObjectConfigurationNormalizer.Normalize(next);
+            _current = next;
             TryWriteConfiguration(_current);
         }
     }
 
     private ObjectConfiguration LoadOrCreate()
     {
+        if (TryLoadConfiguration(out ObjectConfiguration configuration))
+        {
+            return configuration;
+        }
+
+        ObjectConfiguration fallback = ObjectConfiguration.CreateDefault();
+        TryWriteConfiguration(fallback);
+        return fallback;
+    }
+
+    private bool TryLoadConfiguration(out ObjectConfiguration configuration)
+    {
+        configuration = null!;
         if (!_fileSystem.FileExists(_pathService.ObjectConfigurationPath))
         {
-            ObjectConfiguration configuration = new();
-            TryWriteConfiguration(configuration);
-            return configuration;
+            return false;
         }
 
         try
         {
-            ObjectConfiguration? configuration = JsonSerializer.Deserialize<ObjectConfiguration>(
+            ObjectConfiguration? loaded = JsonSerializer.Deserialize<ObjectConfiguration>(
                 _fileSystem.ReadAllText(_pathService.ObjectConfigurationPath),
                 JsonOptions);
-            if (configuration is not null)
+            if (loaded is null)
             {
-                configuration.AssetCapture ??= new ObjectAssetCaptureConfiguration();
-                return configuration;
+                _logger.LogWarning("failed to load object config: file was empty");
+                return false;
             }
+
+            ObjectConfigurationNormalizer.Normalize(loaded);
+            configuration = loaded;
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "failed to load object config");
+            return false;
         }
+    }
 
-        ObjectConfiguration fallbackConfiguration = new();
-        TryWriteConfiguration(fallbackConfiguration);
-        return fallbackConfiguration;
+    private void SaveCurrentLocked()
+    {
+        ObjectConfigurationNormalizer.Normalize(_current);
+        TryWriteConfiguration(_current);
     }
 
     private void TryWriteConfiguration(ObjectConfiguration configuration)

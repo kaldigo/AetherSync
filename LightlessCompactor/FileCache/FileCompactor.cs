@@ -217,8 +217,9 @@ public sealed partial class FileCompactor : IDisposable
     /// <param name="filePath">Bytes will be writen to this filepath</param>
     /// <param name="bytes">Bytes that have to be written</param>
     /// <param name="token">Cancellation Token for interupts</param>
+    /// <param name="enqueueCompaction">whether to queue compaction after the write</param>
     /// <returns>Writing Task</returns>
-    public async Task WriteAllBytesAsync(string filePath, byte[] bytes, CancellationToken token)
+    public async Task WriteAllBytesAsync(string filePath, byte[] bytes, CancellationToken token, bool enqueueCompaction = true)
     {
         var dir = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
@@ -226,7 +227,7 @@ public sealed partial class FileCompactor : IDisposable
 
         await File.WriteAllBytesAsync(filePath, bytes, token).ConfigureAwait(false);
 
-        if (_context.UseCompactor)
+        if (enqueueCompaction && _context.UseCompactor)
             EnqueueCompaction(filePath);
     }
 

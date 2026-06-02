@@ -2,6 +2,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Rendering;
+using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
 
@@ -9,6 +11,12 @@ namespace LightlessSync.Objects.UI;
 
 internal sealed partial class Gizmo
 {
+    private enum RotationAxisSegmentPass
+    {
+        Hidden,
+        Visible,
+    }
+
     private static string AxisLabel(GizmoAxis axis)
         => axis switch
         {
@@ -18,20 +26,17 @@ internal sealed partial class Gizmo
             _ => string.Empty,
         };
 
-    private static uint GetAxisColor(GizmoAxis axis, bool isActive, bool isHovered)
-        => ImGui.GetColorU32(GetAxisColorVector(axis, isActive, isHovered));
-
     private static Vector4 GetAxisColorVector(GizmoAxis axis, bool isActive, bool isHovered)
     {
         var index = GizmoAxisUtility.ToIndex(axis);
         if (index < 0)
         {
-            return ObjectEditorColors.Text;
+            return EditorColors.Text;
         }
 
-        var baseColor = ObjectEditorColors.GizmoAxisBase(axis);
+        var baseColor = EditorColors.GizmoAxisBase(axis);
         var intensity = isActive ? 1.35f : isHovered ? 1.15f : 0.95f;
-        return ObjectEditorColors.Color(
+        return EditorColors.Color(
             MathF.Min(baseColor.X * intensity, 1f),
             MathF.Min(baseColor.Y * intensity, 1f),
             MathF.Min(baseColor.Z * intensity, 1f),
@@ -43,23 +48,23 @@ internal sealed partial class Gizmo
         var index = GizmoAxisUtility.ToIndex(axis);
         if (index < 0)
         {
-            return ObjectEditorColors.Color(0f, 0f, 0f, 0.2f);
+            return EditorColors.Color(0f, 0f, 0f, 0.2f);
         }
 
-        var baseColor = ObjectEditorColors.GizmoAxisBase(axis);
-        return ObjectEditorColors.Color(baseColor.X, baseColor.Y, baseColor.Z, isActive ? 0.45f : 0.25f);
+        var baseColor = EditorColors.GizmoAxisBase(axis);
+        return EditorColors.Color(baseColor.X, baseColor.Y, baseColor.Z, isActive ? 0.45f : 0.25f);
     }
 
-    private static uint GetAxisBackgroundColor(GizmoAxis axis, bool isActive)
+    private static Vector4 GetAxisBackgroundColorVector(GizmoAxis axis, bool isActive)
     {
         var index = GizmoAxisUtility.ToIndex(axis);
         if (index < 0)
         {
-            return ImGui.GetColorU32(ImGuiCol.TextDisabled);
+            return EditorColors.TextDisabled;
         }
 
-        var baseColor = ObjectEditorColors.GizmoAxisBase(axis);
-        return ImGui.GetColorU32(ObjectEditorColors.Color(baseColor.X, baseColor.Y, baseColor.Z, isActive ? 0.45f : 0.20f));
+        var baseColor = EditorColors.GizmoAxisBase(axis);
+        return EditorColors.Color(baseColor.X, baseColor.Y, baseColor.Z, isActive ? 0.45f : 0.20f);
     }
 
     private static float ResolveGizmoAlpha(bool isFocused)
@@ -69,20 +74,20 @@ internal sealed partial class Gizmo
         => Math.Clamp(value, 0f, 1f);
 
     private static bool HasActiveModifierIndicators()
-        => ObjectGizmoInputUtility.HasActiveModifierIndicators();
+        => GizmoInputUtility.HasActiveModifierIndicators();
 
     private static bool IsSlowDragModifierActive()
-        => ObjectGizmoInputUtility.IsSlowDragModifierActive();
+        => GizmoInputUtility.IsSlowDragModifierActive();
 
     private static bool IsPrecisionSnapModifierActive()
-        => ObjectGizmoInputUtility.IsPrecisionSnapModifierActive();
+        => GizmoInputUtility.IsPrecisionSnapModifierActive();
 
     private static float GetModifierIndicatorFontSize()
-        => ObjectGizmoInputUtility.GetModifierIndicatorFontSize();
+        => GizmoInputUtility.GetModifierIndicatorFontSize();
 
-    private void DrawObjectGizmoDragMetrics(Vector2 referencePosition)
+    private void DrawGizmoDragMetrics(Vector2 referencePosition)
     {
-        if (!TryBuildObjectGizmoMetricInfo(out var metricInfo))
+        if (!TryBuildGizmoMetricInfo(out var metricInfo))
         {
             return;
         }
@@ -100,39 +105,36 @@ internal sealed partial class Gizmo
         var rectMin = position;
         var rectMax = position + boxSize;
 
-        drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(ObjectEditorColors.Color(0f, 0f, 0f, 0.55f)), 4f * scale);
+        drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(EditorColors.Color(0f, 0f, 0f, 0.55f)), 4f * scale);
         var textPos = rectMin + padding;
         drawList.AddText(textPos, ImGui.GetColorU32(ImGuiCol.Text), text);
         DrawModifierIndicatorRow(drawList, textPos, textSize, scale);
     }
 
-    private void DrawTranslationDragPath(ImDrawListPtr drawList, in ObjectGizmoContext context, float scale)
+    private void DrawTranslationDragPath(in GizmoContext context, float scale)
     {
-        if (!ObjectViewportProjectionUtility.TryProjectWorldPointToViewport(
-                context.ViewProjection,
-                TranslationDragState.StartPosition,
-                context.ViewportPos,
-                context.ViewportSize,
-                out var startPos))
-        {
-            return;
-        }
-
-        var color = ImGui.GetColorU32(ObjectEditorColors.GizmoTranslationDragPath);
-        drawList.AddLine(startPos, context.ScreenPos, color, GizmoConstants.TranslationDragPathThickness * scale);
-        drawList.AddCircleFilled(startPos, GizmoConstants.TranslationDragStartMarkerRadius * scale, color, 32);
+        var batch = _drawManager.BeginPass(DrawPassKind.GizmoDragPath, "Gizmo Drag Path", DrawLayer.Foreground);
+        batch.AddLine(
+            TranslationDragState.StartPosition,
+            context.PivotPosition,
+            EditorColors.GizmoTranslationDragPath,
+            GizmoConstants.TranslationDragPathThickness * scale);
+        batch.AddPoint(
+            TranslationDragState.StartPosition,
+            EditorColors.GizmoTranslationDragPath,
+            GizmoConstants.TranslationDragStartMarkerRadius * scale);
     }
 
-    private static void DrawSuppressedGizmoAxis(ImDrawListPtr drawList, GizmoAxisVisualState state, float scale)
+    private static void DrawSuppressedGizmoAxis(DrawBatch batch, GizmoAxisVisualState state)
     {
-        drawList.AddLine(
+        batch.AddScreenLine(
             state.ScreenStart,
             state.ScreenEnd,
-            ImGui.GetColorU32(ObjectEditorColors.GizmoTranslationDragSuppressed),
-            GizmoConstants.AxisLineThickness * scale * 0.75f);
+            EditorColors.GizmoTranslationDragSuppressed,
+            GizmoConstants.AxisLineThickness * state.VisualScale * 0.75f);
     }
 
-    private static void DrawAxisArrowhead(ImDrawListPtr drawList, GizmoAxisVisualState state, float scale, Vector4 axisColor)
+    private static void DrawAxisArrowhead(DrawBatch batch, GizmoAxisVisualState state, float scale, Vector4 axisColor)
     {
         if (!ObjectMathUtility.TryNormalize(state.ScreenDirection, out var direction))
         {
@@ -147,17 +149,20 @@ internal sealed partial class Gizmo
         var left = basePoint + (normal * arrowWidth);
         var right = basePoint - (normal * arrowWidth);
 
-        drawList.AddTriangleFilled(tip, left, right, ImGui.GetColorU32(axisColor));
-        drawList.AddTriangle(tip, left, right, ImGui.GetColorU32(ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, MathF.Min(axisColor.W + 0.15f, 1f))), 1.1f * scale);
+        batch.AddScreenTriangle(tip, left, right, axisColor);
+        var outlineColor = EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, MathF.Min(axisColor.W + 0.15f, 1f));
+        batch.AddScreenLine(tip, left, outlineColor, 1.1f * scale);
+        batch.AddScreenLine(left, right, outlineColor, 1.1f * scale);
+        batch.AddScreenLine(right, tip, outlineColor, 1.1f * scale);
     }
 
-    private static void DrawScaleHandle(ImDrawListPtr drawList, Vector2 position, float scale, Vector4 axisColor, bool isActive, bool isHovered)
+    private static void DrawScaleHandle(DrawBatch batch, Vector2 position, float scale, Vector4 axisColor, bool isActive, bool isHovered)
     {
         var half = new Vector2(GizmoConstants.ScaleHandleSize * scale * 0.5f);
         var highlight = isActive || isHovered;
-        var fillColor = ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, highlight ? 0.95f : 0.65f);
-        drawList.AddRectFilled(position - half, position + half, ImGui.GetColorU32(fillColor), 2.5f * scale);
-        drawList.AddRect(position - half, position + half, ImGui.GetColorU32(ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.95f)), 2.5f * scale);
+        var fillColor = EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, highlight ? 0.95f : 0.65f);
+        batch.AddScreenRectFilled(position - half, position + half, fillColor);
+        batch.AddScreenRect(position - half, position + half, EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.95f), 1f * scale);
     }
 
     private static void DrawAxisLabel(ImDrawListPtr drawList, GizmoAxisVisualState state, float scale, Vector4 axisColor, string label, bool isActive, bool isHovered)
@@ -175,25 +180,25 @@ internal sealed partial class Gizmo
         var padding = new Vector2(GizmoConstants.AxisLabelPadding * scale);
         var rectMin = center - (textSize * 0.5f) - padding;
         var rectMax = center + (textSize * 0.5f) + padding;
-        var backgroundColor = ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, isActive || isHovered ? 0.95f : 0.70f);
+        var backgroundColor = EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, isActive || isHovered ? 0.95f : 0.70f);
         var textColor = isActive || isHovered
-            ? ObjectEditorColors.Color(0f, 0f, 0f, 0.95f)
-            : ObjectEditorColors.Color(0.05f, 0.05f, 0.05f, 0.90f);
+            ? EditorColors.Color(0f, 0f, 0f, 0.95f)
+            : EditorColors.Color(0.05f, 0.05f, 0.05f, 0.90f);
 
         drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(backgroundColor), GizmoConstants.AxisLabelRoundness * scale);
-        drawList.AddRect(rectMin, rectMax, ImGui.GetColorU32(ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.95f)), GizmoConstants.AxisLabelRoundness * scale, ImDrawFlags.None, 1.05f * scale);
+        drawList.AddRect(rectMin, rectMax, ImGui.GetColorU32(EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.95f)), GizmoConstants.AxisLabelRoundness * scale, ImDrawFlags.None, 1.05f * scale);
         drawList.AddText(center - (textSize * 0.5f), ImGui.GetColorU32(textColor), label);
     }
 
-    private static void DrawCircularCenterHandle(ImDrawListPtr drawList, Vector2 screenPos, float scale, bool isHovered, bool isActive, bool alignToSurfaceNormal)
+    private static void DrawCircularCenterHandle(DrawBatch batch, Vector2 screenPos, float scale, bool isHovered, bool isActive, bool alignToSurfaceNormal)
     {
         var radius = GizmoConstants.CenterPointRadius * scale;
         var fillColor = isActive
-            ? ObjectEditorColors.Color(1f, 1f, 1f, 1f)
+            ? EditorColors.Color(1f, 1f, 1f, 1f)
             : isHovered
-                ? ObjectEditorColors.Color(1f, 1f, 1f, 0.98f)
-                : ObjectEditorColors.Color(1f, 1f, 1f, 0.95f);
-        drawList.AddCircleFilled(screenPos, radius, ImGui.GetColorU32(fillColor), 32);
+                ? EditorColors.Color(1f, 1f, 1f, 0.98f)
+                : EditorColors.Color(1f, 1f, 1f, 0.95f);
+        batch.AddScreenCircleFilled(screenPos, radius, fillColor, 32);
 
         if (!isHovered && !isActive)
         {
@@ -201,18 +206,18 @@ internal sealed partial class Gizmo
         }
 
         var accentColor = alignToSurfaceNormal
-            ? ObjectEditorColors.LightlessGreen
-            : ObjectEditorColors.LightlessBlue;
+            ? EditorColors.LightlessGreen
+            : EditorColors.LightlessBlue;
         accentColor.W = isActive ? 0.95f : 0.80f;
-        drawList.AddCircle(
+        batch.AddScreenCircle(
             screenPos,
             ResolveCenterInteractionRadius(scale),
-            ImGui.GetColorU32(accentColor),
-            48,
-            MathF.Max(1.4f * scale, 1f));
+            accentColor,
+            MathF.Max(1.4f * scale, 1f),
+            48);
     }
 
-    private void DrawObjectGizmoLabel(ImDrawListPtr drawList, in ObjectGizmoContext context, float scale)
+    private void DrawGizmoLabel(ImDrawListPtr drawList, in GizmoContext context, float scale)
     {
         var modeLabel = Mode switch
         {
@@ -233,48 +238,134 @@ internal sealed partial class Gizmo
         drawList.AddText(textPos, ImGui.GetColorU32(ImGuiCol.Text), label);
     }
 
+    private static float ResolveRotationInteractionRadius(in RotationProjectionContext projection, float scale)
+        => projection.VisualRadius + (GizmoConstants.RotationInteractionPadding * scale);
+
+    private void DrawRotationAxes(
+        DrawBatch batch,
+        in RotationProjectionContext projection,
+        float scale,
+        in GizmoInteractionState common,
+        in RotationHoverState hoverState,
+        RotationAxisSegmentPass pass)
+    {
+        for (var index = 0; index < GizmoAxisUtility.AxisCount; ++index)
+        {
+            var axis = GizmoAxisUtility.FromIndex(index);
+            if (common.DragActive && axis != common.ActiveAxis)
+            {
+                continue;
+            }
+
+            DrawRotationAxisPath(
+                batch,
+                projection,
+                GizmoConstants.RotationRingThickness * scale,
+                axis,
+                isActive: common.DragActive && axis == common.ActiveAxis,
+                isHovered: common.Phase == GizmoInteractionPhase.HoverAxis && axis == hoverState.Axis,
+                pass);
+        }
+    }
+
     private void DrawRotationAxisPath(
-        ImDrawListPtr drawList,
+        DrawBatch batch,
         in RotationProjectionContext projection,
         float thickness,
         GizmoAxis axis,
         bool isActive,
-        bool isHovered)
+        bool isHovered,
+        RotationAxisSegmentPass pass)
     {
         var axisDirection = ResolveAxisWorldDirection(axis, projection.Rotation, projection.UseWorldSpace);
         var rotationMathProjection = CreateRotationMathProjection(projection);
-        Vector2? previousPos = null;
-        var previousVisible = false;
-        var hasPrevious = false;
+        Span<Vector2> projectedPoints = stackalloc Vector2[GizmoConstants.RotationRingSegments + 1];
+        Span<bool> validPoints = stackalloc bool[GizmoConstants.RotationRingSegments + 1];
+        Span<bool> visiblePoints = stackalloc bool[GizmoConstants.RotationRingSegments + 1];
 
         for (var index = 0; index <= GizmoConstants.RotationRingSegments; ++index)
         {
-            var angle = (index / (float)GizmoConstants.RotationRingSegments) * (MathF.PI * 2f);
-            if (!ObjectGizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, angle, out var currentPos, out var isVisible))
+            var angle = index / (float)GizmoConstants.RotationRingSegments * MathF.Tau;
+            if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, angle, out var currentPos, out var isVisible))
             {
-                hasPrevious = false;
-                previousPos = null;
-                previousVisible = false;
                 continue;
             }
 
-            if (hasPrevious && previousPos.HasValue)
+            projectedPoints[index] = currentPos;
+            validPoints[index] = true;
+            visiblePoints[index] = isVisible;
+        }
+
+        for (var segment = 1; segment <= GizmoConstants.RotationRingSegments; ++segment)
+        {
+            if (!ShouldDrawRotationSegment(validPoints, visiblePoints, segment, pass, out var segmentVisible))
             {
-                var segmentVisible = previousVisible && isVisible;
-                var color = segmentVisible
-                    ? GetAxisColor(axis, isActive, isHovered)
-                    : GetAxisBackgroundColor(axis, isActive);
-                drawList.AddLine(previousPos.Value, currentPos, color, thickness);
+                continue;
             }
 
-            hasPrevious = true;
-            previousPos = currentPos;
-            previousVisible = isVisible;
+            var caps = ResolveRotationSegmentCaps(validPoints, visiblePoints, segment, pass);
+            var color = segmentVisible
+                ? GetAxisColorVector(axis, isActive, isHovered)
+                : GetAxisBackgroundColorVector(axis, isActive);
+            AddJoinedScreenLine(
+                batch,
+                projectedPoints,
+                segment - 1,
+                segment,
+                segment == 1 ? GizmoConstants.RotationRingSegments - 1 : segment - 2,
+                segment == GizmoConstants.RotationRingSegments ? 1 : segment + 1,
+                color,
+                thickness,
+                caps);
         }
     }
 
+    private static bool ShouldDrawRotationSegment(
+        ReadOnlySpan<bool> validPoints,
+        ReadOnlySpan<bool> visiblePoints,
+        int segment,
+        RotationAxisSegmentPass pass,
+        out bool segmentVisible)
+    {
+        segmentVisible = false;
+        if (!validPoints[segment - 1] || !validPoints[segment])
+        {
+            return false;
+        }
+
+        segmentVisible = visiblePoints[segment - 1] && visiblePoints[segment];
+        return (pass == RotationAxisSegmentPass.Visible) == segmentVisible;
+    }
+
+    private static ScreenLineCaps ResolveRotationSegmentCaps(
+        ReadOnlySpan<bool> validPoints,
+        ReadOnlySpan<bool> visiblePoints,
+        int segment,
+        RotationAxisSegmentPass pass)
+    {
+        var caps = ScreenLineCaps.Both;
+        var previousSegment = segment == 1
+            ? GizmoConstants.RotationRingSegments
+            : segment - 1;
+        var nextSegment = segment == GizmoConstants.RotationRingSegments
+            ? 1
+            : segment + 1;
+
+        if (ShouldDrawRotationSegment(validPoints, visiblePoints, previousSegment, pass, out _))
+        {
+            caps &= ~ScreenLineCaps.Start;
+        }
+
+        if (ShouldDrawRotationSegment(validPoints, visiblePoints, nextSegment, pass, out _))
+        {
+            caps &= ~ScreenLineCaps.End;
+        }
+
+        return caps;
+    }
+
     private void DrawRotationDragHighlight(
-        ImDrawListPtr drawList,
+        DrawBatch batch,
         in RotationProjectionContext projection,
         float scale)
     {
@@ -284,7 +375,7 @@ internal sealed partial class Gizmo
         }
 
         var deltaRadians = RotationDragState.RotationDragAppliedRadians;
-        if (MathF.Abs(deltaRadians) <= 0.0001f)
+        if (ObjectMathUtility.IsNearlyZero(deltaRadians, 0.0001f))
         {
             return;
         }
@@ -292,34 +383,49 @@ internal sealed partial class Gizmo
         var steps = Math.Clamp((int)(MathF.Abs(deltaRadians) / (MathF.PI * 2f) * GizmoConstants.RotationRingSegments), 4, GizmoConstants.RotationRingSegments);
         var axisDirection = ResolveAxisWorldDirection(RotationDragState.ActiveAxis, projection.Rotation, projection.UseWorldSpace);
         var rotationMathProjection = CreateRotationMathProjection(projection);
-        var highlightColor = ObjectEditorColors.GizmoRotationDragHighlight;
-        var arcColor = ImGui.GetColorU32(highlightColor);
-        var fillColor = ImGui.GetColorU32(ObjectEditorColors.WithAlpha(highlightColor, GizmoConstants.RotationHighlightSectorFillAlpha));
-        var boundaryColor = ImGui.GetColorU32(ObjectEditorColors.WithAlpha(highlightColor, GizmoConstants.RotationHighlightSectorBoundaryAlpha));
+        var highlightColor = EditorColors.GizmoRotationDragHighlight;
+        var fillColor = EditorColors.WithAlpha(highlightColor, GizmoConstants.RotationHighlightSectorFillAlpha);
+        var boundaryColor = EditorColors.WithAlpha(highlightColor, GizmoConstants.RotationHighlightSectorBoundaryAlpha);
         var arcThickness = GizmoConstants.RotationRingThickness * scale * GizmoConstants.RotationHighlightThicknessMultiplier;
         var boundaryThickness = GizmoConstants.AxisLineThickness * scale * GizmoConstants.RotationHighlightSectorBoundaryThicknessMultiplier;
-        Vector2? previous = null;
+        Span<Vector2> projectedPoints = stackalloc Vector2[steps + 1];
+        Span<bool> validPoints = stackalloc bool[steps + 1];
         for (var index = 0; index <= steps; ++index)
         {
             var t = index / (float)steps;
             var angle = RotationDragState.RotationDragStartAngle.Value + (deltaRadians * t);
-            if (!ObjectGizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, ObjectGizmoRotationMath.NormalizeAngle(angle), out var projected, out _))
+            if (!GizmoRotationMath.TryProjectAxisPoint(rotationMathProjection, axisDirection, GizmoRotationMath.NormalizeAngle(angle), out var projected, out _))
             {
-                previous = null;
                 continue;
             }
 
-            if (previous.HasValue)
+            projectedPoints[index] = projected;
+            validPoints[index] = true;
+        }
+
+        for (var segment = 1; segment <= steps; ++segment)
+        {
+            if (!validPoints[segment - 1] || !validPoints[segment])
             {
-                DrawRotationDragSectorFillSegment(drawList, projection.Center, previous.Value, projected, fillColor);
-                drawList.AddLine(previous.Value, projected, arcColor, arcThickness);
+                continue;
             }
 
-            previous = projected;
+            var caps = ResolveOpenPathSegmentCaps(validPoints, segment);
+            DrawRotationDragSectorFillSegment(batch, projection.Center, projectedPoints[segment - 1], projectedPoints[segment], fillColor);
+            AddJoinedScreenLine(
+                batch,
+                projectedPoints,
+                segment - 1,
+                segment,
+                segment - 2,
+                segment + 1,
+                highlightColor,
+                arcThickness,
+                caps);
         }
 
         DrawRotationDragSectorBoundary(
-            drawList,
+            batch,
             projection.Center,
             rotationMathProjection,
             axisDirection,
@@ -327,7 +433,7 @@ internal sealed partial class Gizmo
             boundaryColor,
             boundaryThickness);
         DrawRotationDragSectorBoundary(
-            drawList,
+            batch,
             projection.Center,
             rotationMathProjection,
             axisDirection,
@@ -336,30 +442,66 @@ internal sealed partial class Gizmo
             boundaryThickness);
     }
 
+    private static ScreenLineCaps ResolveOpenPathSegmentCaps(ReadOnlySpan<bool> validPoints, int segment)
+    {
+        var caps = ScreenLineCaps.None;
+        if (segment == 1 || !validPoints[segment - 2])
+        {
+            caps |= ScreenLineCaps.Start;
+        }
+
+        if (segment == validPoints.Length - 1 || !validPoints[segment + 1])
+        {
+            caps |= ScreenLineCaps.End;
+        }
+
+        return caps;
+    }
+
+    private static void AddJoinedScreenLine(
+        DrawBatch batch,
+        ReadOnlySpan<Vector2> points,
+        int startIndex,
+        int endIndex,
+        int previousIndex,
+        int nextIndex,
+        Vector4 color,
+        float thickness,
+        ScreenLineCaps caps)
+    {
+        var previous = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.Start)
+            ? points[startIndex]
+            : points[previousIndex];
+        var next = ScreenLineCapsUtility.Has(caps, ScreenLineCaps.End)
+            ? points[endIndex]
+            : points[nextIndex];
+        batch.AddScreenJoinedLine(previous, points[startIndex], points[endIndex], next, color, thickness, caps);
+    }
+
     private static void DrawRotationDragSectorBoundary(
-        ImDrawListPtr drawList,
+        DrawBatch batch,
         Vector2 center,
-        in ObjectGizmoRotationMath.Projection projection,
+        in GizmoRotationMath.Projection projection,
         Vector3 axisDirection,
         float angle,
-        uint color,
+        Vector4 color,
         float thickness)
     {
-        if (!ObjectGizmoRotationMath.TryProjectAxisPoint(
+        if (!GizmoRotationMath.TryProjectAxisPoint(
                 projection,
                 axisDirection,
-                ObjectGizmoRotationMath.NormalizeAngle(angle),
+                GizmoRotationMath.NormalizeAngle(angle),
                 out var point,
                 out _))
         {
             return;
         }
 
-        drawList.AddLine(center, point, color, thickness);
+        batch.AddScreenLine(center, point, color, thickness);
     }
 
     private void DrawRotationSnapTicks(
-        ImDrawListPtr drawList,
+        DrawBatch batch,
         in RotationProjectionContext projection,
         float scale,
         GizmoAxis axis,
@@ -378,17 +520,17 @@ internal sealed partial class Gizmo
         var tickHalfLength = GizmoConstants.RotationSnapTickLength * scale * 0.5f;
         var majorTickHalfLength = GizmoConstants.RotationSnapMajorTickLength * scale * 0.5f;
         var tickThickness = GizmoConstants.RotationSnapTickThickness * scale;
-        var visibleColor = ImGui.GetColorU32(ObjectEditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationSnapTickAlpha));
-        var hiddenColor = ImGui.GetColorU32(ObjectEditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationSnapTickHiddenAlpha));
+        var visibleColor = EditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationSnapTickAlpha);
+        var hiddenColor = EditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationSnapTickHiddenAlpha);
         var majorStepRadians = MathF.PI * 0.5f;
 
         for (var index = 0; index < tickCount; ++index)
         {
             var angle = angleOffset + (index * stepRadians);
-            if (!ObjectGizmoRotationMath.TryProjectAxisPoint(
+            if (!GizmoRotationMath.TryProjectAxisPoint(
                     rotationMathProjection,
                     axisDirection,
-                    ObjectGizmoRotationMath.NormalizeAngle(angle),
+                    GizmoRotationMath.NormalizeAngle(angle),
                     out var projected,
                     out var isVisible))
             {
@@ -401,11 +543,11 @@ internal sealed partial class Gizmo
                 continue;
             }
 
-            var normalizedAngle = ObjectGizmoRotationMath.NormalizeAngle(angle - angleOffset);
+            var normalizedAngle = GizmoRotationMath.NormalizeAngle(angle - angleOffset);
             var majorStepIndex = normalizedAngle / majorStepRadians;
-            var isMajorTick = MathF.Abs(majorStepIndex - MathF.Round(majorStepIndex)) <= 0.001f;
+            var isMajorTick = ObjectMathUtility.IsNearlyEqual(majorStepIndex, MathF.Round(majorStepIndex), 0.001f);
             var currentTickHalfLength = isMajorTick ? majorTickHalfLength : tickHalfLength;
-            drawList.AddLine(
+            batch.AddScreenLine(
                 projected - (radialDirection * currentTickHalfLength),
                 projected + (radialDirection * currentTickHalfLength),
                 isVisible ? visibleColor : hiddenColor,
@@ -413,7 +555,7 @@ internal sealed partial class Gizmo
         }
     }
 
-    private static void DrawRotationDragSectorFillSegment(ImDrawListPtr drawList, Vector2 center, Vector2 start, Vector2 end, uint color)
+    private static void DrawRotationDragSectorFillSegment(DrawBatch batch, Vector2 center, Vector2 start, Vector2 end, Vector4 color)
     {
         var signedArea = ((start.X - center.X) * (end.Y - center.Y)) - ((start.Y - center.Y) * (end.X - center.X));
         if (signedArea < 0f)
@@ -421,7 +563,7 @@ internal sealed partial class Gizmo
             (start, end) = (end, start);
         }
 
-        drawList.AddTriangleFilled(center, start, end, color);
+        batch.AddScreenTriangle(center, start, end, color);
     }
 
     private static void DrawModifierIndicatorRow(ImDrawListPtr drawList, Vector2 textPos, Vector2 textSize, float scale)
@@ -449,7 +591,7 @@ internal sealed partial class Gizmo
 
     private static void DrawModifierIndicatorIcon(ImDrawListPtr drawList, Vector2 position, float fontSize, string icon)
     {
-        drawList.AddText(UiBuilder.IconFont, fontSize, position, ImGui.GetColorU32(ObjectEditorColors.Color(1f, 1f, 1f, 0.55f)), icon);
+        drawList.AddText(UiBuilder.IconFont, fontSize, position, ImGui.GetColorU32(EditorColors.Color(1f, 1f, 1f, 0.55f)), icon);
     }
 
     private static Vector2 ResolveDragMetricsPosition(Vector2 referencePosition, Vector2 boxSize, float scale)

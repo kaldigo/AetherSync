@@ -11,4 +11,5 @@ public static class TextureOptimizationDefaults
     public const bool SkipUncompressedTextureCompressionMipMaps = false;
     public const bool KeepOriginalTextureFiles = false;
     public const bool SkipPreferredPairs = true;
+    public const bool OptimizeTexturesBeforeApply = false;
 }

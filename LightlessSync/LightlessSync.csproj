@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>3.0.3.0</Version>
+    <Version>3.1.0.0</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -36,7 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Blake3" Version="2.2.0" />
+    <PackageReference Include="Blake3" Version="2.2.1" />
     <PackageReference Include="Brio.API" Version="3.0.1" />
     <PackageReference Include="Downloader" Version="4.1.1" />
     <PackageReference Include="K4os.Compression.LZ4.Legacy" Version="1.3.8" />
@@ -60,9 +60,30 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <SourceRevisionId>build$([System.DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss:fffZ"))</SourceRevisionId>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+
+  <Target Name="SetLightlessSourceRevisionId" BeforeTargets="InitializeSourceControlInformationFromSourceControlManager;InitializeSourceControlInformation" Condition="'$(SourceRevisionId)' == ''">
+    <Exec Condition="'$(Configuration)' == 'Debug' and Exists('$(MSBuildProjectDirectory)/../.git')"
+          Command="git describe --tags --dirty --always --long"
+          WorkingDirectory="$(MSBuildProjectDirectory)/.."
+          ConsoleToMsBuild="true"
+          IgnoreExitCode="true"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_LightlessGitDescribeOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="_LightlessGitDescribeExitCode" />
+    </Exec>
+
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(_LightlessGitDescribeExitCode)' == '0' and '@(_LightlessGitDescribeOutput)' != ''">
+      <SourceRevisionId>@(_LightlessGitDescribeOutput)</SourceRevisionId>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(SourceRevisionId)' == ''">
+      <SourceRevisionId Condition="'$(Configuration)' == 'Debug'">local</SourceRevisionId>
+      <SourceRevisionId Condition="'$(Configuration)' != 'Debug'">build$([System.DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss:fffZ"))</SourceRevisionId>
+    </PropertyGroup>
+  </Target>
 
   <ItemGroup>
     <Reference Include="CheapLoc">
@@ -107,6 +128,9 @@
     <EmbeddedResource Include="Objects\Runtime\Selection\Shaders\ObjectSelection.hlsl">
       <LogicalName>LightlessSync.Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Objects\Rendering\Primitives\Shaders\ObjectPrimitives.hlsl">
+      <LogicalName>LightlessSync.Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="Objects\UI\Services\Shaders\ObjectWindowBlur.hlsl">
       <LogicalName>LightlessSync.Objects.UI.Services.Shaders.ObjectWindowBlur.hlsl</LogicalName>
     </EmbeddedResource>
@@ -138,6 +162,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LightlessAPI\LightlessSyncAPI\LightlessSync.API.csproj" />
+    <ProjectReference Include="..\ASCF\src\ASCF\ASCF.csproj" />
     <ProjectReference Include="..\LightlessCompactor\LightlessCompactor.csproj" />
     <ProjectReference Include="..\LightlessCompactorWorker\LightlessCompactorWorker.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />

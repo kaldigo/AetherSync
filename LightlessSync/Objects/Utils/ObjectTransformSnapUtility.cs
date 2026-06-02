@@ -70,7 +70,7 @@ internal static class ObjectTransformSnapUtility
 
     private static Vector3 ToBasisLocalPosition(Vector3 position, in ObjectSnapBasis basis, out Quaternion rotation)
     {
-        rotation = NormalizeBasisRotation(basis.Rotation);
+        rotation = ObjectTransformMath.NormalizeQuaternion(basis.Rotation);
         if (rotation == Quaternion.Identity)
         {
             return position - basis.Origin;
@@ -84,20 +84,4 @@ internal static class ObjectTransformSnapUtility
         => rotation == Quaternion.Identity
             ? localPosition + origin
             : origin + Vector3.Transform(localPosition, rotation);
-
-    private static Quaternion NormalizeBasisRotation(Quaternion rotation)
-    {
-        if (rotation.LengthSquared() <= float.Epsilon)
-        {
-            return Quaternion.Identity;
-        }
-
-        rotation = Quaternion.Normalize(rotation);
-        return float.IsNaN(rotation.X)
-            || float.IsNaN(rotation.Y)
-            || float.IsNaN(rotation.Z)
-            || float.IsNaN(rotation.W)
-            ? Quaternion.Identity
-            : rotation;
-    }
 }

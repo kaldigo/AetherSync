@@ -6,11 +6,14 @@ namespace LightlessSync.Objects.Utils;
 
 internal static class ObjectMakePlaceUtility
 {
-    public static bool TryConvertTransform(ObjectMakePlaceTransformDocument transformDocument, float layoutScale, out ObjectTransform transform)
+    public static bool TryConvertTransform(ObjectMakePlaceTransformDocument? transformDocument, float layoutScale, out ObjectTransform transform)
     {
         transform = new ObjectTransform();
 
-        if (transformDocument.Location.Count < 3 || transformDocument.Rotation.Count < 4)
+        if (transformDocument?.Location is null
+            || transformDocument.Rotation is null
+            || transformDocument.Location.Count < 3
+            || transformDocument.Rotation.Count < 4)
         {
             return false;
         }
@@ -18,11 +21,16 @@ internal static class ObjectMakePlaceUtility
         var safeScale = MathF.Abs(layoutScale) < 0.0001f ? 1f : layoutScale;
         var location = transformDocument.Location;
         var rotation = transformDocument.Rotation;
-        var quaternion = Quaternion.Normalize(new Quaternion(rotation[0], rotation[1], rotation[2], rotation[3]));
-        if (!float.IsFinite(quaternion.X)
-            || !float.IsFinite(quaternion.Y)
-            || !float.IsFinite(quaternion.Z)
-            || !float.IsFinite(quaternion.W))
+        if (!ObjectTransformMath.TryNormalizeQuaternion(new Quaternion(rotation[0], rotation[1], rotation[2], rotation[3]), out var quaternion))
+        {
+            return false;
+        }
+
+        var position = new Vector3(
+            location[0] / safeScale,
+            location[2] / safeScale,
+            location[1] / safeScale);
+        if (!ObjectMathUtility.IsFinite(position))
         {
             return false;
         }
@@ -30,16 +38,14 @@ internal static class ObjectMakePlaceUtility
         var yawDegrees = -ComputeZAngle(quaternion) * (180f / MathF.PI);
         transform = new ObjectTransform
         {
-            Position = new Vector3(
-                location[0] / safeScale,
-                location[2] / safeScale,
-                location[1] / safeScale),
+            Position = position,
             RotationDegrees = ObjectTransformMath.WrapRotationDegrees(new Vector3(0f, yawDegrees, 0f)),
             Scale = Vector3.One,
         };
 
         return true;
     }
+
     private static float ComputeZAngle(Quaternion rotation)
     {
         var sinyCosp = 2f * (rotation.W * rotation.Z + rotation.X * rotation.Y);

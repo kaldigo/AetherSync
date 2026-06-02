@@ -7,11 +7,9 @@ using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
-using LightlessSync.UI.Services;
-using LightlessSync.UI.Style;
 using LightlessSync.Utils;
-using LightlessSync.WebAPI;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
@@ -26,6 +24,7 @@ public sealed class ServiceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly ILogger _logger;
+    private readonly OAuth2StatusPanel _oauthPanel;
     private static readonly string[] SectionOrder =
     [
         "Census",
@@ -61,6 +60,9 @@ public sealed class ServiceSettingsTab
     private int _selectedServerIndex = -1;
     private string _customServiceUri = string.Empty;
     private string _customServiceName = string.Empty;
+    private ServerStorage? _serviceIdentityDraftServer = null;
+    private string _serviceIdentityDraftUri = string.Empty;
+    private string _serviceIdentityDraftName = string.Empty;
     private CancellationTokenSource? _secretKeysConversionCts;
     private Task<(bool Success, bool PartialSuccess, string Result)>? _secretKeysConversionTask = null;
     private string? _scrollTarget = null;
@@ -75,10 +77,11 @@ public sealed class ServiceSettingsTab
         float ContentStartX,
         float ContentWidth);
 
-    public ServiceSettingsTab(SettingsContext ctx)
+    public ServiceSettingsTab(SettingsContext ctx, OAuth2StatusPanel oauthPanel)
     {
         _ctx = ctx;
         _logger = ctx.Logger;
+        _oauthPanel = oauthPanel;
     }
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -141,6 +144,7 @@ public sealed class ServiceSettingsTab
                 SettingsSearchTarget.ForCard("Authentication", "Authentication Method", "auth provider secret key discord oauth xivauth"),
                 SettingsSearchTarget.ForCard("Authentication", "Discord OAuth2", "discord oauth login authentication link"),
                 SettingsSearchTarget.ForCard("Authentication", "XIVAuth", "xivauth oauth login authentication link"),
+                SettingsSearchTarget.ForCard("Authentication", "Reset OAuth Session for this server", "reset oauth session sign out recovery stuck nuclear escape"),
             ],
             "Permission Settings" =>
             [
@@ -461,47 +465,52 @@ public sealed class ServiceSettingsTab
         const string title = "Add custom service";
         var accent = UIColors.Get("LightlessBlue");
         var layout = BeginSettingsCard(title);
+        var canAddService = _ctx.ServerConfigurationManager.TryPrepareCustomServer(
+            _customServiceUri,
+            _customServiceName,
+            out _,
+            out var customServiceMessage);
 
-        if (DrawTextInputRow(
-                layout.ContentStartX,
-                layout.ContentWidth,
-                "##service-custom-uri",
-                "Custom Service URI",
-                ref _customServiceUri,
-                255))
-        {
-        }
+        DrawTextInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##service-custom-uri",
+            "Custom Service URI",
+            ref _customServiceUri,
+            255);
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        if (DrawTextInputRow(
-                layout.ContentStartX,
-                layout.ContentWidth,
-                "##service-custom-name",
-                "Custom Service Name",
-                ref _customServiceName,
-                255))
-        {
-        }
+        DrawTextInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##service-custom-name",
+            "Custom Service Name",
+            ref _customServiceName,
+            255);
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);
-        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(_customServiceUri) || string.IsNullOrWhiteSpace(_customServiceName)))
+        using (ImRaii.Disabled(!canAddService))
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add Custom Service"))
             {
-                _ctx.ServerConfigurationManager.AddServer(new ServerStorage
+                if (_ctx.ServerConfigurationManager.TryAddCustomServer(_customServiceUri, _customServiceName, out var serverIndex, out _))
                 {
-                    ServerName = _customServiceName,
-                    ServerUri = _customServiceUri,
-                    UseOAuth2 = true,
-                    AuthProvider = AuthProvider.Discord,
-                });
-
-                _customServiceUri = string.Empty;
-                _customServiceName = string.Empty;
-                _ctx.ConfigService.Save();
-                SetSelectedServerIndex(_ctx.ServerConfigurationManager.GetServerNames().Length - 1);
+                    _customServiceUri = string.Empty;
+                    _customServiceName = string.Empty;
+                    _ctx.ConfigService.Save();
+                    SetSelectedServerIndex(serverIndex);
+                }
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_customServiceUri) && !string.IsNullOrEmpty(customServiceMessage))
+        {
+            DrawSettingsCardInfoCallout(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                canAddService ? UIColors.Get("LightlessYellow") : ImGuiColors.DalamudRed,
+                customServiceMessage);
         }
 
         DrawSettingsCardInfoCallout(
@@ -657,36 +666,67 @@ public sealed class ServiceSettingsTab
         const string title = "Service identity";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
-        var serverName = selectedServer.ServerName;
-        var serverUri = selectedServer.ServerUri;
-        var isMain = string.Equals(serverName, WebAPI.ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
+        SyncServiceIdentityDraft(selectedServer);
+        var serverName = _serviceIdentityDraftName;
+        var serverUri = _serviceIdentityDraftUri;
+        var isMain = ServerConfigurationMaintenance.IsCanonicalMainService(selectedServer);
         var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
 
-        if (DrawTextInputRow(
-                layout.ContentStartX,
-                layout.ContentWidth,
-                "##service-uri",
-                "Service URI",
-                ref serverUri,
-                255,
-                flags))
+        var uriEdited = DrawTextInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##service-uri",
+            "Service URI",
+            ref serverUri,
+            255,
+            flags);
+        if (uriEdited)
         {
-            selectedServer.ServerUri = serverUri;
-            _ctx.ServerConfigurationManager.Save();
+            _serviceIdentityDraftUri = serverUri;
         }
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        if (DrawTextInputRow(
-                layout.ContentStartX,
-                layout.ContentWidth,
-                "##service-name",
-                "Service Name",
-                ref serverName,
-                255,
-                flags))
+        var nameEdited = DrawTextInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##service-name",
+            "Service Name",
+            ref serverName,
+            255,
+            flags);
+        if (nameEdited)
         {
-            selectedServer.ServerName = serverName;
-            _ctx.ServerConfigurationManager.Save();
+            _serviceIdentityDraftName = serverName;
+        }
+
+        var normalizedServiceUri = string.Empty;
+        var identityMessage = string.Empty;
+        var identityReady = !isMain
+            && _ctx.ServerConfigurationManager.TryPrepareServiceIdentity(selectedServer, serverUri, serverName, out normalizedServiceUri, out identityMessage);
+        if (identityReady)
+        {
+            var changed = false;
+            if (uriEdited && !string.Equals(selectedServer.ServerUri, normalizedServiceUri, StringComparison.OrdinalIgnoreCase))
+            {
+                selectedServer.ServerUri = normalizedServiceUri;
+                _serviceIdentityDraftUri = normalizedServiceUri;
+                selectedServer.OAuthToken = null;
+                _ctx.UiShared.ResetOAuthTasksState();
+                changed = true;
+            }
+
+            var normalizedName = serverName.Trim();
+            if (nameEdited && !string.Equals(selectedServer.ServerName, normalizedName, StringComparison.Ordinal))
+            {
+                selectedServer.ServerName = normalizedName;
+                _serviceIdentityDraftName = selectedServer.ServerName;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                _ctx.ServerConfigurationManager.Save();
+            }
         }
 
         if (isMain)
@@ -697,8 +737,38 @@ public sealed class ServiceSettingsTab
                 UIColors.Get("LightlessYellow"),
                 "The main service entry cannot have its URI or name edited.");
         }
+        else if (!identityReady)
+        {
+            if (!ServerConfigurationMaintenance.TryNormalizeServiceUri(serverUri, out _))
+            {
+                DrawSettingsCardInfoCallout(
+                    layout.ContentStartX,
+                    layout.ContentWidth,
+                    ImGuiColors.DalamudRed,
+                    identityMessage,
+                    "OAuth setup and connection checks are disabled until the URI is fixed.");
+            }
+            else
+            {
+                DrawSettingsCardInfoCallout(
+                    layout.ContentStartX,
+                    layout.ContentWidth,
+                    ImGuiColors.DalamudRed,
+                    identityMessage);
+            }
+        }
 
         EndSettingsCard(title, accent, layout);
+    }
+
+    private void SyncServiceIdentityDraft(ServerStorage selectedServer)
+    {
+        if (ReferenceEquals(_serviceIdentityDraftServer, selectedServer))
+            return;
+
+        _serviceIdentityDraftServer = selectedServer;
+        _serviceIdentityDraftUri = selectedServer.ServerUri;
+        _serviceIdentityDraftName = selectedServer.ServerName;
     }
 
     private void DrawServiceTransportCard(ServerStorage selectedServer)
@@ -777,21 +847,37 @@ public sealed class ServiceSettingsTab
             "Choose how this service authenticates.",
             "XIVAuth is the recommended OAuth option. Secret Key is only for legacy services.");
 
-        AddSettingsCardSectionSpacing(layout.ContentStartX);
-        SetCardContentStart(layout.ContentStartX);
-        switch (authProvider)
+        if (selectedServer.UseOAuth2)
         {
-            case AuthProvider.Discord:
-                _ctx.UiShared.DrawOAuth(selectedServer, layout.ContentStartX);
-                DrawOAuthStatusWarnings(selectedServer, "Discord OAuth2", layout.ContentStartX, layout.ContentWidth);
-                break;
-            case AuthProvider.XIVAuth:
-                _ctx.UiShared.DrawXIVAuthOAuth(selectedServer, layout.ContentStartX);
-                DrawOAuthStatusWarnings(selectedServer, "XIVAuth", layout.ContentStartX, layout.ContentWidth);
-                break;
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            SetCardContentStart(layout.ContentStartX);
+            _oauthPanel.Draw(selectedServer, verbose: false);
+
+            DrawResetOAuthSessionAction(selectedServer, layout.ContentStartX);
         }
 
         EndSettingsCard(title, accent, layout);
+    }
+
+    // Escape hatch button for OAuth resets, in case we have a bug and need to direct users to use it.
+    private void DrawResetOAuthSessionAction(ServerStorage selectedServer, float contentStartX)
+    {
+        if (string.IsNullOrEmpty(selectedServer.OAuthToken))
+            return;
+
+        ImGuiHelpers.ScaledDummy(6);
+        SetCardContentStart(contentStartX);
+        using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.PowerOff, "Reset OAuth Session for this server"))
+            {
+                _ctx.ServerConfigurationManager.InvalidateOAuthSession(selectedServer);
+            }
+        }
+        UiSharedService.AttachToolTip(
+            "Clears the stored OAuth login token for this server. Use if you're stuck in an "
+            + "unexpected state and want to start fresh." + UiSharedService.TooltipSeparator
+            + "Hold CTRL and click to confirm.");
     }
 
     private static AuthProvider GetEffectiveAuthProvider(ServerStorage selectedServer)
@@ -802,33 +888,9 @@ public sealed class ServiceSettingsTab
         return selectedServer.UseOAuth2 ? selectedServer.AuthProvider : AuthProvider.SecretKey;
     }
 
-    private void DrawOAuthStatusWarnings(ServerStorage selectedServer, string providerLabel, float contentStartX, float contentWidth)
-    {
-        if (string.IsNullOrEmpty(_ctx.ServerConfigurationManager.GetUserFromOAuthToken(selectedServer)))
-        {
-            DrawSettingsCardInfoCallout(
-                contentStartX,
-                contentWidth,
-                ImGuiColors.DalamudRed,
-                $"You enabled {providerLabel} but this service entry is not linked yet.",
-                "Use Check, then Authenticate to complete the link.");
-            return;
-        }
-
-        if (selectedServer.Authentications.TrueForAll(u => string.IsNullOrEmpty(u.UID)))
-        {
-            DrawSettingsCardInfoCallout(
-                contentStartX,
-                contentWidth,
-                UIColors.Get("LightlessYellow"),
-                $"You enabled {providerLabel} but no characters have a UID assigned yet.",
-                "Finish that setup in Character Management.");
-        }
-    }
-
     private void DrawDeleteServiceCard(ServerStorage selectedServer)
     {
-        var isMain = string.Equals(selectedServer.ServerName, WebAPI.ApiController.MainServer, StringComparison.OrdinalIgnoreCase);
+        var isMain = ServerConfigurationMaintenance.IsCanonicalMainService(selectedServer);
         if (isMain || selectedServer == _ctx.ServerConfigurationManager.CurrentServer)
         {
             return;
@@ -1017,21 +1079,7 @@ public sealed class ServiceSettingsTab
     }
 
     private string[] BuildServiceDisplayEntries()
-    {
-        var comboEntries = _ctx.ServerConfigurationManager.GetServerNames();
-        var displayEntries = new string[comboEntries.Length];
-        for (var i = 0; i < comboEntries.Length; i++)
-        {
-            displayEntries[i] = string.Equals(
-                _ctx.ServerConfigurationManager.CurrentServer?.ServerName,
-                comboEntries[i],
-                StringComparison.OrdinalIgnoreCase)
-                ? comboEntries[i] + " [Current]"
-                : comboEntries[i];
-        }
-
-        return displayEntries;
-    }
+        => _ctx.ServerConfigurationManager.GetServerDisplayEntries();
 
     private void SetSelectedServerIndex(int index)
     {
@@ -1465,7 +1513,7 @@ public sealed class ServiceSettingsTab
         else
         {
             SetCardContentStart(contentStartX);
-            _ctx.UiShared.DrawUIDComboForAuthentication(i, item, selectedServer.ServerUri, _logger);
+            _ctx.UiShared.DrawUIDComboForAuthentication(i, item, selectedServer, _logger);
         }
 
         bool isAutoLogin = item.AutoLogin;
@@ -1558,14 +1606,23 @@ public sealed class ServiceSettingsTab
                 string.Join(", ", failedConversions.Select(k => k.CharacterName)));
         }
 
-        var baseUri = serverStorage.ServerUri.Replace("wss://", "https://").Replace("ws://", "http://");
-        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(new Uri(baseUri));
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverStorage.ServerUri, out var baseUri))
+        {
+            return (false, false, "The service URI is invalid. Failed to convert all entries.");
+        }
+
+        var oauthCheckUri = LightlessAuth.GetUIDsBasedOnSecretKeyFullPath(baseUri);
         var requestContent = JsonContent.Create(secretKeyMapping.Select(k => k.Key).ToList());
         HttpRequestMessage requestMessage = new(HttpMethod.Post, oauthCheckUri);
         requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", serverStorage.OAuthToken);
         requestMessage.Content = requestContent;
 
         using var response = await _ctx.HttpClient.SendAsync(requestMessage, token).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            return (false, false, $"The service returned {response.StatusCode}. Failed to convert all entries.");
+        }
+
         Dictionary<string, string>? secretKeyUidMapping = await JsonSerializer
             .DeserializeAsync<Dictionary<string, string>>
                 (await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false), cancellationToken: token)

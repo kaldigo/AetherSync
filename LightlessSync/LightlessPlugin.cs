@@ -79,7 +79,7 @@ namespace LightlessSync;
 
 internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 {
-    private static readonly Version MinimumStorageValidationVersion = new(3, 0, 0);
+    private static readonly Version MinimumStorageValidationVersion = new(3, 1, 0);
 
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtil;
@@ -278,8 +278,13 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
             return;
         }
 
+        var shouldClearActiveObjects = _objectStartup.HasCreatedRuntimeServices;
         _objectStartup.DisposeRuntimeScope();
-        TryClearActiveRuntimeObjects(runtimeScope);
+        if (shouldClearActiveObjects)
+        {
+            TryClearActiveRuntimeObjects(runtimeScope);
+        }
+
         runtimeScope.Dispose();
     }
 

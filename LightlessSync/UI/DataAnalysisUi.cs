@@ -2,7 +2,6 @@
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.ImGuiSeStringRenderer;
-using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -21,12 +20,12 @@ using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
 using Penumbra.Api.Enums;
-using System.Buffers.Binary;
-using System.Globalization;
-using System.Numerics;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Numerics;
 using ImageSharpImage = SixLabors.ImageSharp.Image;
 
 namespace LightlessSync.UI;
@@ -70,6 +69,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private readonly Dictionary<string, TextureResolutionInfo?> _textureResolutionCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<ObjectKind, TextureWorkspaceTab> _textureWorkspaceTabs = new();
     private readonly List<string> _storedPathsToRemove = [];
+    private List<TextureCompressionReviewItem> _textureCompressionReviewItems = [];
+    private TextureCompressionReviewSummary _textureCompressionReviewSummary = TextureCompressionReviewSummary.Empty;
     private readonly Dictionary<string, string> _filePathResolve = [];
 
     private Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>>? _cachedAnalysis;
@@ -108,6 +109,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private bool _hasUpdate = false;
     private bool _modalOpen = false;
     private bool _showModal = false;
+    private bool _showTextureCompressionReview = false;
+    private bool _textureCompressionReviewOpen = false;
     private bool _textureRowsDirty = true;
     private bool _textureDetailCollapsed = false;
     private bool _conversionFailed;
@@ -220,9 +223,267 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        HandleTextureCompressionReviewModal();
         HandleConversionModal();
         RefreshAnalysisCache();
         DrawContentTabs();
+    }
+
+    private bool TextureConversionRunning => _conversionTask != null && !_conversionTask.IsCompleted;
+
+    private void HandleTextureCompressionReviewModal()
+    {
+        if (!_showTextureCompressionReview)
+        {
+            return;
+        }
+
+        if (TextureConversionRunning)
+        {
+            CloseTextureCompressionReviewModal();
+            return;
+        }
+
+        if (!_textureCompressionReviewOpen)
+        {
+            ImGui.OpenPopup("Review Texture Compression");
+            _textureCompressionReviewOpen = true;
+        }
+
+        if (ImGui.BeginPopupModal("Review Texture Compression", UiSharedService.PopupWindowFlags))
+        {
+            DrawTextureCompressionReviewModalContent();
+            ImGui.EndPopup();
+        }
+        else
+        {
+            _textureCompressionReviewOpen = false;
+        }
+    }
+
+    private void DrawTextureCompressionReviewModalContent()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        if (_textureCompressionReviewItems.Count == 0)
+        {
+            UiSharedService.ColorText("No compressible textures are selected.", ImGuiColors.DalamudGrey);
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Close"))
+            {
+                CloseTextureCompressionReviewPopup();
+            }
+
+            UiSharedService.SetScaledWindowSize(520);
+            return;
+        }
+
+        DrawTextureCompressionReviewSummary(_textureCompressionReviewSummary, scale);
+
+        ImGuiHelpers.ScaledDummy(6);
+        UiSharedService.TextWrapped("Only these local files will be modified. Hover a texture for the full local and game paths.");
+        ImGuiHelpers.ScaledDummy(4);
+
+        var tableHeight = GetTextureCompressionReviewTableHeight(_textureCompressionReviewItems.Count, scale);
+        using (var child = ImRaii.Child("textureCompressionReviewList", new Vector2(-1f, tableHeight), true))
+        {
+            if (child)
+            {
+                DrawTextureCompressionReviewTable();
+            }
+        }
+
+        ImGuiHelpers.ScaledDummy(8);
+        using (ImRaii.Disabled(TextureConversionRunning))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.CompressArrowsAlt, "Start compression", 190f * scale))
+            {
+                var requests = BuildTextureCompressionRequests(_textureCompressionReviewItems);
+                CloseTextureCompressionReviewPopup();
+                StartTextureConversion(requests);
+            }
+        }
+
+        ImGui.SameLine();
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Cancel", 120f * scale))
+        {
+            CloseTextureCompressionReviewPopup();
+        }
+
+        UiSharedService.SetScaledWindowSize(860, 430);
+    }
+
+    private void DrawTextureCompressionReviewSummary(TextureCompressionReviewSummary summary, float scale)
+    {
+        var accent = UIColors.Get("LightlessPurple");
+        var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.16f);
+        var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.38f);
+        var targetLabel = summary.Target.TooltipText == null ? "Target format" : "Target formats";
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * scale, 6f * scale)))
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, UiSharedService.Color(accentBg)))
+        using (ImRaii.PushColor(ImGuiCol.Border, UiSharedService.Color(accentBorder)))
+        using (var summaryChild = ImRaii.Child("textureCompressionReviewSummary", new Vector2(-1f, 70f * scale), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        {
+            if (summaryChild)
+            {
+                if (ImGui.BeginTable("textureCompressionReviewSummaryTable", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.PadOuterX))
+                {
+                    ImGui.TableNextRow();
+                    DrawTextureCompressionReviewSummaryCell(FontAwesomeIcon.FileSignature, accent, $"{summary.FileCount:N0}", "Files to change", scale);
+                    DrawTextureCompressionReviewSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(summary.OriginalSize), "Selected size", scale);
+                    DrawTextureCompressionReviewSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), summary.Target.DisplayText, targetLabel, scale, summary.Target.TooltipText);
+                    ImGui.EndTable();
+                }
+            }
+        }
+    }
+
+    private static float GetTextureCompressionReviewTableHeight(int rowCount, float scale)
+    {
+        var visibleRows = Math.Clamp(rowCount, 1, 8);
+        var tableHeight = MathF.Min(
+            ImGui.GetTextLineHeightWithSpacing() * (visibleRows + 2.2f) + 12f * scale,
+            320f * scale);
+
+        return MathF.Min(tableHeight, MathF.Max(150f * scale, ImGui.GetContentRegionAvail().Y - 86f * scale));
+    }
+
+    private void DrawTextureCompressionReviewSummaryCell(FontAwesomeIcon icon, Vector4 color, string value, string label, float scale, string? tooltipText = null)
+    {
+        ImGui.TableNextColumn();
+        _uiSharedService.IconText(icon, color);
+        ImGui.SameLine(0f, 6f * scale);
+        using (ImRaii.Group())
+        {
+            using (ImRaii.PushColor(ImGuiCol.Text, color))
+            {
+                ImGui.TextUnformatted(value);
+            }
+
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
+            {
+                ImGui.TextUnformatted(label);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(tooltipText) && ImGui.IsItemHovered())
+        {
+            UiSharedService.DrawLightlessTooltipText(tooltipText, UIColors.Get("LightlessPurple"), wrapEms: 24f);
+        }
+    }
+
+    private static TextureCompressionReviewSummary BuildTextureCompressionReviewSummary(IReadOnlyList<TextureCompressionReviewItem> items)
+    {
+        long originalSize = 0;
+        Dictionary<TextureCompressionTarget, int> targetCounts = [];
+        foreach (var item in items)
+        {
+            originalSize += item.OriginalSize;
+            targetCounts[item.Target] = targetCounts.TryGetValue(item.Target, out var count) ? count + 1 : 1;
+        }
+
+        return new TextureCompressionReviewSummary(items.Count, originalSize, BuildTextureCompressionReviewTargetSummary(targetCounts));
+    }
+
+    private static TextureCompressionReviewTargetSummary BuildTextureCompressionReviewTargetSummary(IReadOnlyDictionary<TextureCompressionTarget, int> targetCounts)
+    {
+        if (targetCounts.Count == 0)
+        {
+            return TextureCompressionReviewTargetSummary.Empty;
+        }
+
+        if (targetCounts.Count == 1)
+        {
+            return new TextureCompressionReviewTargetSummary(targetCounts.Keys.First().ToString(), null);
+        }
+
+        var targets = targetCounts
+            .OrderBy(static pair => pair.Key)
+            .Select(static pair => $"{pair.Key} x{pair.Value:N0}")
+            .ToList();
+
+        return new TextureCompressionReviewTargetSummary("Mixed", string.Join(Environment.NewLine, targets));
+    }
+
+    private void DrawTextureCompressionReviewTable()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        using var table = ImRaii.Table("textureCompressionReviewTable", 5,
+            ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV,
+            new Vector2(-1f, -1f));
+        if (!table)
+        {
+            return;
+        }
+
+        ImGui.TableSetupColumn("Texture", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthFixed, 80f * scale);
+        ImGui.TableSetupColumn("Current", ImGuiTableColumnFlags.WidthFixed, 95f * scale);
+        ImGui.TableSetupColumn("Map", ImGuiTableColumnFlags.WidthFixed, 86f * scale);
+        ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, 105f * scale);
+        ImGui.TableHeadersRow();
+
+        foreach (var item in _textureCompressionReviewItems)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(item.DisplayName);
+            AttachReviewItemPathTooltip(item);
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(item.Target.ToString());
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(item.Format);
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(item.MapKind.ToString());
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(UiSharedService.ByteToString(item.OriginalSize));
+        }
+    }
+
+    private void AttachReviewItemPathTooltip(TextureCompressionReviewItem item)
+    {
+        if (!ImGui.IsItemHovered())
+        {
+            return;
+        }
+
+        UiSharedService.DrawLightlessTooltip(() =>
+        {
+            DrawReviewTooltipPathSection("Will change:", item.PrimaryFilePath, UIColors.Get("LightlessYellow"));
+            if (item.GamePaths.Count > 0)
+            {
+                ImGuiHelpers.ScaledDummy(4);
+                DrawReviewTooltipPathSection("Used by:", string.Join(Environment.NewLine, item.GamePaths), UIColors.Get("LightlessBlue"));
+            }
+        }, UIColors.Get("LightlessPurple"), unscaledFixedWidth: 520f);
+    }
+
+    private static void DrawReviewTooltipPathSection(string label, string pathText, Vector4 labelColor)
+    {
+        UiSharedService.ColorText(label, labelColor);
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudWhite))
+        {
+            UiSharedService.TextWrapped(pathText);
+        }
+    }
+
+    private void CloseTextureCompressionReviewPopup()
+    {
+        CloseTextureCompressionReviewModal();
+        ImGui.CloseCurrentPopup();
+    }
+
+    private void CloseTextureCompressionReviewModal()
+    {
+        _showTextureCompressionReview = false;
+        _textureCompressionReviewOpen = false;
+        _textureCompressionReviewItems = [];
+        _textureCompressionReviewSummary = TextureCompressionReviewSummary.Empty;
     }
 
     private void HandleConversionModal()
@@ -1225,7 +1486,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 var duplicatePaths = entry.FilePaths.Skip(1).ToList();
                 var primaryGamePath = entry.GamePaths.FirstOrDefault() ?? string.Empty;
                 var classificationPath = string.IsNullOrEmpty(primaryGamePath) ? primaryFile : primaryGamePath;
-                var mapKind = _textureMetadataHelper.DetermineMapKind(primaryGamePath, primaryFile);
+                var mapKind = DetermineTextureRowMapKind(entry.GamePaths, primaryFile);
                 var category = TextureMetadataHelper.DetermineCategory(classificationPath);
                 var slot = TextureMetadataHelper.DetermineSlot(category, classificationPath);
                 var format = entry.Format.Value;
@@ -1272,6 +1533,37 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         return new TextureRowBuildResult(rows, validKeys);
     }
 
+    private TextureMapKind DetermineTextureRowMapKind(IReadOnlyList<string> gamePaths, string primaryFile)
+    {
+        TextureMapKind? detected = null;
+        foreach (var gamePath in gamePaths)
+        {
+            if (string.IsNullOrWhiteSpace(gamePath))
+            {
+                continue;
+            }
+
+            var kind = _textureMetadataHelper.DetermineMapKind(gamePath, primaryFile);
+            if (kind == TextureMapKind.Unknown)
+            {
+                continue;
+            }
+
+            if (detected is null)
+            {
+                detected = kind;
+                continue;
+            }
+
+            if (detected.Value != kind)
+            {
+                return TextureMapKind.Unknown;
+            }
+        }
+
+        return detected ?? _textureMetadataHelper.DetermineMapKind(gamePaths.FirstOrDefault(), primaryFile);
+    }
+
     private void InvalidateTextureRows()
     {
         _textureRowsDirty = true;
@@ -1300,10 +1592,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             var entryClone = new Dictionary<string, CharacterAnalyzer.FileDataEntry>(entries.Count, entries.Comparer);
 
-            foreach (var (hash, entry) in entries)
+            foreach (var (entryKey, entry) in entries)
             {
-                entryClone[hash] = new CharacterAnalyzer.FileDataEntry(
-                    hash: hash,
+                entryClone[entryKey] = new CharacterAnalyzer.FileDataEntry(
+                    hash: entry.Hash,
                     fileType: entry.FileType,
                     gamePaths: entry.GamePaths?.ToList() ?? [],
                     filePaths: entry.FilePaths?.ToList() ?? [],
@@ -1522,6 +1814,30 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private sealed record TextureRowBuildResult(
         List<TextureRow> Rows,
         HashSet<string> ValidKeys);
+
+    private readonly record struct TextureCompressionReviewSummary(
+        int FileCount,
+        long OriginalSize,
+        TextureCompressionReviewTargetSummary Target)
+    {
+        public static TextureCompressionReviewSummary Empty { get; } = new(0, 0, TextureCompressionReviewTargetSummary.Empty);
+    }
+
+    private readonly record struct TextureCompressionReviewTargetSummary(
+        string DisplayText,
+        string? TooltipText)
+    {
+        public static TextureCompressionReviewTargetSummary Empty { get; } = new("-", null);
+    }
+
+    private sealed record TextureCompressionReviewItem(
+        string DisplayName,
+        string PrimaryFilePath,
+        IReadOnlyList<string> GamePaths,
+        string Format,
+        TextureMapKind MapKind,
+        TextureCompressionTarget Target,
+        long OriginalSize);
 
     private sealed class TexturePreviewState
     {
@@ -3763,7 +4079,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var label = hasSelection ? $"Compress {activeSelectionCount} selected" : "Compress selected";
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.CompressArrowsAlt, label, 220f * scale))
             {
-                StartTextureConversion();
+                OpenTextureCompressionReview();
             }
         }
         ImGui.SameLine();
@@ -3972,22 +4288,37 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         SetTextureFormatSortMode(nextMode);
     }
 
-    private void StartTextureConversion()
+    private void OpenTextureCompressionReview()
     {
-        if (_conversionTask != null && !_conversionTask.IsCompleted)
+        if (TextureConversionRunning)
         {
             return;
         }
 
+        var reviewItems = BuildTextureCompressionReviewItems();
+        if (reviewItems.Count == 0)
+        {
+            CloseTextureCompressionReviewModal();
+            return;
+        }
+
+        _textureCompressionReviewItems = reviewItems;
+        _textureCompressionReviewSummary = BuildTextureCompressionReviewSummary(reviewItems);
+        _showTextureCompressionReview = true;
+        _textureCompressionReviewOpen = false;
+    }
+
+    private List<TextureCompressionReviewItem> BuildTextureCompressionReviewItems()
+    {
         var selectedRows = _textureRows
             .Where(row => _selectedTextureKeys.Contains(row.Key) && !row.IsAlreadyCompressed)
+            .OrderBy(static row => row.ObjectKind)
+            .ThenBy(static row => row.Slot, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static row => row.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        if (selectedRows.Count == 0)
-        {
-            return;
-        }
 
-        var requests = selectedRows.Select(row =>
+        List<TextureCompressionReviewItem> reviewItems = [];
+        foreach (var row in selectedRows)
         {
             var desiredTarget = _textureSelections.TryGetValue(row.Key, out var selection)
                 ? selection
@@ -3995,8 +4326,35 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             var normalizedTarget = _textureCompressionService.NormalizeTarget(desiredTarget);
             _textureSelections[row.Key] = normalizedTarget;
 
-            return new TextureCompressionRequest(row.PrimaryFilePath, row.DuplicateFilePaths, normalizedTarget);
-        }).ToList();
+            reviewItems.Add(new TextureCompressionReviewItem(
+                row.DisplayName,
+                row.PrimaryFilePath,
+                [.. row.GamePaths],
+                row.Format,
+                row.MapKind,
+                normalizedTarget,
+                row.OriginalSize));
+        }
+
+        return reviewItems;
+    }
+
+    private static List<TextureCompressionRequest> BuildTextureCompressionRequests(IReadOnlyList<TextureCompressionReviewItem> reviewItems)
+        => reviewItems
+            .Select(static item => new TextureCompressionRequest(item.PrimaryFilePath, Array.Empty<string>(), item.Target))
+            .ToList();
+
+    private void StartTextureConversion(List<TextureCompressionRequest> requests)
+    {
+        if (TextureConversionRunning)
+        {
+            return;
+        }
+
+        if (requests.Count == 0)
+        {
+            return;
+        }
 
         _conversionCancellationTokenSource = _conversionCancellationTokenSource.CancelRecreate();
         _conversionTotalJobs = requests.Count;
@@ -4080,6 +4438,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     catch (Exception updateEx)
                     {
                         _logger.LogWarning(updateEx, "Failed to refresh compressed size data after texture conversion.");
+                    }
+                    finally
+                    {
+                        if (!token.IsCancellationRequested)
+                        {
+                            Mediator.Publish(new LocalModdedPathRefreshRequestedMessage());
+                        }
                     }
                 }
             }
@@ -4383,7 +4748,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         foreach (var objectEntries in _characterAnalyzer.LastAnalysis.Values)
         {
-            if (objectEntries.TryGetValue(hash, out var entry))
+            var entry = objectEntries.Values.FirstOrDefault(candidate => string.Equals(candidate.Hash, hash, StringComparison.OrdinalIgnoreCase));
+            if (entry is not null)
             {
                 return entry;
             }

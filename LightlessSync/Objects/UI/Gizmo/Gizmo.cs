@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services;
@@ -54,6 +55,8 @@ internal sealed partial class Gizmo : IDisposable
     private readonly IGameInputSuppressionService   _gameInputSuppressionService;
     private readonly IObjectMutationService         _mutationService;
     private readonly IObjectPlacementResolver       _placementResolver;
+    private readonly IObjectSurfaceTargetService    _surfaceTargetService;
+    private readonly DrawManager                   _drawManager;
 
     public GizmoSettings Settings { get; } = new();
 
@@ -93,12 +96,9 @@ internal sealed partial class Gizmo : IDisposable
     }
 
     private bool RadialActionsPage
-    {
-        get => State.RadialActionsPage;
-        set => State.SetRadialActionsPage(value);
-    }
+        => State.RadialActionsPage;
 
-    private ObjectGizmoRadialTooltipInfo? PendingRadialTooltip
+    private GizmoRadialTooltipInfo? PendingRadialTooltip
     {
         get => State.PendingRadialTooltip;
         set => State.PendingRadialTooltip = value;
@@ -159,34 +159,26 @@ internal sealed partial class Gizmo : IDisposable
     }
 
     private bool SurfaceAlignToNormal
-    {
-        get => Settings.SurfaceAlignToNormal;
-        set
-        {
-            if (Settings.SurfaceAlignToNormal == value)
-            {
-                return;
-            }
-
-            Settings.SurfaceAlignToNormal = value;
-            State.NotifyFrameStateChanged();
-        }
-    }
+        => Settings.SurfaceAlignToNormal;
 
     public Gizmo(
         IGizmoHost host,
+        DrawManager drawManager,
         IGameInputSuppressionService gameInputSuppressionService,
         IObjectMutationService mutationService,
-        IObjectPlacementResolver placementResolver)
+        IObjectPlacementResolver placementResolver,
+        IObjectSurfaceTargetService surfaceTargetService)
     {
         _host = host;
+        _drawManager = drawManager;
         _gameInputSuppressionService = gameInputSuppressionService;
         _mutationService = mutationService;
         _placementResolver = placementResolver;
+        _surfaceTargetService = surfaceTargetService;
     }
 
     public void Dispose()
-        => DisposeObjectGizmoSurfaceDragInputSuppressionLease();
+        => DisposeSurfaceDragInputSuppressionLease();
 
     public void NormalizeMode(IReadOnlyList<ObjectSnapshot> selectedObjects)
     {
@@ -197,19 +189,19 @@ internal sealed partial class Gizmo : IDisposable
 
         if (selectedObjects.Count == 0 && HasActiveTransformDrag)
         {
-            CompleteObjectGizmoDrag();
+            CompleteGizmoDrag();
         }
 
         if (selectedObjects.Count == 0 && SurfaceDragState.IsDragging)
         {
-            CompleteObjectGizmoSurfaceDrag();
+            CompleteGizmoSurfaceDrag();
         }
     }
 
     public void CancelInteractions()
     {
-        CompleteObjectGizmoDrag();
-        CompleteObjectGizmoSurfaceDrag();
+        CompleteGizmoDrag();
+        CompleteGizmoSurfaceDrag();
     }
 
     internal static bool CanUseScaleGizmo(ObjectSnapshot snapshot)
@@ -227,14 +219,14 @@ internal sealed partial class Gizmo : IDisposable
 
         try
         {
-            DrawObjectGizmoFrame(frame);
-            DrawObjectGizmoWheel(frame.Context);
+            DrawGizmoFrame(frame);
+            DrawGizmoWheel(frame.Context);
         }
         finally
         {
             if (PendingRadialTooltip.HasValue)
             {
-                DrawObjectGizmoRadialTooltip(PendingRadialTooltip.Value);
+                DrawGizmoRadialTooltip(PendingRadialTooltip.Value);
                 PendingRadialTooltip = null;
             }
         }
@@ -253,7 +245,7 @@ internal sealed partial class Gizmo : IDisposable
         }
 
         frame = default;
-        if (!TryPrepareObjectGizmoContext(selectedObjects, boundsSnapshots, out var context))
+        if (!TryPrepareGizmoContext(selectedObjects, boundsSnapshots, out var context))
         {
             return false;
         }
@@ -261,8 +253,8 @@ internal sealed partial class Gizmo : IDisposable
         var scale = ImGuiHelpers.GlobalScale;
         if (Mode == GizmoTransformMode.Rotation)
         {
-            var radius = Math.Clamp(GizmoConstants.RotationRingBaseRadius * scale, GizmoConstants.AxisMinScreenLength, GizmoConstants.AxisMaxScreenLength);
-            var rotationProjection = IsObjectGizmoDragActive(context.PrimarySnapshot.Id, GizmoTransformMode.Rotation) && RotationDragState.RotationProjection.HasValue
+            var radius = ResolveObjectAwareScreenSize(GizmoConstants.RotationRingBaseRadius, context.AxisWorldLength, scale);
+            var rotationProjection = IsGizmoDragActive(context.PrimarySnapshot.Id, GizmoTransformMode.Rotation) && RotationDragState.RotationProjection.HasValue
                 ? RotationDragState.RotationProjection.Value
                 : CreateRotationProjectionContext(context, radius);
             frame = new GizmoFrame(context, rotationProjection, ResolveRotationInteractionState(context, rotationProjection, mousePos, scale));
@@ -292,15 +284,15 @@ internal sealed partial class Gizmo : IDisposable
             _host.GetSceneRevision(),
             mousePos);
 
-    private bool TryPrepareObjectGizmoContext(
+    private bool TryPrepareGizmoContext(
         IReadOnlyList<ObjectSnapshot> selectedObjects,
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
-        out ObjectGizmoContext context)
+        out GizmoContext context)
     {
-        if (!TryBuildObjectGizmoContext(selectedObjects, boundsSnapshots, out context))
+        if (!TryBuildGizmoContext(selectedObjects, boundsSnapshots, out context))
         {
-            CompleteObjectGizmoDrag();
-            CompleteObjectGizmoSurfaceDrag();
+            CompleteGizmoDrag();
+            CompleteGizmoSurfaceDrag();
             return false;
         }
 
@@ -308,24 +300,24 @@ internal sealed partial class Gizmo : IDisposable
         return true;
     }
 
-    private void ValidateActiveDragTargets(in ObjectGizmoContext context)
+    private void ValidateActiveDragTargets(in GizmoContext context)
     {
         if (TryGetActiveTransformDragState(out var activeTransformDrag)
             && !activeTransformDrag.Matches(context.PrimarySnapshot.Id, Mode))
         {
-            CompleteObjectGizmoDrag();
+            CompleteGizmoDrag();
         }
 
         if (SurfaceDragState.IsDragging && SurfaceDragState.ObjectId != context.PrimarySnapshot.Id)
         {
-            CompleteObjectGizmoSurfaceDrag();
+            CompleteGizmoSurfaceDrag();
         }
     }
 
-    private bool TryBuildObjectGizmoContext(
+    private bool TryBuildGizmoContext(
         IReadOnlyList<ObjectSnapshot> selectedObjects,
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
-        out ObjectGizmoContext context)
+        out GizmoContext context)
     {
         context = default;
 
@@ -334,7 +326,7 @@ internal sealed partial class Gizmo : IDisposable
             return false;
         }
 
-        if (!ObjectViewportProjectionUtility.TryGetActiveCameraProjection(out var viewProjection, out var viewMatrix, out _))
+        if (!ObjectViewportProjectionUtility.TryGetEditorCameraProjection(out var viewProjection, out var viewMatrix, out _))
         {
             return false;
         }
@@ -356,7 +348,7 @@ internal sealed partial class Gizmo : IDisposable
         var boundsSnapshot = selectedObjects.Count == 1
             ? ObjectSelectionTransformMath.FindBoundsSnapshot(boundsSnapshots, primarySnapshot.Id)
             : null;
-        context = new ObjectGizmoContext(
+        context = new GizmoContext(
             selectedObjects,
             primarySnapshot,
             boundsSnapshots,
@@ -411,20 +403,20 @@ internal sealed partial class Gizmo : IDisposable
         }
     }
 
-    private void DrawObjectGizmoFrame(in GizmoFrame frame)
+    private void DrawGizmoFrame(in GizmoFrame frame)
     {
         switch (Mode)
         {
             case GizmoTransformMode.Translation:
-                DrawLinearObjectGizmo(frame, GizmoTransformMode.Translation);
+                DrawLinearGizmo(frame, GizmoTransformMode.Translation);
                 break;
             case GizmoTransformMode.Rotation:
-                DrawRotationObjectGizmo(frame);
+                DrawRotationGizmo(frame);
                 break;
             case GizmoTransformMode.Scale:
                 if (frame.Context.ScaleSupported)
                 {
-                    DrawLinearObjectGizmo(frame, GizmoTransformMode.Scale);
+                    DrawLinearGizmo(frame, GizmoTransformMode.Scale);
                 }
                 break;
         }
@@ -448,7 +440,7 @@ internal sealed partial class Gizmo : IDisposable
             || Mode == GizmoTransformMode.None
             || HasActiveTransformDrag
             || SurfaceDragState.IsDragging
-            || IsObjectGizmoWheelOpen())
+            || IsGizmoWheelOpen())
         {
             return false;
         }
@@ -456,10 +448,11 @@ internal sealed partial class Gizmo : IDisposable
         return TryBuildCurrentFrame(activeSelectedObjects, boundsSnapshots, mousePos, out frame);
     }
 
-    private void DrawLinearObjectGizmo(in GizmoFrame frame, GizmoTransformMode mode)
+    private void DrawLinearGizmo(in GizmoFrame frame, GizmoTransformMode mode)
     {
         var context = frame.Context;
         var drawList = ImGui.GetForegroundDrawList();
+        var batch = _drawManager.BeginPass(DrawPassKind.Gizmo, "Gizmo", DrawLayer.Foreground);
         var scale = ImGuiHelpers.GlobalScale;
         var axisCount = frame.AxisCount;
         var interaction = frame.LinearInteraction;
@@ -478,14 +471,14 @@ internal sealed partial class Gizmo : IDisposable
                     ? common.ActiveAxis
                     : interaction.HoveredAxis
                 : GizmoAxis.None;
-            DrawTranslationSnapGrid(drawList, context, scale, preferredAxis);
+            DrawTranslationSnapGrid(context, scale, preferredAxis);
         }
 
         var centerGlowRadius = GizmoConstants.CenterPointRadius * GizmoConstants.CenterGlowRadiusMultiplier * scale;
-        drawList.AddCircleFilled(
+        batch.AddScreenCircleFilled(
             context.ScreenPos,
             centerGlowRadius,
-            ImGui.GetColorU32(ObjectEditorColors.Color(0f, 0f, 0f, GizmoConstants.CenterGlowOpacity)),
+            EditorColors.Color(0f, 0f, 0f, GizmoConstants.CenterGlowOpacity),
             64);
 
         if (common.DragActive && mode == GizmoTransformMode.Translation)
@@ -498,7 +491,7 @@ internal sealed partial class Gizmo : IDisposable
                     continue;
                 }
 
-                DrawSuppressedGizmoAxis(drawList, suppressedState, scale);
+                DrawSuppressedGizmoAxis(batch, suppressedState);
             }
         }
 
@@ -515,31 +508,40 @@ internal sealed partial class Gizmo : IDisposable
                             && state.Axis == interaction.HoveredAxis;
 
             var axisColor = common.DragActive && isActive
-                ? ObjectEditorColors.GizmoTranslationDragActive
+                ? EditorColors.GizmoTranslationDragActive
                 : GetAxisColorVector(state.Axis, isActive, isHovered);
             var glowColor = common.DragActive && isActive
-                ? ObjectEditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.45f)
+                ? EditorColors.Color(axisColor.X, axisColor.Y, axisColor.Z, 0.45f)
                 : GetAxisGlowColorVector(state.Axis, isActive);
+            var visualScale = state.VisualScale;
             var trimmedEnd = mode == GizmoTransformMode.Translation
-                ? GetTrimmedGizmoEndpoint(state, scale)
+                ? GetTrimmedGizmoEndpoint(state, visualScale)
                 : state.ScreenEnd;
 
-            drawList.AddLine(state.ScreenStart, trimmedEnd, ImGui.GetColorU32(glowColor), GizmoConstants.AxisLineThickness * scale * GizmoConstants.AxisGlowThicknessMultiplier);
-            drawList.AddLine(state.ScreenStart, trimmedEnd, ImGui.GetColorU32(axisColor), GizmoConstants.AxisLineThickness * scale);
+            batch.AddScreenLine(
+                state.ScreenStart,
+                trimmedEnd,
+                glowColor,
+                GizmoConstants.AxisLineThickness * visualScale * GizmoConstants.AxisGlowThicknessMultiplier);
+            batch.AddScreenLine(
+                state.ScreenStart,
+                trimmedEnd,
+                axisColor,
+                GizmoConstants.AxisLineThickness * visualScale);
 
             if (mode == GizmoTransformMode.Scale)
             {
-                DrawScaleHandle(drawList, state.ScreenEnd, scale, axisColor, isActive, isHovered);
+                DrawScaleHandle(batch, state.ScreenEnd, visualScale, axisColor, isActive, isHovered);
             }
             else
             {
-                DrawAxisArrowhead(drawList, state, scale, axisColor);
+                DrawAxisArrowhead(batch, state, visualScale, axisColor);
             }
 
-            DrawAxisLabel(drawList, state, scale, axisColor, AxisLabel(state.Axis), isActive, isHovered);
+            DrawAxisLabel(drawList, state, visualScale, axisColor, AxisLabel(state.Axis), isActive, isHovered);
         }
 
-        DrawCommonModeOverlay(drawList, context, scale, common.CenterHovered, common.SurfaceDragActive);
+        DrawCommonModeElements(batch, drawList, context, scale, common.CenterHovered, common.SurfaceDragActive);
 
         if (interaction.CanStartAxisDrag || common.CanStartSurfaceDrag)
         {
@@ -554,18 +556,20 @@ internal sealed partial class Gizmo : IDisposable
             BeginLinearGizmoDrag(context, interaction.HoveredAxis, interaction.HoveredAxisState, mode);
         }
 
-        if (HandleObjectGizmoDragLifecycle(context, mode) && mode == GizmoTransformMode.Translation)
+        if (HandleGizmoDragLifecycle(context, mode) && mode == GizmoTransformMode.Translation)
         {
-            DrawTranslationDragPath(drawList, context, scale);
+            DrawTranslationDragPath(context, scale);
         }
 
         HandleCommonModeTail(context, common.PointerInRegion, interaction.AxisHovered, common.CenterHovered, common.SurfaceDragActive);
+        _drawManager.DrawLayer(context.ViewportPos, context.ViewportSize, DrawLayer.Foreground, ImGui.GetStyle().Alpha);
     }
 
-    private void DrawRotationObjectGizmo(in GizmoFrame frame)
+    private void DrawRotationGizmo(in GizmoFrame frame)
     {
         var context = frame.Context;
         var drawList = ImGui.GetForegroundDrawList();
+        var batch = _drawManager.BeginPass(DrawPassKind.Gizmo, "Gizmo", DrawLayer.Foreground);
         var scale = ImGuiHelpers.GlobalScale;
         var rotationProjection = frame.RotationProjection;
         var interaction = frame.RotationInteraction;
@@ -579,36 +583,23 @@ internal sealed partial class Gizmo : IDisposable
 
         if (common.SurfaceDragActive)
         {
-            DrawTranslationSnapGrid(drawList, context, scale, GizmoAxis.None);
+            DrawTranslationSnapGrid(context, scale, GizmoAxis.None);
         }
 
-        var radius = rotationProjection.ScreenRadius;
-        drawList.AddCircleFilled(
+        DrawRotationAxes(batch, rotationProjection, scale, common, interaction.HoverState, RotationAxisSegmentPass.Hidden);
+
+        var radius = rotationProjection.VisualRadius + (GizmoConstants.RotationRingThickness * scale);
+        batch.AddScreenCircleFilled(
             context.ScreenPos,
             radius,
-            ImGui.GetColorU32(ObjectEditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationBackgroundAlpha)),
+            EditorColors.Color(0f, 0f, 0f, GizmoConstants.RotationBackgroundAlpha),
             96);
 
-        for (var index = 0; index < 3; ++index)
-        {
-            var axis = (GizmoAxis)(index + 1);
-            if (common.DragActive && axis != common.ActiveAxis)
-            {
-                continue;
-            }
-
-            DrawRotationAxisPath(
-                drawList,
-                rotationProjection,
-                GizmoConstants.RotationRingThickness * scale,
-                axis,
-                isActive: common.DragActive && axis == common.ActiveAxis,
-                isHovered: common.Phase == GizmoInteractionPhase.HoverAxis && axis == interaction.HoverState.Axis);
-        }
+        DrawRotationAxes(batch, rotationProjection, scale, common, interaction.HoverState, RotationAxisSegmentPass.Visible);
 
         if (common.DragActive)
         {
-            DrawRotationDragHighlight(drawList, rotationProjection, scale);
+            DrawRotationDragHighlight(batch, rotationProjection, scale);
         }
 
         var snapPolicy = ResolveActiveTransformSnapPolicy(context);
@@ -624,34 +615,34 @@ internal sealed partial class Gizmo : IDisposable
                 var tickAngleOffset = common.DragActive && RotationDragState.RotationDragStartAngle.HasValue
                     ? RotationDragState.RotationDragStartAngle.Value
                     : 0f;
-                DrawRotationSnapTicks(drawList, rotationProjection, scale, tickAxis, snapPolicy.RotationStepDegrees, tickAngleOffset);
+                DrawRotationSnapTicks(batch, rotationProjection, scale, tickAxis, snapPolicy.RotationStepDegrees, tickAngleOffset);
             }
         }
 
         if (common.Phase == GizmoInteractionPhase.HoverAxis && interaction.HoverState.HasPoint)
         {
-            drawList.AddCircle(
+            batch.AddScreenCircle(
                 interaction.HoverState.ScreenPoint,
                 GizmoConstants.RotationHoverIndicatorRadius * scale,
-                GetAxisColor(interaction.HoverState.Axis, false, true),
-                48,
-                GizmoConstants.RotationHoverIndicatorThickness * scale);
+                GetAxisColorVector(interaction.HoverState.Axis, false, true),
+                GizmoConstants.RotationHoverIndicatorThickness * scale,
+                48);
         }
         else if (common.DragActive && RotationDragState.RotationDragStartAngle.HasValue)
         {
             var axisDirection = ResolveAxisWorldDirection(RotationDragState.ActiveAxis, rotationProjection.Rotation, rotationProjection.UseWorldSpace);
-            var dragIndicator = ObjectGizmoRotationMath.ProjectAxisPoint(
+            var dragIndicator = GizmoRotationMath.ProjectAxisPoint(
                 CreateRotationMathProjection(rotationProjection),
                 axisDirection,
-                ObjectGizmoRotationMath.NormalizeAngle(RotationDragState.RotationDragStartAngle.Value));
-            drawList.AddCircleFilled(
+                GizmoRotationMath.NormalizeAngle(RotationDragState.RotationDragStartAngle.Value));
+            batch.AddScreenCircleFilled(
                 dragIndicator,
                 GizmoConstants.RotationDragIndicatorRadius * scale,
-                GetAxisColor(RotationDragState.ActiveAxis, true, false),
+                GetAxisColorVector(RotationDragState.ActiveAxis, true, false),
                 48);
         }
 
-        DrawCommonModeOverlay(drawList, context, scale, common.CenterHovered, common.SurfaceDragActive);
+        DrawCommonModeElements(batch, drawList, context, scale, common.CenterHovered, common.SurfaceDragActive);
 
         if (interaction.CanStartRotationDrag || common.CanStartSurfaceDrag)
         {
@@ -666,26 +657,28 @@ internal sealed partial class Gizmo : IDisposable
             BeginRotationGizmoDrag(context, interaction.HoverState.Axis, interaction.HoverState, rotationProjection);
         }
 
-        HandleObjectGizmoDragLifecycle(context, GizmoTransformMode.Rotation);
+        HandleGizmoDragLifecycle(context, GizmoTransformMode.Rotation);
         HandleCommonModeTail(context, common.PointerInRegion, interaction.AxisHovered, common.CenterHovered, common.SurfaceDragActive);
+        _drawManager.DrawLayer(context.ViewportPos, context.ViewportSize, DrawLayer.Foreground, ImGui.GetStyle().Alpha);
     }
 
-    private void DrawCommonModeOverlay(
+    private void DrawCommonModeElements(
+        DrawBatch batch,
         ImDrawListPtr drawList,
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         float scale,
         bool centerHovered,
         bool surfaceDragActive)
     {
-        DrawCircularCenterHandle(drawList, context.ScreenPos, scale, centerHovered, surfaceDragActive, SurfaceAlignToNormal);
-        DrawObjectGizmoLabel(drawList, context, scale);
+        DrawCircularCenterHandle(batch, context.ScreenPos, scale, centerHovered, surfaceDragActive, SurfaceAlignToNormal);
+        DrawGizmoLabel(drawList, context, scale);
         if (centerHovered)
         {
             ImGui.SetTooltip(GizmoConstants.SurfaceDragTooltip);
         }
     }
 
-    private bool TryStartSurfaceDragIfRequested(in ObjectGizmoContext context, bool canStartSurfaceDrag)
+    private bool TryStartSurfaceDragIfRequested(in GizmoContext context, bool canStartSurfaceDrag)
     {
         if (!canStartSurfaceDrag || !ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
@@ -693,25 +686,25 @@ internal sealed partial class Gizmo : IDisposable
         }
 
         ImGui.SetNextFrameWantCaptureMouse(true);
-        BeginObjectGizmoSurfaceDrag(context);
+        BeginGizmoSurfaceDrag(context);
         return true;
     }
 
     private void HandleCommonModeTail(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         bool pointerInRegion,
         bool hasHoveredModeTarget,
         bool centerHovered,
         bool surfaceDragActive)
     {
-        HandleObjectGizmoSurfaceDragLifecycle(context);
-        HandleObjectGizmoRadialInput(pointerInRegion || hasHoveredModeTarget || centerHovered || surfaceDragActive);
+        HandleGizmoSurfaceDragLifecycle(context);
+        HandleGizmoRadialInput(pointerInRegion || hasHoveredModeTarget || centerHovered || surfaceDragActive);
     }
 
-    private bool IsObjectGizmoWheelOpen()
+    private bool IsGizmoWheelOpen()
         => ImGui.IsPopupOpen(GizmoConstants.WheelPopupId);
 
-    private bool IsObjectGizmoDragActive(Guid objectId, GizmoTransformMode mode)
+    private bool IsGizmoDragActive(Guid objectId, GizmoTransformMode mode)
         => mode switch
         {
             GizmoTransformMode.Translation => TranslationDragState.Matches(objectId, mode),
@@ -734,16 +727,16 @@ internal sealed partial class Gizmo : IDisposable
         return false;
     }
 
-    private bool IsObjectGizmoSurfaceDragActive(Guid objectId)
+    private bool IsGizmoSurfaceDragActive(Guid objectId)
         => SurfaceDragState.IsDragging
            && SurfaceDragState.ObjectId == objectId;
 
     private static bool ResolveTransformSnapActive(bool alwaysEnabled)
         => alwaysEnabled
-            ? !ObjectGizmoInputUtility.IsPrecisionSnapModifierActive()
-            : ObjectGizmoInputUtility.IsPrecisionSnapModifierActive();
+            ? !GizmoInputUtility.IsPrecisionSnapModifierActive()
+            : GizmoInputUtility.IsPrecisionSnapModifierActive();
 
-    private GizmoTransformSnapPolicy ResolveActiveTransformSnapPolicy(in ObjectGizmoContext context)
+    private GizmoTransformSnapPolicy ResolveActiveTransformSnapPolicy(in GizmoContext context)
     {
         if (TranslationDragState.Matches(context.PrimarySnapshot.Id, GizmoTransformMode.Translation))
         {
@@ -783,12 +776,12 @@ internal sealed partial class Gizmo : IDisposable
         };
 
     private static ObjectSnapBasis WorldTransformSnapBasis
-        => ObjectGizmoSnapBasisUtility.World;
+        => GizmoSnapBasisUtility.World;
 
     private static ObjectSnapBasis CreateLocalTransformSnapBasis(Quaternion rotation)
-        => ObjectGizmoSnapBasisUtility.CreateLocal(rotation);
+        => GizmoSnapBasisUtility.CreateLocal(rotation);
 
-    private static ObjectSnapBasis ResolvePreviewPositionSnapBasis(in ObjectGizmoContext context)
+    private static ObjectSnapBasis ResolvePreviewPositionSnapBasis(in GizmoContext context)
         => context.UseWorldSpace
             ? WorldTransformSnapBasis
             : CreateLocalTransformSnapBasis(context.Rotation);

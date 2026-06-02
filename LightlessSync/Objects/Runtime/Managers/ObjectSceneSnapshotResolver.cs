@@ -87,10 +87,7 @@ internal sealed class ObjectSceneSnapshotResolver : IObjectSceneSnapshotResolver
             return;
         }
 
-        var source = new ObjectSceneSource(
-            ObjectSceneSourceKind.DefaultLayout,
-            defaultLayout.Id,
-            defaultLayout.Id.ToString("D"));
+        var source = ObjectSceneSource.CreateDefaultLayout(defaultLayout.Id);
 
         AppendLoadRequests(
             requests,
@@ -103,10 +100,7 @@ internal sealed class ObjectSceneSnapshotResolver : IObjectSceneSnapshotResolver
     {
         foreach (var temporaryLayout in _layoutManager.GetTemporaryLayouts())
         {
-            var source = new ObjectSceneSource(
-                ObjectSceneSourceKind.TemporaryLayout,
-                null,
-                temporaryLayout.SourceKey);
+            var source = ObjectSceneSource.CreateTemporaryLayout(temporaryLayout.SourceKey);
 
             AppendLoadRequests(
                 requests,

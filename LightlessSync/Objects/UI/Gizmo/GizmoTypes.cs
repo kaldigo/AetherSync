@@ -8,6 +8,7 @@ namespace LightlessSync.Objects.UI;
 internal readonly record struct RotationProjectionContext(
     Vector2 Center,
     float ScreenRadius,
+    float VisualRadius,
     float WorldRadius,
     Vector3 WorldPosition,
     Matrix4x4 ViewProjection,
@@ -26,7 +27,7 @@ internal readonly record struct TranslationDragPlaneContext(
     Vector2 ViewportPos,
     Vector2 ViewportSize);
 
-internal readonly record struct ObjectGizmoContext(
+internal readonly record struct GizmoContext(
     IReadOnlyList<ObjectSnapshot> SelectedSnapshots,
     ObjectSnapshot PrimarySnapshot,
     IReadOnlyList<ObjectBoundsSnapshot> BoundsSnapshots,
@@ -47,14 +48,14 @@ internal readonly record struct ObjectGizmoContext(
     public int SelectionCount => SelectedSnapshots.Count;
 }
 
-internal readonly struct ObjectGizmoSelectionEntry
+internal readonly struct GizmoSelectionEntry
 {
-    public ObjectGizmoSelectionEntry(ObjectSnapshot snapshot, Vector3 pivotOffset, Quaternion startRotationQuaternion)
+    public GizmoSelectionEntry(ObjectSnapshot snapshot, Vector3 pivotOffset, Quaternion startRotationQuaternion)
         : this(snapshot, pivotOffset, startRotationQuaternion, false, default, default)
     {
     }
 
-    public ObjectGizmoSelectionEntry(
+    public GizmoSelectionEntry(
         ObjectSnapshot snapshot,
         Vector3 pivotOffset,
         Quaternion startRotationQuaternion,
@@ -96,7 +97,8 @@ internal readonly record struct GizmoAxisVisualState(
     Vector3 WorldDirection,
     float WorldLength,
     Vector2 ScreenDirection,
-    float ScreenLength)
+    float ScreenLength,
+    float VisualScale)
 {
     public static readonly GizmoAxisVisualState None = new(
         GizmoAxis.None,
@@ -105,7 +107,8 @@ internal readonly record struct GizmoAxisVisualState(
         default,
         0f,
         default,
-        0f);
+        0f,
+        1f);
 
     public bool IsValid
         => Axis != GizmoAxis.None;
@@ -146,9 +149,6 @@ internal static class GizmoInteractionPhaseExtensions
 
     public static bool IsSurfaceDrag(this GizmoInteractionPhase phase)
         => phase == GizmoInteractionPhase.SurfaceDrag;
-
-    public static bool IsWheelOpen(this GizmoInteractionPhase phase)
-        => phase == GizmoInteractionPhase.RadialMenu;
 
     public static bool ShouldCaptureMouse(this GizmoInteractionPhase phase)
         => phase is GizmoInteractionPhase.HoverAxis or GizmoInteractionPhase.HoverCenter or GizmoInteractionPhase.TransformDrag;
@@ -209,9 +209,6 @@ internal readonly record struct GizmoInteractionState(
     public bool SurfaceDragActive
         => Phase.IsSurfaceDrag();
 
-    public bool WheelOpen
-        => Phase.IsWheelOpen();
-
     public bool ShouldCaptureMouse
         => Phase.ShouldCaptureMouse();
 
@@ -241,7 +238,7 @@ internal readonly record struct GizmoRotationInteractionState(
 internal readonly struct GizmoFrame
 {
     public GizmoFrame(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         int axisCount,
         in GizmoLinearInteractionState linearInteraction)
     {
@@ -250,12 +247,11 @@ internal readonly struct GizmoFrame
         LinearInteraction = linearInteraction;
         RotationProjection = default;
         RotationInteraction = default;
-        HasLinearFrame = true;
         HasRotationFrame = false;
     }
 
     public GizmoFrame(
-        in ObjectGizmoContext context,
+        in GizmoContext context,
         in RotationProjectionContext rotationProjection,
         in GizmoRotationInteractionState rotationInteraction)
     {
@@ -264,11 +260,10 @@ internal readonly struct GizmoFrame
         LinearInteraction = default;
         RotationProjection = rotationProjection;
         RotationInteraction = rotationInteraction;
-        HasLinearFrame = false;
         HasRotationFrame = true;
     }
 
-    public ObjectGizmoContext Context { get; }
+    public GizmoContext Context { get; }
 
     public int AxisCount { get; }
 
@@ -277,8 +272,6 @@ internal readonly struct GizmoFrame
     public RotationProjectionContext RotationProjection { get; }
 
     public GizmoRotationInteractionState RotationInteraction { get; }
-
-    public bool HasLinearFrame { get; }
 
     public bool HasRotationFrame { get; }
 
@@ -413,7 +406,7 @@ internal readonly struct GizmoTransformSnapPolicy
             : ObjectTransformSnapUtility.SnapScale(scale, ScaleStep);
 }
 
-internal readonly record struct ObjectGizmoWheelSegment(
+internal readonly record struct GizmoWheelSegment(
     FontAwesomeIcon Icon,
     string Tooltip,
     Vector4 Color,
@@ -421,6 +414,6 @@ internal readonly record struct ObjectGizmoWheelSegment(
     bool IsEnabled,
     Action OnClick);
 
-internal readonly record struct ObjectGizmoRadialTooltipInfo(
+internal readonly record struct GizmoRadialTooltipInfo(
     Vector2 MousePosition,
     string Title);

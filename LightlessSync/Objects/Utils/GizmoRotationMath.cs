@@ -2,8 +2,10 @@ using System.Numerics;
 
 namespace LightlessSync.Objects.Utils;
 
-internal static class ObjectGizmoRotationMath
+internal static class GizmoRotationMath
 {
+    private const float MinimumWorldRadius = 0.001f;
+
     internal readonly record struct Projection(
         Vector2 Center,
         float ScreenRadius,
@@ -28,12 +30,12 @@ internal static class ObjectGizmoRotationMath
             : projection.Center;
     }
 
-    /// <summary> projects one rotation ring point to screen space and reports visibility </summary>
+    /// <summary> projects one rotation ring point to screen space and reports near side visibility </summary>
     /// <param name="projection">the active projection input</param>
     /// <param name="axisDirection">the world space rotation axis direction</param>
     /// <param name="angle">the ring angle in radians</param>
     /// <param name="screenPoint">the projected screen point</param>
-    /// <param name="isVisible">whether the point is in front of the camera</param>
+    /// <param name="isVisible">whether the point is on the camera facing side of the ring</param>
     /// <returns>true when the point projected successfully</returns>
     public static bool TryProjectAxisPoint(
         in Projection projection,
@@ -44,7 +46,7 @@ internal static class ObjectGizmoRotationMath
     {
         screenPoint = projection.Center;
         isVisible = false;
-        if (axisDirection.LengthSquared() <= 0.0001f
+        if (!ObjectMathUtility.HasLength(axisDirection)
             || projection.WorldRadius <= float.Epsilon
             || projection.ScreenRadius <= float.Epsilon)
         {
@@ -68,8 +70,7 @@ internal static class ObjectGizmoRotationMath
             return false;
         }
 
-        var projectedClip = Vector4.Transform(new Vector4(worldPoint, 1f), projection.ViewProjection);
-        isVisible = projectedClip.W > 0f;
+        isVisible = IsNearCameraSide(projection, worldPoint);
         return true;
     }
 
@@ -90,7 +91,7 @@ internal static class ObjectGizmoRotationMath
         out float angle)
     {
         angle = 0f;
-        if (axisDirection.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(axisDirection))
         {
             return false;
         }
@@ -167,8 +168,8 @@ internal static class ObjectGizmoRotationMath
                 : upRadius;
         }
 
-        return resolvedRadius.HasValue
-            ? Math.Clamp(resolvedRadius.Value, 0.05f, Math.Max(referenceWorldRadius * 8f, 0.5f))
+        return resolvedRadius.HasValue && float.IsFinite(resolvedRadius.Value) && resolvedRadius.Value > 0f
+            ? MathF.Max(resolvedRadius.Value, MinimumWorldRadius)
             : referenceWorldRadius;
     }
 
@@ -269,7 +270,7 @@ internal static class ObjectGizmoRotationMath
         planeX = Vector3.Zero;
         planeY = Vector3.Zero;
 
-        if (axisDirection.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(axisDirection))
         {
             return false;
         }
@@ -280,35 +281,45 @@ internal static class ObjectGizmoRotationMath
             tangent = Vector3.Cross(axisDirection, projection.CameraViewDirection.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f && projection.CameraRight.HasValue)
+        if (!ObjectMathUtility.HasLength(tangent) && projection.CameraRight.HasValue)
         {
             tangent = Vector3.Cross(axisDirection, projection.CameraRight.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f && projection.CameraUp.HasValue)
+        if (!ObjectMathUtility.HasLength(tangent) && projection.CameraUp.HasValue)
         {
             tangent = Vector3.Cross(axisDirection, projection.CameraUp.Value);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.HasLength(tangent))
         {
             tangent = Vector3.Cross(axisDirection, MathF.Abs(axisDirection.Y) < 0.95f ? Vector3.UnitY : Vector3.UnitX);
         }
 
-        if (tangent.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.TryNormalize(tangent, out planeX))
         {
             return false;
         }
 
-        planeX = Vector3.Normalize(tangent);
         planeY = Vector3.Cross(axisDirection, planeX);
-        if (planeY.LengthSquared() <= 0.0001f)
+        if (!ObjectMathUtility.TryNormalize(planeY, out planeY))
         {
             return false;
         }
 
-        planeY = Vector3.Normalize(planeY);
         return true;
+    }
+
+    private static bool IsNearCameraSide(in Projection projection, Vector3 worldPoint)
+    {
+        if (!projection.CameraViewDirection.HasValue
+            || !ObjectMathUtility.TryNormalize(projection.CameraViewDirection.Value, out var cameraDirection))
+        {
+            return true;
+        }
+
+        var offset = worldPoint - projection.WorldPosition;
+        return !ObjectMathUtility.HasLength(offset) || Vector3.Dot(offset, cameraDirection) >= -0.0001f;
     }
 
     private static bool TryResolveWorldRadius(

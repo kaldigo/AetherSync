@@ -82,7 +82,7 @@ internal sealed class SqpackIndexFile
     public IReadOnlyList<SqpackIndex2EntryKey> Index2Entries { get; }
     public IReadOnlyList<SqpackNamedPath> NamedPaths { get; }
 
-    public static SqpackIndexFile Read(string path)
+    public static SqpackIndexFile Read(string path, CancellationToken cancellationToken = default)
     {
         int indexId = ParseIndexId(path);
         using FileStream stream = File.OpenRead(path);
@@ -99,15 +99,15 @@ internal sealed class SqpackIndexFile
         fileInfo.Validate(stream.Length);
 
         IReadOnlyList<SqpackIndex1EntryKey> index1Entries = fileInfo.IndexType == 0
-            ? ReadIndex1Entries(reader, fileInfo, indexId)
+            ? ReadIndex1Entries(reader, fileInfo, indexId, cancellationToken)
             : [];
         IReadOnlyList<SqpackIndex2EntryKey> index2Entries = fileInfo.IndexType == 2
-            ? ReadIndex2Entries(reader, fileInfo, indexId)
+            ? ReadIndex2Entries(reader, fileInfo, indexId, cancellationToken)
             : [];
         IReadOnlyList<SqpackNamedPath> namedPaths = fileInfo.IndexType switch
         {
-            0 => ReadNamedPaths64(reader, fileInfo),
-            2 => ReadNamedPaths32(reader, fileInfo),
+            0 => ReadNamedPaths64(reader, fileInfo, cancellationToken),
+            2 => ReadNamedPaths32(reader, fileInfo, cancellationToken),
             _ => [],
         };
 
@@ -149,7 +149,8 @@ internal sealed class SqpackIndexFile
     private static IReadOnlyList<SqpackIndex1EntryKey> ReadIndex1Entries(
         SqpackBinaryReader reader,
         HeaderFileInfo fileInfo,
-        int indexId)
+        int indexId,
+        CancellationToken cancellationToken)
     {
         int entryCount = checked((int)(fileInfo.IndexDataSize / Index1EntrySize));
         List<SqpackIndex1EntryKey> entries = new(entryCount);
@@ -157,6 +158,7 @@ internal sealed class SqpackIndexFile
         reader.BaseStream.Seek(fileInfo.IndexDataOffset, SeekOrigin.Begin);
         for (int i = 0; i < entryCount; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ulong hash = reader.ReadUInt64();
             _ = reader.ReadUInt32();
             _ = reader.ReadUInt32();
@@ -177,7 +179,8 @@ internal sealed class SqpackIndexFile
     private static IReadOnlyList<SqpackIndex2EntryKey> ReadIndex2Entries(
         SqpackBinaryReader reader,
         HeaderFileInfo fileInfo,
-        int indexId)
+        int indexId,
+        CancellationToken cancellationToken)
     {
         int entryCount = checked((int)(fileInfo.IndexDataSize / Index2EntrySize));
         List<SqpackIndex2EntryKey> entries = new(entryCount);
@@ -185,6 +188,7 @@ internal sealed class SqpackIndexFile
         reader.BaseStream.Seek(fileInfo.IndexDataOffset, SeekOrigin.Begin);
         for (int i = 0; i < entryCount; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             uint hash = reader.ReadUInt32();
             _ = reader.ReadUInt32();
             if (hash == uint.MaxValue || indexId < 0)
@@ -200,7 +204,8 @@ internal sealed class SqpackIndexFile
 
     private static IReadOnlyList<SqpackNamedPath> ReadNamedPaths64(
         SqpackBinaryReader reader,
-        HeaderFileInfo fileInfo)
+        HeaderFileInfo fileInfo,
+        CancellationToken cancellationToken)
     {
         int namedPathCount = checked((int)(fileInfo.CollisionSize / NamedPathRecordSize));
         List<SqpackNamedPath> namedPaths = new(namedPathCount);
@@ -208,6 +213,7 @@ internal sealed class SqpackIndexFile
         reader.BaseStream.Seek(fileInfo.CollisionOffset, SeekOrigin.Begin);
         for (int i = 0; i < namedPathCount; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Collision64 entry = Collision64.Read(reader);
             if (entry.Hash == ulong.MaxValue || string.IsNullOrWhiteSpace(entry.Path))
             {
@@ -222,7 +228,8 @@ internal sealed class SqpackIndexFile
 
     private static IReadOnlyList<SqpackNamedPath> ReadNamedPaths32(
         SqpackBinaryReader reader,
-        HeaderFileInfo fileInfo)
+        HeaderFileInfo fileInfo,
+        CancellationToken cancellationToken)
     {
         int namedPathCount = checked((int)(fileInfo.CollisionSize / NamedPathRecordSize));
         List<SqpackNamedPath> namedPaths = new(namedPathCount);
@@ -230,6 +237,7 @@ internal sealed class SqpackIndexFile
         reader.BaseStream.Seek(fileInfo.CollisionOffset, SeekOrigin.Begin);
         for (int i = 0; i < namedPathCount; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Collision32 entry = Collision32.Read(reader);
             if (entry.Hash == uint.MaxValue || string.IsNullOrWhiteSpace(entry.Path))
             {

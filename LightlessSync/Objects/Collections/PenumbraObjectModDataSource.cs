@@ -2,11 +2,11 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Objects.Assets;
+using LightlessSync.Objects.Filesystem.Watching;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using Penumbra.Api.Enums;
 using Penumbra.Api.Helpers;
 using Penumbra.Api.IpcSubscribers;
 using System.Collections.Immutable;
@@ -30,7 +30,6 @@ internal enum PenumbraModGroupType
     Single,
     Multi,
     Combining,
-    Complex,
     Imc,
 }
 
@@ -52,6 +51,11 @@ internal interface IObjectModDataSource : IDisposable
     /// <summary> gets the current installed Penumbra mod inventory snapshot </summary>
     IReadOnlyList<ObjectAvailableMod> GetInstalledMods();
 
+    /// <summary> gets editable Penumbra option groups for one assigned mod </summary>
+    /// <param name="entry">the assigned mod settings entry</param>
+    /// <returns>a settings view containing only group types object collections can apply</returns>
+    ObjectCollectionModSettingsView GetModSettings(ObjectCollectionModSettings entry);
+
     /// <summary> resolves effective object redirects for requested paths from assigned Penumbra mods without mutating Penumbra collections </summary>
     /// <param name="collection">the authored object collection to resolve</param>
     /// <param name="requestedPaths">the normalized requested game paths to resolve</param>
@@ -68,9 +72,9 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     private const int PenumbraOptionMaskBitCount = sizeof(ulong) * 8;
     private const int PenumbraMaxMultiOptions = 32;
     private const int PenumbraMaxCombiningOptions = 8;
-    private const int PenumbraMaxComplexOptions = PenumbraMaxMultiOptions;
     private const int PenumbraOwnedFileReadRetryCount = 3;
     private const int PenumbraOwnedFileReadRetryDelayMs = 25;
+    private static readonly TimeSpan ModDirectoryWatchDebounceDelay = TimeSpan.FromMilliseconds(650);
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -132,8 +136,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             Dictionary<string, string> normalizedData = new(StringComparer.OrdinalIgnoreCase);
             foreach ((string requestedPath, string? mappedPath) in data)
             {
-                string normalizedRequestedPath = ObjectPathRules.NormalizeGamePath(requestedPath);
-                if (normalizedRequestedPath.Length == 0)
+                if (!ObjectPathRules.TryNormalizeGamePath(requestedPath, out string normalizedRequestedPath))
                 {
                     continue;
                 }
@@ -278,23 +281,26 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     private readonly EventSubscriber<string> _modAdded;
     private readonly EventSubscriber<string> _modDeleted;
     private readonly EventSubscriber<string, string> _modMoved;
+    private readonly IObjectFileWatcherService _fileWatcherService;
     private readonly Lock _stateLock = new();
 
     private IReadOnlyList<ObjectAvailableMod> _installedMods = [];
     private bool _inventoryLoaded;
     private readonly Dictionary<string, CachedModJson> _modJsonCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _resolvedModRootsByDirectory = new(StringComparer.OrdinalIgnoreCase);
-    private FileSystemWatcher? _modDirectoryWatcher;
+    private IObjectFileWatchSubscription? _modDirectoryWatchSubscription;
     private string _watchedModDirectoryRoot = string.Empty;
 
     public PenumbraObjectModDataSource(
         ILogger<PenumbraObjectModDataSource> logger,
         IDalamudPluginInterface pluginInterface,
         IpcCallerPenumbra penumbra,
+        IObjectFileWatcherService fileWatcherService,
         LightlessMediator mediator)
         : base(logger, mediator)
     {
         _penumbra = penumbra;
+        _fileWatcherService = fileWatcherService;
         _getModList = new GetModList(pluginInterface);
         _getModListAdapter = new GetModListAdapter(pluginInterface);
         _modAdded = ModAdded.Subscriber(pluginInterface, modDirectory
@@ -332,6 +338,57 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         }
     }
 
+    public ObjectCollectionModSettingsView GetModSettings(ObjectCollectionModSettings entry)
+    {
+        switch (_penumbra.State)
+        {
+            case IpcConnectionState.Available:
+                break;
+            case IpcConnectionState.NotReady:
+                return CreateModSettingsView(ObjectCollectionResolveState.WaitingForPenumbra, "Penumbra is not ready yet");
+            case IpcConnectionState.MissingPlugin:
+            case IpcConnectionState.PluginDisabled:
+            case IpcConnectionState.VersionMismatch:
+                return CreateModSettingsView(ObjectCollectionResolveState.Inactive, "Penumbra is not available");
+            default:
+                return CreateModSettingsView(
+                    ObjectCollectionResolveState.ResolveFailed,
+                    $"Penumbra IPC is in the {_penumbra.State} state");
+        }
+
+        try
+        {
+            PenumbraModRootInventory inventory = LoadModRootInventory([entry]);
+            if (!TryResolveModRootPath(
+                    inventory,
+                    entry.ModDirectory,
+                    entry.ModName,
+                    out string modRootPath,
+                    out bool modMissing,
+                    out string failureText))
+            {
+                return modMissing
+                    ? CreateModSettingsView(ObjectCollectionResolveState.ModMissing, "Penumbra mod is missing")
+                    : CreateModSettingsView(ObjectCollectionResolveState.ResolveFailed, failureText);
+            }
+
+            CachedModJson modJson = LoadModJson(modRootPath, CancellationToken.None);
+            IReadOnlyList<ObjectCollectionModSettingsGroup> groups = BuildEditableModSettingsGroups(modJson.Groups, entry);
+            return CreateModSettingsView(
+                ObjectCollectionResolveState.Ready,
+                groups.Count == 0
+                    ? "mod has no editable collection settings"
+                    : $"{groups.Count} editable {(groups.Count == 1 ? "group" : "groups")}",
+                groups);
+        }
+        catch (Exception ex)
+        {
+            return CreateModSettingsView(
+                ObjectCollectionResolveState.ResolveFailed,
+                $"failed to inspect mod settings: {ex.Message}");
+        }
+    }
+
     public Task<ObjectModResolveResult> ResolvePathsAsync(
         ObjectCollection collection,
         IReadOnlySet<string> requestedPaths,
@@ -339,7 +396,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        HashSet<string> normalizedRequestedPaths = NormalizeRequestedPaths(requestedPaths);
+        HashSet<string> normalizedRequestedPaths = ObjectPathCollectionUtility.CreateSupportedObjectResourceSet(requestedPaths);
         if (normalizedRequestedPaths.Count == 0)
         {
             return CompleteResolve(
@@ -557,7 +614,9 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             ApplyDataJson(defaultData, requestedPaths, normalizedModRootPath, redirects);
         }
 
-        return redirects.Select(static pair => new ObjectPathRedirection(pair.Key, pair.Value)).ToArray();
+        return ObjectPathRedirectionUtility.CreateStableList(
+            redirects.Select(static pair =>
+                new ObjectPathRedirection(pair.Key, pair.Value)));
     }
 
     private static void ApplyGroupRedirects(
@@ -576,7 +635,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
                 ApplySimpleGroupRedirects(groupType, group, entry, requestedPaths, normalizedModRootPath, redirects, warnings);
                 return;
             case PenumbraModGroupType.Combining:
-            case PenumbraModGroupType.Complex:
                 ApplyContainerGroupRedirects(groupType, group, entry, requestedPaths, normalizedModRootPath, redirects, warnings);
                 return;
             case PenumbraModGroupType.Imc:
@@ -691,6 +749,11 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         if (explicitSelection.SelectedOptions.Count > 0)
         {
             return CreateResolvedGroupSelection(groupType, explicitSelection.SelectedOptions);
+        }
+
+        if (AllowsEmptyExplicitSelection(groupType))
+        {
+            return new ResolvedGroupSelection(true, 0, []);
         }
 
         warnings.Add(
@@ -962,12 +1025,92 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         return $"Penumbra mod '{entry.ModDirectory}' group '{groupName}' has saved options that no longer exist: {missingOptions}";
     }
 
+    private static IReadOnlyList<ObjectCollectionModSettingsGroup> BuildEditableModSettingsGroups(
+        IReadOnlyList<PenumbraModGroupJson> groups,
+        ObjectCollectionModSettings entry)
+    {
+        List<ObjectCollectionModSettingsGroup> editableGroups = [];
+        foreach (PenumbraModGroupJson group in groups)
+        {
+            if (group.Name.Length == 0)
+            {
+                continue;
+            }
+
+            PenumbraModGroupType groupType = ParseGroupType(group.Type);
+            if (!TryMapEditableGroupKind(groupType, out ObjectCollectionModSettingsGroupKind editableKind))
+            {
+                continue;
+            }
+
+            int optionCount = GetPenumbraLoadedOptionCount(groupType, group);
+            if (optionCount == 0)
+            {
+                continue;
+            }
+
+            ResolvedGroupSelection defaultSelection = ResolveDefaultGroupSelection(groupType, group);
+            bool hasOverride = TryGetSavedGroupOptionNames(entry, group.Name, out List<string>? savedOptionNames);
+            ResolvedGroupSelection currentSelection = defaultSelection;
+            if (hasOverride && savedOptionNames is not null)
+            {
+                List<string> ignoredWarnings = [];
+                currentSelection = ResolveExplicitGroupSelection(groupType, group, entry, savedOptionNames, ignoredWarnings);
+            }
+
+            HashSet<int> defaultIndexes = defaultSelection.SelectedOptions
+                .Select(static option => option.Index)
+                .ToHashSet();
+            HashSet<int> selectedIndexes = currentSelection.SelectedOptions
+                .Select(static option => option.Index)
+                .ToHashSet();
+
+            List<ObjectCollectionModSettingsOption> options = [];
+            for (var optionIndex = 0; optionIndex < optionCount; ++optionIndex)
+            {
+                PenumbraModOptionJson option = group.Options[optionIndex];
+                if (option.Name.Length == 0)
+                {
+                    continue;
+                }
+
+                options.Add(new ObjectCollectionModSettingsOption(
+                    option.Name,
+                    option.Priority,
+                    defaultIndexes.Contains(optionIndex),
+                    selectedIndexes.Contains(optionIndex)));
+            }
+
+            if (options.Count == 0)
+            {
+                continue;
+            }
+
+            editableGroups.Add(new ObjectCollectionModSettingsGroup
+            {
+                Name = group.Name,
+                Kind = editableKind,
+                HasOverride = hasOverride,
+                Options = options,
+            });
+        }
+
+        return editableGroups;
+    }
+
     private static bool TryGetSavedGroupOptionNames(
         ObjectCollectionModSettings entry,
         string groupName,
         [NotNullWhen(true)] out List<string>? optionNames)
     {
-        if (entry.Settings.TryGetValue(groupName, out List<string>? exactOptionNames) && exactOptionNames is not null)
+        string normalizedGroupName = CollectionModSettingsUtility.NormalizeGroupName(groupName);
+        if (normalizedGroupName.Length == 0)
+        {
+            optionNames = null;
+            return false;
+        }
+
+        if (entry.Settings.TryGetValue(normalizedGroupName, out List<string>? exactOptionNames) && exactOptionNames is not null)
         {
             optionNames = exactOptionNames;
             return true;
@@ -975,7 +1118,7 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
 
         foreach ((string savedGroupName, List<string> savedOptionNames) in entry.Settings)
         {
-            if (string.Equals(savedGroupName, groupName, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(savedGroupName, normalizedGroupName, StringComparison.OrdinalIgnoreCase))
             {
                 optionNames = savedOptionNames;
                 return true;
@@ -1167,23 +1310,48 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
     }
 
     private static PenumbraModGroupType ParseGroupType(string type)
-        => Enum.TryParse(type, true, out GroupType groupType)
-            ? groupType switch
-            {
-                GroupType.Single => PenumbraModGroupType.Single,
-                GroupType.Multi => PenumbraModGroupType.Multi,
-                GroupType.Combining => PenumbraModGroupType.Combining,
-                GroupType.Complex => PenumbraModGroupType.Complex,
-                GroupType.Imc => PenumbraModGroupType.Imc,
-                _ => PenumbraModGroupType.Unknown,
-            }
-            : PenumbraModGroupType.Unknown;
+    {
+        string normalizedType = ObjectStringUtility.TrimOrEmpty(type);
+        if (normalizedType.Length == 0)
+        {
+            return PenumbraModGroupType.Unknown;
+        }
+
+        return normalizedType.ToLowerInvariant() switch
+        {
+            "single" => PenumbraModGroupType.Single,
+            "multi" => PenumbraModGroupType.Multi,
+            "combining" => PenumbraModGroupType.Combining,
+            "imc" => PenumbraModGroupType.Imc,
+            _ => PenumbraModGroupType.Unknown,
+        };
+    }
 
     private static bool UsesBitmaskSelection(PenumbraModGroupType groupType)
         => groupType is PenumbraModGroupType.Multi
             or PenumbraModGroupType.Combining
-            or PenumbraModGroupType.Complex
             or PenumbraModGroupType.Imc;
+
+    private static bool AllowsEmptyExplicitSelection(PenumbraModGroupType groupType)
+        => groupType is PenumbraModGroupType.Multi
+            or PenumbraModGroupType.Combining;
+
+    private static bool TryMapEditableGroupKind(
+        PenumbraModGroupType groupType,
+        out ObjectCollectionModSettingsGroupKind editableKind)
+    {
+        editableKind = groupType switch
+        {
+            PenumbraModGroupType.Single => ObjectCollectionModSettingsGroupKind.Single,
+            PenumbraModGroupType.Multi => ObjectCollectionModSettingsGroupKind.Multi,
+            PenumbraModGroupType.Combining => ObjectCollectionModSettingsGroupKind.Combining,
+            _ => default,
+        };
+
+        return groupType is PenumbraModGroupType.Single
+            or PenumbraModGroupType.Multi
+            or PenumbraModGroupType.Combining;
+    }
 
     private static ResolvedGroupSelection CreateResolvedGroupSelection(
         PenumbraModGroupType groupType,
@@ -1237,7 +1405,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         {
             PenumbraModGroupType.Multi => Math.Min(group.Options.Count, PenumbraMaxMultiOptions),
             PenumbraModGroupType.Combining => Math.Min(group.Options.Count, PenumbraMaxCombiningOptions),
-            PenumbraModGroupType.Complex => Math.Min(group.Options.Count, PenumbraMaxComplexOptions),
             PenumbraModGroupType.Imc => Math.Min(group.Options.Count, PenumbraMaxMultiOptions),
             _ => group.Options.Count,
         };
@@ -1260,21 +1427,6 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
         return normalizedModRootPath;
     }
 
-    private static HashSet<string> NormalizeRequestedPaths(IEnumerable<string> requestedPaths)
-    {
-        HashSet<string> normalizedRequestedPaths = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string requestedPath in requestedPaths)
-        {
-            string normalizedRequestedPath = ObjectPathRules.NormalizeGamePath(requestedPath);
-            if (normalizedRequestedPath.Length > 0 && ObjectPathRules.IsSupportedObjectResourcePath(normalizedRequestedPath))
-            {
-                normalizedRequestedPaths.Add(normalizedRequestedPath);
-            }
-        }
-
-        return normalizedRequestedPaths;
-    }
-
     private static Task<ObjectModResolveResult> CompleteResolve(
         ObjectCollectionResolveState resolveState,
         string statusText,
@@ -1290,6 +1442,17 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             ResolvedPaths = resolvedPaths
                 ?? ImmutableDictionary<string, ObjectResolvedPath>.Empty,
         });
+
+    private static ObjectCollectionModSettingsView CreateModSettingsView(
+        ObjectCollectionResolveState resolveState,
+        string statusText,
+        IReadOnlyList<ObjectCollectionModSettingsGroup>? groups = null)
+        => new()
+        {
+            ResolveState = resolveState,
+            StatusText = statusText,
+            Groups = groups ?? [],
+        };
 
     private void InvalidateInventory(ObjectModDataChange invalidation)
     {
@@ -1368,8 +1531,8 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
             }
         }
 
-        FileSystemWatcher? previousWatcher;
-        FileSystemWatcher? nextWatcher = null;
+        IObjectFileWatchSubscription? previousWatcher;
+        IObjectFileWatchSubscription? nextWatcher = null;
         lock (_stateLock)
         {
             if (string.Equals(_watchedModDirectoryRoot, nextRoot, StringComparison.OrdinalIgnoreCase))
@@ -1377,84 +1540,85 @@ internal sealed class PenumbraObjectModDataSource : DisposableMediatorSubscriber
                 return;
             }
 
-            previousWatcher = _modDirectoryWatcher;
+            previousWatcher = _modDirectoryWatchSubscription;
             if (nextRoot.Length > 0)
             {
                 nextWatcher = CreateModDirectoryWatcher(nextRoot);
             }
 
-            _modDirectoryWatcher = nextWatcher;
+            _modDirectoryWatchSubscription = nextWatcher;
             _watchedModDirectoryRoot = nextRoot;
-        }
-
-        if (nextWatcher is not null)
-        {
-            nextWatcher.EnableRaisingEvents = true;
         }
 
         previousWatcher?.Dispose();
     }
 
-    private FileSystemWatcher CreateModDirectoryWatcher(string modDirectoryRoot)
-    {
-        FileSystemWatcher watcher = new(modDirectoryRoot)
-        {
-            IncludeSubdirectories = true,
-            NotifyFilter = NotifyFilters.FileName
-                         | NotifyFilters.DirectoryName
-                         | NotifyFilters.LastWrite
-                         | NotifyFilters.Size,
-        };
-        watcher.Changed += OnWatchedModDirectoryChanged;
-        watcher.Created += OnWatchedModDirectoryChanged;
-        watcher.Deleted += OnWatchedModDirectoryChanged;
-        watcher.Renamed += OnWatchedModDirectoryRenamed;
-        watcher.Error += OnWatchedModDirectoryError;
-        return watcher;
-    }
+    private IObjectFileWatchSubscription CreateModDirectoryWatcher(string modDirectoryRoot)
+        => _fileWatcherService.Watch(
+            new ObjectFileWatchOptions(
+                modDirectoryRoot,
+                "*",
+                IncludeSubdirectories: true,
+                DebounceDelay: ModDirectoryWatchDebounceDelay,
+                NotifyFilter: NotifyFilters.FileName
+                            | NotifyFilters.DirectoryName
+                            | NotifyFilters.LastWrite
+                            | NotifyFilters.Size),
+            OnWatchedModDirectoryChanged);
 
     private void DisposeModDirectoryWatcher()
     {
-        FileSystemWatcher? watcher;
+        IObjectFileWatchSubscription? watcher;
         lock (_stateLock)
         {
-            watcher = _modDirectoryWatcher;
-            _modDirectoryWatcher = null;
+            watcher = _modDirectoryWatchSubscription;
+            _modDirectoryWatchSubscription = null;
             _watchedModDirectoryRoot = string.Empty;
         }
 
         watcher?.Dispose();
     }
 
-    private void OnWatchedModDirectoryChanged(object sender, FileSystemEventArgs args)
-        => InvalidateWatchedModContent(args.FullPath);
-
-    private void OnWatchedModDirectoryRenamed(object sender, RenamedEventArgs args)
+    private void OnWatchedModDirectoryChanged(IReadOnlyList<ObjectFileChange> changes)
     {
-        InvalidateWatchedModContent(args.OldFullPath);
-        InvalidateWatchedModContent(args.FullPath);
-    }
+        if (changes.Any(static change => change.Kind == ObjectFileChangeKind.Error))
+        {
+            ResetModDirectoryWatcher();
+            InvalidateInventory(new ObjectModDataChange(
+                ObjectModDataChangeKind.ModRootChanged,
+                ImmutableHashSet<string>.Empty));
+            return;
+        }
 
-    private void OnWatchedModDirectoryError(object sender, ErrorEventArgs args)
-    {
-        Logger.LogWarning(args.GetException(), "object Penumbra mod watcher failed; rebuilding watcher");
-        ResetModDirectoryWatcher();
-        InvalidateInventory(new ObjectModDataChange(
-            ObjectModDataChangeKind.ModRootChanged,
-            ImmutableHashSet<string>.Empty));
-    }
+        ImmutableHashSet<string>.Builder affectedModDirectories = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ObjectFileChange change in changes)
+        {
+            AddWatchedModDirectory(affectedModDirectories, change.OldPath);
+            AddWatchedModDirectory(affectedModDirectories, change.Path);
+        }
 
-    private void InvalidateWatchedModContent(string fullPath)
-    {
-        string modDirectory = TryResolveWatchedModDirectory(fullPath);
-        if (modDirectory.Length == 0)
+        if (affectedModDirectories.Count == 0)
         {
             return;
         }
 
         InvalidateInventory(new ObjectModDataChange(
             ObjectModDataChangeKind.ModContentChanged,
-            ImmutableHashSet.Create(StringComparer.OrdinalIgnoreCase, modDirectory)));
+            affectedModDirectories.ToImmutable()));
+    }
+
+    private void AddWatchedModDirectory(ImmutableHashSet<string>.Builder affectedModDirectories, string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return;
+        }
+
+        string modDirectory = TryResolveWatchedModDirectory(fullPath);
+        if (modDirectory.Length > 0)
+        {
+            affectedModDirectories.Add(modDirectory);
+        }
     }
 
     private string TryResolveWatchedModDirectory(string fullPath)

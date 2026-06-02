@@ -125,8 +125,18 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
     public GroupFullInfoDto GroupFullInfo { get; private set; }
 
+    private void RefreshGroupFullInfoFromCache()
+    {
+        var gid = GroupFullInfo.Group.GID;
+        var current = _pairUiService.GetSnapshot().Groups
+            .FirstOrDefault(g => string.Equals(g.Group.GID, gid, StringComparison.Ordinal));
+        if (current != null && !ReferenceEquals(current, GroupFullInfo))
+            GroupFullInfo = current;
+    }
+
     protected override void DrawInternal()
     {
+        RefreshGroupFullInfoFromCache();
         if (!_isModerator && !_isOwner) return;
 
         _logger.LogTrace("Drawing Syncshell Admin UI for {group}", GroupFullInfo.GroupAliasOrGID);
@@ -361,30 +371,60 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
                 ImGuiHelpers.ScaledDummy(6f);
 
+                var hasPassword = GroupFullInfo.Group.HasPassword;
+                if (hasPassword)
+                {
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGreen")))
+                        ImGui.TextUnformatted("This syncshell has a password.");
+                }
+                else
+                {
+                    using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                        ImGui.TextUnformatted("This syncshell has NO password... anyone with the ID can join.");
+                }
+
                 ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted("New Password");
+                ImGui.TextUnformatted("Password");
                 var availableWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
-                var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Passport, "Change Password");
-                var textSize = ImGui.CalcTextSize("New Password").X;
+                var newPwEmpty = string.IsNullOrEmpty(_newPassword);
+                string applyLabel;
+                bool canApply;
+                if (newPwEmpty)
+                {
+                    applyLabel = "Remove Password";
+                    canApply = hasPassword;
+                }
+                else
+                {
+                    applyLabel = hasPassword ? "Change Password" : "Set Password";
+                    canApply = _newPassword.Length >= 10;
+                }
+                var buttonSize = _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Passport, applyLabel);
+                var textSize = ImGui.CalcTextSize("Password").X;
                 var spacing = ImGui.GetStyle().ItemSpacing.X;
 
                 ImGui.SameLine();
                 ImGui.SetNextItemWidth(availableWidth - buttonSize - textSize - spacing * 2);
-                ImGui.InputTextWithHint("##changepw", "Min 10 characters", ref _newPassword, 50);
+                ImGui.InputTextWithHint("##changepw", "Type new password (min 10 chars), or leave blank to remove", ref _newPassword, 50);
                 ImGui.SameLine();
-                using (ImRaii.Disabled(_newPassword.Length < 10))
+                using (ImRaii.Disabled(!canApply))
                 {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Passport, "Change Password"))
+                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Passport, applyLabel))
                     {
                         _pwChangeSuccess = _apiController.GroupChangePassword(new GroupPasswordDto(GroupFullInfo.Group, _newPassword)).Result;
                         _newPassword = string.Empty;
                     }
                 }
-                UiSharedService.AttachToolTip("Password requires to be at least 10 characters long. This action is irreversible.");
+                UiSharedService.AttachToolTip(
+                    "• Type a password (10+ characters) and click to set or change it.\n" +
+                    "• Leave the field blank and click to remove the password entirely.\n" +
+                    "This action is irreversible.");
 
                 if (!_pwChangeSuccess)
                 {
-                    UiSharedService.ColorTextWrapped("Failed to change the password. Password requires to be at least 10 characters long.", ImGuiColors.DalamudYellow);
+                    UiSharedService.ColorTextWrapped(
+                        "Failed to update the password. A new password must be at least 10 characters long (or leave blank to remove).",
+                        ImGuiColors.DalamudYellow);
                 }
 
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Delete Syncshell") && UiSharedService.CtrlPressed() && UiSharedService.ShiftPressed())

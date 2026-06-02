@@ -4,10 +4,24 @@ using System.Numerics;
 
 namespace LightlessSync.Objects.Utils;
 
-internal sealed record ObjectSurfaceHit(Vector3 Point, Vector3 Normal);
+internal readonly record struct ObjectSurfaceHit(
+    Vector3 Point,
+    Vector3 Normal,
+    ulong Material = 0,
+    nint ColliderAddress = 0,
+    float Distance = 0f)
+{
+    public bool HasCollider
+        => ColliderAddress != 0;
+
+    public bool HasMaterial(ulong materialMask)
+        => (Material & materialMask) != 0;
+}
 
 internal static class ObjectSurfaceRaycastUtility
 {
+    public const float MinimumHitDistance = 0.001f;
+
     public static unsafe bool TryBuildScreenRay(
         Vector2 viewportPos,
         Vector2 viewportSize,
@@ -50,7 +64,11 @@ internal static class ObjectSurfaceRaycastUtility
         return true;
     }
 
-    public static bool TryRaycastSurface(Vector3 rayOrigin, Vector3 rayDirection, out ObjectSurfaceHit hit)
+    public static unsafe bool TryRaycastSurface(
+        Vector3 rayOrigin,
+        Vector3 rayDirection,
+        out ObjectSurfaceHit hit,
+        float maxDistance = 1000000f)
     {
         hit = new ObjectSurfaceHit(Vector3.Zero, Vector3.Zero);
 
@@ -59,12 +77,17 @@ internal static class ObjectSurfaceRaycastUtility
             return false;
         }
 
-        if (!BGCollisionModule.RaycastMaterialFilter(rayOrigin, normalizedDirection, out var raycastHit))
+        if (!BGCollisionModule.RaycastMaterialFilter(rayOrigin, normalizedDirection, out var raycastHit, maxDistance))
         {
             return false;
         }
 
-        hit = new ObjectSurfaceHit(raycastHit.Point, ResolveSurfaceNormal(raycastHit, normalizedDirection));
+        hit = new ObjectSurfaceHit(
+            raycastHit.Point,
+            ResolveSurfaceNormal(raycastHit, normalizedDirection),
+            raycastHit.Material,
+            (nint)raycastHit.Object,
+            raycastHit.Distance);
         return true;
     }
 
@@ -130,7 +153,7 @@ internal static class ObjectSurfaceRaycastUtility
             : Vector3.Zero;
     }
 
-    private static Vector3 OrientSurfaceNormal(Vector3 normal, Vector3 rayDirection)
+    public static Vector3 OrientSurfaceNormal(Vector3 normal, Vector3 rayDirection)
     {
         if (!ObjectMathUtility.TryNormalize(normal, out var orientedNormal))
         {
@@ -141,4 +164,9 @@ internal static class ObjectSurfaceRaycastUtility
             ? -orientedNormal
             : orientedNormal;
     }
+
+    public static float ResolveMaxDistance(float maxDistance)
+        => float.IsFinite(maxDistance) && maxDistance > MinimumHitDistance
+            ? maxDistance
+            : float.PositiveInfinity;
 }

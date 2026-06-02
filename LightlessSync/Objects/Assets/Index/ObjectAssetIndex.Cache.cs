@@ -102,82 +102,117 @@ internal sealed partial class ObjectAssetIndex
     {
         while (Volatile.Read(ref _disposeRequested) == 0)
         {
-            CatalogAssetState? state;
-            ObjectAssetCacheSectionSet sectionsToSave;
-            long capturedRevision;
-            ObjectAssetCacheSaveCapture capture;
-
+            ObjectAssetCacheSaveWork? saveWork;
             lock (_stateLock)
             {
-                state = _warmupState.TryGetValue(out CatalogAssetState? currentState)
-                    ? currentState
-                    : null;
-                if (state is null || state.DirtyCacheSections == ObjectAssetCacheSectionSet.None)
+                saveWork = TryCaptureCacheSaveWorkLocked();
+                if (saveWork is null)
                 {
                     _cacheSaveQueued = false;
                     _cacheSaveTask = null;
                     return;
                 }
 
-                sectionsToSave = state.DirtyCacheSections;
-                capturedRevision = state.CacheRevision;
-                capture = CaptureCacheSaveState(state, sectionsToSave);
                 _cacheSaveQueued = false;
             }
 
-            bool writeSucceeded = false;
-            try
-            {
-                _cacheService.Save(BuildCacheSaveRequest(capture));
-                writeSucceeded = true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "failed to save object asset cache");
-            }
+            bool writeSucceeded = SaveCacheWork(saveWork, "failed to save object asset cache");
 
             lock (_stateLock)
             {
-                if (writeSucceeded && state is not null && state.CacheRevision == capturedRevision)
-                {
-                    state.DirtyCacheSections &= ~sectionsToSave;
-                }
+                ApplyCacheSaveResultLocked(saveWork, writeSucceeded);
 
-                if (!_cacheSaveQueued && (state is null || state.DirtyCacheSections == ObjectAssetCacheSectionSet.None))
+                if (!_cacheSaveQueued && saveWork.State.DirtyCacheSections == ObjectAssetCacheSectionSet.None)
                 {
                     _cacheSaveTask = null;
                     return;
                 }
             }
         }
+
+        lock (_stateLock)
+        {
+            _cacheSaveTask = null;
+        }
     }
 
-    private void FlushCache(bool waitForPendingTask)
+    private void FlushCache()
     {
-        ScheduleCacheSave();
-
         Task? cacheSaveTask;
         lock (_stateLock)
         {
             cacheSaveTask = _cacheSaveTask;
         }
 
-        if (waitForPendingTask)
+        try
         {
-            try
-            {
-                cacheSaveTask?.GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "failed to flush object asset cache");
-            }
+            cacheSaveTask?.GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "failed to flush object asset cache");
+        }
+
+        ObjectAssetCacheSaveWork? saveWork;
+        lock (_stateLock)
+        {
+            saveWork = TryCaptureCacheSaveWorkLocked();
+            _cacheSaveQueued = false;
+            _cacheSaveTask = null;
+        }
+
+        if (saveWork is null)
+        {
+            return;
+        }
+
+        bool writeSucceeded = SaveCacheWork(saveWork, "failed to flush object asset cache");
+        lock (_stateLock)
+        {
+            ApplyCacheSaveResultLocked(saveWork, writeSucceeded);
+        }
+    }
+
+    private ObjectAssetCacheSaveWork? TryCaptureCacheSaveWorkLocked()
+    {
+        if (!_warmupState.TryGetValue(out CatalogAssetState? state)
+         || state.DirtyCacheSections == ObjectAssetCacheSectionSet.None)
+        {
+            return null;
+        }
+
+        ObjectAssetCacheSectionSet sectionsToSave = state.DirtyCacheSections;
+        long capturedRevision = state.CacheRevision;
+        ObjectAssetCacheSaveCapture capture = CaptureCacheSaveState(state, sectionsToSave);
+        return new ObjectAssetCacheSaveWork(state, sectionsToSave, capturedRevision, capture);
+    }
+
+    private bool SaveCacheWork(ObjectAssetCacheSaveWork saveWork, string failureMessage)
+    {
+        try
+        {
+            _cacheService.Save(BuildCacheSaveRequest(saveWork.Capture));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, failureMessage);
+            return false;
+        }
+    }
+
+    private static void ApplyCacheSaveResultLocked(ObjectAssetCacheSaveWork saveWork, bool writeSucceeded)
+    {
+        if (writeSucceeded && saveWork.State.CacheRevision == saveWork.CapturedRevision)
+        {
+            saveWork.State.DirtyCacheSections &= ~saveWork.Sections;
         }
     }
 
     private static ObjectAssetCacheSaveCapture CaptureCacheSaveState(CatalogAssetState state, ObjectAssetCacheSectionSet sections)
         => new(
             string.IsNullOrWhiteSpace(state.GameVersion) ? null : state.GameVersion,
+            string.IsNullOrWhiteSpace(state.SqpackIndexFingerprint) ? null : state.SqpackIndexFingerprint,
             sections,
             sections.Contains(ObjectAssetCacheSectionKind.StaticCollisionPaths)
                 ? state.StaticCollisionPaths.ToArray()
@@ -215,6 +250,7 @@ internal sealed partial class ObjectAssetIndex
 
         return new ObjectAssetCacheSaveRequest(
             capture.GameVersion,
+            capture.SqpackIndexFingerprint,
             capture.Sections,
             capture.StaticCollisionPaths,
             capture.StaticGameDataBgObjects
@@ -278,6 +314,7 @@ internal sealed partial class ObjectAssetIndex
 
     private sealed record ObjectAssetCacheSaveCapture(
         string? GameVersion,
+        string? SqpackIndexFingerprint,
         ObjectAssetCacheSectionSet Sections,
         IReadOnlyList<string> StaticCollisionPaths,
         IReadOnlyList<GameDataBgObjectAsset> StaticGameDataBgObjects,
@@ -288,4 +325,10 @@ internal sealed partial class ObjectAssetIndex
         IReadOnlyList<string> StaticResolvedVfxPaths,
         IReadOnlyList<KeyValuePair<string, VfxTimelineReferenceInfo>> RuntimeTimelineReferencedVfx,
         IReadOnlyList<string> StaticTimelineReferencedPaths);
+
+    private sealed record ObjectAssetCacheSaveWork(
+        CatalogAssetState State,
+        ObjectAssetCacheSectionSet Sections,
+        long CapturedRevision,
+        ObjectAssetCacheSaveCapture Capture);
 }

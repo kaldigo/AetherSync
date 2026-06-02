@@ -79,6 +79,7 @@ public class Pair
     public string? LastAppliedManipulationData => _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedManipulationData, null);
     public AnimationValidationSnapshot? LastAnimationValidationSnapshot => _runtime.GetCachedPlayerValue(static handler => handler.LastAnimationValidationSnapshot, null);
     public string Ident => _runtime.Ident;
+    public string LastKnownIdent => _runtime.LastKnownIdent;
     public uint PlayerCharacterId => _runtime.GetCachedPlayerValue(static handler => handler.PlayerCharacterId, uint.MaxValue);
     public PairUniqueIdentifier UniqueIdent => new(_pairUid);
     public UserData UserData => _userPair.User;
@@ -404,11 +405,50 @@ public class Pair
         _runtime.TryInvokeCachedPlayer(handler => handler.ApplyCurrentReceivedState(updateType, deltaHints, forced));
     }
 
+    internal void ApplyLastReceivedDataAfterRuntimeTransition(Task transitionTask, bool forced = false)
+    {
+        if (transitionTask.IsCompletedSuccessfully)
+        {
+            ApplyLastReceivedData(forced);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await transitionTask.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to wait for pause transition before replaying received data for {uid}", UserData.UID);
+            }
+
+            if (!IsEffectivelyPaused)
+            {
+                ApplyLastReceivedData(forced);
+            }
+        });
+    }
+
     internal bool IsEffectivelyPausedWithOwnPaused(bool ownPaused)
         => ownPaused || UserPair.OtherPermissions.IsPaused();
 
-    internal void SetRuntimePaused(bool paused)
-        => _runtime.TryInvokeCachedPlayer(handler => handler.SetPaused(paused));
+    public bool MatchesKnownIdent(string hashedCid)
+        => !string.IsNullOrWhiteSpace(hashedCid)
+            && (string.Equals(Ident, hashedCid, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(LastKnownIdent, hashedCid, StringComparison.OrdinalIgnoreCase));
+
+    internal Task SetRuntimePaused(bool paused)
+    {
+        Task? transitionTask = null;
+        if (!_runtime.TryInvokeCachedPlayer(handler => transitionTask = handler.SetPaused(paused)))
+        {
+            return Task.CompletedTask;
+        }
+
+        return transitionTask ?? Task.CompletedTask;
+    }
 
     internal void ReplaceReceivedCharacterData(CharacterData data)
     {
@@ -509,6 +549,32 @@ public class Pair
         return UserPair.Groups.Any() || UserPair.IndividualPairStatus != IndividualPairStatus.None;
     }
 
+    internal PairDisplayRuntimeState GetDisplayRuntimeState(bool includePerformanceMetrics, bool includeSoundActivity)
+    {
+        if (!_runtime.TryLeaseCachedPlayer(out var lease))
+        {
+            return PairDisplayRuntimeState.Empty;
+        }
+
+        using (lease)
+        {
+            var handler = lease.Handler;
+            var soundActivityAt = includeSoundActivity && handler is PairHandler pairHandler
+                ? pairHandler.GetRecentSoundActivity()?.LastObservedAtUtc
+                : null;
+
+            return new PairDisplayRuntimeState(
+                handler.IsVisible,
+                handler.PlayerName ?? string.Empty,
+                includePerformanceMetrics ? handler.LastAppliedDataBytes : -1L,
+                includePerformanceMetrics ? handler.LastAppliedDataTris : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
+                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L,
+                soundActivityAt);
+        }
+    }
+
     internal void UpdateUserPair(UserFullPairDto userPair)
     {
         ArgumentNullException.ThrowIfNull(userPair);
@@ -601,4 +667,17 @@ public class Pair
     internal bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
         => _runtime.TryLeaseCachedPlayer(out lease);
 
+}
+
+internal readonly record struct PairDisplayRuntimeState(
+    bool IsVisible,
+    string PlayerName,
+    long LastAppliedDataBytes,
+    long LastAppliedDataTris,
+    long LastAppliedApproximateEffectiveTris,
+    long LastAppliedApproximateVramBytes,
+    long LastAppliedApproximateEffectiveVramBytes,
+    DateTime? LastSoundActivityAt)
+{
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
 }

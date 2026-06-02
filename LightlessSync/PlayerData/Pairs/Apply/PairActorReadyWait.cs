@@ -1,6 +1,7 @@
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -130,7 +131,7 @@ internal static class PairActorReadyWait
         CancellationToken token)
     {
         var timeoutAt = Environment.TickCount64 + Math.Max(1, request.TotalTimeoutMs);
-        var lastDrawCondition = ActorObjectService.ObjectDrawCondition.ObjectZero;
+        var lastDrawCondition = NativeObjectDrawCondition.ObjectZero;
 
         while (!token.IsCancellationRequested)
         {

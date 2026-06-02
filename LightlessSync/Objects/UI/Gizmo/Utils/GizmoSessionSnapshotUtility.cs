@@ -6,7 +6,7 @@ namespace LightlessSync.Objects.UI;
 internal static class GizmoSessionSnapshotUtility
 {
     public static bool TryGetHistorySnapshots(
-        IReadOnlyList<ObjectGizmoSelectionEntry> selectionEntries,
+        IReadOnlyList<GizmoSelectionEntry> selectionEntries,
         ObjectSnapshot? appliedSnapshot,
         IReadOnlyList<ObjectSnapshot> appliedSnapshots,
         out ObjectSnapshot[] beforeSnapshots,
@@ -77,7 +77,7 @@ internal static class GizmoSessionSnapshotUtility
 
     public static Vector3 ResolveReferenceRotationDegrees(
         Guid objectId,
-        IReadOnlyList<ObjectGizmoSelectionEntry> selectionEntries,
+        IReadOnlyList<GizmoSelectionEntry> selectionEntries,
         ObjectSnapshot? appliedSnapshot,
         IReadOnlyList<ObjectSnapshot> appliedSnapshots,
         ObjectSnapshot startSnapshot)

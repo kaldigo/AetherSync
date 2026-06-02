@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using LightlessSync.API.Data;
 using NotificationType = LightlessSync.LightlessConfiguration.Models.NotificationType;
+using Dalamud.Game.ClientState.Conditions;
 
 namespace LightlessSync.Services;
 
@@ -25,6 +26,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private readonly BlacklistService _blacklistService;
     private readonly INotificationManager _notificationManager;
     private readonly IChatGui _chatGui;
+    private readonly ICondition _condition;
     private readonly PairRequestService _pairRequestService;
     private readonly HashSet<string> _shownPairRequestNotifications = [];
     private readonly PairUiService _pairUiService;
@@ -35,6 +37,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         DalamudUtilService dalamudUtilService,
         INotificationManager notificationManager,
         IChatGui chatGui,
+        ICondition condition,
         LightlessMediator mediator,
         PairRequestService pairRequestService,
         PairUiService pairUiService,
@@ -45,6 +48,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         _dalamudUtilService = dalamudUtilService;
         _notificationManager = notificationManager;
         _chatGui = chatGui;
+        _condition = condition;
         _pairRequestService = pairRequestService;
         _pairUiService = pairUiService;
         _blacklistService = blacklistService;
@@ -70,6 +74,12 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         if (_configService.Current.AutoDismissOnAction && notification.Actions.Count != 0)
         {
             WrapActionsWithAutoDismiss(notification);
+        }
+
+        if (_condition[ConditionFlag.InCombat ] && !_configService.Current.ShowNotificationInCombat)
+        {
+            _logger.LogInformation("In combat - skipping notification: {Title} - {Message}", title, message);
+            return;
         }
 
         if (notification.SoundEffectId.HasValue)
@@ -727,7 +737,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 {
                     try
                     {
-                        Mediator.Publish(new CyclePauseMessage(userData));
+                        Mediator.Publish(new UnpauseMessage(userData));
                         DismissNotification(notification);
                         
                         var displayName = GetUserDisplayName(userData, playerName);

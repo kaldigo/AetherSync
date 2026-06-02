@@ -17,7 +17,7 @@ internal sealed class ObjectApi(
     ObjectMutationApi mutation,
     ObjectRuntimeApi runtime)
 {
-    public const int BreakingVersion = 2;
+    public const int BreakingVersion = 1;
     public const int FeatureVersion = 0;
 
     public readonly ObjectPluginStateApi          PluginState          = pluginState;

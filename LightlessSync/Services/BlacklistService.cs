@@ -54,6 +54,8 @@ namespace LightlessSync.Services
                         _blacklistedUids.Add(uid);
                 }
 
+                Logger.LogInformation("Refreshed blacklist from server: {count} entries", uids.Count);
+
                 Mediator.Publish(new RefreshUiMessage());
                 Mediator.Publish(new VisibilityChange());
             }

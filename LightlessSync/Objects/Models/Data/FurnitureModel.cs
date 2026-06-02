@@ -1,4 +1,5 @@
 using System.Numerics;
+using LightlessSync.Objects.Utils;
 
 namespace LightlessSync.Objects.Models;
 
@@ -18,17 +19,20 @@ internal sealed record FurnitureModel : ObjectData
     public FurnitureColorModel Color { get; init; } = new();
     public float Transparency { get; init; }
     public ObjectOutlineColor OutlineColor { get; init; }
+    public uint HousingRowId { get; init; }
+    public uint ItemRowId { get; init; }
+    public Guid? AttachmentParentId { get; init; }
 
     public bool NeedsVisualState(FurnitureModel? previousModel)
     {
-        if (Color.HasManualColor || Transparency != 0f || OutlineColor != ObjectOutlineColor.None)
+        if (Color.HasManualColor || !ObjectMathUtility.IsNearlyZero(Transparency) || OutlineColor != ObjectOutlineColor.None)
         {
             return true;
         }
 
         return previousModel is not null
             && (previousModel.Color.HasManualColor
-                || previousModel.Transparency != Transparency
+                || !ObjectMathUtility.IsNearlyEqual(previousModel.Transparency, Transparency)
                 || previousModel.OutlineColor != OutlineColor);
     }
 

@@ -17,8 +17,12 @@ using LightlessSync.Objects.Assets.Cache;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Filesystem.Configuration;
+using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Filesystem.Storage;
+using LightlessSync.Objects.Filesystem.Watching;
 using LightlessSync.Objects.Interop;
+using LightlessSync.Objects.Rendering.Drawing;
+using LightlessSync.Objects.Rendering.Primitives;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI;
@@ -128,9 +132,16 @@ internal static class PluginHostFactory
         // Core singletons
         services.AddSingleton<LightlessMediator>();
         services.AddSingleton<FileCacheMutationService>();
+        services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<CacheSizeTracker>();
         services.AddSingleton<ServerConfigurationManager>();
+        services.AddSingleton<Services.OAuth.OAuth2TokenInspector>();
+        services.AddSingleton<Services.OAuth.OAuth2CapabilityProbe>();
+        services.AddSingleton<Services.OAuth.OAuth2SignInCoordinator>();
+        services.AddSingleton<Services.OAuth.OAuth2UidDirectory>();
+        services.AddSingleton<Services.OAuth.OAuth2StateService>();
+        services.AddTransient<OAuth2StatusPanel>();
         services.AddSingleton<ProfileTagService>();
         services.AddSingleton<ApiController>();
         services.AddSingleton<PerformanceCollectorService>();
@@ -151,6 +162,7 @@ internal static class PluginHostFactory
             return ui;
         });
         services.AddSingleton<LightlessProfileManager>();
+        services.AddSingleton<LightlessSync.Services.CommunityBoard.CommunityBoardManager>();
         services.AddSingleton<OptimizationQueueThresholdService>();
         services.AddSingleton<AssetReadinessService>();
         services.AddSingleton<TextureProcessingQueue>();
@@ -252,9 +264,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessMediator>()));
 
         services.AddSingleton(sp => new BlockedCharacterHandler(
-            sp.GetRequiredService<ILogger<BlockedCharacterHandler>>(),
-            gameInteropProvider,
-            objectTable));
+            sp.GetRequiredService<ILogger<BlockedCharacterHandler>>()));
 
         services.AddSingleton(sp => new IpcProvider(
             sp.GetRequiredService<ILogger<IpcProvider>>(),
@@ -343,8 +353,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PapAnimationService>(),
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<BlacklistService>(),
-            sp.GetRequiredService<SoundActivityMonitor>(),
-            sp.GetRequiredService<DrawObjectTrackingService>()));
+            sp.GetRequiredService<SoundActivityMonitor>()));
 
         services.AddSingleton(sp => new DtrEntry(
             sp.GetRequiredService<ILogger<DtrEntry>>(),
@@ -370,7 +379,6 @@ internal static class PluginHostFactory
             clientState,
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<LightlessMediator>(),
-            objectTable,
             sp.GetRequiredService<PairUiService>(),
             pluginInterface,
             sp.GetRequiredService<PictomancyService>()));
@@ -380,7 +388,6 @@ internal static class PluginHostFactory
             clientState,
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<LightlessMediator>(),
-            objectTable,
             sp.GetRequiredService<PairUiService>(),
             sp.GetRequiredService<NameplateUpdateHookService>()));
 
@@ -400,7 +407,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<ILogger<ContextMenuService>>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<ApiController>(),
-            objectTable,
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<PairUiService>(),
@@ -497,6 +503,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>(),
             notificationManager,
             chatGui,
+            condition,
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairRequestService>(),
             sp.GetRequiredService<PairUiService>(),
@@ -578,6 +585,10 @@ internal static class PluginHostFactory
         services.AddScoped<DownloadUiState>();
         services.AddScoped<TransferUiSnapshotBuilder>();
         services.AddSingleton<ObjectNativeBindings>();
+        services.AddSingleton<ObjectHousingCullingService>();
+        services.AddSingleton<IObjectHousingCullingService>(sp => sp.GetRequiredService<ObjectHousingCullingService>());
+        services.AddSingleton<PrimitiveCallbackRenderer>();
+        services.AddSingleton<PrimitiveService>();
         services.AddSingleton<FurnitureEmoteGuard>();
         services.AddSingleton<AnimationCacheMutationService>();
         services.AddSingleton<AnimationRuntimeCacheManager>();
@@ -587,6 +598,9 @@ internal static class PluginHostFactory
         services.AddSingleton<ObjectSelectionGeometryCache>();
         services.AddScoped<ObjectStateLock>();
         services.AddScoped<IObjectContextService, ObjectContextService>();
+        services.AddScoped<IObjectHousingModePolicy, ObjectHousingModePolicy>();
+        services.AddScoped<HousingPlacementNativeQuery>();
+        services.AddScoped<HousingPlacementEvaluator>();
         services.AddScoped<IObjectLayoutManager, ObjectLayoutManager>();
         services.AddScoped<IObjectPlacementResolver, ObjectPlacementResolver>();
         services.AddSingleton<IObjectResolvedCollectionStore, ObjectResolvedCollectionStore>();
@@ -600,16 +614,20 @@ internal static class PluginHostFactory
         services.AddSingleton<IObjectPathResolver, ObjectPathResolver>();
         services.AddSingleton<IObjectStoragePathService, ObjectStoragePathService>();
         services.AddSingleton<IObjectFileSystem, ObjectFileSystem>();
+        services.AddSingleton<IObjectFileWatcherService, ObjectFileWatcherService>();
         services.AddSingleton<IObjectConfigurationService, ObjectConfigurationService>();
         services.AddSingleton<IObjectAssetGameVersionService, ObjectAssetGameVersionService>();
+        services.AddSingleton<ISqpackIndexFingerprintService, SqpackIndexFingerprintService>();
         services.AddSingleton<IObjectAssetCacheInvalidationService, ObjectAssetCacheInvalidationService>();
         services.AddSingleton<ObjectAssetCacheSerializer>();
         services.AddSingleton<IObjectAssetCacheService, ObjectAssetCacheService>();
         services.AddSingleton<IObjectAssetIndex, ObjectAssetIndex>();
         services.AddSingleton<IObjectCatalogService, ObjectCatalogService>();
-        services.AddSingleton<IObjectFurnitureStainService, ObjectFurnitureStainService>();
+        services.AddSingleton<IFurnitureStainService, FurnitureStainService>();
         services.AddSingleton<ObjectStartup>();
         services.AddScoped<IObjectTemporaryScene, ObjectTemporaryScene>();
+        services.AddScoped<IObjectLayoutStore, ObjectLayoutStore>();
+        services.AddScoped<IObjectLayoutAutoSaveService, ObjectLayoutAutoSaveService>();
         services.AddScoped<IObjectTemporaryCollectionService, ObjectTemporaryCollectionService>();
         services.AddScoped<IObjectSceneState, ObjectSceneState>();
         services.AddScoped<IObjectFolderService, ObjectFolderService>();
@@ -620,14 +638,16 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectScene, ObjectScene>();
         services.AddScoped<IObjectSceneView, ObjectSceneView>();
         services.AddScoped<IObjectSelectionService, ObjectSelectionService>();
+        services.AddScoped<IObjectSurfaceTargetService, ObjectSurfaceTargetService>();
         services.AddScoped<IObjectHistoryManager, ObjectHistoryManager>();
-        services.AddScoped<IObjectEditorHistoryCoordinator, ObjectEditorHistoryCoordinator>();
-        services.AddScoped<ObjectCatalogPreviewService>();
+        services.AddScoped<IHistoryCoordinator, HistoryCoordinator>();
+        services.AddScoped<CatalogPreviewService>();
+        services.AddScoped<IRenderer, NativeRenderer>();
         services.AddScoped<EdgeGlowRenderer>();
-        services.AddSingleton(sp => new ObjectWindowBackdropEffectRegistrationService()
-            .Register(static renderer => new ObjectWindowBlurEffect(renderer))
-            .Register(static renderer => new ObjectWindowGlassEffect(renderer)));
-        services.AddScoped<ObjectWindowBackdropRenderer>();
+        services.AddSingleton(sp => new BackdropEffectRegistrationService()
+            .Register(static renderer => new BlurEffect(renderer))
+            .Register(static renderer => new GlassEffect(renderer)));
+        services.AddScoped<BackdropRenderer>();
         services.AddScoped<ObjectPluginStateApi>();
         services.AddScoped<ObjectLayoutApi>();
         services.AddScoped<ObjectTemporaryLayoutApi>();
@@ -651,12 +671,15 @@ internal static class PluginHostFactory
         services.AddScoped<WindowMediatorSubscriberBase, PopoutProfileUi>();
         services.AddScoped<WindowMediatorSubscriberBase, DataAnalysisUi>();
 #if DEBUG
-        services.AddScoped<ObjectEditorWindow>();
+        services.AddScoped<EditorWindow>();
 #endif
         services.AddScoped<WindowMediatorSubscriberBase, AnimationValidationExplorerWindow>();
         services.AddScoped<WindowMediatorSubscriberBase, JoinSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, CreateSyncshellUI>();
         services.AddScoped<WindowMediatorSubscriberBase, EventViewerUI>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.CommunityBoardUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.CreatePostingUi>();
+        services.AddScoped<WindowMediatorSubscriberBase, LightlessSync.UI.CommunityBoard.EditPostingUi>();
         services.AddScoped<WindowMediatorSubscriberBase, PerformanceGraphUi>();
         services.AddScoped<WindowMediatorSubscriberBase, CharaDataHubUi>();
         services.AddScoped<WindowMediatorSubscriberBase, UpdateNotesUi>();
@@ -767,7 +790,6 @@ internal static class PluginHostFactory
             textureProvider,
             sp.GetRequiredService<Dalamud.Localization>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<TokenProvider>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>()));
 
@@ -776,7 +798,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessConfigService>(),
             clientState,
             gameGui,
-            objectTable,
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairUiService>(),
             sp.GetRequiredService<NameplateUpdateHookService>()));
@@ -792,6 +813,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<CacheSizeTracker>());
         services.AddHostedService(sp => sp.GetRequiredService<CacheMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationMigrator>());
+        services.AddHostedService(sp => sp.GetRequiredService<PenumbraTempCollectionJanitor>());
         services.AddHostedService(sp => sp.GetRequiredService<DalamudUtilService>());
         services.AddHostedService(sp => sp.GetRequiredService<PerformanceCollectorService>());
         services.AddHostedService(sp => sp.GetRequiredService<DtrEntry>());
@@ -805,6 +827,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderPlateHandler>());
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
+        services.AddHostedService(sp => sp.GetRequiredService<ObjectHousingCullingService>());
     }
 }
 

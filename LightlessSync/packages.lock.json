@@ -4,9 +4,9 @@
     "net10.0-windows7.0": {
       "Blake3": {
         "type": "Direct",
-        "requested": "[2.2.0, )",
-        "resolved": "2.2.0",
-        "contentHash": "RM6sZLZDx2wGi00aTj9s2jUcrI4s9dS2ibcT7lSujpUpBGp+TLf71F3XdBKJyYSxHnZ+FL7Dm36Pl0Y+cfcXvw=="
+        "requested": "[2.2.1, )",
+        "resolved": "2.2.1",
+        "contentHash": "HfNW2Iiy4hCaVDVGFEyk0mks+M5HSU3O8O517LyYkI6FFuj2jpvNlag4kGQFDSRmJi4/axgOei8k02NKq/uoDg=="
       },
       "Brio.API": {
         "type": "Direct",
@@ -629,6 +629,14 @@
         "type": "Transitive",
         "resolved": "9.0.8",
         "contentHash": "5TJUS9EIYrp0VEcm06EPYxXmLmsVUakewFnM/CAxQfvlasI9fGkTKM9afSf2dodZcMCzFna/o7Fn+gYRt3uTiA=="
+      },
+      "ascf": {
+        "type": "Project",
+        "dependencies": {
+          "Blake3": "[2.2.1, )",
+          "K4os.Compression.LZ4.Legacy": "[1.3.8, )",
+          "System.IO.Hashing": "[9.0.8, )"
+        }
       },
       "lightlesscompactor": {
         "type": "Project",

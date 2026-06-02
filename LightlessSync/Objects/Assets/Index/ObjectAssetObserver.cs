@@ -25,7 +25,7 @@ internal readonly record struct ObjectAssetObservation(ObjectAssetObservationKin
 internal sealed unsafe class ObjectAssetObserver : IDisposable
 {
     private delegate ResourceHandle* GetResourceSyncDelegate(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* path, ObjectGetResourceParameters* getResourceParameters, byte* file, uint line);
-    private delegate ResourceHandle* GetResourceAsyncDelegate(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* path, ObjectGetResourceParameters* getResourceParameters, bool isUnknown, byte* file, uint line);
+    private delegate ResourceHandle* GetResourceAsyncDelegate(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* path, ObjectGetResourceParameters* getResourceParameters, byte isUnknown, byte* file, uint line);
     private delegate SceneVfxObject* StaticVfxCreateDelegate(byte* path, byte* pool);
     private delegate void StaticVfxRemoveDelegate(nint vfx);
     private delegate nint ActorVfxCreateDelegate(byte* path, nint a2, nint a3, float a4, byte a5, ushort a6, byte a7);
@@ -46,7 +46,7 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
     private readonly Hook<ActorVfxRemoveDelegate>? _actorVfxRemoveHook;
     private readonly Hook<VfxUseTriggerDelegate>? _vfxUseTriggerHook;
 
-    private int _disposeRequested;
+    private readonly ObjectDisposalState _disposeState = new();
     private int _drainScheduled;
 
     public ObjectAssetObserver(
@@ -88,13 +88,13 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         _actorVfxRemoveHook = ObjectInteropHookUtility.CreateHookFromAddress<ActorVfxRemoveDelegate>(
             _logger,
             gameInteropProvider,
-            ObjectNativeUtility.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
+            ObjectNativeAddressResolver.TryResolveRipRelativePointerTarget(_logger, sigScanner, ObjectSignatures.AssetActorVfxRemove),
             ActorVfxRemoveDetour,
             ObjectSignatures.AssetActorVfxRemove);
         _vfxUseTriggerHook = ObjectInteropHookUtility.CreateHookFromAddress<VfxUseTriggerDelegate>(
             _logger,
             gameInteropProvider,
-            ObjectNativeUtility.TryResolveRipRelativeTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
+            ObjectNativeAddressResolver.TryResolveJmpCallTarget(_logger, sigScanner, ObjectSignatures.AssetVfxTrigger),
             VfxUseTriggerDetour,
             ObjectSignatures.AssetVfxTrigger);
 
@@ -109,18 +109,18 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
+        if (!_disposeState.TryBeginDispose())
         {
             return;
         }
 
-        _getResourceSyncHook?.Dispose();
-        _getResourceAsyncHook?.Dispose();
-        _staticVfxCreateHook?.Dispose();
-        _staticVfxRemoveHook?.Dispose();
-        _actorVfxCreateHook?.Dispose();
-        _actorVfxRemoveHook?.Dispose();
-        _vfxUseTriggerHook?.Dispose();
+        ObjectInteropHookUtility.DisposeHook(_getResourceSyncHook);
+        ObjectInteropHookUtility.DisposeHook(_getResourceAsyncHook);
+        ObjectInteropHookUtility.DisposeHook(_staticVfxCreateHook);
+        ObjectInteropHookUtility.DisposeHook(_staticVfxRemoveHook);
+        ObjectInteropHookUtility.DisposeHook(_actorVfxCreateHook);
+        ObjectInteropHookUtility.DisposeHook(_actorVfxRemoveHook);
+        ObjectInteropHookUtility.DisposeHook(_vfxUseTriggerHook);
 
         lock (_activeVfxLock)
         {
@@ -136,7 +136,7 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         return result;
     }
 
-    private ResourceHandle* GetResourceAsyncDetour(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, bool isUnknown, byte* file, uint line)
+    private ResourceHandle* GetResourceAsyncDetour(ResourceManager* resourceManager, ResourceCategory* category, uint* type, uint* hash, byte* pathPointer, ObjectGetResourceParameters* getResourceParameters, byte isUnknown, byte* file, uint line)
     {
         var path = ReadAnsiPath(pathPointer);
         var result = _getResourceAsyncHook!.Original(resourceManager, category, type, hash, pathPointer, getResourceParameters, isUnknown, file, line);
@@ -220,7 +220,7 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
 
     private void Enqueue(ObjectAssetObservationKind kind, string rawPath)
     {
-        if (Volatile.Read(ref _disposeRequested) != 0)
+        if (IsDisposing)
         {
             return;
         }
@@ -249,7 +249,7 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
     {
         try
         {
-            while (Volatile.Read(ref _disposeRequested) == 0)
+            while (!IsDisposing)
             {
                 var batch = new List<ObjectAssetObservation>();
                 var seenObservations = new HashSet<ObjectAssetObservation>();
@@ -276,12 +276,15 @@ internal sealed unsafe class ObjectAssetObserver : IDisposable
         finally
         {
             Interlocked.Exchange(ref _drainScheduled, 0);
-            if (!_queue.IsEmpty && Volatile.Read(ref _disposeRequested) == 0)
+            if (!_queue.IsEmpty && !IsDisposing)
             {
                 ScheduleDrain();
             }
         }
     }
+
+    private bool IsDisposing
+        => _disposeState.IsDisposing;
 
     private static string ReadAnsiPath(byte* pathPointer)
     {

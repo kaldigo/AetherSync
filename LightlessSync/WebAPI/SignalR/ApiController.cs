@@ -132,6 +132,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<PauseMessage>(this, (msg) => _ = PauseAsync(msg.UserData));
         Mediator.Subscribe<UnpauseMessage>(this, (msg) => _ = UnpauseAsync(msg.UserData));
         Mediator.Subscribe<RequestApplyMoodlesMessage>(this, msg => _ = RequestApplyMoodles(msg.target, msg.data));
+        Mediator.Subscribe<LightlessConfigurationSavedMessage>(this, (_) => OnLightlessConfigurationSaved());
 
         ServerState = ServerState.Offline;
         _ = Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token);
@@ -159,6 +160,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public string DisplayName => _connectionDto?.User.AliasOrUID ?? string.Empty;
 
     public bool HasVanity => _connectionDto?.HasVanity ?? false;
+    public bool IsAdmin => _connectionDto?.IsAdmin ?? false;
+    public bool IsModerator => _connectionDto?.IsModerator ?? false;
+    public bool IsModeratorOrAdmin => IsAdmin || IsModerator;
     public string TextColorHex => _connectionDto?.TextColorHex ?? string.Empty;
     public string TextGlowColorHex => _connectionDto?.TextGlowColorHex ?? string.Empty;
 
@@ -171,6 +175,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public bool ServerAlive => ServerState is ServerState.Connected or ServerState.RateLimited or ServerState.Unauthorized or ServerState.Disconnected;
 
     public ServerInfo ServerInfo => _connectionDto?.ServerInfo ?? new ServerInfo();
+    public ServerCapabilitiesDto ServerCapabilities => _connectionDto?.ServerCapabilities ?? new ServerCapabilitiesDto();
 
     public ServerState ServerState
     {
@@ -178,15 +183,64 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         private set
         {
             Logger.LogDebug("New ServerState: {value}, prev ServerState: {_serverState}", value, _serverState);
+            if (_serverState != value)
+            {
+                _serverStateChangedAt = DateTimeOffset.UtcNow;
+            }
             _serverState = value;
         }
     }
 
+    private DateTimeOffset _serverStateChangedAt = DateTimeOffset.UtcNow;
+    private System.Net.HttpStatusCode? _lastFailureStatus;
+    private string? _lastFailureReason;
+    private DateTimeOffset? _lastFailureAt;
+
+    private void RecordFailure(System.Net.HttpStatusCode? status, string? reason)
+    {
+        _lastFailureStatus = status;
+        _lastFailureReason = string.IsNullOrWhiteSpace(reason) ? null : reason;
+        _lastFailureAt = DateTimeOffset.UtcNow;
+    }
+
+    private void ClearFailureRecord()
+    {
+        _lastFailureStatus = null;
+        _lastFailureReason = null;
+        _lastFailureAt = null;
+    }
+
+    // Used if the server doesn't give us a body
+    private static string DefaultFailureReason(AuthFailureKind kind, string? fallback)
+        => kind switch
+        {
+            AuthFailureKind.Reject => "Account not accepted",
+            AuthFailureKind.Invalidate => "Unauthorized",
+            _ => fallback ?? "Unknown",
+        };
+
+    // Note: called per-frame on diagnostic tab
+    public AuthDiagnosticSnapshot GetAuthDiagnosticSnapshot()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return new AuthDiagnosticSnapshot(
+            ServerState: ServerState,
+            TimeInServerState: now - _serverStateChangedAt,
+            LastFailureStatus: _lastFailureStatus,
+            LastFailureReason: _lastFailureReason,
+            TimeSinceLastFailure: _lastFailureAt is { } at ? now - at : null);
+    }
+
     public Dictionary<string, object?> GetDiagnosticInfo()
     {
+        var snapshot = GetAuthDiagnosticSnapshot();
         return new Dictionary<string, object?>
         {
             ["serverState"] = ServerState.ToString(),
+            ["serverStateForSeconds"] = (int)snapshot.TimeInServerState.TotalSeconds,
+            ["lastFailureStatus"] = snapshot.LastFailureStatus?.ToString(),
+            ["lastFailureReason"] = snapshot.LastFailureReason,
+            ["lastFailureSecondsAgo"] = snapshot.TimeSinceLastFailure is { } since ? (int)since.TotalSeconds : (object?)null,
             ["authFailureMessage"] = string.IsNullOrEmpty(AuthFailureMessage) ? null : AuthFailureMessage,
             ["onlineUsers"] = OnlineUsers,
             ["isCurrentVersion"] = IsCurrentVersion,
@@ -269,10 +323,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
             return absoluteUri;
 
-        var httpBaseUrl = _serverManager.CurrentApiUrl
-            .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-            .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase);
-        return new Uri(new Uri(httpBaseUrl), imageUrl);
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
+            throw new InvalidOperationException("Current server URI is invalid");
+
+        return new Uri(baseUri, imageUrl);
     }
 
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()
@@ -337,7 +391,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
         else
         {
-            var oauth2 = _serverManager.GetOAuth2(out bool multi);
+            var oauth2 = _serverManager.GetOAuth2(out bool multi, out var misconfigReason);
             if (multi)
             {
                 Logger.LogWarning("Multiple secret keys for current character");
@@ -354,9 +408,16 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
             if (!oauth2.HasValue)
             {
-                Logger.LogWarning("No UID/OAuth set for current character");
+                Logger.LogWarning("OAuth2 not configured for current character: {reason}", misconfigReason);
                 _connectionDto = null;
-                await StopConnectionAsync(ServerState.OAuthMisconfigured).ConfigureAwait(false);
+                var stoppedState = misconfigReason switch
+                {
+                    OAuthMisconfigReason.NotSignedIn => ServerState.OAuthNotSignedIn,
+                    OAuthMisconfigReason.CharacterNotRegistered => ServerState.OAuthCharacterNotRegistered,
+                    OAuthMisconfigReason.UidNotAssigned => ServerState.OAuthUidNotAssigned,
+                    _ => ServerState.OAuthNotSignedIn,
+                };
+                await StopConnectionAsync(stoppedState).ConfigureAwait(false);
                 if (_connectionCancellationTokenSource != null)
                 {
                     await _connectionCancellationTokenSource.CancelAsync().ConfigureAwait(false);
@@ -369,6 +430,19 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 Logger.LogWarning("OAuth2 login token could not be updated");
                 _connectionDto = null;
                 await StopConnectionAsync(ServerState.OAuthLoginTokenStale).ConfigureAwait(false);
+                if (_connectionCancellationTokenSource != null)
+                {
+                    await _connectionCancellationTokenSource.CancelAsync().ConfigureAwait(false);
+                }
+                return;
+            }
+
+            var accountUids = await _serverManager.GetOAuthUidsAsync(_serverManager.CurrentServer).ConfigureAwait(false);
+            if (accountUids is not null && !accountUids.ContainsKey(oauth2.Value.UID))
+            {
+                Logger.LogWarning("Assigned UID {uid} is not on the signed-in account; refusing to connect", oauth2.Value.UID);
+                _connectionDto = null;
+                await StopConnectionAsync(ServerState.OAuthUidNotOnAccount).ConfigureAwait(false);
                 if (_connectionCancellationTokenSource != null)
                 {
                     await _connectionCancellationTokenSource.CancelAsync().ConfigureAwait(false);
@@ -426,6 +500,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 _connectionDto = await GetConnectionDto().ConfigureAwait(false);
 
+                ClearFailureRecord();
                 ServerState = ServerState.Connected;
                 OnConnected?.Invoke();
 
@@ -495,8 +570,20 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             {
                 Logger.LogWarning(ex, "HttpRequestException on Connection");
 
-                if (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                var failure = AuthFailureClassifier.FromException(ex, AuthFailureMessage);
+                RecordFailure(failure.Status, failure.Reason ?? DefaultFailureReason(failure.Kind, ex.Message));
+
+                if (failure.IsTerminal)
                 {
+                    await StopConnectionAsync(ServerState.Forbidden).ConfigureAwait(false);
+                    return;
+                }
+                if (failure.ShouldInvalidateOAuthSession)
+                {
+                    if (_serverManager.CurrentServer.UseOAuth2)
+                    {
+                        _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+                    }
                     await StopConnectionAsync(ServerState.Unauthorized).ConfigureAwait(false);
                     return;
                 }
@@ -529,72 +616,45 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return CyclePauseAsync(pair.UniqueIdent);
     }
 
-    public Task CyclePauseAsync(PairUniqueIdentifier ident)
+    public async Task CyclePauseAsync(PairUniqueIdentifier ident)
     {
-        var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        _ = Task.Run(async () =>
+        try
         {
-            var token = timeoutCts.Token;
-            try
+            var pair = _pairManager.GetPairByUID(ident.UserId);
+            if (pair is null)
             {
-                var pair = _pairManager.GetPairByUID(ident.UserId);
-                if (pair is null)
-                {
-                    Logger.LogWarning("CyclePauseAsync: pair {uid} not found", ident.UserId);
-                    return;
-                }
-
-                var targetPermissions = pair.UserPair.OwnPermissions;
-                targetPermissions.SetPaused(paused: true);
-                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: true);
-
-                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
-
-                var pauseApplied = false;
-                while (!token.IsCancellationRequested)
-                {
-                    var updated = _pairManager.GetPairByUID(ident.UserId);
-                    if (updated is not null)
-                    {
-                        if (updated.UserPair.OwnPermissions == targetPermissions)
-                        {
-                            pauseApplied = true;
-                            pair = updated;
-                            break;
-                        }
-                    }
-
-                    await Task.Delay(250, token).ConfigureAwait(false);
-                    Logger.LogTrace("Waiting for permissions change for {uid}", ident.UserId);
-                }
-
-                if (!pauseApplied)
-                {
-                    Logger.LogWarning("CyclePauseAsync timed out waiting for pause acknowledgement for {uid}", ident.UserId);
-                    return;
-                }
-
-                targetPermissions.SetPaused(paused: false);
-                _pauseService.MarkPauseRequested(pair.UserData.UID, paused: false);
-                await UserSetPairPermissions(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false);
-
-                Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
+                Logger.LogWarning("CyclePauseAsync: pair {uid} not found", ident.UserId);
+                return;
             }
-            catch (OperationCanceledException)
+
+            var targetPermissions = pair.UserPair.OwnPermissions;
+            targetPermissions.SetPaused(paused: true);
+
+            if (!await TryUserSetPairPermissionsAsync(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false))
             {
-                Logger.LogDebug("CyclePauseAsync cancelled for {uid}", ident.UserId);
+                Logger.LogWarning("CyclePauseAsync failed to send pause request for {uid}", ident.UserId);
+                return;
             }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "CyclePauseAsync failed for {uid}", ident.UserId);
-            }
-            finally
-            {
-                timeoutCts.Dispose();
-            }
-        }, CancellationToken.None);
 
-        return Task.CompletedTask;
+            pair = _pairManager.GetPairByUID(ident.UserId) ?? pair;
+            targetPermissions = pair.UserPair.OwnPermissions;
+            targetPermissions.SetPaused(paused: false);
+            if (!await TryUserSetPairPermissionsAsync(new UserPermissionsDto(pair.UserData, targetPermissions)).ConfigureAwait(false))
+            {
+                Logger.LogWarning("CyclePauseAsync failed to send unpause request for {uid}", ident.UserId);
+                return;
+            }
+
+            Logger.LogDebug("CyclePauseAsync completed pause cycle for {uid}", ident.UserId);
+        }
+        catch (OperationCanceledException)
+        {
+            Logger.LogDebug("CyclePauseAsync cancelled for {uid}", ident.UserId);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "CyclePauseAsync failed for {uid}", ident.UserId);
+        }
     }
 
     public async Task PauseAsync(UserData userData)
@@ -618,7 +678,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         var permissions = pair.UserPair.OwnPermissions;
         permissions.SetPaused(paused);
-        _pauseService.MarkPauseRequested(userData.UID, paused);
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
     }
 
@@ -684,7 +743,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         var charaName = _dalamudUtil.GetPlayerName();
         var worldId = _dalamudUtil.GetHomeWorldId();
         var auth = _serverManager.CurrentServer.Authentications.Find(f => string.Equals(f.CharacterName, charaName, StringComparison.Ordinal) && f.WorldId == worldId);
-        if (auth?.AutoLogin ?? false)
+
+        // Auto login to new, unregistered characters so that they get an "add a character" button
+        // (instead of a prompt saying "this character has auto login disabled" - which isn't 100% true,
+        // because there is no character config at all...)
+        if (auth is null || auth.AutoLogin)
         {
             Logger.LogInformation("Logging into {chara}", charaName);
             _ = Task.Run(CreateConnectionsAsync);
@@ -700,6 +763,36 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         _ = Task.Run(async () => await StopConnectionAsync(ServerState.Disconnected).ConfigureAwait(false));
         ServerState = ServerState.Offline;
+    }
+
+    // Used for equality checking below, to only reconnect if this record changes
+    private sealed record AuthSignature(
+        bool UseOAuth2,
+        int OAuthTokenLength,
+        string Uid,
+        OAuthMisconfigReason MisconfigReason);
+
+    private AuthSignature? _lastSeenAuthSignature;
+
+    private void OnLightlessConfigurationSaved()
+    {
+        // Save() fires for any config change (pair permissions, server list edits, etc.).
+        // Only reconnect when auth-relevant state actually changed.
+        var signature = ComputeAuthSignature();
+        if (signature == _lastSeenAuthSignature) return;
+        _lastSeenAuthSignature = signature;
+        _ = CreateConnectionsAsync();
+    }
+
+    private AuthSignature ComputeAuthSignature()
+    {
+        var server = _serverManager.CurrentServer;
+        var oauth = _serverManager.GetOAuth2(out _, out var reason);
+        return new AuthSignature(
+            UseOAuth2: server.UseOAuth2,
+            OAuthTokenLength: server.OAuthToken?.Length ?? 0,
+            Uid: oauth?.UID ?? string.Empty,
+            MisconfigReason: reason);
     }
 
     private void InitializeApiHooks()
@@ -823,6 +916,31 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         _healthCheckTokenSource?.Cancel();
         ResetInboundWork();
+
+        var failure = AuthFailureClassifier.FromException(arg);
+
+        if (failure.IsTerminal)
+        {
+            Logger.LogWarning(arg, "Connection closed: Forbidden");
+            RecordFailure(failure.Status, failure.Reason ?? DefaultFailureReason(failure.Kind, null));
+            Mediator.Publish(new DisconnectedMessage());
+            ServerState = ServerState.Forbidden;
+            return;
+        }
+
+        if (failure.ShouldInvalidateOAuthSession)
+        {
+            Logger.LogWarning(arg, "Connection closed: Unauthorized");
+            RecordFailure(failure.Status, "Reconnect rejected: Unauthorized");
+            Mediator.Publish(new DisconnectedMessage());
+            ServerState = ServerState.Unauthorized;
+            if (_serverManager.CurrentServer.UseOAuth2)
+            {
+                _serverManager.InvalidateOAuthSession(_serverManager.CurrentServer);
+            }
+            return;
+        }
+
         Mediator.Publish(new DisconnectedMessage());
         ServerState = ServerState.Offline;
         if (arg != null)
@@ -847,6 +965,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 await StopConnectionAsync(ServerState.VersionMisMatch).ConfigureAwait(false);
                 return;
             }
+            ClearFailureRecord();
             ServerState = ServerState.Connected;
             OnConnected?.Invoke();
             await LoadBootstrapPairsAsync().ConfigureAwait(false);
@@ -854,8 +973,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
         catch (Exception ex)
         {
-            Logger.LogCritical(ex, "Failure to obtain data after reconnection");
-            await StopConnectionAsync(ServerState.Disconnected).ConfigureAwait(false);
+            // Keep retrying connections. With the way our deploys work, the server can be
+            // unstable through the deployment, until it finishes.
+            Logger.LogWarning(ex, "Failure to obtain data after reconnection; restarting connection");
+            _ = CreateConnectionsAsync();
         }
     }
 

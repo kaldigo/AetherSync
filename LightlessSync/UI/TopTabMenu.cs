@@ -135,7 +135,7 @@ public class TopTabMenu
         {
             var availableWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
             var spacing = ImGui.GetStyle().ItemSpacing;
-            var buttonX = (availableWidth - (spacing.X * 5)) / 6f;
+            var buttonX = (availableWidth - (spacing.X * 6)) / 7f;
             var buttonY = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Pause).Y;
             var buttonSize = new Vector2(buttonX, buttonY);
             const float buttonBorderThickness = 12f;
@@ -248,6 +248,20 @@ public class TopTabMenu
             }
             var tooltipText = nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder";
             _uiSharedService.AttachLightlessToolTip(tooltipText, "lightfinder_menu_item");
+
+            ImGui.SameLine();
+            using (ImRaii.PushFont(UiBuilder.IconFont))
+            {
+                if (ImGui.Button(FontAwesomeIcon.CalendarCheck.ToIconString(), buttonSize))
+                {
+                    _lightlessMediator.Publish(new OpenCommunityBoardMessage());
+                }
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
+                {
+                    Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, buttonBorderThickness, exactSize: true, clipToElement: true, roundingOverride: buttonRounding);
+                }
+            }
+            _uiSharedService.AttachLightlessToolTip("Open Community Board", "community_board_menu_item");
 
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
@@ -369,6 +383,14 @@ public class TopTabMenu
             nearbyCount);
         DrawSidebarSeparator();
 
+        DrawSidebarActionButton(
+            "community_board",
+            FontAwesomeIcon.CalendarCheck,
+            "Open Community Board",
+            false,
+            () => _lightlessMediator.Publish(new OpenCommunityBoardMessage()));
+        DrawSidebarSeparator();
+
         DrawSidebarPopupButton(
             SelectedTab.UserConfig,
             FontAwesomeIcon.UserCog,
@@ -381,7 +403,7 @@ public class TopTabMenu
             FontAwesomeIcon.Cube,
             "Lightless Objects",
             false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(ObjectEditorWindow))));
+            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(EditorWindow))));
         DrawSidebarSeparator();
 #endif
 

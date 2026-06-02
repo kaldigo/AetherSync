@@ -331,7 +331,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private void SubscribeMediatorMessages()
     {
         Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
-        Mediator.Subscribe<CutsceneEndMessage>(this, _ => ReapplyPairData());
+        Mediator.Subscribe<CutsceneEndMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
         Mediator.Subscribe<ActorAddressUntrackedMessage>(this, HandleActorAddressUntracked);
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
@@ -386,7 +386,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     public Pair? GetPairByHashedCID(string hashedCID)
     {
         var snapshot = Volatile.Read(ref _registryState);
-        return snapshot.AllPairs.FirstOrDefault(p => p.Ident == hashedCID);
+        return snapshot.AllPairs.FirstOrDefault(p => p.MatchesKnownIdent(hashedCID));
     }
 
     public GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
@@ -661,7 +661,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         foreach (var pair in commitResult.PairsToFlush)
         {
-            pair.SetRuntimePaused(pair.IsEffectivelyPaused);
+            _ = pair.SetRuntimePaused(pair.IsEffectivelyPaused);
             FlushPendingInboundUpdates(pair);
         }
 
@@ -730,6 +730,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         if (IsBlacklisted(dto.User.UID))
         {
+            Logger.LogWarning("Dropping server-pushed AddUserPair for blacklisted UID {uid}; pair will be missing from the registry and subsequent updates for this user will fail until they are unblacklisted", dto.User.UID);
             RemovePairCompletely(dto.User.UID);
             return;
         }
@@ -767,7 +768,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
 
         if (shouldFlushPending)
         {
@@ -782,7 +783,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (shouldApplyLastReceivedData)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1164,10 +1165,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OtherPermissions.IsDisableVFX());
 
         var effectivePaused = pair.IsEffectivelyPaused;
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
         if (!effectivePaused)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1205,10 +1206,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             pair.UserPair.OwnPermissions.IsDisableVFX());
 
         var effectivePaused = pair.IsEffectivelyPaused;
-        pair.SetRuntimePaused(effectivePaused);
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
         if (!effectivePaused)
         {
-            pair.ApplyLastReceivedData();
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1293,6 +1294,21 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             activePairs,
             new ParallelOptions { MaxDegreeOfParallelism = Math.Min(ReapplyParallelism, activePairs.Length) },
             pair => pair.ApplyLastReceivedData(forced: true));
+    }
+
+    private void QueueReapplyPairData()
+        => _ = Task.Run(ReapplyPairDataSafely);
+
+    private void ReapplyPairDataSafely()
+    {
+        try
+        {
+            ReapplyPairData();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to reapply pair data after cutscene end");
+        }
     }
 
     private void FlushPendingInboundUpdates(Pair pair)
@@ -2087,7 +2103,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private static GroupFullInfoDto CloneGroupInfoSnapshot(GroupFullInfoDto group)
         => new(
-            new GroupData(group.Group.GID, group.Group.Alias, group.Group.CreatedAt),
+            new GroupData(group.Group.GID, group.Group.Alias, group.Group.CreatedAt, group.Group.HasPassword),
             new UserData(
                 group.Owner.UID,
                 group.Owner.Alias,
@@ -2291,7 +2307,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void HandleOwnedObjectSlotChanged(OwnedObjectSlotChangedMessage msg)
     {
-        if (msg.PreviousOwnerEntityId == 0 && msg.CurrentOwnerEntityId == 0)
+        if (!ActorEntityIdUtils.IsValid(msg.PreviousOwnerEntityId)
+            && !ActorEntityIdUtils.IsValid(msg.CurrentOwnerEntityId))
         {
             return;
         }
@@ -2322,7 +2339,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return TryRouteActiveHandler(pairByIdent, route);
         }
 
-        if (ownerEntityId == 0
+        if (!ActorEntityIdUtils.IsValid(ownerEntityId)
             || !_actorObjectService.TryGetTrackedPlayerByOwnerEntityId(ownerEntityId, out var descriptor)
             || string.IsNullOrWhiteSpace(descriptor.HashedContentId)
             || !_runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair))
@@ -2449,16 +2466,34 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 return;
             }
 
-            _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
-
             var pair = GetPairByUID(uid);
             if (pair is null || !ShouldActivatePairRuntime(pair))
             {
+                _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
                 continue;
             }
 
-            TryActivatePairRuntime(pair);
+            StartPairRuntimeActivation(pair, uid);
         }
+    }
+
+    private void StartPairRuntimeActivation(Pair pair, string uid)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                TryActivatePairRuntime(pair);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Failed activating pair runtime for {uid}", uid);
+            }
+            finally
+            {
+                _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
+            }
+        });
     }
 
     private void ClearQueuedRuntimeActivations()

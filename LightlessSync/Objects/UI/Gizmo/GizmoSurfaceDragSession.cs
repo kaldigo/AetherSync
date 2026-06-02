@@ -1,4 +1,5 @@
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
 
@@ -15,7 +16,7 @@ internal readonly record struct GizmoSurfaceDragRotationStep(GizmoSurfaceDragRot
 /// <summary> runtime session for one active surface drag </summary>
 internal sealed class GizmoSurfaceDragSession
 {
-    private ObjectGizmoSelectionEntry[] _selectionEntries = [];
+    private GizmoSelectionEntry[] _selectionEntries = [];
     private ObjectSnapshot? _lastAppliedSnapshot;
     private IReadOnlyList<ObjectSnapshot> _lastAppliedSnapshots = [];
     private readonly List<GizmoSurfaceDragRotationStep> _rotationSteps = [];
@@ -24,15 +25,18 @@ internal sealed class GizmoSurfaceDragSession
 
     public Guid ObjectId { get; private set; }
 
-    public IReadOnlyList<ObjectGizmoSelectionEntry> SelectionEntries
+    public IReadOnlyList<GizmoSelectionEntry> SelectionEntries
         => _selectionEntries;
-
-    public IReadOnlyList<ObjectSnapshot> LastAppliedSnapshots
-        => _lastAppliedSnapshots;
 
     public ObjectSnapshot StartSnapshot { get; private set; } = null!;
 
     public Quaternion StartRotationQuaternion { get; private set; } = Quaternion.Identity;
+
+    public ObjectSurfaceTargetSnapshot SurfaceTargets { get; private set; } = ObjectSurfaceTargetSnapshot.Empty;
+
+    public bool ObjectTargetsEnabled { get; private set; }
+
+    public SurfaceObjectTargetShape ObjectTargetShape { get; private set; } = SurfaceObjectTargetShape.Bounds;
 
     public IReadOnlyList<GizmoSurfaceDragRotationStep> RotationSteps
         => _rotationSteps;
@@ -50,14 +54,17 @@ internal sealed class GizmoSurfaceDragSession
     public bool IsMultiSelection
         => _selectionEntries.Length > 1;
 
-    public ObjectGizmoSelectionEntry PrimaryEntry
+    public GizmoSelectionEntry PrimaryEntry
         => _selectionEntries[0];
 
     public void Begin(
         IReadOnlyList<ObjectSnapshot> selectedSnapshots,
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
         ObjectSnapshot snapshot,
-        Vector3 pivotPosition)
+        Vector3 pivotPosition,
+        ObjectSurfaceTargetSnapshot surfaceTargets,
+        bool objectTargetsEnabled,
+        SurfaceObjectTargetShape objectTargetShape)
     {
         Reset();
         IsDragging = true;
@@ -67,6 +74,9 @@ internal sealed class GizmoSurfaceDragSession
         _lastAppliedSnapshots = [];
         StartSnapshot = snapshot;
         StartRotationQuaternion = ObjectTransformMath.CreateRotationQuaternion(snapshot.Transform.RotationDegrees);
+        SurfaceTargets = surfaceTargets;
+        ObjectTargetsEnabled = objectTargetsEnabled;
+        ObjectTargetShape = objectTargetShape;
         LastResolvedPosition = pivotPosition;
         LastResolvedRotationDegrees = snapshot.Transform.RotationDegrees;
     }
@@ -118,6 +128,9 @@ internal sealed class GizmoSurfaceDragSession
         _rotationSteps.Clear();
         StartSnapshot = null!;
         StartRotationQuaternion = Quaternion.Identity;
+        SurfaceTargets = ObjectSurfaceTargetSnapshot.Empty;
+        ObjectTargetsEnabled = false;
+        ObjectTargetShape = SurfaceObjectTargetShape.Bounds;
         LastResolvedPosition = default;
         LastResolvedRotationDegrees = default;
     }

@@ -157,6 +157,16 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
     public ObjectTemporaryMutationResult TryPatchTemporaryObject(string sourceKey, Guid sessionId, string name, Guid objectId, ObjectSnapshotPatch patch, long revision = 0)
     {
         string sanitizedSourceKey = ObjectTemporarySourceUtility.NormalizeSourceKey(sourceKey);
+        if (_layoutManager.TryGetTemporaryObjectSnapshot(sanitizedSourceKey, objectId, out ObjectSnapshot existingSnapshot))
+        {
+            if (!TrySanitizeSnapshot(ObjectSnapshotUtility.ApplyPatch(existingSnapshot, patch), out _))
+            {
+                return new ObjectTemporaryMutationResult(
+                    ObjectTemporaryMutationStatus.InvalidObject,
+                    _layoutManager.GetTemporarySourceRevision(sanitizedSourceKey));
+            }
+        }
+
         ObjectTemporaryMutationResult result = _layoutManager.TryPatchTemporaryObject(
             sanitizedSourceKey,
             sessionId,
@@ -282,14 +292,17 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
         }
 
         ObjectTemporaryMutationStatus applyResult = applyRuntimeChanges is null
-            ? (_scene.ReloadForCurrentLocation()
-                ? ObjectTemporaryMutationStatus.Success
-                : ObjectTemporaryMutationStatus.RuntimeApplyFailed)
+            ? ToTemporaryMutationStatus(_scene.ReloadForCurrentLocation())
             : _scene.RunOnSceneThread(applyRuntimeChanges);
         return applyResult == ObjectTemporaryMutationStatus.Success
             ? result
             : new ObjectTemporaryMutationResult(applyResult, result.SourceRevision);
     }
+
+    private static ObjectTemporaryMutationStatus ToTemporaryMutationStatus(SceneReloadResult result)
+        => result.IsApplied
+            ? ObjectTemporaryMutationStatus.Success
+            : ObjectTemporaryMutationStatus.RuntimeApplyFailed;
 
     private void IncrementSceneRevision()
         => _revisionTracker.Increment();

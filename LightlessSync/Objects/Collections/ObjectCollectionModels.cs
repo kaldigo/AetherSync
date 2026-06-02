@@ -13,6 +13,12 @@ internal enum ObjectCollectionResolveState
     ResolveFailed,
 }
 
+internal enum ObjectCollectionMaterializationState
+{
+    Current,
+    Pending,
+}
+
 internal sealed record ObjectCollectionModSettings
 {
     public string ModDirectory { get; init; } = string.Empty;
@@ -20,6 +26,34 @@ internal sealed record ObjectCollectionModSettings
     public bool Enabled { get; init; } = true;
     public int Priority { get; init; }
     public Dictionary<string, List<string>> Settings { get; init; } = new(StringComparer.Ordinal);
+}
+
+internal enum ObjectCollectionModSettingsGroupKind
+{
+    Single,
+    Multi,
+    Combining,
+}
+
+internal readonly record struct ObjectCollectionModSettingsOption(
+    string Name,
+    int Priority,
+    bool DefaultSelected,
+    bool Selected);
+
+internal sealed record ObjectCollectionModSettingsGroup
+{
+    public string Name { get; init; } = string.Empty;
+    public ObjectCollectionModSettingsGroupKind Kind { get; init; }
+    public bool HasOverride { get; init; }
+    public IReadOnlyList<ObjectCollectionModSettingsOption> Options { get; init; } = [];
+}
+
+internal sealed record ObjectCollectionModSettingsView
+{
+    public ObjectCollectionResolveState ResolveState { get; init; } = ObjectCollectionResolveState.Inactive;
+    public string StatusText { get; init; } = string.Empty;
+    public IReadOnlyList<ObjectCollectionModSettingsGroup> Groups { get; init; } = [];
 }
 
 internal sealed record ObjectCollection

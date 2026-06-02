@@ -42,7 +42,10 @@ internal sealed class PairApplyDownloadStage(
         Action<bool, string?, string?> CacheApplyState,
         Action<bool> RestoreApplyIntent,
         Func<GameObjectHandler?> GetCharaHandler,
-        Action ClearDownload);
+        Action ClearDownload,
+        Func<bool> ShouldOptimizeTexturesBeforeApply,
+        Func<IEnumerable<string>, CancellationToken, Task> WaitForTextureJobs,
+        Action<IEnumerable<string>> InvalidateEffectiveTextureSizes);
 
     public async Task<PairApplyDownloadStageResult> ExecuteAsync(PairApplyDownloadStageRequest request)
     {
@@ -211,6 +214,29 @@ internal sealed class PairApplyDownloadStage(
                         skipDecimationForPair,
                         flowSession.DownloadedTextureHashes,
                         flowSession.DownloadedModelHashes);
+
+                    if (flowSession.DownloadedTextureHashes.Count > 0
+                        && runtime.ShouldOptimizeTexturesBeforeApply())
+                    {
+                        logger.LogDebug(
+                            "[BASE-{appBase}] Optimizing {count} downloaded textures before apply for {handler}",
+                            applicationBase,
+                            flowSession.DownloadedTextureHashes.Count,
+                            runtime.GetLogIdentifier());
+
+                        var realizeTimer = System.Diagnostics.Stopwatch.StartNew();
+                        await runtime.WaitForTextureJobs(flowSession.DownloadedTextureHashes, downloadToken).ConfigureAwait(false);
+                        realizeTimer.Stop();
+                        runtime.InvalidateEffectiveTextureSizes(flowSession.DownloadedTextureHashes);
+
+                        logger.LogDebug(
+                            "[BASE-{appBase}] Optimized {count} downloaded textures for {handler} in {elapsedMs}ms",
+                            applicationBase,
+                            flowSession.DownloadedTextureHashes.Count,
+                            runtime.GetLogIdentifier(),
+                            realizeTimer.ElapsedMilliseconds);
+                    }
+
                     flowSession.RecordProgress();
                     flowState = DownloadFlowState.ResolvePending;
                     break;

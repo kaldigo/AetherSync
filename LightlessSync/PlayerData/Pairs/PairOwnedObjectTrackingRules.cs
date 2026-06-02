@@ -1,5 +1,6 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using LightlessSync.Utils;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
@@ -47,7 +48,14 @@ internal static unsafe class PairOwnedObjectTrackingRules
         if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion)
         {
             var playerObject = (GameObject*)localPlayerAddress;
-            expectedAddress = (nint)GameObjectManager.Instance()->Objects.IndexSorted[playerObject->ObjectIndex + 1].Value;
+            var expectedIndex = playerObject->ObjectIndex + 1;
+            if (expectedIndex > ushort.MaxValue
+                || !NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)expectedIndex, nint.Zero, out var expectedObject))
+            {
+                return false;
+            }
+
+            expectedAddress = (nint)expectedObject;
             ownedKind = LightlessObjectKind.MinionOrMount;
             return true;
         }

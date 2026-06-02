@@ -13,6 +13,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
@@ -58,6 +59,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private const float CompactSidebarToggleRounding = 6f;
     private const float ConnectButtonHighlightThickness = 14f;
     private const float CompactWarningBannerSpacing = 0f;
+    private static readonly TimeSpan DrawFolderRefreshDelay = TimeSpan.FromMilliseconds(150);
 
     #endregion
 
@@ -80,6 +82,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly ITextureProvider _textureProvider;
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
+    private readonly OAuth2StatusPanel _oauthPanel;
 
     #endregion
 
@@ -108,6 +111,7 @@ public class CompactUi : WindowMediatorSubscriberBase
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
     private List<IDrawFolder> _drawFolders = [];
     private bool _drawFoldersDirty = true;
+    private DateTime _drawFoldersRefreshNotBeforeUtc = DateTime.MinValue;
     private Pair? _focusedPair;
     private Pair? _lastAddedUser;
     private string _lastAddedUserComment = string.Empty;
@@ -157,7 +161,9 @@ public class CompactUi : WindowMediatorSubscriberBase
         ZoneChatUi zoneChatUi,
         TextureProcessingQueue textureProcessingQueue,
         ModelProcessingQueue modelProcessingQueue,
-        ITextureProvider textureProvider)
+        ITextureProvider textureProvider,
+        OAuth2StatusPanel oauthPanel,
+        OAuth2StateService oauthState)
         : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
@@ -180,6 +186,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         _broadcastService = broadcastService;
         _dalamudUtilService = dalamudUtilService;
         _zoneChatUi = zoneChatUi;
+        _oauthPanel = oauthPanel;
             _tabMenu = new TopTabMenu(
             Mediator,
             _apiController,
@@ -204,18 +211,17 @@ public class CompactUi : WindowMediatorSubscriberBase
             .AddTitleBarButton(FontAwesomeIcon.Book, "Open Lightless Event Viewer", () => Mediator.Publish(new UiToggleMessage(typeof(EventViewerUI))))
             .Apply();
 
-        InvalidateDrawFolders();
+        InvalidateDrawFolders(immediate: true);
 
         _animatedHeader.Height = 120f;
 
 #if DEBUG
         string dev = "Dev Build";
-        var ver = Assembly.GetExecutingAssembly().GetName().Version!;
-        WindowName = $"Lightless Sync {dev} ({ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision})###LightlessSyncMainUI";
+        WindowName = $"Lightless {dev} ({GetTitlebarBuildVersion()})###LightlessSyncMainUI";
         Toggle();
 #else
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        WindowName = $"Lightless Sync {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
+        WindowName = $"Lightless {ver.Major}.{ver.Minor}.{ver.Build}.{ver.Revision}###LightlessSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -251,9 +257,9 @@ public class CompactUi : WindowMediatorSubscriberBase
 
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
-        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateDrawFolders());
+        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateDrawFolders(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateDrawFolders());
-        Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidateDrawFolders());
+        Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidateDrawFolders(immediate: true));
 
         _characterAnalyzer = characterAnalyzer;
         _playerPerformanceConfig = playerPerformanceConfig;
@@ -295,7 +301,8 @@ public class CompactUi : WindowMediatorSubscriberBase
 
         if (_apiController.ServerState is ServerState.Connected)
         {
-            RefreshDrawFoldersIfNeeded();
+            var pairSnapshot = _pairUiService.GetSnapshot();
+            RefreshDrawFoldersIfNeeded(pairSnapshot);
 
             _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
             _animatedHeader.EnableBottomGradient = true;
@@ -310,7 +317,6 @@ public class CompactUi : WindowMediatorSubscriberBase
                 _showCompactChat = false;
             }
 
-            var pairSnapshot = _pairUiService.GetSnapshot();
             EnsureDrawFoldersUpToDate(pairSnapshot);
             Vector2 sidebarRailWindowPos;
             Vector2 sidebarRailWindowSize;
@@ -406,15 +412,30 @@ public class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void InvalidateDrawFolders()
-        => _drawFoldersDirty = true;
+    private void InvalidateDrawFolders(bool immediate = false)
+    {
+        var wasDirty = _drawFoldersDirty;
+        _drawFoldersDirty = true;
 
-    private void RefreshDrawFolders()
+        if (immediate || _drawFolders.Count == 0)
+        {
+            _drawFoldersRefreshNotBeforeUtc = DateTime.MinValue;
+            return;
+        }
+
+        if (!wasDirty)
+        {
+            _drawFoldersRefreshNotBeforeUtc = DateTime.UtcNow + DrawFolderRefreshDelay;
+        }
+    }
+
+    private void RefreshDrawFolders(PairCollectionView snapshot)
     {
         try
         {
-            _drawFolders = [.. DrawFolders];
+            _drawFolders = BuildDrawFolders(snapshot);
             _drawFoldersDirty = false;
+            _drawFoldersRefreshNotBeforeUtc = DateTime.MinValue;
         }
         catch (Exception ex)
         {
@@ -422,12 +443,19 @@ public class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void RefreshDrawFoldersIfNeeded()
+    private void RefreshDrawFoldersIfNeeded(PairCollectionView snapshot)
     {
-        if (_drawFoldersDirty)
+        if (!_drawFoldersDirty)
         {
-            RefreshDrawFolders();
+            return;
         }
+
+        if (_drawFolders.Count > 0 && DateTime.UtcNow < _drawFoldersRefreshNotBeforeUtc)
+        {
+            return;
+        }
+
+        RefreshDrawFolders(snapshot);
     }
 
     private void EnsureDrawFoldersUpToDate(PairCollectionView snapshot)
@@ -442,7 +470,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        RefreshDrawFolders();
+        RefreshDrawFolders(snapshot);
     }
 
     #endregion
@@ -882,6 +910,49 @@ public class CompactUi : WindowMediatorSubscriberBase
         });
     }
 
+    private static string GetTitlebarBuildVersion()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var informationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informationalVersion))
+        {
+            return FormatTitlebarBuildVersion(informationalVersion);
+        }
+
+        var version = assembly.GetName().Version;
+        return version is null
+            ? "unknown"
+            : $"{version.Major}.{version.Minor}.{version.Build}.{version.Revision}";
+    }
+
+    private static string FormatTitlebarBuildVersion(string informationalVersion)
+    {
+        const string dirtySuffix = "-dirty";
+
+        bool isDirty = informationalVersion.EndsWith(dirtySuffix, StringComparison.Ordinal);
+        if (isDirty)
+        {
+            informationalVersion = informationalVersion[..^dirtySuffix.Length];
+        }
+
+        int metadataIndex = informationalVersion.IndexOf('+', StringComparison.Ordinal);
+        if (metadataIndex < 0 || metadataIndex >= informationalVersion.Length - 1)
+        {
+            return isDirty ? informationalVersion + "*" : informationalVersion;
+        }
+
+        string version = informationalVersion[..metadataIndex];
+        string sourceRevision = informationalVersion[(metadataIndex + 1)..];
+        int hashIndex = sourceRevision.LastIndexOf("-g", StringComparison.Ordinal);
+        int countIndex = hashIndex > 0 ? sourceRevision.LastIndexOf('-', hashIndex - 1) : -1;
+        string displayVersion = countIndex >= 0
+            && int.TryParse(sourceRevision[(countIndex + 1)..hashIndex], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            ? $"{version}-{sourceRevision[(countIndex + 1)..]}"
+            : $"{version}+{sourceRevision}";
+
+        return isDirty ? displayVersion + "*" : displayVersion;
+    }
+
     private void DrawUIDHeader()
     {
         var uidText = _apiController.ServerState.GetUidText(_apiController.DisplayName);
@@ -1266,14 +1337,48 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private BannerContent CreateCompactServerStateBannerContent()
     {
-        return new BannerContent(
+        var state = _apiController.ServerState;
+        var baseContent = new BannerContent(
             "compact-warning-server-state",
-            _apiController.ServerState.GetUidText(_apiController.DisplayName),
-            _apiController.ServerState.GetServerError(_apiController.AuthFailureMessage),
-            _apiController.ServerState.GetUidColor())
+            state.GetUidText(_apiController.DisplayName),
+            state.GetServerError(_apiController.AuthFailureMessage),
+            state.GetUidColor());
+
+        var server = _serverManager.CurrentServer;
+        switch (state)
         {
-            Button = CreateCompactConnectBannerButton(),
-        };
+            case ServerState.OAuthNotSignedIn:
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: false) };
+
+            case ServerState.OAuthLoginTokenStale:
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: true) };
+
+            case ServerState.OAuthCharacterNotRegistered:
+                return baseContent with { Button = _oauthPanel.CreateAddCharacterBannerButton(server) };
+
+            case ServerState.OAuthUidNotAssigned:
+                return baseContent with
+                {
+                    CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
+                };
+
+            case ServerState.OAuthUidNotOnAccount:
+                return baseContent with
+                {
+                    CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
+                };
+
+            case ServerState.Unauthorized when server.UseOAuth2:
+                // 401s invalidate the OAuth session, so show the sign-in button now
+                return baseContent with { Button = _oauthPanel.CreateSignInBannerButton(server, signInAgain: true) };
+
+            case ServerState.Forbidden:
+                // No way to recover from Forbidden, either their Discord/Xivauth account(s) are gone
+                // or they've been banned from the service. But re-signing in isn't going to help.
+                return baseContent;
+        }
+
+        return baseContent with { Button = CreateCompactConnectBannerButton() };
     }
 
     private BannerContent CreateCompactDisconnectedBannerContent()
@@ -1303,7 +1408,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private BannerButton? CreateCompactConnectBannerButton()
     {
-        if (_apiController.ServerState is ServerState.Reconnecting or ServerState.Disconnecting)
+        if (_apiController.ServerState is ServerState.Disconnecting)
         {
             return null;
         }
@@ -1344,7 +1449,7 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private void DrawConnectButton(float screenY, float textHeight)
     {
-        if (_apiController.ServerState is ServerState.Reconnecting or ServerState.Disconnecting)
+        if (_apiController.ServerState is ServerState.Disconnecting)
         {
             return;
         }
@@ -1394,138 +1499,152 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     #region Folder Building
 
-    private IEnumerable<IDrawFolder> DrawFolders
+    private List<IDrawFolder> BuildDrawFolders(PairCollectionView pairSnapshot)
     {
-        get
-        {
-            var drawFolders = new List<IDrawFolder>();
-            var filter = _tabMenu.Filter;
+        var drawFolders = new List<IDrawFolder>();
+        var filter = _tabMenu.Filter;
+        var hasTextFilter = !string.IsNullOrEmpty(filter);
 
-            var allEntries = _drawEntityFactory.GetAllEntries().ToList();
-            var filteredEntries = string.IsNullOrEmpty(filter)
-                ? allEntries
-                : allEntries.Where(e => PassesFilter(e, filter)).ToList();
+        var allEntries = _drawEntityFactory.GetAllEntries(pairSnapshot).ToList();
 
-            var pairSnapshot = _pairUiService.GetSnapshot();
-            var groupInfos = pairSnapshot.Groups
-                .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+        var filteredEntries = hasTextFilter
+            ? allEntries.Where(e => PassesFilter(e, filter)).ToList()
+            : allEntries;
 
-            var entryLookup = allEntries.ToDictionary(e => e.DisplayEntry.Ident.UserId, StringComparer.Ordinal);
-            var filteredEntryLookup = filteredEntries.ToDictionary(e => e.DisplayEntry.Ident.UserId, StringComparer.Ordinal);
+        var groupInfos = pairSnapshot.Groups
+            .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var groupEntriesByGid = BuildGroupEntryLookup(allEntries);
+        IReadOnlyDictionary<string, List<PairUiEntry>> filteredGroupEntriesByGid = hasTextFilter
+            ? BuildGroupEntryLookup(filteredEntries)
+            : groupEntriesByGid;
 
             //Filter of online/visible pairs
-            if (_configService.Current.ShowVisibleUsersSeparately)
+        if (_configService.Current.ShowVisibleUsersSeparately)
+        {
+            var allVisiblePairs = SortVisibleEntries(allEntries.Where(FilterVisibleUsers));
+            if (allVisiblePairs.Count > 0)
             {
-                var allVisiblePairs = SortVisibleEntries(allEntries.Where(FilterVisibleUsers));
-                if (allVisiblePairs.Count > 0)
-                {
-                    var filteredVisiblePairs = SortVisibleEntries(filteredEntries.Where(FilterVisibleUsers));
-                    drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomVisibleTag, filteredVisiblePairs, allVisiblePairs));
-                }
+                var filteredVisiblePairs = hasTextFilter
+                    ? SortVisibleEntries(filteredEntries.Where(FilterVisibleUsers))
+                    : allVisiblePairs;
+                drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomVisibleTag, filteredVisiblePairs, allVisiblePairs));
             }
+        }
 
             //Filter of not foldered syncshells
-            var groupFolders = new List<GroupFolder>();
+        var groupFolders = new List<GroupFolder>();
+        foreach (var group in groupInfos)
+        {
+            if (!FilterNotTaggedSyncshells(group))
+            {
+                continue;
+            }
+
+            var allGroupEntries = ResolveGroupEntries(groupEntriesByGid, group, applyFilters: false);
+            var filteredGroupEntries = ResolveGroupEntries(filteredGroupEntriesByGid, group, applyFilters: true);
+            // Always create the folder so empty syncshells remain visible in the UI.
+            var drawGroupFolder = _drawEntityFactory.CreateGroupFolder(group.Group.GID, group, filteredGroupEntries, allGroupEntries);
+            groupFolders.Add(new GroupFolder(group, drawGroupFolder));
+        }
+
+            //Filter of grouped up syncshells (All Syncshells Folder)
+        if (_configService.Current.GroupUpSyncshells)
+            drawFolders.Add(new DrawGroupedGroupFolder(groupFolders, _tagHandler, _apiController, _uiSharedService,
+                _selectSyncshellForTagUi, _renameSyncshellTagUi, ""));
+        else
+            drawFolders.AddRange(groupFolders.Select(v => v.GroupDrawFolder));
+
+            //Filter of grouped/foldered pairs
+        foreach (var tag in _tagHandler.GetAllPairTagsSorted())
+        {
+            var taggedUids = _tagHandler.GetOtherUidsForTag(tag);
+            var allTagPairs = SortEntries(allEntries.Where(e => FilterTagUsers(e, taggedUids)));
+            if (allTagPairs.Count > 0)
+            {
+                var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, taggedUids) && FilterOnlineOrPausedSelf(e)));
+                drawFolders.Add(_drawEntityFactory.CreateTagFolder(tag, filteredTagPairs, allTagPairs));
+            }
+        }
+
+            //Filter of grouped/foldered syncshells
+        foreach (var syncshellTag in _tagHandler.GetAllSyncshellTagsSorted())
+        {
+            var taggedGroupIds = _tagHandler.GetOtherSyncshellsForTag(syncshellTag);
+            var syncshellFolderTags = new List<GroupFolder>();
             foreach (var group in groupInfos)
             {
-                if (!FilterNotTaggedSyncshells(group))
+                if (!taggedGroupIds.Contains(group.Group.GID))
                 {
                     continue;
                 }
 
-                var allGroupEntries = ResolveGroupEntries(entryLookup, group, applyFilters: false);
-                var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, group, applyFilters: true);
-                // Always create the folder so empty syncshells remain visible in the UI.
-                var drawGroupFolder = _drawEntityFactory.CreateGroupFolder(group.Group.GID, group, filteredGroupEntries, allGroupEntries);
-                groupFolders.Add(new GroupFolder(group, drawGroupFolder));
+                var allGroupEntries = ResolveGroupEntries(groupEntriesByGid, group, applyFilters: false);
+                var filteredGroupEntries = ResolveGroupEntries(filteredGroupEntriesByGid, group, applyFilters: true);
+                // Keep tagged syncshells rendered regardless of whether membership info has loaded.
+                var taggedGroupFolder = _drawEntityFactory.CreateGroupFolder($"tag_{group.Group.GID}", group, filteredGroupEntries, allGroupEntries);
+                syncshellFolderTags.Add(new GroupFolder(group, taggedGroupFolder));
             }
 
-            //Filter of grouped up syncshells (All Syncshells Folder)
-            if (_configService.Current.GroupUpSyncshells)
-                drawFolders.Add(new DrawGroupedGroupFolder(groupFolders, _tagHandler, _apiController, _uiSharedService,
-                    _selectSyncshellForTagUi, _renameSyncshellTagUi, ""));
-            else
-                drawFolders.AddRange(groupFolders.Select(v => v.GroupDrawFolder));
-
-            //Filter of grouped/foldered pairs
-            foreach (var tag in _tagHandler.GetAllPairTagsSorted())
-            {
-                var allTagPairs = SortEntries(allEntries.Where(e => FilterTagUsers(e, tag)));
-                if (allTagPairs.Count > 0)
-                {
-                    var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tag) && FilterOnlineOrPausedSelf(e)));
-                    drawFolders.Add(_drawEntityFactory.CreateTagFolder(tag, filteredTagPairs, allTagPairs));
-                }
-            }
-
-            //Filter of grouped/foldered syncshells
-            foreach (var syncshellTag in _tagHandler.GetAllSyncshellTagsSorted())
-            {
-                var syncshellFolderTags = new List<GroupFolder>();
-                foreach (var group in groupInfos)
-                {
-                    if (!_tagHandler.HasSyncshellTag(group.Group.GID, syncshellTag))
-                    {
-                        continue;
-                    }
-
-                    var allGroupEntries = ResolveGroupEntries(entryLookup, group, applyFilters: false);
-                    var filteredGroupEntries = ResolveGroupEntries(filteredEntryLookup, group, applyFilters: true);
-                    // Keep tagged syncshells rendered regardless of whether membership info has loaded.
-                    var taggedGroupFolder = _drawEntityFactory.CreateGroupFolder($"tag_{group.Group.GID}", group, filteredGroupEntries, allGroupEntries);
-                    syncshellFolderTags.Add(new GroupFolder(group, taggedGroupFolder));
-                }
-
-                drawFolders.Add(new DrawGroupedGroupFolder(syncshellFolderTags, _tagHandler, _apiController, _uiSharedService, _selectSyncshellForTagUi, _renameSyncshellTagUi, syncshellTag));
-            }
+            drawFolders.Add(new DrawGroupedGroupFolder(syncshellFolderTags, _tagHandler, _apiController, _uiSharedService, _selectSyncshellForTagUi, _renameSyncshellTagUi, syncshellTag));
+        }
 
             //Filter of not grouped/foldered and offline pairs
-            var allOnlineNotTaggedPairs = SortEntries(allEntries.Where(FilterNotTaggedUsers));
-            if (allOnlineNotTaggedPairs.Count > 0 && _configService.Current.ShowOfflineUsersSeparately) {
-                var filteredOnlineEntries = SortOnlineEntries(filteredEntries.Where(e => FilterNotTaggedUsers(e) && FilterOnlineOrPausedSelf(e)));
-                drawFolders.Add(_drawEntityFactory.CreateTagFolder(
-                    TagHandler.CustomOnlineTag,
-                    filteredOnlineEntries,
-                    allOnlineNotTaggedPairs));
-            } else if (allOnlineNotTaggedPairs.Count > 0 && !_configService.Current.ShowOfflineUsersSeparately) {
-                var onlineNotTaggedPairs = SortEntries(filteredEntries.Where(FilterNotTaggedUsers));
-                drawFolders.Add(_drawEntityFactory.CreateTagFolder(
-                    TagHandler.CustomAllTag,
-                    onlineNotTaggedPairs,
-                    allOnlineNotTaggedPairs));
-            }
-
-            if (_configService.Current.ShowOfflineUsersSeparately)
-            {
-                var allOfflinePairs = SortEntries(allEntries.Where(FilterOfflineUsers));
-                if (allOfflinePairs.Count > 0)
-                {
-                    var filteredOfflinePairs = SortOfflineEntries(filteredEntries.Where(FilterOfflineUsers));
-                    drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomOfflineTag, filteredOfflinePairs, allOfflinePairs));
-                }
-
-                if (_configService.Current.ShowSyncshellOfflineUsersSeparately)
-                {
-                    var allOfflineSyncshellUsers = SortEntries(allEntries.Where(FilterOfflineSyncshellUsers));
-                    if (allOfflineSyncshellUsers.Count > 0)
-                    {
-                        var filteredOfflineSyncshellUsers = SortOfflineEntries(filteredEntries.Where(FilterOfflineSyncshellUsers));
-                        drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomOfflineSyncshellTag, filteredOfflineSyncshellUsers, allOfflineSyncshellUsers));
-                    }
-                }
-            }
-
-            //Unpaired
-            var unpairedAllEntries = SortEntries(allEntries.Where(e => e.IsOneSided));
-            if (unpairedAllEntries.Count > 0)
-            {
-                var unpairedFiltered = SortEntries(filteredEntries.Where(e => e.IsOneSided));
-                drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomUnpairedTag, unpairedFiltered, unpairedAllEntries));
-            }
-
-            return drawFolders;
+        var allOnlineNotTaggedPairs = SortEntries(allEntries.Where(FilterNotTaggedUsers));
+        if (allOnlineNotTaggedPairs.Count > 0 && _configService.Current.ShowOfflineUsersSeparately)
+        {
+            var filteredOnlineEntries = SortOnlineEntries(filteredEntries.Where(e => FilterNotTaggedUsers(e) && FilterOnlineOrPausedSelf(e)));
+            drawFolders.Add(_drawEntityFactory.CreateTagFolder(
+                TagHandler.CustomOnlineTag,
+                filteredOnlineEntries,
+                allOnlineNotTaggedPairs));
         }
+        else if (allOnlineNotTaggedPairs.Count > 0 && !_configService.Current.ShowOfflineUsersSeparately)
+        {
+            var onlineNotTaggedPairs = hasTextFilter
+                ? SortEntries(filteredEntries.Where(FilterNotTaggedUsers))
+                : allOnlineNotTaggedPairs;
+            drawFolders.Add(_drawEntityFactory.CreateTagFolder(
+                TagHandler.CustomAllTag,
+                onlineNotTaggedPairs,
+                allOnlineNotTaggedPairs));
+        }
+
+        if (_configService.Current.ShowOfflineUsersSeparately)
+        {
+            var allOfflinePairs = SortEntries(allEntries.Where(FilterOfflineUsers));
+            if (allOfflinePairs.Count > 0)
+            {
+                var filteredOfflinePairs = hasTextFilter
+                    ? SortOfflineEntries(filteredEntries.Where(FilterOfflineUsers))
+                    : allOfflinePairs;
+                drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomOfflineTag, filteredOfflinePairs, allOfflinePairs));
+            }
+
+            if (_configService.Current.ShowSyncshellOfflineUsersSeparately)
+            {
+                var allOfflineSyncshellUsers = SortEntries(allEntries.Where(FilterOfflineSyncshellUsers));
+                if (allOfflineSyncshellUsers.Count > 0)
+                {
+                    var filteredOfflineSyncshellUsers = hasTextFilter
+                        ? SortOfflineEntries(filteredEntries.Where(FilterOfflineSyncshellUsers))
+                        : allOfflineSyncshellUsers;
+                    drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomOfflineSyncshellTag, filteredOfflineSyncshellUsers, allOfflineSyncshellUsers));
+                }
+            }
+        }
+
+        var unpairedAllEntries = SortEntries(allEntries.Where(e => e.IsOneSided));
+        if (unpairedAllEntries.Count > 0)
+        {
+            var unpairedFiltered = hasTextFilter
+                ? SortEntries(filteredEntries.Where(e => e.IsOneSided))
+                : unpairedAllEntries;
+            drawFolders.Add(_drawEntityFactory.CreateTagFolder(TagHandler.CustomUnpairedTag, unpairedFiltered, unpairedAllEntries));
+        }
+
+        return drawFolders;
     }
 
     #endregion
@@ -1565,7 +1684,8 @@ public class CompactUi : WindowMediatorSubscriberBase
 
     private bool FilterVisibleUsers(PairUiEntry entry) => entry.IsVisible && entry.IsOnline && (_configService.Current.ShowSyncshellUsersInVisible || entry.IsDirectlyPaired);
 
-    private bool FilterTagUsers(PairUiEntry entry, string tag) => entry.IsDirectlyPaired && !entry.IsOneSided && _tagHandler.HasPairTag(entry.DisplayEntry.Ident.UserId, tag);
+    private static bool FilterTagUsers(PairUiEntry entry, IReadOnlySet<string> taggedUids)
+        => entry.IsDirectlyPaired && !entry.IsOneSided && taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
 
     private bool FilterNotTaggedUsers(PairUiEntry entry) => entry.IsDirectlyPaired && !entry.IsOneSided && !_tagHandler.HasAnyPairTag(entry.DisplayEntry.Ident.UserId);
 
@@ -1740,13 +1860,37 @@ public class CompactUi : WindowMediatorSubscriberBase
         return entry.IsVisible ? 3 : 4;
     }
 
+    private static Dictionary<string, List<PairUiEntry>> BuildGroupEntryLookup(IEnumerable<PairUiEntry> entries)
+    {
+        var groupEntries = new Dictionary<string, List<PairUiEntry>>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            foreach (var group in entry.DisplayEntry.Groups)
+            {
+                if (!groupEntries.TryGetValue(group.Group.GID, out var groupList))
+                {
+                    groupList = [];
+                    groupEntries[group.Group.GID] = groupList;
+                }
+
+                groupList.Add(entry);
+            }
+        }
+
+        return groupEntries;
+    }
+
     private ImmutableList<PairUiEntry> ResolveGroupEntries(
-        IReadOnlyDictionary<string, PairUiEntry> entryLookup,
+        IReadOnlyDictionary<string, List<PairUiEntry>> groupEntriesByGid,
         GroupFullInfoDto group,
         bool applyFilters)
     {
-        var entries = entryLookup.Values
-            .Where(entry => entry.DisplayEntry.Groups.Any(g => string.Equals(g.Group.GID, group.Group.GID, StringComparison.Ordinal)));
+        if (!groupEntriesByGid.TryGetValue(group.Group.GID, out var groupEntries))
+        {
+            return [];
+        }
+
+        IEnumerable<PairUiEntry> entries = groupEntries;
 
         if (applyFilters && _configService.Current.ShowOfflineUsersSeparately)
         {

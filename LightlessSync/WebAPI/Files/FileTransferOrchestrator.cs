@@ -1,4 +1,5 @@
 ﻿using LightlessSync.LightlessConfiguration;
+using LightlessSync.API.Dto;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
@@ -42,8 +43,16 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _availableDownloadSlots = Math.Max(1, lightlessConfig.Current.ParallelDownloads);
         _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
 
-        Mediator.Subscribe<ConnectedMessage>(this, msg => FilesCdnUri = msg.Connection.ServerInfo.FileServerAddress);
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => FilesCdnUri = null);
+        Mediator.Subscribe<ConnectedMessage>(this, msg =>
+        {
+            FilesCdnUri = msg.Connection.ServerInfo.FileServerAddress;
+            FileTransfers = msg.Connection.ServerCapabilities?.FileTransfers ?? new FileTransferCapabilitiesDto();
+        });
+        Mediator.Subscribe<DisconnectedMessage>(this, _ =>
+        {
+            FilesCdnUri = null;
+            FileTransfers = new FileTransferCapabilitiesDto();
+        });
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => _downloadReady[msg.RequestId] = true);
     }
 
@@ -51,6 +60,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// Files CDN Uri from server
     /// </summary>
     public Uri? FilesCdnUri { private set; get; }
+    public FileTransferCapabilitiesDto FileTransfers { get; private set; } = new();
+    public bool SupportsAscfUpload => FileTransfers.SupportsAscfUpload;
+    public bool SupportsAscfDownload => FileTransfers.SupportsAscfDownload;
+    public bool SupportsAscfResume => FileTransfers.SupportsAscfResume;
 
     /// <summary>
     /// Forbidden file transfers given by server
@@ -77,6 +90,9 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
             ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
             ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.EnableDirectDownloads,
+            ["supportsAscfUpload"] = SupportsAscfUpload,
+            ["supportsAscfDownload"] = SupportsAscfDownload,
+            ["supportsAscfResume"] = SupportsAscfResume,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }
@@ -242,7 +258,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public async Task<HttpResponseMessage> SendRequestStreamAsync(
         HttpMethod method,
         Uri uri,
-        ProgressableStreamContent content,
+        HttpContent content,
         CancellationToken ct,
         bool withToken = true)
     {
@@ -282,12 +298,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             }
 
-            if (requestMessage.Content != null &&
-                requestMessage.Content is not StreamContent &&
-                requestMessage.Content is not ByteArrayContent)
+            if (requestMessage.Content is JsonContent jsonContent)
             {
                 // log content for debugging
-                var content = await ((JsonContent)requestMessage.Content).ReadAsStringAsync().ConfigureAwait(false);
+                var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
                 Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
             }
             else
@@ -318,8 +332,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "Error during SendRequestInternal for {uri}", requestMessage.RequestUri);
-                throw;
+                throw new HttpRequestException($"Error during SendRequestInternal for {requestMessage.RequestUri}", ex);
             }
         }
     }

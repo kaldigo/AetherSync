@@ -53,26 +53,27 @@ internal sealed class ObjectCatalogBuilder
         _assetIndex = assetIndex;
     }
 
-    public ObjectCatalogData Build()
+    public ObjectCatalogData Build(CancellationToken cancellationToken)
         => new(
-            BuildBgObjectEntries(),
-            BuildFurnitureEntries(),
-            BuildVfxEntries());
+            BuildBgObjectEntries(cancellationToken),
+            BuildFurnitureEntries(cancellationToken),
+            BuildVfxEntries(cancellationToken));
 
-    public IReadOnlyList<ObjectCatalogEntry> BuildBgObjectEntries()
+    public IReadOnlyList<ObjectCatalogEntry> BuildBgObjectEntries(CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<GameDataBgObjectAsset> gameDataAssets = _assetIndex.GetGameDataBgObjectAssets();
-        IReadOnlyList<ObservedBgAsset> observedAssets = _assetIndex.GetObservedBgObjectAssets();
+        IReadOnlyList<GameDataBgObjectAsset> gameDataAssets = _assetIndex.GetGameDataBgObjectAssets(cancellationToken);
+        IReadOnlyList<ObservedBgAsset> observedAssets = _assetIndex.GetObservedBgObjectAssets(cancellationToken);
         Dictionary<string, CatalogCandidate> entries = new(gameDataAssets.Count + observedAssets.Count, StringComparer.OrdinalIgnoreCase);
 
         foreach (GameDataBgObjectAsset asset in gameDataAssets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             AddBgObjectEntry(
                 entries,
                 asset.Source,
                 11,
                 asset.RowId,
-                ObjectCatalogLabelResolver.BuildPathLabel(asset.Source, asset.SourcePath),
+                ObjectCatalogLabelUtility.BuildPathLabel(asset.Source, asset.SourcePath),
                 asset.ModelPath,
                 BuildBgObjectInfo(asset),
                 asset.SearchTerms);
@@ -80,12 +81,13 @@ internal sealed class ObjectCatalogBuilder
 
         foreach (ObservedBgAsset observedAsset in observedAssets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             AddBgObjectEntry(
                 entries,
                 observedAsset.Source,
                 20,
                 rowId: 0,
-                ObjectCatalogLabelResolver.BuildPathLabel(observedAsset.Source, observedAsset.Path),
+                ObjectCatalogLabelUtility.BuildPathLabel(observedAsset.Source, observedAsset.Path),
                 observedAsset.Path,
                 BuildBgObjectInfo(observedAsset.TerritoryIds, observedAsset.TerritoryNames),
                 observedAsset.SearchTerms);
@@ -94,24 +96,27 @@ internal sealed class ObjectCatalogBuilder
         return MaterializeEntries(entries, NameSourcePathComparer);
     }
 
-    public IReadOnlyList<ObjectCatalogEntry> BuildFurnitureEntries()
+    public IReadOnlyList<ObjectCatalogEntry> BuildFurnitureEntries(CancellationToken cancellationToken = default)
     {
         var housingFurniture = _gameData.GetExcelSheet<HousingFurniture>()!;
         var housingYardObjects = _gameData.GetExcelSheet<HousingYardObject>()!;
+        Dictionary<uint, HousingPileFootprint> pileFootprints = BuildPileFootprints(_gameData.GetExcelSheet<HousingPileLimit>()!);
         Dictionary<string, CatalogCandidate> entries = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (HousingFurniture row in housingFurniture)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (row.RowId == 0 || row.ModelKey == 0)
             {
                 continue;
             }
 
-            AddFurnitureEntry(entries, "housing furniture", 0, row, BuildIndoorHousingSharedGroupPath(row.ModelKey));
+            AddFurnitureEntry(entries, "housing furniture", 0, row, BuildIndoorHousingSharedGroupPath(row.ModelKey), pileFootprints);
         }
 
         foreach (HousingYardObject row in housingYardObjects)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (row.RowId == 0 || row.ModelKey == 0)
             {
                 continue;
@@ -123,17 +128,18 @@ internal sealed class ObjectCatalogBuilder
         return MaterializeEntries(entries, NameSourcePathComparer);
     }
 
-    public IReadOnlyList<ObjectCatalogEntry> BuildVfxEntries()
+    public IReadOnlyList<ObjectCatalogEntry> BuildVfxEntries(CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<RuntimeVfxAsset> standaloneVfxAssets = _assetIndex.GetStandaloneVfxAssets();
+        IReadOnlyList<RuntimeVfxAsset> standaloneVfxAssets = _assetIndex.GetStandaloneVfxAssets(cancellationToken);
         Dictionary<string, ObjectCatalogEntry> entries = new(standaloneVfxAssets.Count, StringComparer.OrdinalIgnoreCase);
         foreach (RuntimeVfxAsset vfxAsset in standaloneVfxAssets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             entries[vfxAsset.Path] = new ObjectCatalogEntry(
                 ObjectCatalogKind.Vfx,
                 vfxAsset.Source,
                 rowId: 0,
-                ObjectCatalogLabelResolver.BuildPathLabel(vfxAsset.Source, vfxAsset.Path),
+                ObjectCatalogLabelUtility.BuildPathLabel(vfxAsset.Source, vfxAsset.Path),
                 vfxAsset.Path,
                 vfxAsset.Path,
                 additionalSearchTerms: vfxAsset.SearchTerms,
@@ -148,24 +154,19 @@ internal sealed class ObjectCatalogBuilder
         string sourceName,
         int sourcePriority,
         HousingFurniture row,
-        string sharedGroupPath)
+        string sharedGroupPath,
+        IReadOnlyDictionary<uint, HousingPileFootprint> pileFootprints)
     {
-        if (!IsCatalogSharedGroupPathAvailable(sharedGroupPath))
-        {
-            return;
-        }
-
-        SharedGroupAssetInfo sharedGroupAssets = GetSharedGroupAssetsOrEmpty(sharedGroupPath);
-        var name = ObjectCatalogLabelResolver.BuildItemLabel(row.Item, sourceName);
-        AddFurnitureCatalogEntry(
+        Item? item = row.Item.ValueNullable;
+        string name = BuildFurnitureLabel(item, sourceName);
+        AddFurnitureEntry(
             entries,
             sourceName,
             sourcePriority,
             row.RowId,
             name,
             sharedGroupPath,
-            BuildFurnitureInfo(row),
-            sharedGroupAssets);
+            BuildFurnitureInfo(row, item, name, pileFootprints));
     }
 
     private void AddFurnitureEntry(
@@ -175,21 +176,41 @@ internal sealed class ObjectCatalogBuilder
         HousingYardObject row,
         string sharedGroupPath)
     {
-        if (!IsCatalogSharedGroupPathAvailable(sharedGroupPath))
-        {
-            return;
-        }
-
-        SharedGroupAssetInfo sharedGroupAssets = GetSharedGroupAssetsOrEmpty(sharedGroupPath);
-        var name = ObjectCatalogLabelResolver.BuildItemLabel(row.Item, sourceName);
-        AddFurnitureCatalogEntry(
+        Item? item = row.Item.ValueNullable;
+        string name = BuildFurnitureLabel(item, sourceName);
+        AddFurnitureEntry(
             entries,
             sourceName,
             sourcePriority,
             row.RowId,
             name,
             sharedGroupPath,
-            BuildFurnitureInfo(row),
+            BuildFurnitureInfo(row, item, name));
+    }
+
+    private void AddFurnitureEntry(
+        Dictionary<string, CatalogCandidate> entries,
+        string sourceName,
+        int sourcePriority,
+        uint rowId,
+        string name,
+        string sharedGroupPath,
+        ObjectCatalogFurnitureInfo furnitureInfo)
+    {
+        if (!IsCatalogSharedGroupPathAvailable(sharedGroupPath))
+        {
+            return;
+        }
+
+        SharedGroupAssetInfo sharedGroupAssets = GetSharedGroupAssetsOrEmpty(sharedGroupPath);
+        AddFurnitureCatalogEntry(
+            entries,
+            sourceName,
+            sourcePriority,
+            rowId,
+            name,
+            sharedGroupPath,
+            furnitureInfo,
             sharedGroupAssets);
     }
 
@@ -240,24 +261,61 @@ internal sealed class ObjectCatalogBuilder
         ObjectCatalogFurnitureInfo furnitureInfo,
         SharedGroupAssetInfo sharedGroupAssets)
     {
-        if (entries.TryGetValue(sharedGroupPath, out CatalogCandidate existing) && existing.Priority <= sourcePriority)
+        if (entries.TryGetValue(sharedGroupPath, out CatalogCandidate existing))
         {
-            return;
+            if (existing.Entry.FurnitureInfo is { } existingFurnitureInfo)
+            {
+                if (existing.Priority <= sourcePriority)
+                {
+                    ObjectCatalogFurnitureInfo mergedFurnitureInfo = existingFurnitureInfo.AddVariants(furnitureInfo.Variants);
+                    entries[sharedGroupPath] = new CatalogCandidate(
+                        CreateFurnitureCatalogEntry(
+                            existing.Entry.Source,
+                            existing.Entry.RowId,
+                            existing.Entry.Name,
+                            sharedGroupPath,
+                            mergedFurnitureInfo,
+                            sharedGroupAssets),
+                        existing.Priority);
+                    return;
+                }
+
+                furnitureInfo = furnitureInfo.AddVariants(existingFurnitureInfo.Variants);
+            }
+            else if (existing.Priority <= sourcePriority)
+            {
+                return;
+            }
         }
 
         entries[sharedGroupPath] = new CatalogCandidate(
-            new ObjectCatalogEntry(
-                ObjectCatalogKind.Furniture,
+            CreateFurnitureCatalogEntry(
                 sourceName,
                 rowId,
                 name,
                 sharedGroupPath,
-                sharedGroupPath,
-                furnitureInfo: furnitureInfo,
-                previewModels: sharedGroupAssets.PreviewModels,
-                additionalSearchTerms: BuildFurnitureSearchTerms(sharedGroupAssets)),
+                furnitureInfo,
+                sharedGroupAssets),
             sourcePriority);
     }
+
+    private static ObjectCatalogEntry CreateFurnitureCatalogEntry(
+        string sourceName,
+        uint rowId,
+        string name,
+        string sharedGroupPath,
+        ObjectCatalogFurnitureInfo furnitureInfo,
+        SharedGroupAssetInfo sharedGroupAssets)
+        => new(
+            ObjectCatalogKind.Furniture,
+            sourceName,
+            rowId,
+            name,
+            sharedGroupPath,
+            sharedGroupPath,
+            furnitureInfo: furnitureInfo,
+            previewModels: sharedGroupAssets.PreviewModels,
+            additionalSearchTerms: BuildFurnitureSearchTerms(sharedGroupAssets));
 
     private bool IsCatalogSharedGroupPathAvailable(string sharedGroupPath)
         => ObjectPathRules.IsCatalogSharedGroupPath(sharedGroupPath)
@@ -273,61 +331,109 @@ internal sealed class ObjectCatalogBuilder
         return EmptySharedGroupAssets;
     }
 
-    private static ObjectCatalogFurnitureInfo BuildFurnitureInfo(HousingFurniture row)
-        => BuildFurnitureInfo(
-            row.Item,
-            row.ModelKey,
-            TryGetBooleanValue(row.DestroyOnRemoval),
-            GetLabel(row.Placement),
-            GetLabel(row.UsageType));
-
-    private static ObjectCatalogFurnitureInfo BuildFurnitureInfo(HousingYardObject row)
-        => BuildFurnitureInfo(
-            row.Item,
-            row.ModelKey,
-            TryGetBooleanValue(row.DestroyOnRemoval),
-            string.Empty,
-            GetLabel(row.UsageType));
-
     private static ObjectCatalogFurnitureInfo BuildFurnitureInfo(
-        object? itemLink,
-        ushort modelKey,
-        bool destroyOnRemoval,
-        string? placement,
-        string? usage)
-    {
-        var item = ObjectCatalogLabelResolver.ResolveLinkedValue(itemLink);
-        var itemRowId = (uint)TryGetNumericValue(ObjectCatalogReflectionUtility.TryGetValue(item, "RowId"));
-        var iconId = (uint)Math.Max(0, TryGetNumericValue(ObjectCatalogReflectionUtility.TryGetValue(item, "Icon")));
-        var dyeCount = (byte)Math.Clamp(TryGetNumericValue(ObjectCatalogReflectionUtility.TryGetValue(item, "DyeCount")), byte.MinValue, byte.MaxValue);
-        var category =
-            GetPropertyLabel(item, "ItemSearchCategory")
-            ?? GetPropertyLabel(item, "ItemUICategory");
+        HousingFurniture row,
+        Item? item,
+        string name,
+        IReadOnlyDictionary<uint, HousingPileFootprint> pileFootprints)
+        => BuildFurnitureInfo(
+            item,
+            row.RowId,
+            name,
+            row.ModelKey,
+            row.DestroyOnRemoval,
+            new HousingFurnitureMetadata(
+                HousingFurnitureArea.Indoor,
+                row.HousingItemCategory,
+                row.UsageType,
+                row.PlaceLimitType,
+                row.AquariumTier,
+                row.Placement.RowId,
+                TryResolvePileFootprint(row.AquariumTier, pileFootprints)),
+            GetHousingPlacementLabel(row.Placement.ValueNullable));
 
-        return new ObjectCatalogFurnitureInfo(
-            itemRowId,
-            iconId,
-            modelKey,
-            dyeCount,
-            category ?? string.Empty,
-            placement ?? string.Empty,
-            usage ?? string.Empty,
-            destroyOnRemoval);
-    }
+    private static ObjectCatalogFurnitureInfo BuildFurnitureInfo(HousingYardObject row, Item? item, string name)
+        => BuildFurnitureInfo(
+            item,
+            row.RowId,
+            name,
+            row.ModelKey,
+            row.DestroyOnRemoval,
+            new HousingFurnitureMetadata(
+                HousingFurnitureArea.Outdoor,
+                row.HousingItemCategory,
+                row.UsageType,
+                row.PlaceLimitType,
+                0,
+                row.Placement.RowId,
+                null),
+            GetHousingPlacementLabel(row.Placement.ValueNullable));
 
-    private static string? GetLabel(object? value)
+    private static Dictionary<uint, HousingPileFootprint> BuildPileFootprints(IEnumerable<HousingPileLimit> rows)
     {
-        var label = ObjectCatalogLabelResolver.TryExtractLabel(value, 2);
-        if (!string.IsNullOrWhiteSpace(label))
+        Dictionary<uint, HousingPileFootprint> pileFootprints = [];
+        foreach (HousingPileLimit row in rows)
         {
-            return label;
+            pileFootprints[row.RowId] = new HousingPileFootprint(row.Unknown0, row.Unknown1, row.Unknown2);
         }
 
-        var resolvedValue = ObjectCatalogLabelResolver.ResolveLinkedValue(value);
-        var fallbackLabel = ObjectCatalogLabelResolver.NormalizeLabel(resolvedValue?.ToString() ?? value?.ToString() ?? string.Empty);
-        return fallbackLabel.All(static c => char.IsDigit(c))
-            ? null
-            : fallbackLabel;
+        return pileFootprints;
+    }
+
+    private static HousingPileFootprint? TryResolvePileFootprint(
+        byte aquariumTier,
+        IReadOnlyDictionary<uint, HousingPileFootprint> pileFootprints)
+        => aquariumTier != 0 && pileFootprints.TryGetValue(aquariumTier, out HousingPileFootprint footprint)
+            ? footprint
+            : null;
+
+    private static ObjectCatalogFurnitureInfo BuildFurnitureInfo(
+        Item? item,
+        uint housingRowId,
+        string name,
+        ushort modelKey,
+        bool destroyOnRemoval,
+        HousingFurnitureMetadata housingMetadata,
+        string? placement)
+    {
+        uint itemRowId = 0;
+        uint iconId = 0;
+        byte dyeCount = 0;
+        string? category = null;
+        if (item is { } resolvedItem)
+        {
+            itemRowId = resolvedItem.RowId;
+            iconId = resolvedItem.Icon;
+            dyeCount = resolvedItem.DyeCount;
+            category = GetItemCategoryLabel(resolvedItem);
+        }
+
+        ObjectCatalogFurnitureVariant variant = new(
+            housingRowId,
+            itemRowId,
+            name,
+            iconId,
+            dyeCount,
+            housingMetadata,
+            category ?? string.Empty,
+            placement ?? string.Empty,
+            destroyOnRemoval);
+
+        return new ObjectCatalogFurnitureInfo(modelKey, variant);
+    }
+
+    private static string BuildFurnitureLabel(Item? item, string fallback)
+    {
+        if (item is { } resolvedItem)
+        {
+            var name = ObjectCatalogLabelUtility.NormalizeLabel(resolvedItem.Name.ExtractText());
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                return name;
+            }
+        }
+
+        return fallback;
     }
 
     private static IReadOnlyList<string> BuildFurnitureSearchTerms(SharedGroupAssetInfo sharedGroupAssets)
@@ -366,53 +472,39 @@ internal sealed class ObjectCatalogBuilder
         return materializedEntries.ToArray();
     }
 
-    private static string? GetPropertyLabel(object? value, string propertyName)
-        => GetLabel(ObjectCatalogReflectionUtility.TryGetValue(value, propertyName));
-
-    private static int TryGetNumericValue(object? value)
+    private static string? GetItemCategoryLabel(Item item)
     {
-        if (value is null)
-        {
-            return 0;
-        }
-
-        try
-        {
-            return value switch
-            {
-                byte byteValue => byteValue,
-                sbyte sbyteValue => sbyteValue,
-                short shortValue => shortValue,
-                ushort ushortValue => ushortValue,
-                int intValue => intValue,
-                uint uintValue when uintValue <= int.MaxValue => (int)uintValue,
-                long longValue when longValue is >= int.MinValue and <= int.MaxValue => (int)longValue,
-                ulong ulongValue when ulongValue <= int.MaxValue => (int)ulongValue,
-                bool boolValue => boolValue ? 1 : 0,
-                _ => Convert.ToInt32(value),
-            };
-        }
-        catch
-        {
-            return 0;
-        }
+        ItemSearchCategory? searchCategory = item.ItemSearchCategory.ValueNullable;
+        string? label = GetItemSearchCategoryLabel(searchCategory)
+            ?? GetItemUiCategoryLabel(item.ItemUICategory.ValueNullable);
+        string category = ObjectCatalogLabelUtility.NormalizeFurnitureCategoryLabel(label);
+        return string.IsNullOrWhiteSpace(category)
+            ? null
+            : category;
     }
 
-    private static bool TryGetBooleanValue(object? value)
-        => value switch
-        {
-            true => true,
-            false => false,
-            byte byteValue => byteValue != 0,
-            sbyte sbyteValue => sbyteValue != 0,
-            short shortValue => shortValue != 0,
-            ushort ushortValue => ushortValue != 0,
-            int intValue => intValue != 0,
-            uint uintValue => uintValue != 0,
-            long longValue => longValue != 0,
-            ulong ulongValue => ulongValue != 0,
-            _ => false,
-        };
+    private static string? GetItemSearchCategoryLabel(ItemSearchCategory? category)
+        => category is { } resolvedCategory
+            ? GetNonEmptyLabel(resolvedCategory.Name.ExtractText())
+            : null;
+
+    private static string? GetItemUiCategoryLabel(ItemUICategory? category)
+        => category is { } resolvedCategory
+            ? GetNonEmptyLabel(resolvedCategory.Name.ExtractText())
+            : null;
+
+    private static string? GetHousingPlacementLabel(HousingPlacement? placement)
+        => placement is { } resolvedPlacement
+            ? GetNonEmptyLabel(resolvedPlacement.Text.ExtractText())
+            : null;
+
+    private static string? GetNonEmptyLabel(string text)
+    {
+        var label = ObjectCatalogLabelUtility.NormalizeLabel(text);
+        return string.IsNullOrWhiteSpace(label)
+            ? null
+            : label;
+    }
 
     private static string BuildIndoorHousingSharedGroupPath(ushort modelKey)
         => $"bgcommon/hou/indoor/general/{modelKey:D4}/asset/fun_b0_m{modelKey:D4}.sgb";

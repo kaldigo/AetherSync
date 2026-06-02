@@ -9,11 +9,15 @@ public enum ServerState
     Disconnected,
     Connected,
     Unauthorized,
+    Forbidden,
     VersionMisMatch,
     RateLimited,
     NoSecretKey,
     MultiChara,
-    OAuthMisconfigured,
+    OAuthNotSignedIn,
+    OAuthCharacterNotRegistered,
+    OAuthUidNotAssigned,
+    OAuthUidNotOnAccount,
     OAuthLoginTokenStale,
     NoAutoLogon
 }

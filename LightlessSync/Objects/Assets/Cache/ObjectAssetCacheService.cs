@@ -169,7 +169,7 @@ internal sealed class ObjectAssetCacheService : IObjectAssetCacheService
         ObjectAssetCacheSectionSet reusableSections = ObjectAssetCacheSectionSet.All & ~request.Sections;
         if (reusableSections != ObjectAssetCacheSectionSet.None
          && TryLoadManifest() is { } existingManifest
-         && CanReuseExistingSections(existingManifest, request.GameVersion)
+         && CanReuseExistingSections(existingManifest, request.GameVersion, request.SqpackIndexFingerprint)
          && TryReadSectionPayloads(existingManifest, reusableSections, out Dictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheSerializer.ObjectAssetCacheSectionPayload>? existingSections))
         {
             foreach ((ObjectAssetCacheSectionKind kind, ObjectAssetCacheSerializer.ObjectAssetCacheSectionPayload section) in existingSections)
@@ -184,7 +184,10 @@ internal sealed class ObjectAssetCacheService : IObjectAssetCacheService
         }
 
         ObjectAssetCacheSerializer.ObjectAssetCacheSerializedData serializedData = _serializer.BuildSerializedData(mergedSections);
-        ObjectAssetCacheManifest manifest = _serializer.BuildManifest(request.GameVersion, serializedData);
+        ObjectAssetCacheManifest manifest = _serializer.BuildManifest(
+            request.GameVersion,
+            request.SqpackIndexFingerprint,
+            serializedData);
         string manifestJson = JsonSerializer.Serialize(manifest, JsonOptions);
 
         _fileSystem.WriteAllBytesAtomic(_pathService.AssetCachePayloadPath, serializedData.Payload);
@@ -229,7 +232,7 @@ internal sealed class ObjectAssetCacheService : IObjectAssetCacheService
             byte[] payload = _fileSystem.ReadAllBytes(_pathService.AssetCachePayloadPath);
             if (!string.IsNullOrWhiteSpace(manifest.PayloadHash)
              && !string.Equals(
-                 ObjectAssetCacheSerializer.ComputeHash(payload),
+                 ObjectAssetHashUtility.ComputeSha256Hex(payload),
                  manifest.PayloadHash,
                  StringComparison.OrdinalIgnoreCase))
             {
@@ -312,13 +315,18 @@ internal sealed class ObjectAssetCacheService : IObjectAssetCacheService
     private static bool ValidateSectionHash(ObjectAssetCacheManifestSection section, ReadOnlySpan<byte> payload)
         => string.IsNullOrWhiteSpace(section.Hash)
          || string.Equals(
-             ObjectAssetCacheSerializer.ComputeHash(payload),
+             ObjectAssetHashUtility.ComputeSha256Hex(payload),
              section.Hash,
              StringComparison.OrdinalIgnoreCase);
 
-    private static bool CanReuseExistingSections(ObjectAssetCacheManifest manifest, string? requestedGameVersion)
+    private static bool CanReuseExistingSections(
+        ObjectAssetCacheManifest manifest,
+        string? requestedGameVersion,
+        string? requestedSqpackIndexFingerprint)
         => !string.IsNullOrWhiteSpace(requestedGameVersion)
-        && string.Equals(manifest.GameVersion, requestedGameVersion, StringComparison.OrdinalIgnoreCase);
+        && !string.IsNullOrWhiteSpace(requestedSqpackIndexFingerprint)
+        && string.Equals(manifest.GameVersion, requestedGameVersion, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(manifest.SqpackIndexFingerprint, requestedSqpackIndexFingerprint, StringComparison.Ordinal);
 
     private static int GetSectionCount(
         IReadOnlyDictionary<ObjectAssetCacheSectionKind, ObjectAssetCacheManifestSection>? manifestSections,

@@ -8,6 +8,21 @@ internal interface IObjectFileSystem
     /// <returns>true when the file exists</returns>
     bool FileExists(string path);
 
+    /// <summary> gets whether a directory exists </summary>
+    /// <param name="path">the directory path to check</param>
+    /// <returns>true when the directory exists</returns>
+    bool DirectoryExists(string path);
+
+    /// <summary> creates a directory when it does not exist </summary>
+    /// <param name="path">the directory path to create</param>
+    void EnsureDirectory(string path);
+
+    /// <summary> enumerates files in one directory </summary>
+    /// <param name="path">the directory path to scan</param>
+    /// <param name="pattern">the file name pattern to match </param>
+    /// <returns>matched file paths</returns>
+    IReadOnlyList<string> EnumerateFiles(string path, string pattern);
+
     /// <summary> reads all bytes from a file </summary>
     /// <param name="path">the file path to read</param>
     /// <returns>the file contents</returns>
@@ -40,6 +55,10 @@ internal interface IObjectFileSystem
     /// <param name="contents">the text to write</param>
     void WriteAllTextAtomic(string path, string contents);
 
+    /// <summary> removes one file when it exists </summary>
+    /// <param name="path"> the file path to remove </param>
+    void DeleteFile(string path);
+
     /// <summary> removes one directory and all nested files when it exists </summary>
     /// <param name="path">the directory path to remove</param>
     void DeleteDirectoryRecursive(string path);
@@ -49,6 +68,17 @@ internal sealed class ObjectFileSystem : IObjectFileSystem
 {
     public bool FileExists(string path)
         => File.Exists(path);
+
+    public bool DirectoryExists(string path)
+        => Directory.Exists(path);
+
+    public void EnsureDirectory(string path)
+        => Directory.CreateDirectory(path);
+
+    public IReadOnlyList<string> EnumerateFiles(string path, string pattern)
+        => Directory.Exists(path)
+            ? Directory.EnumerateFiles(path, pattern, SearchOption.TopDirectoryOnly).ToList()
+            : [];
 
     public byte[] ReadAllBytes(string path)
         => File.ReadAllBytes(path);
@@ -112,6 +142,14 @@ internal sealed class ObjectFileSystem : IObjectFileSystem
         string tempPath = $"{path}.tmp";
         File.WriteAllText(tempPath, contents);
         File.Move(tempPath, path, overwrite: true);
+    }
+
+    public void DeleteFile(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
     }
 
     public void DeleteDirectoryRecursive(string path)

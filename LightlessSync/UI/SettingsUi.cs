@@ -224,7 +224,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         NameplateService nameplateService,
         ActorObjectService actorObjectService,
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
-        XivDataAnalyzer xivDataAnalyzer) : base(logger, mediator, "Lightless Sync Settings",
+        XivDataAnalyzer xivDataAnalyzer,
+        OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
         performanceCollector)
     {
         _configService = configService;
@@ -279,7 +280,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         _diagnosticsTab = new DiagnosticsSettingsTab(_settingsContext);
         _debugTab = new DebugSettingsTab(_settingsContext);
         _performanceTab = new PerformanceSettingsTab(_settingsContext);
-        _serviceTab = new ServiceSettingsTab(_settingsContext);
+        _serviceTab = new ServiceSettingsTab(_settingsContext, oauthStatusPanel);
 
         _animatedHeader.Height = 120f;
         WindowBuilder.For(this)
@@ -307,6 +308,13 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
                 PerformanceSettingsSection.ModelOptimization => "Model Optimization",
                 _ => null,
             };
+        });
+        Mediator.Subscribe<OpenDiagnosticSettingsMessage>(this, msg =>
+        {
+            IsOpen = true;
+            _selectGeneralTabOnNextDraw = false;
+            _selectedMainTab = MainSettingsTab.Diagnostics;
+            _selectedNavigationSection = "Diagnostics Tools";
         });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
@@ -865,7 +873,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("Moodles", _ipcManager.Moodles.APIAvailable, BuildPluginTooltip("Moodles", _ipcManager.Moodles.APIAvailable, _ipcManager.Moodles.State.ToString())),
             new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
             new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
-            new("Lifestream", _ipcManager.Lifestream.APIAvailable, BuildPluginTooltip("Lifestream", _ipcManager.Lifestream.APIAvailable, _ipcManager.Lifestream.State.ToString())),
         ];
 
     private static string BuildPluginTooltip(string pluginName, bool isAvailable, string ipcState)
