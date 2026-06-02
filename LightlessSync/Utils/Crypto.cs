@@ -1,3 +1,4 @@
+using ASCF;
 using Blake3;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
@@ -9,6 +10,7 @@ public static class Crypto
 {
     //This buffersize seems to be the best sweetpoint for Linux and Windows
     private const int _bufferSize = 65536;
+    internal const int Blake3HashSize = 32;
 #pragma warning disable SYSLIB0021 // Type or member is obsolete
 
     private static readonly ConcurrentDictionary<(string, ushort), string> _hashListPlayersSHA256 = new();
@@ -16,8 +18,8 @@ public static class Crypto
     private static readonly SHA256CryptoServiceProvider _sha256CryptoProvider = new();
 
     // BLAKE3 hash caches
-    private static readonly Dictionary<(string, ushort), string> _hashListPlayersBlake3 = [];
-    private static readonly Dictionary<string, string> _hashListBlake3 = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<(string, ushort), string> _hashListPlayersBlake3 = new();
+    private static readonly ConcurrentDictionary<string, string> _hashListBlake3 = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Supports Blake3 or SHA1 for file transfers, no SHA256 supported on it
@@ -68,11 +70,15 @@ public static class Crypto
 
     private static string ComputeBlake3(ReadOnlySpan<byte> data)
     {
-        using var hasher = Hasher.New();
+        using var hasher = CreateBlake3Hasher();
         hasher.Update(data);
-        var hash = hasher.Finalize();
-        return hash.ToString();
+        Span<byte> hash = stackalloc byte[Blake3HashSize];
+        hasher.Finalize(hash);
+        return Convert.ToHexString(hash);
     }
+
+    internal static Hasher CreateBlake3Hasher()
+        => AscfBlake3.CreateHasher();
 
     /// <summary>
     /// Compute file hash with given algorithm, supports BLAKE3 and Sha1 for file hashing
@@ -154,7 +160,7 @@ public static class Crypto
     private static string ComputeFileHashBlake3(string filePath)
     {
         using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var hasher = Hasher.New();
+        using var hasher = CreateBlake3Hasher();
 
         var buffer = new byte[_bufferSize];
         int bytesRead;
@@ -178,7 +184,7 @@ public static class Crypto
         var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: _bufferSize, options: FileOptions.Asynchronous);
         await using (stream.ConfigureAwait(false))
         {
-            using var hasher = Hasher.New();
+            using var hasher = CreateBlake3Hasher();
 
             var buffer = new byte[8192];
             int bytesRead;
@@ -198,14 +204,7 @@ public static class Crypto
 
     public static string GetBlake3Hash(this (string, ushort) playerToHash)
     {
-        if (_hashListPlayersBlake3.TryGetValue(playerToHash, out var hash))
-            return hash;
-
-        var toHash = playerToHash.Item1 + playerToHash.Item2.ToString();
-
-        hash = ComputeBlake3Hex(toHash);
-        _hashListPlayersBlake3[playerToHash] = hash;
-        return hash;
+        return _hashListPlayersBlake3.GetOrAdd(playerToHash, static key => ComputeBlake3Hex(key.Item1 + key.Item2.ToString()));
     }
 
     /// <summary>
@@ -220,21 +219,18 @@ public static class Crypto
 
     private static string GetOrComputeBlake3(string stringToCompute)
     {
-        if (_hashListBlake3.TryGetValue(stringToCompute, out var hash))
-            return hash;
-
-        hash = ComputeBlake3Hex(stringToCompute);
-        _hashListBlake3[stringToCompute] = hash;
-        return hash;
+        return _hashListBlake3.GetOrAdd(stringToCompute, ComputeBlake3Hex);
     }
 
     private static string ComputeBlake3Hex(string input)
     {
         var bytes = Encoding.UTF8.GetBytes(input);
 
-        var hash = Hasher.Hash(bytes);
-
-        return Convert.ToHexString(hash.AsSpan());
+        using var hasher = CreateBlake3Hasher();
+        hasher.Update(bytes);
+        Span<byte> hash = stackalloc byte[Blake3HashSize];
+        hasher.Finalize(hash);
+        return Convert.ToHexString(hash);
     }
 
     public static string GetHash256(this (string, ushort) playerToHash)
