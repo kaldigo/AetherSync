@@ -53,7 +53,7 @@ changelog:
       - number: "Introducing ASCF (Abel's Shitty Compression Format)"
         icon: ""
         items:
-          - "Lightless is moving away from LZ4 Legacy and transitioning to [Abel's Shitty Compression Format](https://github.com/Abelfreyja/ASCF) (ASCF in short)."
+          - "Lightless is moving away from LZ4 Legacy and transitioning to [ASCF](https://github.com/Abelfreyja/ASCF)."
           - "Parallel compression and decompression."
           - "Streaming-friendly transfers."
           - "Smarter handling of incompressible data."
