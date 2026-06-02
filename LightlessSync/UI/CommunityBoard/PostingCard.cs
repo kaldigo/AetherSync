@@ -84,7 +84,8 @@ internal static class PostingCard
         // Push description below the badge if the badge extends past the title row.
         var descStartY = MathF.Max(textOrigin.Y + titleSize.Y + (4f * scale), badgeMaxY);
         var descStart = new Vector2(textOrigin.X, descStartY);
-        var descMaxHeight = (origin.Y + height - pad) - descStartY;
+        var badgeRowHeight = (18f * scale) + (6f * scale);
+        var descMaxHeight = (origin.Y + height - pad - badgeRowHeight) - descStartY;
         var descArea = new Vector2(textMaxX - textOrigin.X, descMaxHeight);
 
         DrawClippedDescription(draw, descStart, descArea, posting.Description, scale);
