@@ -67,6 +67,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
     private const int UploadReadBufferSize = 81920;
     private const int MaxValidationDecompressionParallelism = 2;
+    private const long AscfMagicAsWrappedLz4RawSize = AscfFileFormat.Magic;
 
     private Crypto.HashAlgo PrimaryFileHashAlgorithm
         => _fileTransferOrchestrator.SupportsAscfUpload ? Crypto.HashAlgo.Blake3 : Crypto.HashAlgo.Sha1;
@@ -2780,6 +2781,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return null;
         }
 
+        if (TryRemoveAscfDecodedAsWrappedLz4CacheEntry(fileCache))
+        {
+            return null;
+        }
+
         var lastWriteTicks = File.GetLastWriteTimeUtc(fileCache.ResolvedFilepath).Ticks.ToString(CultureInfo.InvariantCulture);
         if (!string.Equals(lastWriteTicks, fileCache.LastModifiedDateTicks, StringComparison.Ordinal))
         {
@@ -2789,6 +2795,57 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         return fileCache;
+    }
+
+    private bool TryRemoveAscfDecodedAsWrappedLz4CacheEntry(FileCacheEntity fileCache)
+    {
+        if (!fileCache.IsCacheEntry)
+        {
+            return false;
+        }
+
+        long actualLength;
+        try
+        {
+            actualLength = new FileInfo(fileCache.ResolvedFilepath).Length;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to inspect cache file {file}", fileCache.ResolvedFilepath);
+            return false;
+        }
+
+        if (actualLength != AscfMagicAsWrappedLz4RawSize
+            && fileCache.Size.GetValueOrDefault(-1) != AscfMagicAsWrappedLz4RawSize)
+        {
+            return false;
+        }
+
+        _logger.LogWarning(
+            "Removing cache file {file} for {hash} because its size matches the ASCF magic value",
+            fileCache.ResolvedFilepath,
+            fileCache.Hash);
+        RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
+        _sizeCache.TryRemove(NormalizeHash(fileCache.Hash), out _);
+
+        if (!CanMutateCacheFilePath(fileCache.ResolvedFilepath))
+        {
+            NotifyCacheInventoryDirty();
+            return true;
+        }
+
+        try
+        {
+            File.Delete(fileCache.ResolvedFilepath);
+            ReportCachePathRemoved(fileCache.ResolvedFilepath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to delete invalid cache file {file}", fileCache.ResolvedFilepath);
+            NotifyCacheInventoryDirty();
+        }
+
+        return true;
     }
 
     private async Task EnforceCacheLimitAsync(long maxBytes, CancellationToken token)
