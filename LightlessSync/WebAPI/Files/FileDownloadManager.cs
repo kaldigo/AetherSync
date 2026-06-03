@@ -265,7 +265,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         => dto with
         {
             HasFileDirectUrls = [.. dto.HasFileDirectUrls],
-            PullThroughDirectUrls = [.. dto.PullThroughDirectUrls]
+            PullThroughDirectUrls = [.. dto.PullThroughDirectUrls],
+            QueueRouteHashes = [.. dto.QueueRouteHashes]
         };
 
     private static DownloadFileTransfer CreateTransferFromDto(DownloadFileDto dto)
@@ -1167,6 +1168,58 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ? LightlessFiles.FileFormatAscf
             : LightlessFiles.FileFormatWrappedLz4;
 
+    private Task<HttpResponseMessage> SendQueueRequestAsync(
+        HttpMethod method,
+        Uri uri,
+        IEnumerable<DownloadFileTransfer> transfers,
+        CancellationToken ct)
+    {
+        if (_orchestrator.SupportsAscfDownload)
+        {
+            var request = transfers
+                .Select(static transfer => new QueuedDownloadFileDto
+                {
+                    Hash = transfer.Hash,
+                    RouteHashes = BuildQueueRouteHashes(transfer)
+                })
+                .ToList();
+            return _orchestrator.SendRequestAsync(method, uri, request, ct);
+        }
+
+        return _orchestrator.SendRequestAsync(method, uri, transfers.Select(static transfer => transfer.Hash).ToList(), ct);
+    }
+
+    private static List<string> BuildQueueRouteHashes(DownloadFileTransfer transfer)
+    {
+        var routeHashes = new List<string>(transfer.QueueRouteHashes.Count + 1);
+        AddQueueRouteHash(routeHashes, transfer.Hash);
+        foreach (var hash in transfer.QueueRouteHashes)
+        {
+            AddQueueRouteHash(routeHashes, hash);
+        }
+
+        return routeHashes;
+    }
+
+    private static void AddQueueRouteHash(List<string> routeHashes, string? hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return;
+        }
+
+        var normalized = hash.ToUpperInvariant();
+        if (normalized.Length is not 40 and not 64 || normalized.Any(static c => !Uri.IsHexDigit(c)))
+        {
+            return;
+        }
+
+        if (!routeHashes.Contains(normalized, StringComparer.Ordinal))
+        {
+            routeHashes.Add(normalized);
+        }
+    }
+
     private async Task<DirectDownloadResumeState> TryPrepareAscfResumeStateAsync(Uri directDownloadUri, string tempFileName, long partialLength, CancellationToken ct)
     {
         var resumeUri = LightlessFiles.ServerFilesAscfResumeFromDirectDownloadFullPath(directDownloadUri, partialLength);
@@ -1608,10 +1661,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     throw new TimeoutException($"Queue readiness timed out after {QueueReadyTimeout} for request {requestId}.");
                 }
 
-                using var resp = await _orchestrator.SendRequestAsync(
-                    HttpMethod.Get,
+                using var resp = await SendQueueRequestAsync(
+                    HttpMethod.Post,
                     LightlessFiles.RequestCheckQueueFullPath(downloadFileTransfer[0].DownloadUri, requestId),
-                    downloadFileTransfer.Select(t => t.Hash).ToList(),
+                    downloadFileTransfer,
                     downloadCt).ConfigureAwait(false);
 
                 resp.EnsureSuccessStatusCode();
@@ -1666,10 +1719,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     currentRequestId,
                     transfers.Count);
 
-                using var requestIdResponse = await _orchestrator.SendRequestAsync(
+                using var requestIdResponse = await SendQueueRequestAsync(
                     HttpMethod.Post,
                     LightlessFiles.RequestEnqueueFullPath(transfers[0].DownloadUri, GetPreferredDownloadFormat()),
-                    transfers.Select(t => t.Hash),
+                    transfers,
                     ct).ConfigureAwait(false);
 
                 currentRequestId = await ReadRequestIdResponseAsync(requestIdResponse, transfers.Count, ct)
@@ -2538,10 +2591,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         // enqueue (no slot)
         SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
 
-        using var requestIdResponse = await _orchestrator.SendRequestAsync(
+        using var requestIdResponse = await SendQueueRequestAsync(
             HttpMethod.Post,
             LightlessFiles.RequestEnqueueFullPath(chunk.Items[0].DownloadUri, GetPreferredDownloadFormat()),
-            chunk.Items.Select(c => c.Hash),
+            chunk.Items,
             ct).ConfigureAwait(false);
 
         var requestId = await ReadRequestIdResponseAsync(requestIdResponse, chunk.Items.Count, ct).ConfigureAwait(false);
@@ -3067,10 +3120,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     {
         SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
 
-        using var requestIdResponse = await _orchestrator.SendRequestAsync(
+        using var requestIdResponse = await SendQueueRequestAsync(
             HttpMethod.Post,
             LightlessFiles.RequestEnqueueFullPath(directDownload.DownloadUri, GetPreferredDownloadFormat()),
-            new[] { directDownload.Hash },
+            [directDownload],
             ct).ConfigureAwait(false);
 
         var requestId = await ReadRequestIdResponseAsync(requestIdResponse, 1, ct).ConfigureAwait(false);
