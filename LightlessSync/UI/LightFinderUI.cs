@@ -60,7 +60,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private GroupJoinDto? _joinDto;
     private GroupJoinInfoDto? _joinInfo;
     private bool _joinModalOpen = true;
-    private readonly List<GroupJoinDto> _nearbySyncshells = [];
+    private volatile IReadOnlyList<GroupJoinDto> _nearbySyncshells = [];
     private DefaultPermissionsDto _ownPermissions = null!;
     private readonly HashSet<string> _recentlyJoined = new(StringComparer.Ordinal);
     private int _selectedNearbyIndex = -1;
@@ -1577,15 +1577,13 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         var previousGid = GetSelectedGid();
 
-        _nearbySyncshells.Clear();
-        _nearbySyncshells.AddRange(updatedList);
+        _nearbySyncshells = updatedList;
 
         if (previousGid != null)
         {
             try
             {
-                var nearbySyncshellsSnapshot = _nearbySyncshells.ToArray();
-                var newIndex = Array.FindIndex(nearbySyncshellsSnapshot,
+                var newIndex = updatedList.FindIndex(
                     s => string.Equals(s.Group.GID, previousGid, StringComparison.Ordinal));
                 if (newIndex >= 0)
                 {
@@ -1624,7 +1622,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private void ClearSyncshells()
     {
         if (_nearbySyncshells.Count == 0) return;
-        _nearbySyncshells.Clear();
+        _nearbySyncshells = [];
         ClearSelection();
     }
 
