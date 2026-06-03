@@ -1,4 +1,3 @@
-using Blake3;
 using LightlessSync.Utils;
 using System.Security.Cryptography;
 
@@ -11,10 +10,12 @@ internal static class FileContentHash
         switch (algo)
         {
             case Crypto.HashAlgo.Blake3:
-                using (var hasher = Hasher.New())
+                using (var hasher = Crypto.CreateBlake3Hasher())
                 {
                     hasher.Update(data);
-                    return hasher.Finalize().ToString();
+                    Span<byte> hash = stackalloc byte[Crypto.Blake3HashSize];
+                    hasher.Finalize(hash);
+                    return Convert.ToHexString(hash);
                 }
             case Crypto.HashAlgo.Sha1:
                 return Convert.ToHexString(SHA1.HashData(data));
@@ -35,7 +36,7 @@ internal static class FileContentHash
 
     private static async Task<string> ComputeBlake3FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)
     {
-        using var hasher = Hasher.New();
+        using var hasher = Crypto.CreateBlake3Hasher();
         while (remaining > 0)
         {
             var toRead = (int)Math.Min(buffer.Length, remaining);
@@ -49,7 +50,9 @@ internal static class FileContentHash
             remaining -= read;
         }
 
-        return hasher.Finalize().ToString();
+        Span<byte> hash = stackalloc byte[Crypto.Blake3HashSize];
+        hasher.Finalize(hash);
+        return Convert.ToHexString(hash);
     }
 
     private static async Task<string> ComputeSha1FromStreamAsync(Stream stream, byte[] buffer, long remaining, CancellationToken token)

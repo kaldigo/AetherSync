@@ -667,11 +667,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         var missingFileList = extendedDto!.MissingFiles.ToList();
         var result = await UploadFiles(missingFileList, async () =>
         {
-            var newFilePaths = dto.FileGamePaths;
-            foreach (var missing in missingFileList)
-            {
-                newFilePaths.Add(missing);
-            }
+            var newFilePaths = CharaDataFileHandler.NormalizeFileGamePathEntries(dto.FileGamePaths.Concat(missingFileList));
             CharaDataUpdateDto updateDto = new(dto.Id)
             {
                 FileGamePaths = newFilePaths
@@ -991,7 +987,11 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         try
         {
             _uploadCts = _uploadCts.CancelRecreate();
-            var missingFiles = await _fileHandler.UploadFiles([.. missingFileList.Select(k => k.HashOrFileSwap)], UploadProgress, _uploadCts.Token).ConfigureAwait(false);
+            var uploadHashes = missingFileList
+                .Select(static entry => entry.HashOrFileSwap.ToUpperInvariant())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            var missingFiles = await _fileHandler.UploadFiles(uploadHashes, UploadProgress, _uploadCts.Token).ConfigureAwait(false);
             if (missingFiles.Count != 0)
             {
                 Logger.LogInformation("Failed to upload {files}", string.Join(", ", missingFiles));

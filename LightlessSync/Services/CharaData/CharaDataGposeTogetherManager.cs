@@ -110,12 +110,14 @@ internal class CharaDataGposeTogetherManager : DisposableMediatorSubscriberBase
         if (playerData == null) return;
         if (!string.Equals(playerData.DataHash.Value, _lastCreatedCharaData?.ApiData.DataHash.Value, StringComparison.Ordinal))
         {
-            List<GamePathEntry> filegamePaths = [.. playerData.FileReplacements[API.Data.Enum.ObjectKind.Player]
-            .Where(u => string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.Hash, path))];
-            List<GamePathEntry> fileSwapPaths = [.. playerData.FileReplacements[API.Data.Enum.ObjectKind.Player]
-            .Where(u => !string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.FileSwapPath, path))];
-            await _charaDataManager.UploadFiles([.. playerData.FileReplacements[API.Data.Enum.ObjectKind.Player]
-            .Where(u => string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.Hash, path))])
+            var replacements = playerData.FileReplacements[API.Data.Enum.ObjectKind.Player];
+            List<GamePathEntry> filegamePaths = CharaDataFileHandler.NormalizeFileGamePathEntries(replacements
+                .Where(static file => string.IsNullOrEmpty(file.FileSwapPath))
+                .SelectMany(static file => file.GamePaths, static (file, path) => new GamePathEntry(file.Hash, path)));
+            List<GamePathEntry> fileSwapPaths = CharaDataFileHandler.NormalizeFileSwapEntries(replacements
+                .Where(static file => !string.IsNullOrEmpty(file.FileSwapPath))
+                .SelectMany(static file => file.GamePaths, static (file, path) => new GamePathEntry(file.FileSwapPath, path)));
+            await _charaDataManager.UploadFiles(filegamePaths)
                 .ConfigureAwait(false);
 
             CharaDataDownloadDto charaDataDownloadDto = new($"GPOSELOBBY:{CurrentGPoseLobbyId}", new(_apiController.UID))

@@ -21,6 +21,7 @@ public class DownloadFileTransfer : FileTransfer
     public string? DirectDownloadUrl => ((DownloadFileDto)TransferDto).CDNDownloadUrl;
     public IReadOnlyList<string> HasFileDirectUrls => Dto.HasFileDirectUrls;
     public IReadOnlyList<string> PullThroughDirectUrls => Dto.PullThroughDirectUrls;
+    public IReadOnlyList<string> QueueRouteHashes => Dto.QueueRouteHashes;
 
     public long TotalRaw => Dto.RawSize;
     private DownloadFileDto Dto => (DownloadFileDto)TransferDto;
@@ -39,6 +40,7 @@ public class DownloadFileTransfer : FileTransfer
         Dto.CDNDownloadUrl = dto.CDNDownloadUrl;
         Dto.HasFileDirectUrls = dto.HasFileDirectUrls ?? new List<string>();
         Dto.PullThroughDirectUrls = dto.PullThroughDirectUrls ?? new List<string>();
+        Dto.QueueRouteHashes = dto.QueueRouteHashes ?? new List<string>();
         Dto.Size = dto.Size;
         Dto.IsForbidden = dto.IsForbidden;
         Dto.ForbiddenBy = dto.ForbiddenBy;
