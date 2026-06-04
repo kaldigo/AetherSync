@@ -873,7 +873,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("Moodles", _ipcManager.Moodles.APIAvailable, BuildPluginTooltip("Moodles", _ipcManager.Moodles.APIAvailable, _ipcManager.Moodles.State.ToString())),
             new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
             new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
-            new("LifeStream", _ipcManager.Lifestream.APIAvailable, BuildPluginTooltip("Lifestream", _ipcManager.Lifestream.APIAvailable, _ipcManager.Lifestream.State.ToString()))
         ];
 
     private static string BuildPluginTooltip(string pluginName, bool isAvailable, string ipcState)

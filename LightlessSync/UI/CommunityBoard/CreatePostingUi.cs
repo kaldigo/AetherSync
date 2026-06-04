@@ -588,7 +588,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            var maxStart = DateTimeOffset.UtcNow.AddDays(7);
+            var maxStart = DateTimeOffset.UtcNow.AddMonths(1);
             if (_state.Start > maxStart)
             {
                 _state.Start = maxStart;
