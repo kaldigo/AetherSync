@@ -166,6 +166,19 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return false;
     }
 
+    public bool TryResolveDescriptorByAddress(nint address, out ActorDescriptor descriptor)
+    {
+        descriptor = default;
+        if (address == nint.Zero)
+            return false;
+
+        if (_framework.IsInFrameworkUpdateThread
+            && TryResolveDescriptorByAddressInternal(address, out descriptor))
+            return true;
+
+        return TryGetTrackedDescriptor(address, out descriptor);
+    }
+
     public bool TryGetTrackedActorByHash(string hash, out ActorDescriptor descriptor)
     {
         descriptor = default;

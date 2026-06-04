@@ -2195,8 +2195,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (!_actorObjectService.TryGetTrackedDescriptor(address, out var descriptor)
-            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out descriptor))
+        if (!_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
         {
             return;
         }
@@ -2211,7 +2210,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        if (!_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor))
+        if (!_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor))
         {
             return;
         }
@@ -2294,7 +2293,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return false;
         }
 
-        if (_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out var descriptor)
+        if (_actorObjectService.TryResolveDescriptorByAddress(address, out var descriptor)
             && !string.IsNullOrWhiteSpace(descriptor.HashedContentId)
             && _runtimeRegistry.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var routedPair)
             && TryRouteActiveHandler(routedPair, route))
