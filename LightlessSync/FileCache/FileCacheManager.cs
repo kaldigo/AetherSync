@@ -151,6 +151,21 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         public FileStream OpenRead()
             => OpenUploadReadStream(FilePath);
 
+        public FileStream OpenRead(long offset)
+        {
+            var stream = OpenUploadReadStream(FilePath);
+            try
+            {
+                stream.Position = offset;
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed)
