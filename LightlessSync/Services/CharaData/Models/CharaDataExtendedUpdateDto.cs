@@ -127,8 +127,7 @@ public sealed record CharaDataExtendedUpdateDto : CharaDataUpdateDto
         set
         {
             base.FileGamePaths = value;
-            if (!(base.FileGamePaths ?? []).Except(_charaDataFullDto.FileGamePaths).Any()
-                && !_charaDataFullDto.FileGamePaths.Except(base.FileGamePaths ?? []).Any())
+            if (EntryListsMatch(base.FileGamePaths ?? [], _charaDataFullDto.FileGamePaths))
             {
                 base.FileGamePaths = null;
             }
@@ -144,8 +143,7 @@ public sealed record CharaDataExtendedUpdateDto : CharaDataUpdateDto
         set
         {
             base.FileSwaps = value;
-            if (!(base.FileSwaps ?? []).Except(_charaDataFullDto.FileSwaps).Any()
-                && !_charaDataFullDto.FileSwaps.Except(base.FileSwaps ?? []).Any())
+            if (EntryListsMatch(base.FileSwaps ?? [], _charaDataFullDto.FileSwaps))
             {
                 base.FileSwaps = null;
             }
@@ -348,7 +346,13 @@ public sealed record CharaDataExtendedUpdateDto : CharaDataUpdateDto
     public bool IsAppearanceEqual =>
         string.Equals(GlamourerData, _charaDataFullDto.GlamourerData, StringComparison.Ordinal)
         && string.Equals(CustomizeData, _charaDataFullDto.CustomizeData, StringComparison.Ordinal)
-        && FileGamePaths == _charaDataFullDto.FileGamePaths
-        && FileSwaps == _charaDataFullDto.FileSwaps
+        && EntryListsMatch(FileGamePaths ?? [], _charaDataFullDto.FileGamePaths)
+        && EntryListsMatch(FileSwaps ?? [], _charaDataFullDto.FileSwaps)
         && string.Equals(ManipulationData, _charaDataFullDto.ManipulationData, StringComparison.Ordinal);
+
+    private static bool EntryListsMatch(List<GamePathEntry> left, List<GamePathEntry> right)
+    {
+        return !left.Except(right, CharaDataGamePathEntryComparer.Instance).Any()
+            && !right.Except(left, CharaDataGamePathEntryComparer.Instance).Any();
+    }
 }

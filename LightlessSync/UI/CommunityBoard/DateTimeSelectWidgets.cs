@@ -49,7 +49,7 @@ public static class DateTimeSelectionWidgets
             calendarState = new DateTimeOffset(year, calendarState.Month, 1, 0, 0, 0, calendarState.Offset);
         }
         ImGui.SameLine();
-        if (ImGui.Combo("###month", ref month, monthNames, monthNames.Length))
+        if (ImGui.Combo("###month", ref month, monthNames, 12))
         {
             calendarState = new DateTimeOffset(calendarState.Year, month + 1, 1, 0, 0, 0, calendarState.Offset);
         }

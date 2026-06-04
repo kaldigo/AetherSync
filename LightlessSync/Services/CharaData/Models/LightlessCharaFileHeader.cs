@@ -31,8 +31,13 @@ public record LightlessCharaFileHeader(byte Version, LightlessCharaFileData Char
         if (version == 1)
         {
             var dataLength = reader.ReadInt32();
+            var data = reader.ReadBytes(dataLength);
+            if (data.Length != dataLength)
+            {
+                throw new EndOfStreamException("Unexpected EOF while reading MCDF metadata.");
+            }
 
-            decoded = new(version, LightlessCharaFileData.FromByteArray(reader.ReadBytes(dataLength)))
+            decoded = new(version, LightlessCharaFileData.FromByteArray(data))
             {
                 FilePath = path,
             };
@@ -48,7 +53,11 @@ public record LightlessCharaFileHeader(byte Version, LightlessCharaFileData Char
         if (version == 1)
         {
             var length = reader.ReadInt32();
-            _ = reader.ReadBytes(length);
+            var data = reader.ReadBytes(length);
+            if (data.Length != length)
+            {
+                throw new EndOfStreamException("Unexpected EOF while skipping MCDF metadata.");
+            }
         }
     }
 }

@@ -14,11 +14,14 @@ using LightlessSync.UI.Models;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
 
 namespace LightlessSync.Services;
 
 internal sealed class CharaDataFileHandler
 {
+    private const int McdfCopyBufferSize = 81920;
+
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly FileCacheManager _fileCacheManager;
     private readonly FileDownloadManager _fileDownloadManager;
@@ -28,7 +31,6 @@ internal sealed class CharaDataFileHandler
     private readonly LightlessCharaFileDataFactory _lightlessCharaFileDataFactory;
     private readonly PlayerDataFactory _playerDataFactory;
     private readonly NotificationService _notificationService;
-    private int _globalFileCounter = 0;
 
     internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
             DalamudUtilService dalamudUtilService, GameObjectHandlerFactory gameObjectHandlerFactory, PlayerDataFactory playerDataFactory, NotificationService notificationService)
@@ -187,7 +189,8 @@ internal sealed class CharaDataFileHandler
     {
         if (charaFileHeader == null) return [];
 
-        using var lz4Stream = new LZ4Stream(File.OpenRead(charaFileHeader.FilePath), LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
+        using var sourceFile = File.OpenRead(charaFileHeader.FilePath);
+        using var lz4Stream = new LZ4Stream(sourceFile, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
         using var reader = new BinaryReader(lz4Stream);
         LightlessCharaFileHeader.AdvanceReaderToData(reader);
 
@@ -195,18 +198,12 @@ internal sealed class CharaDataFileHandler
         Dictionary<string, string> gamePathToFilePath = new(StringComparer.Ordinal);
         foreach (var fileData in charaFileHeader.CharaFileData.Files)
         {
-            var fileName = Path.Combine(_fileCacheManager.CacheFolder, "lightless_" + _globalFileCounter++ + ".tmp");
+            var fileName = CreateExtractionTempPath();
             extractedFiles.Add(fileName);
             var length = fileData.Length;
-            var bufferSize = length;
-            using var fs = File.OpenWrite(fileName);
-            using var wr = new BinaryWriter(fs);
+            using var fs = new FileStream(fileName, FileMode.CreateNew, FileAccess.Write, FileShare.None, McdfCopyBufferSize, FileOptions.SequentialScan);
             _logger.LogTrace("Reading {length} of {fileName}", length.ToByteString(), fileName);
-            var buffer = reader.ReadBytes(bufferSize);
-            wr.Write(buffer);
-            wr.Flush();
-            wr.Close();
-            if (buffer.Length == 0) throw new EndOfStreamException("Unexpected EOF");
+            CopyExact(reader.BaseStream, fs, length);
             foreach (var path in fileData.GamePaths)
             {
                 gamePathToFilePath[path] = fileName;
@@ -243,8 +240,12 @@ internal sealed class CharaDataFileHandler
             }
             else
             {
-                updateDto.FileGamePaths = [.. fileReplacements!.Where(u => string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.Hash, path))];
-                updateDto.FileSwaps = [.. fileReplacements!.Where(u => !string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.FileSwapPath, path))];
+                updateDto.FileGamePaths = NormalizeFileGamePathEntries(fileReplacements!
+                    .Where(static file => string.IsNullOrEmpty(file.FileSwapPath))
+                    .SelectMany(static file => file.GamePaths, static (file, path) => new GamePathEntry(file.Hash, path)));
+                updateDto.FileSwaps = NormalizeFileSwapEntries(fileReplacements!
+                    .Where(static file => !string.IsNullOrEmpty(file.FileSwapPath))
+                    .SelectMany(static file => file.GamePaths, static (file, path) => new GamePathEntry(file.FileSwapPath, path)));
             }
         }
     }
@@ -271,10 +272,11 @@ internal sealed class CharaDataFileHandler
             var lightlessCharaFileData = _lightlessCharaFileDataFactory.Create(description, data);
             LightlessCharaFileHeader output = new(LightlessCharaFileHeader.CurrentVersion, lightlessCharaFileData);
 
-            using var fs = new FileStream(tempFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536, useAsync: false);
+            await using var fs = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: McdfCopyBufferSize, useAsync: true);
             using var lz4 = new LZ4Stream(fs, LZ4StreamMode.Compress, LZ4StreamFlags.HighCompression);
             using var writer = new BinaryWriter(lz4);
             output.WriteToStream(writer);
+            writer.Flush();
 
             int fileIndex = 0;
             long totalBytesWritten = 0;
@@ -287,7 +289,8 @@ internal sealed class CharaDataFileHandler
                 fileIndex++;
                 var fileStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-                var file = _fileCacheManager.GetFileCacheByHash(item.Hash)!;
+                var file = _fileCacheManager.GetFileCacheByHash(item.Hash)
+                    ?? throw new FileNotFoundException($"File {item.Hash} was not found in the local cache.");
                 _logger.LogDebug("Saving to MCDF [{fileNum}/{totalFiles}]: {hash}:{file}", fileIndex, output.CharaFileData.Files.Count, item.Hash, file.ResolvedFilepath);
                 _logger.LogDebug("\tAssociated GamePaths:");
                 foreach (var path in item.GamePaths)
@@ -295,18 +298,8 @@ internal sealed class CharaDataFileHandler
                     _logger.LogDebug("\t{path}", path);
                 }
 
-                using var fsRead = File.OpenRead(file.ResolvedFilepath);
-                using var br = new BinaryReader(fsRead);
-                byte[] buffer = new byte[item.Length];
-                int bytesRead = br.Read(buffer, 0, item.Length);
-
-                if (bytesRead != item.Length)
-                {
-                    _logger.LogWarning("Expected to read {expected} bytes but got {actual} bytes from {file}", item.Length, bytesRead, file.ResolvedFilepath);
-                }
-
-                writer.Write(buffer);
-                totalBytesWritten += bytesRead;
+                await CopyCacheFileToMcdfAsync(file.ResolvedFilepath, lz4, item.Length).ConfigureAwait(false);
+                totalBytesWritten += item.Length;
 
                 fileStopwatch.Stop();
                 _logger.LogDebug("Wrote file [{fileNum}/{totalFiles}] in {elapsed}ms ({sizeKb}kb)", fileIndex, output.CharaFileData.Files.Count, fileStopwatch.ElapsedMilliseconds, item.Length / 1024);
@@ -337,8 +330,8 @@ internal sealed class CharaDataFileHandler
             var flushStopwatch = System.Diagnostics.Stopwatch.StartNew();
             writer.Flush();
             lz4.Flush();
-            fs.Flush();
-            fs.Close();
+            await fs.FlushAsync().ConfigureAwait(false);
+            writer.Dispose();
             flushStopwatch.Stop();
             _logger.LogInformation("Flush operations took {elapsed}ms", flushStopwatch.ElapsedMilliseconds);
 
@@ -377,6 +370,117 @@ internal sealed class CharaDataFileHandler
                 ex);
 
             _notificationService.Mediator.Publish(new LightlessNotificationDismissMessage("chara_file_save_progress"));
+        }
+    }
+
+    internal static List<GamePathEntry> NormalizeFileGamePathEntries(IEnumerable<GamePathEntry> entries)
+    {
+        return NormalizeGamePathEntries(entries, static value => value.Trim().ToUpperInvariant());
+    }
+
+    internal static List<GamePathEntry> NormalizeFileSwapEntries(IEnumerable<GamePathEntry> entries)
+    {
+        return NormalizeGamePathEntries(entries, static value => value.Trim());
+    }
+
+    private static List<GamePathEntry> NormalizeGamePathEntries(IEnumerable<GamePathEntry> entries, Func<string, string> normalizeValue)
+    {
+        Dictionary<string, GamePathEntry> byGamePath = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            var gamePath = (entry.GamePath ?? string.Empty).Trim();
+            var value = normalizeValue(entry.HashOrFileSwap ?? string.Empty);
+
+            if (string.IsNullOrEmpty(gamePath) || string.IsNullOrEmpty(value))
+            {
+                continue;
+            }
+
+            if (byGamePath.TryGetValue(gamePath, out var existing))
+            {
+                if (!string.Equals(existing.HashOrFileSwap, value, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Conflicting MCDO entries for {gamePath}.");
+                }
+
+                continue;
+            }
+
+            byGamePath[gamePath] = new GamePathEntry(value, gamePath);
+        }
+
+        return byGamePath.Values
+            .OrderBy(static entry => entry.GamePath, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static entry => entry.HashOrFileSwap, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private string CreateExtractionTempPath()
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            var path = Path.Combine(_fileCacheManager.CacheFolder, $"lightless_{Guid.NewGuid():N}.tmp");
+            if (!File.Exists(path))
+            {
+                return path;
+            }
+        }
+
+        throw new IOException("Could not allocate a temporary MCDF extraction file.");
+    }
+
+    private static void CopyExact(Stream source, Stream destination, int length)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(McdfCopyBufferSize);
+        try
+        {
+            var remaining = length;
+            while (remaining > 0)
+            {
+                var read = source.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+                if (read == 0)
+                {
+                    throw new EndOfStreamException($"Unexpected EOF while extracting MCDF file data. Missing {remaining} bytes.");
+                }
+
+                destination.Write(buffer, 0, read);
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task CopyCacheFileToMcdfAsync(string filePath, Stream destination, int expectedLength)
+    {
+        var fileInfo = new FileInfo(filePath);
+        if (fileInfo.Length != expectedLength)
+        {
+            throw new InvalidDataException($"Cached file {filePath} has length {fileInfo.Length}, expected {expectedLength}.");
+        }
+
+        await using var source = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, McdfCopyBufferSize, useAsync: true);
+        var buffer = ArrayPool<byte>.Shared.Rent(McdfCopyBufferSize);
+        try
+        {
+            var remaining = expectedLength;
+            while (remaining > 0)
+            {
+                var read = await source.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, remaining))).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException($"Unexpected EOF while saving MCDF file data. Missing {remaining} bytes.");
+                }
+
+                await destination.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

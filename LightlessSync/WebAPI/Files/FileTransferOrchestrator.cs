@@ -64,6 +64,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool SupportsAscfUpload => FileTransfers.SupportsAscfUpload;
     public bool SupportsAscfDownload => FileTransfers.SupportsAscfDownload;
     public bool SupportsAscfResume => FileTransfers.SupportsAscfResume;
+    public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
+    public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
 
     /// <summary>
     /// Forbidden file transfers given by server
@@ -93,6 +95,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["supportsAscfUpload"] = SupportsAscfUpload,
             ["supportsAscfDownload"] = SupportsAscfDownload,
             ["supportsAscfResume"] = SupportsAscfResume,
+            ["supportsAscfChunkUpload"] = SupportsAscfChunkUpload,
+            ["ascfUploadChunkSizeBytes"] = AscfUploadChunkSizeBytes,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }
