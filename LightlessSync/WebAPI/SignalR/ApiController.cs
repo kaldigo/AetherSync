@@ -767,6 +767,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     // Used for equality checking below, to only reconnect if this record changes
     private sealed record AuthSignature(
+        int CurrentServerIndex,
         bool UseOAuth2,
         int OAuthTokenLength,
         string Uid,
@@ -789,6 +790,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         var server = _serverManager.CurrentServer;
         var oauth = _serverManager.GetOAuth2(out _, out var reason);
         return new AuthSignature(
+            CurrentServerIndex: _serverManager.CurrentServerIndex,
             UseOAuth2: server.UseOAuth2,
             OAuthTokenLength: server.OAuthToken?.Length ?? 0,
             Uid: oauth?.UID ?? string.Empty,
