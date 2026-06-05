@@ -1770,14 +1770,15 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Logger.LogDebug("GUID {requestId} on server {uri} for files {files}",
             requestId, transfers[0].DownloadUri, string.Join(", ", transfers.Select(c => c.Hash)));
 
-        // Wait for ready WITHOUT holding a slot
-        SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
-        await WaitForDownloadReady(transfers, requestId, ct).ConfigureAwait(false);
-
-        // Hold slot ONLY for the GET
+        // Hold the download slot across the queue wait AND the download. Once a queue slot is ready for download,
+        // the server will only wait 5s for us to start - so if the slots are all already-occupied, we can easily
+        // blow past that and end up missing our shot to download.
         SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
         await using ((await AcquireSlotAsync(ct).ConfigureAwait(false)).ConfigureAwait(false))
         {
+            SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
+            await WaitForDownloadReady(transfers, requestId, ct).ConfigureAwait(false);
+
             SetStatus(session, statusKey, DownloadStatus.Downloading);
 
             var requestUrl = LightlessFiles.CacheGetFullPath(transfers[0].DownloadUri, requestId, GetPreferredDownloadFormat());
