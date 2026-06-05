@@ -124,7 +124,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _sessionStats = sessionStats;
         _blacklist = blacklist;
         _activeDownloadStreams = new();
-        _lastConfigDirectDownloadsState = _configService.Current.EnableDirectDownloads;
+        _lastConfigDirectDownloadsState = _configService.Current.UseDirectDownloads;
 
         Mediator.Subscribe<DownloadLimitChangedMessage>(this, _ =>
         {
@@ -167,7 +167,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ["isDownloading"] = IsDownloading,
             ["currentDownloadCount"] = CurrentDownloads.Count,
             ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
-            ["directDownloadsConfigEnabled"] = _configService.Current.EnableDirectDownloads,
+            ["directDownloadsConfigEnabled"] = _configService.Current.UseDirectDownloads,
             ["directDownloadsDisabledByFailures"] = _disableDirectDownloads,
             ["consecutiveDirectDownloadFailures"] = _consecutiveDirectDownloadFailures,
             ["sessionStats"] = _sessionStats.GetDiagnosticInfo(),
@@ -414,7 +414,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     }
 
     private bool ShouldUseDirectDownloads()
-        => _configService.Current.EnableDirectDownloads && !_disableDirectDownloads;
+        => _configService.Current.UseDirectDownloads && !_disableDirectDownloads;
 
     private DateTime GetNextCacheAccessTimeUtc()
     {
@@ -2349,7 +2349,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var objectName = session.ObjectName;
 
         // config toggles
-        var configAllowsDirect = _configService.Current.EnableDirectDownloads;
+        var configAllowsDirect = _configService.Current.UseDirectDownloads;
         if (configAllowsDirect != _lastConfigDirectDownloadsState)
         {
             _lastConfigDirectDownloadsState = configAllowsDirect;

@@ -89,7 +89,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
             ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
-            ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.EnableDirectDownloads,
+            ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.UseDirectDownloads,
             ["supportsAscfUpload"] = SupportsAscfUpload,
             ["supportsAscfDownload"] = SupportsAscfDownload,
             ["supportsAscfResume"] = SupportsAscfResume,
