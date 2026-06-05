@@ -1647,6 +1647,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private async Task WaitForDownloadReady(List<DownloadFileTransfer> downloadFileTransfer, Guid requestId, CancellationToken downloadCt)
     {
         var waitTimer = System.Diagnostics.Stopwatch.StartNew();
+        var ready = false;
         try
         {
             while (true)
@@ -1654,7 +1655,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 downloadCt.ThrowIfCancellationRequested();
 
                 if (_orchestrator.IsDownloadReady(requestId))
+                {
+                    ready = true;
                     break;
+                }
 
                 if (waitTimer.Elapsed >= QueueReadyTimeout)
                 {
@@ -1673,6 +1677,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 if (string.Equals(body, "true", StringComparison.OrdinalIgnoreCase) ||
                     body.Contains("\"ready\":true", StringComparison.OrdinalIgnoreCase))
                 {
+                    ready = true;
                     break;
                 }
 
@@ -1689,6 +1694,28 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         finally
         {
             _orchestrator.ClearDownloadRequest(requestId);
+
+            if (!ready)
+            {
+                // Tell the server we've given up
+                _ = TryCancelQueueRequestAsync(downloadFileTransfer, requestId);
+            }
+        }
+    }
+
+    private async Task TryCancelQueueRequestAsync(List<DownloadFileTransfer> downloadFileTransfer, Guid requestId)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var resp = await _orchestrator.SendRequestAsync(
+                HttpMethod.Get,
+                LightlessFiles.RequestCancelFullPath(downloadFileTransfer[0].DownloadUri, requestId),
+                cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Best-effort cancel of queue request {requestId} failed", requestId);
         }
     }
 
