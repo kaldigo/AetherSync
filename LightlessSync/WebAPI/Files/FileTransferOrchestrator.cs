@@ -1,5 +1,6 @@
 ﻿using LightlessSync.LightlessConfiguration;
 using LightlessSync.API.Dto;
+using LightlessSync.API.Routes;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
@@ -66,6 +67,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool SupportsAscfResume => FileTransfers.SupportsAscfResume;
     public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
     public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
+    public bool SupportsXuastcDerivedDownload => FileTransfers.SupportsXuastcDerivedDownload;
+    public string XuastcDerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.XuastcDerivedProfile)
+        ? LightlessFiles.DerivedXuastcDefaultProfile
+        : FileTransfers.XuastcDerivedProfile;
 
     /// <summary>
     /// Forbidden file transfers given by server
@@ -97,6 +102,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["supportsAscfResume"] = SupportsAscfResume,
             ["supportsAscfChunkUpload"] = SupportsAscfChunkUpload,
             ["ascfUploadChunkSizeBytes"] = AscfUploadChunkSizeBytes,
+            ["supportsXuastcDerivedDownload"] = SupportsXuastcDerivedDownload,
+            ["xuastcDerivedProfile"] = XuastcDerivedProfile,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }

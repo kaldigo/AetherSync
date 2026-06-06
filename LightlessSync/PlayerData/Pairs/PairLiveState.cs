@@ -364,6 +364,8 @@ internal sealed class PairLiveState
         var hasPetCustomizePlus = false;
         var hasCompanionGlamourer = false;
         var hasCompanionCustomizePlus = false;
+        var hasFashionAccessoryGlamourer = false;
+        var hasFashionAccessoryCustomizePlus = false;
         var hasHeels = false;
         var hasHonorific = false;
         var hasMoodles = false;
@@ -380,7 +382,8 @@ internal sealed class PairLiveState
                         ref hasPlayerGlamourer,
                         ref hasMinionOrMountGlamourer,
                         ref hasPetGlamourer,
-                        ref hasCompanionGlamourer);
+                        ref hasCompanionGlamourer,
+                        ref hasFashionAccessoryGlamourer);
                     break;
                 case PairChangeType.CustomizePlus:
                     SetObjectKindFlag(
@@ -388,7 +391,8 @@ internal sealed class PairLiveState
                         ref hasPlayerCustomizePlus,
                         ref hasMinionOrMountCustomizePlus,
                         ref hasPetCustomizePlus,
-                        ref hasCompanionCustomizePlus);
+                        ref hasCompanionCustomizePlus,
+                        ref hasFashionAccessoryCustomizePlus);
                     break;
                 case PairChangeType.Heels:
                     hasHeels = true;
@@ -446,6 +450,16 @@ internal sealed class PairLiveState
         if (hasCompanionCustomizePlus)
         {
             entries.Add(new PairVisualDeltaEntryDto(ObjectKind.Companion, PairChangeType.CustomizePlus, GetObjectData(_customizePlusData, ObjectKind.Companion)));
+        }
+
+        if (hasFashionAccessoryGlamourer)
+        {
+            entries.Add(new PairVisualDeltaEntryDto(ObjectKind.FashionAccessory, PairChangeType.Glamourer, GetObjectData(_glamourerData, ObjectKind.FashionAccessory)));
+        }
+
+        if (hasFashionAccessoryCustomizePlus)
+        {
+            entries.Add(new PairVisualDeltaEntryDto(ObjectKind.FashionAccessory, PairChangeType.CustomizePlus, GetObjectData(_customizePlusData, ObjectKind.FashionAccessory)));
         }
 
         if (hasHeels)
@@ -517,6 +531,7 @@ internal sealed class PairLiveState
         var sawMinionOrMount = false;
         var sawPet = false;
         var sawCompanion = false;
+        var sawFashionAccessory = false;
         foreach (var pendingUpdate in pendingUpdates)
         {
             if (pendingUpdate.Type != PairChangeType.ModdedPaths
@@ -525,7 +540,8 @@ internal sealed class PairLiveState
                     ref sawPlayer,
                     ref sawMinionOrMount,
                     ref sawPet,
-                    ref sawCompanion))
+                    ref sawCompanion,
+                    ref sawFashionAccessory))
             {
                 continue;
             }
@@ -717,7 +733,8 @@ internal sealed class PairLiveState
         ref bool player,
         ref bool minionOrMount,
         ref bool pet,
-        ref bool companion)
+        ref bool companion,
+        ref bool fashionAccessory)
     {
         switch (objectKind)
         {
@@ -733,6 +750,9 @@ internal sealed class PairLiveState
             case ObjectKind.Companion:
                 companion = true;
                 break;
+            case ObjectKind.FashionAccessory:
+                fashionAccessory = true;
+                break;
         }
     }
 
@@ -741,7 +761,8 @@ internal sealed class PairLiveState
         ref bool sawPlayer,
         ref bool sawMinionOrMount,
         ref bool sawPet,
-        ref bool sawCompanion)
+        ref bool sawCompanion,
+        ref bool sawFashionAccessory)
     {
         switch (objectKind)
         {
@@ -776,6 +797,14 @@ internal sealed class PairLiveState
                 }
 
                 sawCompanion = true;
+                return true;
+            case ObjectKind.FashionAccessory:
+                if (sawFashionAccessory)
+                {
+                    return false;
+                }
+
+                sawFashionAccessory = true;
                 return true;
             default:
                 return false;

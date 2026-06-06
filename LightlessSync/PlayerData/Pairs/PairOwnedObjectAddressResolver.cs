@@ -12,10 +12,11 @@ internal static class PairOwnedObjectAddressResolver
         nint playerAddress)
         => objectKind switch
         {
-            ObjectKind.Companion     => dalamudUtil.GetCompanionAsync(playerAddress),
-            ObjectKind.MinionOrMount => dalamudUtil.GetMinionOrMountAsync(playerAddress),
-            ObjectKind.Pet           => dalamudUtil.GetPetAsync(playerAddress),
-            _                        => Task.FromResult(nint.Zero),
+            ObjectKind.Companion        => dalamudUtil.GetCompanionAsync(playerAddress),
+            ObjectKind.FashionAccessory => dalamudUtil.GetFashionAccessoryAsync(playerAddress),
+            ObjectKind.MinionOrMount    => dalamudUtil.GetMinionOrMountAsync(playerAddress),
+            ObjectKind.Pet              => dalamudUtil.GetPetAsync(playerAddress),
+            _                           => Task.FromResult(nint.Zero),
         };
 
 }

@@ -169,6 +169,8 @@ internal static class PluginHostFactory
         services.AddSingleton<ModelProcessingQueue>();
         services.AddSingleton<GpuProcessingService>();
         services.AddSingleton<TextureCompressionService>();
+        services.AddSingleton<XuastcTextureDecodePipeline>();
+        services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairOptimizationService>();
@@ -347,6 +349,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PairProcessingLimiter>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
             sp.GetRequiredService<TextureDownscaleService>(),
+            sp.GetRequiredService<TextureDerivedCacheService>(),
             sp.GetRequiredService<ModelDecimationService>(),
             sp.GetRequiredService<PairPerformanceMetricsCache>(),
             sp.GetRequiredService<PenumbraTempCollectionJanitor>(),

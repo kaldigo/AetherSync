@@ -872,15 +872,23 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                                 _ = _charaDataManager.McdfApplyToGposeTarget();
                             }
                             UiSharedService.AttachToolTip($"Apply to {_gposeTarget}");
-                            ImGui.SameLine();
-                            using (ImRaii.Disabled(!_charaDataManager.BrioAvailable))
+                        }
+
+                        ImGui.SameLine();
+
+                        bool canSpawnAndApply = _uiSharedService.IsInGpose && _charaDataManager.BrioAvailable;
+                        using (ImRaii.Disabled(!canSpawnAndApply))
+                        {
+                            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
                             {
-                                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
-                                {
-                                    _charaDataManager.McdfSpawnApplyToGposeTarget();
-                                }
+                                _charaDataManager.McdfSpawnApplyToGposeTarget();
                             }
                         }
+                        UiSharedService.AttachToolTip(!_uiSharedService.IsInGpose
+                            ? "Requires to be in GPose"
+                            : !_charaDataManager.BrioAvailable
+                                ? "Requires Brio to be installed."
+                                : "Spawn a Brio actor and apply the loaded MCDF");
                     }
                     if ((_charaDataManager.LoadedMcdfHeader?.IsFaulted ?? false) || (_charaDataManager.McdfApplicationTask?.IsFaulted ?? false))
                     {
