@@ -18,6 +18,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
     private readonly FileUploadManager _fileTransferManager;
     private readonly IPairOutboundUpdateIngestor _outboundUpdateIngestor;
     private readonly LightlessMediator _mediator;
+    private readonly PairManager _pairManager;
     private readonly Lock _stateLock = new();
 
     private static readonly TimeSpan RetryDispatchDelay = TimeSpan.FromSeconds(1);
@@ -33,13 +34,15 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         ApiController apiController,
         FileUploadManager fileTransferManager,
         IPairOutboundUpdateIngestor outboundUpdateIngestor,
-        LightlessMediator mediator)
+        LightlessMediator mediator,
+        PairManager pairManager)
     {
         _logger = logger;
         _apiController = apiController;
         _fileTransferManager = fileTransferManager;
         _outboundUpdateIngestor = outboundUpdateIngestor;
         _mediator = mediator;
+        _pairManager = pairManager;
     }
 
     public int PendingUserCount
@@ -567,12 +570,14 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
                     continue;
                 }
 
+                var supportsDeltaUpdates = _pairManager.GetPairByUID(recipient.UID)?.Capabilities?.DeltaUpdates ?? false;
                 var hasFullBaseline = _recipientFullSyncState.Contains(recipient.UID);
                 var route = PairOutboundDispatchRules.ResolveRecipientRoute(
-                    hasPreviousData,
-                    forced,
-                    hasFullBaseline,
-                    dispatchPlan);
+                    hasPreviousData: hasPreviousData,
+                    forced: forced,
+                    hasFullBaseline: hasFullBaseline,
+                    pairSupportsDeltaUpdates: supportsDeltaUpdates,
+                    dispatchPlan: dispatchPlan);
                 switch (route)
                 {
                     case PairOutboundDispatchRoute.Full:

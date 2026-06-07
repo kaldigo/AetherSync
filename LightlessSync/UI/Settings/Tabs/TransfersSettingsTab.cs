@@ -220,12 +220,12 @@ public sealed class TransfersSettingsTab
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
-        var enableDirectDownloads = cfg.EnableDirectDownloads;
+        var enableDirectDownloads = cfg.UseDirectDownloads;
         var preferXuastcTextureDownloads = cfg.PreferXuastcTextureDownloads;
 
         if (UiSharedService.ToggleSwitch("##transfer-enable-direct-downloads", ref enableDirectDownloads))
         {
-            cfg.EnableDirectDownloads = enableDirectDownloads;
+            cfg.UseDirectDownloads = enableDirectDownloads;
             _ctx.ConfigService.Save();
         }
 

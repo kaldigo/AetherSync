@@ -83,7 +83,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUploadingBigText { get; set; } = true;
     public bool ShowVisibleUsersSeparately { get; set; } = true;
     public CompactUiSidebarPosition CompactUiSidebarPosition { get; set; } = CompactUiSidebarPosition.Left;
-    public bool EnableDirectDownloads { get; set; } = true;
+    public bool UseDirectDownloads { get; set; } = true;
     public int TimeSpanBetweenScansInSeconds { get; set; } = 30;
     public int TransferBarsHeight { get; set; } = 12;
     public bool TransferBarsShowText { get; set; } = true;

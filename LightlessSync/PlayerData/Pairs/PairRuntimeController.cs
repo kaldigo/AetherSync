@@ -63,6 +63,7 @@ internal sealed class PairRuntimeController
     public bool IsOnline => !string.IsNullOrWhiteSpace(GetOnlineState()?.Ident);
     public string Ident => GetOnlineState()?.Ident ?? string.Empty;
     public string LastKnownIdent => GetLastKnownIdent();
+    public ClientCapabilitiesDto? Capabilities => GetOnlineState()?.Capabilities;
 
     public string SetOnlineState(OnlineUserIdentDto dto)
     {

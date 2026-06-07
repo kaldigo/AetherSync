@@ -6,6 +6,7 @@ using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -37,9 +38,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _tokenProvider = tokenProvider;
         _httpClient = httpClient;
 
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("LightlessSync", $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
+        Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
         _availableDownloadSlots = Math.Max(1, lightlessConfig.Current.ParallelDownloads);
         _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
@@ -96,7 +95,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
             ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
-            ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.EnableDirectDownloads,
+            ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.UseDirectDownloads,
             ["supportsAscfUpload"] = SupportsAscfUpload,
             ["supportsAscfDownload"] = SupportsAscfDownload,
             ["supportsAscfResume"] = SupportsAscfResume,
@@ -166,7 +165,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     }
 
     /// <summary>
-    /// Download limit per slot in bytes 
+    /// Download limit per slot in bytes
     /// </summary>
     /// <returns>Bytes of the download limit</returns>
     public long DownloadLimitPerSlot()
@@ -302,6 +301,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             attempt++;
             using var requestMessage = requestFactory();
+
+            // Manually set HTTP/3 here
+            // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
+            // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
+            requestMessage.Version = HttpVersion.Version30;
 
             if (withToken)
             {

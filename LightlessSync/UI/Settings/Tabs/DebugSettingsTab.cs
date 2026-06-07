@@ -86,7 +86,7 @@ public sealed class DebugSettingsTab
 
     internal static string GetSearchSectionKeywords(string sectionKey)
         => sectionKey switch
-        { 
+        {
             "Performance Logging" => "debug log logging performance counters stats xllog clipboard modified game files lod",
             "Tracking Stats" => "actor tracking stats pair tracking rendered players companions hooks gpose pending hash",
             "PAP Strip Test" => "pap strip test animation bones decompress recompress havok batch",
@@ -1018,6 +1018,7 @@ public sealed class DebugSettingsTab
             DrawPairPropertyRow("Object Index", debugInfo.LastKnownObjectIndex == ushort.MaxValue ? "(unknown)" : debugInfo.LastKnownObjectIndex.ToString(CultureInfo.InvariantCulture));
 
             DrawPairPropertyRow("Note", pair.GetNote() ?? "(none)");
+            DrawPairPropertyRow("Capabilities", pair.Capabilities?.ToString() ?? "none reported");
             ImGui.EndTable();
         }
 
