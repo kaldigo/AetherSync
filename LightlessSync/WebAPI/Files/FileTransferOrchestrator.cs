@@ -36,6 +36,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _tokenProvider = tokenProvider;
         _httpClient = httpClient;
 
+        Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
+
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
         _httpClient.DefaultRequestHeaders.UserAgent.Add(
             new ProductInfoHeaderValue("LightlessSync", $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
@@ -155,7 +157,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     }
 
     /// <summary>
-    /// Download limit per slot in bytes 
+    /// Download limit per slot in bytes
     /// </summary>
     /// <returns>Bytes of the download limit</returns>
     public long DownloadLimitPerSlot()

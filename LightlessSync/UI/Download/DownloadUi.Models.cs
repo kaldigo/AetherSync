@@ -31,9 +31,10 @@ internal sealed record DownloadUiTransferSnapshot(
     int TotalDlQueue,
     int TotalDlProg,
     int TotalDlDecomp,
-    int TotalDlComplete)
+    int TotalDlComplete,
+    int TotalDlServer)
 {
-    public static readonly DownloadUiTransferSnapshot Empty = new([], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    public static readonly DownloadUiTransferSnapshot Empty = new([], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     public bool HasEntries => Entries.Count > 0;
     public float Progress => TotalBytes > 0 ? Math.Clamp((float)(TransferredBytes / (double)TotalBytes), 0f, 1f) : 0f;
@@ -53,10 +54,12 @@ internal sealed record DownloadUiTransferEntry(
     int DlQueue,
     int DlProg,
     int DlDecomp,
-    int DlComplete)
+    int DlComplete,
+    int DlServer = 0,
+    int? ServerRetrySeconds = null)
 {
     public bool HasValidSize => TotalBytes > 0;
-    public bool IsAllComplete => DlComplete > 0 && DlProg == 0 && DlDecomp == 0 && DlQueue == 0 && DlSlot == 0;
+    public bool IsAllComplete => DlComplete > 0 && DlProg == 0 && DlDecomp == 0 && DlQueue == 0 && DlSlot == 0 && DlServer == 0;
     public float Progress => IsAllComplete ? 1f : TotalBytes > 0 ? Math.Clamp((float)(TransferredBytes / (double)TotalBytes), 0f, 1f) : 0f;
 
     private DownloadUiTransferState State
@@ -66,6 +69,7 @@ internal sealed record DownloadUiTransferEntry(
             if (DlProg > 0) return DownloadUiTransferState.Downloading;
             if (DlDecomp > 0) return DownloadUiTransferState.Decompressing;
             if (DlQueue > 0) return DownloadUiTransferState.WaitingForQueue;
+            if (DlServer > 0) return DownloadUiTransferState.WaitingForServer;
             if (DlSlot > 0) return DownloadUiTransferState.WaitingForSlot;
             if (IsAllComplete) return DownloadUiTransferState.Completed;
             return DownloadUiTransferState.Waiting;
@@ -77,6 +81,9 @@ internal sealed record DownloadUiTransferEntry(
         DownloadUiTransferState.Downloading => "Downloading",
         DownloadUiTransferState.Decompressing => "Decompressing",
         DownloadUiTransferState.WaitingForQueue => "Waiting for queue",
+        DownloadUiTransferState.WaitingForServer => ServerRetrySeconds is { } s
+            ? $"Server busy, retry in {s}s"
+            : "Server busy, retrying soon",
         DownloadUiTransferState.WaitingForSlot => "Waiting for slot",
         DownloadUiTransferState.Completed => "Completed",
         _ => "Waiting",
@@ -87,6 +94,7 @@ internal sealed record DownloadUiTransferEntry(
         DownloadUiTransferState.Downloading => "downloading",
         DownloadUiTransferState.Decompressing => "decompressing",
         DownloadUiTransferState.WaitingForQueue => "queued",
+        DownloadUiTransferState.WaitingForServer => "server busy",
         DownloadUiTransferState.WaitingForSlot => "waiting",
         DownloadUiTransferState.Completed => "completed",
         _ => "completed",
@@ -109,6 +117,7 @@ internal enum DownloadUiTransferState
     Waiting,
     WaitingForSlot,
     WaitingForQueue,
+    WaitingForServer,
     Downloading,
     Decompressing,
     Completed,
