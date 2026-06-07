@@ -65,6 +65,62 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         }
     }
+    private readonly Style.AnimatedHeader _animatedHeader = new();
+    private readonly Style.SeluneBrush _seluneBrush = new();
+    private readonly LightlessConfigService _lightlessConfigService;
+
+    private enum TopLevelTab
+    {
+        GposeTogether,
+        DataApplication,
+        DataCreation,
+        Settings
+    }
+    private TopLevelTab _selectedTopLevelTab = TopLevelTab.GposeTogether;
+    private static readonly UiSharedService.TabOption<TopLevelTab>[] _topLevelTabOptions =
+    [
+        new("GPose Together", TopLevelTab.GposeTogether),
+        new("Data Application", TopLevelTab.DataApplication),
+        new("Data Creation", TopLevelTab.DataCreation),
+        new("Settings", TopLevelTab.Settings),
+    ];
+
+    private enum ApplicationLevelTab
+    {
+        GposeActors,
+        PosesNearby,
+        ApplyData
+    }
+    private ApplicationLevelTab _selectedApplicationLevelTab = ApplicationLevelTab.GposeActors;
+    private static readonly UiSharedService.TabOption<ApplicationLevelTab>[] _applicationLevelTabOptions =
+    [
+        new("GPose Actors", ApplicationLevelTab.GposeActors),
+        new("Poses Nearby", ApplicationLevelTab.PosesNearby),
+        new("Apply Data", ApplicationLevelTab.ApplyData),
+    ];
+
+    private enum CreationLevelTab
+    {
+        McdOnline,
+        McdfExport
+    }
+    private CreationLevelTab _selectedCreationLevelTab = CreationLevelTab.McdOnline;
+    private static readonly UiSharedService.TabOption<CreationLevelTab>[] _creationLevelTabOptions =
+    [
+        new("MCD Online", CreationLevelTab.McdOnline),
+        new("MCDF Export", CreationLevelTab.McdfExport),
+    ];
+
+    private enum DataApplicationTab
+    {
+        Favorites,
+        Code,
+        YourOwn,
+        SharedWithYou,
+        FromMcdf
+    }
+    private DataApplicationTab _selectedDataApplicationTab = DataApplicationTab.Favorites;
+
     private string _selectedSpecificUserIndividual = string.Empty;
     private string _selectedSpecificGroupIndividual = string.Empty;
     private string _sharedWithYouDescriptionFilter = string.Empty;
@@ -81,7 +137,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                          CharaDataManager charaDataManager, CharaDataNearbyManager charaDataNearbyManager, CharaDataConfigService configService,
                          UiSharedService uiSharedService, ServerConfigurationManager serverConfigurationManager,
                          DalamudUtilService dalamudUtilService, FileDialogManager fileDialogManager, PairUiService pairUiService,
-                         CharaDataGposeTogetherManager charaDataGposeTogetherManager)
+                         CharaDataGposeTogetherManager charaDataGposeTogetherManager, LightlessConfigService lightlessConfigService)
         : base(logger, mediator, "Lightless Sync Character Data Hub###LightlessSyncCharaDataUI", performanceCollectorService)
     {
         SetWindowSizeConstraints();
@@ -95,6 +151,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _fileDialogManager = fileDialogManager;
         _pairUiService = pairUiService;
         _charaDataGposeTogetherManager = charaDataGposeTogetherManager;
+        _lightlessConfigService = lightlessConfigService;
+
+        _animatedHeader.Height = 130f;
+
         Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen |= _configService.Current.OpenLightlessHubOnGposeStart);
         Mediator.Subscribe<OpenCharaDataHubWithFilterMessage>(this, (msg) =>
         {
@@ -132,6 +192,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
 
         _closalCts.Cancel();
+        _animatedHeader.ClearParticles();
         SelectedDtoId = string.Empty;
         _filteredDict = null;
         _sharedWithYouOwnerFilter = string.Empty;
@@ -188,6 +249,19 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        var drawList = ImGui.GetWindowDrawList();
+        var windowPos = ImGui.GetWindowPos();
+        var windowSize = ImGui.GetWindowSize();
+        using var selune = Style.Selune.Begin(_seluneBrush, drawList, windowPos, windowSize);
+
+        var contentWidth = ImGui.GetContentRegionAvail().X;
+        _animatedHeader.EnableBottomGradient = true;
+        _animatedHeader.GradientHeight = 130f;
+        _animatedHeader.EnableParticles = _lightlessConfigService.Current.EnableParticleEffects;
+        _animatedHeader.DrawSimple(contentWidth, "Character Data Hub", "Manage and share your character appearance", _uiSharedService.UidFont);
+
+        ImGuiHelpers.ScaledDummy(6f);
+
         if (!_comboHybridUsedLastFrame)
         {
             _openComboHybridId = null;
@@ -237,131 +311,112 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             }
         });
 
-        using var tabs = ImRaii.TabBar("TabsTopLevel");
-        bool smallUi = false;
-
         _isHandlingSelf = _charaDataManager.HandledCharaData.Any(c => c.IsSelf);
         if (_isHandlingSelf) _openMcdOnlineOnNextRun = false;
 
-        using (var gposeTogetherTabItem = ImRaii.TabItem("GPose Together"))
-        {
-            if (gposeTogetherTabItem)
-            {
-                smallUi = true;
+        if (_openDataApplicationShared)
+            _selectedTopLevelTab = TopLevelTab.DataApplication;
 
+        var effectiveTopOptions = _topLevelTabOptions
+            .Select(o => o.Value == TopLevelTab.DataCreation
+                ? new UiSharedService.TabOption<TopLevelTab>(o.Label, o.Value, !_isHandlingSelf)
+                : o)
+            .ToList();
+
+        UiSharedService.Tab("TopLevelTabs", effectiveTopOptions, ref _selectedTopLevelTab);
+        if (_isHandlingSelf && _selectedTopLevelTab == TopLevelTab.DataCreation)
+            UiSharedService.AttachToolTip("Cannot use creation tools while having Character Data applied to self.");
+
+        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(4f);
+
+        bool smallUi = false;
+        switch (_selectedTopLevelTab)
+        {
+            case TopLevelTab.GposeTogether:
+                smallUi = true;
                 DrawGposeTogether();
-            }
-        }
+                break;
 
-        using (var applicationTabItem = ImRaii.TabItem("Data Application", _openDataApplicationShared ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
-        {
-            if (applicationTabItem)
-            {
+            case TopLevelTab.DataApplication:
                 smallUi = true;
-                using var appTabs = ImRaii.TabBar("TabsApplicationLevel");
 
-                using (ImRaii.Disabled(!_uiSharedService.IsInGpose))
+                if (_openDataApplicationShared)
                 {
-                    using (var gposeTabItem = ImRaii.TabItem("GPose Actors"))
-                    {
-                        if (gposeTabItem)
-                        {
-                            using var id = ImRaii.PushId("gposeControls");
-                            DrawGposeControls();
-                        }
-                    }
+                    _selectedApplicationLevelTab = ApplicationLevelTab.ApplyData;
+                    _openDataApplicationShared = false;
                 }
-                if (!_uiSharedService.IsInGpose)
+
+                var effectiveAppOptions = _applicationLevelTabOptions
+                    .Select(o => o.Value == ApplicationLevelTab.GposeActors
+                        ? new UiSharedService.TabOption<ApplicationLevelTab>(o.Label, o.Value, _uiSharedService.IsInGpose)
+                        : o)
+                    .ToList();
+
+                UiSharedService.Tab("ApplicationLevelTabs", effectiveAppOptions, ref _selectedApplicationLevelTab);
+                if (!_uiSharedService.IsInGpose && _selectedApplicationLevelTab == ApplicationLevelTab.GposeActors)
                     UiSharedService.AttachToolTip("Only available in GPose");
 
-                using (var nearbyPosesTabItem = ImRaii.TabItem("Poses Nearby"))
-                {
-                    if (nearbyPosesTabItem)
-                    {
-                        using var id = ImRaii.PushId("nearbyPoseControls");
-                        _charaDataNearbyManager.ComputeNearbyData = true;
+                ImGuiHelpers.ScaledDummy(4f);
 
-                        DrawNearbyPoses();
-                    }
-                    else
-                    {
+                switch (_selectedApplicationLevelTab)
+                {
+                    case ApplicationLevelTab.GposeActors:
+                        using (var id = ImRaii.PushId("gposeControls"))
+                            DrawGposeControls();
                         _charaDataNearbyManager.ComputeNearbyData = false;
-                    }
+                        break;
+
+                    case ApplicationLevelTab.PosesNearby:
+                        _charaDataNearbyManager.ComputeNearbyData = true;
+                        using (var id = ImRaii.PushId("nearbyPoseControls"))
+                            DrawNearbyPoses();
+                        break;
+
+                    case ApplicationLevelTab.ApplyData:
+                        smallUi = true;
+                        _charaDataNearbyManager.ComputeNearbyData = false;
+                        using (var id = ImRaii.PushId("applyData"))
+                            DrawDataApplication();
+                        break;
+                }
+                break;
+
+            case TopLevelTab.DataCreation:
+                if (_openMcdOnlineOnNextRun)
+                {
+                    _selectedCreationLevelTab = CreationLevelTab.McdOnline;
+                    _openMcdOnlineOnNextRun = false;
                 }
 
-                using (var gposeTabItem = ImRaii.TabItem("Apply Data", _openDataApplicationShared ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+                UiSharedService.Tab("CreationLevelTabs", _creationLevelTabOptions, ref _selectedCreationLevelTab);
+                ImGuiHelpers.ScaledDummy(4f);
+
+                switch (_selectedCreationLevelTab)
                 {
-                    if (gposeTabItem)
-                    {
-                        smallUi |= true;
-                        using var id = ImRaii.PushId("applyData");
-                        DrawDataApplication();
-                    }
-                }
-            }
-            else
-            {
-                _charaDataNearbyManager.ComputeNearbyData = false;
-            }
-        }
-
-        using (ImRaii.Disabled(_isHandlingSelf))
-        {
-            ImGuiTabItemFlags flagsTopLevel = ImGuiTabItemFlags.None;
-            if (_openMcdOnlineOnNextRun)
-            {
-                flagsTopLevel = ImGuiTabItemFlags.SetSelected;
-                _openMcdOnlineOnNextRun = false;
-            }
-
-            using (var creationTabItem = ImRaii.TabItem("Data Creation", flagsTopLevel))
-            {
-                if (creationTabItem)
-                {
-                    using var creationTabs = ImRaii.TabBar("TabsCreationLevel");
-
-                    ImGuiTabItemFlags flags = ImGuiTabItemFlags.None;
-                    if (_openMcdOnlineOnNextRun)
-                    {
-                        flags = ImGuiTabItemFlags.SetSelected;
-                        _openMcdOnlineOnNextRun = false;
-                    }
-                    using (var mcdOnlineTabItem = ImRaii.TabItem("MCD Online", flags))
-                    {
-                        if (mcdOnlineTabItem)
-                        {
-                            using var id = ImRaii.PushId("mcdOnline");
+                    case CreationLevelTab.McdOnline:
+                        using (var id = ImRaii.PushId("mcdOnline"))
                             DrawMcdOnline();
-                        }
-                    }
+                        break;
 
-                    using (var mcdfTabItem = ImRaii.TabItem("MCDF Export"))
-                    {
-                        if (mcdfTabItem)
-                        {
-                            using var id = ImRaii.PushId("mcdfExport");
+                    case CreationLevelTab.McdfExport:
+                        using (var id = ImRaii.PushId("mcdfExport"))
                             DrawMcdfExport();
-                        }
-                    }
+                        break;
                 }
-            }
-        }
-        if (_isHandlingSelf)
-        {
-            UiSharedService.AttachToolTip("Cannot use creation tools while having Character Data applied to self.");
+                break;
+
+            case TopLevelTab.Settings:
+                using (var id = ImRaii.PushId("settings"))
+                    DrawSettings();
+                break;
         }
 
-        using (var settingsTabItem = ImRaii.TabItem("Settings"))
-        {
-            if (settingsTabItem)
-            {
-                using var id = ImRaii.PushId("settings");
-                DrawSettings();
-            }
-        }
-
+        if (_selectedTopLevelTab != TopLevelTab.DataApplication)
+            _charaDataNearbyManager.ComputeNearbyData = false;
 
         SetWindowSizeConstraints(smallUi);
+        selune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
     }
 
     private void DrawAddOrRemoveFavorite(CharaDataFullDto dto)
@@ -478,423 +533,368 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         ImGuiHelpers.ScaledDummy(10);
 
-        using var tabs = ImRaii.TabBar("Tabs");
-
-        using (var byFavoriteTabItem = ImRaii.TabItem("Favorites"))
+        var dataAppOptions = new List<UiSharedService.TabOption<DataApplicationTab>>
         {
-            if (byFavoriteTabItem)
-            {
-                using var id = ImRaii.PushId("byFavorite");
+            new("Favorites", DataApplicationTab.Favorites),
+            new("Code", DataApplicationTab.Code),
+            new("Your Own", DataApplicationTab.YourOwn),
+            new("Shared With You", DataApplicationTab.SharedWithYou),
+            new("From MCDF", DataApplicationTab.FromMcdf)
+        };
 
-                ImGuiHelpers.ScaledDummy(5);
+        UiSharedService.Tab("DataApplicationTabs", dataAppOptions, ref _selectedDataApplicationTab);
 
-                var max = ImGui.GetWindowContentRegionMax();
-                UiSharedService.DrawTree("Filters", () =>
+        ImGuiHelpers.ScaledDummy(4f);
+
+        switch (_selectedDataApplicationTab)
+        {
+            case DataApplicationTab.Favorites:
+                using (var id = ImRaii.PushId("byFavorite"))
                 {
-                    var maxIndent = ImGui.GetWindowContentRegionMax();
-                    ImGui.SetNextItemWidth(maxIndent.X - ImGui.GetCursorPosX());
-                    ImGui.InputTextWithHint("##ownFilter", "Code/Owner Filter", ref _filterCodeNote, 100);
-                    ImGui.SetNextItemWidth(maxIndent.X - ImGui.GetCursorPosX());
-                    ImGui.InputTextWithHint("##descFilter", "Custom Description Filter", ref _filterDescription, 100);
-                    ImGui.Checkbox("Only show entries with pose data", ref _filterPoseOnly);
-                    ImGui.Checkbox("Only show entries with world data", ref _filterWorldOnly);
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Reset Filter"))
+                    ImGuiHelpers.ScaledDummy(5);
+
+                    var max = ImGui.GetWindowContentRegionMax();
+                    UiSharedService.DrawTree("Filters", () =>
                     {
-                        _filterCodeNote = string.Empty;
-                        _filterDescription = string.Empty;
-                        _filterPoseOnly = false;
-                        _filterWorldOnly = false;
-                    }
-                });
-
-                ImGuiHelpers.ScaledDummy(5);
-                ImGui.Separator();
-                using var scrollableChild = ImRaii.Child("favorite");
-                ImGuiHelpers.ScaledDummy(5);
-                using var totalIndent = ImRaii.PushIndent(5f);
-                var cursorPos = ImGui.GetCursorPos();
-                max = ImGui.GetWindowContentRegionMax();
-                foreach (var favorite in _filteredFavorites.OrderByDescending(k => k.Value.Favorite.LastDownloaded))
-                {
-                    UiSharedService.DrawGrouped(() =>
-                    {
-                        using var tableid = ImRaii.PushId(favorite.Key);
-                        ImGui.AlignTextToFramePadding();
-                        DrawFavorite(favorite.Key);
-                        using var innerIndent = ImRaii.PushIndent(25f);
-                        ImGui.SameLine();
-                        var xPos = ImGui.GetCursorPosX();
-                        var maxPos = (max.X - cursorPos.X);
-
-                        bool metaInfoDownloaded = favorite.Value.DownloadedMetaInfo;
-                        var metaInfo = favorite.Value.MetaInfo;
-
-                        ImGui.AlignTextToFramePadding();
-                        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey, !metaInfoDownloaded))
-                        using (ImRaii.PushColor(ImGuiCol.Text, UiSharedService.GetBoolColor(metaInfo != null), metaInfoDownloaded))
-                            ImGui.TextUnformatted(favorite.Key);
-
-                        var iconSize = _uiSharedService.GetIconSize(FontAwesomeIcon.Check);
-                        var refreshButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowsSpin);
-                        var applyButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowRight);
-                        var addButtonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Plus);
-                        var offsetFromRight = maxPos - (iconSize.X + refreshButtonSize.X + applyButtonSize.X + addButtonSize.X + (ImGui.GetStyle().ItemSpacing.X * 3.5f));
-
-                        ImGui.SameLine();
-                        ImGui.SetCursorPosX(offsetFromRight);
-                        if (metaInfoDownloaded)
+                        var maxIndent = ImGui.GetWindowContentRegionMax();
+                        ImGui.SetNextItemWidth(maxIndent.X - ImGui.GetCursorPosX());
+                        ImGui.InputTextWithHint("##ownFilter", "Code/Owner Filter", ref _filterCodeNote, 100);
+                        ImGui.SetNextItemWidth(maxIndent.X - ImGui.GetCursorPosX());
+                        ImGui.InputTextWithHint("##descFilter", "Custom Description Filter", ref _filterDescription, 100);
+                        ImGui.Checkbox("Only show entries with pose data", ref _filterPoseOnly);
+                        ImGui.Checkbox("Only show entries with world data", ref _filterWorldOnly);
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Reset Filter"))
                         {
-                            _uiSharedService.BooleanToColoredIcon(metaInfo != null, false);
-                            if (metaInfo != null)
-                            {
-                                UiSharedService.AttachToolTip("Metainfo present" + UiSharedService.TooltipSeparator
-                                    + $"Last Updated: {metaInfo!.UpdatedDate}" + Environment.NewLine
-                                    + $"Description: {metaInfo!.Description}" + Environment.NewLine
-                                    + $"Poses: {metaInfo!.PoseData.Count}");
-                            }
-                            else
-                            {
-                                UiSharedService.AttachToolTip("Metainfo could not be downloaded." + UiSharedService.TooltipSeparator
-                                    + "The data associated with the code is either not present on the server anymore or you have no access to it");
-                            }
+                            _filterCodeNote = string.Empty;
+                            _filterDescription = string.Empty;
+                            _filterPoseOnly = false;
+                            _filterWorldOnly = false;
                         }
-                        else
-                        {
-                            _uiSharedService.IconText(FontAwesomeIcon.QuestionCircle, ImGuiColors.DalamudGrey);
-                            UiSharedService.AttachToolTip("Unknown accessibility state. Click the button on the right to refresh.");
-                        }
-
-                        ImGui.SameLine();
-                        bool isInTimeout = _charaDataManager.IsInTimeout(favorite.Key);
-                        using (ImRaii.Disabled(isInTimeout))
-                        {
-                            if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowsSpin))
-                            {
-                                _charaDataManager.DownloadMetaInfo(favorite.Key, false);
-                                UpdateFilteredItems();
-                            }
-                        }
-                        UiSharedService.AttachToolTip(isInTimeout ? "Timeout for refreshing active, please wait before refreshing again."
-                            : "Refresh data for this entry from the Server.");
-
-                        ImGui.SameLine();
-                        GposeMetaInfoAction((meta) =>
-                        {
-                            if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowRight))
-                            {
-                                _ = _charaDataManager.ApplyCharaDataToGposeTarget(metaInfo!);
-                            }
-                        }, "Apply Character Data to GPose Target", metaInfo, _hasValidGposeTarget, false);
-                        ImGui.SameLine();
-                        GposeMetaInfoAction((meta) =>
-                        {
-                            if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
-                            {
-                                _ = _charaDataManager.SpawnAndApplyData(meta!);
-                            }
-                        }, "Spawn Actor with Brio and apply Character Data", metaInfo, _hasValidGposeTarget, true);
-
-                        string uidText = string.Empty;
-                        var uid = favorite.Key.Split(":")[0];
-                        if (metaInfo != null)
-                        {
-                            uidText = metaInfo.Uploader.AliasOrUID;
-                        }
-                        else
-                        {
-                            uidText = uid;
-                        }
-
-                        var note = _serverConfigurationManager.GetNoteForUid(uid);
-                        if (note != null)
-                        {
-                            uidText = $"{note} ({uidText})";
-                        }
-                        ImGui.TextUnformatted(uidText);
-
-                        ImGui.TextUnformatted("Last Use: ");
-                        ImGui.SameLine();
-                        ImGui.TextUnformatted(favorite.Value.Favorite.LastDownloaded == DateTime.MaxValue ? "Never" : favorite.Value.Favorite.LastDownloaded.ToString());
-
-                        var desc = favorite.Value.Favorite.CustomDescription;
-                        ImGui.SetNextItemWidth(maxPos - xPos);
-                        if (ImGui.InputTextWithHint("##desc", "Custom Description for Favorite", ref desc, 100))
-                        {
-                            favorite.Value.Favorite.CustomDescription = desc;
-                            _configService.Save();
-                        }
-
-                        DrawPoseData(metaInfo, _gposeTarget, _hasValidGposeTarget);
                     });
 
                     ImGuiHelpers.ScaledDummy(5);
-                }
-
-                if (_configService.Current.FavoriteCodes.Count == 0)
-                {
-                    UiSharedService.ColorTextWrapped("You have no favorites added. Add Favorites through the other tabs before you can use this tab.", UIColors.Get("LightlessYellow"));
-                }
-            }
-        }
-
-        using (var byCodeTabItem = ImRaii.TabItem("Code"))
-        {
-            using var id = ImRaii.PushId("byCodeTab");
-            if (byCodeTabItem)
-            {
-                using var child = ImRaii.Child("sharedWithYouByCode", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
-                DrawHelpFoldout("You can apply character data you have a code for in this tab. Provide the code in it's given format \"OwnerUID:DataId\" into the field below and click on " +
-                                "\"Get Info from Code\". This will provide you basic information about the data behind the code. Afterwards select an actor in GPose and press on \"Download and apply to <actor>\"." + Environment.NewLine + Environment.NewLine
-                                + "Description: as set by the owner of the code to give you more or additional information of what this code may contain." + Environment.NewLine
-                                + "Last Update: the date and time the owner of the code has last updated the data." + Environment.NewLine
-                                + "Is Downloadable: whether or not the code is downloadable and applicable. If the code is not downloadable, contact the owner so they can attempt to fix it." + Environment.NewLine + Environment.NewLine
-                                + "To download a code the code requires correct access permissions to be set by the owner. If getting info from the code fails, contact the owner to make sure they set their Access Permissions for the code correctly.");
-
-                ImGuiHelpers.ScaledDummy(5);
-                ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
-                using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode)))
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Get Info from Code"))
+                    ImGui.Separator();
+                    using (var scrollableChild = ImRaii.Child("favorite"))
                     {
-                        _charaDataManager.DownloadMetaInfo(_importCode);
+                        ImGuiHelpers.ScaledDummy(5);
+                        using var totalIndent = ImRaii.PushIndent(5f);
+                        var cursorPos = ImGui.GetCursorPos();
+                        max = ImGui.GetWindowContentRegionMax();
+                        foreach (var favorite in _filteredFavorites.OrderByDescending(k => k.Value.Favorite.LastDownloaded))
+                        {
+                            UiSharedService.DrawGrouped(() =>
+                            {
+                                var startPos = ImGui.GetCursorPosX();
+                                var xPos = ImGui.GetCursorPosX();
+                                ImGui.AlignTextToFramePadding();
+                                DrawAddOrRemoveFavorite(favorite.Value.MetaInfo);
+
+                                ImGui.SameLine();
+                                var codeColor = favorite.Value.MetaInfo != null ? UiSharedService.GetBoolColor(favorite.Value.MetaInfo.CanBeDownloaded) : UIColors.Get("LightlessYellow");
+                                UiSharedService.ColorText(favorite.Key, codeColor);
+                                if (favorite.Value.MetaInfo != null && !favorite.Value.MetaInfo.CanBeDownloaded)
+                                {
+                                    UiSharedService.AttachToolTip("This data is incomplete on the server and cannot be downloaded. Contact the owner so they can fix it. If you are the owner, review the data in the MCD Online tab.");
+                                }
+
+                                var offsetFromRight = (max.X - ImGui.GetWindowPos().X) - _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowRight).X
+                                    - _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Plus).X - ImGui.GetStyle().ItemSpacing.X * 2;
+
+                                ImGui.SameLine();
+                                ImGui.SetCursorPosX(offsetFromRight);
+                                GposeMetaInfoAction((meta) =>
+                                {
+                                    if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowRight))
+                                    {
+                                        _ = _charaDataManager.ApplyCharaDataToGposeTarget(meta!);
+                                    }
+                                }, $"Apply Character data to {CharaName(_gposeTarget)}", favorite.Value.MetaInfo, _hasValidGposeTarget, false);
+                                ImGui.SameLine();
+                                GposeMetaInfoAction((meta) =>
+                                {
+                                    if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
+                                    {
+                                        _ = _charaDataManager.SpawnAndApplyData(meta!);
+                                    }
+                                }, "Spawn and Apply Character data", favorite.Value.MetaInfo, _hasValidGposeTarget, true);
+
+                                using var indent = ImRaii.PushIndent(xPos - startPos);
+                                string uidText = string.Empty;
+                                var uid = favorite.Key.Split(":")[0];
+                                if (favorite.Value.MetaInfo != null)
+                                {
+                                    uidText = favorite.Value.MetaInfo.Uploader.AliasOrUID;
+                                }
+                                else
+                                {
+                                    uidText = uid;
+                                }
+
+                                var note = _serverConfigurationManager.GetNoteForUid(uid);
+                                if (note != null)
+                                {
+                                    uidText = $"{note} ({uidText})";
+                                }
+                                ImGui.TextUnformatted(uidText);
+
+                                ImGui.TextUnformatted("Last Use: ");
+                                ImGui.SameLine();
+                                ImGui.TextUnformatted(favorite.Value.Favorite.LastDownloaded == DateTime.MaxValue ? "Never" : favorite.Value.Favorite.LastDownloaded.ToString());
+
+                                var desc = favorite.Value.Favorite.CustomDescription;
+                                ImGui.SetNextItemWidth(max.X - xPos);
+                                if (ImGui.InputTextWithHint("##desc", "Custom Description for Favorite", ref desc, 100))
+                                {
+                                    favorite.Value.Favorite.CustomDescription = desc;
+                                    _configService.Save();
+                                }
+
+                                DrawPoseData(favorite.Value.MetaInfo, _gposeTarget, _hasValidGposeTarget);
+                            });
+
+                            ImGuiHelpers.ScaledDummy(5);
+                        }
+
+                        if (_configService.Current.FavoriteCodes.Count == 0)
+                        {
+                            UiSharedService.ColorTextWrapped("You have no favorites added. Add Favorites through the other tabs before you can use this tab.", UIColors.Get("LightlessYellow"));
+                        }
                     }
                 }
-                GposeMetaInfoAction((meta) =>
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, $"Download and Apply"))
-                    {
-                        _ = _charaDataManager.ApplyCharaDataToGposeTarget(meta!);
-                    }
-                }, "Apply this Character Data to the current GPose actor", _charaDataManager.LastDownloadedMetaInfo, _hasValidGposeTarget, false);
-                ImGui.SameLine();
-                GposeMetaInfoAction((meta) =>
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, $"Download and Spawn"))
-                    {
-                        _ = _charaDataManager.SpawnAndApplyData(meta!);
-                    }
-                }, "Spawn a new Brio actor and apply this Character Data", _charaDataManager.LastDownloadedMetaInfo, _hasValidGposeTarget, true);
-                ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                DrawAddOrRemoveFavorite(_charaDataManager.LastDownloadedMetaInfo);
+                break;
 
-                ImGui.NewLine();
-                if (!_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false)
+            case DataApplicationTab.Code:
+                using (var id = ImRaii.PushId("byCodeTab"))
                 {
-                    UiSharedService.ColorTextWrapped("Downloading meta info. Please wait.", UIColors.Get("LightlessYellow"));
-                }
-                if ((_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false) && !_charaDataManager.DownloadMetaInfoTask.Result.Success)
-                {
-                    UiSharedService.ColorTextWrapped(_charaDataManager.DownloadMetaInfoTask.Result.Result, ImGuiColors.DalamudRed);
-                }
+                    using var child = ImRaii.Child("sharedWithYouByCode", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+                    DrawHelpFoldout("You can apply character data you have a code for in this tab. Provide the code in it's given format \"OwnerUID:DataId\" into the field below and click on " +
+                                    "\"Get Info from Code\". This will provide you basic information about the data behind the code. Afterwards select an actor in GPose and press on \"Download and apply to <actor>\"." + Environment.NewLine + Environment.NewLine
+                                    + "Description: as set by the owner of the code to give you more or additional information of what this code may contain." + Environment.NewLine
+                                    + "Last Update: the date and time the owner of the code has last updated the data." + Environment.NewLine
+                                    + "Is Downloadable: whether or not the code is downloadable and applicable. If the code is not downloadable, contact the owner so they can attempt to fix it." + Environment.NewLine + Environment.NewLine
+                                    + "To download a code the code requires correct access permissions to be set by the owner. If getting info from the code fails, contact the owner to make sure they set their Access Permissions for the code correctly.");
 
-                using (ImRaii.Disabled(_charaDataManager.LastDownloadedMetaInfo == null))
-                {
                     ImGuiHelpers.ScaledDummy(5);
-                    var metaInfo = _charaDataManager.LastDownloadedMetaInfo;
-                    ImGui.TextUnformatted("Description");
-                    ImGui.SameLine(150);
-                    UiSharedService.TextWrapped(string.IsNullOrEmpty(metaInfo?.Description) ? "-" : metaInfo.Description);
-                    ImGui.TextUnformatted("Last Update");
-                    ImGui.SameLine(150);
-                    ImGui.TextUnformatted(metaInfo?.UpdatedDate.ToLocalTime().ToString() ?? "-");
-                    ImGui.TextUnformatted("Is Downloadable");
-                    ImGui.SameLine(150);
-                    _uiSharedService.BooleanToColoredIcon(metaInfo?.CanBeDownloaded ?? false, inline: false);
-                    ImGui.TextUnformatted("Poses");
-                    ImGui.SameLine(150);
-                    if (metaInfo?.HasPoses ?? false)
-                        DrawPoseData(metaInfo, _gposeTarget, _hasValidGposeTarget);
-                    else
-                        _uiSharedService.BooleanToColoredIcon(false, false);
-                }
-            }
-        }
-
-        using (var yourOwnTabItem = ImRaii.TabItem("Your Own"))
-        {
-            using var id = ImRaii.PushId("yourOwnTab");
-            if (yourOwnTabItem)
-            {
-                DrawHelpFoldout("You can apply character data you created yourself in this tab. If the list is not populated press on \"Download your Character Data\"." + Environment.NewLine + Environment.NewLine
-                                 + "To create new and edit your existing character data use the \"MCD Online\" tab.");
-
-                ImGuiHelpers.ScaledDummy(5);
-
-                using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null
-                    || (_charaDataManager.DataGetTimeoutTask != null && !_charaDataManager.DataGetTimeoutTask.IsCompleted)))
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Download your Character Data"))
+                    ImGui.InputTextWithHint("##importCode", "Enter Data Code", ref _importCode, 100);
+                    using (ImRaii.Disabled(string.IsNullOrEmpty(_importCode)))
                     {
-                        _ = _charaDataManager.GetAllData(_disposalCts.Token);
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Get Info from Code"))
+                        {
+                            _charaDataManager.DownloadMetaInfo(_importCode);
+                        }
+                    }
+                    GposeMetaInfoAction((meta) =>
+                    {
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, $"Download and Apply"))
+                        {
+                            _ = _charaDataManager.ApplyCharaDataToGposeTarget(meta!);
+                        }
+                    }, "Apply this Character Data to the current GPose actor", _charaDataManager.LastDownloadedMetaInfo, _hasValidGposeTarget, false);
+                    ImGui.SameLine();
+                    GposeMetaInfoAction((meta) =>
+                    {
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, $"Download and Spawn"))
+                        {
+                            _ = _charaDataManager.SpawnAndApplyData(meta!);
+                        }
+                    }, "Spawn a new Brio actor and apply this Character Data", _charaDataManager.LastDownloadedMetaInfo, _hasValidGposeTarget, true);
+                    ImGui.SameLine();
+                    ImGui.AlignTextToFramePadding();
+                    DrawAddOrRemoveFavorite(_charaDataManager.LastDownloadedMetaInfo);
+
+                    ImGui.NewLine();
+                    if (!_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false)
+                    {
+                        UiSharedService.ColorTextWrapped("Downloading meta info. Please wait.", UIColors.Get("LightlessYellow"));
+                    }
+                    if ((_charaDataManager.DownloadMetaInfoTask?.IsCompleted ?? false) && !_charaDataManager.DownloadMetaInfoTask.Result.Success)
+                    {
+                        UiSharedService.ColorTextWrapped(_charaDataManager.DownloadMetaInfoTask.Result.Result, ImGuiColors.DalamudRed);
+                    }
+
+                    using (ImRaii.Disabled(_charaDataManager.LastDownloadedMetaInfo == null))
+                    {
+                        ImGuiHelpers.ScaledDummy(5);
+                        var metaInfo = _charaDataManager.LastDownloadedMetaInfo;
+                        ImGui.TextUnformatted("Description");
+                        ImGui.SameLine(150);
+                        UiSharedService.TextWrapped(string.IsNullOrEmpty(metaInfo?.Description) ? "-" : metaInfo.Description);
+                        ImGui.TextUnformatted("Last Update");
+                        ImGui.SameLine(150);
+                        ImGui.TextUnformatted(metaInfo?.UpdatedDate.ToLocalTime().ToString() ?? "-");
+                        ImGui.TextUnformatted("Is Downloadable");
+                        ImGui.SameLine(150);
+                        _uiSharedService.BooleanToColoredIcon(metaInfo?.CanBeDownloaded ?? false, inline: false);
+                        ImGui.TextUnformatted("Poses");
+                        ImGui.SameLine(150);
+                        if (metaInfo?.HasPoses ?? false)
+                            DrawPoseData(metaInfo, _gposeTarget, _hasValidGposeTarget);
+                        else
+                            _uiSharedService.BooleanToColoredIcon(false, false);
                     }
                 }
-                if (_charaDataManager.DataGetTimeoutTask != null && !_charaDataManager.DataGetTimeoutTask.IsCompleted)
+                break;
+
+            case DataApplicationTab.YourOwn:
+                using (var id = ImRaii.PushId("yourOwnTab"))
                 {
-                    UiSharedService.AttachToolTip("You can only refresh all character data from server every minute. Please wait.");
+                    DrawHelpFoldout("You can apply character data you created yourself in this tab. If the list is not populated press on \"Download your Character Data\"." + Environment.NewLine + Environment.NewLine
+                                     + "To create new and edit your existing character data use the \"MCD Online\" tab.");
+
+                    ImGuiHelpers.ScaledDummy(5);
+
+                    using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null
+                        || (_charaDataManager.DataGetTimeoutTask != null && !_charaDataManager.DataGetTimeoutTask.IsCompleted)))
+                    {
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleDown, "Download your Character Data"))
+                        {
+                            _ = _charaDataManager.GetAllData(_disposalCts.Token);
+                        }
+                    }
+                    if (_charaDataManager.DataGetTimeoutTask != null && !_charaDataManager.DataGetTimeoutTask.IsCompleted)
+                    {
+                        UiSharedService.AttachToolTip("You can only refresh all character data from server every minute. Please wait.");
+                    }
+
+                    ImGuiHelpers.ScaledDummy(5);
+                    ImGui.Separator();
+
+                    using var child = ImRaii.Child("ownDataChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+                    using var indent = ImRaii.PushIndent(10f);
+                    foreach (var data in _charaDataManager.OwnCharaData.Values)
+                    {
+                        var hasMetaInfo = _charaDataManager.TryGetMetaInfo(data.FullId, out var metaInfo);
+                        if (!hasMetaInfo) continue;
+                        DrawMetaInfoData(_gposeTarget, _hasValidGposeTarget, metaInfo!, true);
+                    }
+
+                    ImGuiHelpers.ScaledDummy(5);
                 }
+                break;
 
-                ImGuiHelpers.ScaledDummy(5);
-                ImGui.Separator();
-
-                using var child = ImRaii.Child("ownDataChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
-                using var indent = ImRaii.PushIndent(10f);
-                foreach (var data in _charaDataManager.OwnCharaData.Values)
+            case DataApplicationTab.SharedWithYou:
+                using (var id = ImRaii.PushId("sharedWithYouTab"))
                 {
-                    var hasMetaInfo = _charaDataManager.TryGetMetaInfo(data.FullId, out var metaInfo);
-                    if (!hasMetaInfo) continue;
-                    DrawMetaInfoData(_gposeTarget, _hasValidGposeTarget, metaInfo!, true);
-                }
+                    DrawHelpFoldout("You can apply character data shared with you implicitly in this tab. Shared Character Data are Character Data entries that have \"Sharing\" set to \"Shared\" and you have access through those by meeting the access restrictions, " +
+                                    "i.e. you were specified by your UID to gain access or are paired with the other user according to the Access Restrictions setting." + Environment.NewLine + Environment.NewLine
+                                    + "Filter if needed to find a specific entry, then just press on \"Apply to <actor>\" and it will download and apply the Character Data to the currently targeted GPose actor." + Environment.NewLine + Environment.NewLine
+                                    + "Note: Shared Data of Pairs you have paused will not be shown here.");
 
-                ImGuiHelpers.ScaledDummy(5);
-            }
-        }
+                    ImGuiHelpers.ScaledDummy(5);
 
-        using (var sharedWithYouTabItem = ImRaii.TabItem("Shared With You", _openDataApplicationShared ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
-        {
-            using var id = ImRaii.PushId("sharedWithYouTab");
-            if (sharedWithYouTabItem)
-            {
-                DrawHelpFoldout("You can apply character data shared with you implicitly in this tab. Shared Character Data are Character Data entries that have \"Sharing\" set to \"Shared\" and you have access through those by meeting the access restrictions, " +
-                                "i.e. you were specified by your UID to gain access or are paired with the other user according to the Access Restrictions setting." + Environment.NewLine + Environment.NewLine
-                                + "Filter if needed to find a specific entry, then just press on \"Apply to <actor>\" and it will download and apply the Character Data to the currently targeted GPose actor." + Environment.NewLine + Environment.NewLine
-                                + "Note: Shared Data of Pairs you have paused will not be shown here.");
+                    DrawUpdateSharedDataButton();
+                    ImGuiHelpers.ScaledDummy(4);
 
-                ImGuiHelpers.ScaledDummy(5);
-
-                DrawUpdateSharedDataButton();
-
-                int activeFilters = 0;
-                if (!string.IsNullOrEmpty(_sharedWithYouOwnerFilter)) activeFilters++;
-                if (!string.IsNullOrEmpty(_sharedWithYouDescriptionFilter)) activeFilters++;
-                if (_sharedWithYouDownloadableFilter) activeFilters++;
-                string filtersText = activeFilters == 0 ? "Filters" : $"Filters ({activeFilters} active)";
-                UiSharedService.DrawTree($"{filtersText}##filters", () =>
-                {
                     var filterWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
                     ImGui.SetNextItemWidth(filterWidth);
                     if (ImGui.InputTextWithHint("##filter", "Filter by UID/Note", ref _sharedWithYouOwnerFilter, 30))
-                    {
                         UpdateFilteredItems();
-                    }
                     ImGui.SetNextItemWidth(filterWidth);
                     if (ImGui.InputTextWithHint("##filterDesc", "Filter by Description", ref _sharedWithYouDescriptionFilter, 50))
-                    {
                         UpdateFilteredItems();
-                    }
                     if (ImGui.Checkbox("Only show downloadable", ref _sharedWithYouDownloadableFilter))
-                    {
                         UpdateFilteredItems();
-                    }
-                });
 
-                if (_filteredDict == null && _charaDataManager.GetSharedWithYouTask == null)
-                {
-                    _filteredDict = _charaDataManager.SharedWithYouData
-                        .ToDictionary(k =>
-                        {
-                            var note = _serverConfigurationManager.GetNoteForUid(k.Key.UID);
-                            if (note == null) return k.Key.AliasOrUID;
-                            return $"{note} ({k.Key.AliasOrUID})";
-                        }, k => k.Value, StringComparer.OrdinalIgnoreCase)
-                        .Where(k => string.IsNullOrEmpty(_sharedWithYouOwnerFilter) || k.Key.Contains(_sharedWithYouOwnerFilter))
-                        .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToDictionary();
-                }
+                    ImGuiHelpers.ScaledDummy(4);
 
-                ImGuiHelpers.ScaledDummy(5);
-                ImGui.Separator();
-                using var child = ImRaii.Child("sharedWithYouChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
-
-                ImGuiHelpers.ScaledDummy(5);
-                foreach (var entry in _filteredDict ?? [])
-                {
-                    bool isFilteredAndHasToBeOpened = entry.Key.Contains(_sharedWithYouOwnerFilter) && _openDataApplicationShared;
-                    if (isFilteredAndHasToBeOpened)
-                        ImGui.SetNextItemOpen(isFilteredAndHasToBeOpened);
-                    UiSharedService.DrawTree($"{entry.Key} - [{entry.Value.Count} Character Data Sets]##{entry.Key}", () =>
+                    if (_filteredDict == null && _charaDataManager.GetSharedWithYouTask == null)
                     {
-                        foreach (var data in entry.Value)
-                        {
-                            DrawMetaInfoData(_gposeTarget, _hasValidGposeTarget, data);
-                        }
-                        ImGuiHelpers.ScaledDummy(5);
-                    });
-                    if (isFilteredAndHasToBeOpened)
-                        _openDataApplicationShared = false;
-                }
-            }
-        }
-
-        using (var mcdfTabItem = ImRaii.TabItem("From MCDF"))
-        {
-            using var id = ImRaii.PushId("applyMcdfTab");
-            if (mcdfTabItem)
-            {
-                using var child = ImRaii.Child("applyMcdf", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
-                DrawHelpFoldout("You can apply character data shared with you using a MCDF file in this tab." + Environment.NewLine + Environment.NewLine
-                                + "Load the MCDF first via the \"Load MCDF\" button which will give you the basic description that the owner has set during export." + Environment.NewLine
-                                + "You can then apply it to any handled GPose actor." + Environment.NewLine + Environment.NewLine
-                                + "MCDF to share with others can be generated using the \"MCDF Export\" tab at the top.");
-
-                ImGuiHelpers.ScaledDummy(5);
-
-                if (_charaDataManager.LoadedMcdfHeader == null || _charaDataManager.LoadedMcdfHeader.IsCompleted)
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.FolderOpen, "Load MCDF"))
-                    {
-                        _fileDialogManager.OpenFileDialog("Pick MCDF file", ".mcdf", (success, paths) =>
-                        {
-                            if (!success) return;
-                            if (paths.FirstOrDefault() is not string path) return;
-
-                            _configService.Current.LastSavedCharaDataLocation = Path.GetDirectoryName(path) ?? string.Empty;
-                            _configService.Save();
-
-                            _charaDataManager.LoadMcdf(path);
-                        }, 1, Directory.Exists(_configService.Current.LastSavedCharaDataLocation) ? _configService.Current.LastSavedCharaDataLocation : null);
-                    }
-                    UiSharedService.AttachToolTip("Load MCDF Metadata into memory");
-                    if ((_charaDataManager.LoadedMcdfHeader?.IsCompleted ?? false))
-                    {
-                        ImGui.TextUnformatted("Loaded file");
-                        ImGui.SameLine(200);
-                        UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.FilePath);
-                        ImGui.Text("Description");
-                        ImGui.SameLine(200);
-                        UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.CharaFileData.Description);
-
-                        ImGuiHelpers.ScaledDummy(5);
-
-                        using (ImRaii.Disabled(!_hasValidGposeTarget))
-                        {
-                            if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Apply"))
+                        _filteredDict = _charaDataManager.SharedWithYouData
+                            .ToDictionary(k =>
                             {
-                                _ = _charaDataManager.McdfApplyToGposeTarget();
+                                var note = _serverConfigurationManager.GetNoteForUid(k.Key.UID);
+                                if (note == null) return k.Key.AliasOrUID;
+                                return $"{note} ({k.Key.AliasOrUID})";
+                            }, k => k.Value, StringComparer.OrdinalIgnoreCase)
+                            .Where(k => string.IsNullOrEmpty(_sharedWithYouOwnerFilter) || k.Key.Contains(_sharedWithYouOwnerFilter))
+                            .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToDictionary();
+                    }
+
+                    using var child = ImRaii.Child("sharedWithYouChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+                    ImGuiHelpers.ScaledDummy(2);
+                    foreach (var entry in _filteredDict ?? [])
+                    {
+                        UiSharedService.DrawTree($"{entry.Key} - [{entry.Value.Count} Character Data Sets]##{entry.Key}", () =>
+                        {
+                            foreach (var data in entry.Value)
+                            {
+                                DrawMetaInfoData(_gposeTarget, _hasValidGposeTarget, data);
                             }
-                            UiSharedService.AttachToolTip($"Apply to {_gposeTarget}");
-                            ImGui.SameLine();
-                            using (ImRaii.Disabled(!_charaDataManager.BrioAvailable))
+                            ImGuiHelpers.ScaledDummy(5);
+                        });
+                    }
+                }
+                break;
+
+            case DataApplicationTab.FromMcdf:
+                using (var id = ImRaii.PushId("applyMcdfTab"))
+                {
+                    using var child = ImRaii.Child("applyMcdf", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+                    DrawHelpFoldout("You can apply character data shared with you using a MCDF file in this tab." + Environment.NewLine + Environment.NewLine
+                                    + "Load the MCDF first via the \"Load MCDF\" button which will give you the basic description that the owner has set during export." + Environment.NewLine
+                                    + "You can then apply it to any handled GPose actor." + Environment.NewLine + Environment.NewLine
+                                    + "MCDF to share with others can be generated using the \"MCDF Export\" tab at the top.");
+
+                    ImGuiHelpers.ScaledDummy(5);
+
+                    if (_charaDataManager.LoadedMcdfHeader == null || _charaDataManager.LoadedMcdfHeader.IsCompleted)
+                    {
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.FolderOpen, "Load MCDF"))
+                        {
+                            _fileDialogManager.OpenFileDialog("Pick MCDF file", ".mcdf", (success, paths) =>
                             {
-                                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
+                                if (!success) return;
+                                if (paths.FirstOrDefault() is not string path) return;
+
+                                _configService.Current.LastSavedCharaDataLocation = Path.GetDirectoryName(path) ?? string.Empty;
+                                _configService.Save();
+
+                                _charaDataManager.LoadMcdf(path);
+                            }, 1, Directory.Exists(_configService.Current.LastSavedCharaDataLocation) ? _configService.Current.LastSavedCharaDataLocation : null);
+                        }
+                        UiSharedService.AttachToolTip("Load MCDF Metadata into memory");
+                        if ((_charaDataManager.LoadedMcdfHeader?.IsCompleted ?? false))
+                        {
+                            ImGui.TextUnformatted("Loaded file");
+                            ImGui.SameLine(200);
+                            UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.FilePath);
+                            ImGui.Text("Description");
+                            ImGui.SameLine(200);
+                            UiSharedService.TextWrapped(_charaDataManager.LoadedMcdfHeader.Result.LoadedFile.CharaFileData.Description);
+
+                            ImGuiHelpers.ScaledDummy(5);
+
+                            using (ImRaii.Disabled(!_hasValidGposeTarget))
+                            {
+                                if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Apply"))
                                 {
-                                    _charaDataManager.McdfSpawnApplyToGposeTarget();
+                                    _ = _charaDataManager.McdfApplyToGposeTarget();
+                                }
+                                UiSharedService.AttachToolTip($"Apply to {_gposeTarget}");
+                                ImGui.SameLine();
+                                using (ImRaii.Disabled(!_charaDataManager.BrioAvailable))
+                                {
+                                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
+                                    {
+                                        _charaDataManager.McdfSpawnApplyToGposeTarget();
+                                    }
                                 }
                             }
                         }
+                        if ((_charaDataManager.LoadedMcdfHeader?.IsFaulted ?? false) || (_charaDataManager.McdfApplicationTask?.IsFaulted ?? false))
+                        {
+                            UiSharedService.ColorTextWrapped("Failure to read MCDF file. MCDF file is possibly corrupt. Re-export the MCDF file and try again.",
+                                ImGuiColors.DalamudRed);
+                            UiSharedService.ColorTextWrapped("Note: if this is your MCDF, try redrawing yourself, wait and re-export the file. " +
+                                "If you received it from someone else have them do the same.", UIColors.Get("LightlessYellow"));
+                        }
                     }
-                    if ((_charaDataManager.LoadedMcdfHeader?.IsFaulted ?? false) || (_charaDataManager.McdfApplicationTask?.IsFaulted ?? false))
+                    else
                     {
-                        UiSharedService.ColorTextWrapped("Failure to read MCDF file. MCDF file is possibly corrupt. Re-export the MCDF file and try again.",
-                            ImGuiColors.DalamudRed);
-                        UiSharedService.ColorTextWrapped("Note: if this is your MCDF, try redrawing yourself, wait and re-export the file. " +
-                            "If you received it from someone else have them do the same.", UIColors.Get("LightlessYellow"));
+                        UiSharedService.ColorTextWrapped("Loading Character...", UIColors.Get("LightlessYellow"));
                     }
                 }
-                else
-                {
-                    UiSharedService.ColorTextWrapped("Loading Character...", UIColors.Get("LightlessYellow"));
-                }
-            }
+                break;
         }
     }
 
@@ -954,6 +954,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
             ImGui.SameLine();
             var favPos = ImGui.GetCursorPosX();
+
             ImGui.AlignTextToFramePadding();
             UiSharedService.ColorText(data.FullId, UiSharedService.GetBoolColor(data.CanBeDownloaded));
             if (!data.CanBeDownloaded)
@@ -1014,7 +1015,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             }
 
             DrawPoseData(data, selectedGposeActor, hasValidGposeTarget);
-        });
+        }, UIColors.Get("LightlessPurple"));
     }
 
 

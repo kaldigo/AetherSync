@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
@@ -168,7 +168,9 @@ internal sealed partial class CharaDataHubUi
             + "Note: For 'Direct' and 'All Pairs' the pause state plays a role. Paused people will not be able to access your character data." + Environment.NewLine
             + "Note: Directly specified Individuals or Syncshells in the 'Specific Individuals / Syncshells' list will be able to access your character data regardless of pause or pair state.");
 
-        DrawSpecific(updateDto);
+        ImGui.SameLine();
+        ImGuiHelpers.ScaledDummy(20, 1);
+        ImGui.SameLine();
 
         UiSharedService.ScaledNextItemWidth(200);
         var dtoShareType = updateDto.ShareType;
@@ -189,7 +191,9 @@ internal sealed partial class CharaDataHubUi
             + "Shared: People that are allowed through 'Access Restrictions' will have this character data entry displayed in 'Shared with You' (it can also be accessed through the code)" + UiSharedService.TooltipSeparator
             + "Note: Shared with Access Restriction 'Everyone' is the same as shared with Access Restriction 'All Pairs', it will not show up for everyone but just your pairs.");
 
-        ImGuiHelpers.ScaledDummy(10f);
+        DrawSpecific(updateDto);
+
+        ImGuiHelpers.ScaledDummy(5f);
     }
 
     private void DrawEditCharaDataAppearance(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
@@ -212,33 +216,53 @@ internal sealed partial class CharaDataHubUi
         _uiSharedService.DrawHelpText("This will download and apply the saved character data to yourself. Once loaded it will automatically revert itself within 15 seconds." + UiSharedService.TooltipSeparator
             + "Note: Weapons will not be displayed correctly unless using the same job as the saved data.");
 
-        ImGui.TextUnformatted("Contains Glamourer Data");
-        ImGui.SameLine();
-        bool hasGlamourerdata = !string.IsNullOrEmpty(updateDto.GlamourerData);
-        UiSharedService.ScaledSameLine(200);
-        _uiSharedService.BooleanToColoredIcon(hasGlamourerdata, false);
+        ImGuiHelpers.ScaledDummy(2);
 
-        ImGui.TextUnformatted("Contains Files");
-        var hasFiles = (updateDto.FileGamePaths ?? []).Any() || (dataDto.OriginalFiles.Any());
-        UiSharedService.ScaledSameLine(200);
+        bool hasGlamourer = !string.IsNullOrEmpty(updateDto.GlamourerData);
+        bool hasCustomize = !string.IsNullOrEmpty(updateDto.CustomizeData);
+        bool hasManip = !string.IsNullOrEmpty(updateDto.ManipulationData);
+        bool hasFiles = (updateDto.FileGamePaths ?? []).Any() || (dataDto.OriginalFiles.Any());
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Contains: ");
+        ImGui.SameLine();
+
+        _uiSharedService.BooleanToColoredIcon(hasGlamourer, false);
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Glamourer");
+
+        ImGui.SameLine();
+        ImGuiHelpers.ScaledDummy(10, 1);
+        ImGui.SameLine();
+
+        _uiSharedService.BooleanToColoredIcon(hasCustomize, false);
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Customize+");
+
+        ImGui.SameLine();
+        ImGuiHelpers.ScaledDummy(10, 1);
+        ImGui.SameLine();
+
+        _uiSharedService.BooleanToColoredIcon(hasManip, false);
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Manipulation");
+
+        ImGui.SameLine();
+        ImGuiHelpers.ScaledDummy(10, 1);
+        ImGui.SameLine();
+
         _uiSharedService.BooleanToColoredIcon(hasFiles, false);
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Files");
+
         if (hasFiles && updateDto.IsAppearanceEqual)
         {
-            ImGui.SameLine();
-            ImGuiHelpers.ScaledDummy(20, 1);
-            ImGui.SameLine();
             var pos = ImGui.GetCursorPosX();
             ImGui.NewLine();
-            ImGui.SameLine(pos);
-            ImGui.TextUnformatted($"{dataDto.FileGamePaths.DistinctBy(k => k.HashOrFileSwap).Count()} unique file hashes (original upload: {dataDto.OriginalFiles.DistinctBy(k => k.HashOrFileSwap).Count()} file hashes)");
+            ImGui.SameLine(pos + 10f * ImGuiHelpers.GlobalScale);
+            ImGui.TextUnformatted($"{dataDto.FileGamePaths.DistinctBy(k => k.HashOrFileSwap).Count()} unique file hashes (original upload: {dataDto.OriginalFiles.DistinctBy(k => k.HashOrFileSwap).Count()} file hashes) | {dataDto.FileGamePaths.Count} associated game paths | {dataDto.FileSwaps!.Count} file swaps");
             ImGui.NewLine();
-            ImGui.SameLine(pos);
-            ImGui.TextUnformatted($"{dataDto.FileGamePaths.Count} associated game paths");
-            ImGui.NewLine();
-            ImGui.SameLine(pos);
-            ImGui.TextUnformatted($"{dataDto.FileSwaps!.Count} file swaps");
-            ImGui.NewLine();
-            ImGui.SameLine(pos);
+            ImGui.SameLine(pos + 10f * ImGuiHelpers.GlobalScale);
             if (!dataDto.HasMissingFiles)
             {
                 UiSharedService.ColorTextWrapped("All files to download this character data are present on the server", UIColors.Get("LightlessBlue"));
@@ -247,7 +271,7 @@ internal sealed partial class CharaDataHubUi
             {
                 UiSharedService.ColorTextWrapped($"{dataDto.MissingFiles.DistinctBy(k => k.HashOrFileSwap).Count()} files to download this character data are missing on the server", ImGuiColors.DalamudRed);
                 ImGui.NewLine();
-                ImGui.SameLine(pos);
+                ImGui.SameLine(pos + 10f * ImGuiHelpers.GlobalScale);
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleUp, "Attempt to upload missing files and restore Character Data"))
                 {
                     _charaDataManager.UploadMissingFiles(dataDto.Id);
@@ -256,35 +280,22 @@ internal sealed partial class CharaDataHubUi
         }
         else if (hasFiles && !updateDto.IsAppearanceEqual)
         {
-            ImGui.SameLine();
-            ImGuiHelpers.ScaledDummy(20, 1);
-            ImGui.SameLine();
+            var pos = ImGui.GetCursorPosX();
+            ImGui.NewLine();
+            ImGui.SameLine(pos + 10f * ImGuiHelpers.GlobalScale);
             UiSharedService.ColorTextWrapped("New data was set. It may contain files that require to be uploaded (will happen on Saving to server)", UIColors.Get("LightlessYellow"));
         }
-
-        ImGui.TextUnformatted("Contains Manipulation Data");
-        bool hasManipData = !string.IsNullOrEmpty(updateDto.ManipulationData);
-        UiSharedService.ScaledSameLine(200);
-        _uiSharedService.BooleanToColoredIcon(hasManipData, false);
-
-        ImGui.TextUnformatted("Contains Customize+ Data");
-        ImGui.SameLine();
-        bool hasCustomizeData = !string.IsNullOrEmpty(updateDto.CustomizeData);
-        UiSharedService.ScaledSameLine(200);
-        _uiSharedService.BooleanToColoredIcon(hasCustomizeData, false);
     }
 
     private void DrawEditCharaDataGeneral(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
         _uiSharedService.BigText("General");
         string code = dataDto.FullId;
-        using (ImRaii.Disabled())
-        {
-            UiSharedService.ScaledNextItemWidth(200);
-            ImGui.InputText("##CharaDataCode", ref code, 255, ImGuiInputTextFlags.ReadOnly);
-        }
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Code:");
         ImGui.SameLine();
-        ImGui.TextUnformatted("Chara Data Code");
+        ImGui.TextColored(UIColors.Get("LightlessBlue"), code);
         ImGui.SameLine();
         if (_uiSharedService.IconButton(FontAwesomeIcon.Copy))
         {
@@ -292,36 +303,27 @@ internal sealed partial class CharaDataHubUi
         }
         UiSharedService.AttachToolTip("Copy Code to Clipboard");
 
+        ImGui.SameLine();
+        ImGuiHelpers.ScaledDummy(15, 1);
+        ImGui.SameLine();
+
         string creationTime = dataDto.CreatedDate.ToLocalTime().ToString();
         string updateTime = dataDto.UpdatedDate.ToLocalTime().ToString();
         string downloadCount = dataDto.DownloadCount.ToString();
-        using (ImRaii.Disabled())
-        {
-            UiSharedService.ScaledNextItemWidth(200);
-            ImGui.InputText("##CreationDate", ref creationTime, 255, ImGuiInputTextFlags.ReadOnly);
-        }
+
+        ImGui.TextUnformatted($"Downloads: {downloadCount}");
+
         ImGui.SameLine();
-        ImGui.TextUnformatted("Creation Date");
+        ImGuiHelpers.ScaledDummy(15, 1);
         ImGui.SameLine();
-        ImGuiHelpers.ScaledDummy(20);
+
+        ImGui.TextUnformatted($"Created: {creationTime}");
+
         ImGui.SameLine();
-        using (ImRaii.Disabled())
-        {
-            UiSharedService.ScaledNextItemWidth(200);
-            ImGui.InputText("##LastUpdate", ref updateTime, 255, ImGuiInputTextFlags.ReadOnly);
-        }
+        ImGuiHelpers.ScaledDummy(15, 1);
         ImGui.SameLine();
-        ImGui.TextUnformatted("Last Update Date");
-        ImGui.SameLine();
-        ImGuiHelpers.ScaledDummy(23);
-        ImGui.SameLine();
-        using (ImRaii.Disabled())
-        {
-            UiSharedService.ScaledNextItemWidth(50);
-            ImGui.InputText("##DlCount", ref downloadCount, 255, ImGuiInputTextFlags.ReadOnly);
-        }
-        ImGui.SameLine();
-        ImGui.TextUnformatted("Download Count");
+
+        ImGui.TextUnformatted($"Updated: {updateTime}");
 
         string description = updateDto.Description;
         UiSharedService.ScaledNextItemWidth(735);
@@ -585,154 +587,128 @@ internal sealed partial class CharaDataHubUi
             UiSharedService.AttachToolTip("You can only refresh all character data from server every minute. Please wait.");
         }
 
-        using (var table = ImRaii.Table("Own Character Data", 12, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY,
-            new Vector2(ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X, 140 * ImGuiHelpers.GlobalScale)))
+        var tableWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
+        var scale = ImGuiHelpers.GlobalScale;
+        using (var table = ImRaii.Table("Own Character Data", 6,
+            ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY | ImGuiTableFlags.BordersInnerV,
+            new Vector2(tableWidth, 140 * scale)))
         {
             if (table)
             {
-                ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Code");
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Created");
-                ImGui.TableSetupColumn("Updated");
-                ImGui.TableSetupColumn("Download Count", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Downloadable", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Files", ImGuiTableColumnFlags.WidthFixed, 32 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Glamourer", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Customize+", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Expires", ImGuiTableColumnFlags.WidthFixed, 18 * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("",            ImGuiTableColumnFlags.WidthFixed,   18 * scale);  // caret
+                ImGui.TableSetupColumn("",            ImGuiTableColumnFlags.WidthFixed,   18 * scale);  // fav
+                ImGui.TableSetupColumn("Code",        ImGuiTableColumnFlags.WidthFixed,  190 * scale);  // code
+                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);              // desc
+                ImGui.TableSetupColumn("Contents",    ImGuiTableColumnFlags.WidthFixed,   75 * scale);  // Glam / C+ / files
+                ImGui.TableSetupColumn("",            ImGuiTableColumnFlags.WidthFixed,   22 * scale);  // expiry
                 ImGui.TableSetupScrollFreeze(0, 2);
                 ImGui.TableHeadersRow();
 
+                // ── filter row ──────────────────────────────────────────────
                 ImGui.TableNextColumn();
                 ImGui.Dummy(new(0, 0));
                 ImGui.TableNextColumn();
                 ImGui.Checkbox("###createOnlyShowfav", ref _createOnlyShowFav);
-                UiSharedService.AttachToolTip("Filter by favorites");
+                UiSharedService.AttachToolTip("Filter: favorites only");
                 ImGui.TableNextColumn();
-                var x1 = ImGui.GetContentRegionAvail().X;
-                ImGui.SetNextItemWidth(x1);
+                ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
                 ImGui.InputTextWithHint("###createFilterCode", "Filter by code", ref _createCodeFilter, 200);
                 ImGui.TableNextColumn();
-                var x2 = ImGui.GetContentRegionAvail().X;
-                ImGui.SetNextItemWidth(x2);
+                ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
                 ImGui.InputTextWithHint("###createFilterDesc", "Filter by description", ref _createDescFilter, 200);
                 ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
                 ImGui.Checkbox("###createShowNotDl", ref _createOnlyShowNotDownloadable);
-                UiSharedService.AttachToolTip("Filter by not downloadable");
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
+                UiSharedService.AttachToolTip("Filter: not downloadable only");
                 ImGui.TableNextColumn();
                 ImGui.Dummy(new(0, 0));
 
-
+                // ── data rows ───────────────────────────────────────────────
                 foreach (var entry in _charaDataManager.OwnCharaData.Values
                     .Where(v =>
                     {
                         bool show = true;
                         if (!string.IsNullOrWhiteSpace(_createCodeFilter))
-                        {
                             show &= v.FullId.Contains(_createCodeFilter, StringComparison.OrdinalIgnoreCase);
-                        }
                         if (!string.IsNullOrWhiteSpace(_createDescFilter))
-                        {
                             show &= v.Description.Contains(_createDescFilter, StringComparison.OrdinalIgnoreCase);
-                        }
                         if (_createOnlyShowFav)
-                        {
                             show &= _configService.Current.FavoriteCodes.ContainsKey(v.FullId);
-                        }
                         if (_createOnlyShowNotDownloadable)
-                        {
                             show &= !(!v.HasMissingFiles && !string.IsNullOrEmpty(v.GlamourerData));
-                        }
-
                         return show;
                     }).OrderBy(b => b.CreatedDate))
                 {
+                    bool isDownloadable = !entry.HasMissingFiles && !string.IsNullOrEmpty(entry.GlamourerData);
+
                     var uDto = _charaDataManager.GetUpdateDto(entry.Id);
+
+                    // Col 1 – selected indicator
                     ImGui.TableNextColumn();
                     if (string.Equals(entry.Id, SelectedDtoId, StringComparison.Ordinal))
-                        _uiSharedService.IconText(FontAwesomeIcon.CaretRight);
+                        _uiSharedService.IconText(FontAwesomeIcon.CaretRight, UIColors.Get("LightlessPurple"));
 
+                    // Col 2 – favorite
                     ImGui.TableNextColumn();
                     DrawAddOrRemoveFavorite(entry);
 
+                    // Col 3 – code, colored by state
                     ImGui.TableNextColumn();
-                    var idText = entry.FullId;
+                    Vector4 codeColor;
+                    string codeTooltip;
                     if (uDto?.HasChanges ?? false)
                     {
-                        UiSharedService.ColorText(idText, UIColors.Get("LightlessYellow"));
-                        UiSharedService.AttachToolTip("This entry has unsaved changes");
+                        codeColor   = UIColors.Get("LightlessYellow");
+                        codeTooltip = "This entry has unsaved changes";
+                    }
+                    else if (!isDownloadable)
+                    {
+                        codeColor   = ImGuiColors.DalamudRed;
+                        codeTooltip = "Not downloadable: has missing files or no Glamourer data. Review this entry.";
                     }
                     else
                     {
-                        ImGui.TextUnformatted(idText);
+                        codeColor   = ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
+                        codeTooltip = string.Empty;
                     }
+                    UiSharedService.ColorText(entry.FullId, codeColor);
                     if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
+                    if (!string.IsNullOrEmpty(codeTooltip))
+                        UiSharedService.AttachToolTip(codeTooltip);
 
+                    // Col 4 – description
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted(entry.Description);
                     if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    UiSharedService.AttachToolTip(entry.Description);
+                    if (!string.IsNullOrEmpty(entry.Description))
+                        UiSharedService.AttachToolTip(entry.Description);
 
+                    // Col 5 – contents: Glam icon · C+ icon · file count
                     ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(entry.CreatedDate.ToLocalTime().ToString());
+                    bool hasGlam      = !string.IsNullOrEmpty(entry.GlamourerData);
+                    bool hasCustomize = !string.IsNullOrEmpty(entry.CustomizeData);
+                    int  fileCount    = entry.FileGamePaths.Concat(entry.FileSwaps).Count();
+
+                    var activeColor  = UIColors.Get("LightlessBlue");
+                    var inactiveColor = ImGuiColors.DalamudGrey3;
+
+                    _uiSharedService.IconText(FontAwesomeIcon.Tshirt, hasGlam ? activeColor : inactiveColor);
+                    UiSharedService.AttachToolTip(hasGlam ? "Has Glamourer data" : "No Glamourer data");
+                    ImGui.SameLine(0, 4 * scale);
+                    _uiSharedService.IconText(FontAwesomeIcon.Palette, hasCustomize ? activeColor : inactiveColor);
+                    UiSharedService.AttachToolTip(hasCustomize ? "Has Customize+ data" : "No Customize+ data");
+                    ImGui.SameLine(0, 4 * scale);
+                    UiSharedService.ColorText(fileCount > 0 ? fileCount.ToString() : "-",
+                        fileCount > 0 ? activeColor : inactiveColor);
+                    UiSharedService.AttachToolTip(fileCount == 0 ? "No files attached" : $"{fileCount} file path(s) attached");
                     if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
 
+                    // Col 6 – expiry
                     ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(entry.UpdatedDate.ToLocalTime().ToString());
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-
-                    ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(entry.DownloadCount.ToString());
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-
-                    ImGui.TableNextColumn();
-                    bool isDownloadable = !entry.HasMissingFiles
-                        && !string.IsNullOrEmpty(entry.GlamourerData);
-                    _uiSharedService.BooleanToColoredIcon(isDownloadable, false);
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    UiSharedService.AttachToolTip(isDownloadable ? "Can be downloaded by others" : "Cannot be downloaded: Has missing files or data, please review this entry manually");
-
-                    ImGui.TableNextColumn();
-                    var count = entry.FileGamePaths.Concat(entry.FileSwaps).Count();
-                    ImGui.TextUnformatted(count.ToString());
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    UiSharedService.AttachToolTip(count == 0 ? "No File data attached" : "Has File data attached");
-
-                    ImGui.TableNextColumn();
-                    bool hasGlamourerData = !string.IsNullOrEmpty(entry.GlamourerData);
-                    _uiSharedService.BooleanToColoredIcon(hasGlamourerData, false);
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    UiSharedService.AttachToolTip(string.IsNullOrEmpty(entry.GlamourerData) ? "No Glamourer data attached" : "Has Glamourer data attached");
-
-                    ImGui.TableNextColumn();
-                    bool hasCustomizeData = !string.IsNullOrEmpty(entry.CustomizeData);
-                    _uiSharedService.BooleanToColoredIcon(hasCustomizeData, false);
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    UiSharedService.AttachToolTip(string.IsNullOrEmpty(entry.CustomizeData) ? "No Customize+ data attached" : "Has Customize+ data attached");
-
-                    ImGui.TableNextColumn();
-                    FontAwesomeIcon eIcon = FontAwesomeIcon.None;
                     if (!Equals(DateTime.MaxValue, entry.ExpiryDate))
-                        eIcon = FontAwesomeIcon.Clock;
-                    _uiSharedService.IconText(eIcon, UIColors.Get("LightlessYellow"));
-                    if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
-                    if (eIcon != FontAwesomeIcon.None)
                     {
-                        UiSharedService.AttachToolTip($"This entry will expire on {entry.ExpiryDate.ToLocalTime()}");
+                        _uiSharedService.IconText(FontAwesomeIcon.Clock, UIColors.Get("LightlessYellow"));
+                        UiSharedService.AttachToolTip($"Expires on {entry.ExpiryDate.ToLocalTime()}");
+                        if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
                     }
                 }
             }

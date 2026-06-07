@@ -1,4 +1,4 @@
-﻿using Dalamud.Interface.Utility.Raii;
+using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.CharaData.Models;
@@ -133,8 +133,8 @@ internal sealed partial class CharaDataHubUi
     {
         SizeConstraints = new()
         {
-            MinimumSize = new((inGposeTab ?? false) ? 400 : 1000, 500),
-            MaximumSize = new((inGposeTab ?? false) ? 400 : 1000, 2000)
+            MinimumSize = new((inGposeTab ?? false) ? 550 : 1000, 500),
+            MaximumSize = new((inGposeTab ?? false) ? 800 : 1000, 2000)
         };
     }
 
