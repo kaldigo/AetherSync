@@ -340,8 +340,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             return;
         }
 
-        if (_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(Address, out var descriptor)
-            || _actorObjectService.TryGetTrackedDescriptor(Address, out descriptor))
+        if (_actorObjectService.TryResolveDescriptorByAddress(Address, out var descriptor))
         {
             ObjectIndex = descriptor.ObjectIndex;
             if (!string.IsNullOrWhiteSpace(descriptor.Name))

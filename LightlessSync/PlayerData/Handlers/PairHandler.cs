@@ -128,6 +128,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly ServerConfigurationManager       _serverConfigManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly TextureDownscaleService          _textureDownscaleService;
+    private readonly TextureDerivedCacheService       _textureDerivedCacheService;
     private readonly ModelDecimationService           _modelDecimationService;
     private readonly PairPerformanceMetricsCache      _performanceMetricsCache;
     private readonly PapAnimationService              _papAnimationService;
@@ -156,7 +157,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
     private readonly PairOwnedObjectSyncCoordinator   _ownedObjectSyncCoordinator;
     private readonly IReadOnlyDictionary<PlayerChanges, CustomizationLaneOperation> _customizationLaneOperations;
-    private static readonly ObjectKind[] OwnedObjectKinds = [ObjectKind.Companion, ObjectKind.MinionOrMount, ObjectKind.Pet];
+    private static readonly ObjectKind[] OwnedObjectKinds = [ObjectKind.Companion, ObjectKind.MinionOrMount, ObjectKind.Pet, ObjectKind.FashionAccessory];
 
     private readonly Lock         _cleanupGate                  = new();
     private readonly Lock         _collectionGate               = new();
@@ -342,6 +343,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
+        TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
         PairPerformanceMetricsCache performanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
@@ -368,6 +370,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _pairProcessingLimiter            = pairProcessingLimiter;
         _serverConfigManager              = serverConfigManager;
         _textureDownscaleService          = textureDownscaleService;
+        _textureDerivedCacheService       = textureDerivedCacheService;
         _modelDecimationService           = modelDecimationService;
         _performanceMetricsCache          = performanceMetricsCache;
         _tempCollectionJanitor            = tempCollectionJanitor;
@@ -385,6 +388,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger,
             _fileDbManager,
             _downloadManager,
+            _textureDerivedCacheService,
             _textureDownscaleService,
             _modelDecimationService,
             configService,
@@ -2112,6 +2116,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             case ObjectKind.MinionOrMount:
             case ObjectKind.Pet:
             case ObjectKind.Companion:
+            case ObjectKind.FashionAccessory:
                 await _ownedObjectSyncCoordinator.RevertCustomizationAsync(objectKind, applicationId, cancelToken).ConfigureAwait(false);
                 return true;
             default:

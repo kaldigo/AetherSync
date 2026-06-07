@@ -22,14 +22,14 @@ internal sealed class PairOwnedObjectSyncCoordinator(
 
     public List<Guid> SnapshotCustomizeIds()
     {
-        var customizeIds = new List<Guid>(3);
+        var customizeIds = new List<Guid>(handlers.Count);
         ForEachHandler(handler => handler.TryAppendCustomizeId(customizeIds));
         return customizeIds;
     }
 
     public List<PairOwnedObjectCleanupSnapshot> SnapshotCleanupStates()
     {
-        var snapshots = new List<PairOwnedObjectCleanupSnapshot>(3);
+        var snapshots = new List<PairOwnedObjectCleanupSnapshot>(handlers.Count);
         foreach (var handler in handlers.Values)
         {
             var snapshot = handler.CaptureCleanupSnapshot();
@@ -188,7 +188,7 @@ internal sealed class PairOwnedObjectSyncCoordinator(
             return;
         }
 
-        changedHandlers ??= new List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>(3);
+        changedHandlers ??= new List<(PairOwnedObjectHandler Handler, PairApplyObjectChanges Changes)>(4);
         for (var i = 0; i < changedHandlers.Count; i++)
         {
             if (!ReferenceEquals(changedHandlers[i].Handler, handler))

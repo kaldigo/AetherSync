@@ -216,7 +216,7 @@ internal partial class DownloadUi
         const float minBoxWidth = 320f;
 
         var headerText =
-            $"Downloading {snapshot.TransferredFiles}/{snapshot.TotalFiles} files [W:{snapshot.TotalDlSlot}/Q:{snapshot.TotalDlQueue}/P:{snapshot.TotalDlProg}/D:{snapshot.TotalDlDecomp}/C:{snapshot.TotalDlComplete}]";
+            $"Downloading {snapshot.TransferredFiles}/{snapshot.TotalFiles} files [W:{snapshot.TotalDlSlot}/B:{snapshot.TotalDlServer}/Q:{snapshot.TotalDlQueue}/P:{snapshot.TotalDlProg}/D:{snapshot.TotalDlDecomp}/C:{snapshot.TotalDlComplete}]";
         var bytesText =
             $"{UiSharedService.ByteToString(snapshot.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(snapshot.TotalBytes)}";
         var speedText = snapshot.TotalSpeedBytesPerSecond > 0
@@ -235,7 +235,7 @@ internal partial class DownloadUi
             foreach (var entry in orderedEntries)
             {
                 var line =
-                    $"{entry.Name} [W:{entry.DlSlot}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
+                    $"{entry.Name} [W:{entry.DlSlot}/B:{entry.DlServer}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
                 var lineSize = ImGui.CalcTextSize(line);
                 if (lineSize.X > contentWidth)
                 {
@@ -332,7 +332,7 @@ internal partial class DownloadUi
                 : "-";
             var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.TransferredBytes > 0;
             var labelLine =
-                $"{entry.Name} [W:{entry.DlSlot}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
+                $"{entry.Name} [W:{entry.DlSlot}/B:{entry.DlServer}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
 
             UiSharedService.DrawOutlinedFont(
                 frame.DrawList,

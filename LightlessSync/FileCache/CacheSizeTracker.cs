@@ -4,6 +4,7 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
 using Microsoft.Extensions.Hosting;
@@ -640,6 +641,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         List<CacheEvictionCandidate> candidates = [];
         var cacheFolder = _configService.Current.CacheFolder;
         AddFolderCandidates(cacheFolder, candidates, token, isWine);
+        AddFolderCandidates(Path.Combine(cacheFolder, TextureDerivedCacheService.XuastcFolderName), candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, "downscaled"), candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, "decimated"), candidates, token, isWine);
         return candidates;

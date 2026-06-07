@@ -13,6 +13,7 @@ internal static class PairTrackedObjectKinds
         ObjectKind.MinionOrMount,
         ObjectKind.Pet,
         ObjectKind.Companion,
+        ObjectKind.FashionAccessory,
     ];
 
     public static readonly ObjectKind[] PlayerOnly = [ObjectKind.Player];

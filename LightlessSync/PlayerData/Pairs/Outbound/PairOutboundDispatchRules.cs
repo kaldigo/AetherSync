@@ -106,6 +106,7 @@ internal static class PairOutboundDispatchRules
         bool hasPreviousData,
         bool forced,
         bool hasFullBaseline,
+        bool pairSupportsDeltaUpdates,
         PairOutboundDispatchPlan dispatchPlan)
     {
         if (!hasPreviousData || forced || dispatchPlan.RequiresFullRefresh || !hasFullBaseline)
@@ -116,6 +117,11 @@ internal static class PairOutboundDispatchRules
         if (!dispatchPlan.HasVisualChanges && !dispatchPlan.HasModChanges)
         {
             return PairOutboundDispatchRoute.None;
+        }
+
+        if (!pairSupportsDeltaUpdates)
+        {
+            return PairOutboundDispatchRoute.Full;
         }
 
         if (dispatchPlan.HasModChanges && dispatchPlan.HasNonManipulationVisualChanges)

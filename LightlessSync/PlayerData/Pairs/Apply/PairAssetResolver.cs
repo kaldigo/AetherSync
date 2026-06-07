@@ -17,6 +17,7 @@ internal sealed class PairAssetResolver
     private readonly ILogger _logger;
     private readonly FileCacheManager _fileDbManager;
     private readonly FileDownloadManager _downloadManager;
+    private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly LightlessConfigService _configService;
@@ -26,6 +27,7 @@ internal sealed class PairAssetResolver
         ILogger logger,
         FileCacheManager fileDbManager,
         FileDownloadManager downloadManager,
+        TextureDerivedCacheService textureDerivedCacheService,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
         LightlessConfigService configService,
@@ -34,6 +36,7 @@ internal sealed class PairAssetResolver
         _logger = logger;
         _fileDbManager = fileDbManager;
         _downloadManager = downloadManager;
+        _textureDerivedCacheService = textureDerivedCacheService;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _configService = configService;
@@ -390,7 +393,8 @@ internal sealed class PairAssetResolver
 
         if (item.IsTexturePath)
         {
-            var preferredPath = _textureDownscaleService.GetPreferredPath(hash, originalPath);
+            var textureSourcePath = _textureDerivedCacheService.GetPreferredPath(hash, originalPath);
+            var preferredPath = _textureDownscaleService.GetPreferredPath(hash, textureSourcePath);
             if (!File.Exists(preferredPath))
             {
                 isMissing = true;
@@ -562,8 +566,10 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        if (candidatePath.Contains($"{Path.DirectorySeparatorChar}downscaled{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+        if (candidatePath.Contains($"{Path.DirectorySeparatorChar}xuastc{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+            || candidatePath.Contains($"{Path.DirectorySeparatorChar}downscaled{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.DirectorySeparatorChar}decimated{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}xuastc{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}downscaled{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}decimated{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
         {

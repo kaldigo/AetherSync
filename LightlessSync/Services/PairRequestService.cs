@@ -151,25 +151,32 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
             return cached;
         }
 
-        // Attempt to find the name from the current pairs snapshot
-        var snapshot = _pairUiService.GetSnapshot();
-        var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
-        if (pair != null)
-        {
-            if (!string.IsNullOrWhiteSpace(pair.PlayerName))
-            {
-                CacheDisplayName(hashedCid, pair.PlayerName);
-                return pair.PlayerName;
-            }
+        // Check visible actor table, like ResolveDisplayNameInternal does.
+        var (actorName, _) = _dalamudUtil.FindPlayerByNameHash(hashedCid);
+        var immediateName = string.IsNullOrWhiteSpace(actorName) ? string.Empty : actorName;
 
-            if (!string.IsNullOrWhiteSpace(pair.UserData.AliasOrUID))
+        if (string.IsNullOrEmpty(immediateName))
+        {
+            // Fall back to the current pairs snapshot if that didn't work
+            var snapshot = _pairUiService.GetSnapshot();
+            var pair = snapshot.PairsByUid.Values.FirstOrDefault(p => !string.IsNullOrEmpty(p.GetPlayerNameHash()) && string.Equals(p.Ident, hashedCid, StringComparison.Ordinal));
+            if (pair != null)
             {
-                CacheDisplayName(hashedCid, pair.UserData.AliasOrUID);
-                return pair.UserData.AliasOrUID;
+                if (!string.IsNullOrWhiteSpace(pair.PlayerName))
+                {
+                    CacheDisplayName(hashedCid, pair.PlayerName);
+                    return pair.PlayerName;
+                }
+
+                if (!string.IsNullOrWhiteSpace(pair.UserData.AliasOrUID))
+                {
+                    CacheDisplayName(hashedCid, pair.UserData.AliasOrUID);
+                    return pair.UserData.AliasOrUID;
+                }
             }
         }
 
-        // Queue up an fraamework thread to populate the cache if possible.
+        // Queue up a framework thread to populate the cache if possible
         _ = _dalamudUtil.RunOnFrameworkThread(() =>
         {
             var resolved = ResolveDisplayNameInternal(hashedCid);
@@ -179,7 +186,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
             }
         });
 
-        return string.Empty;
+        return immediateName;
     }
 
     private string ResolveDisplayName(string hashedCid)

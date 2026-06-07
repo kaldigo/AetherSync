@@ -34,11 +34,13 @@ internal sealed class PairApplyObjectChangeMap
     private PairApplyObjectChanges _minionOrMount;
     private PairApplyObjectChanges _companion;
     private PairApplyObjectChanges _pet;
+    private PairApplyObjectChanges _fashionAccessory;
 
     public bool HasChanges => _player != PairApplyObjectChanges.None
         || _minionOrMount != PairApplyObjectChanges.None
         || _companion != PairApplyObjectChanges.None
-        || _pet != PairApplyObjectChanges.None;
+        || _pet != PairApplyObjectChanges.None
+        || _fashionAccessory != PairApplyObjectChanges.None;
 
     public void Add(ObjectKind objectKind, PlayerChanges change)
     {
@@ -66,6 +68,9 @@ internal sealed class PairApplyObjectChangeMap
             case ObjectKind.Pet:
                 _pet |= changes;
                 break;
+            case ObjectKind.FashionAccessory:
+                _fashionAccessory |= changes;
+                break;
         }
     }
 
@@ -77,6 +82,7 @@ internal sealed class PairApplyObjectChangeMap
             ObjectKind.MinionOrMount => _minionOrMount,
             ObjectKind.Companion => _companion,
             ObjectKind.Pet => _pet,
+            ObjectKind.FashionAccessory => _fashionAccessory,
             _ => PairApplyObjectChanges.None,
         };
     }

@@ -45,7 +45,7 @@ internal static unsafe class PairOwnedObjectTrackingRules
             return false;
         }
 
-        if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion)
+        if (objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion or DalamudObjectKind.Ornament)
         {
             var playerObject = (GameObject*)localPlayerAddress;
             var expectedIndex = playerObject->ObjectIndex + 1;
@@ -56,7 +56,9 @@ internal static unsafe class PairOwnedObjectTrackingRules
             }
 
             expectedAddress = (nint)expectedObject;
-            ownedKind = LightlessObjectKind.MinionOrMount;
+            ownedKind = objectKind == DalamudObjectKind.Ornament
+                ? LightlessObjectKind.FashionAccessory
+                : LightlessObjectKind.MinionOrMount;
             return true;
         }
 

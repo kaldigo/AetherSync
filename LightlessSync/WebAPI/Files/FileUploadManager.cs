@@ -22,6 +22,10 @@ namespace LightlessSync.WebAPI.Files;
 public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 {
     private const string _binaryContentType = "application/octet-stream";
+    private const int _minAscfUploadChunkSize = 256 * 1024;
+    private const int _defaultAscfUploadChunkSize = 4 * 1024 * 1024;
+    private const int _maxChunkUploadSessionAttempts = 2;
+    private const int _maxChunkUploadChunkAttempts = 2;
     private static readonly JsonSerializerOptions HttpJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly FileCacheManager _fileDbManager;
@@ -423,15 +427,17 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private async Task UploadAscfWithTransportFallback(FileCacheManager.PreparedAscfUpload ascfFile, string fileHash, bool postProgress, CancellationToken uploadToken)
     {
         var useAlternativeUpload = _lightlessConfigService.Current.UseAlternativeFileUpload;
+        var chunkSize = GetAscfUploadChunkSize();
+        var useChunkedUpload = _orchestrator.SupportsAscfChunkUpload && ascfFile.Length > chunkSize;
         if (useAlternativeUpload)
         {
-            await UploadAscfFileStream(ascfFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
+            await UploadAscfWithSelectedTransport(ascfFile, fileHash, chunkSize, useChunkedUpload, munged: true, postProgress, uploadToken).ConfigureAwait(false);
             return;
         }
 
         try
         {
-            await UploadAscfFileStream(ascfFile, fileHash, munged: false, postProgress, uploadToken).ConfigureAwait(false);
+            await UploadAscfWithSelectedTransport(ascfFile, fileHash, chunkSize, useChunkedUpload, munged: false, postProgress, uploadToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -443,8 +449,31 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 fileHash,
                 ex.GetType().Name,
                 ex.Message);
-            await UploadAscfFileStream(ascfFile, fileHash, munged: true, postProgress, uploadToken).ConfigureAwait(false);
+            await UploadAscfWithSelectedTransport(ascfFile, fileHash, chunkSize, useChunkedUpload, munged: true, postProgress, uploadToken).ConfigureAwait(false);
         }
+    }
+
+    private Task UploadAscfWithSelectedTransport(
+        FileCacheManager.PreparedAscfUpload ascfFile,
+        string fileHash,
+        int chunkSize,
+        bool useChunkedUpload,
+        bool munged,
+        bool postProgress,
+        CancellationToken uploadToken)
+        => useChunkedUpload
+            ? UploadAscfFileChunked(ascfFile, fileHash, chunkSize, munged, postProgress, uploadToken)
+            : UploadAscfFileStream(ascfFile, fileHash, munged, postProgress, uploadToken);
+
+    private int GetAscfUploadChunkSize()
+    {
+        var advertised = _orchestrator.AscfUploadChunkSizeBytes;
+        if (advertised <= 0)
+        {
+            advertised = _defaultAscfUploadChunkSize;
+        }
+
+        return Math.Clamp(advertised, _minAscfUploadChunkSize, _defaultAscfUploadChunkSize);
     }
 
     private async Task UploadAscfFileStream(FileCacheManager.PreparedAscfUpload ascfFile, string fileHash, bool munged, bool postProgress, CancellationToken uploadToken)
@@ -456,6 +485,112 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             : LightlessFiles.ServerFilesUploadAscfFullPath(_orchestrator.FilesCdnUri!, ascfFile.Blake3Hash);
 
         await SendUploadContentAsync(uploadUri, streamContent, fileHash, "ASCF", uploadToken).ConfigureAwait(false);
+    }
+
+    private async Task UploadAscfFileChunked(FileCacheManager.PreparedAscfUpload ascfFile, string fileHash, int chunkSize, bool munged, bool postProgress, CancellationToken uploadToken)
+    {
+        for (var sessionAttempt = 1; sessionAttempt <= _maxChunkUploadSessionAttempts; sessionAttempt++)
+        {
+            var uploadId = Guid.NewGuid();
+            try
+            {
+                await UploadAscfChunkSession(ascfFile, fileHash, uploadId, chunkSize, munged, postProgress, uploadToken).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (sessionAttempt < _maxChunkUploadSessionAttempts && ShouldRestartAscfChunkUpload(ex))
+            {
+                Logger.LogWarning("[{hash}] .ascf chunk upload session {uploadId} failed with {type}: {message}. Restarting session",
+                    fileHash,
+                    uploadId,
+                    ex.GetType().Name,
+                    ex.Message);
+            }
+        }
+    }
+
+    private async Task UploadAscfChunkSession(
+        FileCacheManager.PreparedAscfUpload ascfFile,
+        string fileHash,
+        Guid uploadId,
+        int chunkSize,
+        bool munged,
+        bool postProgress,
+        CancellationToken uploadToken)
+    {
+        Logger.LogInformation("[{hash}] Uploading {size} as .ascf chunks (chunkSize={chunkSize}, uploadId={uploadId})",
+            fileHash,
+            UiSharedService.ByteToString(ascfFile.Length),
+            UiSharedService.ByteToString(chunkSize),
+            uploadId);
+
+        long offset = 0;
+        while (offset < ascfFile.Length)
+        {
+            var chunkLength = (int)Math.Min(chunkSize, ascfFile.Length - offset);
+            await UploadAscfChunkWithRetry(ascfFile, fileHash, uploadId, offset, chunkLength, munged, postProgress, uploadToken).ConfigureAwait(false);
+            offset += chunkLength;
+        }
+    }
+
+    private async Task UploadAscfChunkWithRetry(
+        FileCacheManager.PreparedAscfUpload ascfFile,
+        string fileHash,
+        Guid uploadId,
+        long offset,
+        int chunkLength,
+        bool munged,
+        bool postProgress,
+        CancellationToken uploadToken)
+    {
+        for (var attempt = 1; attempt <= _maxChunkUploadChunkAttempts; attempt++)
+        {
+            try
+            {
+                await UploadAscfChunk(ascfFile, fileHash, uploadId, offset, chunkLength, munged, postProgress, uploadToken).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (attempt < _maxChunkUploadChunkAttempts && ShouldRetryAscfChunkUpload(ex))
+            {
+                Logger.LogWarning("[{hash}] .ascf chunk upload failed at {offset} with {type}: {message}. Retrying chunk",
+                    fileHash,
+                    offset,
+                    ex.GetType().Name,
+                    ex.Message);
+            }
+        }
+    }
+
+    private async Task UploadAscfChunk(
+        FileCacheManager.PreparedAscfUpload ascfFile,
+        string fileHash,
+        Guid uploadId,
+        long offset,
+        int chunkLength,
+        bool munged,
+        bool postProgress,
+        CancellationToken uploadToken)
+    {
+        using var streamContent = CreateUploadContent(
+            new BoundedReadStream(ascfFile.OpenRead(offset), chunkLength),
+            fileHash,
+            munged,
+            postProgress,
+            offset,
+            ascfFile.Length);
+
+        var uploadUri = munged
+            ? LightlessFiles.ServerFilesUploadAscfChunkMunged(_orchestrator.FilesCdnUri!, ascfFile.Blake3Hash, uploadId, offset, ascfFile.Length)
+            : LightlessFiles.ServerFilesUploadAscfChunkFullPath(_orchestrator.FilesCdnUri!, ascfFile.Blake3Hash, uploadId, offset, ascfFile.Length);
+
+        await SendUploadContentAsync(uploadUri, streamContent, fileHash, "ASCF chunk", uploadToken).ConfigureAwait(false);
     }
 
     private void UpdateTrackedUploadTotal(string fileHash, long total)
@@ -524,7 +659,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         await SendUploadContentAsync(uploadUri, streamContent, fileHash, "wrapped LZ4", uploadToken).ConfigureAwait(false);
     }
 
-    private ProgressableStreamContent CreateUploadContent(Stream uploadStream, string fileHash, bool munged, bool postProgress)
+    private ProgressableStreamContent CreateUploadContent(Stream uploadStream, string fileHash, bool munged, bool postProgress, long uploadedBase = 0, long? totalOverride = null)
     {
         try
         {
@@ -539,7 +674,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 uploadStream = new ThrottledReadStream(uploadStream, throttle, maxChunkBytes);
             }
 
-            var streamContent = new ProgressableStreamContent(uploadStream, CreateUploadProgress(fileHash, postProgress));
+            var streamContent = new ProgressableStreamContent(uploadStream, CreateUploadProgress(fileHash, postProgress, uploadedBase, totalOverride));
             streamContent.Headers.ContentType = new MediaTypeHeaderValue(_binaryContentType);
             return streamContent;
         }
@@ -573,7 +708,50 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         return ex.InnerException != null && ShouldFallbackToWrappedUpload(ex.InnerException);
     }
 
-    private Progress<UploadProgress>? CreateUploadProgress(string fileHash, bool postProgress)
+    private static bool ShouldRestartAscfChunkUpload(Exception ex)
+    {
+        if (ex is HttpRequestException { StatusCode: HttpStatusCode.Conflict })
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && ShouldRestartAscfChunkUpload(ex.InnerException);
+    }
+
+    private static bool ShouldRetryAscfChunkUpload(Exception ex)
+    {
+        if (ex is OperationCanceledException)
+        {
+            return false;
+        }
+
+        if (ex is IOException)
+        {
+            return true;
+        }
+
+        if (ex is HttpRequestException { StatusCode: null })
+        {
+            return true;
+        }
+
+        if (ex is HttpRequestException
+            {
+                StatusCode: HttpStatusCode.RequestTimeout
+                    or HttpStatusCode.TooManyRequests
+                    or HttpStatusCode.InternalServerError
+                    or HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable
+                    or HttpStatusCode.GatewayTimeout
+            })
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && ShouldRetryAscfChunkUpload(ex.InnerException);
+    }
+
+    private Progress<UploadProgress>? CreateUploadProgress(string fileHash, bool postProgress, long uploadedBase = 0, long? totalOverride = null)
     {
         if (!postProgress)
         {
@@ -588,7 +766,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 {
                     if (_currentUploadsByHash.TryGetValue(fileHash, out var transfer))
                     {
-                        transfer.Transferred = progress.Uploaded;
+                        var total = totalOverride ?? progress.Size;
+                        transfer.Total = total;
+                        transfer.Transferred = Math.Min(total, uploadedBase + progress.Uploaded);
                     }
                     else
                     {
@@ -836,6 +1016,102 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
             _lastTicks = now;
             _tokens = Math.Min(_capacity, _tokens + elapsedSeconds * _bytesPerSec);
+        }
+    }
+
+    private sealed class BoundedReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _length;
+        private long _position;
+
+        public BoundedReadStream(Stream inner, long length)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+
+            _inner = inner;
+            _length = length;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _length;
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var readCount = GetReadCount(count);
+            if (readCount == 0)
+            {
+                return 0;
+            }
+
+            var read = _inner.Read(buffer, offset, readCount);
+            _position += read;
+            return read;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var readCount = GetReadCount(count);
+            if (readCount == 0)
+            {
+                return 0;
+            }
+
+            var read = await _inner.ReadAsync(buffer.AsMemory(offset, readCount), cancellationToken).ConfigureAwait(false);
+            _position += read;
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var readCount = GetReadCount(buffer.Length);
+            if (readCount == 0)
+            {
+                return 0;
+            }
+
+            var read = await _inner.ReadAsync(buffer[..readCount], cancellationToken).ConfigureAwait(false);
+            _position += read;
+            return read;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private int GetReadCount(int requested)
+        {
+            if (requested <= 0 || _position >= _length)
+            {
+                return 0;
+            }
+
+            return (int)Math.Min(requested, _length - _position);
         }
     }
 

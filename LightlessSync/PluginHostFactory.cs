@@ -59,6 +59,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NReco.Logging.File;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 
@@ -169,6 +170,8 @@ internal static class PluginHostFactory
         services.AddSingleton<ModelProcessingQueue>();
         services.AddSingleton<GpuProcessingService>();
         services.AddSingleton<TextureCompressionService>();
+        services.AddSingleton<XuastcTextureDecodePipeline>();
+        services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairOptimizationService>();
@@ -347,6 +350,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PairProcessingLimiter>(),
             sp.GetRequiredService<ServerConfigurationManager>(),
             sp.GetRequiredService<TextureDownscaleService>(),
+            sp.GetRequiredService<TextureDerivedCacheService>(),
             sp.GetRequiredService<ModelDecimationService>(),
             sp.GetRequiredService<PairPerformanceMetricsCache>(),
             sp.GetRequiredService<PenumbraTempCollectionJanitor>(),
@@ -511,7 +515,18 @@ internal static class PluginHostFactory
 
         services.AddSingleton(sp =>
         {
-            var httpClient = new HttpClient();
+            var handler = new SocketsHttpHandler
+            {
+                EnableMultipleHttp2Connections = true,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            };
+            var httpClient = new HttpClient(handler)
+            {
+                // Warning: this doesn't apply to SendAsync for whatever reason,
+                // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
+                // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
+                DefaultRequestVersion = HttpVersion.Version30,
+            };
             var ver = Assembly.GetExecutingAssembly().GetName().Version;
             httpClient.DefaultRequestHeaders.UserAgent.Add(
                 new ProductInfoHeaderValue("LightlessSync", $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
