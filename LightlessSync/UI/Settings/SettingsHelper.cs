@@ -242,6 +242,9 @@ public static class SettingsHelper
         sb.AppendLine($"Note: {pair.GetNote() ?? "(none)"}");
 
         sb.AppendLine();
+        sb.AppendLine($"Client Capabilities: {pair.Capabilities?.ToString() ?? "none reported"}");
+
+        sb.AppendLine();
         sb.AppendLine("Applied Data");
         sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
         sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");

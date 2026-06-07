@@ -35,6 +35,7 @@ internal sealed class TransferUiSnapshotBuilder
         var totalDlProg = 0;
         var totalDlDecomp = 0;
         var totalDlComplete = 0;
+        var totalDlServer = 0;
 
         foreach (var transfer in _downloadUiState.EnumerateDownloads())
         {
@@ -56,6 +57,7 @@ internal sealed class TransferUiSnapshotBuilder
             totalDlProg += entry.DlProg;
             totalDlDecomp += entry.DlDecomp;
             totalDlComplete += entry.DlComplete;
+            totalDlServer += entry.DlServer;
         }
 
         _downloadUiState.CleanupStaleSpeedTrackers(activeDownloadKeys);
@@ -84,7 +86,8 @@ internal sealed class TransferUiSnapshotBuilder
             totalDlQueue,
             totalDlProg,
             totalDlDecomp,
-            totalDlComplete
+            totalDlComplete,
+            totalDlServer
         );
     }
 
@@ -104,6 +107,8 @@ internal sealed class TransferUiSnapshotBuilder
         var dlProg = 0;
         var dlDecomp = 0;
         var dlComplete = 0;
+        var dlServer = 0;
+        DateTime? minServerRetryAt = null;
         long fallbackTotalBytes = 0;
         var fallbackTotalFiles = 0;
         long transferredBytes = 0;
@@ -128,6 +133,11 @@ internal sealed class TransferUiSnapshotBuilder
                     break;
                 case DownloadStatus.WaitingForSlot:
                     dlSlot++;
+                    break;
+                case DownloadStatus.WaitingForServer:
+                    dlServer++;
+                    if (fileStatus.RetryAtUtc is { } retryAt && (minServerRetryAt is null || retryAt < minServerRetryAt))
+                        minServerRetryAt = retryAt;
                     break;
                 case DownloadStatus.Downloading:
                     dlProg++;
@@ -162,6 +172,10 @@ internal sealed class TransferUiSnapshotBuilder
         var speedBytesPerSecond = _downloadUiState.UpdateSpeed(downloadKey, now, transferredBytes, totalBytes);
         var handler = ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
 
+        int? serverRetrySeconds = minServerRetryAt is { } retryDeadline
+            ? (int)Math.Ceiling(Math.Max(0d, (retryDeadline - DateTime.UtcNow).TotalSeconds))
+            : null;
+
         return new DownloadUiTransferEntry(
             downloadKey,
             transfer.OwnerKey,
@@ -176,7 +190,9 @@ internal sealed class TransferUiSnapshotBuilder
             dlQueue,
             dlProg,
             dlDecomp,
-            dlComplete
+            dlComplete,
+            dlServer,
+            serverRetrySeconds
         );
     }
 

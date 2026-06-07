@@ -48,6 +48,24 @@ internal static class TexFileHelper
         return scratch;
     }
 
+    public static bool IsValidBc7TexFile(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return TryReadLayout(stream, out var layout)
+                && layout.Header.Format == TexFile.TextureFormat.BC7
+                && layout.Meta.Dimension == TexDimension.Tex2D
+                && layout.Meta.Width > 0
+                && layout.Meta.Height > 0
+                && layout.MipCount > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool TryLoadMipChain(string path, int firstMip, out ScratchImage? scratch)
     {
         scratch = null;

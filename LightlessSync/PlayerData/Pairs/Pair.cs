@@ -63,6 +63,7 @@ public class Pair
     public bool IsDirectlyPaired => IndividualPairStatus != IndividualPairStatus.None;
     public bool IsOneSidedPair => IndividualPairStatus == IndividualPairStatus.OneSided;
     public bool IsOnline => _runtime.IsOnline;
+    public ClientCapabilitiesDto? Capabilities => _runtime.Capabilities;
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
     internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());

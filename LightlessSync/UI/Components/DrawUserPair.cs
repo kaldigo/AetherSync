@@ -1174,6 +1174,7 @@ public class DrawUserPair
         {
             API.Data.Enum.ObjectKind.Player => "Player",
             API.Data.Enum.ObjectKind.Companion => "Companion",
+            API.Data.Enum.ObjectKind.FashionAccessory => "Fashion Accessory",
             API.Data.Enum.ObjectKind.MinionOrMount => "Minion or Mount",
             API.Data.Enum.ObjectKind.Pet => "Pet",
             _ => objectKind.ToString(),

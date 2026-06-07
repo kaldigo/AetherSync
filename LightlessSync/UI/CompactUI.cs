@@ -329,12 +329,14 @@ public class CompactUi : WindowMediatorSubscriberBase
             if (IsCompactSidebarOnRight())
             {
                 DrawCompactMainColumn(drawList, mainColumnWidth, bodyHeight, gradientInset);
+
                 ImGui.SameLine(0f, sidebarGap);
                 DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, out sidebarRailWindowPos, out sidebarRailWindowSize);
             }
             else
             {
                 DrawCompactSidebarColumn(pairSnapshot, drawList, sidebarWidth, bodyHeight, out sidebarRailWindowPos, out sidebarRailWindowSize);
+
                 ImGui.SameLine(0f, sidebarGap);
                 DrawCompactMainColumn(drawList, mainColumnWidth, bodyHeight, gradientInset);
             }
@@ -581,8 +583,13 @@ public class CompactUi : WindowMediatorSubscriberBase
             else
             {
                 _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
+
                 ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
-                using (ImRaii.PushId("pairlist")) DrawPairs();
+                using (ImRaii.PushId("pairlist"))
+                {
+                    DrawPairs();
+                }
+
                 var footerTop = ImGui.GetCursorScreenPos().Y;
                 var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
                 mainColumnSelune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
@@ -1505,7 +1512,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         var filter = _tabMenu.Filter;
         var hasTextFilter = !string.IsNullOrEmpty(filter);
 
-        var allEntries = _drawEntityFactory.GetAllEntries(pairSnapshot).ToList();
+        List<PairUiEntry> allEntries = [.. _drawEntityFactory.GetAllEntries(pairSnapshot)];
 
         var filteredEntries = hasTextFilter
             ? allEntries.Where(e => PassesFilter(e, filter)).ToList()
@@ -1516,11 +1523,10 @@ public class CompactUi : WindowMediatorSubscriberBase
             .ToList();
 
         var groupEntriesByGid = BuildGroupEntryLookup(allEntries);
-        IReadOnlyDictionary<string, List<PairUiEntry>> filteredGroupEntriesByGid = hasTextFilter
+        var filteredGroupEntriesByGid = hasTextFilter
             ? BuildGroupEntryLookup(filteredEntries)
             : groupEntriesByGid;
 
-            //Filter of online/visible pairs
         if (_configService.Current.ShowVisibleUsersSeparately)
         {
             var allVisiblePairs = SortVisibleEntries(allEntries.Where(FilterVisibleUsers));
@@ -1556,7 +1562,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         else
             drawFolders.AddRange(groupFolders.Select(v => v.GroupDrawFolder));
 
-            //Filter of grouped/foldered pairs
+        //Filter of grouped/foldered pairs
         foreach (var tag in _tagHandler.GetAllPairTagsSorted())
         {
             var taggedUids = _tagHandler.GetOtherUidsForTag(tag);
@@ -1568,7 +1574,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             }
         }
 
-            //Filter of grouped/foldered syncshells
+        //Filter of grouped/foldered syncshells
         foreach (var syncshellTag in _tagHandler.GetAllSyncshellTagsSorted())
         {
             var taggedGroupIds = _tagHandler.GetOtherSyncshellsForTag(syncshellTag);
@@ -1590,7 +1596,7 @@ public class CompactUi : WindowMediatorSubscriberBase
             drawFolders.Add(new DrawGroupedGroupFolder(syncshellFolderTags, _tagHandler, _apiController, _uiSharedService, _selectSyncshellForTagUi, _renameSyncshellTagUi, syncshellTag));
         }
 
-            //Filter of not grouped/foldered and offline pairs
+        //Filter of not grouped/foldered and offline pairs
         var allOnlineNotTaggedPairs = SortEntries(allEntries.Where(FilterNotTaggedUsers));
         if (allOnlineNotTaggedPairs.Count > 0 && _configService.Current.ShowOfflineUsersSeparately)
         {

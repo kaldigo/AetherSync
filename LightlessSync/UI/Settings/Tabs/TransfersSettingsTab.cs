@@ -55,7 +55,7 @@ public sealed class TransfersSettingsTab
     internal static string GetSearchSectionKeywords(string sectionKey)
         => sectionKey switch
         {
-            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer",
+            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer xuastc texture",
             "Transfer UI" => "download upload transfer window progress ui",
             "Speed Test" => "speed test server download upload",
             "Current Transfers" => "current active uploads downloads transfers queue",
@@ -69,7 +69,7 @@ public sealed class TransfersSettingsTab
             "Transfer Settings" =>
             [
                 SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
-                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow"),
+                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xuastc texture"),
                 SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
                 SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
                 SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
@@ -220,11 +220,12 @@ public sealed class TransfersSettingsTab
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
-        var enableDirectDownloads = cfg.EnableDirectDownloads;
+        var enableDirectDownloads = cfg.UseDirectDownloads;
+        var preferXuastcTextureDownloads = cfg.PreferXuastcTextureDownloads;
 
         if (UiSharedService.ToggleSwitch("##transfer-enable-direct-downloads", ref enableDirectDownloads))
         {
-            cfg.EnableDirectDownloads = enableDirectDownloads;
+            cfg.UseDirectDownloads = enableDirectDownloads;
             _ctx.ConfigService.Save();
         }
 
@@ -234,6 +235,24 @@ public sealed class TransfersSettingsTab
             UIColors.Get("LightlessGreen"),
             "Uses signed CDN links when available.",
             "Disable this to force the legacy queued download flow.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##transfer-prefer-xuastc-textures",
+            "Prefer XUASTC texture downloads",
+            ref preferXuastcTextureDownloads,
+            value =>
+            {
+                cfg.PreferXuastcTextureDownloads = value;
+                _ctx.ConfigService.Save();
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Uses server provided optimized texture payloads when available.",
+            "Falls back to the normal download path if the server, file, or local runtime does not support it.");
 
         EndSettingsCard(title, accent, layout);
     }

@@ -36,6 +36,7 @@ public sealed class PairHandlerFactory
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly TextureDownscaleService _textureDownscaleService;
+    private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
@@ -61,6 +62,7 @@ public sealed class PairHandlerFactory
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
+        TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
@@ -85,6 +87,7 @@ public sealed class PairHandlerFactory
         _pairProcessingLimiter = pairProcessingLimiter;
         _serverConfigManager = serverConfigManager;
         _textureDownscaleService = textureDownscaleService;
+        _textureDerivedCacheService = textureDerivedCacheService;
         _modelDecimationService = modelDecimationService;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _tempCollectionJanitor = tempCollectionJanitor;
@@ -121,6 +124,7 @@ public sealed class PairHandlerFactory
             _pairProcessingLimiter,
             _serverConfigManager,
             _textureDownscaleService,
+            _textureDerivedCacheService,
             _modelDecimationService,
             _pairPerformanceMetricsCache,
             _tempCollectionJanitor,

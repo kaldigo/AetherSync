@@ -29,6 +29,7 @@ internal sealed class PairRedrawManager(
     private bool _queuedMinionOrMountRedraw;
     private bool _queuedPetRedraw;
     private bool _queuedCompanionRedraw;
+    private bool _queuedFashionAccessoryRedraw;
 
     public bool HasPendingNextApplyPlayerRedraw
     {
@@ -51,6 +52,7 @@ internal sealed class PairRedrawManager(
             _queuedMinionOrMountRedraw = false;
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
+            _queuedFashionAccessoryRedraw = false;
         }
     }
 
@@ -58,6 +60,7 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
+
             _playerQueuedRedrawDepth++;
         }
     }
@@ -80,6 +83,7 @@ internal sealed class PairRedrawManager(
             _queuedMinionOrMountRedraw = false;
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
+            _queuedFashionAccessoryRedraw = false;
         }
     }
 
@@ -193,7 +197,8 @@ internal sealed class PairRedrawManager(
                 out var playerDecision,
                 out var redrawMinionOrMount,
                 out var redrawPet,
-                out var redrawCompanion))
+                out var redrawCompanion,
+                out var redrawFashionAccessory))
         {
             return PairRedrawDecision.None;
         }
@@ -216,6 +221,11 @@ internal sealed class PairRedrawManager(
         if (redrawCompanion)
         {
             await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Companion, applicationId, token).ConfigureAwait(false);
+        }
+
+        if (redrawFashionAccessory)
+        {
+            await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.FashionAccessory, applicationId, token).ConfigureAwait(false);
         }
 
         return playerDecision;
@@ -277,6 +287,9 @@ internal sealed class PairRedrawManager(
             case ObjectKind.Companion:
                 _queuedCompanionRedraw = true;
                 break;
+            case ObjectKind.FashionAccessory:
+                _queuedFashionAccessoryRedraw = true;
+                break;
         }
     }
 
@@ -285,7 +298,8 @@ internal sealed class PairRedrawManager(
         out PairRedrawDecision playerDecision,
         out bool redrawMinionOrMount,
         out bool redrawPet,
-        out bool redrawCompanion)
+        out bool redrawCompanion,
+        out bool redrawFashionAccessory)
     {
         lock (_lock)
         {
@@ -300,6 +314,7 @@ internal sealed class PairRedrawManager(
                 redrawMinionOrMount = false;
                 redrawPet = false;
                 redrawCompanion = false;
+                redrawFashionAccessory = false;
                 return false;
             }
 
@@ -309,10 +324,12 @@ internal sealed class PairRedrawManager(
                 _queuedMinionOrMountRedraw = false;
                 _queuedPetRedraw = false;
                 _queuedCompanionRedraw = false;
+                _queuedFashionAccessoryRedraw = false;
                 playerDecision = PairRedrawDecision.None;
                 redrawMinionOrMount = false;
                 redrawPet = false;
                 redrawCompanion = false;
+                redrawFashionAccessory = false;
                 return false;
             }
 
@@ -320,14 +337,17 @@ internal sealed class PairRedrawManager(
             redrawMinionOrMount = _queuedMinionOrMountRedraw;
             redrawPet = _queuedPetRedraw;
             redrawCompanion = _queuedCompanionRedraw;
+            redrawFashionAccessory = _queuedFashionAccessoryRedraw;
             _queuedPlayerRedraw = PairRedrawDecision.None;
             _queuedMinionOrMountRedraw = false;
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
+            _queuedFashionAccessoryRedraw = false;
             return playerDecision != PairRedrawDecision.None
                 || redrawMinionOrMount
                 || redrawPet
-                || redrawCompanion;
+                || redrawCompanion
+                || redrawFashionAccessory;
         }
     }
 

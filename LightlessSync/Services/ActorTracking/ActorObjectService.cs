@@ -131,6 +131,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     public nint LocalPetAddress => Volatile.Read(ref _ownedSlotState).Pet.Address;
     public nint LocalMinionOrMountAddress => Volatile.Read(ref _ownedSlotState).MinionOrMount.Address;
     public nint LocalCompanionAddress => Volatile.Read(ref _ownedSlotState).Companion.Address;
+    public nint LocalFashionAccessoryAddress => Volatile.Read(ref _ownedSlotState).FashionAccessory.Address;
 
     public TrackingStats GetTrackingStatsSnapshot()
     {
@@ -420,6 +421,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             LightlessObjectKind.Pet => ownedSlots.Pet.Address,
             LightlessObjectKind.MinionOrMount => ownedSlots.MinionOrMount.Address,
             LightlessObjectKind.Companion => ownedSlots.Companion.Address,
+            LightlessObjectKind.FashionAccessory => ownedSlots.FashionAccessory.Address,
             _ => nint.Zero,
         };
 
@@ -443,6 +445,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             LightlessObjectKind.Pet => ownedSlots.Pet,
             LightlessObjectKind.MinionOrMount => ownedSlots.MinionOrMount,
             LightlessObjectKind.Companion => ownedSlots.Companion,
+            LightlessObjectKind.FashionAccessory => ownedSlots.FashionAccessory,
             _ => OwnedSlotEntry.Empty,
         };
 
@@ -1420,6 +1423,15 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                             };
                         }
                         break;
+                    case LightlessObjectKind.FashionAccessory:
+                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.FashionAccessory))
+                        {
+                            ownerOwnedSlots = ownerOwnedSlots with
+                            {
+                                FashionAccessory = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex, ownerIdent),
+                            };
+                        }
+                        break;
                 }
 
                 ownedSlotsByOwner[descriptor.OwnerEntityId] = ownerOwnedSlots;
@@ -1458,7 +1470,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             nextOwnedSlotState.Player.Address,
             nextOwnedSlotState.Pet.Address,
             nextOwnedSlotState.MinionOrMount.Address,
-            nextOwnedSlotState.Companion.Address);
+            nextOwnedSlotState.Companion.Address,
+            nextOwnedSlotState.FashionAccessory.Address);
 
         var nextActorGeneration = Snapshot.Generation + 1;
         var nextGposeGeneration = CurrentGposeSnapshot.Generation + 1;
@@ -1529,6 +1542,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             LightlessObjectKind.Pet => previousSlots.Pet,
             LightlessObjectKind.MinionOrMount => previousSlots.MinionOrMount,
             LightlessObjectKind.Companion => previousSlots.Companion,
+            LightlessObjectKind.FashionAccessory => previousSlots.FashionAccessory,
             _ => OwnedSlotEntry.Empty,
         };
 
@@ -1561,6 +1575,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             PublishOwnedSlotChange(LightlessObjectKind.MinionOrMount, previousSlots.MinionOrMount, currentSlots.MinionOrMount);
             PublishOwnedSlotChange(LightlessObjectKind.Pet, previousSlots.Pet, currentSlots.Pet);
             PublishOwnedSlotChange(LightlessObjectKind.Companion, previousSlots.Companion, currentSlots.Companion);
+            PublishOwnedSlotChange(LightlessObjectKind.FashionAccessory, previousSlots.FashionAccessory, currentSlots.FashionAccessory);
         }
     }
 
@@ -1738,7 +1753,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         => objectKind is DalamudObjectKind.Pc
             or DalamudObjectKind.BattleNpc
             or DalamudObjectKind.Companion
-            or DalamudObjectKind.Mount;
+            or DalamudObjectKind.Mount
+            or DalamudObjectKind.Ornament;
 
     private bool IsValidTrackingIndex(ushort objectIndex)
     {
@@ -1987,7 +2003,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         if (PairOwnedObjectTrackingRules.TryResolveLocalOwnedObjectKind(gameObject, address, objectKind, localPlayerAddress, out var ownedKind))
         {
-            var ownerId = objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion
+            var ownerId = objectKind is DalamudObjectKind.Mount or DalamudObjectKind.Companion or DalamudObjectKind.Ornament
                 ? ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)gameObject)
                 : ActorEntityIdUtils.ResolveOwnerId(gameObject);
             var resolvedOwner = ActorEntityIdUtils.IsValid(ownerId) ? ownerId : localEntityId;
@@ -1998,6 +2014,12 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         {
             var ownerId = ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)gameObject);
             return ActorEntityIdUtils.IsValid(ownerId) ? (LightlessObjectKind.MinionOrMount, ownerId) : (null, 0);
+        }
+
+        if (objectKind == DalamudObjectKind.Ornament)
+        {
+            var ownerId = ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)gameObject);
+            return ActorEntityIdUtils.IsValid(ownerId) ? (LightlessObjectKind.FashionAccessory, ownerId) : (null, 0);
         }
 
         if (objectKind == DalamudObjectKind.BattleNpc)
@@ -2188,9 +2210,11 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         OwnedSlotEntry Player,
         OwnedSlotEntry MinionOrMount,
         OwnedSlotEntry Pet,
-        OwnedSlotEntry Companion)
+        OwnedSlotEntry Companion,
+        OwnedSlotEntry FashionAccessory)
     {
         public static OwnedSlotState Empty { get; } = new(
+            OwnedSlotEntry.Empty,
             OwnedSlotEntry.Empty,
             OwnedSlotEntry.Empty,
             OwnedSlotEntry.Empty,
@@ -2205,13 +2229,15 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         nint LocalPlayer,
         nint LocalPet,
         nint LocalMinionOrMount,
-        nint LocalCompanion)
+        nint LocalCompanion,
+        nint LocalFashionAccessory)
     {
         public static OwnedObjectSnapshot Empty { get; } = new(
             Array.Empty<nint>(),
             Array.Empty<nint>(),
             Array.Empty<nint>(),
             new Dictionary<nint, LightlessObjectKind>(),
+            nint.Zero,
             nint.Zero,
             nint.Zero,
             nint.Zero,

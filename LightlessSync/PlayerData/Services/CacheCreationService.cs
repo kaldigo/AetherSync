@@ -1,4 +1,4 @@
-﻿using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
+using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.FileCache;
@@ -74,6 +74,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true)
             .GetAwaiter().GetResult();
         _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true)
+            .GetAwaiter().GetResult();
+        _playerRelatedObjects[ObjectKind.FashionAccessory] = gameObjectHandlerFactory.Create(ObjectKind.FashionAccessory, () => dalamudUtil.GetFashionAccessoryPtr(), isPlayerRelated: true)
             .GetAwaiter().GetResult();
     }
 
