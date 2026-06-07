@@ -3070,7 +3070,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             ct,
                             withToken: false,
                             allowResume: true,
-                            slowSettings: slowSettings)
+                            slowSettings: slowSettings,
+                            reportServerBackoff: wait => ReportServerBackoff(session, statusKey, wait))
                         .ConfigureAwait(false);
                 }
 
