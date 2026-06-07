@@ -519,6 +519,9 @@ internal static class PluginHostFactory
             };
             var httpClient = new HttpClient(handler)
             {
+                // Warning: this doesn't apply to SendAsync for whatever reason,
+                // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
+                // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
                 DefaultRequestVersion = HttpVersion.Version30,
             };
             var ver = Assembly.GetExecutingAssembly().GetName().Version;

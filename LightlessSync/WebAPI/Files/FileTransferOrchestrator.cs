@@ -5,6 +5,7 @@ using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -37,10 +38,6 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _httpClient = httpClient;
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
-
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("LightlessSync", $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
 
         _availableDownloadSlots = Math.Max(1, lightlessConfig.Current.ParallelDownloads);
         _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
@@ -293,6 +290,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             attempt++;
             using var requestMessage = requestFactory();
+
+            // Manually set HTTP/3 here
+            // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
+            // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
+            requestMessage.Version = HttpVersion.Version30;
 
             if (withToken)
             {

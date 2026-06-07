@@ -1121,6 +1121,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         return ex is TimeoutException or TaskCanceledException or HttpRequestException;
     }
 
+    // Log 404/403/429/etc concisely, instead of massive stacktraces
+    private static bool IsExpectedDownloadFailure(Exception ex) => ex is InvalidDataException;
+
     private void CompleteOwnedDownload(DownloadSession session, string hash, bool success)
     {
         if (session.OwnedDownloads.TryRemove(hash, out _))
@@ -2845,7 +2848,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         throw;
                     }
 
-                    Logger.LogWarning(ex, "{hash}: Direct download failed from {url}, trying another shard.", directDownload.Hash, candidate.DirectUrl);
+                    Logger.LogWarning("{hash}: Direct download failed from {url} ({reason}), trying another shard.", directDownload.Hash, SanitizeDirectUrl(candidate.DirectUrl), ex.Message);
                 }
             }
 
@@ -2945,7 +2948,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         throw;
                     }
 
-                    Logger.LogWarning(ex, "{hash}: Direct download failed from {url}, trying another shard.", directDownload.Hash, directUrlFallback);
+                    Logger.LogWarning("{hash}: Direct download failed from {url} ({reason}), trying another shard.", directDownload.Hash, SanitizeDirectUrl(directUrlFallback), ex.Message);
 
                     if (!await TrySwitchDirectDownloadAsync(session, directDownload, avoidHosts, ct).ConfigureAwait(false))
                         throw;
@@ -3066,7 +3069,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "{hash}: Direct download failed.", directDownload.Hash);
+            if (IsExpectedDownloadFailure(ex))
+            {
+                Logger.LogWarning("{hash}: Direct download unavailable: {reason}", directDownload.Hash, ex.Message);
+                // Throttle for "expected" failures, so they don't spam-retry for thigns like a 404
+                try { await Task.Delay(DownloadBackoff.JitteredFloor(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10)), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
+            else
+            {
+                Logger.LogWarning(ex, "{hash}: Direct download failed.", directDownload.Hash);
+            }
             CompleteOwnedDownload(session, directDownload.Hash, false);
             SetStatus(session, directStatusKey, DownloadStatus.Completed);
         }
