@@ -14,8 +14,9 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Services;
-using LightlessSync.PlayerData.Pairs;
+using System.Numerics;
 
 namespace LightlessSync.UI;
 
@@ -454,7 +455,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     private void DrawGposeControls()
     {
-        _uiSharedService.BigText("GPose Actors");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("GPose Actors",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         ImGuiHelpers.ScaledDummy(5);
         using var indent = ImRaii.PushIndent(10f);
 
@@ -514,7 +521,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     private void DrawDataApplication()
     {
-        _uiSharedService.BigText("Apply Character Appearance");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Apply Character Appearance",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         ImGuiHelpers.ScaledDummy(5);
 
@@ -572,13 +585,14 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         }
                     });
 
-                    ImGuiHelpers.ScaledDummy(5);
-                    ImGui.Separator();
+                    PageLineDivider.Draw("Favorites",
+                        UIColors.Get("LightlessPurple"),
+                        UIColors.Get("LightlessPurple") with { W = 0.30f },
+                        PageLineDividerAlignment.Start);
                     using (var scrollableChild = ImRaii.Child("favorite"))
                     {
                         ImGuiHelpers.ScaledDummy(5);
                         using var totalIndent = ImRaii.PushIndent(5f);
-                        var cursorPos = ImGui.GetCursorPos();
                         max = ImGui.GetWindowContentRegionMax();
                         foreach (var favorite in _filteredFavorites.OrderByDescending(k => k.Value.Favorite.LastDownloaded))
                         {
@@ -756,8 +770,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         UiSharedService.AttachToolTip("You can only refresh all character data from server every minute. Please wait.");
                     }
 
-                    ImGuiHelpers.ScaledDummy(5);
-                    ImGui.Separator();
+                    PageLineDivider.Draw("Your Data",
+                        UIColors.Get("LightlessPurple"),
+                        UIColors.Get("LightlessPurple") with { W = 0.30f },
+                        PageLineDividerAlignment.Start);
 
                     using var child = ImRaii.Child("ownDataChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
                     using var indent = ImRaii.PushIndent(10f);
@@ -900,7 +916,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     private void DrawMcdfExport()
     {
-        _uiSharedService.BigText("Lightless Character Data File Export");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Lightless Character Data File Export",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         DrawHelpFoldout("This feature allows you to pack your character into a MCDF file and manually send it to other people. MCDF files can officially only be imported during GPose through Lightless. " +
             "Be aware that the possibility exists that people write unofficial custom exporters to extract the containing data.");
@@ -947,75 +969,102 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         var startPos = ImGui.GetCursorPosX();
         var maxPos = ImGui.GetWindowContentRegionMax().X;
         var availableWidth = maxPos - startPos;
-        UiSharedService.DrawGrouped(() =>
+
+        var cardDrawList = ImGui.GetWindowDrawList();
+        cardDrawList.ChannelsSplit(2);
+        cardDrawList.ChannelsSetCurrent(1);
+
+        using (ImRaii.Group())
         {
-            ImGui.AlignTextToFramePadding();
-            DrawAddOrRemoveFavorite(data);
+            ImGuiHelpers.ScaledDummy(0, 4f);
+            using var leftPad = ImRaii.PushIndent(8f);
 
-            ImGui.SameLine();
-            var favPos = ImGui.GetCursorPosX();
-
-            ImGui.AlignTextToFramePadding();
-            UiSharedService.ColorText(data.FullId, UiSharedService.GetBoolColor(data.CanBeDownloaded));
-            if (!data.CanBeDownloaded)
+            var btnColW = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowRight).X
+                          + 4f * ImGuiHelpers.GlobalScale;
+            var tableWidth = availableWidth - 8f * ImGuiHelpers.GlobalScale;
+            using var layoutTable = ImRaii.Table("##metaCard", 2, ImGuiTableFlags.None, new Vector2(tableWidth, 0));
+            if (layoutTable)
             {
-                UiSharedService.AttachToolTip("This data is incomplete on the server and cannot be downloaded. Contact the owner so they can fix it. If you are the owner, review the data in the MCD Online tab.");
-            }
+                ImGui.TableSetupColumn("##cardContent", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("##cardButtons", ImGuiTableColumnFlags.WidthFixed, btnColW);
+                ImGui.TableNextRow();
 
-            var offsetFromRight = availableWidth - _uiSharedService.GetIconSize(FontAwesomeIcon.Calendar).X - _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowRight).X
-                - _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Plus).X - ImGui.GetStyle().ItemSpacing.X * 2;
+                
+                ImGui.TableNextColumn();
+                DrawAddOrRemoveFavorite(data);
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                UiSharedService.ColorText(data.FullId, UiSharedService.GetBoolColor(data.CanBeDownloaded));
+                UiSharedService.AttachToolTip(data.CanBeDownloaded
+                    ? $"Last Updated: {data.UpdatedDate}"
+                    : "This data is incomplete on the server and cannot be downloaded. Contact the owner so they can fix it. If you are the owner, review the data in the MCD Online tab.");
 
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(offsetFromRight);
-            _uiSharedService.IconText(FontAwesomeIcon.Calendar);
-            UiSharedService.AttachToolTip($"Last Update: {data.UpdatedDate}");
-
-            ImGui.SameLine();
-            GposeMetaInfoAction((meta) =>
-            {
-                if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowRight))
+                if (canOpen)
                 {
-                    _ = _charaDataManager.ApplyCharaDataToGposeTarget(meta!);
-                }
-            }, $"Apply Character data to {CharaName(selectedGposeActor)}", data, hasValidGposeTarget, false);
-            ImGui.SameLine();
-            GposeMetaInfoAction((meta) =>
-            {
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
-                {
-                    _ = _charaDataManager.SpawnAndApplyData(meta!);
-                }
-            }, "Spawn and Apply Character data", data, hasValidGposeTarget, true);
-
-            using var indent = ImRaii.PushIndent(favPos - startPos);
-
-            if (canOpen)
-            {
-                using (ImRaii.Disabled(_isHandlingSelf))
-                {
-                    if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Open in MCD Online Editor"))
+                    using (ImRaii.Disabled(_isHandlingSelf))
                     {
-                        SelectedDtoId = data.Id;
-                        _openMcdOnlineOnNextRun = true;
+                        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Open in MCD Online Editor"))
+                        {
+                            SelectedDtoId = data.Id;
+                            _openMcdOnlineOnNextRun = true;
+                        }
+                    }
+                    if (_isHandlingSelf)
+                    {
+                        UiSharedService.AttachToolTip("Cannot use MCD Online while having Character Data applied to self.");
                     }
                 }
-                if (_isHandlingSelf)
+
+                var colWidth = ImGui.GetContentRegionAvail().X;
+                if (string.IsNullOrEmpty(data.Description))
+                    UiSharedService.ColorTextWrapped("No description set", ImGuiColors.DalamudGrey, colWidth);
+                else
+                    UiSharedService.TextWrapped(data.Description, colWidth);
+
+                DrawPoseData(data, selectedGposeActor, hasValidGposeTarget);
+
+                
+                ImGui.TableNextColumn();
+                GposeMetaInfoAction((meta) =>
                 {
-                    UiSharedService.AttachToolTip("Cannot use MCD Online while having Character Data applied to self.");
-                }
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowRight))
+                        _ = _charaDataManager.ApplyCharaDataToGposeTarget(meta!);
+                }, $"Apply Character data to {CharaName(selectedGposeActor)}", data, hasValidGposeTarget, false);
+
+                GposeMetaInfoAction((meta) =>
+                {
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
+                        _ = _charaDataManager.SpawnAndApplyData(meta!);
+                }, "Spawn and Apply Character data", data, hasValidGposeTarget, true);
             }
 
-            if (string.IsNullOrEmpty(data.Description))
-            {
-                UiSharedService.ColorTextWrapped("No description set", ImGuiColors.DalamudGrey, availableWidth);
-            }
-            else
-            {
-                UiSharedService.TextWrapped(data.Description, availableWidth);
-            }
+            ImGuiHelpers.ScaledDummy(0, 4f);
+        }
 
-            DrawPoseData(data, selectedGposeActor, hasValidGposeTarget);
-        }, UIColors.Get("LightlessPurple"));
+        
+        var cardPad    = ImGui.GetStyle().ItemInnerSpacing;
+        var cardMin    = ImGui.GetItemRectMin() - cardPad;
+        var cardMax    = ImGui.GetItemRectMax() + cardPad;
+        var cardAccent = UIColors.Get("LightlessPurple");
+        var cardScale  = ImGuiHelpers.GlobalScale;
+        var cardRound  = 6f * cardScale;
+
+        cardDrawList.ChannelsSetCurrent(0);
+
+        var bodyFill = Vector4.Lerp(new Vector4(0.08f, 0.08f, 0.11f, 0.97f), cardAccent, 0.09f);
+        bodyFill.W = 0.97f;
+        cardDrawList.AddRectFilled(cardMin, cardMax, ImGui.GetColorU32(bodyFill), cardRound);
+
+        cardDrawList.AddRectFilled(
+            cardMin,
+            new Vector2(cardMin.X + (3f * cardScale), cardMax.Y),
+            ImGui.GetColorU32(cardAccent with { W = 0.82f }),
+            cardRound,
+            ImDrawFlags.RoundCornersLeft);
+
+        cardDrawList.AddRect(cardMin, cardMax, ImGui.GetColorU32(cardAccent with { W = 0.38f }), cardRound);
+
+        cardDrawList.ChannelsMerge();
     }
 
 
@@ -1083,9 +1132,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     private void DrawSettings()
     {
-        ImGuiHelpers.ScaledDummy(5);
-        _uiSharedService.BigText("Settings");
-        ImGuiHelpers.ScaledDummy(5);
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Settings",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         bool openInGpose = _configService.Current.OpenLightlessHubOnGposeStart;
         if (ImGui.Checkbox("Open Character Data Hub when GPose loads", ref openInGpose))
         {

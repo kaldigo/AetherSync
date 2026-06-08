@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.UI.FreyjaUI;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -11,7 +12,13 @@ internal partial class CharaDataHubUi
 {
     private void DrawNearbyPoses()
     {
-        _uiSharedService.BigText("Poses Nearby");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Poses Nearby",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         DrawHelpFoldout("This tab will show you all Shared World Poses nearby you." + Environment.NewLine + Environment.NewLine
                         + "Shared World Poses are poses in character data that have world data attached to them and are set to shared. "

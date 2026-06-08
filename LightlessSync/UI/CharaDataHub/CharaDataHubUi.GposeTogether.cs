@@ -4,6 +4,7 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Services.CharaData.Models;
+using LightlessSync.UI.FreyjaUI;
 
 namespace LightlessSync.UI;
 
@@ -12,6 +13,9 @@ internal sealed partial class CharaDataHubUi
     private string _joinLobbyId = string.Empty;
     private void DrawGposeTogether()
     {
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
         if (!_charaDataManager.BrioAvailable)
         {
             ImGuiHelpers.ScaledDummy(5);
@@ -26,7 +30,10 @@ internal sealed partial class CharaDataHubUi
             ImGuiHelpers.ScaledDummy(5);
         }
 
-        _uiSharedService.BigText("GPose Together");
+        PageLineDivider.Draw("GPose Together",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         DrawHelpFoldout("GPose together is a way to do multiplayer GPose sessions and collaborations." + UiSharedService.DoubleNewLine
             + "GPose together requires Brio to function. Only Brio is also supported for the actual posing interactions. Attempting to pose using other tools will lead to conflicts and exploding characters." + UiSharedService.DoubleNewLine
             + "To use GPose together you either create or join a GPose Together Lobby. After you and other people have joined, make sure that everyone is on the same map. "
@@ -37,7 +44,10 @@ internal sealed partial class CharaDataHubUi
         using var disabled = ImRaii.Disabled(!_charaDataManager.BrioAvailable || !_uiSharedService.ApiController.IsConnected);
 
         UiSharedService.DistanceSeparator();
-        _uiSharedService.BigText("Lobby Controls");
+        PageLineDivider.Draw("Lobby Controls",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         if (string.IsNullOrEmpty(_charaDataGposeTogetherManager.CurrentGPoseLobbyId))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Create New GPose Together Lobby"))

@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Services.CharaData.Models;
+using LightlessSync.UI.FreyjaUI;
 using System.Numerics;
 
 namespace LightlessSync.UI;
@@ -143,7 +144,10 @@ internal sealed partial class CharaDataHubUi
 
     private void DrawEditCharaDataAccessAndSharing(CharaDataExtendedUpdateDto updateDto)
     {
-        _uiSharedService.BigText("Access and Sharing");
+        PageLineDivider.Draw("Access and Sharing",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         UiSharedService.ScaledNextItemWidth(200);
         var dtoAccessType = updateDto.AccessType;
@@ -198,7 +202,10 @@ internal sealed partial class CharaDataHubUi
 
     private void DrawEditCharaDataAppearance(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
-        _uiSharedService.BigText("Appearance");
+        PageLineDivider.Draw("Appearance",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Set Appearance to Current Appearance"))
         {
@@ -289,7 +296,10 @@ internal sealed partial class CharaDataHubUi
 
     private void DrawEditCharaDataGeneral(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
-        _uiSharedService.BigText("General");
+        PageLineDivider.Draw("General",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         string code = dataDto.FullId;
 
         ImGui.AlignTextToFramePadding();
@@ -406,7 +416,10 @@ internal sealed partial class CharaDataHubUi
 
     private void DrawEditCharaDataPoses(CharaDataExtendedUpdateDto updateDto)
     {
-        _uiSharedService.BigText("Poses");
+        PageLineDivider.Draw("Poses",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
         var poseCount = updateDto.PoseList.Count();
         using (ImRaii.Disabled(poseCount >= _maxPoses))
         {
@@ -566,7 +579,13 @@ internal sealed partial class CharaDataHubUi
 
     private void DrawMcdOnline()
     {
-        _uiSharedService.BigText("Lightless Character Data Online");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Lightless Character Data Online",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         DrawHelpFoldout("In this tab you can create, view and edit your own Lightless Character Data that is stored on the server." + Environment.NewLine + Environment.NewLine
             + "Lightless Character Data Online functions similar to the previous MCDF standard for exporting your character, except that you do not have to send a file to the other person but solely a code." + Environment.NewLine + Environment.NewLine
@@ -589,8 +608,15 @@ internal sealed partial class CharaDataHubUi
 
         var tableWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
         var scale = ImGuiHelpers.GlobalScale;
+        var tableAccent = UIColors.Get("LightlessPurple");
+        using var tRowBg    = ImRaii.PushColor(ImGuiCol.TableRowBg,      new Vector4(0.09f, 0.09f, 0.12f, 0.95f));
+        using var tRowBgAlt = ImRaii.PushColor(ImGuiCol.TableRowBgAlt,   new Vector4(0.11f, 0.10f, 0.14f, 0.95f));
+        using var tHeaderBg = ImRaii.PushColor(ImGuiCol.TableHeaderBg,   Vector4.Lerp(new Vector4(0.12f, 0.09f, 0.18f, 0.98f), tableAccent, 0.22f));
+        using var tBorderLt = ImRaii.PushColor(ImGuiCol.TableBorderLight, tableAccent with { W = 0.20f });
+        using var tBorderSt = ImRaii.PushColor(ImGuiCol.TableBorderStrong, tableAccent with { W = 0.42f });
         using (var table = ImRaii.Table("Own Character Data", 6,
-            ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY | ImGuiTableFlags.BordersInnerV,
+            ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY
+            | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter,
             new Vector2(tableWidth, 140 * scale)))
         {
             if (table)
@@ -605,22 +631,25 @@ internal sealed partial class CharaDataHubUi
                 ImGui.TableHeadersRow();
 
                 // ── filter row ──────────────────────────────────────────────
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
-                ImGui.TableNextColumn();
-                ImGui.Checkbox("###createOnlyShowfav", ref _createOnlyShowFav);
-                UiSharedService.AttachToolTip("Filter: favorites only");
-                ImGui.TableNextColumn();
-                ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
-                ImGui.InputTextWithHint("###createFilterCode", "Filter by code", ref _createCodeFilter, 200);
-                ImGui.TableNextColumn();
-                ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
-                ImGui.InputTextWithHint("###createFilterDesc", "Filter by description", ref _createDescFilter, 200);
-                ImGui.TableNextColumn();
-                ImGui.Checkbox("###createShowNotDl", ref _createOnlyShowNotDownloadable);
-                UiSharedService.AttachToolTip("Filter: not downloadable only");
-                ImGui.TableNextColumn();
-                ImGui.Dummy(new(0, 0));
+                using (SettingsInput.PushStyle())
+                {
+                    ImGui.TableNextColumn();
+                    ImGui.Dummy(new(0, 0));
+                    ImGui.TableNextColumn();
+                    ImGui.Checkbox("###createOnlyShowfav", ref _createOnlyShowFav);
+                    UiSharedService.AttachToolTip("Filter: favorites only");
+                    ImGui.TableNextColumn();
+                    ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
+                    ImGui.InputTextWithHint("###createFilterCode", "Filter by code", ref _createCodeFilter, 200);
+                    ImGui.TableNextColumn();
+                    ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
+                    ImGui.InputTextWithHint("###createFilterDesc", "Filter by description", ref _createDescFilter, 200);
+                    ImGui.TableNextColumn();
+                    ImGui.Checkbox("###createShowNotDl", ref _createOnlyShowNotDownloadable);
+                    UiSharedService.AttachToolTip("Filter: not downloadable only");
+                    ImGui.TableNextColumn();
+                    ImGui.Dummy(new(0, 0));
+                }
 
                 // ── data rows ───────────────────────────────────────────────
                 foreach (var entry in _charaDataManager.OwnCharaData.Values
@@ -753,8 +782,11 @@ internal sealed partial class CharaDataHubUi
             UiSharedService.ColorTextWrapped(_charaDataManager.DataCreationTask.Result.Output, color);
         }
 
-        ImGuiHelpers.ScaledDummy(10);
-        ImGui.Separator();
+        ImGuiHelpers.ScaledDummy(4);
+        PageLineDivider.Draw("Edit Entry",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         var charaDataEntries = _charaDataManager.OwnCharaData.Count;
         if (charaDataEntries != _dataEntries && _selectNewEntry && _charaDataManager.OwnCharaData.Any())
@@ -911,7 +943,6 @@ internal sealed partial class CharaDataHubUi
                 }
             }
 
-            ImGui.Separator();
             ImGuiHelpers.ScaledDummy(5);
         });
     }
