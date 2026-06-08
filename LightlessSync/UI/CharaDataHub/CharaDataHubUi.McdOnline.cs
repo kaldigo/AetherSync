@@ -133,13 +133,16 @@ internal sealed partial class CharaDataHubUi
 
         using var child = ImRaii.Child("editChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
 
-        DrawEditCharaDataGeneral(dataDto, updateDto);
-        ImGuiHelpers.ScaledDummy(5);
-        DrawEditCharaDataAccessAndSharing(updateDto);
-        ImGuiHelpers.ScaledDummy(5);
-        DrawEditCharaDataAppearance(dataDto, updateDto);
-        ImGuiHelpers.ScaledDummy(5);
-        DrawEditCharaDataPoses(updateDto);
+        DrawThemedCard(() =>
+        {
+            DrawEditCharaDataGeneral(dataDto, updateDto);
+            ImGuiHelpers.ScaledDummy(5);
+            DrawEditCharaDataAccessAndSharing(updateDto);
+            ImGuiHelpers.ScaledDummy(5);
+            DrawEditCharaDataAppearance(dataDto, updateDto);
+            ImGuiHelpers.ScaledDummy(5);
+            DrawEditCharaDataPoses(updateDto);
+        });
     }
 
     private void DrawEditCharaDataAccessAndSharing(CharaDataExtendedUpdateDto updateDto)
@@ -292,6 +295,50 @@ internal sealed partial class CharaDataHubUi
             ImGui.SameLine(pos + 10f * ImGuiHelpers.GlobalScale);
             UiSharedService.ColorTextWrapped("New data was set. It may contain files that require to be uploaded (will happen on Saving to server)", UIColors.Get("LightlessYellow"));
         }
+    }
+
+    // Wraps content in a themed card: dark body fill, left purple accent bar, subtle border.
+    // The card stays fully inside the content region; content is inset by padding.
+    private static void DrawThemedCard(Action content)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var padX = 10f * scale;
+        var padY = 8f * scale;
+
+        var availableWidth = ImGui.GetContentRegionAvail().X;
+        var cardMin = ImGui.GetCursorScreenPos();
+
+        var cardDrawList = ImGui.GetWindowDrawList();
+        cardDrawList.ChannelsSplit(2);
+        cardDrawList.ChannelsSetCurrent(1); // content layer
+
+        // inset content cursor by padding (leave room for accent bar + border)
+        ImGui.SetCursorScreenPos(new Vector2(cardMin.X + padX, cardMin.Y + padY));
+        float contentBottom;
+        using (ImRaii.Group())
+        {
+            // constrain wrap/clip width so content never spills past the card's right padding
+            ImGui.PushTextWrapPos(cardMin.X + availableWidth - padX);
+            content.Invoke();
+            ImGui.PopTextWrapPos();
+            contentBottom = ImGui.GetItemRectMax().Y;
+        }
+
+        var cardMax = new Vector2(cardMin.X + availableWidth, contentBottom + padY);
+        var cardAccent = UIColors.Get("LightlessPurple");
+        var cardRound = 6f * scale;
+
+        cardDrawList.ChannelsSetCurrent(0);
+        var bodyFill = Vector4.Lerp(new Vector4(0.08f, 0.08f, 0.11f, 0.97f), cardAccent, 0.09f);
+        bodyFill.W = 0.97f;
+        cardDrawList.AddRectFilled(cardMin, cardMax, ImGui.GetColorU32(bodyFill), cardRound);
+        cardDrawList.AddRectFilled(cardMin, new Vector2(cardMin.X + (3f * scale), cardMax.Y), ImGui.GetColorU32(cardAccent with { W = 0.82f }), cardRound, ImDrawFlags.RoundCornersLeft);
+        cardDrawList.AddRect(cardMin, cardMax, ImGui.GetColorU32(cardAccent with { W = 0.38f }), cardRound);
+        cardDrawList.ChannelsMerge();
+
+        // advance the layout cursor below the card
+        ImGui.SetCursorScreenPos(new Vector2(cardMin.X, cardMax.Y));
+        ImGui.Dummy(new Vector2(availableWidth, 0));
     }
 
     private void DrawEditCharaDataGeneral(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
