@@ -2480,7 +2480,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         foreach (var download in session.Downloads)
         {
-            if (!string.IsNullOrEmpty(download.DirectDownloadUrl) && allowDirectDownloads)
+            if (allowDirectDownloads && HasDirectDownloadCandidate(download))
                 directDownloads.Add(download);
             else
                 batchDownloads.Add(download);
@@ -2647,7 +2647,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Task directTask = directDownloads.Count == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(directDownloads, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, rawSizeLookup, decompressionTasks, decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
+                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, decompressionTasks, decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
 
         Task<bool[]> dedupWaitTask = waitTasks.Count == 0
             ? Task.FromResult(Array.Empty<bool>())
@@ -3168,6 +3168,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         return false;
     }
 
+    private static bool HasDirectDownloadCandidate(DownloadFileTransfer download)
+        => !string.IsNullOrEmpty(download.DirectDownloadUrl)
+            || download.DerivedFiles.Any(static derived =>
+                derived.Size > 0
+                && string.Equals(derived.Kind, LightlessFiles.Derived_Xuastc, StringComparison.OrdinalIgnoreCase)
+                && derived.DirectUrls is { Count: > 0 });
+
     private bool ShouldUseXuastcDerivedDirect(
         DownloadFileTransfer directDownload,
         (string Extension, string GamePath) replacement,
@@ -3200,19 +3207,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         DownloadSession session,
         DownloadFileTransfer directDownload,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
-        IReadOnlyDictionary<string, long> rawSizeLookup,
         TrackedTaskCollection decompressionTasks,
         SemaphoreSlim decompressionLimiter,
         CancellationToken ct,
         bool skipDownscale,
         bool skipDecimation)
     {
-        if (!ShouldUseDirectDownloads() || string.IsNullOrEmpty(directDownload.DirectDownloadUrl))
+        if (!ShouldUseDirectDownloads())
         {
-            Logger.LogWarning("{hash}: Direct download not usable (no URL / direct disabled); failing.", directDownload.Hash);
+            Logger.LogWarning("{hash}: Direct download not usable (direct disabled); failing.", directDownload.Hash);
             CompleteOwnedDownload(session, directDownload.Hash, false);
-            if (!string.IsNullOrWhiteSpace(directDownload.DirectDownloadUrl))
-                SetStatus(session, directDownload.DirectDownloadUrl, DownloadStatus.Completed);
             return;
         }
 
@@ -3224,7 +3228,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        var directStatusKey = directDownload.DirectDownloadUrl!;
+        var directStatusKey = GetDirectDownloadStatusKey(directDownload);
         var progress = CreateInlineProgress(bytes => AddTransferredBytes(session, directStatusKey, bytes));
         if (await TryProcessXuastcDerivedDirectAsync(
                 session,
@@ -3236,6 +3240,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 ct,
                 skipDownscale).ConfigureAwait(false))
         {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(directDownload.DirectDownloadUrl))
+        {
+            Logger.LogWarning("{hash}: Direct download not usable (no canonical URL); failing.", directDownload.Hash);
+            CompleteOwnedDownload(session, directDownload.Hash, false);
+            SetStatus(session, directStatusKey, DownloadStatus.Completed);
             return;
         }
 
@@ -3336,6 +3348,33 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 TryDeleteDownloadArtifacts(tempFilename);
             }
         }
+    }
+
+    private static string GetDirectDownloadStatusKey(DownloadFileTransfer download)
+    {
+        if (!string.IsNullOrEmpty(download.DirectDownloadUrl))
+        {
+            return download.DirectDownloadUrl;
+        }
+
+        foreach (var derived in download.DerivedFiles)
+        {
+            var urls = derived.DirectUrls;
+            if (urls == null)
+            {
+                continue;
+            }
+
+            foreach (var url in urls)
+            {
+                if (!string.IsNullOrWhiteSpace(url))
+                {
+                    return url;
+                }
+            }
+        }
+
+        return download.Hash;
     }
 
     private async Task<bool> TrySwitchDirectDownloadAsync(
