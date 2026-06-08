@@ -11,6 +11,10 @@ namespace LightlessSync.UI;
 internal sealed partial class CharaDataHubUi
 {
     private string _joinLobbyId = string.Empty;
+
+    /// <summary>
+    /// Draws Gpose Together section of the UI, which includes lobby creation and joining, user list and character assignment for users in the lobby.
+    /// </summary>
     private void DrawGposeTogether()
     {
         using var chromeScope = SettingsPageChromeScope.Push();
@@ -48,6 +52,7 @@ internal sealed partial class CharaDataHubUi
             UIColors.Get("LightlessPurple"),
             UIColors.Get("LightlessPurple") with { W = 0.30f },
             PageLineDividerAlignment.Start);
+        // If not in a lobby, show options to create or join a lobby. If in a lobby, show lobby id and option to leave.
         if (string.IsNullOrEmpty(_charaDataGposeTogetherManager.CurrentGPoseLobbyId))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Create New GPose Together Lobby"))
@@ -129,13 +134,20 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
+    /// <summary>
+    /// Draws a lobby user entry in the GPose Together UI.
+    /// </summary>
+    /// <param name="user">The lobby user data.</param>
+    /// <param name="gposeCharas">The list of GPose characters.</param>
     private void DrawLobbyUser(GposeLobbyUserData user,
         IEnumerable<Dalamud.Game.ClientState.Objects.Types.ICharacter?> gposeCharas)
     {
         using var id = ImRaii.PushId(user.UserData.UID);
         using var indent = ImRaii.PushIndent(5f);
-        var sameMapAndServer = _charaDataGposeTogetherManager.IsOnSameMapAndServer(user);
+        var (SameMap, SameServer, SameEverything) = _charaDataGposeTogetherManager.IsOnSameMapAndServer(user);
         var width = ImGui.GetContentRegionAvail().X - 5;
+
+        // User info and actions
         UiSharedService.DrawGrouped(() =>
         {
             var availWidth = ImGui.GetContentRegionAvail().X;
@@ -157,7 +169,7 @@ internal sealed partial class CharaDataHubUi
             }
             UiSharedService.AttachToolTip("Apply newly received character data to selected actor." + UiSharedService.TooltipSeparator + "Note: If the button is grayed out, the latest data has already been applied.");
             ImGui.SameLine();
-            using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || sameMapAndServer.SameEverything))
+            using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || SameEverything))
             {
                 if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
                 {
@@ -177,23 +189,23 @@ internal sealed partial class CharaDataHubUi
             UiSharedService.AttachToolTip(user.WorldDataDescriptor + UiSharedService.TooltipSeparator);
 
             ImGui.SameLine();
-            _uiSharedService.IconText(FontAwesomeIcon.Map, sameMapAndServer.SameMap ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
+            _uiSharedService.IconText(FontAwesomeIcon.Map, SameMap ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
             if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && user.WorldData != null)
             {
                 _dalamudUtilService.SetMarkerAndOpenMap(new(user.WorldData.Value.PositionX, user.WorldData.Value.PositionY, user.WorldData.Value.PositionZ), user.Map);
             }
-            UiSharedService.AttachToolTip((sameMapAndServer.SameMap ? "You are on the same map." : "You are not on the same map.") + UiSharedService.TooltipSeparator
+            UiSharedService.AttachToolTip((SameMap ? "You are on the same map." : "You are not on the same map.") + UiSharedService.TooltipSeparator
                 + "Note: Click to open the users location on your map." + Environment.NewLine
                 + "Note: For GPose synchronization to work properly, you must be on the same map.");
 
             ImGui.SameLine();
-            _uiSharedService.IconText(FontAwesomeIcon.Globe, sameMapAndServer.SameServer ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
-            UiSharedService.AttachToolTip((sameMapAndServer.SameMap ? "You are on the same server." : "You are not on the same server.") + UiSharedService.TooltipSeparator
+            _uiSharedService.IconText(FontAwesomeIcon.Globe, SameServer ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
+            UiSharedService.AttachToolTip((SameMap ? "You are on the same server." : "You are not on the same server.") + UiSharedService.TooltipSeparator
                 + "Note: GPose synchronization is not dependent on the current server, but you will have to spawn a character for the other lobby users.");
 
             ImGui.SameLine();
-            _uiSharedService.IconText(FontAwesomeIcon.Running, sameMapAndServer.SameEverything ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
-            UiSharedService.AttachToolTip(sameMapAndServer.SameEverything ? "You are in the same instanced area." : "You are not the same instanced area." + UiSharedService.TooltipSeparator +
+            _uiSharedService.IconText(FontAwesomeIcon.Running, SameEverything ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
+            UiSharedService.AttachToolTip(SameEverything ? "You are in the same instanced area." : "You are not the same instanced area." + UiSharedService.TooltipSeparator +
                 "Note: Users not in your instance, but on the same map, will be drawn as floating wisps." + Environment.NewLine
                 + "Note: GPose synchronization is not dependent on the current instance, but you will have to spawn a character for the other lobby users.");
 

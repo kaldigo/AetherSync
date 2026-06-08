@@ -8,6 +8,12 @@ namespace LightlessSync.UI;
 
 internal sealed partial class CharaDataHubUi
 {
+    /// <summary>
+    /// Gets the user-friendly string representation of the AccessTypeDto.
+    /// </summary>
+    /// <param name="dto">The AccessTypeDto to convert.</param>
+    /// <returns>The user-friendly string representation.</returns>
+    /// <exception cref="NotSupportedException"></exception>
     private static string GetAccessTypeString(AccessTypeDto dto) => dto switch
     {
         AccessTypeDto.AllPairs => "All Pairs",
@@ -17,6 +23,12 @@ internal sealed partial class CharaDataHubUi
         _ => throw new NotSupportedException()
     };
 
+    /// <summary>
+    /// Gets the user-friendly string representation of the ShareTypeDto.
+    /// </summary>
+    /// <param name="dto">The ShareTypeDto to convert.</param>
+    /// <returns>The user-friendly string representation.</returns>
+    /// <exception cref="NotSupportedException"></exception>
     private static string GetShareTypeString(ShareTypeDto dto) => dto switch
     {
         ShareTypeDto.Private => "Code Only",
@@ -24,6 +36,11 @@ internal sealed partial class CharaDataHubUi
         _ => throw new NotSupportedException()
     };
 
+    /// <summary>
+    /// Get world data tooltip text for a given PoseEntryExtended.
+    /// </summary>
+    /// <param name="poseEntry">PoseEntryExteneded entry</param>
+    /// <returns>World data descriptor</returns>
     private static string GetWorldDataTooltipText(PoseEntryExtended poseEntry)
     {
         if (!poseEntry.HasWorldData) return "This Pose has no world data attached.";
@@ -31,6 +48,14 @@ internal sealed partial class CharaDataHubUi
     }
 
 
+    /// <summary>
+    /// Gpose action wrapper that handles tooltip and disabled state based on the validity of the gpose target and presence of meta info.
+    /// </summary>
+    /// <param name="gposeActionDraw">The action to draw the GPose UI element.</param>
+    /// <param name="actionDescription">The description of the action.</param>
+    /// <param name="dto">The character data meta info extended DTO.</param>
+    /// <param name="hasValidGposeTarget">Indicates if there is a valid GPose target.</param>
+    /// <param name="isSpawning">Indicates if the character is being spawned.</param>
     private void GposeMetaInfoAction(Action<CharaDataMetaInfoExtendedDto?> gposeActionDraw, string actionDescription, CharaDataMetaInfoExtendedDto? dto, bool hasValidGposeTarget, bool isSpawning)
     {
         StringBuilder sb = new();
@@ -86,14 +111,20 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
+    /// <summary>
+    /// Gpose action wrapper that handles tooltip and disabled state based on the validity of the gpose target.
+    /// </summary>
+    /// <param name="poseActionDraw">The action to draw the GPose UI element.</param>
+    /// <param name="poseDescription">The description of the pose.</param>
+    /// <param name="hasValidGposeTarget">Indicates if there is a valid GPose target.</param>
     private void GposePoseAction(Action poseActionDraw, string poseDescription, bool hasValidGposeTarget)
     {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new();
 
         sb.AppendLine(poseDescription);
         bool isDisabled = false;
 
-        void AddErrorStart(StringBuilder sb)
+        static void AddErrorStart(StringBuilder sb)
         {
             sb.Append(UiSharedService.TooltipSeparator);
             sb.AppendLine("Cannot execute:");
@@ -129,6 +160,10 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
+    /// <summary>
+    /// Sets the window size constraints based on whether the UI is being rendered in the GPose tab or not.
+    /// </summary>
+    /// <param name="inGposeTab">Indicates if the UI is being rendered in the GPose tab.</param>
     private void SetWindowSizeConstraints(bool? inGposeTab = null)
     {
         SizeConstraints = new()
@@ -138,7 +173,10 @@ internal sealed partial class CharaDataHubUi
         };
     }
 
-    private void UpdateFilteredFavorites()
+    /// <summary>
+    /// Updates filtered favorites based on the current filter criteria asynchronously.
+    /// </summary>
+    private void UpdateFilteredFavoritesAsync()
     {
         _ = Task.Run(async () =>
         {
@@ -170,9 +208,12 @@ internal sealed partial class CharaDataHubUi
             }
 
             _filteredFavorites = newFiltered;
-        });
+        }, _closalCts.Token);
     }
 
+    /// <summary>
+    /// Updates the filtered "Shared With You" items based on the current filter criteria.
+    /// </summary>
     private void UpdateFilteredItems()
     {
         if (_charaDataManager.GetSharedWithYouTask == null)

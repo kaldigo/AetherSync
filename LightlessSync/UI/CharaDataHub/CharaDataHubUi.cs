@@ -20,6 +20,10 @@ using System.Numerics;
 
 namespace LightlessSync.UI;
 
+/// <summary>
+/// Chara Data hub UI, its used for the sending and applying of character data of Lightless.
+/// It's mostly used for Gpose related features, but also has some general features for managing character data and favorites.
+/// </summary>
 internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 {
     private const int _maxPoses = 10;
@@ -173,6 +177,11 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     private bool _openDataApplicationShared = false;
 
+    /// <summary>
+    /// Helper for abbreviating character names.
+    /// </summary>
+    /// <param name="name">The character name to abbreviate.</param>
+    /// <returns>The abbreviated character name.</returns>
     public string CharaName(string name)
     {
         if (_abbreviateCharaName)
@@ -184,6 +193,9 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         return name;
     }
 
+    /// <summary>
+    /// On closeing the UI, resets all fields to their default state.
+    /// </summary>
     public override void OnClose()
     {
         if (_disableUI)
@@ -206,12 +218,19 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _hasValidGposeTarget = false;
     }
 
+    /// <summary>
+    /// On opening the UI, resets the GPose Information and recreates the cancellation token.
+    /// </summary>
     public override void OnOpen()
     {
         _closalCts = _closalCts.CancelRecreate();
         _ = UpdateGposeTargetAsync();
     }
 
+    /// <summary>
+    /// Updates the current GPose target by checking the game state and the object table asynchronously.
+    /// </summary>
+    /// <returns>The task representing the asynchronous operation.</returns>
     private async Task UpdateGposeTargetAsync()
     {
         if (_gposeCheckRunning) return;
@@ -235,6 +254,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Disposes of the entire Data Hub UI
+    /// </summary>
+    /// <param name="disposing"></param>
     protected override void Dispose(bool disposing)
     {
         if (disposing)
@@ -248,6 +271,9 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         base.Dispose(disposing);
     }
 
+    /// <summary>
+    /// Draws the entire UI of the Character Data Hub.
+    /// </summary>
     protected override void DrawInternal()
     {
         var drawList = ImGui.GetWindowDrawList();
@@ -274,7 +300,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         if (DateTime.UtcNow.Subtract(_lastFavoriteUpdateTime).TotalSeconds > 2)
         {
             _lastFavoriteUpdateTime = DateTime.UtcNow;
-            UpdateFilteredFavorites();
+            UpdateFilteredFavoritesAsync();
         }
 
         // Handled asynchronously via FrameworkUpdateMessage cache
@@ -420,17 +446,29 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         selune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
     }
 
+    /// <summary>
+    /// Draws the add or remove favorite button for the given character data full dto.
+    /// </summary>
+    /// <param name="dto"></param>
     private void DrawAddOrRemoveFavorite(CharaDataFullDto dto)
     {
         DrawFavorite(dto.Uploader.UID + ":" + dto.Id);
     }
 
+    /// <summary>
+    /// Draws the add or remove favorite button for the given character data meta info.
+    /// </summary>
+    /// <param name="dto"></param>
     private void DrawAddOrRemoveFavorite(CharaDataMetaInfoExtendedDto? dto)
     {
         if (dto == null) return;
         DrawFavorite(dto.FullId);
     }
 
+    /// <summary>
+    /// Draws favorite icon for the given id.
+    /// </summary>
+    /// <param name="id">The id of the character for which to draw the favorite icon.</param>
     private void DrawFavorite(string id)
     {
         bool isFavorite = _configService.Current.FavoriteCodes.TryGetValue(id, out var favorite);
@@ -453,6 +491,9 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Draws the controls related to GPose actors, allowing users to select a GPose target, see which characters in GPose are currently handled by Lightless Sync and apply or revert data to them.
+    /// </summary>
     private void DrawGposeControls()
     {
         using var chromeScope = SettingsPageChromeScope.Push();
@@ -519,8 +560,12 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Draws the data application controls.
+    /// </summary>
     private void DrawDataApplication()
     {
+        // Pushing styles of the settings page to match it
         using var chromeScope = SettingsPageChromeScope.Push();
         using var buttonScope = SettingsActionButtonScope.Push();
 
@@ -529,6 +574,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             UIColors.Get("LightlessPurple") with { W = 0.30f },
             PageLineDividerAlignment.Start);
 
+        // Spacing
         ImGuiHelpers.ScaledDummy(5);
 
         if (_uiSharedService.IsInGpose)
@@ -544,8 +590,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             UiSharedService.DrawGroupedCenteredColorText("Applying data is only available in GPose with a valid selected GPose target.", UIColors.Get("LightlessYellow"), 350);
         }
 
+        // Spacing
         ImGuiHelpers.ScaledDummy(10);
 
+        // Tabs for different application methods
         var dataAppOptions = new List<UiSharedService.TabOption<DataApplicationTab>>
         {
             new("Favorites", DataApplicationTab.Favorites),
@@ -555,12 +603,14 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             new("From MCDF", DataApplicationTab.FromMcdf)
         };
 
+        // Disable tabs that require GPose when not in GPose
         UiSharedService.Tab("DataApplicationTabs", dataAppOptions, ref _selectedDataApplicationTab);
 
         ImGuiHelpers.ScaledDummy(4f);
 
         switch (_selectedDataApplicationTab)
         {
+            // Favorites tab, where users can see and apply their favorited codes, as well as manage them by adding custom descriptions or removing them from favorites
             case DataApplicationTab.Favorites:
                 using (var id = ImRaii.PushId("byFavorite"))
                 {
@@ -589,11 +639,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         UIColors.Get("LightlessPurple"),
                         UIColors.Get("LightlessPurple") with { W = 0.30f },
                         PageLineDividerAlignment.Start);
+                    
                     using (var scrollableChild = ImRaii.Child("favorite"))
                     {
                         ImGuiHelpers.ScaledDummy(5);
                         using var totalIndent = ImRaii.PushIndent(5f);
                         max = ImGui.GetWindowContentRegionMax();
+                        // Order by last downloaded, so the most recently used ones are at the top, making it more likely for users to find the one they want to apply quickly
                         foreach (var favorite in _filteredFavorites.OrderByDescending(k => k.Value.Favorite.LastDownloaded))
                         {
                             UiSharedService.DrawGrouped(() =>
@@ -678,6 +730,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 break;
 
             case DataApplicationTab.Code:
+                // Code application tab, where users can input a code to apply data
                 using (var id = ImRaii.PushId("byCodeTab"))
                 {
                     using var child = ImRaii.Child("sharedWithYouByCode", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
@@ -750,6 +803,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 break;
 
             case DataApplicationTab.YourOwn:
+                // Your own data tab, where users can see and apply their own uploaded data
                 using (var id = ImRaii.PushId("yourOwnTab"))
                 {
                     DrawHelpFoldout("You can apply character data you created yourself in this tab. If the list is not populated press on \"Download your Character Data\"." + Environment.NewLine + Environment.NewLine
@@ -789,6 +843,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 break;
 
             case DataApplicationTab.SharedWithYou:
+                // Shared with you Tab, shows the information of characters that been shared with you
                 using (var id = ImRaii.PushId("sharedWithYouTab"))
                 {
                     DrawHelpFoldout("You can apply character data shared with you implicitly in this tab. Shared Character Data are Character Data entries that have \"Sharing\" set to \"Shared\" and you have access through those by meeting the access restrictions, " +
@@ -813,6 +868,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
                     ImGuiHelpers.ScaledDummy(4);
 
+                    // Filtering the shared data with the given settings
                     if (_filteredDict == null && _charaDataManager.GetSharedWithYouTask == null)
                     {
                         _filteredDict = _charaDataManager.SharedWithYouData
@@ -826,8 +882,9 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                             .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToDictionary();
                     }
 
-                    using var child = ImRaii.Child("sharedWithYouChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+                    using var child = ImRaii.Child("sharedWithYouChild", new(0, 0), border: false, ImGuiWindowFlags.AlwaysAutoResize);
                     ImGuiHelpers.ScaledDummy(2);
+                    // For each filtered entry, draw a card to show information of it.
                     foreach (var entry in _filteredDict ?? [])
                     {
                         UiSharedService.DrawTree($"{entry.Key} - [{entry.Value.Count} Character Data Sets]##{entry.Key}", () =>
@@ -843,6 +900,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 break;
 
             case DataApplicationTab.FromMcdf:
+                // From MCDF Tab, lets you load in characters with an MCDF file
                 using (var id = ImRaii.PushId("applyMcdfTab"))
                 {
                     using var child = ImRaii.Child("applyMcdf", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
@@ -914,8 +972,12 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Draws MCDF Export page
+    /// </summary>
     private void DrawMcdfExport()
     {
+        // Applies the UI style of the Setings page into the MCDF Export Page.
         using var chromeScope = SettingsPageChromeScope.Push();
         using var buttonScope = SettingsActionButtonScope.Push();
 
@@ -924,6 +986,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             UIColors.Get("LightlessPurple") with { W = 0.30f },
             PageLineDividerAlignment.Start);
 
+        // Makes an foldout to not clutter up the screen with text if not needed
         DrawHelpFoldout("This feature allows you to pack your character into a MCDF file and manually send it to other people. MCDF files can officially only be imported during GPose through Lightless. " +
             "Be aware that the possibility exists that people write unofficial custom exporters to extract the containing data.");
 
@@ -961,6 +1024,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Draws a card with the given character data information and application controls.
+    /// </summary>
+    /// <param name="selectedGposeActor">The currently selected GPose actor.</param>
+    /// <param name="hasValidGposeTarget">Indicates if there is a valid GPose target.</param>
+    /// <param name="data">The character data to display.</param>
+    /// <param name="canOpen">Indicates if the data can be opened in the MCD Online Editor.</param>
     private void DrawMetaInfoData(string selectedGposeActor, bool hasValidGposeTarget, CharaDataMetaInfoExtendedDto data, bool canOpen = false)
     {
         ImGuiHelpers.ScaledDummy(5);
@@ -1041,7 +1111,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(0, 4f);
         }
 
-        
+        // Drawing the card background after drawing the content, so the buttons are on top of the card background.
         var cardPad    = ImGui.GetStyle().ItemInnerSpacing;
         var cardMin    = ImGui.GetItemRectMin() - cardPad;
         var cardMax    = ImGui.GetItemRectMax() + cardPad;
@@ -1064,22 +1134,32 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         cardDrawList.AddRect(cardMin, cardMax, ImGui.GetColorU32(cardAccent with { W = 0.38f }), cardRound);
 
+        // Merging the draw list channels back together to render the card background behind the content.
         cardDrawList.ChannelsMerge();
     }
 
 
+    /// <summary>
+    /// Draws pose data information and application controls for a given character data meta info.
+    /// </summary>
+    /// <param name="metaInfo">The character data meta info.</param>
+    /// <param name="actor">The GPose actor.</param>
+    /// <param name="hasValidGposeTarget">Indicates if there is a valid GPose target.</param>
     private void DrawPoseData(CharaDataMetaInfoExtendedDto? metaInfo, string actor, bool hasValidGposeTarget)
     {
+        // If there is no pose data, return early to not draw anything.
         if (metaInfo == null || !metaInfo.HasPoses) return;
 
         bool isInGpose = _uiSharedService.IsInGpose;
         var start = ImGui.GetCursorPosX();
+        // For each pose, draw icons to indicate if pose data and world data is available, and application controls depending on the context (in GPose or not).
         foreach (var item in metaInfo.PoseExtended)
         {
             if (!item.HasPoseData) continue;
 
             float DrawIcon(float s)
             {
+                // Draw the pose data and world data availability icons, with a special effect if world data is available to make it more visible.
                 ImGui.SetCursorPosX(s);
                 var posX = ImGui.GetCursorPosX();
                 _uiSharedService.IconText(item.HasWorldData ? FontAwesomeIcon.Circle : FontAwesomeIcon.Running);
@@ -1097,6 +1177,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 return ImGui.GetCursorPosX();
             }
 
+            // Generate the tooltip text based on the available data and context, and draw the application controls for the pose data.
             string tooltip = string.IsNullOrEmpty(item.Description) ? "No description set" : "Pose Description: " + item.Description;
             if (!isInGpose)
             {
@@ -1127,11 +1208,15 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 ImGui.SameLine();
             }
         }
-        if (metaInfo.PoseExtended.Any()) ImGui.NewLine();
+        if (metaInfo.PoseExtended.Count != 0) ImGui.NewLine();
     }
 
+    /// <summary>
+    /// Draws the settings UI for the character data hub.
+    /// </summary>
     private void DrawSettings()
     {
+        // Applies the UI style of the Settings page into the Settings UI of character data hub.
         using var chromeScope = SettingsPageChromeScope.Push();
         using var buttonScope = SettingsActionButtonScope.Push();
 
@@ -1177,6 +1262,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _uiSharedService.DrawHelpText("Use this if the Load or Save MCDF file dialog does not open");
     }
 
+    /// <summary>
+    /// Draws a foldout with the given text if the user has enabled help texts in the settings.
+    /// </summary>
+    /// <param name="text">The text to display in the foldout.</param>
     private void DrawHelpFoldout(string text)
     {
         if (_configService.Current.ShowHelpTexts)
@@ -1189,6 +1278,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         }
     }
 
+    /// <summary>
+    /// Disables the UI if the given condition is true, executes the provided draw action, and then re-enables the UI if it was disabled.
+    /// </summary>
+    /// <param name="drawAction"></param>
     private void DisableDisabled(Action drawAction)
     {
         if (_disableUI) ImGui.EndDisabled();

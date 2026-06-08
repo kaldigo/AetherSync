@@ -10,6 +10,9 @@ namespace LightlessSync.UI;
 
 internal partial class CharaDataHubUi
 {
+    /// <summary>
+    /// Draws the "Poses Nearby" tab of the CharaDataHub, which shows all nearby shared world poses and allows interaction with them.
+    /// </summary>
     private void DrawNearbyPoses()
     {
         using var chromeScope = SettingsPageChromeScope.Push();
@@ -113,6 +116,7 @@ internal partial class CharaDataHubUi
             var circleOriginX = ImGui.GetWindowContentRegionMax().X - circleDiameter - pos.X;
             float circleOffsetY = 0;
 
+            // Draw the pose information and interaction buttons
             UiSharedService.DrawGrouped(() =>
             {
                 string? userNote = _serverConfigurationManager.GetNoteForUid(pose.Key.MetaInfo.Uploader.UID);
@@ -167,6 +171,8 @@ internal partial class CharaDataHubUi
                 wasAnythingHovered = true;
                 _nearbyHovered = pose.Key;
             }
+
+            // Draw the wisp in the world
             var drawList = ImGui.GetWindowDrawList();
             var circleRadius = circleDiameter / 2f;
             var windowPos = ImGui.GetWindowPos();
@@ -176,8 +182,8 @@ internal partial class CharaDataHubUi
             var rads = pose.Value.Direction * (Math.PI / 180);
 
             float halfConeAngleRadians = 15f * (float)Math.PI / 180f;
-            Vector2 baseDir1 = new Vector2((float)Math.Sin(rads - halfConeAngleRadians), -(float)Math.Cos(rads - halfConeAngleRadians));
-            Vector2 baseDir2 = new Vector2((float)Math.Sin(rads + halfConeAngleRadians), -(float)Math.Cos(rads + halfConeAngleRadians));
+            Vector2 baseDir1 = new((float)Math.Sin(rads - halfConeAngleRadians), -(float)Math.Cos(rads - halfConeAngleRadians));
+            Vector2 baseDir2 = new((float)Math.Sin(rads + halfConeAngleRadians), -(float)Math.Cos(rads + halfConeAngleRadians));
 
             Vector2 coneBase1 = circleCenter + baseDir1 * circleRadius;
             Vector2 coneBase2 = circleCenter + baseDir2 * circleRadius;
@@ -196,6 +202,9 @@ internal partial class CharaDataHubUi
         _charaDataNearbyManager.SetHoveredVfx(_nearbyHovered);
     }
 
+    /// <summary>
+    /// Draws the button to update the shared data from the server.
+    /// </summary>
     private void DrawUpdateSharedDataButton()
     {
         using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null

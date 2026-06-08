@@ -17,6 +17,10 @@ internal sealed partial class CharaDataHubUi
     private bool _createOnlyShowFav = false;
     private bool _createOnlyShowNotDownloadable = false;
 
+    /// <summary>
+    /// Draws the UI for editing a specific character data entry.
+    /// </summary>
+    /// <param name="dataDto">The character data DTO to edit.</param>
     private void DrawEditCharaData(CharaDataFullExtendedDto? dataDto)
     {
         using var imguiid = ImRaii.PushId(dataDto?.Id ?? "NoData");
@@ -55,6 +59,7 @@ internal sealed partial class CharaDataHubUi
         if (canUpdate || _charaDataManager.UploadTask != null)
         {
             ImGuiHelpers.ScaledDummy(5);
+            // Draws the save/undo options for the given character data.
             UiSharedService.DrawGrouped(() =>
             {
                 if (canUpdate)
@@ -110,6 +115,7 @@ internal sealed partial class CharaDataHubUi
         if (otherUpdates > 0)
         {
             ImGuiHelpers.ScaledDummy(5);
+            // Draws the option to save all other character data entries with unsaved changes.
             UiSharedService.DrawGrouped(() =>
             {
                 ImGui.AlignTextToFramePadding();
@@ -131,8 +137,9 @@ internal sealed partial class CharaDataHubUi
             ImGuiHelpers.ScaledDummy(5);
         }
 
-        using var child = ImRaii.Child("editChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+        using var child = ImRaii.Child("editChild", new(0, 0), border: false, ImGuiWindowFlags.AlwaysAutoResize);
 
+        // Draws the main content for editing the character data.
         DrawThemedCard(() =>
         {
             DrawEditCharaDataGeneral(dataDto, updateDto);
@@ -145,6 +152,10 @@ internal sealed partial class CharaDataHubUi
         });
     }
 
+    /// <summary>
+    /// Draws edit character data options related to access restrictions and sharing settings.
+    /// </summary>
+    /// <param name="updateDto">The character data DTO to update.</param>
     private void DrawEditCharaDataAccessAndSharing(CharaDataExtendedUpdateDto updateDto)
     {
         PageLineDivider.Draw("Access and Sharing",
@@ -183,7 +194,7 @@ internal sealed partial class CharaDataHubUi
         var dtoShareType = updateDto.ShareType;
         if (ImGui.BeginCombo("Sharing", GetShareTypeString(dtoShareType)))
         {
-            foreach (var shareType in Enum.GetValues(typeof(ShareTypeDto)).Cast<ShareTypeDto>())
+            foreach (var shareType in Enum.GetValues<ShareTypeDto>().Cast<ShareTypeDto>())
             {
                 if (ImGui.Selectable(GetShareTypeString(shareType), shareType == dtoShareType))
                 {
@@ -203,6 +214,11 @@ internal sealed partial class CharaDataHubUi
         ImGuiHelpers.ScaledDummy(5f);
     }
 
+    /// <summary>
+    /// Draws edit character data options related to the appearance data, including glamourer, customize+, manipulation, and associated files.
+    /// </summary>
+    /// <param name="dataDto">The full character data DTO.</param>
+    /// <param name="updateDto">The character data update DTO.</param>
     private void DrawEditCharaDataAppearance(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
         PageLineDivider.Draw("Appearance",
@@ -297,8 +313,10 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
-    // Wraps content in a themed card: dark body fill, left purple accent bar, subtle border.
-    // The card stays fully inside the content region; content is inset by padding.
+    /// <summary>
+    /// Draws a themed card background for the given content, which is used for the character data editing UI to visually separate it from the rest of the interface.
+    /// </summary>
+    /// <param name="content">The content to display within the themed card.</param>
     private static void DrawThemedCard(Action content)
     {
         var scale = ImGuiHelpers.GlobalScale;
@@ -310,20 +328,19 @@ internal sealed partial class CharaDataHubUi
 
         var cardDrawList = ImGui.GetWindowDrawList();
         cardDrawList.ChannelsSplit(2);
-        cardDrawList.ChannelsSetCurrent(1); // content layer
+        cardDrawList.ChannelsSetCurrent(1);
 
-        // inset content cursor by padding (leave room for accent bar + border)
         ImGui.SetCursorScreenPos(new Vector2(cardMin.X + padX, cardMin.Y + padY));
         float contentBottom;
         using (ImRaii.Group())
         {
-            // constrain wrap/clip width so content never spills past the card's right padding
             ImGui.PushTextWrapPos(cardMin.X + availableWidth - padX);
             content.Invoke();
             ImGui.PopTextWrapPos();
             contentBottom = ImGui.GetItemRectMax().Y;
         }
 
+        // Draw the card background after the content is drawn so we can get the correct height of the content and adjust the card size accordingly.
         var cardMax = new Vector2(cardMin.X + availableWidth, contentBottom + padY);
         var cardAccent = UIColors.Get("LightlessPurple");
         var cardRound = 6f * scale;
@@ -336,13 +353,19 @@ internal sealed partial class CharaDataHubUi
         cardDrawList.AddRect(cardMin, cardMax, ImGui.GetColorU32(cardAccent with { W = 0.38f }), cardRound);
         cardDrawList.ChannelsMerge();
 
-        // advance the layout cursor below the card
+        // Move cursor to the bottom of the card for the next content after the card.
         ImGui.SetCursorScreenPos(new Vector2(cardMin.X, cardMax.Y));
         ImGui.Dummy(new Vector2(availableWidth, 0));
     }
 
+    /// <summary>
+    /// Draws edit character data options related to general information about the character data entry, such as its code, creation and update times, description, expiration settings, and deletion option.
+    /// </summary>
+    /// <param name="dataDto">The full character data DTO.</param>
+    /// <param name="updateDto">The character data update DTO.</param>
     private void DrawEditCharaDataGeneral(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
+        // Draw the "General" section header with a divider line.
         PageLineDivider.Draw("General",
             UIColors.Get("LightlessPurple"),
             UIColors.Get("LightlessPurple") with { W = 0.30f },
@@ -404,11 +427,11 @@ internal sealed partial class CharaDataHubUi
         {
             ImGui.SameLine();
             UiSharedService.ScaledNextItemWidth(100);
-            if (ImGui.BeginCombo("Year", expiryDate.Year.ToString()))
+            if (ImGui.BeginCombo("Year", expiryDate.Year.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 for (int year = DateTime.UtcNow.Year; year < DateTime.UtcNow.Year + 4; year++)
                 {
-                    if (ImGui.Selectable(year.ToString(), year == expiryDate.Year))
+                    if (ImGui.Selectable(year.ToString(System.Globalization.CultureInfo.InvariantCulture), year == expiryDate.Year))
                     {
                         updateDto.SetExpiry(year, expiryDate.Month, expiryDate.Day);
                     }
@@ -419,11 +442,11 @@ internal sealed partial class CharaDataHubUi
 
             int daysInMonth = DateTime.DaysInMonth(expiryDate.Year, expiryDate.Month);
             UiSharedService.ScaledNextItemWidth(100);
-            if (ImGui.BeginCombo("Month", expiryDate.Month.ToString()))
+            if (ImGui.BeginCombo("Month", expiryDate.Month.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 for (int month = 1; month <= 12; month++)
                 {
-                    if (ImGui.Selectable(month.ToString(), month == expiryDate.Month))
+                    if (ImGui.Selectable(month.ToString(System.Globalization.CultureInfo.InvariantCulture), month == expiryDate.Month))
                     {
                         updateDto.SetExpiry(expiryDate.Year, month, expiryDate.Day);
                     }
@@ -437,7 +460,7 @@ internal sealed partial class CharaDataHubUi
             {
                 for (int day = 1; day <= daysInMonth; day++)
                 {
-                    if (ImGui.Selectable(day.ToString(), day == expiryDate.Day))
+                    if (ImGui.Selectable(day.ToString(System.Globalization.CultureInfo.InvariantCulture), day == expiryDate.Day))
                     {
                         updateDto.SetExpiry(expiryDate.Year, expiryDate.Month, day);
                     }
@@ -461,6 +484,11 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
+    /// <summary>
+    /// Draw edit character data options related to pose entries, which allow attaching pose and world data to the character data entry for use in GPose. This includes options to add, edit, and delete pose entries, as well as attach the current pose and world data from GPose to a pose entry.
+    /// It also displays indicators for whether each pose entry has pose data and world data attached, and allows showing the location of the world data on the map if available.
+    /// </summary>
+    /// <param name="updateDto">The update DTO for the character data</param>
     private void DrawEditCharaDataPoses(CharaDataExtendedUpdateDto updateDto)
     {
         PageLineDivider.Draw("Poses",
@@ -624,8 +652,12 @@ internal sealed partial class CharaDataHubUi
         }
     }
 
+    /// <summary>
+    /// Draws the UI for the "Lightless Character Data Online" section.
+    /// </summary>
     private void DrawMcdOnline()
     {
+        // Draw the header for the "Lightless Character Data Online" section with a divider line.
         using var chromeScope = SettingsPageChromeScope.Push();
         using var buttonScope = SettingsActionButtonScope.Push();
 
@@ -850,6 +882,11 @@ internal sealed partial class CharaDataHubUi
     bool _selectNewEntry = false;
     int _dataEntries = 0;
 
+    /// <summary>
+    /// Draws the UI for editing a character data entry, including general information, pose entries, and access restrictions for specific individuals and Syncshells. 
+    /// This method is called when a character data entry is selected from the list of own character data entries.
+    /// </summary>
+    /// <param name="updateDto">The update DTO for the character data</param>
     private void DrawSpecific(CharaDataExtendedUpdateDto updateDto)
     {
         UiSharedService.DrawTree("Access for Specific Individuals / Syncshells", () =>
@@ -994,6 +1031,15 @@ internal sealed partial class CharaDataHubUi
         });
     }
 
+    /// <summary>
+    /// Adds an input combo hybrid component, which consists of an input text field and a combo box that shows filtered entries based on the input.
+    /// </summary>
+    /// <typeparam name="T">The type of entries in the combo box</typeparam>
+    /// <param name="inputId">The ID for the input text field</param>
+    /// <param name="comboId">The ID for the combo box</param>
+    /// <param name="value">The current value of the input text field</param>
+    /// <param name="comboEntries">The list of entries to display in the combo box</param>
+    /// <param name="parseEntry">A function to parse each entry into a tuple containing its ID, alias, alias or ID, and note</param>
     private void InputComboHybrid<T>(string inputId, string comboId, ref string value, IEnumerable<T> comboEntries,
         Func<T, (string Id, string? Alias, string AliasOrId, string? Note)> parseEntry)
     {
@@ -1011,25 +1057,23 @@ internal sealed partial class CharaDataHubUi
         if (_openComboHybridEntries is null || !string.Equals(_openComboHybridId, comboId, StringComparison.Ordinal))
         {
             var valueSnapshot = value;
-            _openComboHybridEntries = comboEntries
+            _openComboHybridEntries = [.. comboEntries
                 .Select(parseEntry)
                 .Where(entry => entry.Id.Contains(valueSnapshot, StringComparison.OrdinalIgnoreCase)
                     || (entry.Alias is not null && entry.Alias.Contains(valueSnapshot, StringComparison.OrdinalIgnoreCase))
                     || (entry.Note is not null && entry.Note.Contains(valueSnapshot, StringComparison.OrdinalIgnoreCase)))
-                .OrderBy(entry => entry.Note is null ? entry.AliasOrId : $"{entry.Note} ({entry.AliasOrId})", StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+                .OrderBy(entry => entry.Note is null ? entry.AliasOrId : $"{entry.Note} ({entry.AliasOrId})", StringComparer.OrdinalIgnoreCase)];
             _openComboHybridId = comboId;
         }
         _comboHybridUsedLastFrame = true;
 
-        // Is there a better way to handle this?
-        var width = ComponentWidth - 2 * ImGui.GetStyle().FramePadding.X - (_openComboHybridEntries.Length > 8 ? ImGui.GetStyle().ScrollbarSize : 0);
         foreach (var (id, alias, aliasOrId, note) in _openComboHybridEntries)
         {
             var selected = !string.IsNullOrEmpty(value)
-                && (string.Equals(id, value, StringComparison.Ordinal) || string.Equals(alias, value, StringComparison.Ordinal));
+                && (string.Equals(id, value, StringComparison.Ordinal)
+                    || string.Equals(alias, value, StringComparison.Ordinal));
             using var font = ImRaii.PushFont(UiBuilder.MonoFont, note is null);
-            if (ImGui.Selectable(note is null ? aliasOrId : $"{note} ({aliasOrId})", selected, ImGuiSelectableFlags.None, new(width, 0)))
+            if (ImGui.Selectable(note is null ? aliasOrId : $"{note} ({aliasOrId})", selected))
             {
                 value = aliasOrId;
             }
