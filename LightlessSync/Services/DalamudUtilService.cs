@@ -355,10 +355,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (target == null)
             return null;
 
-        var targetIndex = target->ObjectIndex;
-        return NativeGameObjectUtils.TryGetGameObjectByIndex(targetIndex, (nint)target, out var gameObject)
-            ? _objectTable.CreateObjectReference((nint)gameObject)
-            : null;
+        // The GPoseTarget pointer is already the exact object we want. Don't round-trip it
+        // through ObjectIndex/IndexSorted — GPose mirror actors (slots 200-243) don't reliably
+        // have ObjectIndex == their slot position, so that lookup fails and the target appears
+        // unset when swapping between GPose actors.
+        return _objectTable.CreateObjectReference((nint)target);
     }
     public bool IsAnythingDrawing { get; private set; } = false;
     public bool IsInCutscene { get; private set; } = false;

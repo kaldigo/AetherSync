@@ -518,6 +518,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                     {
                         DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)actor.Address;
                     }
+                    // Refresh the cached target immediately instead of waiting for the next
+                    // FrameworkUpdate tick, so the pose-apply path (which uses the cached name)
+                    // and the UI both reflect the new target on this click.
+                    _ = UpdateGposeTargetAsync();
                 }
                 ImGui.SameLine();
                 UiSharedService.AttachToolTip($"Target the GPose Character {CharaName(actor.Name.TextValue)}");
