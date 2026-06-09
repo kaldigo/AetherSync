@@ -63,6 +63,8 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
 
     // Auto-pause related settings and data structures for tracking auto-paused players and their history
     public int AutoPauseExpirationHours { get; set; } = 0;
+    // Grace period (in minutes) after manually unpausing a player during which threshold auto-pause is suppressed. 0 = disabled.
+    public int AutoPauseGracePeriodMinutes { get; set; } = 0;
     public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
     public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
 }
