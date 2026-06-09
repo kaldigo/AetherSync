@@ -7,6 +7,7 @@ using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.UI.FreyjaUI;
 using System.Numerics;
+using System.Linq;
 
 namespace LightlessSync.UI;
 
@@ -67,6 +68,8 @@ internal sealed partial class CharaDataHubUi
                     ImGui.AlignTextToFramePadding();
                     UiSharedService.ColorTextWrapped("Warning: You have unsaved changes!", ImGuiColors.DalamudRed);
                     ImGui.SameLine();
+
+                    // Disable the save and undo buttons while an update is in progress to prevent multiple concurrent updates and potential conflicts.
                     using (ImRaii.Disabled(_charaDataManager.CharaUpdateTask != null && !_charaDataManager.CharaUpdateTask.IsCompleted))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowCircleUp, "Save to Server"))
@@ -87,7 +90,8 @@ internal sealed partial class CharaDataHubUi
 
                 if (!_charaDataManager.UploadTask?.IsCompleted ?? false)
                 {
-                    DisableDisabled(() =>
+                    // Disable the cancel upload button while the upload is not completed to prevent multiple concurrent cancellation attempts. Display the upload progress if available.
+                    DisableUI(() =>
                     {
                         if (_charaDataManager.UploadProgress != null)
                         {
@@ -167,12 +171,12 @@ internal sealed partial class CharaDataHubUi
         var dtoAccessType = updateDto.AccessType;
         if (ImGui.BeginCombo("Access Restrictions", GetAccessTypeString(dtoAccessType)))
         {
-            foreach (var accessType in Enum.GetValues(typeof(AccessTypeDto)).Cast<AccessTypeDto>())
+            // Display the access type options in the combo box and update the DTO with the selected access type when an option is selected.
+            foreach (var accessType in from accessType in Enum.GetValues<AccessTypeDto>().Cast<AccessTypeDto>()
+                                       where ImGui.Selectable(GetAccessTypeString(accessType), accessType == dtoAccessType)
+                                       select accessType)
             {
-                if (ImGui.Selectable(GetAccessTypeString(accessType), accessType == dtoAccessType))
-                {
-                    updateDto.AccessType = accessType;
-                }
+                updateDto.AccessType = accessType;
             }
 
             ImGui.EndCombo();
@@ -186,6 +190,7 @@ internal sealed partial class CharaDataHubUi
             + "Note: For 'Direct' and 'All Pairs' the pause state plays a role. Paused people will not be able to access your character data." + Environment.NewLine
             + "Note: Directly specified Individuals or Syncshells in the 'Specific Individuals / Syncshells' list will be able to access your character data regardless of pause or pair state.");
 
+        // Spacing between the access restrictions and sharing settings.
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(20, 1);
         ImGui.SameLine();
@@ -211,6 +216,7 @@ internal sealed partial class CharaDataHubUi
 
         DrawSpecific(updateDto);
 
+        // Spacing between the sharing settings and the next section.
         ImGuiHelpers.ScaledDummy(5f);
     }
 
@@ -232,6 +238,8 @@ internal sealed partial class CharaDataHubUi
         }
         _uiSharedService.DrawHelpText("This will overwrite the appearance data currently stored in this Character Data entry with your current appearance.");
         ImGui.SameLine();
+
+        // Disable the preview button if there are missing files required to preview the character data.
         using (ImRaii.Disabled(dataDto.HasMissingFiles || !updateDto.IsAppearanceEqual || _charaDataManager.DataApplicationTask != null))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.CheckCircle, "Preview Saved Apperance on Self"))
@@ -239,21 +247,24 @@ internal sealed partial class CharaDataHubUi
                 _charaDataManager.ApplyDataToSelf(dataDto);
             }
         }
+
         _uiSharedService.DrawHelpText("This will download and apply the saved character data to yourself. Once loaded it will automatically revert itself within 15 seconds." + UiSharedService.TooltipSeparator
             + "Note: Weapons will not be displayed correctly unless using the same job as the saved data.");
 
+        // Spacing between the buttons and the indicators for what appearance data is included in this character data entry.
         ImGuiHelpers.ScaledDummy(2);
 
         bool hasGlamourer = !string.IsNullOrEmpty(updateDto.GlamourerData);
         bool hasCustomize = !string.IsNullOrEmpty(updateDto.CustomizeData);
         bool hasManip = !string.IsNullOrEmpty(updateDto.ManipulationData);
-        bool hasFiles = (updateDto.FileGamePaths ?? []).Any() || (dataDto.OriginalFiles.Any());
+        bool hasFiles = (updateDto.FileGamePaths ?? []).Count != 0 || (dataDto.OriginalFiles.Count != 0);
+
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("Contains: ");
         ImGui.SameLine();
 
-        _uiSharedService.BooleanToColoredIcon(hasGlamourer, false);
+        _uiSharedService.BooleanToColoredIcon(hasGlamourer, inline: false);
         ImGui.SameLine();
         ImGui.TextUnformatted("Glamourer");
 
@@ -261,7 +272,7 @@ internal sealed partial class CharaDataHubUi
         ImGuiHelpers.ScaledDummy(10, 1);
         ImGui.SameLine();
 
-        _uiSharedService.BooleanToColoredIcon(hasCustomize, false);
+        _uiSharedService.BooleanToColoredIcon(hasCustomize, inline: false);
         ImGui.SameLine();
         ImGui.TextUnformatted("Customize+");
 
@@ -269,7 +280,7 @@ internal sealed partial class CharaDataHubUi
         ImGuiHelpers.ScaledDummy(10, 1);
         ImGui.SameLine();
 
-        _uiSharedService.BooleanToColoredIcon(hasManip, false);
+        _uiSharedService.BooleanToColoredIcon(hasManip, inline: false);
         ImGui.SameLine();
         ImGui.TextUnformatted("Manipulation");
 
@@ -277,10 +288,11 @@ internal sealed partial class CharaDataHubUi
         ImGuiHelpers.ScaledDummy(10, 1);
         ImGui.SameLine();
 
-        _uiSharedService.BooleanToColoredIcon(hasFiles, false);
+        _uiSharedService.BooleanToColoredIcon(hasFiles, inline: false);
         ImGui.SameLine();
         ImGui.TextUnformatted("Files");
 
+        // If there are files associated with this character data entry, display indicators for how many unique file hashes are included, how many game paths are associated with those files, and how many file swaps are included.
         if (hasFiles && updateDto.IsAppearanceEqual)
         {
             var pos = ImGui.GetCursorPosX();
@@ -319,13 +331,16 @@ internal sealed partial class CharaDataHubUi
     /// <param name="content">The content to display within the themed card.</param>
     private static void DrawThemedCard(Action content)
     {
+        // Calculate the dimensions and positions for the card background based on the available content region and apply padding.
         var scale = ImGuiHelpers.GlobalScale;
         var padX = 10f * scale;
         var padY = 8f * scale;
 
+        // Get the available width for the card content and the starting position for drawing the card.
         var availableWidth = ImGui.GetContentRegionAvail().X;
         var cardMin = ImGui.GetCursorScreenPos();
 
+        // Use ImGui's draw list channels to draw the card background behind the content.
         var cardDrawList = ImGui.GetWindowDrawList();
         cardDrawList.ChannelsSplit(2);
         cardDrawList.ChannelsSetCurrent(1);
@@ -383,22 +398,25 @@ internal sealed partial class CharaDataHubUi
         }
         UiSharedService.AttachToolTip("Copy Code to Clipboard");
 
+        // Spacing between the code and the creation/update time and download count information.
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(15, 1);
         ImGui.SameLine();
 
-        string creationTime = dataDto.CreatedDate.ToLocalTime().ToString();
-        string updateTime = dataDto.UpdatedDate.ToLocalTime().ToString();
-        string downloadCount = dataDto.DownloadCount.ToString();
+        string creationTime = dataDto.CreatedDate.ToLocalTime().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string updateTime = dataDto.UpdatedDate.ToLocalTime().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string downloadCount = dataDto.DownloadCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         ImGui.TextUnformatted($"Downloads: {downloadCount}");
 
+        // Spacing between the download count and the creation/update time information.
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(15, 1);
         ImGui.SameLine();
 
         ImGui.TextUnformatted($"Created: {creationTime}");
 
+        // Spacing between the creation time and the update time information.
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(15, 1);
         ImGui.SameLine();
@@ -411,6 +429,7 @@ internal sealed partial class CharaDataHubUi
         {
             updateDto.Description = description;
         }
+
         ImGui.SameLine();
         ImGui.TextUnformatted("Description");
         _uiSharedService.DrawHelpText("Description for this Character Data." + UiSharedService.TooltipSeparator
@@ -422,6 +441,7 @@ internal sealed partial class CharaDataHubUi
         {
             updateDto.SetExpiry(isExpiring);
         }
+
         _uiSharedService.DrawHelpText("If expiration is enabled, the uploaded character data will be automatically deleted from the server at the specified date.");
         using (ImRaii.Disabled(!isExpiring))
         {
@@ -456,7 +476,7 @@ internal sealed partial class CharaDataHubUi
             ImGui.SameLine();
 
             UiSharedService.ScaledNextItemWidth(100);
-            if (ImGui.BeginCombo("Day", expiryDate.Day.ToString()))
+            if (ImGui.BeginCombo("Day", expiryDate.Day.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             {
                 for (int day = 1; day <= daysInMonth; day++)
                 {
@@ -468,6 +488,7 @@ internal sealed partial class CharaDataHubUi
                 ImGui.EndCombo();
             }
         }
+
         ImGuiHelpers.ScaledDummy(5);
 
         using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
@@ -495,6 +516,7 @@ internal sealed partial class CharaDataHubUi
             UIColors.Get("LightlessPurple"),
             UIColors.Get("LightlessPurple") with { W = 0.30f },
             PageLineDividerAlignment.Start);
+
         var poseCount = updateDto.PoseList.Count();
         using (ImRaii.Disabled(poseCount >= _maxPoses))
         {
@@ -503,6 +525,7 @@ internal sealed partial class CharaDataHubUi
                 updateDto.AddPose();
             }
         }
+
         ImGui.SameLine();
         using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), poseCount == _maxPoses))
             ImGui.TextUnformatted($"{poseCount}/{_maxPoses} poses attached");
@@ -571,6 +594,7 @@ internal sealed partial class CharaDataHubUi
                 ImGui.SameLine();
                 ImGuiHelpers.ScaledDummy(10, 1);
                 ImGui.SameLine();
+
                 bool hasPoseData = !string.IsNullOrEmpty(pose.PoseData);
                 _uiSharedService.IconText(FontAwesomeIcon.Running, UiSharedService.GetBoolColor(hasPoseData));
                 UiSharedService.AttachToolTip(hasPoseData
@@ -587,6 +611,7 @@ internal sealed partial class CharaDataHubUi
                     }
                     UiSharedService.AttachToolTip("Apply current pose data to pose");
                 }
+
                 ImGui.SameLine();
                 using (ImRaii.Disabled(!hasPoseData))
                 {
@@ -602,6 +627,7 @@ internal sealed partial class CharaDataHubUi
                 ImGui.SameLine();
                 ImGuiHelpers.ScaledDummy(10, 1);
                 ImGui.SameLine();
+
                 var worldData = pose.WorldData;
                 bool hasWorldData = (worldData ?? default) != default;
                 _uiSharedService.IconText(FontAwesomeIcon.Globe, UiSharedService.GetBoolColor(hasWorldData));
@@ -610,12 +636,14 @@ internal sealed partial class CharaDataHubUi
                 {
                     tooltipText += UiSharedService.TooltipSeparator + "Click to show location on map";
                 }
+
                 UiSharedService.AttachToolTip(tooltipText);
                 if (hasWorldData && ImGui.IsItemClicked(ImGuiMouseButton.Left))
                 {
-                    _dalamudUtilService.SetMarkerAndOpenMap(position: new Vector3(worldData.Value.PositionX, worldData.Value.PositionY, worldData.Value.PositionZ),
+                    _dalamudUtilService.SetMarkerAndOpenMap(position: new Vector3(x: worldData.Value.PositionX, y: worldData.Value.PositionY, z: worldData.Value.PositionZ),
                         _dalamudUtilService.MapData.Value[worldData.Value.LocationInfo.MapId].Map);
                 }
+
                 ImGui.SameLine();
                 using (ImRaii.Disabled(!_uiSharedService.IsInGpose || !(_charaDataManager.AttachingPoseTask?.IsCompleted ?? true) || !_charaDataManager.BrioAvailable))
                 {
@@ -626,6 +654,7 @@ internal sealed partial class CharaDataHubUi
                     }
                     UiSharedService.AttachToolTip("Apply current world position data to pose");
                 }
+
                 ImGui.SameLine();
                 using (ImRaii.Disabled(!hasWorldData))
                 {
@@ -709,7 +738,7 @@ internal sealed partial class CharaDataHubUi
                 ImGui.TableSetupScrollFreeze(0, 2);
                 ImGui.TableHeadersRow();
 
-                // ── filter row ──────────────────────────────────────────────
+                // filter row
                 using (SettingsInput.PushStyle())
                 {
                     ImGui.TableNextColumn();
@@ -730,7 +759,7 @@ internal sealed partial class CharaDataHubUi
                     ImGui.Dummy(new(0, 0));
                 }
 
-                // ── data rows ───────────────────────────────────────────────
+                // data rows 
                 foreach (var entry in _charaDataManager.OwnCharaData.Values
                     .Where(v =>
                     {
@@ -750,16 +779,16 @@ internal sealed partial class CharaDataHubUi
 
                     var uDto = _charaDataManager.GetUpdateDto(entry.Id);
 
-                    // Col 1 – selected indicator
+                    // Col 1 - selected indicator
                     ImGui.TableNextColumn();
                     if (string.Equals(entry.Id, SelectedDtoId, StringComparison.Ordinal))
                         _uiSharedService.IconText(FontAwesomeIcon.CaretRight, UIColors.Get("LightlessPurple"));
 
-                    // Col 2 – favorite
+                    // Col 2 - favorite
                     ImGui.TableNextColumn();
                     DrawAddOrRemoveFavorite(entry);
 
-                    // Col 3 – code, colored by state
+                    // Col 3 - code, colored by state
                     ImGui.TableNextColumn();
                     Vector4 codeColor;
                     string codeTooltip;
@@ -783,14 +812,14 @@ internal sealed partial class CharaDataHubUi
                     if (!string.IsNullOrEmpty(codeTooltip))
                         UiSharedService.AttachToolTip(codeTooltip);
 
-                    // Col 4 – description
+                    // Col 4 - description
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted(entry.Description);
                     if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
                     if (!string.IsNullOrEmpty(entry.Description))
                         UiSharedService.AttachToolTip(entry.Description);
 
-                    // Col 5 – contents: Glam icon · C+ icon · file count
+                    // Col 5 - contents: Glam icon · C+ icon · file count
                     ImGui.TableNextColumn();
                     bool hasGlam      = !string.IsNullOrEmpty(entry.GlamourerData);
                     bool hasCustomize = !string.IsNullOrEmpty(entry.CustomizeData);
@@ -799,18 +828,19 @@ internal sealed partial class CharaDataHubUi
                     var activeColor  = UIColors.Get("LightlessBlue");
                     var inactiveColor = ImGuiColors.DalamudGrey3;
 
+                    // Display icons for whether this character data entry has Glamourer data and Customize+ data, colored by whether they are present or not.
                     _uiSharedService.IconText(FontAwesomeIcon.Tshirt, hasGlam ? activeColor : inactiveColor);
                     UiSharedService.AttachToolTip(hasGlam ? "Has Glamourer data" : "No Glamourer data");
                     ImGui.SameLine(0, 4 * scale);
                     _uiSharedService.IconText(FontAwesomeIcon.Palette, hasCustomize ? activeColor : inactiveColor);
                     UiSharedService.AttachToolTip(hasCustomize ? "Has Customize+ data" : "No Customize+ data");
                     ImGui.SameLine(0, 4 * scale);
-                    UiSharedService.ColorText(fileCount > 0 ? fileCount.ToString() : "-",
+                    UiSharedService.ColorText(fileCount > 0 ? fileCount.ToString(System.Globalization.CultureInfo.InvariantCulture) : "-",
                         fileCount > 0 ? activeColor : inactiveColor);
                     UiSharedService.AttachToolTip(fileCount == 0 ? "No files attached" : $"{fileCount} file path(s) attached");
                     if (ImGui.IsItemClicked()) SelectedDtoId = entry.Id;
 
-                    // Col 6 – expiry
+                    // Col 6 - expiry
                     ImGui.TableNextColumn();
                     if (!Equals(DateTime.MaxValue, entry.ExpiryDate))
                     {
@@ -861,6 +891,7 @@ internal sealed partial class CharaDataHubUi
             UiSharedService.ColorTextWrapped(_charaDataManager.DataCreationTask.Result.Output, color);
         }
 
+        // Spacing between the table of character data entries and the edit section for the selected character data entry.
         ImGuiHelpers.ScaledDummy(4);
         PageLineDivider.Draw("Edit Entry",
             UIColors.Get("LightlessPurple"),
@@ -896,6 +927,7 @@ internal sealed partial class CharaDataHubUi
             {
                 using (ImRaii.Group())
                 {
+                    // Adds an combo box with autocomplete for adding specific individuals to the allowed list.
                     InputComboHybrid("##AliasToAdd", "##AliasToAddPicker", ref _specificIndividualAdd, snapshot.PairsWithGroups.Keys,
                         static pair => (pair.UserData.UID, pair.UserData.Alias, pair.UserData.AliasOrUID, pair.GetNote()));
                     ImGui.SameLine();
@@ -913,6 +945,7 @@ internal sealed partial class CharaDataHubUi
                     _uiSharedService.DrawHelpText("Users added to this list will be able to access this character data regardless of your pause or pair state with them." + UiSharedService.TooltipSeparator
                         + "Note: Mistyped entries will be automatically removed on updating data to server.");
 
+                    // Displays the allowed individuals in a list box.
                     using (var lb = ImRaii.ListBox("Allowed Individuals", new(200 * ImGuiHelpers.GlobalScale, 200 * ImGuiHelpers.GlobalScale)))
                     {
                         foreach (var user in updateDto.UserList)
@@ -925,6 +958,7 @@ internal sealed partial class CharaDataHubUi
                         }
                     }
 
+                    // Button to remove the selected individual from the allowed list.
                     using (ImRaii.Disabled(string.IsNullOrEmpty(_selectedSpecificUserIndividual)))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Remove selected User"))
@@ -934,10 +968,12 @@ internal sealed partial class CharaDataHubUi
                         }
                     }
 
+                    // Button to apply the current list of allowed individuals to all MCDO entries, with a warning tooltip and requiring CTRL to be held for activation.
                     using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ExclamationTriangle, "Apply current Allowed Individuals to all MCDO entries"))
                         {
+                            // Iterates through all own character data entries except the current one and updates their allowed user lists to match the current entry's allowed user list.
                             foreach (var own in _charaDataManager.OwnCharaData.Values.Where(k => !string.Equals(k.Id, updateDto.Id, StringComparison.Ordinal)))
                             {
                                 var otherUpdateDto = _charaDataManager.GetUpdateDto(own.Id);
@@ -965,9 +1001,12 @@ internal sealed partial class CharaDataHubUi
             {
                 using (ImRaii.Group())
                 {
+                    // Adds an combo box with autocomplete for adding specific Syncshells (groups) to the allowed list.
                     InputComboHybrid("##GroupAliasToAdd", "##GroupAliasToAddPicker", ref _specificGroupAdd, snapshot.Groups,
                         group => (group.GID, group.GroupAliasOrGID, group.GroupAliasOrGID, _serverConfigurationManager.GetNoteForGid(group.GID)));
                     ImGui.SameLine();
+
+                    // Disables the add button if the input is empty or if the Syncshell is already in the allowed list.
                     using (ImRaii.Disabled(string.IsNullOrEmpty(_specificGroupAdd)
                         || updateDto.GroupList.Any(f => string.Equals(f.GID, _specificGroupAdd, StringComparison.Ordinal) || string.Equals(f.Alias, _specificGroupAdd, StringComparison.Ordinal))))
                     {
@@ -977,11 +1016,13 @@ internal sealed partial class CharaDataHubUi
                             _specificGroupAdd = string.Empty;
                         }
                     }
+
                     ImGui.SameLine();
                     ImGui.TextUnformatted("GID/Vanity GID to Add");
                     _uiSharedService.DrawHelpText("Users in Syncshells added to this list will be able to access this character data regardless of your pause or pair state with them." + UiSharedService.TooltipSeparator
                         + "Note: Mistyped entries will be automatically removed on updating data to server.");
 
+                    // Displays the allowed Syncshells in a list box.
                     using (var lb = ImRaii.ListBox("Allowed Syncshells", new(200 * ImGuiHelpers.GlobalScale, 200 * ImGuiHelpers.GlobalScale)))
                     {
                         foreach (var group in updateDto.GroupList)
@@ -994,6 +1035,7 @@ internal sealed partial class CharaDataHubUi
                         }
                     }
 
+                    // Button to remove the selected Syncshell from the allowed list.
                     using (ImRaii.Disabled(string.IsNullOrEmpty(_selectedSpecificGroupIndividual)))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Remove selected Syncshell"))
@@ -1003,6 +1045,7 @@ internal sealed partial class CharaDataHubUi
                         }
                     }
 
+                    // Button to apply the current list of allowed Syncshells to all MCDO entries, with a warning tooltip and requiring CTRL to be held for activation.
                     using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.ExclamationTriangle, "Apply current Allowed Syncshells to all MCDO entries"))
@@ -1057,6 +1100,8 @@ internal sealed partial class CharaDataHubUi
         if (_openComboHybridEntries is null || !string.Equals(_openComboHybridId, comboId, StringComparison.Ordinal))
         {
             var valueSnapshot = value;
+
+            // Filters the combo entries based on whether their ID, alias, or note contains the current input value (case-insensitive), and orders them by note (or alias/ID if note is null) for display in the combo box.
             _openComboHybridEntries = [.. comboEntries
                 .Select(parseEntry)
                 .Where(entry => entry.Id.Contains(valueSnapshot, StringComparison.OrdinalIgnoreCase)
@@ -1067,6 +1112,7 @@ internal sealed partial class CharaDataHubUi
         }
         _comboHybridUsedLastFrame = true;
 
+        // Displays the filtered entries in the combo box, showing the note (or alias/ID if note is null) as the selectable text. If an entry is selected, its alias or ID is set as the new value for the input text field.
         foreach (var (id, alias, aliasOrId, note) in _openComboHybridEntries)
         {
             var selected = !string.IsNullOrEmpty(value)

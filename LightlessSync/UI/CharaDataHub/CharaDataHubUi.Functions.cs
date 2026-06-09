@@ -63,12 +63,6 @@ internal sealed partial class CharaDataHubUi
         sb.AppendLine(actionDescription);
         bool isDisabled = false;
 
-        void AddErrorStart(StringBuilder sb)
-        {
-            sb.Append(UiSharedService.TooltipSeparator);
-            sb.AppendLine("Cannot execute:");
-        }
-
         if (dto == null)
         {
             if (!isDisabled) AddErrorStart(sb);
@@ -112,6 +106,16 @@ internal sealed partial class CharaDataHubUi
     }
 
     /// <summary>
+    /// Adds a error header to the tooltip StringBuilder.
+    /// </summary>
+    /// <param name="sb"></param>
+    private static void AddErrorStart(StringBuilder sb)
+    {
+        sb.Append(UiSharedService.TooltipSeparator);
+        sb.AppendLine("Cannot execute:");
+    }
+
+    /// <summary>
     /// Gpose action wrapper that handles tooltip and disabled state based on the validity of the gpose target.
     /// </summary>
     /// <param name="poseActionDraw">The action to draw the GPose UI element.</param>
@@ -124,24 +128,23 @@ internal sealed partial class CharaDataHubUi
         sb.AppendLine(poseDescription);
         bool isDisabled = false;
 
-        static void AddErrorStart(StringBuilder sb)
-        {
-            sb.Append(UiSharedService.TooltipSeparator);
-            sb.AppendLine("Cannot execute:");
-        }
-
+        // Check if the user is in GPose and if there is a valid GPose target.
         if (!_uiSharedService.IsInGpose)
         {
             if (!isDisabled) AddErrorStart(sb);
             sb.AppendLine("- Requires to be in GPose");
             isDisabled = true;
         }
+
+        // If the action requires a valid GPose target and there isn't one.
         if (!hasValidGposeTarget)
         {
             if (!isDisabled) AddErrorStart(sb);
             sb.AppendLine("- Requires a valid GPose target");
             isDisabled = true;
         }
+
+        // If the action involves spawning a character and Brio is not available.
         if (!_charaDataManager.BrioAvailable)
         {
             if (!isDisabled) AddErrorStart(sb);
@@ -178,6 +181,7 @@ internal sealed partial class CharaDataHubUi
     /// </summary>
     private void UpdateFilteredFavoritesAsync()
     {
+        // Run the filtering logic in a background task to avoid blocking the UI thread, especially if downloading meta info is still in progress.
         _ = Task.Run(async () =>
         {
             if (_charaDataManager.DownloadMetaInfoTask != null)
@@ -190,6 +194,7 @@ internal sealed partial class CharaDataHubUi
                 var uid = favorite.Key.Split(":")[0];
                 var note = _serverConfigurationManager.GetNoteForUid(uid) ?? string.Empty;
                 bool hasMetaInfo = _charaDataManager.TryGetMetaInfo(favorite.Key, out var metaInfo);
+                // Apply filters - code note, description, pose only, world only
                 bool addFavorite =
                     (string.IsNullOrEmpty(_filterCodeNote)
                         || (note.Contains(_filterCodeNote, StringComparison.OrdinalIgnoreCase)
@@ -218,6 +223,7 @@ internal sealed partial class CharaDataHubUi
     {
         if (_charaDataManager.GetSharedWithYouTask == null)
         {
+            // If the shared with you data hasn't been loaded yet, we can't filter it, so we set the filtered dictionary to empty.
             _filteredDict = _charaDataManager.SharedWithYouData
                 .SelectMany(k => k.Value)
                 .Where(k =>

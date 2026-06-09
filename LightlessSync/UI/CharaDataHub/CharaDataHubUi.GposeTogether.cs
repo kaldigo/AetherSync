@@ -147,18 +147,21 @@ internal sealed partial class CharaDataHubUi
         var (SameMap, SameServer, SameEverything) = _charaDataGposeTogetherManager.IsOnSameMapAndServer(user);
         var width = ImGui.GetContentRegionAvail().X - 5;
 
-        // User info and actions
+        // User info and actions are drawn in a group to keep them together and separated from other users by spacing.
         UiSharedService.DrawGrouped(() =>
         {
+            // User info and action buttons are on the same line, so available width is calculated first to position buttons on the right.
             var availWidth = ImGui.GetContentRegionAvail().X;
             ImGui.AlignTextToFramePadding();
             var note = _serverConfigurationManager.GetNoteForUid(user.UserData.UID);
             var userText = note == null ? user.UserData.AliasOrUID : $"{note} ({user.UserData.AliasOrUID})";
             UiSharedService.ColorText(userText, UIColors.Get("LightlessBlue"));
 
+            // Button sizes for applying character data and spawning new character are calculated to position them correctly on the right side of the user entry.
             var buttonsize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.ArrowRight).X;
             var buttonsize2 = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Plus).X;
             ImGui.SameLine();
+
             ImGui.SetCursorPosX(availWidth - (buttonsize + buttonsize2 + ImGui.GetStyle().ItemSpacing.X));
             using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || user.Address == nint.Zero))
             {
@@ -169,6 +172,7 @@ internal sealed partial class CharaDataHubUi
             }
             UiSharedService.AttachToolTip("Apply newly received character data to selected actor." + UiSharedService.TooltipSeparator + "Note: If the button is grayed out, the latest data has already been applied.");
             ImGui.SameLine();
+
             using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || SameEverything))
             {
                 if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
@@ -209,6 +213,7 @@ internal sealed partial class CharaDataHubUi
                 "Note: Users not in your instance, but on the same map, will be drawn as floating wisps." + Environment.NewLine
                 + "Note: GPose synchronization is not dependent on the current instance, but you will have to spawn a character for the other lobby users.");
 
+            // Character assignment dropdown and unassign button are only available in GPose, since they require the list of characters in the current GPose session.
             using (ImRaii.Disabled(!_uiSharedService.IsInGpose))
             {
                 UiSharedService.ScaledNextItemWidth(200);
@@ -228,6 +233,7 @@ internal sealed partial class CharaDataHubUi
                         }
                     }
                 }
+
                 ImGui.SameLine();
                 using (ImRaii.Disabled(user.Address == nint.Zero))
                 {

@@ -314,7 +314,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         using var disabled = ImRaii.Disabled(_disableUI);
 
-        DisableDisabled(() =>
+        DisableUI(() =>
         {
             if (_charaDataManager.DataApplicationTask != null)
             {
@@ -1282,7 +1282,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     /// Disables the UI if the given condition is true, executes the provided draw action, and then re-enables the UI if it was disabled.
     /// </summary>
     /// <param name="drawAction"></param>
-    private void DisableDisabled(Action drawAction)
+    private void DisableUI(Action drawAction)
     {
         if (_disableUI) ImGui.EndDisabled();
         drawAction();
