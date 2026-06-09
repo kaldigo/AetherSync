@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.FreyjaUI;
@@ -264,6 +265,7 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
         var maxParallelDownloads = cfg.ParallelDownloads;
+        var downloadDecompressionConcurrency = TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(cfg.DownloadDecompressionConcurrency);
         var maxParallelUploads = cfg.ParallelUploads;
 
         SetCardContentStart(layout.ContentStartX);
@@ -278,6 +280,24 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Controls how many download slots can be active at once.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        if (UiSharedService.SliderInt(
+                "Download Decompression Workers##transfer",
+                ref downloadDecompressionConcurrency,
+                TransferConcurrencyLimits.MinDownloadDecompressionConcurrency,
+                TransferConcurrencyLimits.MaxDownloadDecompressionConcurrency))
+        {
+            cfg.DownloadDecompressionConcurrency = downloadDecompressionConcurrency;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Controls how many downloaded files may decode or transcode at the same time.",
+            "Higher values can finish many files sooner, but use more CPU while decompression is active.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);

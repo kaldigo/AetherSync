@@ -46,6 +46,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly ConcurrentDictionary<ThrottledStream, byte> _activeDownloadStreams;
     private readonly ShardHealthTracker _shardHealthTracker;
     private readonly DownloadSessionStats _sessionStats;
+    private readonly AdjustableConcurrencyLimiter _decompressionLimiter;
     private readonly Lock _forbiddenTransfersLock = new();
     private readonly Lock _ownerDownloadsLock = new();
     private readonly HashSet<string> _forbiddenTransferHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -61,7 +62,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private const long MinTrackedFileBytes = 1024 * 1024;
     private const long MinBytesPerSecondFloor = 1024 * 1024;
     private const int MaxQueuedInMemoryDecodeBytes = 64 * 1024 * 1024;
-    private const int MaxConcurrentDecompressionTasks = 1;
     private const int MinPullThroughSeedPercent = 10;
     private const int MaxPullThroughSeedPercent = 30;
     private long _metadataCacheHits;
@@ -125,6 +125,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _sessionStats = sessionStats;
         _blacklist = blacklist;
         _activeDownloadStreams = new();
+        _decompressionLimiter = new AdjustableConcurrencyLimiter(
+            Logger,
+            "DownloadDecompression",
+            GetConfiguredDownloadDecompressionConcurrency(),
+            TransferConcurrencyLimits.MaxDownloadDecompressionConcurrency);
+        _configService.ConfigSave += HandleConfigSave;
 
         Mediator.Subscribe<DownloadLimitChangedMessage>(this, _ =>
         {
@@ -170,9 +176,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ["directDownloadsConfigEnabled"] = _configService.Current.UseDirectDownloads,
             ["preferXuastcTextureDownloads"] = _configService.Current.PreferXuastcTextureDownloads,
             ["requestXuastcDerivedDownloads"] = ShouldRequestXuastcDerivedMetadata(),
+            ["downloadDecompressionConcurrency"] = _decompressionLimiter.CurrentLimit,
             ["sessionStats"] = _sessionStats.GetDiagnosticInfo(),
         };
     }
+
+    private int GetConfiguredDownloadDecompressionConcurrency()
+        => TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(_configService.Current.DownloadDecompressionConcurrency);
+
+    private void HandleConfigSave(object? sender, EventArgs e)
+        => _decompressionLimiter.UpdateLimit(GetConfiguredDownloadDecompressionConcurrency());
 
     public bool IsDownloadingFor(string? ownerKey)
     {
@@ -758,6 +771,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
+        _configService.ConfigSave -= HandleConfigSave;
         ClearDownload();
 
         foreach (var stream in _activeDownloadStreams.Keys.ToList())
@@ -770,6 +784,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             finally { _activeDownloadStreams.TryRemove(stream, out _); }
         }
 
+        _decompressionLimiter.Dispose();
         base.Dispose(disposing);
     }
 
@@ -2635,19 +2650,18 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         // allow some extra workers so downloads can continue while earlier items decompress.
         var workerDop = Math.Clamp(slots * 2, 2, 16);
         var decompressionTasks = new TrackedTaskCollection();
-        using var decompressionLimiter = new SemaphoreSlim(MaxConcurrentDecompressionTasks);
 
         // batch downloads
         Task batchTask = batchChunks.Length == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(batchChunks, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (chunk, token) => await ProcessBatchChunkAsync(session, chunk, replacementLookup, rawSizeLookup, decompressionTasks, decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
+                async (chunk, token) => await ProcessBatchChunkAsync(session, chunk, replacementLookup, rawSizeLookup, decompressionTasks, _decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
 
         // direct downloads
         Task directTask = directDownloads.Count == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(directDownloads, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, decompressionTasks, decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
+                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, decompressionTasks, _decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
 
         Task<bool[]> dedupWaitTask = waitTasks.Count == 0
             ? Task.FromResult(Array.Empty<bool>())
@@ -2679,7 +2693,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         TrackedTaskCollection decompressionTasks,
-        SemaphoreSlim decompressionLimiter,
+        AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
         bool skipDownscale,
         bool skipDecimation)
@@ -3028,7 +3042,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         (string Extension, string GamePath) replacement,
         string statusKey,
         IProgress<long> progress,
-        SemaphoreSlim decompressionLimiter,
+        AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
         bool skipDownscale)
     {
@@ -3084,8 +3098,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
 
                 SetStatus(session, statusKey, DownloadStatus.Decompressing);
-                await decompressionLimiter.WaitAsync(ct).ConfigureAwait(false);
-                try
+                await using (await decompressionLimiter.AcquireAsync(ct).ConfigureAwait(false))
                 {
                     var derivedPath = await _textureDerivedCacheService
                         .TryPersistDownloadedXuastcAsync(
@@ -3122,11 +3135,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     Logger.LogDebug("Finished XUASTC derived direct download of {hash}.", directDownload.Hash);
                     completed = true;
                 }
-                finally
-                {
-                    decompressionLimiter.Release();
-                    TryDeleteDownloadArtifacts(tempFilename);
-                }
+
+                TryDeleteDownloadArtifacts(tempFilename);
 
                 if (completed)
                 {
@@ -3208,7 +3218,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         DownloadFileTransfer directDownload,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
         TrackedTaskCollection decompressionTasks,
-        SemaphoreSlim decompressionLimiter,
+        AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
         bool skipDownscale,
         bool skipDecimation)
@@ -3749,20 +3759,15 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private static Task EnqueueLimitedTask(
         TrackedTaskCollection tasks,
-        SemaphoreSlim limiter,
+        AdjustableConcurrencyLimiter limiter,
         Func<CancellationToken, Task> work,
         CancellationToken ct)
     {
         var task = Task.Run(async () =>
         {
-            await limiter.WaitAsync(ct).ConfigureAwait(false);
-            try
+            await using (await limiter.AcquireAsync(ct).ConfigureAwait(false))
             {
                 await work(ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                limiter.Release();
             }
         }, ct);
 
@@ -3772,7 +3777,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private static Task EnqueueLimitedTaskWithFailureHandler(
         TrackedTaskCollection tasks,
-        SemaphoreSlim limiter,
+        AdjustableConcurrencyLimiter limiter,
         Func<CancellationToken, Task> work,
         Func<Exception, CancellationToken, Task> onFailure,
         CancellationToken ct,
@@ -3784,18 +3789,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             {
                 Exception? failure = null;
 
-                await limiter.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await work(ct).ConfigureAwait(false);
+                    await using (await limiter.AcquireAsync(ct).ConfigureAwait(false))
+                    {
+                        await work(ct).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
                     failure = ex;
-                }
-                finally
-                {
-                    limiter.Release();
                 }
 
                 if (failure != null)

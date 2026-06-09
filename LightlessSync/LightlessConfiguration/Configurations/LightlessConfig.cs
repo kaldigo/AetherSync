@@ -47,6 +47,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool OpenPopupOnAdd { get; set; } = true;
     public int ParallelDownloads { get; set; } = 10;
     public int ParallelUploads { get; set; } = 8;
+    public int DownloadDecompressionConcurrency { get; set; } = TransferConcurrencyLimits.DefaultDownloadDecompressionConcurrency;
     public bool EnablePairProcessingLimiter { get; set; } = true;
     public int MaxConcurrentPairApplications { get; set; } = 3;
     public int DownloadSpeedLimitInBytes { get; set; } = 0;
