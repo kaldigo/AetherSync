@@ -5,6 +5,7 @@ using System.Numerics;
 namespace LightlessSync.Objects.Runtime;
 
 internal readonly record struct ObjectSurfaceTargetGeometry(
+    Guid ObjectId,
     ObjectSelectionGeometry Geometry,
     Matrix4x4 WorldTransform);
 
@@ -106,7 +107,11 @@ internal sealed class ObjectSurfaceTargetService : IObjectSurfaceTargetService
             }
 
             closestDistance = candidateHit.Distance;
-            hit = candidateHit;
+            hit = candidateHit with
+            {
+                Source = ObjectSurfaceHitSource.ObjectGeometry,
+                TargetObjectId = target.ObjectId,
+            };
             hasHit = true;
         }
 
@@ -130,12 +135,13 @@ internal sealed class ObjectSurfaceTargetService : IObjectSurfaceTargetService
                 continue;
             }
 
-            targets.Add(new ObjectSurfaceTargetGeometry(geometry, draw.WorldTransform));
+            targets.Add(new ObjectSurfaceTargetGeometry(draw.ObjectId, geometry, draw.WorldTransform));
         }
 
         foreach (var draw in primitiveDraws)
         {
             targets.Add(new ObjectSurfaceTargetGeometry(
+                draw.ObjectId,
                 ObjectSelectionPrimitiveGeometry.Resolve(draw.PrimitiveKind),
                 draw.WorldTransform));
         }

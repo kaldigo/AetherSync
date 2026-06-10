@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Rendering.Drawing;
+using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -283,6 +284,25 @@ internal sealed class BoundsAnnotationRenderer
             ImGui.Separator();
             using IDisposable wrap = ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X);
             ImGui.TextUnformatted(text);
+            DrawFixes(annotation);
         }, annotation.Accent, unscaledFixedWidth: TooltipWidth);
+    }
+
+    private static void DrawFixes(BoundsAnnotation annotation)
+    {
+        if (annotation.Fixes.Count == 0)
+        {
+            return;
+        }
+
+        ImGui.Dummy(new Vector2(0f, 3f * ImGuiHelpers.GlobalScale));
+        ImGui.Separator();
+        ImGui.TextDisabled("Suggested fixes");
+        foreach (PlacementFixProposal fix in annotation.Fixes)
+        {
+            ImGui.Bullet();
+            ImGui.SameLine();
+            ImGui.TextUnformatted(fix.Label);
+        }
     }
 }

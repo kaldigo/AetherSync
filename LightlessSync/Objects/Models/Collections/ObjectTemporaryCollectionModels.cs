@@ -4,12 +4,14 @@ internal enum ObjectTemporaryCollectionReplacementKind
 {
     GamePath = 1,
     LocalFile = 2,
+    Memory = 3,
 }
 
 internal sealed record ObjectTemporaryCollectionReplacementData
 {
     public ObjectTemporaryCollectionReplacementKind Kind { get; init; }
     public string Path { get; init; } = string.Empty;
+    public byte[] Data { get; init; } = [];
 }
 
 internal sealed record ObjectTemporaryCollectionRedirectData

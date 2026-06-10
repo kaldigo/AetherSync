@@ -219,10 +219,14 @@ internal enum HousingPlacementSurface
     Wall,
 }
 
-internal readonly record struct HousingPileFootprint(ushort Width, ushort Depth, ushort Height)
+internal readonly record struct HousingPileFootprint(ushort Width, ushort Depth, ushort Height, byte AllowedOverlapTierMask)
 {
     public bool HasArea
         => Width != 0 && Depth != 0;
+
+    public bool AllowsOverlapWith(byte aquariumTier)
+        => aquariumTier is >= 1 and <= 5
+        && (AllowedOverlapTierMask & (1 << (aquariumTier - 1))) != 0;
 }
 
 internal sealed record HousingFurnitureMetadata(

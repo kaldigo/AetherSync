@@ -3,21 +3,8 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Objects.Interop;
 
-internal sealed unsafe class ObjectNativeBindings
+internal sealed class ObjectNativeBindings
 {
-    public readonly struct BgObjectBinding
-    {
-        public BgObjectBinding(nint setModelAddress)
-        {
-            SetModelAddress = setModelAddress;
-        }
-
-        public nint SetModelAddress { get; }
-
-        public bool IsAvailable
-            => SetModelAddress != nint.Zero;
-    }
-
     public readonly struct FurnitureBinding
     {
         public FurnitureBinding(nint createAddress, nint destroyAddress, nint applyStateAddress)
@@ -43,26 +30,10 @@ internal sealed unsafe class ObjectNativeBindings
 #if DEBUG
         ObjectSignatures.TestSignatures(sigScanner, _logger);
 #endif
-        BgObject = CreateBgObjectBinding();
         Furniture = CreateFurnitureBinding(sigScanner);
     }
 
-    public BgObjectBinding BgObject { get; }
     public FurnitureBinding Furniture { get; }
-
-    private BgObjectBinding CreateBgObjectBinding()
-    {
-        nint setModelAddress = ObjectSignatures.NativeBgObjectSetModel.Address;
-        if (setModelAddress == nint.Zero)
-        {
-            _logger.LogWarning(
-                "{Label} function pointer was zero",
-                ObjectSignatures.NativeBgObjectSetModel.Label);
-            return default;
-        }
-
-        return new BgObjectBinding(setModelAddress);
-    }
 
     private FurnitureBinding CreateFurnitureBinding(ISigScanner sigScanner)
     {

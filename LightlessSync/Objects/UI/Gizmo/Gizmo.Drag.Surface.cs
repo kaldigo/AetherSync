@@ -65,17 +65,22 @@ internal sealed partial class Gizmo
     {
         var result = ResolveSingleSurfaceDragResult(context, hit);
         var transform = ResolveSingleSurfaceDragTransform(result);
+        bool attachmentChanged = _surfaceAttachmentService.HasSurfaceDragAttachmentChange(
+            SurfaceDragState.CurrentSingleSnapshot,
+            hit,
+            context.BoundsSnapshots);
 
         if (!HasSurfaceDragTransformChanged(
                 transform.Position,
                 SurfaceDragState.LastResolvedPosition,
                 transform.RotationDegrees,
-                SurfaceDragState.LastResolvedRotationDegrees))
+                SurfaceDragState.LastResolvedRotationDegrees)
+            && !attachmentChanged)
         {
             return;
         }
 
-        _ = TryApplyAndRecordSingleSurfaceDragTransform(transform);
+        _ = TryApplyAndRecordSingleSurfaceDragTransform(context, transform, hit);
     }
 
     private void UpdateMultiGizmoSurfaceDrag(in GizmoContext context, ObjectSurfaceHit hit)
@@ -158,7 +163,7 @@ internal sealed partial class Gizmo
 
         if (TryResolveCurrentPlacementHit(context, out var hit))
         {
-            _ = TryApplySurfaceDragSingleResult(ResolveSingleSurfaceDragResult(context, hit));
+            _ = TryApplySurfaceDragSingleResult(context, ResolveSingleSurfaceDragResult(context, hit), hit);
             return;
         }
         else if (SurfaceAlignToNormal)
@@ -178,7 +183,7 @@ internal sealed partial class Gizmo
             RotationDegrees = ObjectTransformMath.ToRotationDegrees(rotationQuaternion, SurfaceDragState.LastResolvedRotationDegrees),
         };
 
-        _ = TryApplyAndRecordSingleSurfaceDragTransform(transform);
+        _ = TryApplyAndRecordSingleSurfaceDragTransform(context, transform, hit: null);
     }
 
     private GizmoSurfaceDragSingleResult ResolveSingleSurfaceDragResult(in GizmoContext context, ObjectSurfaceHit hit)
@@ -189,10 +194,14 @@ internal sealed partial class Gizmo
             SurfaceDragState.RotationSteps,
             context.CameraRight,
             SurfaceDragState.PrimaryEntry,
+            _surfacePlacementService.ShouldUseNativePlacementOrigin(SurfaceDragState.StartSnapshot, hit),
             SurfaceAlignToNormal);
 
-    private bool TryApplySurfaceDragSingleResult(in GizmoSurfaceDragSingleResult result)
-        => TryApplyAndRecordSingleSurfaceDragTransform(ResolveSingleSurfaceDragTransform(result));
+    private bool TryApplySurfaceDragSingleResult(
+        in GizmoContext context,
+        in GizmoSurfaceDragSingleResult result,
+        ObjectSurfaceHit hit)
+        => TryApplyAndRecordSingleSurfaceDragTransform(context, ResolveSingleSurfaceDragTransform(result), hit);
 
     private ObjectTransform ResolveSingleSurfaceDragTransform(in GizmoSurfaceDragSingleResult result)
         => result.Transform with
@@ -200,9 +209,12 @@ internal sealed partial class Gizmo
             RotationDegrees = ResolveSingleSurfaceDragRotationDegrees(result),
         };
 
-    private bool TryApplyAndRecordSingleSurfaceDragTransform(ObjectTransform transform)
+    private bool TryApplyAndRecordSingleSurfaceDragTransform(
+        in GizmoContext context,
+        ObjectTransform transform,
+        ObjectSurfaceHit? hit)
     {
-        if (!TryApplySurfaceDragSingleTransform(transform, out var appliedSnapshot))
+        if (!TryApplySurfaceDragSingleTransform(context, transform, hit, out var appliedSnapshot))
         {
             return false;
         }
@@ -211,7 +223,11 @@ internal sealed partial class Gizmo
         return true;
     }
 
-    private bool TryApplySurfaceDragSingleTransform(ObjectTransform transform, out ObjectSnapshot appliedSnapshot)
+    private bool TryApplySurfaceDragSingleTransform(
+        in GizmoContext context,
+        ObjectTransform transform,
+        ObjectSurfaceHit? hit,
+        out ObjectSnapshot appliedSnapshot)
     {
         var entry = SurfaceDragState.PrimaryEntry;
         var rotation = ObjectTransformMath.CreateRotationQuaternion(transform.RotationDegrees);
@@ -220,8 +236,13 @@ internal sealed partial class Gizmo
         var snapPolicy = ResolveSurfaceDragSnapPolicy(pivotPosition);
         var snappedPivotPosition = snapPolicy.SnapPosition(pivotPosition);
         var appliedTransform = transform with { Position = snappedPivotPosition + pivotOffset };
+        ObjectSnapshot baseSnapshot = hit.HasValue
+            ? SurfaceDragState.StartSnapshot
+            : SurfaceDragState.CurrentSingleSnapshot;
+        ObjectSnapshot nextSnapshot = baseSnapshot with { Transform = appliedTransform };
+        nextSnapshot = _surfaceAttachmentService.ApplySurfaceDragAttachment(nextSnapshot, hit, context.BoundsSnapshots);
 
-        if (!_mutationService.TryUpdate(SurfaceDragState.StartSnapshot with { Transform = appliedTransform }, out appliedSnapshot))
+        if (!_mutationService.TryUpdate(nextSnapshot, out appliedSnapshot))
         {
             return false;
         }
@@ -272,7 +293,13 @@ internal sealed partial class Gizmo
             return false;
         }
 
-        bool hasNativeHit = _placementResolver.TryResolveFromRay(rayOrigin, rayDirection, out ObjectSurfaceHit nativeHit);
+        bool hasNativeHit = _surfacePlacementService.TryResolvePlacementHit(
+                                context.PrimarySnapshot,
+                                context.BoundsSnapshot,
+                                rayOrigin,
+                                rayDirection,
+                                out ObjectSurfaceHit nativeHit)
+                            || _placementResolver.TryResolveFromRay(rayOrigin, rayDirection, out nativeHit);
         if (SurfaceDragState.ObjectTargetsEnabled
          && TryResolveObjectPlacementHit(context, rayOrigin, rayDirection, hasNativeHit ? nativeHit.Distance : float.PositiveInfinity, out hit))
         {

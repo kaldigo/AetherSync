@@ -4,8 +4,6 @@ using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
-using System.Numerics;
-using System.Text;
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
 using SceneBgObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.BgObject;
@@ -14,15 +12,12 @@ namespace LightlessSync.Objects.Runtime;
 
 internal sealed unsafe class BgSceneObject : DrawSceneObject
 {
-    private const byte ResourceLoadedState = 7;
-
     private SceneBgObject* _bgObject;
     private DeferredVisualState _deferredVisualState;
     private readonly IDataManager _gameData;
     private readonly IObjectPathResolver _pathResolver;
     private readonly IObjectResourceLoader _resourceLoader;
     private readonly IObjectResourceTracker _resourceTracker;
-    private readonly delegate* unmanaged<SceneBgObject*, ResourceCategory*, byte*, bool> _setModel;
     private string _modelPath = string.Empty;
     private ObjectResourceHandleRegistration _rootHandleRegistration;
 
@@ -47,7 +42,6 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         IObjectPathResolver pathResolver,
         IObjectResourceLoader resourceLoader,
         IObjectResourceTracker resourceTracker,
-        ObjectNativeBindings.BgObjectBinding bgObjectBinding,
         string modelPath)
         : base(framework, logger, snapshot)
     {
@@ -56,7 +50,6 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         _pathResolver = pathResolver;
         _resourceLoader = resourceLoader;
         _resourceTracker = resourceTracker;
-        _setModel = (delegate* unmanaged<SceneBgObject*, ResourceCategory*, byte*, bool>)bgObjectBinding.SetModelAddress;
         _modelPath = modelPath;
         UpdateRegisteredRootHandle(snapshot);
     }
@@ -159,8 +152,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
             _modelPath);
 
         _rootHandleRegistration.Clear(_resourceTracker);
-        _bgObject->CleanupRender();
-        _bgObject->Dtor(DestroyFlagsFree);
+        BgObjectSceneInterop.Destroy(_bgObject);
 
         _bgObject = null;
         _modelPath = string.Empty;
@@ -168,56 +160,16 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
     }
 
     private void ApplyRuntimeStateUnsafe(ObjectSnapshot snapshot)
-    {
-        if (_bgObject == null)
-        {
-            return;
-        }
-
-        _bgObject->Position = snapshot.Transform.Position;
-        _bgObject->Rotation = CreateRotation(snapshot.Transform.RotationDegrees);
-        _bgObject->Scale = snapshot.Transform.Scale;
-
-        var drawObject = (DrawObject*)_bgObject;
-        drawObject->IsVisible = snapshot.Visible;
-        drawObject->NotifyTransformChanged();
-
-        if (HasLoadedGraphics())
-        {
-            drawObject->UpdateTransforms(false);
-        }
-    }
+        => BgObjectSceneInterop.ApplyRuntimeState(_bgObject, snapshot);
 
     private bool TryApplyVisualStateUnsafe(BgObjectModel bgObjectModel)
-    {
-        if (_bgObject == null)
-        {
-            return false;
-        }
-
-        var drawObject = (DrawObject*)_bgObject;
-        drawObject->IsCoveredFromRain = bgObjectModel.IsCoveredFromRain;
-        if (!HasLoadedGraphics())
-        {
-            return false;
-        }
-
-        ObjectSceneInterop.ApplyTransparency(drawObject, bgObjectModel.Transparency);
-        ApplyDyeColorUnsafe(_bgObject, bgObjectModel.DyeColor);
-        return true;
-    }
+        => BgObjectSceneInterop.TryApplyVisualState(_bgObject, bgObjectModel);
 
     private SceneObjectUpdateResult SetModelUnsafe(ObjectSnapshot snapshot)
     {
         if (_bgObject == null)
         {
             return SceneObjectUpdateResult.RequiresRecreate;
-        }
-
-        if (_setModel == null)
-        {
-            Logger.LogWarning("bgobject set model rejected because native SetModel is unavailable");
-            return SceneObjectUpdateResult.Rejected;
         }
 
         var bgObjectModel = (BgObjectModel)snapshot.Model;
@@ -231,15 +183,13 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
 
         var resourceCategory = (ResourceCategory)resourceCategoryValue;
 
-        int pathByteCount = Encoding.UTF8.GetByteCount(resolvedResource.CreatePath);
-        Span<byte> pathBytes = stackalloc byte[pathByteCount + 1];
-        Encoding.UTF8.GetBytes(resolvedResource.CreatePath, pathBytes);
-        pathBytes[^1] = 0;
-
         using (_resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId))
-        fixed (byte* pathPtr = pathBytes)
         {
-            _ = _setModel(_bgObject, &resourceCategory, pathPtr);
+            if (!BgObjectSceneInterop.SetModel(_bgObject, resourceCategory, resolvedResource.CreatePath))
+            {
+                Logger.LogWarning("bgobject set model rejected by native SetModel for path {ModelPath}", resolvedResource.ResolvedPath);
+                return SceneObjectUpdateResult.Rejected;
+            }
         }
 
         if (!CurrentModelMatches(resolvedResource))
@@ -274,19 +224,14 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
 
     private bool CurrentModelMatches(ObjectResolvedRootPath resolvedResource)
     {
-        if (_bgObject == null || _bgObject->ModelResourceHandle == null)
-        {
-            return false;
-        }
-
-        string currentPath = ObjectResourcePathUtility.NormalizeTrackedPath(_bgObject->ModelResourceHandle->FileName.ToString());
+        string currentPath = BgObjectSceneInterop.GetCurrentModelPath(_bgObject);
         string expectedPath = ObjectResourcePathUtility.NormalizeTrackedPath(resolvedResource.ResolvedPath);
         return currentPath.Length > 0
             && string.Equals(currentPath, expectedPath, StringComparison.OrdinalIgnoreCase);
     }
 
     private bool HasLoadedGraphics()
-        => _bgObject != null && IsGraphicsLoaded(_bgObject);
+        => BgObjectSceneInterop.IsModelLoaded(_bgObject);
 
     private static bool NeedsModelReload(ObjectSnapshot snapshot, ObjectSnapshot previousSnapshot)
     {
@@ -311,19 +256,4 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
             new ObjectResourceScope(snapshot.CollectionId, _modelPath));
     }
 
-    private static bool IsGraphicsLoaded(SceneBgObject* bgObject)
-        => bgObject != null
-            && bgObject->ModelResourceHandle != null
-            && bgObject->ModelResourceHandle->LoadState == ResourceLoadedState;
-
-    private static void ApplyDyeColorUnsafe(SceneBgObject* bgObject, Vector4 dyeColor)
-    {
-        var srgbColor = new Vector4(
-            MathF.Sqrt(Math.Clamp(dyeColor.X, 0f, 1f)),
-            MathF.Sqrt(Math.Clamp(dyeColor.Y, 0f, 1f)),
-            MathF.Sqrt(Math.Clamp(dyeColor.Z, 0f, 1f)),
-            Math.Clamp(dyeColor.W, 0f, 1f));
-
-        bgObject->TrySetStainColor(ObjectColorUtility.ToByteColor(srgbColor));
-    }
 }

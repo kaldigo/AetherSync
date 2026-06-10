@@ -1,4 +1,5 @@
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
@@ -87,16 +88,19 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
     private readonly Lock _stateLock = new();
     private readonly ILogger<ObjectTemporaryCollectionService> _logger;
     private readonly IObjectResolvedCollectionStore _collectionStore;
+    private readonly IObjectMemoryResourceService _memoryResourceService;
 
     private readonly Dictionary<string, ObjectTemporaryCollectionSourceSnapshot> _sources = [];
     private readonly Dictionary<string, ObjectTemporarySourceState> _sourceStates = [];
 
     public ObjectTemporaryCollectionService(
         ILogger<ObjectTemporaryCollectionService> logger,
-        IObjectResolvedCollectionStore collectionStore)
+        IObjectResolvedCollectionStore collectionStore,
+        IObjectMemoryResourceService memoryResourceService)
     {
         _logger = logger;
         _collectionStore = collectionStore;
+        _memoryResourceService = memoryResourceService;
     }
 
     public ObjectTemporaryMutationResult TryApplyTemporaryCollections(
@@ -223,6 +227,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
     {
         IReadOnlyList<RuntimeCollectionMutation> runtimeMutations;
         ObjectTemporaryMutationResult result;
+        string memoryOwnerId;
         lock (_runtimeMutationLock)
         {
             lock (_stateLock)
@@ -239,9 +244,16 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
 
                 runtimeMutations = ClearSourceLocked(context.SourceKey, context.ExistingSource);
                 result = CommitTemporarySourceState(context, sessionId, revision);
+                memoryOwnerId = CreateMemoryOwnerId(context.SourceKey);
             }
 
-            return ApplyRuntimeCollectionMutations(result, runtimeMutations);
+            ObjectTemporaryMutationResult appliedResult = ApplyRuntimeCollectionMutations(result, runtimeMutations);
+            if (appliedResult.IsSuccess)
+            {
+                _memoryResourceService.ReleaseOwner(memoryOwnerId);
+            }
+
+            return appliedResult;
         }
     }
 
@@ -253,6 +265,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         }
 
         IReadOnlyList<RuntimeCollectionMutation> runtimeMutations;
+        string memoryOwnerId;
         lock (_runtimeMutationLock)
         {
             lock (_stateLock)
@@ -272,9 +285,11 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
 
                 runtimeMutations = ClearSourceLocked(sanitizedSourceKey, existingSource);
                 _sourceStates[sanitizedSourceKey] = new ObjectTemporarySourceState(sessionId, 0);
+                memoryOwnerId = CreateMemoryOwnerId(sanitizedSourceKey);
             }
 
             ApplyRuntimeCollectionMutations(runtimeMutations);
+            _memoryResourceService.ReleaseOwner(memoryOwnerId);
         }
     }
 
@@ -331,11 +346,18 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         ObjectTemporaryCollectionSourceSnapshot? writableExistingSource = GetWritableExistingSource(context);
         string sourceName = ObjectTemporarySourceUtility.ResolveName(writableExistingSource?.Name, name, context.SourceKey);
 
+        string memoryOwnerId = CreateMemoryOwnerId(context.SourceKey);
+        ObjectTemporaryCollectionSourceSnapshot? rollbackSource = context.ResetSource ? context.ExistingSource : writableExistingSource;
+        HashSet<string> reusableMemoryPaths = CollectMemoryPaths(writableExistingSource?.Collections);
         if (!TryNormalizeCollections(
+                memoryOwnerId,
                 collections,
+                reusableMemoryPaths,
                 out IReadOnlyList<ObjectTemporaryCollectionData> normalizedCollections,
-                out Dictionary<string, IReadOnlyList<ObjectPathRedirection>> builtCollections))
+                out Dictionary<string, IReadOnlyList<ObjectPathRedirection>> builtCollections,
+                out HashSet<string> activeMemoryPaths))
         {
+            _memoryResourceService.RetainOwnerResources(memoryOwnerId, CollectMemoryPaths(rollbackSource?.Collections));
             return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.InvalidObject, context.CurrentState.Revision);
         }
 
@@ -350,6 +372,7 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
             Collections = normalizedCollections,
         };
         _sourceStates[context.SourceKey] = new ObjectTemporarySourceState(nextSessionId, nextRevision);
+        _memoryResourceService.RetainOwnerResources(memoryOwnerId, activeMemoryPaths);
 
         return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.Success, nextRevision);
     }
@@ -362,20 +385,27 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         return new ObjectTemporaryMutationResult(ObjectTemporaryMutationStatus.Success, nextRevision);
     }
 
-    private static bool TryNormalizeCollections(
+    private bool TryNormalizeCollections(
+        string memoryOwnerId,
         IReadOnlyList<ObjectTemporaryCollectionData> collections,
+        IReadOnlySet<string> reusableMemoryPaths,
         out IReadOnlyList<ObjectTemporaryCollectionData> normalizedCollections,
-        out Dictionary<string, IReadOnlyList<ObjectPathRedirection>> builtCollections)
+        out Dictionary<string, IReadOnlyList<ObjectPathRedirection>> builtCollections,
+        out HashSet<string> activeMemoryPaths)
     {
         List<ObjectTemporaryCollectionData> normalizedList = [];
         normalizedCollections = [];
         builtCollections = new Dictionary<string, IReadOnlyList<ObjectPathRedirection>>(StringComparer.OrdinalIgnoreCase);
+        activeMemoryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (ObjectTemporaryCollectionData? collection in collections)
         {
             if (!TryNormalizeCollection(
+                    memoryOwnerId,
                     collection,
+                    reusableMemoryPaths,
                     out ObjectTemporaryCollectionData normalizedCollection,
-                    out IReadOnlyList<ObjectPathRedirection> redirectRules))
+                    out IReadOnlyList<ObjectPathRedirection> redirectRules,
+                    activeMemoryPaths))
             {
                 return false;
             }
@@ -392,10 +422,13 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         return true;
     }
 
-    private static bool TryNormalizeCollection(
+    private bool TryNormalizeCollection(
+        string memoryOwnerId,
         ObjectTemporaryCollectionData? collection,
+        IReadOnlySet<string> reusableMemoryPaths,
         out ObjectTemporaryCollectionData normalizedCollection,
-        out IReadOnlyList<ObjectPathRedirection> redirectRules)
+        out IReadOnlyList<ObjectPathRedirection> redirectRules,
+        HashSet<string> activeMemoryPaths)
     {
         normalizedCollection = default!;
         redirectRules = [];
@@ -417,10 +450,13 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         foreach (ObjectTemporaryCollectionRedirectData? redirect in collection.Redirects)
         {
             if (!TryNormalizeRedirect(
+                    memoryOwnerId,
                     redirect,
                     seenRequestedPaths,
+                    reusableMemoryPaths,
                     out ObjectTemporaryCollectionRedirectData normalizedRedirect,
-                    out ObjectPathRedirection redirectRule))
+                    out ObjectPathRedirection redirectRule,
+                    activeMemoryPaths))
             {
                 return false;
             }
@@ -439,11 +475,14 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         return true;
     }
 
-    private static bool TryNormalizeRedirect(
+    private bool TryNormalizeRedirect(
+        string memoryOwnerId,
         ObjectTemporaryCollectionRedirectData? redirect,
         HashSet<string> seenRequestedPaths,
+        IReadOnlySet<string> reusableMemoryPaths,
         out ObjectTemporaryCollectionRedirectData normalizedRedirect,
-        out ObjectPathRedirection redirectRule)
+        out ObjectPathRedirection redirectRule,
+        HashSet<string> activeMemoryPaths)
     {
         normalizedRedirect = default!;
         redirectRule = default;
@@ -453,7 +492,13 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
             return false;
         }
 
-        if (!TryNormalizeReplacement(redirect?.Replacement, out ObjectTemporaryCollectionReplacementData normalizedReplacement, out ObjectResolvedPath resolvedPath))
+        if (!TryNormalizeReplacement(
+                memoryOwnerId,
+                redirect?.Replacement,
+                reusableMemoryPaths,
+                out ObjectTemporaryCollectionReplacementData normalizedReplacement,
+                out ObjectResolvedPath resolvedPath,
+                activeMemoryPaths))
         {
             return false;
         }
@@ -471,10 +516,13 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         return true;
     }
 
-    private static bool TryNormalizeReplacement(
+    private bool TryNormalizeReplacement(
+        string memoryOwnerId,
         ObjectTemporaryCollectionReplacementData? replacement,
+        IReadOnlySet<string> reusableMemoryPaths,
         out ObjectTemporaryCollectionReplacementData normalizedReplacement,
-        out ObjectResolvedPath resolvedPath)
+        out ObjectResolvedPath resolvedPath,
+        HashSet<string> activeMemoryPaths)
     {
         normalizedReplacement = default!;
         if (replacement is null)
@@ -513,10 +561,79 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
                 };
                 resolvedPath = ObjectResolvedPath.FromLocalFile(normalizedLocalFilePath);
                 return true;
+            case ObjectTemporaryCollectionReplacementKind.Memory:
+                if (!TryNormalizeMemoryReplacement(
+                        memoryOwnerId,
+                        replacement,
+                        reusableMemoryPaths,
+                        out normalizedReplacement,
+                        out resolvedPath))
+                {
+                    return false;
+                }
+
+                activeMemoryPaths.Add(resolvedPath.Path);
+                return true;
             default:
                 resolvedPath = default;
                 return false;
         }
+    }
+
+    private bool TryNormalizeMemoryReplacement(
+        string memoryOwnerId,
+        ObjectTemporaryCollectionReplacementData replacement,
+        IReadOnlySet<string> reusableMemoryPaths,
+        out ObjectTemporaryCollectionReplacementData normalizedReplacement,
+        out ObjectResolvedPath resolvedPath)
+    {
+        normalizedReplacement = default!;
+        resolvedPath = default;
+        if (replacement.Data.Length > 0)
+        {
+            if (!ObjectPathRules.TryNormalizeSupportedObjectResourcePath(replacement.Path, out string normalizedGamePath))
+            {
+                return false;
+            }
+
+            resolvedPath = _memoryResourceService.RegisterResource(memoryOwnerId, normalizedGamePath, replacement.Data);
+        }
+        else if (TryGetReusableMemoryReplacement(memoryOwnerId, replacement.Path, reusableMemoryPaths, out ObjectResolvedPath reusablePath))
+        {
+            resolvedPath = reusablePath;
+        }
+        else
+        {
+            return false;
+        }
+
+        normalizedReplacement = new ObjectTemporaryCollectionReplacementData
+        {
+            Kind = ObjectTemporaryCollectionReplacementKind.Memory,
+            Path = resolvedPath.Path,
+            Data = [],
+        };
+        return true;
+    }
+
+    private bool TryGetReusableMemoryReplacement(
+        string memoryOwnerId,
+        string path,
+        IReadOnlySet<string> reusableMemoryPaths,
+        out ObjectResolvedPath resolvedPath)
+    {
+        resolvedPath = default;
+        if (!ObjectMemoryResourcePathUtility.TryParse(path, out ObjectMemoryResourcePath memoryPath)
+         || !reusableMemoryPaths.Contains(memoryPath.Path)
+         || !_memoryResourceService.TryGetResource(memoryPath.Path, out ObjectMemoryResource memoryResource)
+         || !string.Equals(memoryResource.OwnerId, memoryOwnerId, StringComparison.OrdinalIgnoreCase)
+         || !_memoryResourceService.CanLoadMemoryResource(memoryResource))
+        {
+            return false;
+        }
+
+        resolvedPath = ObjectResolvedPath.FromMemory(memoryResource.MemoryPath);
+        return true;
     }
 
     private static IReadOnlyList<RuntimeCollectionMutation> BuildRuntimeCollectionMutations(
@@ -753,4 +870,30 @@ internal sealed class ObjectTemporaryCollectionService : IObjectTemporaryCollect
         => existingSource is not null
             ? new ObjectTemporarySourceState(existingSource.SourceSessionId, existingSource.Revision)
             : _sourceStates.GetValueOrDefault(sourceKey);
+
+    private static string CreateMemoryOwnerId(string sourceKey)
+        => $"temporary:{sourceKey}";
+
+    private static HashSet<string> CollectMemoryPaths(IReadOnlyList<ObjectTemporaryCollectionData>? collections)
+    {
+        HashSet<string> memoryPaths = new(StringComparer.OrdinalIgnoreCase);
+        if (collections is null)
+        {
+            return memoryPaths;
+        }
+
+        foreach (ObjectTemporaryCollectionData collection in collections)
+        {
+            foreach (ObjectTemporaryCollectionRedirectData redirect in collection.Redirects)
+            {
+                if (redirect.Replacement.Kind == ObjectTemporaryCollectionReplacementKind.Memory
+                 && ObjectMemoryResourcePathUtility.TryParse(redirect.Replacement.Path, out ObjectMemoryResourcePath memoryPath))
+                {
+                    memoryPaths.Add(memoryPath.Path);
+                }
+            }
+        }
+
+        return memoryPaths;
+    }
 }
