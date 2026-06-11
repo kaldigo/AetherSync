@@ -102,6 +102,13 @@ public sealed partial class TextureDownscaleService
                 return;
             }
 
+            if (mapKind == TextureMapKind.Unknown)
+            {
+                _logger.LogTrace("Skipping downscale for texture {Hash}; texture map kind is unknown.", hash);
+                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                return;
+            }
+
             var indexTexture = IsIndexMap(mapKind);
             isIndexTexture = indexTexture;
             if (!indexTexture)
