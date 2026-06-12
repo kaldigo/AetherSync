@@ -241,7 +241,7 @@ public sealed class OAuth2StatusPanel
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
                 UiSharedService.AttachToolTip(inUseBy.Count > 0
-                    ? "Used by:\n" + string.Join("\n", inUseBy)
+                    ? "Used by:\n" + string.Join('\n', inUseBy)
                     : "Not assigned to any character yet.");
             }
             ImGui.EndCombo();
@@ -285,7 +285,7 @@ public sealed class OAuth2StatusPanel
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
                 UiSharedService.AttachToolTip(inUseBy.Count > 0
-                    ? "Used by:\n" + string.Join("\n", inUseBy)
+                    ? "Used by:\n" + string.Join('\n', inUseBy)
                     : "Not assigned to any character yet.");
             }
             ImGui.EndCombo();
