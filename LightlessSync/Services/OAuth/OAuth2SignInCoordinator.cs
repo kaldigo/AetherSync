@@ -16,6 +16,7 @@ public sealed class OAuth2SignInCoordinator
     private readonly ConcurrentDictionary<ServerStorage, Task> _signInTasks = new();
     private readonly ConcurrentDictionary<ServerStorage, CancellationTokenSource> _signInCts = new();
     private readonly ConcurrentDictionary<ServerStorage, OAuth2SignInFailure?> _lastFailures = new();
+    private readonly ConcurrentDictionary<ServerStorage, OAuth2UrlHandling> _urlHandling = new();
 
     // Raised on successful sign-in, after OAuthToken+AuthProvider are updated
     public event Func<ServerStorage, OAuth2Provider, Task>? SignedIn;
@@ -38,16 +39,20 @@ public sealed class OAuth2SignInCoordinator
     public OAuth2SignInFailure? LastFailure(ServerStorage server)
         => _lastFailures.GetValueOrDefault(server);
 
-    public Task Start(ServerStorage server, OAuth2Provider provider)
+    public OAuth2UrlHandling UrlHandling(ServerStorage server)
+        => _urlHandling.GetValueOrDefault(server, OAuth2UrlHandling.OpenBrowser);
+
+    public Task Start(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
     {
         if (_signInTasks.TryGetValue(server, out var existing) && existing is not null && !existing.IsCompleted)
             return existing;
 
         _lastFailures.TryRemove(server, out _);
+        _urlHandling[server] = urlHandling;
         var cts = new CancellationTokenSource();
         _signInCts[server] = cts;
 
-        var task = RunAsync(server, provider, cts.Token);
+        var task = RunAsync(server, provider, urlHandling, cts.Token);
         _signInTasks[server] = task;
         Changed?.Invoke(server);
 
@@ -74,7 +79,7 @@ public sealed class OAuth2SignInCoordinator
         _lastFailures.TryRemove(server, out _);
     }
 
-    private async Task RunAsync(ServerStorage server, OAuth2Provider provider, CancellationToken ct)
+    private async Task RunAsync(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling, CancellationToken ct)
     {
         try
         {
@@ -98,8 +103,8 @@ public sealed class OAuth2SignInCoordinator
 
             var token = provider switch
             {
-                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(endpoint, server.ServerUri, ct).ConfigureAwait(false),
-                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(endpoint, server.ServerUri, ct).ConfigureAwait(false),
+                OAuth2Provider.Discord => await _serverConfigurationManager.GetDiscordOAuthToken(endpoint, server.ServerUri, ct, urlHandling).ConfigureAwait(false),
+                OAuth2Provider.XIVAuth => await _serverConfigurationManager.GetXIVAuthOAuthToken(endpoint, server.ServerUri, ct, urlHandling).ConfigureAwait(false),
                 _ => null,
             };
             if (token is null)
