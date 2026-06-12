@@ -139,20 +139,24 @@ public sealed class OAuth2StatusPanel
         if (xivAuth.IsSupported && discord.IsSupported)
         {
             if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, xivAuthLabel))
-                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth);
+                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth, GetClickUrlHandling());
+            AttachSignInTooltip();
             ImGui.SameLine();
             if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, discordLabel))
-                _ = _state.SignInAsync(server, OAuth2Provider.Discord);
+                _ = _state.SignInAsync(server, OAuth2Provider.Discord, GetClickUrlHandling());
+            AttachSignInTooltip();
         }
         else if (xivAuth.IsSupported)
         {
             if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, xivAuthLabel, center: centerArg))
-                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth);
+                _ = _state.SignInAsync(server, OAuth2Provider.XIVAuth, GetClickUrlHandling());
+            AttachSignInTooltip();
         }
         else if (discord.IsSupported)
         {
             if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, discordLabel, center: centerArg))
-                _ = _state.SignInAsync(server, OAuth2Provider.Discord);
+                _ = _state.SignInAsync(server, OAuth2Provider.Discord, GetClickUrlHandling());
+            AttachSignInTooltip();
         }
         // else: neither supported (yet) — fall through to the failure-line render below.
 
@@ -165,10 +169,19 @@ public sealed class OAuth2StatusPanel
 
     private void DrawSigningIn(ServerStorage server, bool centered)
     {
-        UiSharedService.TextWrapped("Opened a browser window. Complete sign-in there.");
+        UiSharedService.TextWrapped(_state.GetSignInUrlHandling(server) == OAuth2UrlHandling.CopyToClipboard
+            ? "Copied the sign-in URL to your clipboard. Open it in a browser to complete sign-in."
+            : "Opened a browser window. Complete sign-in there.");
         if (_ui.IconTextButton(FontAwesomeIcon.Ban, "Cancel sign-in", center: centered ? true : null))
             _state.CancelSignIn(server);
     }
+
+    private static OAuth2UrlHandling GetClickUrlHandling()
+        => UiSharedService.ShiftPressed() ? OAuth2UrlHandling.CopyToClipboard : OAuth2UrlHandling.OpenBrowser;
+
+    private static void AttachSignInTooltip()
+        => UiSharedService.AttachToolTip("Opens a browser window to sign in." + UiSharedService.TooltipSeparator
+            + "Hold SHIFT and click to copy the sign-in link to your clipboard instead.");
 
     private void DrawLinkedNoUid(ServerStorage server, bool centered)
     {
@@ -223,12 +236,12 @@ public sealed class OAuth2StatusPanel
         {
             foreach (var uid in uids)
             {
-                var selected = uid == current;
+                var selected = string.Equals(uid, current, StringComparison.Ordinal);
                 if (ImGui.Selectable(uid, selected))
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
                 UiSharedService.AttachToolTip(inUseBy.Count > 0
-                    ? "Used by:\n" + string.Join("\n", inUseBy)
+                    ? "Used by:\n" + string.Join('\n', inUseBy)
                     : "Not assigned to any character yet.");
             }
             ImGui.EndCombo();
@@ -268,11 +281,11 @@ public sealed class OAuth2StatusPanel
         {
             foreach (var uid in uids)
             {
-                if (ImGui.Selectable(uid, uid == current))
+                if (ImGui.Selectable(uid, string.Equals(uid, current, StringComparison.Ordinal)))
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
                 UiSharedService.AttachToolTip(inUseBy.Count > 0
-                    ? "Used by:\n" + string.Join("\n", inUseBy)
+                    ? "Used by:\n" + string.Join('\n', inUseBy)
                     : "Not assigned to any character yet.");
             }
             ImGui.EndCombo();
@@ -326,9 +339,11 @@ public sealed class OAuth2StatusPanel
         ImGui.TextColored(ImGuiColors.DalamudRed, $"{providerName} session expired. Sign in again.");
         if (_ui.IconTextButton(FontAwesomeIcon.SignInAlt, $"Sign in with {providerName}", center: centered ? true : null))
         {
+            var urlHandling = GetClickUrlHandling();
             _state.Unlink(server);
-            _ = _state.SignInAsync(server, provider);
+            _ = _state.SignInAsync(server, provider, urlHandling);
         }
+        AttachSignInTooltip();
     }
 
     public BannerButton? CreateSignInBannerButton(ServerStorage server, bool signInAgain)
@@ -348,7 +363,7 @@ public sealed class OAuth2StatusPanel
         return new BannerButton(
             "oauth-signin",
             FontAwesomeIcon.SignInAlt,
-            UiSharedService.GetBoolColor(true),
+            UiSharedService.GetBoolColor(input: true),
             () => _ = _state.SignInAsync(server, provider))
         {
             Text = $"Sign in with {provider.DisplayName()}",
@@ -364,7 +379,7 @@ public sealed class OAuth2StatusPanel
         return new BannerButton(
             "oauth-add-character",
             FontAwesomeIcon.UserPlus,
-            UiSharedService.GetBoolColor(true),
+            UiSharedService.GetBoolColor(input: true),
             () => _serverManager.AddCurrentCharacterToServer())
         {
             Text = "Add this character",

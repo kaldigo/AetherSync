@@ -6,6 +6,12 @@ public enum OAuth2Provider
     XIVAuth = 2,
 }
 
+public enum OAuth2UrlHandling
+{
+    OpenBrowser, // Opens browser to the URL directly
+    CopyToClipboard, // Copies the URL to the clipboard and prompts the user to open it manually.
+}
+
 public enum OAuth2UiState
 {
     Unknown,
