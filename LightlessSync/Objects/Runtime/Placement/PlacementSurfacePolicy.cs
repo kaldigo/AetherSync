@@ -3,7 +3,7 @@ using LightlessSync.Objects.Utils;
 
 namespace LightlessSync.Objects.Runtime;
 
-internal static class HousingSurfacePolicy
+internal static class PlacementSurfacePolicy
 {
     public const ulong FloorMaterial = 0x10000;
     public const ulong TabletopMaterial = 0x80000;
@@ -36,10 +36,13 @@ internal static class HousingSurfacePolicy
     }
 
     public static bool AllowsSurface(HousingFurnitureMetadata metadata, ObjectSurfaceHit hit)
+        => hit.HasMaterial(ResolveAllowedMaterialMask(metadata));
+
+    public static ulong ResolveAllowedMaterialMask(HousingFurnitureMetadata metadata)
         => metadata.Surface switch
         {
-            HousingPlacementSurface.Wall     => hit.HasMaterial(WallMaterial),
-            HousingPlacementSurface.Tabletop => hit.HasMaterial(FloorMaterial | TabletopMaterial),
-            _                                => hit.HasMaterial(FloorMaterial),
+            HousingPlacementSurface.Wall     => WallMaterial,
+            HousingPlacementSurface.Tabletop => FloorMaterial | TabletopMaterial,
+            _                                => FloorMaterial,
         };
 }

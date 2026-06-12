@@ -7,15 +7,22 @@ public enum TemporaryCollectionReplacementKind
 {
     GamePath = 1,
     LocalFile = 2,
+    Memory = 3,
 }
 
 /// <summary> one temporary object collection replacement </summary>
-/// <param name="Kind"> replacement kind </param>
-/// <param name="Path"> replacement game path or local file path </param>
 [MessagePackObject(keyAsPropertyName: true)]
-public sealed record TemporaryCollectionReplacement(
-    TemporaryCollectionReplacementKind Kind,
-    string Path = "");
+public sealed record TemporaryCollectionReplacement
+{
+    /// <summary> replacement kind </summary>
+    public TemporaryCollectionReplacementKind Kind { get; init; }
+
+    /// <summary> replacement game path, local file path, or memory resource game path </summary>
+    public string Path { get; init; } = string.Empty;
+
+    /// <summary> memory resource bytes for memory replacements </summary>
+    public byte[] Data { get; init; } = [];
+}
 
 /// <summary> one temporary object collection redirect </summary>
 /// <param name="RequestedPath"> requested game path to replace </param>

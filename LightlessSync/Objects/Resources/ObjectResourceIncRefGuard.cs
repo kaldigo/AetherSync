@@ -1,4 +1,4 @@
-using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Threading;
@@ -7,7 +7,7 @@ namespace LightlessSync.Objects.Resources;
 
 internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
 {
-    private const int CategoryOffset = 0x08;
+    private const int HandleTypeOffset = 0x08;
     private const int TypeOffset = 0x0C;
     private const int HashOffset = 0x10;
 
@@ -40,7 +40,7 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
 
     public bool ShouldBypassRedirect(
         bool isSync,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -60,7 +60,7 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
         var inScope = depth > 0;
         var hasIncRefReloadArguments = TryGetIncRefReloadArguments(
             isSync,
-            categoryId,
+            handleType,
             resourceType,
             resourceHash,
             path,
@@ -115,7 +115,7 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
 
     private static bool TryGetIncRefReloadArguments(
         bool isSync,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -127,14 +127,14 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
         if (isSync
             || !hasHandleLock
             || getResourceParameters != null
-            || categoryId == null
+            || handleType == null
             || resourceType == null
             || resourceHash == null)
         {
             return false;
         }
 
-        var handle = (nint)categoryId - CategoryOffset;
+        var handle = (nint)handleType - HandleTypeOffset;
         if (handle != (nint)resourceType - TypeOffset
             || handle != (nint)resourceHash - HashOffset)
         {
@@ -143,7 +143,7 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
 
         reload = new IncRefReload(
             handle,
-            (nint)categoryId,
+            (nint)handleType,
             (nint)resourceType,
             (nint)resourceHash,
             (nint)path,
@@ -157,9 +157,9 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
         if (Interlocked.Exchange(ref _loggedReloadBypass, 1) == 0)
         {
             _logger.LogDebug(
-                "object resource IncRef reload; skipping redirect Handle=0x{Handle:X} Category=0x{Category:X} Type=0x{Type:X} Hash=0x{Hash:X} Path=0x{Path:X} HasHandleLock={HasHandleLock} HasParameters={HasParameters} InIncRef={InIncRef}",
+                "object resource IncRef reload; skipping redirect Handle=0x{Handle:X} HandleType=0x{HandleType:X} Type=0x{Type:X} Hash=0x{Hash:X} Path=0x{Path:X} HasHandleLock={HasHandleLock} HasParameters={HasParameters} InIncRef={InIncRef}",
                 (ulong)reload.ResourceHandle,
-                (ulong)reload.CategoryPointer,
+                (ulong)reload.HandleTypePointer,
                 (ulong)reload.TypePointer,
                 (ulong)reload.HashPointer,
                 (ulong)reload.PathPointer,
@@ -192,7 +192,7 @@ internal sealed unsafe class ObjectResourceIncRefGuard : IDisposable
 
     private readonly record struct IncRefReload(
         nint ResourceHandle,
-        nint CategoryPointer,
+        nint HandleTypePointer,
         nint TypePointer,
         nint HashPointer,
         nint PathPointer,

@@ -130,6 +130,28 @@ internal static class ObjectNativeAddressResolver
             target.Label,
             instructionAddress => TryResolveRipRelativePointerTarget(logger, sigScanner, instructionAddress, target.Offset, target.Label));
 
+    public static nint TryResolveStaticAddress(
+        ILogger logger,
+        ISigScanner sigScanner,
+        ObjectSignatures.StaticAddressTarget target)
+    {
+        try
+        {
+            if (sigScanner.TryGetStaticAddressFromSig(target.Signature, out nint address, target.Offset))
+            {
+                return address;
+            }
+
+            logger.LogWarning("failed to resolve static address for {Label}", target.Label);
+            return nint.Zero;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "failed to resolve static address for {Label}", target.Label);
+            return nint.Zero;
+        }
+    }
+
     public static nint TryResolveRipRelativeAddress(
         ILogger logger,
         ISigScanner sigScanner,

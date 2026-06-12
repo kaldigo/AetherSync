@@ -1,18 +1,34 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.Objects.Utils;
+
+internal enum ObjectSurfaceHitSource
+{
+    Unknown,
+    Native,
+    ObjectBounds,
+    ObjectGeometry,
+}
 
 internal readonly record struct ObjectSurfaceHit(
     Vector3 Point,
     Vector3 Normal,
     ulong Material = 0,
     nint ColliderAddress = 0,
-    float Distance = 0f)
+    float Distance = 0f,
+    ObjectSurfaceHitSource Source = ObjectSurfaceHitSource.Unknown,
+    Guid TargetObjectId = default)
 {
     public bool HasCollider
         => ColliderAddress != 0;
+
+    public bool HasObjectTarget
+        => TargetObjectId != Guid.Empty
+           && Source is ObjectSurfaceHitSource.ObjectBounds or ObjectSurfaceHitSource.ObjectGeometry;
 
     public bool HasMaterial(ulong materialMask)
         => (Material & materialMask) != 0;
@@ -87,8 +103,78 @@ internal static class ObjectSurfaceRaycastUtility
             ResolveSurfaceNormal(raycastHit, normalizedDirection),
             raycastHit.Material,
             (nint)raycastHit.Object,
-            raycastHit.Distance);
+            raycastHit.Distance,
+            ObjectSurfaceHitSource.Native);
         return true;
+    }
+
+    public static unsafe bool TryFindContainingColliders(
+        Vector3 position,
+        ulong layerMask,
+        out SceneWrapper.ColliderList colliderList)
+    {
+        colliderList = default;
+        if (!TryResolveCollisionScene(out BGCollisionModule* collisionModule, out SceneWrapper* sceneWrapper))
+        {
+            return false;
+        }
+
+        SceneWrapper.ColliderList resolvedColliders = default;
+        var hasColliders = false;
+        var queryPosition = position;
+        nint lockAddress = AcquireCollisionReadLock(collisionModule);
+        try
+        {
+            hasColliders = sceneWrapper->FindContainingCollidersCheckLayer(&resolvedColliders, layerMask, &queryPosition)
+                           && resolvedColliders.Count > 0;
+        }
+        finally
+        {
+            ReleaseSRWLockShared(lockAddress);
+        }
+
+        if (!hasColliders)
+        {
+            return false;
+        }
+
+        colliderList = resolvedColliders;
+        return true;
+    }
+
+    public static unsafe bool HasCollisionScene()
+        => TryResolveCollisionScene(out _, out _);
+
+    public static unsafe bool TryResolveCollisionModule(out BGCollisionModule* collisionModule)
+        => TryResolveCollisionScene(out collisionModule, out _);
+
+    private static unsafe bool TryResolveCollisionScene(out BGCollisionModule* collisionModule, out SceneWrapper* sceneWrapper)
+    {
+        collisionModule = null;
+        sceneWrapper = null;
+        Framework* framework = Framework.Instance();
+        if (framework == null || framework->BGCollisionModule == null)
+        {
+            return false;
+        }
+
+        BGCollisionModule* resolvedCollisionModule = framework->BGCollisionModule;
+        SceneManager* sceneManager = resolvedCollisionModule->SceneManager;
+        if (sceneManager == null || sceneManager->FirstScene == null || sceneManager->FirstScene->Scene == null)
+        {
+            return false;
+        }
+
+        collisionModule = resolvedCollisionModule;
+        sceneWrapper = sceneManager->FirstScene;
+        return true;
+    }
+
+    private static unsafe nint AcquireCollisionReadLock(BGCollisionModule* collisionModule)
+    {
+        nint lockAddress = (nint)(&collisionModule->UpdateTaskLock);
+        AcquireSRWLockShared(lockAddress);
+        return lockAddress;
     }
 
     public static Vector3 ResolveSurfaceNormal(in RaycastHit raycastHit, Vector3 rayDirection)
@@ -169,4 +255,10 @@ internal static class ObjectSurfaceRaycastUtility
         => float.IsFinite(maxDistance) && maxDistance > MinimumHitDistance
             ? maxDistance
             : float.PositiveInfinity;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern void AcquireSRWLockShared(nint srwLock);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern void ReleaseSRWLockShared(nint srwLock);
 }

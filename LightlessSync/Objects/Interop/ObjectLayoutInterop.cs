@@ -4,6 +4,7 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Node;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using AxisAlignedBounds = FFXIVClientStructs.FFXIV.Common.Math.AxisAlignedBounds;
 using OrientedBounds = FFXIVClientStructs.FFXIV.Common.Math.OrientedBounds;
 using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
@@ -18,6 +19,18 @@ internal readonly record struct SharedGroupChildState(nint First, nint Last);
 internal static unsafe class ObjectLayoutInterop
 {
     private const int LayoutGetWorldBoundsVtableSlot = 73;
+    private const int LayoutGetTransformExtentsVtableSlot = 74;
+
+    [StructLayout(LayoutKind.Explicit, Size = 0x50)]
+    private struct LayoutTransformExtents
+    {
+        [FieldOffset(0x30)] public float CenterX;
+        [FieldOffset(0x34)] public float CenterY;
+        [FieldOffset(0x38)] public float CenterZ;
+        [FieldOffset(0x40)] public float ExtentX;
+        [FieldOffset(0x44)] public float ExtentY;
+        [FieldOffset(0x48)] public float ExtentZ;
+    }
 
     /// <summary>
     /// Creates a native layout transform from one object transform snapshot.
@@ -200,6 +213,23 @@ internal static unsafe class ObjectLayoutInterop
         return true;
     }
 
+    /// <summary>
+    /// Tries to resolve the native floor clearance radius for a sgb.
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to inspect.</param>
+    /// <param name="radius">the resolved clearance radius when available.</param>
+    /// <returns>true when a clearance radius was resolved.</returns>
+    public static bool TryGetSharedGroupPlacementClearanceRadius(SharedGroupLayoutInstance* instance, out float radius)
+    {
+        radius = 0f;
+        if (instance == null)
+        {
+            return false;
+        }
+
+        return TryGetPlacementClearanceRadius(ResolveSharedGroupPlacementInstance(instance), out radius);
+    }
+
     private static Quaternion CreateRotation(Vector3 rotationDegrees)
         => ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
 
@@ -215,6 +245,85 @@ internal static unsafe class ObjectLayoutInterop
 
             RefreshVisualSharedGroupState((SharedGroupLayoutInstance*)node->Instance);
         }
+    }
+
+    private static bool TryFindImmediateChild(
+        ChildNodeContainer* container,
+        InstanceType type,
+        out ILayoutInstance* instance)
+    {
+        instance = null;
+        foreach (var child in container->Instances)
+        {
+            var node = child.Value;
+            if (node == null || node->Instance == null || node->Instance->Id.Type != type)
+            {
+                continue;
+            }
+
+            instance = node->Instance;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static ILayoutInstance* ResolveSharedGroupPlacementInstance(SharedGroupLayoutInstance* instance)
+    {
+        if (TryFindImmediateChild(&instance->Instances, InstanceType.SphereCastRange, out ILayoutInstance* placementInstance)
+            || TryFindImmediateChild(&instance->Instances, InstanceType.BgPart, out placementInstance))
+        {
+            return placementInstance;
+        }
+
+        return (ILayoutInstance*)instance;
+    }
+
+    private static bool TryGetPlacementClearanceRadius(ILayoutInstance* instance, out float radius)
+    {
+        radius = 0f;
+        if (!TryGetLayoutTransformExtents(instance, out LayoutTransformExtents extents))
+        {
+            return false;
+        }
+
+        radius = MathF.Min(extents.ExtentX, extents.ExtentZ);
+        if (!float.IsFinite(radius) || radius < 0f)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryGetLayoutTransformExtents(ILayoutInstance* instance, out LayoutTransformExtents extents)
+    {
+        extents = default;
+        if (instance == null)
+        {
+            return false;
+        }
+
+        var vtable = *(nint**)instance;
+        if (vtable == null)
+        {
+            return false;
+        }
+
+        var function = (delegate* unmanaged<ILayoutInstance*, LayoutTransformExtents*, LayoutTransformExtents*>)vtable[LayoutGetTransformExtentsVtableSlot];
+        if (function == null)
+        {
+            return false;
+        }
+
+        LayoutTransformExtents result = default;
+        if (function(instance, &result) == null)
+        {
+            return false;
+        }
+
+        extents = result;
+        return true;
     }
 
     private static bool HasActiveChildColliders(ChildNodeContainer* container)

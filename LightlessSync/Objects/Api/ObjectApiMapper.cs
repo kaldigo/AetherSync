@@ -362,14 +362,18 @@ internal static class ObjectApiMapper
             ToDto(redirect.Replacement));
 
     private static TemporaryCollectionReplacement ToDto(ObjectTemporaryCollectionReplacementData replacement)
-        => new(
-            replacement.Kind switch
+        => new()
+        {
+            Kind = replacement.Kind switch
             {
                 ObjectTemporaryCollectionReplacementKind.GamePath => TemporaryCollectionReplacementKind.GamePath,
                 ObjectTemporaryCollectionReplacementKind.LocalFile => TemporaryCollectionReplacementKind.LocalFile,
+                ObjectTemporaryCollectionReplacementKind.Memory => TemporaryCollectionReplacementKind.Memory,
                 _ => throw new ArgumentOutOfRangeException(nameof(replacement), replacement.Kind, null),
             },
-            replacement.Path);
+            Path = replacement.Path,
+            Data = replacement.Data,
+        };
 
     private static bool TryToTemporaryCollectionReplacement(
         TemporaryCollectionReplacement? dto,
@@ -395,6 +399,20 @@ internal static class ObjectApiMapper
                 {
                     Kind = ObjectTemporaryCollectionReplacementKind.LocalFile,
                     Path = dto.Path,
+                };
+                return true;
+            case TemporaryCollectionReplacementKind.Memory:
+                if (dto.Data is null)
+                {
+                    replacement = null!;
+                    return false;
+                }
+
+                replacement = new ObjectTemporaryCollectionReplacementData
+                {
+                    Kind = ObjectTemporaryCollectionReplacementKind.Memory,
+                    Path = dto.Path,
+                    Data = dto.Data,
                 };
                 return true;
             default:
