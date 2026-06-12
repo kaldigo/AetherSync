@@ -28,7 +28,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
 {
     public delegate ResourceHandle* GetResourceSyncDelegate(
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -38,7 +38,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
 
     public delegate ResourceHandle* GetResourceAsyncDelegate(
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -48,6 +48,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         uint line);
 
     public delegate byte ModelResourceLoadDelegate(ModelResourceHandle* handle, void* contents, byte flag);
+    public delegate bool ModelResourceLoadMaterialsDelegate(ModelResourceHandle* handle);
     public delegate byte MaterialResourceSubfileLoadDelegate(MaterialResourceHandle* handle);
     public delegate byte ApricotResourceLoadDelegate(ResourceHandle* handle, nint unknown0, byte flag);
     public delegate bool BgObjectLoadAnimationDataDelegate(SceneBgObject* bgObject, byte* modelPath);
@@ -67,6 +68,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     public readonly Hook<GetResourceSyncDelegate>? GetResourceSyncHook;
     public readonly Hook<GetResourceAsyncDelegate>? GetResourceAsyncHook;
     public readonly Hook<ModelResourceLoadDelegate>? ModelResourceLoadHook;
+    public readonly Hook<ModelResourceLoadMaterialsDelegate>? ModelResourceLoadMaterialsHook;
     public readonly Hook<MaterialResourceSubfileLoadDelegate>? MaterialResourceLoadTexFilesHook;
     public readonly Hook<MaterialResourceSubfileLoadDelegate>? MaterialResourceLoadShpkFilesHook;
     public readonly Hook<ApricotResourceLoadDelegate>? ApricotResourceLoadHook;
@@ -85,6 +87,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         GetResourceSyncDelegate getResourceSyncDetour,
         GetResourceAsyncDelegate getResourceAsyncDetour,
         ModelResourceLoadDelegate modelResourceLoadDetour,
+        ModelResourceLoadMaterialsDelegate modelResourceLoadMaterialsDetour,
         MaterialResourceSubfileLoadDelegate materialResourceLoadTexFilesDetour,
         MaterialResourceSubfileLoadDelegate materialResourceLoadShpkFilesDetour,
         ApricotResourceLoadDelegate apricotResourceLoadDetour,
@@ -99,6 +102,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         GetResourceSyncHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceSync, getResourceSyncDetour);
         GetResourceAsyncHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceAsync, getResourceAsyncDetour);
         ModelResourceLoadHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.ModelLoad, modelResourceLoadDetour);
+        ModelResourceLoadMaterialsHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ModelResourceLoadMaterials, modelResourceLoadMaterialsDetour);
         MaterialResourceLoadTexFilesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.MaterialTextureLoad, materialResourceLoadTexFilesDetour);
         MaterialResourceLoadShpkFilesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.MaterialShaderLoad, materialResourceLoadShpkFilesDetour);
         ApricotResourceLoadHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.ApricotLoad, apricotResourceLoadDetour);
@@ -115,6 +119,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
             ObjectInteropHookUtility.CreateEnableAction(GetResourceSyncHook),
             ObjectInteropHookUtility.CreateEnableAction(GetResourceAsyncHook),
             ObjectInteropHookUtility.CreateEnableAction(ModelResourceLoadHook),
+            ObjectInteropHookUtility.CreateEnableAction(ModelResourceLoadMaterialsHook),
             ObjectInteropHookUtility.CreateEnableAction(MaterialResourceLoadTexFilesHook),
             ObjectInteropHookUtility.CreateEnableAction(MaterialResourceLoadShpkFilesHook),
             ObjectInteropHookUtility.CreateEnableAction(ApricotResourceLoadHook),
@@ -132,6 +137,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
             ObjectInteropHookUtility.CreateDisposeAction(GetResourceSyncHook),
             ObjectInteropHookUtility.CreateDisposeAction(GetResourceAsyncHook),
             ObjectInteropHookUtility.CreateDisposeAction(ModelResourceLoadHook),
+            ObjectInteropHookUtility.CreateDisposeAction(ModelResourceLoadMaterialsHook),
             ObjectInteropHookUtility.CreateDisposeAction(MaterialResourceLoadTexFilesHook),
             ObjectInteropHookUtility.CreateDisposeAction(MaterialResourceLoadShpkFilesHook),
             ObjectInteropHookUtility.CreateDisposeAction(ApricotResourceLoadHook),
@@ -191,6 +197,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
 
     private bool HasModelCollectionHooks()
         => ModelResourceLoadHook != null
+        && ModelResourceLoadMaterialsHook != null
         && MaterialResourceLoadTexFilesHook != null
         && MaterialResourceLoadShpkFilesHook != null;
 }

@@ -179,7 +179,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly IObjectLayoutFileService            _objectLayoutFileService;
     private readonly IObjectKindService                  _objectKindService;
     private readonly IObjectHousingModePolicy            _housingModePolicy;
-    private readonly HousingPlacementEvaluator           _housingPlacementEvaluator;
+    private readonly PlacementValidationService          _placementValidationService;
+    private readonly PlacementFixExecutor                _placementFixExecutor;
     private readonly IObjectCatalogService               _objectCatalog;
     private readonly IFurnitureStainService              _furnitureStainService;
     private readonly IObjectCollectionManager            _objectCollectionManager;
@@ -195,6 +196,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly EditorTitleBarIndicatorService      _titleBarIndicatorService;
     private readonly TitleBarWindowMetrics               _titleBarWindowMetrics = new();
     private IReadOnlyList<FurnitureStainOption>          _furnitureStains = [];
+    private IReadOnlyDictionary<Guid, PlacementEvaluation> _placementEvaluations =
+        new Dictionary<Guid, PlacementEvaluation>();
 
     private readonly BgObjectCreateState          _bgObjectCreate = new();
     private readonly FurnitureCreateState         _furnitureCreate = new();
@@ -274,9 +277,12 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         IObjectLayoutFileService objectLayoutFileService,
         IObjectPlacementResolver placementResolver,
         IObjectSurfaceTargetService surfaceTargetService,
+        SurfacePlacementService surfacePlacementService,
+        SurfaceAttachmentService surfaceAttachmentService,
         IObjectKindService objectKindService,
         IObjectHousingModePolicy housingModePolicy,
-        HousingPlacementEvaluator housingPlacementEvaluator,
+        PlacementValidationService placementValidationService,
+        PlacementFixExecutor placementFixExecutor,
         IObjectCatalogService objectCatalog,
         IFurnitureStainService furnitureStainService,
         IObjectCollectionManager objectCollectionManager,
@@ -302,7 +308,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _objectLayoutFileService        = objectLayoutFileService;
         _objectKindService              = objectKindService;
         _housingModePolicy              = housingModePolicy;
-        _housingPlacementEvaluator      = housingPlacementEvaluator;
+        _placementValidationService     = placementValidationService;
+        _placementFixExecutor           = placementFixExecutor;
         _objectCatalog                  = objectCatalog;
         _furnitureStainService          = furnitureStainService;
         _objectCollectionManager        = objectCollectionManager;
@@ -311,7 +318,15 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _previewService                 = previewService;
         _renderer                       = renderer;
         _drawManager                    = new DrawManager(renderer);
-        _gizmo                          = new Gizmo(this, _drawManager, gameInputSuppressionService, mutationService, placementResolver, surfaceTargetService);
+        _gizmo                          = new Gizmo(
+            this,
+            _drawManager,
+            gameInputSuppressionService,
+            mutationService,
+            placementResolver,
+            surfaceTargetService,
+            surfacePlacementService,
+            surfaceAttachmentService);
         _edgeGlowRenderer               = edgeGlowRenderer;
         _windowBackdropRenderer         = windowBackdropRenderer;
         _uiSharedService                = uiSharedService;
@@ -384,7 +399,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             .ToHashSet();
         var kindInfos = _objectKindService.GetKindInfos();
         var boundsSnapshots = _sceneView.GetObjectBoundsSnapshots();
-        var housingPlacementEvaluations = _housingPlacementEvaluator.Evaluate(objects, boundsSnapshots);
+        _placementEvaluations = _placementValidationService.Evaluate(objects, boundsSnapshots);
         var layouts = _layoutManager.GetLayouts();
         var defaultLayoutId = _layoutManager.GetDefaultLayoutId();
         var selectableObjectIds = objects
@@ -423,8 +438,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             activeSelectedObjects);
         _drawManager.BeginFrame();
         SubmitBoundsOverlay(boundsSnapshots);
-        SubmitHousingPlacementOverlay(boundsSnapshots, housingPlacementEvaluations);
-        DrawCurrentWindowLayer(boundsSnapshots, housingPlacementEvaluations);
+        SubmitHousingPlacementOverlay(boundsSnapshots, _placementEvaluations);
+        DrawCurrentWindowLayer(boundsSnapshots, _placementEvaluations);
         _gizmo.Draw(activeSelectedObjects, boundsSnapshots);
     }
 

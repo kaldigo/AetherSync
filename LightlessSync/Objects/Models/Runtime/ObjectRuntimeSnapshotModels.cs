@@ -10,6 +10,7 @@ internal sealed record ObjectBoundsSnapshot(
     Vector3 Min,
     Vector3 Max,
     OrientedBounds? LocalBounds,
+    float? PlacementClearanceRadius,
     ObjectOverlayShapeSnapshot? OverlayShape);
 
 internal enum ObjectOverlayShapeKind

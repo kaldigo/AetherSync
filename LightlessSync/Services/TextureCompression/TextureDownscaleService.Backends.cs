@@ -216,6 +216,15 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
+        if (!TryResolveLiveSourcePath(hash, texturePath, out texturePath))
+        {
+            _logger.LogDebug(
+                "Skipping auto-copmress for texture {Hash}; source path missing and no live replacement path was found: {Path}",
+                hash,
+                texturePath);
+            return;
+        }
+
         var mutableTexturePath = await ManagedAssetPathUtils.ResolveMutableManagedPathAsync(
                 _fileCacheManager,
                 hash,
@@ -226,7 +235,7 @@ public sealed partial class TextureDownscaleService
             .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(mutableTexturePath))
         {
-            _logger.LogWarning(
+            _logger.LogDebug(
                 "Skipping auto-compress for texture {Hash}; no mutable cache path resolved from: {Path}",
                 hash,
                 texturePath);
