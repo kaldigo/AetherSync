@@ -39,6 +39,7 @@ internal static class ObjectRuntimeFailureCodes
     /// The collection redirected root local file cannot be loaded by the current resource hooks.
     /// </summary>
     public const string UnsupportedLocalFile = "unsupported_local_file";
+    public const string UnsupportedMemoryResource = "unsupported_memory_resource";
 
     /// <summary>
     /// The collection redirected root resource does not match the requested resource kind.

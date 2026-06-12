@@ -121,6 +121,7 @@ internal sealed partial class EditorWindow
     {
         if (_historyCoordinator.RefreshContext(_sceneView.GetCurrentLocationContext(), CommitPendingHistory))
         {
+            _placementValidationService.ClearCache();
             ResetHistoryWorkspaceState();
         }
     }

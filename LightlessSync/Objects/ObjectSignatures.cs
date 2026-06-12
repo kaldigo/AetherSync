@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.System.File;
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FFXIVClientStructs.FFXIV.Client.System.Scheduler.Base;
@@ -18,16 +19,21 @@ internal static unsafe class ObjectSignatures
 {
     public const string LodConfig = Sigs.LodConfig;
     public const string ReadFile = Sigs.ReadFile;
-    public const string ReadSqPack = Sigs.ReadSqPack;
+    public const string FileThreadDoFileJob = Sigs.ReadSqPack;
     public const string CheckFileState = Sigs.CheckFileState;
     public const string LoadMdlFileExtern = Sigs.LoadMdlFileExtern;
     public const string LoadMdlFileLocal = Sigs.LoadMdlFileLocal;
     public const string LoadTexFileLocal = Sigs.LoadTexFileLocal;
     public const string TexHandleOnLoad = Sigs.TexHandleOnLoad;
     public const string TexHandleUpdateCategory = Sigs.TexHandleUpdateCategory;
+    public const string SoundOnLoad = Sigs.SoundOnLoad;
+    public const string LoadScdFileLocal = Sigs.LoadScdFileLocal;
+    public const string RsfServiceAddress = Sigs.RsfServiceAddress;
+    public const string MemoryModelResourceRead =
+        "48 89 5C 24 ?? 48 89 6C 24 ?? 57 48 83 EC 20 80 3A 0B";
 
     public const string GetCachedScheduleResource = Sigs.GetCachedScheduleResource;
-    public const string GetResourceCategory =
+    public const string GetResourceHandleType =
         "40 53 48 83 EC ?? 44 0F BE 02";
 
     public const string ModelResourceLoad =
@@ -64,7 +70,13 @@ internal static unsafe class ObjectSignatures
         "E8 ?? ?? ?? ?? 48 8B 8F ?? ?? ?? ?? 0F B6 47";
 
     public const string HousingFurnitureCullingUpdate =
-        "48 89 5C 24 ?? 56 48 83 EC ?? 33 F6 48 8B D9 89 B1 ?? ?? ?? ?? 48 8B 05";
+        "48 8B C4 53 56 41 56 48 81 EC ?? ?? ?? ?? 48 89 68 ?? 48 8B D9 48 89 78 ?? 4C 89 68 ?? 4C 89 78 ?? 0F 29 70 ?? 0F 29 78 ?? 44 0F 29 40 ?? 48 8B 05 ?? ?? ?? ?? 48 8B 90 ?? ?? ?? ?? 48 85 D2";
+
+    public const string HousingPlacementRaycast =
+        "48 89 5C 24 ?? 48 89 74 24 ?? 48 89 7C 24 ?? 4C 89 74 24 ?? 55 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 8D 55 ?? 48 8B F1 C7 44 24 ?? 01 00 00 00";
+
+    public const string HousingPlacementSweepSphere =
+        "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 48 8D 68 D8 48 81 EC ?? ?? ?? ?? F3 0F 10 41 0C";
 
     public const string ContextSetRenderTargets =
         "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 8B EA 4D 8B F1 BA 40 00 00 00 49 8B D8 48 8B F1 E8";
@@ -75,7 +87,7 @@ internal static unsafe class ObjectSignatures
     public const string ContextPushBackCommand =
         "E8 ?? ?? ?? ?? 8B 6E 6C";
 
-    public const int SharedGroupResourceEventListenerVtableRva = 0x2176050;
+    public const int SharedGroupResourceEventListenerVtableRva = 0x2175B70;
     public const int ResourceEventListenerLoadVfuncIndex = 3;
 
     private static readonly SignatureScanTarget[] SignatureScanTargets =
@@ -88,8 +100,11 @@ internal static unsafe class ObjectSignatures
     public static readonly SignatureHookTarget ApricotLoad = new(ApricotResourceLoad, "object apricot resource load");
     public static readonly SignatureHookTarget CachedScheduleResource =
         new(GetCachedScheduleResource, "object scheduler cached resource");
-    public static readonly SignatureHookTarget ResourceReadSqPack = new(ReadSqPack, "object resource read sqpack");
+    public static readonly SignatureHookTarget ResourceFileJob = new(FileThreadDoFileJob, "object resource file job");
     public static readonly SignatureHookTarget ResourceTextureOnLoad = new(TexHandleOnLoad, "object resource texture on load");
+    public static readonly SignatureHookTarget ResourceSoundOnLoad = new(SoundOnLoad, "object resource sound on load");
+    public static readonly SignatureHookTarget ResourceMemoryModelRead =
+        new(MemoryModelResourceRead, "object memory model resource read");
     public static readonly JmpCallHookTarget ResourceCheckFileState =
         new(CheckFileState, "object resource check file state");
     public static readonly JmpCallHookTarget ResourceLoadMdlFileExtern =
@@ -97,10 +112,15 @@ internal static unsafe class ObjectSignatures
     public static readonly SignatureDelegateTarget ResourceReadFile = new(ReadFile, "object resource read file");
     public static readonly SignatureDelegateTarget ResourceLoadMdlFileLocal = new(LoadMdlFileLocal, "object resource model local load");
     public static readonly SignatureDelegateTarget ResourceLoadTexFileLocal = new(LoadTexFileLocal, "object resource texture local load");
+    public static readonly SignatureDelegateTarget ResourceLoadScdFileLocal = new(LoadScdFileLocal, "object resource sound local load");
     public static readonly SignatureDelegateTarget ResourceUpdateTextureCategory =
         new(TexHandleUpdateCategory, "object resource texture category update");
-    public static readonly SignatureDelegateTarget ResourceCategoryFromPath =
-        new(GetResourceCategory, "object resource category from path");
+    public static readonly SignatureDelegateTarget ResourceHandleTypeFromPath =
+        new(GetResourceHandleType, "object resource handle type from path");
+    public static readonly StaticAddressTarget ResourceRsfService =
+        new(RsfServiceAddress, 0, "object resource RSF service");
+    public static readonly AddressHookTarget ResourceFileDescriptorRead =
+        new((nint)FileDescriptor.MemberFunctionPointers.Read, "object resource file descriptor read");
     public static readonly AddressHookTarget ResourceSync =
         new((nint)ResourceManager.MemberFunctionPointers.GetResourceSync, "object resource sync");
     public static readonly AddressHookTarget ResourceAsync =
@@ -109,6 +129,8 @@ internal static unsafe class ObjectSignatures
         new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadTexFiles, "object material texture load");
     public static readonly AddressHookTarget MaterialShaderLoad =
         new((nint)MaterialResourceHandle.MemberFunctionPointers.LoadShpkFiles, "object material shader load");
+    public static readonly AddressHookTarget ModelResourceLoadMaterials =
+        new((nint)ModelResourceHandle.MemberFunctionPointers.LoadMaterials, "object model material resource load");
     public static readonly AddressHookTarget ResourceHandleIncRef =
         new((nint)ResourceHandle.MemberFunctionPointers.IncRef, "object resource handle add reference");
     public static readonly AddressHookTarget ResourceHandleDecRef =
@@ -135,10 +157,6 @@ internal static unsafe class ObjectSignatures
     public static readonly AddressHookTarget AssetStaticVfxCreate =
         new((nint)SceneVfxObject.MemberFunctionPointers.Create, "object asset static vfx create");
 
-    // scene object targets
-    public static readonly AddressHookTarget NativeBgObjectSetModel =
-        new((nint)SceneBgObject.MemberFunctionPointers.SetModel, "object bg object set model");
-
     // furniture and housing targets
     public static readonly SignatureHookTarget HousingFurnitureCulling =
         new(HousingFurnitureCullingUpdate, "object housing furniture culling update");
@@ -154,6 +172,10 @@ internal static unsafe class ObjectSignatures
         new(FurnitureApplyState, "object furniture apply state");
     public static readonly AddressHookTarget FurnitureExecuteEmote =
         new((nint)EmoteManager.MemberFunctionPointers.ExecuteEmote, "object furniture emote execute");
+    public static readonly SignatureDelegateTarget NativeHousingPlacementRaycast =
+        new(HousingPlacementRaycast, "object native housing placement raycast");
+    public static readonly SignatureDelegateTarget NativeHousingPlacementSweepSphere =
+        new(HousingPlacementSweepSphere, "object native housing placement sphere sweep");
 
     // native draw targets
     public static readonly SignatureHookTarget NativeContextSetRenderTargets =
@@ -169,8 +191,10 @@ internal static unsafe class ObjectSignatures
         ModelLoad,
         ApricotLoad,
         CachedScheduleResource,
-        ResourceReadSqPack,
+        ResourceFileJob,
         ResourceTextureOnLoad,
+        ResourceSoundOnLoad,
+        ResourceMemoryModelRead,
 
         // asset discovery
         AssetStaticVfxRemove,
@@ -203,8 +227,13 @@ internal static unsafe class ObjectSignatures
         ResourceReadFile,
         ResourceLoadMdlFileLocal,
         ResourceLoadTexFileLocal,
+        ResourceLoadScdFileLocal,
         ResourceUpdateTextureCategory,
-        ResourceCategoryFromPath,
+        ResourceHandleTypeFromPath,
+
+        // furniture and housing
+        NativeHousingPlacementRaycast,
+        NativeHousingPlacementSweepSphere,
 
         // native draw
         NativeContextAllocateCommand,
@@ -229,10 +258,12 @@ internal static unsafe class ObjectSignatures
     private static readonly AddressHookTarget[] AddressHookTargets =
     [
         // resource
+        ResourceFileDescriptorRead,
         ResourceSync,
         ResourceAsync,
         MaterialTextureLoad,
         MaterialShaderLoad,
+        ModelResourceLoadMaterials,
         ResourceHandleIncRef,
         ResourceHandleDecRef,
         SchedulerTimelineLoadResources,
@@ -244,9 +275,6 @@ internal static unsafe class ObjectSignatures
         AssetResourceAsync,
         AssetStaticVfxCreate,
 
-        // scene object
-        NativeBgObjectSetModel,
-
         // furniture and housing
         FurnitureExecuteEmote,
     ];
@@ -254,6 +282,11 @@ internal static unsafe class ObjectSignatures
     private static readonly VtableHookTarget[] VtableHookTargets =
     [
         SharedGroupLayoutResourceLoad,
+    ];
+
+    private static readonly StaticAddressTarget[] StaticAddressTargets =
+    [
+        ResourceRsfService,
     ];
 
     [Conditional("DEBUG")]
@@ -326,6 +359,14 @@ internal static unsafe class ObjectSignatures
             }
         }
 
+        foreach (var target in StaticAddressTargets)
+        {
+            if (ObjectNativeAddressResolver.TryResolveStaticAddress(logger, sigScanner, target) == nint.Zero)
+            {
+                failed = true;
+            }
+        }
+
         if (failed)
         {
             logger.LogWarning("object signature verification found unresolved targets");
@@ -345,5 +386,6 @@ internal static unsafe class ObjectSignatures
     public readonly record struct JmpCallAddressTarget(string Signature, string Label);
     public readonly record struct AddressHookTarget(nint Address, string Label);
     public readonly record struct VtableHookTarget(int VtableRva, int VfunctionIndex, string Label);
+    public readonly record struct StaticAddressTarget(string Signature, int Offset, string Label);
     private readonly record struct SignatureScanTarget(string Signature, string Label);
 }

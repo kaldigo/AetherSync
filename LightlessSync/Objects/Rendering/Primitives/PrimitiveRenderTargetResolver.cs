@@ -9,9 +9,7 @@ internal static unsafe class PrimitiveRenderTargetResolver
     public static bool TryResolveFinalTargetViewport(out RawViewportF viewport, out PrimitiveTextureSize finalTargetSize)
     {
         finalTargetSize = PrimitiveTextureSize.Empty;
-        var finalTarget = TryGetRenderTargetManager(out var renderTargetManager)
-            ? *(KernelTexture**)((nint)renderTargetManager + PrimitiveRenderTargetLayout.SwapChainBackBufferOffset)
-            : null;
+        var finalTarget = GetRenderTargetOrNull(PrimitiveRenderTargetLayout.DeviceBackBufferOffset);
         if (!TryGetTextureSize(finalTarget, out finalTargetSize))
         {
             viewport = default;
@@ -29,6 +27,10 @@ internal static unsafe class PrimitiveRenderTargetResolver
         };
         return true;
     }
+
+    public static bool IsFinalTargetBind(nint targetSlots)
+        => TryGetBoundTexture(targetSlots, out KernelTexture* boundTarget)
+           && boundTarget == GetRenderTargetOrNull(PrimitiveRenderTargetLayout.DeviceBackBufferOffset);
 
     public static bool TryResolveSceneDepthView(out nint depthViewPointer, out PrimitiveTextureSize sceneDepthSize)
     {
@@ -51,6 +53,24 @@ internal static unsafe class PrimitiveRenderTargetResolver
     {
         renderTargetManager = RenderTargetManager.Instance();
         return renderTargetManager != null;
+    }
+
+    private static KernelTexture* GetRenderTargetOrNull(int offset)
+    {
+        if (!TryGetRenderTargetManager(out var renderTargetManager))
+        {
+            return null;
+        }
+
+        return *(KernelTexture**)((nint)renderTargetManager + offset);
+    }
+
+    private static bool TryGetBoundTexture(nint targetSlots, out KernelTexture* texture)
+    {
+        texture = targetSlots != nint.Zero
+            ? *(KernelTexture**)targetSlots
+            : null;
+        return texture != null;
     }
 
     private static bool TryGetTextureSize(KernelTexture* texture, out PrimitiveTextureSize size)

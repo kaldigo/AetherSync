@@ -148,8 +148,14 @@ internal sealed partial class EditorWindow
         }
         ImGuiHelpers.ScaledDummy(6f);
 
+        if (DrawHousingPlacementInspector(snapshot))
+        {
+            ImGuiHelpers.ScaledDummy(6f);
+        }
+
         DrawSelectedObjectState(snapshot, selectedActive);
         ImGuiHelpers.ScaledDummy(6f);
+
         DrawCommonInspector(snapshot);
         ImGuiHelpers.ScaledDummy(6f);
 

@@ -124,18 +124,9 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             return failure;
         }
 
-        var pathByteCount = Encoding.UTF8.GetByteCount(resolvedResource.CreatePath);
-        Span<byte> pathBytes = stackalloc byte[pathByteCount + 1];
-        Encoding.UTF8.GetBytes(resolvedResource.CreatePath, pathBytes);
-        pathBytes[^1] = 0;
-
         BgObject* bgObject;
         using var resourceLoadScope = _resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId);
-        fixed (byte* pathPtr = pathBytes)
-        fixed (byte* poolPtr = "LightlessSync.BgObject\0"u8)
-        {
-            bgObject = BgObject.Create(pathPtr, poolPtr);
-        }
+        bgObject = BgObjectSceneInterop.Create(resolvedResource.CreatePath);
 
         if (bgObject == null)
         {
@@ -152,7 +143,6 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             _pathResolver,
             _resourceLoader,
             _resourceTracker,
-            _nativeBindings.BgObject,
             resolvedResource.ResolvedPath);
         return FinalizeSceneObjectCreate(
             sceneObject,
@@ -504,6 +494,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
                 ObjectResolvedRootPathStatus.ResourceHooksUnavailable => ObjectRuntimeFailureCodes.ResourceHooksUnavailable,
                 ObjectResolvedRootPathStatus.InvalidRedirectKind => ObjectRuntimeFailureCodes.InvalidRedirectKind,
                 ObjectResolvedRootPathStatus.UnsupportedLocalFile => ObjectRuntimeFailureCodes.UnsupportedLocalFile,
+                ObjectResolvedRootPathStatus.UnsupportedMemoryResource => ObjectRuntimeFailureCodes.UnsupportedMemoryResource,
                 _ => ObjectRuntimeFailureCodes.CreateFailed,
             };
         }

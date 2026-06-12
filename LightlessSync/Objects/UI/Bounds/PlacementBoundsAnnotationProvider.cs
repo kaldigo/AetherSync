@@ -3,18 +3,18 @@ using LightlessSync.Objects.Runtime;
 
 namespace LightlessSync.Objects.UI.Bounds;
 
-internal sealed class HousingPlacementBoundsAnnotationProvider
+internal sealed class PlacementBoundsAnnotationProvider
 {
     private const BoundsAnnotationCorner DefaultCorner = BoundsAnnotationCorner.BottomRight;
 
     public void Append(
-        IReadOnlyDictionary<Guid, HousingPlacementEvaluation> evaluations,
+        IReadOnlyDictionary<Guid, PlacementEvaluation> evaluations,
         ICollection<BoundsAnnotation> annotations)
     {
-        foreach (KeyValuePair<Guid, HousingPlacementEvaluation> entry in evaluations)
+        foreach (KeyValuePair<Guid, PlacementEvaluation> entry in evaluations)
         {
-            HousingPlacementEvaluation evaluation = entry.Value;
-            if (evaluation.Status != HousingPlacementStatus.Invalid)
+            PlacementEvaluation evaluation = entry.Value;
+            if (evaluation.Status != PlacementValidationStatus.Invalid)
             {
                 continue;
             }
@@ -25,7 +25,8 @@ internal sealed class HousingPlacementBoundsAnnotationProvider
                 FontAwesomeIcon.Exclamation,
                 EditorColors.HousingPlacementInvalid,
                 "Invalid housing placement",
-                evaluation.Message));
+                evaluation.Message,
+                evaluation.Fixes));
         }
     }
 }

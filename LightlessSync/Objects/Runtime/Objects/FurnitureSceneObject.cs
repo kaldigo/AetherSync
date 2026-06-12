@@ -72,6 +72,9 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
     public override bool TryGetOrientedBounds(out OrientedBounds bounds)
         => ObjectLayoutInterop.TryGetSharedGroupOrientedBounds(_instance, out bounds);
 
+    public override bool TryGetPlacementClearanceRadius(out float radius)
+        => ObjectLayoutInterop.TryGetSharedGroupPlacementClearanceRadius(_instance, out radius);
+
     public override void AppendSelectionDraws(ObjectSelectionCollector collector)
     {
         if (_instance == null || !Snapshot.Visible)

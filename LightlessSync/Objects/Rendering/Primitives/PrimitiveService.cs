@@ -1,6 +1,5 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
@@ -206,10 +205,7 @@ internal sealed unsafe class PrimitiveService : IDisposable
             return false;
         }
 
-        nint renderTargetManager = (nint)RenderTargetManager.Instance();
-        return renderTargetManager != nint.Zero
-            && targetSlots == renderTargetManager + PrimitiveRenderTargetLayout.SwapChainBackBufferOffset
-            && *(nint*)targetSlots != nint.Zero;
+        return PrimitiveRenderTargetResolver.IsFinalTargetBind(targetSlots);
     }
 
     private void QueueDrawCommand(nint context, nint finalTargetSlots)

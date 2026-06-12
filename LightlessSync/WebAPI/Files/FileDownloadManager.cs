@@ -32,7 +32,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private readonly FileTransferOrchestrator _orchestrator;
     private readonly LightlessConfigService _configService;
     private readonly TextureDerivedCacheService _textureDerivedCacheService;
-    private readonly TextureDownscaleService _textureDownscaleService;
+    private readonly TextureDownloadOptimizationService _textureDownloadOptimizationService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly FileDownloadDeduplicator _downloadDeduplicator;
     private readonly AssetReadinessService _assetReadinessService;
@@ -104,7 +104,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         FileCompactor fileCompactor,
         LightlessConfigService configService,
         TextureDerivedCacheService textureDerivedCacheService,
-        TextureDownscaleService textureDownscaleService,
+        TextureDownloadOptimizationService textureDownloadOptimizationService,
         ModelDecimationService modelDecimationService,
         ShardHealthTracker shardHealthTracker,
         DownloadSessionStats sessionStats,
@@ -117,7 +117,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _fileCompactor = fileCompactor;
         _configService = configService;
         _textureDerivedCacheService = textureDerivedCacheService;
-        _textureDownscaleService = textureDownscaleService;
+        _textureDownloadOptimizationService = textureDownloadOptimizationService;
         _modelDecimationService = modelDecimationService;
         _downloadDeduplicator = downloadDeduplicator;
         _assetReadinessService = assetReadinessService;
@@ -1837,10 +1837,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         string downloadStatusKey,
         string blockFilePath,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
+        TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         SetStatus(session, downloadStatusKey, DownloadStatus.Decompressing);
@@ -1879,10 +1879,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             fileLengthBytes,
                             filePath,
                             repl,
+                            textureOptimization,
                             rawSizeLookup,
                             downloadLabel,
                             ct,
-                            skipDownscale,
                             skipDecimation).ConfigureAwait(false);
                         if (persisted)
                             _fileCompactor.NotifyFileWritten(filePath);
@@ -1925,10 +1925,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         long fileLengthBytes,
         string filePath,
         (string Extension, string GamePath) replacement,
+        TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         if (await CanDecodeQueuedBlockInMemoryAsync(fileHash, fileBlockStream, fileLengthBytes, rawSizeLookup, ct).ConfigureAwait(false))
@@ -1940,10 +1940,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 checked((int)fileLengthBytes),
                 filePath,
                 replacement,
+                textureOptimization,
                 rawSizeLookup,
                 downloadLabel,
                 ct,
-                skipDownscale,
                 skipDecimation).ConfigureAwait(false);
         }
 
@@ -1954,10 +1954,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             fileLengthBytes,
             filePath,
             replacement,
+            textureOptimization,
             rawSizeLookup,
             downloadLabel,
             ct,
-            skipDownscale,
             skipDecimation).ConfigureAwait(false);
     }
 
@@ -1991,10 +1991,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         int encodedLength,
         string filePath,
         (string Extension, string GamePath) replacement,
+        TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         var compressed = new byte[encodedLength];
@@ -2019,7 +2019,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             fileHash,
             filePath,
             replacement.GamePath,
-            skipDownscale,
+            textureOptimization,
             skipDecimation,
             decoded.Raw,
             ct,
@@ -2033,10 +2033,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         long encodedLength,
         string filePath,
         (string Extension, string GamePath) replacement,
+        TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         string downloadLabel,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         await using var mutationLease = await _assetReadinessService
@@ -2059,7 +2059,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             fileHash,
             filePath,
             replacement.GamePath,
-            skipDownscale,
+            textureOptimization,
             skipDecimation,
             null,
             ct,
@@ -2475,6 +2475,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         var allowDirectDownloads = ShouldUseDirectDownloads();
         var replacementLookup = BuildReplacementLookup(fileReplacement);
+        var textureOptimization = _textureDownloadOptimizationService.CreateSession(fileReplacement, !skipDownscale);
         var rawSizeLookup = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var download in session.Downloads)
@@ -2655,13 +2656,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Task batchTask = batchChunks.Length == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(batchChunks, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (chunk, token) => await ProcessBatchChunkAsync(session, chunk, replacementLookup, rawSizeLookup, decompressionTasks, _decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
+                async (chunk, token) => await ProcessBatchChunkAsync(session, chunk, replacementLookup, textureOptimization, rawSizeLookup, decompressionTasks, _decompressionLimiter, token, skipDecimation).ConfigureAwait(false));
 
         // direct downloads
         Task directTask = directDownloads.Count == 0
             ? Task.CompletedTask
             : Parallel.ForEachAsync(directDownloads, new ParallelOptions { MaxDegreeOfParallelism = workerDop, CancellationToken = ct },
-                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, decompressionTasks, _decompressionLimiter, token, skipDownscale, skipDecimation).ConfigureAwait(false));
+                async (d, token) => await ProcessDirectAsync(session, d, replacementLookup, textureOptimization, decompressionTasks, _decompressionLimiter, token, skipDecimation).ConfigureAwait(false));
 
         Task<bool[]> dedupWaitTask = waitTasks.Count == 0
             ? Task.FromResult(Array.Empty<bool>())
@@ -2691,11 +2692,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         DownloadSession session,
         BatchChunk chunk,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
+        TextureDownloadOptimizationSession textureOptimization,
         IReadOnlyDictionary<string, long> rawSizeLookup,
         TrackedTaskCollection decompressionTasks,
         AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         var statusKey = chunk.StatusKey;
@@ -2739,7 +2740,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     try
                     {
-                        await DecompressBlockFileAsync(session, statusKey, blockFile, replacementLookup, rawSizeLookup, fi.Name, token, skipDownscale, skipDecimation)
+                        await DecompressBlockFileAsync(session, statusKey, blockFile, replacementLookup, textureOptimization, rawSizeLookup, fi.Name, token, skipDecimation)
                             .ConfigureAwait(false);
                     }
                     finally
@@ -3044,7 +3045,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         IProgress<long> progress,
         AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
-        bool skipDownscale)
+        TextureDownloadOptimizationSession textureOptimization)
     {
         if (!ShouldUseXuastcDerivedDirect(directDownload, replacement, out var derivedFile))
         {
@@ -3083,7 +3084,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             callback: null,
                             ct,
                             withToken: false,
-                            allowResume: true,
+                            allowResume: false,
                             slowSettings: slowSettings,
                             reportServerBackoff: wait => ReportServerBackoff(session, statusKey, wait))
                         .ConfigureAwait(false);
@@ -3113,18 +3114,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         throw new InvalidDataException($"{directDownload.Hash}: XUASTC derived texture could not be persisted.");
                     }
 
-                    if (!skipDownscale)
-                    {
-                        var textureDecision = _textureDownscaleService.EvaluateScheduleDecision(directDownload.Hash, derivedPath, replacement.GamePath);
-                        if (textureDecision.ShouldSchedule)
-                        {
-                            _textureDownscaleService.ScheduleDownscale(
-                                directDownload.Hash,
-                                derivedPath,
-                                () => textureDecision.MapKind,
-                                ct);
-                        }
-                    }
+                    textureOptimization.ScheduleTexture(directDownload.Hash, derivedPath, replacement.GamePath, ct, "derived direct");
 
                     RecordHostSuccess(candidate.DirectUrl, bytes, stopwatch.Elapsed);
                     _sessionStats.RecordDirectSuccess(bytes, null);
@@ -3132,6 +3122,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     _fileCompactor.NotifyFileWritten(derivedPath);
                     MarkTransferredFiles(session, statusKey, 1);
                     SetStatus(session, statusKey, DownloadStatus.Completed);
+                    var canonicalBytes = directDownload.Total;
+                    var sizeDeltaPercent = canonicalBytes > 0
+                        ? (1.0 - bytes / (double)canonicalBytes) * 100.0
+                        : 0.0;
+                    Logger.LogInformation(
+                        "{hash}: XUASTC derived download completed from {host} (wireBytes={wireBytes}, canonicalBytes={canonicalBytes}, sizeDelta={sizeDeltaPercent:F1}%).",
+                        directDownload.Hash,
+                        requestUri.Host,
+                        bytes,
+                        canonicalBytes,
+                        sizeDeltaPercent);
                     Logger.LogDebug("Finished XUASTC derived direct download of {hash}.", directDownload.Hash);
                     completed = true;
                 }
@@ -3217,10 +3218,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         DownloadSession session,
         DownloadFileTransfer directDownload,
         Dictionary<string, (string Extension, string GamePath)> replacementLookup,
+        TextureDownloadOptimizationSession textureOptimization,
         TrackedTaskCollection decompressionTasks,
         AdjustableConcurrencyLimiter decompressionLimiter,
         CancellationToken ct,
-        bool skipDownscale,
         bool skipDecimation)
     {
         if (!ShouldUseDirectDownloads())
@@ -3248,7 +3249,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 progress,
                 decompressionLimiter,
                 ct,
-                skipDownscale).ConfigureAwait(false))
+                textureOptimization).ConfigureAwait(false))
         {
             return;
         }
@@ -3296,7 +3297,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         directDownload.Hash,
                         finalFilename,
                         repl.GamePath,
-                        skipDownscale,
+                        textureOptimization,
                         skipDecimation,
                         null,
                         token,
@@ -3660,7 +3661,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         string fileHash,
         string filePath,
         string gamePath,
-        bool skipDownscale,
+        TextureDownloadOptimizationSession textureOptimization,
         bool skipDecimation,
         byte[]? decompressedData,
         CancellationToken cancellationToken,
@@ -3713,27 +3714,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             if (entry != null && string.Equals(entry.Hash, fileHash, StringComparison.OrdinalIgnoreCase))
             {
                 persisted = true;
-            }
-
-            if (!skipDownscale)
-            {
-                var textureDecision = _textureDownscaleService.EvaluateScheduleDecision(fileHash, filePath, gamePath);
-                if (textureDecision.ShouldSchedule)
-                {
-                    _textureDownscaleService.ScheduleDownscale(
-                        fileHash,
-                        filePath,
-                        () => textureDecision.MapKind,
-                        cancellationToken);
-                }
-                else if (Logger.IsEnabled(LogLevel.Debug))
-                {
-                    Logger.LogDebug(
-                        "Skipping queued texture processing for {Hash}; {Reason} ({Decision})",
-                        fileHash,
-                        textureDecision.Reason,
-                        textureDecision.Kind);
-                }
+                textureOptimization.TrackStoredFile(fileHash, filePath, gamePath, cancellationToken);
             }
 
             if (!skipDecimation && _modelDecimationService.ShouldScheduleDecimation(fileHash, filePath, gamePath))

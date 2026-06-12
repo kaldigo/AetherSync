@@ -162,7 +162,7 @@ public sealed class PairOptimizationService : IDisposable
                     _textureDownscaleService.ScheduleDownscale(
                         hash,
                         sourcePath,
-                        () => scheduleDecision.MapKind,
+                        gamePath,
                         preserveOriginal: true,
                         cancellationToken: _optimizationQueueCts.Token);
                     scheduledTextureHashes.Add(hash);
