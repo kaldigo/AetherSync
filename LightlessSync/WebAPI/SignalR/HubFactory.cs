@@ -1,5 +1,5 @@
-﻿using LightlessSync.API.SignalR;
-using LightlessSync.Services;
+﻿using LightlessSync.API.Dto.User;
+using LightlessSync.API.SignalR;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI.SignalR.Utils;
@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Reflection;
 
 namespace LightlessSync.WebAPI.SignalR;
 
@@ -19,17 +20,19 @@ public class HubFactory : MediatorSubscriberBase
     private readonly TokenProvider _tokenProvider;
     private HubConnection? _instance;
     private bool _isDisposed = false;
-    private readonly bool _isWine = false;
+
+    private static readonly ClientCapabilitiesDto _clientCapabilities = new(
+        ClientVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown",
+        DeltaUpdates: true
+    );
 
     public HubFactory(ILogger<HubFactory> logger, LightlessMediator mediator,
         ServerConfigurationManager serverConfigurationManager,
-        TokenProvider tokenProvider, ILoggerProvider pluginLog,
-        DalamudUtilService dalamudUtilService) : base(logger, mediator)
+        TokenProvider tokenProvider, ILoggerProvider pluginLog) : base(logger, mediator)
     {
         _serverConfigurationManager = serverConfigurationManager;
         _tokenProvider = tokenProvider;
         _loggingProvider = pluginLog;
-        _isWine = dalamudUtilService.IsWine;
     }
 
     public async Task DisposeHubAsync()
@@ -78,6 +81,7 @@ public class HubFactory : MediatorSubscriberBase
             {
                 options.AccessTokenProvider = () => _tokenProvider.GetOrUpdateToken(ct);
                 options.Transports = transportType;
+                options.Headers.Add(ClientCapabilitiesDto.ClientCapabilitiesHeader, _clientCapabilities.ToHeaderValue());
             })
             .AddMessagePackProtocol(opt =>
             {

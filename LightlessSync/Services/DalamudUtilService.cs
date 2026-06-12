@@ -572,6 +572,35 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => GetMinionOrMountPtr(playerPointer)).ConfigureAwait(false);
     }
 
+    public unsafe IntPtr GetFashionAccessoryPtr(IntPtr? playerPointer = null)
+    {
+        EnsureIsOnFramework();
+        playerPointer ??= GetPlayerPtr();
+        if (playerPointer == IntPtr.Zero) return IntPtr.Zero;
+
+        var playerAddress = playerPointer.Value;
+        if (!TryResolveOwnerEntityId(playerAddress, out var ownerEntityId, out var playerObject)) return IntPtr.Zero;
+        if (TryGetTrackedOwnedObject(ownerEntityId, LightlessObjectKind.FashionAccessory, out var trackedFashionAccessory))
+        {
+            return trackedFashionAccessory;
+        }
+
+        var expectedIndex = playerObject->ObjectIndex + 1;
+        if (expectedIndex > ushort.MaxValue
+            || !NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)expectedIndex, nint.Zero, out var candidateObj))
+        {
+            return IntPtr.Zero;
+        }
+
+        var candidate = (IntPtr)candidateObj;
+        return IsFashionAccessoryMatch(candidateObj, ownerEntityId) ? candidate : IntPtr.Zero;
+    }
+
+    public async Task<IntPtr> GetFashionAccessoryAsync(IntPtr? playerPointer = null)
+    {
+        return await RunOnFrameworkThread(() => GetFashionAccessoryPtr(playerPointer)).ConfigureAwait(false);
+    }
+
     public unsafe IntPtr GetPetPtr(IntPtr? playerPointer = null)
     {
         EnsureIsOnFramework();
@@ -648,6 +677,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)candidate) == ownerEntityId;
     }
 
+    private static unsafe bool IsFashionAccessoryMatch(GameObject* candidate, uint ownerEntityId)
+    {
+        if (candidate == null)
+        {
+            return false;
+        }
+
+        if ((DalamudObjectKind)candidate->ObjectKind != DalamudObjectKind.Ornament)
+        {
+            return false;
+        }
+
+        return ActorEntityIdUtils.ResolveMinionOrMountOwnerId((Character*)candidate) == ownerEntityId;
+    }
+
     private unsafe bool TryResolveOwnerEntityId(nint ownerAddress, out uint ownerEntityId, out GameObject* ownerObject)
     {
         ownerEntityId = 0;
@@ -676,6 +720,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             LightlessObjectKind.Pet => IsPetMatch(candidate, ownerEntityId),
             LightlessObjectKind.Companion => IsCompanionMatch(candidate, ownerEntityId),
             LightlessObjectKind.MinionOrMount => IsMinionOrMountMatch(candidate, ownerEntityId),
+            LightlessObjectKind.FashionAccessory => IsFashionAccessoryMatch(candidate, ownerEntityId),
             _ => false,
         };
 

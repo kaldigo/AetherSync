@@ -1764,11 +1764,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.SameLine();
         ColorText("Brio", GetBoolColor(_brioExists));
         AttachToolTip(BuildPluginTooltip("Brio", _brioExists, _ipcManager.Brio.State));
-
-        ImGui.SameLine();
-        ColorText("Lifestream", GetBoolColor(_lifestreamExists));
-        AttachToolTip(BuildPluginTooltip("Lifestream", _lifestreamExists, _ipcManager.Lifestream.State));
-
+        
         if (!_penumbraExists || !_glamourerExists)
         {
             ImGui.TextColored(ImGuiColors.DalamudRed, "You need to install both Penumbra and Glamourer and keep them up to date to use Lightless Sync.");
@@ -1885,7 +1881,11 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         using (ImRaii.Disabled(!hasUidData))
         {
             var aliasPairs = hasUidData
-                ? refreshState!.Task.Result!.Select(t => new UidAliasPair(t.Key, t.Value)).ToList()
+                ? refreshState!.Task.Result!
+                    .Where(t => !string.IsNullOrWhiteSpace(t.Key))
+                    .OrderBy(t => t.Key, StringComparer.Ordinal)
+                    .Select(t => new UidAliasPair(t.Key, t.Value))
+                    .ToList()
                 : [new UidAliasPair(item.UID ?? null, null)];
             var uidComboName = "UID###" + item.CharacterName + item.WorldId + selectedServer.ServerUri + indexOffset + aliasPairs.Count;
             DrawCombo(uidComboName, aliasPairs,
@@ -2012,13 +2012,24 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
             return;
         }
 
-        var foundUids = refreshTask.Result.Count;
-        var primaryUid = refreshTask.Result.FirstOrDefault();
-        var vanity = string.IsNullOrEmpty(primaryUid.Value) ? "-" : primaryUid.Value;
+        var uids = refreshTask.Result
+            .Where(t => !string.IsNullOrWhiteSpace(t.Key))
+            .OrderBy(t => t.Key, StringComparer.Ordinal)
+            .ToList();
+        var foundUids = uids.Count;
         if (foundUids > 0)
         {
-            ColorTextWrapped($"Found {foundUids} associated UIDs on the server, Primary UID: {primaryUid.Key} (Vanity UID: {vanity})",
-                UIColors.Get("LightlessBlue"));
+            if (foundUids == 1)
+            {
+                var uid = uids[0];
+                var vanity = string.IsNullOrEmpty(uid.Value) ? "-" : uid.Value;
+                ColorTextWrapped($"Found UID: {uid.Key} (Vanity UID: {vanity})", UIColors.Get("LightlessBlue"));
+            }
+            else
+            {
+                ColorTextWrapped($"Found {foundUids} associated UIDs on the server. Select the correct UID for this character below.",
+                    UIColors.Get("LightlessBlue"));
+            }
             return;
         }
 

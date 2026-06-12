@@ -4,6 +4,7 @@ using LightlessSync.FileFormats.Ascf;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Hosting;
@@ -150,6 +151,21 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         public FileStream OpenRead()
             => OpenUploadReadStream(FilePath);
+
+        public FileStream OpenRead(long offset)
+        {
+            var stream = OpenUploadReadStream(FilePath);
+            try
+            {
+                stream.Position = offset;
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
 
         public void Dispose()
         {
@@ -613,7 +629,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return false;
         }
 
-        return normalized.Contains("\\downscaled\\", StringComparison.OrdinalIgnoreCase)
+        return normalized.Contains("\\xuastc\\", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("\\downscaled\\", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("\\decimated\\", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -2404,6 +2421,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "downscaled", $"{hash}.tex"), notificationBatch);
+        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, TextureDerivedCacheService.XuastcFolderName, $"{hash}.tex"), notificationBatch);
         TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "decimated", $"{hash}.mdl"), notificationBatch);
     }
 
@@ -3007,6 +3025,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var directories = new[]
         {
             CacheFolder,
+            Path.Combine(CacheFolder, TextureDerivedCacheService.XuastcFolderName),
             Path.Combine(CacheFolder, "downscaled"),
             Path.Combine(CacheFolder, "decimated"),
         };

@@ -23,8 +23,7 @@ internal sealed partial class PairHandler
             return;
         }
 
-        if (!_actorObjectService.TryGetTrackedDescriptor(msg.Address, out var descriptor)
-            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(msg.Address, out descriptor))
+        if (!_actorObjectService.TryResolveDescriptorByAddress(msg.Address, out var descriptor))
         {
             return;
         }
@@ -123,7 +122,7 @@ internal sealed partial class PairHandler
         if (_lastKnownAddress == nint.Zero)
             return;
 
-        if (!_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(_lastKnownAddress, out var descriptor))
+        if (!_actorObjectService.TryResolveDescriptorByAddress(_lastKnownAddress, out var descriptor))
             return;
 
         // adopt descriptor first so downstream visibility handling can use normal tracked lookup
@@ -428,8 +427,7 @@ internal sealed partial class PairHandler
         }
 
         var hasTrackedDescriptor = _actorObjectService.TryGetTrackedDescriptor(address, out descriptor);
-        if (!hasTrackedDescriptor
-            && !_actorObjectService.TryResolveDescriptorByAddressOnFrameworkThread(address, out descriptor))
+        if (!hasTrackedDescriptor && !_actorObjectService.TryResolveDescriptorByAddress(address, out descriptor))
         {
             return false;
         }
