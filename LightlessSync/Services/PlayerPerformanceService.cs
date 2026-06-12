@@ -12,7 +12,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
 using System.Collections.Concurrent;
 using LightlessSync.LightlessConfiguration.Configurations;
-using LightlessSync.Services.Mediator;
 
 namespace LightlessSync.Services;
 
@@ -29,6 +28,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly PairPerformanceMetricsCache _performanceMetricsCache;
     private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _autoPauseGraceUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerTextureHashesByDataHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerModelHashesByDataHash = new(StringComparer.Ordinal);
 
@@ -51,10 +51,33 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     private void RemoveTrackedPlayer(string uid)
     {
+        var graceMinutes = _playerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes;
+        if (graceMinutes > 0)
+        {
+            _autoPauseGraceUntil[uid] = DateTime.UtcNow.AddMinutes(graceMinutes);
+            Logger.LogDebug("Auto-pause grace period started for UID {uid} ({minutes} minute(s))", uid, graceMinutes);
+        }
+
         if (_playerPerformanceConfigService.Current.AutoPausedPlayers.Remove(uid))
         {
             _playerPerformanceConfigService.Save();
         }
+    }
+
+    private bool IsWithinAutoPauseGracePeriod(string uid)
+    {
+        if (!_autoPauseGraceUntil.TryGetValue(uid, out var until))
+        {
+            return false;
+        }
+
+        if (DateTime.UtcNow < until)
+        {
+            return true;
+        }
+
+        _autoPauseGraceUntil.TryRemove(uid, out _);
+        return false;
     }
 
     private readonly record struct CharacterDataPerformanceDataView(CharacterData CharacterData) : IPlayerPerformanceDataView
@@ -195,6 +218,10 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             .Exists(uid => string.Equals(uid, pairHandler.UserData.Alias, StringComparison.Ordinal) || string.Equals(uid, pairHandler.UserData.UID, StringComparison.Ordinal)))
             return true;
 
+        // skip auto pause while the player is within their post-unpause grace period
+        if (IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID))
+            return true;
+
         bool isPrefPerm = pairHandler.HasStickyPermissions;
 
         // now check auto pause
@@ -275,6 +302,10 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         // no warning of any kind on ignored pairs
         if (config.UIDsToIgnore
             .Exists(uid => string.Equals(uid, pairHandler.UserData.Alias, StringComparison.Ordinal) || string.Equals(uid, pairHandler.UserData.UID, StringComparison.Ordinal)))
+            return true;
+
+        // skip auto pause while the player is within their post-unpause grace period
+        if (IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID))
             return true;
 
         bool isPrefPerm = pairHandler.HasStickyPermissions;

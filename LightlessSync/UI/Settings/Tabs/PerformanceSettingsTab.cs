@@ -285,6 +285,7 @@ public sealed class PerformanceSettingsTab
         var autoPauseVramThreshold = _ctx.PlayerPerformanceConfigService.Current.VRAMSizeAutoPauseThresholdMiB;
         var autoPauseTriangleThreshold = _ctx.PlayerPerformanceConfigService.Current.TrisAutoPauseThresholdThousands;
         var autoPauseExpirationHours = _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours;
+        var autoPauseGracePeriodMinutes = _ctx.PlayerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes;
 
         DrawAutoPauseSafetyCard(ref pauseInCombat, ref pauseWhilePerforming, ref pauseInInstanceDuty);
         DrawAutoPauseThresholdCard(
@@ -292,7 +293,8 @@ public sealed class PerformanceSettingsTab
             ref autoPausePreferredPermissions,
             ref autoPauseVramThreshold,
             ref autoPauseTriangleThreshold,
-            ref autoPauseExpirationHours);
+            ref autoPauseExpirationHours,
+            ref autoPauseGracePeriodMinutes);
         DrawAutoPauseManagementCard();
         DrawAutoPauseHistoryCard();
     }
@@ -352,7 +354,8 @@ public sealed class PerformanceSettingsTab
         ref bool autoPausePreferredPermissions,
         ref int autoPauseVramThreshold,
         ref int autoPauseTriangleThreshold,
-        ref int autoPauseExpirationHours)
+        ref int autoPauseExpirationHours,
+        ref int autoPauseGracePeriodMinutes)
     {
         const string title = "Threshold based auto pause";
         var accent = UIColors.Get("LightlessPurple");
@@ -425,6 +428,20 @@ public sealed class PerformanceSettingsTab
                     _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours = Math.Max(0, value);
                     _ctx.PlayerPerformanceConfigService.Save();
                 });
+
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawIntInputRow(
+                layout.ContentStartX,
+                layout.ContentWidth,
+                "##auto-pause-grace-period",
+                "Unpause grace period",
+                "(minute(s), 0 = off)",
+                ref autoPauseGracePeriodMinutes,
+                value =>
+                {
+                    _ctx.PlayerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes = Math.Max(0, value);
+                    _ctx.PlayerPerformanceConfigService.Save();
+                });
         }
 
         DrawSettingsCardInfoCallout(
@@ -432,7 +449,8 @@ public sealed class PerformanceSettingsTab
             layout.ContentWidth,
             "VRAM threshold: when a loading player exceeds this amount, Lightless pauses the synced player. Default: 550 MiB.",
             "Triangle threshold: when a loading player exceeds this amount, Lightless pauses the synced player. Default: 250 thousand.",
-            "Auto pause duration: how many hour(s) a player should stay paused after being auto-paused. Set to 0 to keep them paused until you unpause them manually.");
+            "Auto pause duration: how many hour(s) a player should stay paused after being auto-paused. Set to 0 to keep them paused until you unpause them manually.",
+            "Unpause grace period: after you unpause a player, they will not be auto-paused again for this many minute(s) even if they exceed the thresholds. Set to 0 to disable.");
 
         EndSettingsCard(title, accent, layout);
     }
