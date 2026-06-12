@@ -19,7 +19,6 @@ internal static unsafe class ObjectSignatures
 {
     public const string LodConfig = Sigs.LodConfig;
     public const string ReadFile = Sigs.ReadFile;
-    public const string FileThreadDoFileJob = Sigs.ReadSqPack;
     public const string CheckFileState = Sigs.CheckFileState;
     public const string LoadMdlFileExtern = Sigs.LoadMdlFileExtern;
     public const string LoadMdlFileLocal = Sigs.LoadMdlFileLocal;
@@ -100,7 +99,6 @@ internal static unsafe class ObjectSignatures
     public static readonly SignatureHookTarget ApricotLoad = new(ApricotResourceLoad, "object apricot resource load");
     public static readonly SignatureHookTarget CachedScheduleResource =
         new(GetCachedScheduleResource, "object scheduler cached resource");
-    public static readonly SignatureHookTarget ResourceFileJob = new(FileThreadDoFileJob, "object resource file job");
     public static readonly SignatureHookTarget ResourceTextureOnLoad = new(TexHandleOnLoad, "object resource texture on load");
     public static readonly SignatureHookTarget ResourceSoundOnLoad = new(SoundOnLoad, "object resource sound on load");
     public static readonly SignatureHookTarget ResourceMemoryModelRead =
@@ -121,6 +119,8 @@ internal static unsafe class ObjectSignatures
         new(RsfServiceAddress, 0, "object resource RSF service");
     public static readonly AddressHookTarget ResourceFileDescriptorRead =
         new((nint)FileDescriptor.MemberFunctionPointers.Read, "object resource file descriptor read");
+    public static readonly AddressHookTarget ResourceFileJob =
+        new((nint)FileThread.MemberFunctionPointers.DoFileJob, "object resource file job");
     public static readonly AddressHookTarget ResourceSync =
         new((nint)ResourceManager.MemberFunctionPointers.GetResourceSync, "object resource sync");
     public static readonly AddressHookTarget ResourceAsync =
@@ -191,7 +191,6 @@ internal static unsafe class ObjectSignatures
         ModelLoad,
         ApricotLoad,
         CachedScheduleResource,
-        ResourceFileJob,
         ResourceTextureOnLoad,
         ResourceSoundOnLoad,
         ResourceMemoryModelRead,
@@ -259,6 +258,7 @@ internal static unsafe class ObjectSignatures
     [
         // resource
         ResourceFileDescriptorRead,
+        ResourceFileJob,
         ResourceSync,
         ResourceAsync,
         MaterialTextureLoad,

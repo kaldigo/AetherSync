@@ -173,6 +173,7 @@ internal static class PluginHostFactory
         services.AddSingleton<XuastcTextureDecodePipeline>();
         services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
+        services.AddSingleton<TextureDownloadOptimizationService>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<LocalCharacterDataSnapshotTracker>();
@@ -201,8 +202,10 @@ internal static class PluginHostFactory
         services.AddSingleton<PenumbraTempCollectionJanitor>();
         services.AddSingleton<LocationShareService>();
 
-        services.AddSingleton<TextureMetadataHelper>(sp =>
-            new TextureMetadataHelper(sp.GetRequiredService<ILogger<TextureMetadataHelper>>(), gameData));
+        services.AddSingleton(sp => new TextureMaterialLookupService(
+            sp.GetRequiredService<ILogger<TextureMaterialLookupService>>(),
+            gameData));
+        services.AddSingleton<TextureMetadataHelper>();
 
         services.AddSingleton(sp => new Lazy<ApiController>(() => sp.GetRequiredService<ApiController>()));
         services.AddSingleton<PairRuntimeDisposalService>();
@@ -614,8 +617,24 @@ internal static class PluginHostFactory
         services.AddScoped<ObjectStateLock>();
         services.AddScoped<IObjectContextService, ObjectContextService>();
         services.AddScoped<IObjectHousingModePolicy, ObjectHousingModePolicy>();
-        services.AddScoped<HousingPlacementNativeQuery>();
-        services.AddScoped<HousingPlacementEvaluator>();
+        services.AddSingleton<NativePlacementCollisionQuery>();
+        services.AddScoped<FurnitureMetadataResolver>();
+        services.AddScoped<NativePlacementQuery>();
+        services.AddScoped<SurfacePlacementService>();
+        services.AddScoped<PlacementSurfaceResolver>();
+        services.AddScoped<SurfaceAttachmentService>();
+        services.AddScoped<PlacementFixService>();
+        services.AddScoped<PlacementValidationContextBuilder>();
+        services.AddScoped<PlacementEvaluationFactory>();
+        services.AddScoped<IPlacementRule, FurnitureModelRule>();
+        services.AddScoped<IPlacementRule, AreaContainmentRule>();
+        services.AddScoped<IPlacementRule, SurfaceRule>();
+        services.AddScoped<IPlacementRule, FootprintRule>();
+        services.AddScoped<IPlacementRule, AttachedSurfaceRule>();
+        services.AddScoped<PlacementRuleRunner>();
+        services.AddScoped<AttachmentHierarchyRule>();
+        services.AddScoped<PlacementValidationService>();
+        services.AddScoped<PlacementFixExecutor>();
         services.AddScoped<IObjectLayoutManager, ObjectLayoutManager>();
         services.AddScoped<IObjectPlacementResolver, ObjectPlacementResolver>();
         services.AddSingleton<IObjectResolvedCollectionStore, ObjectResolvedCollectionStore>();
@@ -623,6 +642,9 @@ internal static class PluginHostFactory
         services.AddSingleton<IObjectCollectionResolver, ObjectCollectionResolver>();
         services.AddSingleton<IObjectCollectionManager, ObjectCollectionManager>();
         services.AddSingleton<IObjectTemporarySourceBuilder, ObjectTemporarySourceBuilder>();
+        services.AddSingleton<ObjectTextureLodService>();
+        services.AddSingleton<ObjectResourceLoadScope>();
+        services.AddSingleton<IObjectMemoryResourceService, ObjectMemoryResourceService>();
         services.AddSingleton<IObjectFileReadService, ObjectFileReadService>();
         services.AddSingleton<IObjectResourceTracker, ObjectResourceTracker>();
         services.AddSingleton<IObjectResourceLoader, ObjectResourceLoader>();
@@ -656,6 +678,7 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectSurfaceTargetService, ObjectSurfaceTargetService>();
         services.AddScoped<IObjectHistoryManager, ObjectHistoryManager>();
         services.AddScoped<IHistoryCoordinator, HistoryCoordinator>();
+        services.AddScoped<IClipboardExportService, ClipboardExportService>();
         services.AddScoped<CatalogPreviewService>();
         services.AddScoped<IRenderer, NativeRenderer>();
         services.AddScoped<EdgeGlowRenderer>();
