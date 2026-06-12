@@ -967,40 +967,23 @@ internal sealed partial class EditorWindow
         var width = ImGui.GetContentRegionAvail().X;
         var accent = EditorColors.LightlessPurple;
 
-        var clicked = ImGui.Selectable(
-            $"##catalogEntry:{id}",
-            selected,
-            ImGuiSelectableFlags.None,
-            new Vector2(width, height));
-        if (clicked)
+        ListEntryCardInteraction interaction = DrawListEntryCardInteraction($"catalogEntry:{id}", selected, new Vector2(width, height));
+        if (interaction.Clicked)
         {
             onSelect();
         }
 
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
         var drawList = ImGui.GetWindowDrawList();
-        var fill = selected
-            ? accent with { W = 0.17f }
-            : EditorColors.ButtonDefault with { W = 0.22f };
-        var border = selected
-            ? accent with { W = 0.85f }
-            : EditorColors.Border with { W = 0.38f };
+        var min = interaction.Min;
+        var max = interaction.Max;
         var text = EditorColors.Text;
         var disabledText = EditorColors.TextDisabled;
-        var rounding = Scaled(8f);
         var padX = Scaled(10f);
         var padY = Scaled(8f);
         var itemIconSize = Scaled(36f);
         var itemIconSpacing = Scaled(9f);
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRectFilled(
-            min,
-            new Vector2(min.X + Scaled(3f), max.Y),
-            ImGui.GetColorU32(accent with { W = selected ? 0.95f : 0.55f }),
-            0f);
+        DrawListEntryCardChrome(drawList, min, max, selected, interaction.Hovered, accent);
 
         var badgePaddingX = Scaled(7f);
         var badgePaddingY = Scaled(3f);

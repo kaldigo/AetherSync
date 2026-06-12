@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.Objects.Models;
 using LightlessSync.Objects.UI.Services;
 using System.Numerics;
 
@@ -89,9 +90,9 @@ internal static class TransformClipboardControls
     private static Vector4 ResolveAccent(TransformClipboardKind kind)
         => kind switch
         {
-            TransformClipboardKind.Position => EditorColors.LightlessBlue,
-            TransformClipboardKind.Rotation => EditorColors.LightlessPurple,
-            TransformClipboardKind.Scale    => EditorColors.LightlessGreen,
+            TransformClipboardKind.Position => EditorColors.TransformModeAccent(GizmoTransformMode.Translation),
+            TransformClipboardKind.Rotation => EditorColors.TransformModeAccent(GizmoTransformMode.Rotation),
+            TransformClipboardKind.Scale    => EditorColors.TransformModeAccent(GizmoTransformMode.Scale),
             _                               => EditorColors.LightlessPurple,
         };
 }

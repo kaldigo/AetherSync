@@ -548,11 +548,11 @@ internal sealed partial class EditorWindow
         var countLabel = BuildPlacedObjectCountLabel(group.AllObjects.Count, activeCount, group.AllObjects.Count(static snapshot => snapshot.Locked));
 
         ImGui.SetCursorPosX(startPos.X + insetX);
-        var rowClicked = ImGui.Selectable(
-            $"##placedFolderEntry:{group.FolderKey}",
+        ListEntryCardInteraction interaction = DrawListEntryCardInteraction(
+            $"placedFolderEntry:{group.FolderKey}",
             false,
-            ImGuiSelectableFlags.None | ImGuiSelectableFlags.AllowItemOverlap,
-            new Vector2(width, height));
+            new Vector2(width, height),
+            ImGuiSelectableFlags.AllowItemOverlap);
 
         using (var folderPopup = ImRaii.ContextPopupItem($"##placedFolderContext:{group.FolderKey}"))
         {
@@ -591,25 +591,26 @@ internal sealed partial class EditorWindow
             }
         }
 
-        var rowRect = new PlacedObjectRowGeometry(ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         var drawList = ImGui.GetWindowDrawList();
         var accent = ResolveFolderAccentColor(group.ColorValue);
-        var min = rowRect.Min;
-        var max = rowRect.Max;
+        var min = interaction.Min;
+        var max = interaction.Max;
         var fill = EditorColors.ButtonDefault with { W = 0.20f };
-        var border = accent with { W = 0.28f };
+        var border = accent with { W = interaction.Hovered ? 0.54f : 0.28f };
         var rounding = 8f * ImGuiHelpers.GlobalScale;
         var padX = 10f * ImGuiHelpers.GlobalScale;
         var textLineHeight = ImGui.GetTextLineHeight();
         var textGapY = 4f * ImGuiHelpers.GlobalScale;
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRectFilled(
+        DrawListEntryCardFrame(
+            drawList,
             min,
-            new Vector2(min.X + (3f * ImGuiHelpers.GlobalScale), max.Y),
-            ImGui.GetColorU32(accent with { W = 0.54f }),
-            0f);
+            max,
+            fill,
+            border,
+            accent with { W = 0.54f },
+            rounding,
+            interaction.Hovered);
 
         var cursorAfterRow = ImGui.GetCursorPos();
         var buttonSize = MathF.Max(
@@ -625,7 +626,7 @@ internal sealed partial class EditorWindow
         var buttonRight = max.X - padX;
         var lockButtonPos = new Vector2(buttonRight - buttonSize, buttonY);
         var visibilityButtonPos = new Vector2(lockButtonPos.X - buttonGap - buttonSize, buttonY);
-        if (rowClicked)
+        if (interaction.Clicked)
         {
             var mousePos = ImGui.GetMousePos();
             var clickedVisibilityButton = mousePos.X >= visibilityButtonPos.X
@@ -1007,12 +1008,11 @@ internal sealed partial class EditorWindow
             : isActive ? 1f : 0.72f;
 
         ImGui.SetCursorPosX(startPos.X + resolvedLeftInset);
-        var clicked = ImGui.Selectable(
-            $"##placedObjectEntry:{snapshot.Id}",
+        ListEntryCardInteraction interaction = DrawListEntryCardInteraction(
+            $"placedObjectEntry:{snapshot.Id}",
             selected,
-            ImGuiSelectableFlags.None,
             new Vector2(width, height));
-        if (clicked && !snapshot.Locked)
+        if (interaction.Clicked && !snapshot.Locked)
         {
             onSelect();
         }
@@ -1071,28 +1071,34 @@ internal sealed partial class EditorWindow
         var endPos = ImGui.GetCursorPos();
         ImGui.SetCursorPos(new Vector2(startPos.X, endPos.Y));
 
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
+        var min = interaction.Min;
+        var max = interaction.Max;
         var drawList = ImGui.GetWindowDrawList();
         var fill = selected
             ? accent with { W = isActive ? 0.17f : 0.13f }
-            : EditorColors.ButtonDefault with { W = isActive ? 0.22f : 0.16f };
+            : interaction.Hovered
+                ? accent with { W = isActive ? 0.08f : 0.05f }
+                : EditorColors.ButtonDefault with { W = isActive ? 0.22f : 0.16f };
         var border = selected
             ? accent with { W = isActive ? 0.85f : 0.72f }
-            : EditorColors.Border with { W = isActive ? 0.38f : 0.28f };
+            : interaction.Hovered
+                ? accent with { W = isActive ? 0.58f : 0.42f }
+                : EditorColors.Border with { W = isActive ? 0.38f : 0.28f };
         var text = EditorColors.Text with { W = EditorColors.Text.W * contentAlpha };
         var disabledText = EditorColors.TextDisabled with { W = EditorColors.TextDisabled.W * contentAlpha };
         var rounding = 8f * ImGuiHelpers.GlobalScale;
         var padX = 10f * ImGuiHelpers.GlobalScale;
         var padY = 8f * ImGuiHelpers.GlobalScale;
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRectFilled(
+        DrawListEntryCardFrame(
+            drawList,
             min,
-            new Vector2(min.X + (3f * ImGuiHelpers.GlobalScale), max.Y),
-            ImGui.GetColorU32(accent with { W = selected ? 0.95f : 0.55f }),
-            0f);
+            max,
+            fill,
+            border,
+            accent with { W = selected ? 0.95f : 0.55f },
+            rounding,
+            interaction.Hovered && !selected);
 
         var badgePaddingX = 7f * ImGuiHelpers.GlobalScale;
         var badgePaddingY = 3f * ImGuiHelpers.GlobalScale;
@@ -1409,7 +1415,19 @@ internal sealed partial class EditorWindow
         {
             ApplyInspectorRotationEdit("CommonRotation", "Rotate Object", ObjectHistoryKind.Transform, snapshot, rotation);
         }
+
+        if (CanEditInspectorScale(snapshot))
+        {
+            var scale = snapshot.Transform.Scale;
+            if (DrawTransformClipboardDragFloat3Row("commonScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
+            {
+                ApplyInspectorScaleEdit("CommonScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
+            }
+        }
     }
+
+    private static bool CanEditInspectorScale(ObjectSnapshot snapshot)
+        => snapshot.Model is BgObjectModel or FurnitureModel or VfxModel;
 
     private bool DrawTransformClipboardDragFloat3Row(
         string id,
@@ -1563,12 +1581,6 @@ internal sealed partial class EditorWindow
                 });
         }
 
-        var scale = snapshot.Transform.Scale;
-        if (DrawTransformClipboardDragFloat3Row("bgObjectScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
-        {
-            ApplyInspectorScaleEdit("BgObjectScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
-        }
-
         var transparency = bgObjectModel.Transparency;
         if (DrawSliderFloatRow("bgObjectTransparency", "Transparency", ref transparency, 0f, 1f, "%.3f"))
         {
@@ -1640,12 +1652,6 @@ internal sealed partial class EditorWindow
                 {
                     Model = ResolveFurnitureCatalogVariant(furnitureModel with { SharedGroupPath = sharedGroupPath }),
                 });
-        }
-
-        var scale = snapshot.Transform.Scale;
-        if (DrawTransformClipboardDragFloat3Row("furnitureScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
-        {
-            ApplyInspectorScaleEdit("FurnitureScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
         }
 
         var transparency = furnitureModel.Transparency;
@@ -1749,12 +1755,6 @@ internal sealed partial class EditorWindow
                 {
                     Model = vfxModel with { VfxPath = vfxPath },
                 });
-        }
-
-        var scale = snapshot.Transform.Scale;
-        if (DrawTransformClipboardDragFloat3Row("vfxScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
-        {
-            ApplyInspectorScaleEdit("VfxScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
         }
 
         DrawCompactSettingsLabelCell("Tint");
