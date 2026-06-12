@@ -374,10 +374,41 @@ internal sealed class ObjectCatalogBuilder
         Dictionary<uint, HousingPileFootprint> pileFootprints = [];
         foreach (HousingPileLimit row in rows)
         {
-            pileFootprints[row.RowId] = new HousingPileFootprint(row.Unknown0, row.Unknown1, row.Unknown2);
+            pileFootprints[row.RowId] = new HousingPileFootprint(
+                row.Unknown0,
+                row.Unknown1,
+                row.Unknown2,
+                BuildPileCompatibilityMask(row.Unknown3, row.Unknown4, row.Unknown5, row.Unknown6, row.Unknown7));
         }
 
         return pileFootprints;
+    }
+
+    private static byte BuildPileCompatibilityMask(bool tier1, bool tier2, bool tier3, bool tier4, bool tier5)
+        => BuildPileCompatibilityMask(
+            tier1 ? (byte)1 : (byte)0,
+            tier2 ? (byte)1 : (byte)0,
+            tier3 ? (byte)1 : (byte)0,
+            tier4 ? (byte)1 : (byte)0,
+            tier5 ? (byte)1 : (byte)0);
+
+    private static byte BuildPileCompatibilityMask(byte tier1, byte tier2, byte tier3, byte tier4, byte tier5)
+    {
+        byte mask = 0;
+        AddPileCompatibilityBit(ref mask, tier1, 0);
+        AddPileCompatibilityBit(ref mask, tier2, 1);
+        AddPileCompatibilityBit(ref mask, tier3, 2);
+        AddPileCompatibilityBit(ref mask, tier4, 3);
+        AddPileCompatibilityBit(ref mask, tier5, 4);
+        return mask;
+    }
+
+    private static void AddPileCompatibilityBit(ref byte mask, byte value, int bit)
+    {
+        if (value != 0)
+        {
+            mask |= (byte)(1 << bit);
+        }
     }
 
     private static HousingPileFootprint? TryResolvePileFootprint(

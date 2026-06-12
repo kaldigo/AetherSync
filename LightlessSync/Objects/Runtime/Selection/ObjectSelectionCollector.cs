@@ -15,11 +15,13 @@ internal enum ObjectSelectionPrimitiveKind
 
 internal readonly record struct ObjectSelectionModelDraw(
     uint SelectionId,
+    Guid ObjectId,
     string ModelPath,
     Matrix4x4 WorldTransform);
 
 internal readonly record struct ObjectSelectionPrimitiveDraw(
     uint SelectionId,
+    Guid ObjectId,
     ObjectSelectionPrimitiveKind PrimitiveKind,
     Matrix4x4 WorldTransform);
 
@@ -61,6 +63,7 @@ internal sealed class ObjectSelectionCollector
         var selectionEntry = GetOrCreateSelectionEntry(snapshot);
         _modelDraws.Add(new ObjectSelectionModelDraw(
             selectionEntry.SelectionId,
+            snapshot.Id,
             normalizedPath,
             worldTransform));
         RegisterModelPath(selectionEntry, normalizedPath);
@@ -69,6 +72,7 @@ internal sealed class ObjectSelectionCollector
     public void AddPrimitive(ObjectSnapshot snapshot, ObjectSelectionPrimitiveKind primitiveKind, Matrix4x4 worldTransform)
         => _primitiveDraws.Add(new ObjectSelectionPrimitiveDraw(
             GetOrCreateSelectionEntry(snapshot).SelectionId,
+            snapshot.Id,
             primitiveKind,
             worldTransform));
 

@@ -39,7 +39,7 @@ internal interface IObjectResourceLoader : IDisposable
 
 internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 {
-    private delegate ResourceCategory* ResolveResourceCategoryDelegate(ResourceCategory* categoryId, byte* path);
+    private delegate void ResolveResourceHandleTypeDelegate(ResourceHandleType* handleType, byte* path);
 
     private enum RedirectResolutionStatus
     {
@@ -58,12 +58,19 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         string LoadPath,
         string TrackedPath);
 
-    private enum ScopedDependencyResourceType : uint
+    private enum ResourceType : uint
     {
+        Atex = 0x61746578,
         Avfx = 0x61766678,
+        Eid = 0x00656964,
         Mdl = 0x006D646C,
         Mtrl = 0x6D74726C,
+        Pap = 0x00706170,
+        Scd = 0x00736364,
         Sgb = 0x00736762,
+        Shpk = 0x7368706B,
+        Sklb = 0x736B6C62,
+        Tex = 0x00746578,
         Tmb = 0x00746D62,
     }
 
@@ -74,9 +81,9 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private readonly IObjectResolvedCollectionStore _collectionStore;
     private readonly IObjectFileReadService _fileReadService;
     private readonly IObjectResourceTracker _resourceTracker;
-    private readonly ThreadLocal<string> _activeCollectionId = new(static () => string.Empty);
+    private readonly ObjectResourceLoadScope _loadScope;
     private readonly ObjectResourceIncRefGuard _incRefGuard;
-    private readonly ResolveResourceCategoryDelegate? _resolveResourceCategory;
+    private readonly ResolveResourceHandleTypeDelegate? _resolveResourceHandleType;
     private readonly ObjectResourceHooks _hooks;
     private readonly ObjectDisposalState _disposeState = new();
 
@@ -86,6 +93,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         IObjectResolvedCollectionStore collectionStore,
         IObjectFileReadService fileReadService,
         IObjectResourceTracker resourceTracker,
+        ObjectResourceLoadScope loadScope,
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner)
     {
@@ -94,11 +102,12 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         _collectionStore = collectionStore;
         _fileReadService = fileReadService;
         _resourceTracker = resourceTracker;
+        _loadScope = loadScope;
         _incRefGuard = new ObjectResourceIncRefGuard(_logger);
-        _resolveResourceCategory = ObjectInteropHookUtility.CreateDelegate<ResolveResourceCategoryDelegate>(
+        _resolveResourceHandleType = ObjectInteropHookUtility.CreateDelegate<ResolveResourceHandleTypeDelegate>(
             _logger,
             sigScanner,
-            ObjectSignatures.ResourceCategoryFromPath);
+            ObjectSignatures.ResourceHandleTypeFromPath);
 
         _hooks = new ObjectResourceHooks(
             _logger,
@@ -107,6 +116,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             GetResourceSyncDetour,
             GetResourceAsyncDetour,
             ModelResourceLoadDetour,
+            ModelResourceLoadMaterialsDetour,
             MaterialResourceLoadTexFilesDetour,
             MaterialResourceLoadShpkFilesDetour,
             ApricotResourceLoadDetour,
@@ -124,12 +134,12 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     {
         if (IsDisposing)
         {
-            return default(LoadScopeToken);
+            return default(ObjectResourceLoadScopeToken);
         }
 
         string normalizedCollectionId = ObjectCollectionKeyUtility.NormalizeCollectionId(resourceCollectionId);
         return normalizedCollectionId.Length == 0
-            ? default(LoadScopeToken)
+            ? default(ObjectResourceLoadScopeToken)
             : EnterCollectionScopeToken(normalizedCollectionId);
     }
 
@@ -145,7 +155,6 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         _hooks.Dispose();
         _incRefGuard.Dispose();
-        _activeCollectionId.Dispose();
     }
 
     private bool IsDisposing
@@ -159,58 +168,66 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return false;
         }
 
-        return ObjectThreadLocalUtility.TryRead(_activeCollectionId, string.Empty, out activeCollectionId);
+        return _loadScope.TryReadActiveCollectionId(out activeCollectionId);
     }
 
-    private bool TryWriteActiveCollectionId(string collectionId)
+    private TResult CallWithRegisteredResourceScope<TState, TResult>(
+        ResourceHandle* handle,
+        TState state,
+        ObjectResourcePathEncoding.TemporaryHandlePathAction<TState, TResult> callOriginal)
     {
-        if (IsDisposing)
+        using var scope = EnterRegisteredHandleScopeToken((nint)handle);
+        if (!ObjectResourcePathEncoding.TryReadActualScopedHandlePath(handle, out string actualPath))
         {
-            return false;
+            return callOriginal(state);
         }
 
-        return ObjectThreadLocalUtility.TryWrite(_activeCollectionId, collectionId);
+        return ObjectResourcePathEncoding.WithTemporaryHandlePath(
+            handle,
+            actualPath,
+            state,
+            callOriginal);
     }
 
     private byte ModelResourceLoadDetour(ModelResourceHandle* handle, void* contents, byte flag)
     {
-        using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        if (!TryReadActualScopedHandlePath((ResourceHandle*)handle, out string actualPath))
+        var resourceHandle = (ResourceHandle*)handle;
+        using var scope = EnterRegisteredHandleScopeToken((nint)resourceHandle);
+        bool hasScopedPath = ObjectResourcePathEncoding.TryReadActualScopedHandlePath(resourceHandle, out string actualPath);
+        if ((scope.IsActive || hasScopedPath) && !TryValidateModelResource(handle, resourceHandle, actualPath))
+        {
+            return ObjectModelResourceLoadGuard.FailureResult;
+        }
+
+        if (!hasScopedPath)
         {
             return _hooks.ModelResourceLoadHook!.Original(handle, contents, flag);
         }
 
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope((ResourceHandle*)handle, pathPointer, pathByteCount);
-            return _hooks.ModelResourceLoadHook!.Original(handle, contents, flag);
-        }
+        return ObjectResourcePathEncoding.WithTemporaryHandlePath(
+            resourceHandle,
+            actualPath,
+            (Hooks: _hooks, Handle: (nint)handle, Contents: (nint)contents, Flag: flag),
+            static state => state.Hooks.ModelResourceLoadHook!.Original(
+                (ModelResourceHandle*)state.Handle,
+                (void*)state.Contents,
+                state.Flag));
     }
+
+    private bool ModelResourceLoadMaterialsDetour(ModelResourceHandle* handle)
+        => CallWithRegisteredResourceScope(
+            (ResourceHandle*)handle,
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.ModelResourceLoadMaterialsHook!.Original((ModelResourceHandle*)state.Handle));
 
     private byte ApricotResourceLoadDetour(ResourceHandle* handle, nint unknown0, byte flag)
-    {
-        using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        if (!TryReadActualScopedHandlePath(handle, out string actualPath))
-        {
-            return _hooks.ApricotResourceLoadHook!.Original(handle, unknown0, flag);
-        }
-
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope(handle, pathPointer, pathByteCount);
-            return _hooks.ApricotResourceLoadHook!.Original(handle, unknown0, flag);
-        }
-    }
+        => CallWithRegisteredResourceScope(
+            handle,
+            (Hooks: _hooks, Handle: (nint)handle, Unknown0: unknown0, Flag: flag),
+            static state => state.Hooks.ApricotResourceLoadHook!.Original(
+                (ResourceHandle*)state.Handle,
+                state.Unknown0,
+                state.Flag));
 
     private bool BgObjectLoadAnimationDataDetour(SceneBgObject* bgObject, byte* modelPath)
     {
@@ -219,66 +236,39 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     }
 
     private byte MaterialResourceLoadTexFilesDetour(MaterialResourceHandle* handle)
-    {
-        using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        if (!TryReadActualScopedHandlePath((ResourceHandle*)handle, out string actualPath))
-        {
-            return _hooks.MaterialResourceLoadTexFilesHook!.Original(handle);
-        }
-
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope((ResourceHandle*)handle, pathPointer, pathByteCount);
-            return _hooks.MaterialResourceLoadTexFilesHook!.Original(handle);
-        }
-    }
+        => CallWithRegisteredResourceScope(
+            (ResourceHandle*)handle,
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.MaterialResourceLoadTexFilesHook!.Original((MaterialResourceHandle*)state.Handle));
 
     private byte MaterialResourceLoadShpkFilesDetour(MaterialResourceHandle* handle)
-    {
-        using var scope = EnterRegisteredHandleScopeToken((nint)handle);
-        if (!TryReadActualScopedHandlePath((ResourceHandle*)handle, out string actualPath))
-        {
-            return _hooks.MaterialResourceLoadShpkFilesHook!.Original(handle);
-        }
-
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope((ResourceHandle*)handle, pathPointer, pathByteCount);
-            return _hooks.MaterialResourceLoadShpkFilesHook!.Original(handle);
-        }
-    }
+        => CallWithRegisteredResourceScope(
+            (ResourceHandle*)handle,
+            (Hooks: _hooks, Handle: (nint)handle),
+            static state => state.Hooks.MaterialResourceLoadShpkFilesHook!.Original((MaterialResourceHandle*)state.Handle));
 
     private void SharedGroupLayoutResourceLoadDetour(ResourceEventListener* listener, ResourceHandle* handle)
     {
         var sharedGroup = ResolveSharedGroupInstance(listener);
         using var scope = EnterSharedGroupResourceLoadScopeToken(sharedGroup, handle);
-        if (!TryReadActualScopedHandlePath(handle, out string actualPath))
+        if (!ObjectResourcePathEncoding.TryReadActualScopedHandlePath(handle, out string actualPath))
         {
             _hooks.SharedGroupLayoutResourceLoadHook!.Original(listener, handle);
             RefreshSharedGroupChildState(scope, sharedGroup);
             return;
         }
 
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope(handle, pathPointer, pathByteCount);
-            _hooks.SharedGroupLayoutResourceLoadHook!.Original(listener, handle);
-        }
+        _ = ObjectResourcePathEncoding.WithTemporaryHandlePath(
+            handle,
+            actualPath,
+            (Hooks: _hooks, Listener: (nint)listener, Handle: (nint)handle),
+            static state =>
+            {
+                state.Hooks.SharedGroupLayoutResourceLoadHook!.Original(
+                    (ResourceEventListener*)state.Listener,
+                    (ResourceHandle*)state.Handle);
+                return true;
+            });
 
         RefreshSharedGroupChildState(scope, sharedGroup);
     }
@@ -324,7 +314,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
         }
 
-        LoadScopeToken scope = default;
+        ObjectResourceLoadScopeToken scope = default;
         if (activeCollectionId.Length == 0)
         {
             scope = EnterSchedulerTimelineResourceScopeToken(timeline);
@@ -362,7 +352,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private ResourceHandle* GetResourceSyncDetour(
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -372,7 +362,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         => GetResourceDetour(
             true,
             resourceManager,
-            categoryId,
+            handleType,
             resourceType,
             resourceHash,
             path,
@@ -383,7 +373,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
     private ResourceHandle* GetResourceAsyncDetour(
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -394,7 +384,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         => GetResourceDetour(
             false,
             resourceManager,
-            categoryId,
+            handleType,
             resourceType,
             resourceHash,
             path,
@@ -406,7 +396,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private ResourceHandle* GetResourceDetour(
         bool isSync,
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -418,7 +408,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         if (IsDisposing
             || _incRefGuard.ShouldBypassRedirect(
                 isSync,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -428,7 +418,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return CallOriginal(
                 isSync,
                 resourceManager,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -447,7 +437,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 return CallOriginalWithPath(
                     isSync,
                     resourceManager,
-                    categoryId,
+                    handleType,
                     resourceType,
                     scopedPath.Path,
                     getResourceParameters,
@@ -459,7 +449,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return CallOriginal(
                 isSync,
                 resourceManager,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -479,7 +469,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             return CallOriginal(
                 isSync,
                 resourceManager,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -497,7 +487,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ResourceHandle* resourceHandle = CallOriginalWithPath(
             isSync,
             resourceManager,
-            categoryId,
+            handleType,
             resourceType,
             resolvedLoad.LoadPath,
             getResourceParameters,
@@ -556,6 +546,12 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 return RedirectResolutionStatus.Rejected;
             }
 
+            if (redirectedPath.IsMemory
+                && !_fileReadService.CanLoadMemoryResourcePath(redirectedPath.Path))
+            {
+                return RedirectResolutionStatus.Rejected;
+            }
+
             loadPath = redirectedPath.Path;
             trackedPath = redirectedPath.Path;
         }
@@ -601,14 +597,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return true;
     }
 
-    private LoadScopeToken EnterRegisteredHandleScopeToken(nint resourceHandleAddress)
+    private ObjectResourceLoadScopeToken EnterRegisteredHandleScopeToken(nint resourceHandleAddress)
     {
         if (IsDisposing || resourceHandleAddress == nint.Zero)
         {
             return default;
         }
 
-        if (TryEnterScopedHandleScope(resourceHandleAddress, out LoadScopeToken scopedHandleScope))
+        if (TryEnterScopedHandleScope(resourceHandleAddress, out ObjectResourceLoadScopeToken scopedHandleScope))
         {
             return scopedHandleScope;
         }
@@ -633,7 +629,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return EnterCollectionScopeToken(resourceCollectionId);
     }
 
-    private bool TryEnterScopedHandleScope(nint resourceHandleAddress, out LoadScopeToken scope)
+    private bool TryEnterScopedHandleScope(nint resourceHandleAddress, out ObjectResourceLoadScopeToken scope)
     {
         scope = default;
         var resourceHandle = (ResourceHandle*)resourceHandleAddress;
@@ -648,14 +644,14 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return true;
     }
 
-    private LoadScopeToken EnterSharedGroupInstanceScopeToken(SharedGroupLayoutInstance* instance)
+    private ObjectResourceLoadScopeToken EnterSharedGroupInstanceScopeToken(SharedGroupLayoutInstance* instance)
         => instance == null
             ? default
             : EnterRegisteredHandleScopeToken((nint)instance->ResourceHandle);
 
-    private LoadScopeToken EnterSharedGroupResourceLoadScopeToken(SharedGroupLayoutInstance* instance, ResourceHandle* handle)
+    private ObjectResourceLoadScopeToken EnterSharedGroupResourceLoadScopeToken(SharedGroupLayoutInstance* instance, ResourceHandle* handle)
     {
-        LoadScopeToken scope = EnterSharedGroupInstanceScopeToken(instance);
+        ObjectResourceLoadScopeToken scope = EnterSharedGroupInstanceScopeToken(instance);
         return scope.IsActive
             ? scope
             : EnterRegisteredHandleScopeToken((nint)handle);
@@ -666,7 +662,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             ? null
             : (SharedGroupLayoutInstance*)((byte*)listener - SharedGroupResourceEventListenerOffset);
 
-    private static void RefreshSharedGroupChildState(LoadScopeToken scope, SharedGroupLayoutInstance* instance)
+    private static void RefreshSharedGroupChildState(ObjectResourceLoadScopeToken scope, SharedGroupLayoutInstance* instance)
     {
         if (!scope.IsActive || instance == null)
         {
@@ -676,12 +672,12 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         ObjectLayoutInterop.RefreshVisualSharedGroupState(instance);
     }
 
-    private LoadScopeToken EnterBgObjectModelScopeToken(SceneBgObject* bgObject)
+    private ObjectResourceLoadScopeToken EnterBgObjectModelScopeToken(SceneBgObject* bgObject)
         => bgObject == null
             ? default
             : EnterRegisteredHandleScopeToken((nint)bgObject->ModelResourceHandle);
 
-    private LoadScopeToken EnterSchedulerTimelineResourceScopeToken(SchedulerTimeline* timeline)
+    private ObjectResourceLoadScopeToken EnterSchedulerTimelineResourceScopeToken(SchedulerTimeline* timeline)
     {
         ResourceHandle* resourceHandle = ResolveSchedulerTimelineResourceHandle(timeline);
         return resourceHandle == null
@@ -689,38 +685,45 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
             : EnterRegisteredHandleScopeToken((nint)resourceHandle);
     }
 
-    private LoadScopeToken EnterCollectionScopeToken(string resourceCollectionId)
+    private ObjectResourceLoadScopeToken EnterCollectionScopeToken(string resourceCollectionId)
+        => IsDisposing ? default : _loadScope.EnterCollectionScope(resourceCollectionId);
+
+    private bool TryValidateModelResource(ModelResourceHandle* handle, ResourceHandle* resourceHandle, string actualPath)
     {
-        if (!TryReadActiveCollectionId(out string previousCollectionId)
-            || !TryWriteActiveCollectionId(resourceCollectionId))
+        ObjectModelResourceValidationResult validation = ObjectModelResourceLoadGuard.Validate(handle);
+        if (validation.IsValid)
         {
-            return default;
+            return true;
         }
 
-        return new LoadScopeToken(this, previousCollectionId);
+        string handlePath = resourceHandle == null ? string.Empty : resourceHandle->FileName.ToString();
+        string collectionId = TryReadActiveCollectionId(out string activeCollectionId)
+            ? activeCollectionId
+            : string.Empty;
+        _logger.LogWarning(
+            "object model resource load rejected: {Reason}; collection={CollectionId}; path={Path}; actual={ActualPath}; length={Length}; version=0x{Version:X8}",
+            validation.Reason,
+            collectionId,
+            handlePath,
+            actualPath,
+            validation.Length,
+            validation.Version);
+        return false;
     }
-
-    private void RestoreCollectionScope(string previousCollectionId)
-        => _ = TryWriteActiveCollectionId(previousCollectionId);
 
     private ulong CallSchedulerTimelineLoadResourcesOriginal(SchedulerTimeline* timeline)
     {
         ResourceHandle* resourceHandle = ResolveSchedulerTimelineResourceHandle(timeline);
-        if (!TryReadActualScopedHandlePath(resourceHandle, out string actualPath))
+        if (!ObjectResourcePathEncoding.TryReadActualScopedHandlePath(resourceHandle, out string actualPath))
         {
             return _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
         }
 
-        var pathByteCount = Encoding.UTF8.GetByteCount(actualPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(actualPath, pathBytes, pathByteCount);
-        fixed (byte* pathPointer = pathBytes)
-        {
-            using var pathScope = new ObjectResourceHandlePathScope(resourceHandle, pathPointer, pathByteCount);
-            return _hooks.SchedulerTimelineLoadResourcesHook!.Original(timeline);
-        }
+        return ObjectResourcePathEncoding.WithTemporaryHandlePath(
+            resourceHandle,
+            actualPath,
+            (Hooks: _hooks, Timeline: (nint)timeline),
+            static state => state.Hooks.SchedulerTimelineLoadResourcesHook!.Original((SchedulerTimeline*)state.Timeline));
     }
 
     private static bool TryReadResourcePath(byte* path, out string resourcePath)
@@ -746,25 +749,12 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         return resourcePath.Length > 0;
     }
 
-    private static bool TryReadActualScopedHandlePath(ResourceHandle* handle, out string actualPath)
-    {
-        actualPath = string.Empty;
-        if (handle == null
-            || !ObjectScopedResourcePathUtility.TryParse(handle->FileName.ToString(), out ObjectScopedResourcePath scopedPath))
-        {
-            return false;
-        }
-
-        actualPath = scopedPath.Path;
-        return actualPath.Length > 0;
-    }
-
     private static bool ShouldCarryCollectionScope(uint resourceType)
-        => (ScopedDependencyResourceType)resourceType is ScopedDependencyResourceType.Avfx
-            or ScopedDependencyResourceType.Mdl
-            or ScopedDependencyResourceType.Mtrl
-            or ScopedDependencyResourceType.Sgb
-            or ScopedDependencyResourceType.Tmb;
+        => (ResourceType)resourceType is ResourceType.Avfx
+            or ResourceType.Mdl
+            or ResourceType.Mtrl
+            or ResourceType.Sgb
+            or ResourceType.Tmb;
 
     private static int ComputeResourceHash(string path, ObjectGetResourceParameters* getResourceParameters)
     {
@@ -809,7 +799,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private ResourceHandle* CallOriginalWithPath(
         bool isSync,
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         string resourcePath,
         ObjectGetResourceParameters* getResourceParameters,
@@ -825,15 +815,15 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
 
         fixed (byte* pathPointer = pathBytes)
         {
-            ResourceCategory resolvedCategory = default;
-            ResourceCategory* categoryPointer = TryResolveResourceCategory(categoryId, resourcePath, out resolvedCategory)
-                ? &resolvedCategory
-                : categoryId;
+            ResourceHandleType resolvedHandleType = default;
+            ResourceHandleType* handleTypePointer = TryResolveResourceHandleType(handleType, resourcePath, out resolvedHandleType)
+                ? &resolvedHandleType
+                : handleType;
             var resourceHash = unchecked((uint)ComputeResourceHash(resourcePath, getResourceParameters));
             return CallOriginal(
                 isSync,
                 resourceManager,
-                categoryPointer,
+                handleTypePointer,
                 resourceType,
                 &resourceHash,
                 pathPointer,
@@ -844,36 +834,40 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         }
     }
 
-    private bool TryResolveResourceCategory(ResourceCategory* currentCategory, string resourcePath, out ResourceCategory resolvedCategory)
+    private bool TryResolveResourceHandleType(
+        ResourceHandleType* currentHandleType,
+        string resourcePath,
+        out ResourceHandleType resolvedHandleType)
     {
-        resolvedCategory = default;
-        if (currentCategory == null || _resolveResourceCategory == null)
+        resolvedHandleType = default;
+        if (currentHandleType == null || _resolveResourceHandleType == null)
         {
             return false;
         }
 
-        string categoryPath = ObjectScopedResourcePathUtility.Strip(resourcePath);
-        if (categoryPath.Length == 0 || ObjectResourcePathUtility.IsLocalFilePath(categoryPath))
+        string unscopedPath = ObjectScopedResourcePathUtility.Strip(resourcePath);
+        string typePath = ObjectMemoryResourcePathUtility.GetGamePathOrSelf(unscopedPath);
+        if (typePath.Length == 0 || ObjectResourcePathUtility.IsLocalFilePath(typePath))
         {
             return false;
         }
 
-        var pathByteCount = Encoding.UTF8.GetByteCount(categoryPath);
+        var pathByteCount = Encoding.UTF8.GetByteCount(typePath);
         Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
             ? stackalloc byte[pathByteCount + 1]
             : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(categoryPath, pathBytes, pathByteCount);
+        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(typePath, pathBytes, pathByteCount);
 
         fixed (byte* pathPointer = pathBytes)
         {
-            ResourceCategory category = *currentCategory;
-            ResourceCategory* resolvedCategoryPointer = _resolveResourceCategory(&category, pathPointer);
-            if (resolvedCategoryPointer == null)
+            ResourceHandleType handleType = *currentHandleType;
+            _resolveResourceHandleType(&handleType, pathPointer);
+            resolvedHandleType = handleType;
+            if (resolvedHandleType.Value == uint.MaxValue)
             {
                 return false;
             }
 
-            resolvedCategory = *resolvedCategoryPointer;
             return true;
         }
     }
@@ -938,7 +932,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
     private ResourceHandle* CallOriginal(
         bool isSync,
         ResourceManager* resourceManager,
-        ResourceCategory* categoryId,
+        ResourceHandleType* handleType,
         uint* resourceType,
         uint* resourceHash,
         byte* path,
@@ -949,7 +943,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
         => isSync
             ? _hooks.GetResourceSyncHook!.OriginalDisposeSafe(
                 resourceManager,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -958,7 +952,7 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 line)
             : _hooks.GetResourceAsyncHook!.OriginalDisposeSafe(
                 resourceManager,
-                categoryId,
+                handleType,
                 resourceType,
                 resourceHash,
                 path,
@@ -967,21 +961,4 @@ internal sealed unsafe class ObjectResourceLoader : IObjectResourceLoader
                 file,
                 line);
 
-    private readonly struct LoadScopeToken : IDisposable
-    {
-        private readonly ObjectResourceLoader? _owner;
-        private readonly string _previousCollectionId;
-
-        public LoadScopeToken(ObjectResourceLoader owner, string previousCollectionId)
-        {
-            _owner = owner;
-            _previousCollectionId = previousCollectionId;
-        }
-
-        public bool IsActive
-            => _owner != null;
-
-        public void Dispose()
-            => _owner?.RestoreCollectionScope(_previousCollectionId);
-    }
 }

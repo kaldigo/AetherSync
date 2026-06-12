@@ -24,6 +24,7 @@ internal static class GizmoSurfaceDragSolver
         IReadOnlyList<GizmoSurfaceDragRotationStep> rotationSteps,
         Vector3? cameraRight,
         in GizmoSelectionEntry primaryEntry,
+        bool usePlacementOrigin,
         bool alignToSurfaceNormal)
     {
         var rotationQuaternion = ObjectTransformMath.NormalizeQuaternion(startRotationQuaternion);
@@ -38,8 +39,11 @@ internal static class GizmoSurfaceDragSolver
             }
 
             rotationQuaternion = ResolveRotationSequence(rotationQuaternion, rotationSteps, rotationSurfaceNormal, cameraRight);
-            var minimumSupport = ResolveEntrySurfaceSupport(primaryEntry, rotationQuaternion, surfaceNormal);
-            position = hit.Point - (surfaceNormal * minimumSupport);
+            if (!usePlacementOrigin)
+            {
+                var minimumSupport = ResolveEntrySurfaceSupport(primaryEntry, rotationQuaternion, surfaceNormal);
+                position = hit.Point - (surfaceNormal * minimumSupport);
+            }
         }
         else
         {

@@ -13,9 +13,9 @@ namespace LightlessSync.Objects.UI;
 
 internal sealed partial class EditorWindow
 {
-    private readonly HousingPlacementBoundsAnnotationProvider _housingPlacementBoundsAnnotationProvider = new();
-    private readonly BoundsAnnotationRenderer                 _boundsAnnotationRenderer = new();
-    private readonly List<BoundsAnnotation>                   _boundsAnnotations = [];
+    private readonly PlacementBoundsAnnotationProvider _placementBoundsAnnotationProvider = new();
+    private readonly BoundsAnnotationRenderer          _boundsAnnotationRenderer = new();
+    private readonly List<BoundsAnnotation>            _boundsAnnotations = [];
 
     private void SubmitBoundsOverlay(IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots)
     {
@@ -32,7 +32,7 @@ internal sealed partial class EditorWindow
 
     private void SubmitHousingPlacementOverlay(
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
-        IReadOnlyDictionary<Guid, HousingPlacementEvaluation> evaluations)
+        IReadOnlyDictionary<Guid, PlacementEvaluation> evaluations)
     {
         if (boundsSnapshots.Count == 0 || evaluations.Count == 0)
         {
@@ -44,8 +44,8 @@ internal sealed partial class EditorWindow
         DrawBatch batch = _drawManager.BeginPass(DrawPassKind.HousingPlacement, "Housing Placement", DrawLayer.CurrentWindow);
         foreach (ObjectBoundsSnapshot boundsSnapshot in boundsSnapshots)
         {
-            if (!evaluations.TryGetValue(boundsSnapshot.Id, out HousingPlacementEvaluation? evaluation)
-                || evaluation.Status != HousingPlacementStatus.Invalid)
+            if (!evaluations.TryGetValue(boundsSnapshot.Id, out PlacementEvaluation? evaluation)
+                || evaluation.Status != PlacementValidationStatus.Invalid)
             {
                 continue;
             }
@@ -56,10 +56,10 @@ internal sealed partial class EditorWindow
 
     private void DrawCurrentWindowLayer(
         IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
-        IReadOnlyDictionary<Guid, HousingPlacementEvaluation> housingPlacementEvaluations)
+        IReadOnlyDictionary<Guid, PlacementEvaluation> placementEvaluations)
     {
         _boundsAnnotations.Clear();
-        _housingPlacementBoundsAnnotationProvider.Append(housingPlacementEvaluations, _boundsAnnotations);
+        _placementBoundsAnnotationProvider.Append(placementEvaluations, _boundsAnnotations);
 
         if (!_drawManager.HasPendingLayer(DrawLayer.CurrentWindow) && _boundsAnnotations.Count == 0)
         {

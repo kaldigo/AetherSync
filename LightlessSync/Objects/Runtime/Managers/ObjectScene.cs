@@ -515,9 +515,10 @@ internal sealed class ObjectScene : IObjectScene
         var snapshot = sceneObject.Snapshot;
         var hasWorldBounds = sceneObject.TryGetBounds(out var worldBounds);
         var hasLocalBounds = sceneObject.TryGetOrientedBounds(out var localBounds);
+        var hasPlacementClearanceRadius = sceneObject.TryGetPlacementClearanceRadius(out float placementClearanceRadius);
         var overlayShape = CreateOverlayShape(snapshot);
 
-        if (!hasWorldBounds && !hasLocalBounds && overlayShape is null)
+        if (!hasWorldBounds && !hasLocalBounds && !hasPlacementClearanceRadius && overlayShape is null)
         {
             boundsSnapshot = default!;
             return false;
@@ -544,6 +545,7 @@ internal sealed class ObjectScene : IObjectScene
             min,
             max,
             hasLocalBounds ? localBounds : null,
+            hasPlacementClearanceRadius ? placementClearanceRadius : null,
             overlayShape);
         return true;
     }
