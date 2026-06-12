@@ -505,6 +505,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public static bool CtrlPressed() => (GetKeyState(0xA2) & 0x8000) != 0 || (GetKeyState(0xA3) & 0x8000) != 0;
 
     public static void DrawGrouped(Action imguiDrawAction, float rounding = 5f, float? expectedWidth = null)
+        => DrawGrouped(imguiDrawAction, ImGuiColors.DalamudGrey2, rounding, expectedWidth);
+
+    public static void DrawGrouped(Action imguiDrawAction, Vector4 borderColor, float rounding = 5f, float? expectedWidth = null)
     {
         var cursorPos = ImGui.GetCursorPos();
         using (ImRaii.Group())
@@ -521,7 +524,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.GetWindowDrawList().AddRect(
             ImGui.GetItemRectMin() - ImGui.GetStyle().ItemInnerSpacing,
             ImGui.GetItemRectMax() + ImGui.GetStyle().ItemInnerSpacing,
-            Color(ImGuiColors.DalamudGrey2), rounding);
+            Color(borderColor), rounding);
     }
 
     public static void DrawGroupedCenteredColorText(string text, Vector4 color, float? maxWidth = null)

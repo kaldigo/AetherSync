@@ -3,15 +3,25 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.UI.FreyjaUI;
 using System.Numerics;
 
 namespace LightlessSync.UI;
 
 internal partial class CharaDataHubUi
 {
+    /// <summary>
+    /// Draws the "Poses Nearby" tab of the CharaDataHub, which shows all nearby shared world poses and allows interaction with them.
+    /// </summary>
     private void DrawNearbyPoses()
     {
-        _uiSharedService.BigText("Poses Nearby");
+        using var chromeScope = SettingsPageChromeScope.Push();
+        using var buttonScope = SettingsActionButtonScope.Push();
+
+        PageLineDivider.Draw("Poses Nearby",
+            UIColors.Get("LightlessPurple"),
+            UIColors.Get("LightlessPurple") with { W = 0.30f },
+            PageLineDividerAlignment.Start);
 
         DrawHelpFoldout("This tab will show you all Shared World Poses nearby you." + Environment.NewLine + Environment.NewLine
                         + "Shared World Poses are poses in character data that have world data attached to them and are set to shared. "
@@ -86,7 +96,7 @@ internal partial class CharaDataHubUi
 
         UiSharedService.DistanceSeparator();
 
-        using var child = ImRaii.Child("nearbyPosesChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
+        using var child = ImRaii.Child("nearbyPosesChild", new(0, 0), border: false, ImGuiWindowFlags.AlwaysAutoResize);
 
         ImGuiHelpers.ScaledDummy(3f);
 
@@ -98,6 +108,7 @@ internal partial class CharaDataHubUi
 
         bool wasAnythingHovered = false;
         int i = 0;
+        // Loop through all nearby poses, ordered by distance, and draw their information and interaction options
         foreach (var pose in _charaDataNearbyManager.NearbyData.OrderBy(v => v.Value.Distance))
         {
             using var poseId = ImRaii.PushId("nearbyPose" + (i++));
@@ -106,10 +117,21 @@ internal partial class CharaDataHubUi
             var circleOriginX = ImGui.GetWindowContentRegionMax().X - circleDiameter - pos.X;
             float circleOffsetY = 0;
 
+            // Draw the pose information and interaction buttons
             UiSharedService.DrawGrouped(() =>
             {
                 string? userNote = _serverConfigurationManager.GetNoteForUid(pose.Key.MetaInfo.Uploader.UID);
-                var noteText = pose.Key.MetaInfo.IsOwnData ? "YOU" : (userNote == null ? pose.Key.MetaInfo.Uploader.AliasOrUID : $"{userNote} ({pose.Key.MetaInfo.Uploader.AliasOrUID})");
+
+                string? noteText;
+                if (userNote != null)
+                {
+                    noteText = pose.Key.MetaInfo.IsOwnData ? "YOU" : ($"{userNote} ({pose.Key.MetaInfo.Uploader.AliasOrUID})");
+                }
+                else
+                {
+                    noteText = pose.Key.MetaInfo.IsOwnData ? "YOU" : (pose.Key.MetaInfo.Uploader.AliasOrUID);
+                }
+
                 ImGui.TextUnformatted("Pose by");
                 ImGui.SameLine();
                 UiSharedService.ColorText(noteText, UIColors.Get("LightlessBlue"));
@@ -119,23 +141,30 @@ internal partial class CharaDataHubUi
                     ImGui.SameLine();
                     _uiSharedService.IconText(FontAwesomeIcon.ExternalLinkAlt, ImGuiColors.DalamudGrey);
                 }
+
                 UiSharedService.AttachToolTip(pose.Key.MetaInfo.Description);
                 UiSharedService.ColorText("Description", ImGuiColors.DalamudGrey);
                 ImGui.SameLine();
+
+                // The description can be quite long, so we wrap it and also calculate the height of the group to center the circle vertically
                 UiSharedService.TextWrapped(pose.Key.Description ?? "No Pose Description was set", circleOriginX);
                 var posAfterGroup = ImGui.GetCursorPos();
                 var groupHeightCenter = (posAfterGroup.Y - pos.Y) / 2;
                 circleOffsetY = (groupHeightCenter - circleDiameter / 2);
                 if (circleOffsetY < 0) circleOffsetY = 0;
+
                 ImGui.SetCursorPos(new Vector2(circleOriginX, pos.Y));
                 ImGui.Dummy(new Vector2(circleDiameter, circleDiameter));
                 UiSharedService.AttachToolTip("Click to open corresponding map and set map marker" + UiSharedService.TooltipSeparator
                     + pose.Key.WorldDataDescriptor);
+
+                // When the user clicks on the circle, open the map and set a marker at the pose's location
                 if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
                 {
                     _dalamudUtilService.SetMarkerAndOpenMap(pose.Key.Position, pose.Key.Map);
                 }
                 ImGui.SetCursorPos(posAfterGroup);
+
                 if (_uiSharedService.IsInGpose)
                 {
                     GposePoseAction(() =>
@@ -160,6 +189,8 @@ internal partial class CharaDataHubUi
                 wasAnythingHovered = true;
                 _nearbyHovered = pose.Key;
             }
+
+            // Draw the wisp in the world
             var drawList = ImGui.GetWindowDrawList();
             var circleRadius = circleDiameter / 2f;
             var windowPos = ImGui.GetWindowPos();
@@ -169,8 +200,8 @@ internal partial class CharaDataHubUi
             var rads = pose.Value.Direction * (Math.PI / 180);
 
             float halfConeAngleRadians = 15f * (float)Math.PI / 180f;
-            Vector2 baseDir1 = new Vector2((float)Math.Sin(rads - halfConeAngleRadians), -(float)Math.Cos(rads - halfConeAngleRadians));
-            Vector2 baseDir2 = new Vector2((float)Math.Sin(rads + halfConeAngleRadians), -(float)Math.Cos(rads + halfConeAngleRadians));
+            Vector2 baseDir1 = new((float)Math.Sin(rads - halfConeAngleRadians), -(float)Math.Cos(rads - halfConeAngleRadians));
+            Vector2 baseDir2 = new((float)Math.Sin(rads + halfConeAngleRadians), -(float)Math.Cos(rads + halfConeAngleRadians));
 
             Vector2 coneBase1 = circleCenter + baseDir1 * circleRadius;
             Vector2 coneBase2 = circleCenter + baseDir2 * circleRadius;
@@ -189,6 +220,9 @@ internal partial class CharaDataHubUi
         _charaDataNearbyManager.SetHoveredVfx(_nearbyHovered);
     }
 
+    /// <summary>
+    /// Draws the button to update the shared data from the server.
+    /// </summary>
     private void DrawUpdateSharedDataButton()
     {
         using (ImRaii.Disabled(_charaDataManager.GetAllDataTask != null

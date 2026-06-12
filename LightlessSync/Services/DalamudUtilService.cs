@@ -355,10 +355,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (target == null)
             return null;
 
-        var targetIndex = target->ObjectIndex;
-        return NativeGameObjectUtils.TryGetGameObjectByIndex(targetIndex, (nint)target, out var gameObject)
-            ? _objectTable.CreateObjectReference((nint)gameObject)
-            : null;
+        return _objectTable.CreateObjectReference((nint)target);
     }
     public bool IsAnythingDrawing { get; private set; } = false;
     public bool IsInCutscene { get; private set; } = false;
