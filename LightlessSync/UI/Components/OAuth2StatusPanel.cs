@@ -236,7 +236,7 @@ public sealed class OAuth2StatusPanel
         {
             foreach (var uid in uids)
             {
-                var selected = uid == current;
+                var selected = string.Equals(uid, current, StringComparison.Ordinal);
                 if (ImGui.Selectable(uid, selected))
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
@@ -281,7 +281,7 @@ public sealed class OAuth2StatusPanel
         {
             foreach (var uid in uids)
             {
-                if (ImGui.Selectable(uid, uid == current))
+                if (ImGui.Selectable(uid, string.Equals(uid, current, StringComparison.Ordinal)))
                     _state.SetUidForCurrentCharacter(server, uid);
                 var inUseBy = _state.GetCharactersUsingUid(server, uid);
                 UiSharedService.AttachToolTip(inUseBy.Count > 0
