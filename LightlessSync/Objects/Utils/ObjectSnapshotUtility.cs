@@ -5,9 +5,6 @@ namespace LightlessSync.Objects.Utils;
 
 internal static class ObjectSnapshotUtility
 {
-    public static ObjectSnapshot CreateClipboardExportSnapshot(ObjectSnapshot snapshot)
-        => snapshot with { LayoutId = null };
-
     public static bool MatchesLocation(ObjectSnapshot snapshot, ObjectLocationScope currentLocation)
     {
         if (!snapshot.CreatedIn.IsValid)

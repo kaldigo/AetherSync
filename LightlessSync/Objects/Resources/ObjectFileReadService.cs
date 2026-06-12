@@ -93,10 +93,9 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         _lodService = lodService;
         _createFileHook = new ObjectResourceCreateFileHook(gameInteropProvider);
 
-        _fileJobHook = ObjectInteropHookUtility.CreateHook<FileJobDelegate>(
+        _fileJobHook = ObjectInteropHookUtility.CreateHookFromAddress<FileJobDelegate>(
             _logger,
             gameInteropProvider,
-            sigScanner,
             ObjectSignatures.ResourceFileJob,
             FileJobDetour);
         _checkFileStateHook = ObjectInteropHookUtility.CreateHook<CheckFileStateDelegate>(

@@ -176,7 +176,7 @@ internal sealed partial class EditorWindow
         {
             if (ImGui.Button("Copy Last Result"))
             {
-                ImGui.SetClipboardText(_objectIpcLastOutput);
+                _clipboardExportService.CopyText(_objectIpcLastOutput);
             }
         }
     }
@@ -941,7 +941,7 @@ internal sealed partial class EditorWindow
         ImGui.SameLine();
         if (ImGui.Button($"Copy JSON##{id}"))
         {
-            ImGui.SetClipboardText(json);
+            _clipboardExportService.CopyText(json);
         }
 
         ImGui.SameLine();
@@ -950,7 +950,7 @@ internal sealed partial class EditorWindow
         ImGuiHelpers.ScaledDummy(6f);
     }
 
-    private static void DrawObjectIpcJsonEditorPopup(string popupId, string title, ref string json)
+    private void DrawObjectIpcJsonEditorPopup(string popupId, string title, ref string json)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var popupSize = new Vector2(ObjectIpcJsonPopupWidth * scale, ObjectIpcJsonPopupHeight * scale);
@@ -973,7 +973,7 @@ internal sealed partial class EditorWindow
         ImGui.SameLine();
         if (ImGui.Button($"Copy##{popupId}"))
         {
-            ImGui.SetClipboardText(json);
+            _clipboardExportService.CopyText(json);
         }
 
         ImGui.SameLine();
