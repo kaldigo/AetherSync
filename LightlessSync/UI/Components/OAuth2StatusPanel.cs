@@ -363,7 +363,7 @@ public sealed class OAuth2StatusPanel
         return new BannerButton(
             "oauth-signin",
             FontAwesomeIcon.SignInAlt,
-            UiSharedService.GetBoolColor(true),
+            UiSharedService.GetBoolColor(input: true),
             () => _ = _state.SignInAsync(server, provider))
         {
             Text = $"Sign in with {provider.DisplayName()}",
@@ -379,7 +379,7 @@ public sealed class OAuth2StatusPanel
         return new BannerButton(
             "oauth-add-character",
             FontAwesomeIcon.UserPlus,
-            UiSharedService.GetBoolColor(true),
+            UiSharedService.GetBoolColor(input: true),
             () => _serverManager.AddCurrentCharacterToServer())
         {
             Text = "Add this character",
