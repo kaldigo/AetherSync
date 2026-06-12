@@ -185,6 +185,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly IFurnitureStainService              _furnitureStainService;
     private readonly IObjectCollectionManager            _objectCollectionManager;
     private readonly IObjectModDataSource                _objectModDataSource;
+    private readonly IClipboardExportService             _clipboardExportService;
     private readonly SettingsPage                        _settingsPage;
     private readonly CatalogPreviewService               _previewService;
     private readonly IRenderer                           _renderer;
@@ -287,6 +288,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         IFurnitureStainService furnitureStainService,
         IObjectCollectionManager objectCollectionManager,
         IObjectModDataSource objectModDataSource,
+        IClipboardExportService clipboardExportService,
         IObjectConfigurationService objectConfigurationService,
         IObjectHousingCullingService housingCullingService,
         CatalogPreviewService previewService,
@@ -314,6 +316,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _furnitureStainService          = furnitureStainService;
         _objectCollectionManager        = objectCollectionManager;
         _objectModDataSource            = objectModDataSource;
+        _clipboardExportService         = clipboardExportService;
         _settingsPage                   = new SettingsPage(objectConfigurationService, housingCullingService, housingModePolicy);
         _previewService                 = previewService;
         _renderer                       = renderer;
@@ -1193,7 +1196,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         {
             if (DrawIconButton("objectExportClipboard", FontAwesomeIcon.Clipboard, "Export Selected To Clipboard") && selected is not null)
             {
-                ImGui.SetClipboardText(JsonSerializer.Serialize(ObjectSnapshotUtility.CreateClipboardExportSnapshot(selected), JsonOptions));
+                _clipboardExportService.CopySnapshot(selected);
                 return true;
             }
         }
@@ -1208,23 +1211,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             return false;
         }
 
-        var clipboardText = ImGui.GetClipboardText();
-        if (string.IsNullOrWhiteSpace(clipboardText))
-        {
-            return false;
-        }
-
-        ObjectSnapshot? importedSnapshot;
-        try
-        {
-            importedSnapshot = JsonSerializer.Deserialize<ObjectSnapshot>(clipboardText, JsonOptions);
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-
-        if (importedSnapshot is null)
+        if (!_clipboardExportService.TryPasteSnapshot(out ObjectSnapshot importedSnapshot))
         {
             return false;
         }

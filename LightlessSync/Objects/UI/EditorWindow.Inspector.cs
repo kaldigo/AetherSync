@@ -6,6 +6,8 @@ using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
+using LightlessSync.Objects.UI.Services;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -1239,7 +1241,7 @@ internal sealed partial class EditorWindow
     }
 
     private void ExportObjectToClipboard(ObjectSnapshot snapshot)
-        => ImGui.SetClipboardText(JsonSerializer.Serialize(ObjectSnapshotUtility.CreateClipboardExportSnapshot(snapshot), JsonOptions));
+        => _clipboardExportService.CopySnapshot(snapshot);
 
     private bool TryGetPlacedObjectColorBadge(ObjectSnapshot snapshot, out PlacedObjectColorBadge badge)
     {
@@ -1397,17 +1399,65 @@ internal sealed partial class EditorWindow
         }
 
         var position = snapshot.Transform.Position;
-        if (DrawDragFloat3Row("commonPosition", "Position", ref position, 0.05f, -10000f, 10000f, "%.3f"))
+        if (DrawTransformClipboardDragFloat3Row("commonPosition", "Position", TransformClipboardKind.Position, ref position, 0.05f, -10000f, 10000f, "%.3f"))
         {
             ApplyInspectorPositionEdit("CommonPosition", "Move Object", ObjectHistoryKind.Move, snapshot, position);
         }
 
         var rotation = snapshot.Transform.RotationDegrees;
-        if (DrawDragFloat3Row("commonRotation", "Rotation", ref rotation, 0.5f, -360f, 360f, "%.1f"))
+        if (DrawTransformClipboardDragFloat3Row("commonRotation", "Rotation", TransformClipboardKind.Rotation, ref rotation, 0.5f, -360f, 360f, "%.1f"))
         {
             ApplyInspectorRotationEdit("CommonRotation", "Rotate Object", ObjectHistoryKind.Transform, snapshot, rotation);
         }
     }
+
+    private bool DrawTransformClipboardDragFloat3Row(
+        string id,
+        string title,
+        TransformClipboardKind kind,
+        ref Vector3 value,
+        float speed,
+        float min,
+        float max,
+        string format)
+    {
+        Vector3 rowValue = value;
+        bool pasted = false;
+        float actionWidth = TransformClipboardControls.ResolveWidth();
+        bool changed = DrawDragFloat3Row(
+            id,
+            title,
+            ref rowValue,
+            speed,
+            min,
+            max,
+            format,
+            actionWidth,
+            () =>
+            {
+                if (!TransformClipboardControls.Draw(_clipboardExportService, id, kind, rowValue, out Vector3 pastedValue))
+                {
+                    return;
+                }
+
+                rowValue = ClampVector3(pastedValue, min, max);
+                pasted = true;
+            });
+
+        if (!changed && !pasted)
+        {
+            return false;
+        }
+
+        value = rowValue;
+        return true;
+    }
+
+    private static Vector3 ClampVector3(Vector3 value, float min, float max)
+        => new(
+            Math.Clamp(value.X, min, max),
+            Math.Clamp(value.Y, min, max),
+            Math.Clamp(value.Z, min, max));
 
     private void DrawObjectCollectionSelectionRow(ObjectSnapshot snapshot)
     {
@@ -1514,7 +1564,7 @@ internal sealed partial class EditorWindow
         }
 
         var scale = snapshot.Transform.Scale;
-        if (DrawDragFloat3Row("bgObjectScale", "Scale", ref scale, 0.01f, 0.01f, 100f, "%.3f"))
+        if (DrawTransformClipboardDragFloat3Row("bgObjectScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
         {
             ApplyInspectorScaleEdit("BgObjectScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
         }
@@ -1593,7 +1643,7 @@ internal sealed partial class EditorWindow
         }
 
         var scale = snapshot.Transform.Scale;
-        if (DrawDragFloat3Row("furnitureScale", "Scale", ref scale, 0.01f, 0.01f, 100f, "%.3f"))
+        if (DrawTransformClipboardDragFloat3Row("furnitureScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
         {
             ApplyInspectorScaleEdit("FurnitureScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
         }
@@ -1702,7 +1752,7 @@ internal sealed partial class EditorWindow
         }
 
         var scale = snapshot.Transform.Scale;
-        if (DrawDragFloat3Row("vfxScale", "Scale", ref scale, 0.01f, 0.01f, 100f, "%.3f"))
+        if (DrawTransformClipboardDragFloat3Row("vfxScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
         {
             ApplyInspectorScaleEdit("VfxScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
         }
