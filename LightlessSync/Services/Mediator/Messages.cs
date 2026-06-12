@@ -133,7 +133,7 @@ public record HubReconnectedMessage(string? Arg) : SameThreadMessage;
 public record HubClosedMessage(Exception? Exception) : SameThreadMessage;
 public record ResumeScanMessage(string Source) : SameThreadMessage;
 public record FileCacheInitializedMessage : MessageBase;
-public record DownloadReadyMessage(Guid RequestId) : MessageBase;
+public record DownloadReadyMessage(Guid RequestId) : SameThreadMessage;
 public record DownloadStartedMessage(
     string DownloadKey,
     GameObjectHandler? Handler,

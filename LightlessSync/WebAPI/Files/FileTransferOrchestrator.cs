@@ -16,7 +16,7 @@ namespace LightlessSync.WebAPI.Files;
 
 public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 {
-    private readonly ConcurrentDictionary<Guid, bool> _downloadReady = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
     private readonly Lock _semaphoreModificationLock = new();
@@ -53,7 +53,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             FilesCdnUri = null;
             FileTransfers = new FileTransferCapabilitiesDto();
         });
-        Mediator.Subscribe<DownloadReadyMessage>(this, msg => _downloadReady[msg.RequestId] = true);
+        Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
 
     /// <summary>
@@ -111,7 +111,13 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// Clears the download request for the given guid
     /// </summary>
     /// <param name="guid">Guid of download request</param>
-    public void ClearDownloadRequest(Guid guid) => _downloadReady.Remove(guid, out _);
+    public void ClearDownloadRequest(Guid guid)
+    {
+        if (_downloadReady.Remove(guid, out var signal))
+        {
+            signal.TrySetCanceled();
+        }
+    }
 
     /// <summary>
     /// Is the download ready for the given guid
@@ -119,7 +125,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="guid">Guid of download request</param>
     /// <returns>Completion of the download</returns>
     public bool IsDownloadReady(Guid guid)
-        => _downloadReady.TryGetValue(guid, out bool isReady) && isReady;
+        => _downloadReady.TryGetValue(guid, out var signal) && signal.Task.IsCompletedSuccessfully;
+
+    /// <summary>
+    /// Completes when the server signals the download request for the given guid is ready
+    /// </summary>
+    /// <param name="guid">Guid of download request</param>
+    public Task WaitForDownloadReadyAsync(Guid guid, CancellationToken ct)
+        => GetDownloadReadySignal(guid).Task.WaitAsync(ct);
+
+    private TaskCompletionSource GetDownloadReadySignal(Guid guid)
+        => _downloadReady.GetOrAdd(guid, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
 
     /// <summary>
     /// Release a download slot after download is complete
