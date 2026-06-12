@@ -9,6 +9,7 @@ internal enum ObjectResolvedPathKind
 {
     GamePath,
     LocalFile,
+    Memory,
 }
 
 /// <summary> one resolved object resource path </summary>
@@ -26,14 +27,37 @@ internal readonly record struct ObjectResolvedPath
     public bool IsLocalFile
         => Kind == ObjectResolvedPathKind.LocalFile;
 
+    public bool IsMemory
+        => Kind == ObjectResolvedPathKind.Memory;
+
+    public string ResourceGamePath
+        => Kind == ObjectResolvedPathKind.Memory
+            ? ObjectMemoryResourcePathUtility.GetGamePathOrSelf(Path)
+            : Path;
+
     public static ObjectResolvedPath FromGamePath(string path)
         => new(ObjectResolvedPathKind.GamePath, ObjectResourcePathUtility.NormalizeGamePath(path));
 
     public static ObjectResolvedPath FromLocalFile(string path)
         => new(ObjectResolvedPathKind.LocalFile, ObjectResourcePathUtility.NormalizeLocalFilePath(path));
 
+    public static ObjectResolvedPath FromMemory(string path)
+        => new(ObjectResolvedPathKind.Memory, ObjectMemoryResourcePathUtility.Normalize(path));
+
     public static bool TryCreate(string path, out ObjectResolvedPath resolvedPath)
     {
+        if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(path))
+        {
+            if (!ObjectMemoryResourcePathUtility.TryParse(path, out ObjectMemoryResourcePath memoryPath))
+            {
+                resolvedPath = default;
+                return false;
+            }
+
+            resolvedPath = new ObjectResolvedPath(ObjectResolvedPathKind.Memory, memoryPath.Path);
+            return true;
+        }
+
         if (ObjectResourcePathUtility.IsLocalFilePath(path))
         {
             if (!ObjectResourcePathUtility.TryNormalizeLocalFilePath(path, out string normalizedLocalFilePath))
@@ -91,6 +115,11 @@ internal static class ObjectResourcePathUtility
     public static string NormalizeTrackedPath(string path)
     {
         string unscopedPath = ObjectScopedResourcePathUtility.Strip(path);
+        if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(unscopedPath))
+        {
+            return ObjectMemoryResourcePathUtility.Normalize(unscopedPath);
+        }
+
         return IsLocalFilePath(unscopedPath)
             ? NormalizeLocalFilePath(unscopedPath)
             : NormalizeGamePath(unscopedPath);
@@ -107,6 +136,7 @@ internal static class ObjectResourcePathUtility
         {
             ObjectResolvedPathKind.GamePath => gameData.FileExists(resolvedPath.Path),
             ObjectResolvedPathKind.LocalFile => ObjectLocalFilePathUtility.FileExists(resolvedPath.Path),
+            ObjectResolvedPathKind.Memory => ObjectMemoryResourcePathUtility.TryParse(resolvedPath.Path, out _),
             _ => false,
         };
 
@@ -117,7 +147,6 @@ internal static class ObjectResourcePathUtility
     {
         return TryNormalizeGamePath(requestedPath, out string normalizedRequestedPath)
             && resolvedPath.Path.Length > 0
-            && IsSupportedResolvedPath(resolvedPath)
             && HasMatchingResourceKind(normalizedRequestedPath, resolvedPath);
     }
 
@@ -129,10 +158,6 @@ internal static class ObjectResourcePathUtility
     {
         ObjectResourcePathKind requestedKind = ObjectPathRules.ClassifyObjectResourcePath(requestedPath);
         return requestedKind != ObjectResourcePathKind.Unknown
-            && requestedKind == ObjectPathRules.ClassifyObjectResourcePath(resolvedPath.Path);
+            && requestedKind == ObjectPathRules.ClassifyObjectResourcePath(resolvedPath.ResourceGamePath);
     }
-
-    private static bool IsSupportedResolvedPath(ObjectResolvedPath resolvedPath)
-        => resolvedPath.Kind != ObjectResolvedPathKind.LocalFile
-        || !ObjectPathRules.IsSoundPath(resolvedPath.Path);
 }

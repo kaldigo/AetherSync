@@ -105,6 +105,13 @@ internal interface ISceneObject : IDisposable
     /// <param name="bounds">The resolved oriented bounds when available.</param>
     /// <returns>True when oriented bounds were available.</returns>
     bool TryGetOrientedBounds(out OrientedBounds bounds);
+
+    /// <summary>
+    /// Tries to resolve the native clearance radius used by housing floor placement checks.
+    /// </summary>
+    /// <param name="radius">the resolved clearance radius when available</param>
+    /// <returns>true when a clearance radius was available</returns>
+    bool TryGetPlacementClearanceRadius(out float radius);
 }
 
 internal struct DeferredVisualState
@@ -196,6 +203,11 @@ internal abstract class SceneObject : ISceneObject
 
     public abstract bool TryGetBounds(out AxisAlignedBounds bounds);
     public abstract bool TryGetOrientedBounds(out OrientedBounds bounds);
+    public virtual bool TryGetPlacementClearanceRadius(out float radius)
+    {
+        radius = 0f;
+        return false;
+    }
 
     public void Dispose()
     {

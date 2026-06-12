@@ -69,7 +69,14 @@ internal static class ObjectScopedResourcePathUtility
             : path;
 
     private static string NormalizeActualPath(string path)
-        => ObjectLocalFilePathUtility.IsLocalFilePath(path)
+    {
+        if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(path))
+        {
+            return ObjectMemoryResourcePathUtility.Normalize(path);
+        }
+
+        return ObjectLocalFilePathUtility.IsLocalFilePath(path)
             ? ObjectLocalFilePathUtility.NormalizeLocalFilePath(path)
             : ObjectPathRules.NormalizeGamePath(path);
+    }
 }

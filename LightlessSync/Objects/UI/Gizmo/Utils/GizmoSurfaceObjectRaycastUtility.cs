@@ -30,7 +30,11 @@ internal static class GizmoSurfaceObjectRaycastUtility
             }
 
             closestDistance = candidate.Distance;
-            hit = candidate;
+            hit = candidate with
+            {
+                Source = ObjectSurfaceHitSource.ObjectBounds,
+                TargetObjectId = boundsSnapshot.Id,
+            };
         }
 
         return hit.Distance > ObjectSurfaceRaycastUtility.MinimumHitDistance;

@@ -51,12 +51,14 @@ internal interface IGizmoHost
 
 internal sealed partial class Gizmo : IDisposable
 {
-    private readonly IGizmoHost                     _host;
-    private readonly IGameInputSuppressionService   _gameInputSuppressionService;
-    private readonly IObjectMutationService         _mutationService;
-    private readonly IObjectPlacementResolver       _placementResolver;
-    private readonly IObjectSurfaceTargetService    _surfaceTargetService;
-    private readonly DrawManager                   _drawManager;
+    private readonly IGizmoHost                       _host;
+    private readonly IGameInputSuppressionService     _gameInputSuppressionService;
+    private readonly IObjectMutationService           _mutationService;
+    private readonly IObjectPlacementResolver         _placementResolver;
+    private readonly IObjectSurfaceTargetService      _surfaceTargetService;
+    private readonly SurfacePlacementService          _surfacePlacementService;
+    private readonly SurfaceAttachmentService         _surfaceAttachmentService;
+    private readonly DrawManager                      _drawManager;
 
     public GizmoSettings Settings { get; } = new();
 
@@ -167,7 +169,9 @@ internal sealed partial class Gizmo : IDisposable
         IGameInputSuppressionService gameInputSuppressionService,
         IObjectMutationService mutationService,
         IObjectPlacementResolver placementResolver,
-        IObjectSurfaceTargetService surfaceTargetService)
+        IObjectSurfaceTargetService surfaceTargetService,
+        SurfacePlacementService surfacePlacementService,
+        SurfaceAttachmentService surfaceAttachmentService)
     {
         _host = host;
         _drawManager = drawManager;
@@ -175,6 +179,8 @@ internal sealed partial class Gizmo : IDisposable
         _mutationService = mutationService;
         _placementResolver = placementResolver;
         _surfaceTargetService = surfaceTargetService;
+        _surfacePlacementService = surfacePlacementService;
+        _surfaceAttachmentService = surfaceAttachmentService;
     }
 
     public void Dispose()

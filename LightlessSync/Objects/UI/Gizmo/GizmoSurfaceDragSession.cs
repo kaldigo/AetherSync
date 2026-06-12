@@ -30,6 +30,9 @@ internal sealed class GizmoSurfaceDragSession
 
     public ObjectSnapshot StartSnapshot { get; private set; } = null!;
 
+    public ObjectSnapshot CurrentSingleSnapshot
+        => _lastAppliedSnapshot ?? StartSnapshot;
+
     public Quaternion StartRotationQuaternion { get; private set; } = Quaternion.Identity;
 
     public ObjectSurfaceTargetSnapshot SurfaceTargets { get; private set; } = ObjectSurfaceTargetSnapshot.Empty;

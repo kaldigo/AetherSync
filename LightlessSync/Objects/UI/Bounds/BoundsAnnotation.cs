@@ -1,4 +1,5 @@
 using Dalamud.Interface;
+using LightlessSync.Objects.Runtime;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI.Bounds;
@@ -17,4 +18,5 @@ internal readonly record struct BoundsAnnotation(
     FontAwesomeIcon Icon,
     Vector4 Accent,
     string TooltipTitle,
-    string TooltipText);
+    string TooltipText,
+    IReadOnlyList<PlacementFixProposal> Fixes);

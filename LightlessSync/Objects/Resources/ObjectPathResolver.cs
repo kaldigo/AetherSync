@@ -20,6 +20,7 @@ internal enum ObjectResolvedRootPathStatus
     ResourceHooksUnavailable,
     InvalidRedirectKind,
     UnsupportedLocalFile,
+    UnsupportedMemoryResource,
 }
 
 /// <summary> resolved object root resource request </summary>
@@ -55,9 +56,12 @@ internal readonly record struct ObjectResolvedRootPath
         => Status == ObjectResolvedRootPathStatus.Ready;
 
     public ObjectResolvedPath ToResolvedPath()
-        => ResolvedPathKind == ObjectResolvedPathKind.LocalFile
-            ? ObjectResolvedPath.FromLocalFile(ResolvedPath)
-            : ObjectResolvedPath.FromGamePath(ResolvedPath);
+        => ResolvedPathKind switch
+        {
+            ObjectResolvedPathKind.LocalFile => ObjectResolvedPath.FromLocalFile(ResolvedPath),
+            ObjectResolvedPathKind.Memory => ObjectResolvedPath.FromMemory(ResolvedPath),
+            _ => ObjectResolvedPath.FromGamePath(ResolvedPath),
+        };
 }
 
 /// <summary>
@@ -128,6 +132,12 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
         {
             status = ObjectResolvedRootPathStatus.UnsupportedLocalFile;
         }
+        else if (status == ObjectResolvedRootPathStatus.Ready
+            && resolvedPath.IsMemory
+            && !_fileReadService.CanLoadMemoryResourcePath(resolvedPath.Path))
+        {
+            status = ObjectResolvedRootPathStatus.UnsupportedMemoryResource;
+        }
 
         return new ObjectResolvedRootPath(
             normalizedRequestedPath,
@@ -139,22 +149,18 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
     }
 
     private static bool CanUseRootPath(ObjectRootPathKind kind, ObjectResolvedPath resolvedPath)
-        => CanUseRootPath(kind, resolvedPath.Kind, resolvedPath.Path);
-
-    private static bool CanUseRootPath(ObjectRootPathKind kind, ObjectResolvedPathKind resolvedPathKind, string path)
-        => kind switch
+    {
+        string resourcePath = resolvedPath.ResourceGamePath;
+        return kind switch
         {
-            ObjectRootPathKind.BgModel
-                => resolvedPathKind == ObjectResolvedPathKind.GamePath
-                    ? ObjectPathRules.IsCatalogModelPath(path)
-                    : resolvedPathKind == ObjectResolvedPathKind.LocalFile && AssetPathClassifier.IsModelPath(path),
-            ObjectRootPathKind.FurnitureSharedGroup
-                => resolvedPathKind == ObjectResolvedPathKind.GamePath
-                    ? ObjectPathRules.IsCatalogSharedGroupPath(path)
-                    : resolvedPathKind == ObjectResolvedPathKind.LocalFile && ObjectPathRules.IsSharedGroupPath(path),
-            ObjectRootPathKind.Vfx
-                => (resolvedPathKind is ObjectResolvedPathKind.GamePath or ObjectResolvedPathKind.LocalFile)
-                    && ObjectPathRules.IsVfxPath(path),
+            ObjectRootPathKind.BgModel => resolvedPath.Kind == ObjectResolvedPathKind.GamePath
+                ? ObjectPathRules.IsCatalogModelPath(resourcePath)
+                : AssetPathClassifier.IsModelPath(resourcePath),
+            ObjectRootPathKind.FurnitureSharedGroup => resolvedPath.Kind == ObjectResolvedPathKind.GamePath
+                ? ObjectPathRules.IsCatalogSharedGroupPath(resourcePath)
+                : ObjectPathRules.IsSharedGroupPath(resourcePath),
+            ObjectRootPathKind.Vfx => ObjectPathRules.IsVfxPath(resourcePath),
             _ => false,
         };
+    }
 }

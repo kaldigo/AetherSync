@@ -230,13 +230,29 @@ internal sealed class ObjectLocalFileTracker : IDisposable
                 continue;
             }
 
-            collectionPaths.Add(info.NormalizedPath);
-            if (info.HasCrc)
-            {
-                collectionCrc[info.Crc64] = info.Kind;
-            }
+            AddLocalFileInfo(collection, collectionCrc, collectionPaths, info);
         }
 
         return new CollectionLocalFileSnapshot(collection.Revision, collectionCrc, collectionPaths);
+    }
+
+    private static void AddLocalFileInfo(
+        ObjectCollectionResolveData collection,
+        IDictionary<ulong, ObjectLocalFileKind> collectionCrc,
+        ISet<string> collectionPaths,
+        ObjectLocalFileInfo info)
+    {
+        collectionPaths.Add(info.NormalizedPath);
+        if (!info.HasCrc)
+        {
+            return;
+        }
+
+        collectionCrc[info.Crc64] = info.Kind;
+        string scopedPath = ObjectScopedResourcePathUtility.Create(collection.ResourceScopeId, info.NormalizedPath);
+        if (scopedPath.Length > 0)
+        {
+            collectionCrc[new FullPath(scopedPath).Crc64] = info.Kind;
+        }
     }
 }
