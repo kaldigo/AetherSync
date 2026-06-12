@@ -24,7 +24,7 @@ namespace LightlessSync.WebAPI.Files;
 
 public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 {
-    private static readonly JsonSerializerOptions HttpJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions _httpJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly FileCompactor _fileCompactor;
     private readonly FileCacheManager _fileDbManager;
@@ -55,15 +55,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private long _downloadStateVersion;
     private TaskCompletionSource<long> _downloadStateChanged = CreateDownloadStateChangeSource();
 
-    private static readonly TimeSpan NoProgressTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan QueueReadyTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan ThroughputWindow = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan DownloadMetadataCacheLifetime = TimeSpan.FromSeconds(20);
-    private const long MinTrackedFileBytes = 1024 * 1024;
-    private const long MinBytesPerSecondFloor = 1024 * 1024;
-    private const int MaxQueuedInMemoryDecodeBytes = 64 * 1024 * 1024;
-    private const int MinPullThroughSeedPercent = 10;
-    private const int MaxPullThroughSeedPercent = 30;
+    private static readonly TimeSpan _noProgressTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _queueReadyTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _queueReadyFallbackPollInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan _throughputWindow = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan _downloadMetadataCacheLifetime = TimeSpan.FromSeconds(20);
+    private const long _minTrackedFileBytes = 1024 * 1024;
+    private const long _minBytesPerSecondFloor = 1024 * 1024;
+    private const int _maxQueuedInMemoryDecodeBytes = 64 * 1024 * 1024;
+    private const int _minPullThroughSeedPercent = 10;
+    private const int _maxPullThroughSeedPercent = 30;
     private long _metadataCacheHits;
     private long _metadataJoinedRequests;
     private long _metadataFetchedRequests;
@@ -326,7 +327,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         _downloadMetadataCache[cacheKey] = new CachedDownloadMetadata(
             CloneDownloadMetadataDto(dto),
-            DateTime.UtcNow.Add(DownloadMetadataCacheLifetime).Ticks);
+            DateTime.UtcNow.Add(_downloadMetadataCacheLifetime).Ticks);
     }
 
     private void CompleteDownloadMetadata(string cacheKey, DownloadFileDto? dto)
@@ -945,24 +946,24 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private SlowDownloadSettings BuildSlowDownloadSettings()
     {
         var threshold = CalculateMinBytesPerSecond(_configService.Current);
-        return new SlowDownloadSettings(NoProgressTimeout, ThroughputWindow, threshold, MinTrackedFileBytes);
+        return new SlowDownloadSettings(_noProgressTimeout, _throughputWindow, threshold, _minTrackedFileBytes);
     }
 
     public static DirectDownloadDebugSnapshot BuildDirectDownloadDebugSnapshot(LightlessConfig config)
     {
         var threshold = CalculateMinBytesPerSecond(config);
         return new DirectDownloadDebugSnapshot(
-            NoProgressTimeout,
-            ThroughputWindow,
+            _noProgressTimeout,
+            _throughputWindow,
             threshold,
-            MinTrackedFileBytes,
-            MinPullThroughSeedPercent,
-            MaxPullThroughSeedPercent);
+            _minTrackedFileBytes,
+            _minPullThroughSeedPercent,
+            _maxPullThroughSeedPercent);
     }
 
     private static long CalculateMinBytesPerSecond(LightlessConfig config)
     {
-        var threshold = MinBytesPerSecondFloor;
+        var threshold = _minBytesPerSecondFloor;
         var limit = config.DownloadSpeedLimitInBytes;
         if (limit > 0)
         {
@@ -1046,8 +1047,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         var total = hasCount + pullCount;
         var ratio = (double)pullCount / total;
-        var percent = (int)Math.Round(ratio * MaxPullThroughSeedPercent);
-        return Math.Clamp(percent, MinPullThroughSeedPercent, MaxPullThroughSeedPercent);
+        var percent = (int)Math.Round(ratio * _maxPullThroughSeedPercent, MidpointRounding.ToEven);
+        return Math.Clamp(percent, _minPullThroughSeedPercent, _maxPullThroughSeedPercent);
     }
 
     private List<ShardDownloadCandidate> OrderCandidatesByHealth(IReadOnlyList<ShardDownloadCandidate> candidates)
@@ -1113,7 +1114,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             TransferredFiles = 0
         };
     }
-
 
     private static void AddAvoidHosts(HashSet<string> avoidHosts, string? url)
     {
@@ -1422,7 +1422,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 etagPath = destinationFilename + ".etag";
                 if (File.Exists(etagPath))
                 {
-                    resumeEtag = File.ReadAllText(etagPath).Trim();
+                    resumeEtag = (await File.ReadAllTextAsync(etagPath, ct)).Trim();
                 }
             }
             catch
@@ -1499,7 +1499,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         var value = responseEtag.ToString();
                         if (!string.IsNullOrWhiteSpace(value))
                         {
-                            File.WriteAllText(etagPath, value);
+                            await File.WriteAllTextAsync(etagPath, value, ct);
                             resumeEtag = value;
                         }
                     }
@@ -1696,19 +1696,20 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var ready = false;
         try
         {
+            var readySignal = _orchestrator.WaitForDownloadReadyAsync(requestId, downloadCt);
             while (true)
             {
                 downloadCt.ThrowIfCancellationRequested();
 
-                if (_orchestrator.IsDownloadReady(requestId))
+                if (readySignal.IsCompletedSuccessfully || _orchestrator.IsDownloadReady(requestId))
                 {
                     ready = true;
                     break;
                 }
 
-                if (waitTimer.Elapsed >= QueueReadyTimeout)
+                if (waitTimer.Elapsed >= _queueReadyTimeout)
                 {
-                    throw new TimeoutException($"Queue readiness timed out after {QueueReadyTimeout} for request {requestId}.");
+                    throw new TimeoutException($"Queue readiness timed out after {_queueReadyTimeout} for request {requestId}.");
                 }
 
                 using var resp = await SendQueueRequestAsync(
@@ -1727,14 +1728,21 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     break;
                 }
 
-                var remaining = QueueReadyTimeout - waitTimer.Elapsed;
+                var remaining = _queueReadyTimeout - waitTimer.Elapsed;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    throw new TimeoutException($"Queue readiness timed out after {QueueReadyTimeout} for request {requestId}.");
+                    throw new TimeoutException($"Queue readiness timed out after {_queueReadyTimeout} for request {requestId}.");
                 }
 
-                var pollDelay = remaining < TimeSpan.FromMilliseconds(250) ? remaining : TimeSpan.FromMilliseconds(250);
-                await Task.Delay(pollDelay, downloadCt).ConfigureAwait(false);
+                var pollDelay = remaining < _queueReadyFallbackPollInterval ? remaining : _queueReadyFallbackPollInterval;
+                try
+                {
+                    await readySignal.WaitAsync(pollDelay, downloadCt).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // not ready yet, run the HTTP fallback check on the next iteration
+                }
             }
         }
         finally
@@ -1968,19 +1976,19 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         IReadOnlyDictionary<string, long> rawSizeLookup,
         CancellationToken ct)
     {
-        if (encodedLength > MaxQueuedInMemoryDecodeBytes)
+        if (encodedLength > _maxQueuedInMemoryDecodeBytes)
         {
             return false;
         }
 
         if (rawSizeLookup.TryGetValue(fileHash, out var rawSize)
-            && rawSize > MaxQueuedInMemoryDecodeBytes)
+            && rawSize > _maxQueuedInMemoryDecodeBytes)
         {
             return false;
         }
 
         return await ClientAscfCodec
-            .CanDecodeBlockPayloadInMemoryAsync(fileBlockStream, encodedLength, MaxQueuedInMemoryDecodeBytes, MungeBuffer, ct)
+            .CanDecodeBlockPayloadInMemoryAsync(fileBlockStream, encodedLength, _maxQueuedInMemoryDecodeBytes, MungeBuffer, ct)
             .ConfigureAwait(false);
     }
 
@@ -3601,7 +3609,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         var content = await ReadSuccessBodyAsync(response, operation, ct).ConfigureAwait(false);
         try
         {
-            return JsonSerializer.Deserialize<T>(content, HttpJsonOptions);
+            return JsonSerializer.Deserialize<T>(content, _httpJsonOptions);
         }
         catch (JsonException ex)
         {

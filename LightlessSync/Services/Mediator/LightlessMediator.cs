@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
+using System.Threading.Channels;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -13,12 +14,16 @@ public sealed class LightlessMediator : IHostedService
     private readonly ConcurrentDictionary<object, DateTime> _lastErrorTime = [];
     private readonly ILogger<LightlessMediator> _logger;
     private readonly CancellationTokenSource _loopCts = new();
-    private readonly ConcurrentQueue<MessageBase> _messageQueue = new();
+    private readonly Channel<MessageBase> _messageChannel = Channel.CreateUnbounded<MessageBase>(new UnboundedChannelOptions()
+    {
+        SingleReader = true,
+        SingleWriter = false,
+    });
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ConcurrentDictionary<Type, HashSet<SubscriberAction>> _subscriberDict = [];
     private readonly ConcurrentDictionary<Type, SubscriberAction[]> _subscriberCache = [];
-    private bool _processQueue = false;
+    private readonly TaskCompletionSource _processQueueStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<Type, Action<IReadOnlyList<SubscriberAction>, MessageBase>> _executeDelegates = new();
     public LightlessMediator(ILogger<LightlessMediator> logger, PerformanceCollectorService performanceCollector, LightlessConfigService lightlessConfigService)
     {
@@ -54,7 +59,7 @@ public sealed class LightlessMediator : IHostedService
         }
         else
         {
-            _messageQueue.Enqueue(message);
+            _messageChannel.Writer.TryWrite(message);
         }
     }
 
@@ -66,21 +71,15 @@ public sealed class LightlessMediator : IHostedService
         {
             try
             {
-                while (!_loopCts.Token.IsCancellationRequested)
+                await _processQueueStarted.Task.WaitAsync(_loopCts.Token).ConfigureAwait(false);
+
+                var reader = _messageChannel.Reader;
+                while (await reader.WaitToReadAsync(_loopCts.Token).ConfigureAwait(false))
                 {
-                    while (!_processQueue)
-                    {
-                        await Task.Delay(100, _loopCts.Token).ConfigureAwait(false);
-                    }
-
-                    await Task.Delay(100, _loopCts.Token).ConfigureAwait(false);
-
                     HashSet<MessageBase> processedMessages = [];
-                    while (_messageQueue.TryDequeue(out var message))
+                    while (reader.TryRead(out var message))
                     {
-                        if (processedMessages.Contains(message)) { continue; }
-
-                        processedMessages.Add(message);
+                        if (!processedMessages.Add(message)) { continue; }
 
                         ExecuteMessage(message);
                     }
@@ -90,7 +89,7 @@ public sealed class LightlessMediator : IHostedService
             {
                 _logger.LogInformation("LightlessMediator stopped");
             }
-        });
+        }, cancellationToken);
 
         _logger.LogInformation("Started LightlessMediator");
 
@@ -99,7 +98,7 @@ public sealed class LightlessMediator : IHostedService
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        _messageQueue.Clear();
+        _messageChannel.Writer.TryComplete();
         _loopCts.Cancel();
         _loopCts.Dispose();
         return Task.CompletedTask;
@@ -175,7 +174,7 @@ public sealed class LightlessMediator : IHostedService
                         return aPriority.CompareTo(bPriority);
                     });
 
-                    cached = list.ToArray();
+                    cached = [.. list];
                     _subscriberCache[msgType] = cached;
                 }
             }
@@ -236,7 +235,7 @@ public sealed class LightlessMediator : IHostedService
     public void StartQueueProcessing()
     {
         _logger.LogInformation("Starting Message Queue Processing");
-        _processQueue = true;
+        _processQueueStarted.TrySetResult();
     }
 
     public sealed class SubscriberAction
