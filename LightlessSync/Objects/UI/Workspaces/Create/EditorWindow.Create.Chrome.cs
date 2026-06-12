@@ -51,15 +51,33 @@ internal sealed partial class EditorWindow
         return table;
     }
 
-    private static void DrawCompactSettingsLabelCell(string title)
+    private static void DrawCompactSettingsLabelCell(string title, float actionWidth = 0f, Action? drawActions = null)
     {
         ImGui.TableNextRow(ImGuiTableRowFlags.None, ImGui.GetFrameHeight() + Scaled(2f));
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(title);
+        DrawCompactSettingsLabel(title, actionWidth, drawActions);
 
         ImGui.TableNextColumn();
         ImGui.SetNextItemWidth(-1f);
+    }
+
+    private static void DrawCompactSettingsLabel(string title, float actionWidth, Action? drawActions)
+    {
+        if (drawActions is null || actionWidth <= 0f)
+        {
+            ImGui.TextUnformatted(title);
+            return;
+        }
+
+        float startX = ImGui.GetCursorPosX();
+        float availableWidth = ImGui.GetContentRegionAvail().X;
+        ImGui.TextUnformatted(title);
+
+        float actionX = startX + MathF.Max(0f, availableWidth - actionWidth);
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(actionX);
+        drawActions();
     }
 
     private static bool DrawCheckboxRow(string id, string title, ref bool value)
@@ -80,9 +98,18 @@ internal sealed partial class EditorWindow
         return ImGui.DragFloat($"##{id}", ref value, speed, min, max, format);
     }
 
-    private static bool DrawDragFloat3Row(string id, string title, ref Vector3 value, float speed, float min, float max, string format)
+    private static bool DrawDragFloat3Row(
+        string id,
+        string title,
+        ref Vector3 value,
+        float speed,
+        float min,
+        float max,
+        string format,
+        float actionWidth = 0f,
+        Action? drawActions = null)
     {
-        DrawCompactSettingsLabelCell(title);
+        DrawCompactSettingsLabelCell(title, actionWidth, drawActions);
         return DrawDragFloat3Inputs(id, ref value, speed, min, max, format);
     }
 
