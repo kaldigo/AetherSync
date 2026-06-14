@@ -119,33 +119,35 @@ internal sealed partial class EditorWindow
         var width = Positive(ImGui.GetContentRegionAvail().X - (insetX * 2f));
 
         ImGui.SetCursorPosX(startPos.X + insetX);
-        var rowClicked = ImGui.Selectable(
-            $"##objectCollectionModEntry:{collection.Record.CollectionId}:{index}",
+        ListEntryCardInteraction interaction = DrawListEntryCardInteraction(
+            $"objectCollectionModEntry:{collection.Record.CollectionId}:{index}",
             false,
-            ImGuiSelectableFlags.AllowItemOverlap,
-            new Vector2(width, height));
+            new Vector2(width, height),
+            ImGuiSelectableFlags.AllowItemOverlap);
 
         var cursorAfterRow = ImGui.GetCursorPos();
         ImGui.SetCursorPos(new Vector2(startPos.X, cursorAfterRow.Y));
 
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
+        var min = interaction.Min;
+        var max = interaction.Max;
         var drawList = ImGui.GetWindowDrawList();
         var accent = entry.Enabled
             ? EditorColors.LightlessPurple
             : EditorColors.LightlessGrey;
         var fill = EditorColors.ButtonDefault with { W = entry.Enabled ? 0.22f : 0.15f };
-        var border = accent with { W = entry.Enabled ? 0.42f : 0.26f };
+        var border = accent with { W = interaction.Hovered ? 0.58f : entry.Enabled ? 0.42f : 0.26f };
         var rounding = Scaled(7f);
         var padX = Scaled(8f);
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRectFilled(
+        DrawListEntryCardFrame(
+            drawList,
             min,
-            new Vector2(min.X + Scaled(3f), max.Y),
-            ImGui.GetColorU32(accent with { W = entry.Enabled ? 0.70f : 0.42f }),
-            0f);
+            max,
+            fill,
+            border,
+            accent with { W = entry.Enabled ? 0.70f : 0.42f },
+            rounding,
+            interaction.Hovered);
 
         var buttonSize = ResolveActionIconButtonEdge(FontAwesomeIcon.Check, FontAwesomeIcon.Ban, FontAwesomeIcon.Trash);
         var controlGap = Scaled(6f);
@@ -244,7 +246,7 @@ internal sealed partial class EditorWindow
             return true;
         }
 
-        if (rowClicked && !MouseInAnyObjectCollectionModRowControl(priorityPos, priorityPos + new Vector2(priorityWidth, priorityHeight), enabledPos, removePos, buttonSize))
+        if (interaction.Clicked && !MouseInAnyObjectCollectionModRowControl(priorityPos, priorityPos + new Vector2(priorityWidth, priorityHeight), enabledPos, removePos, buttonSize))
         {
             ToggleObjectCollectionModRowExpanded(collection.Record.CollectionId, entry);
             expanded = IsObjectCollectionModRowExpanded(collection.Record.CollectionId, entry);

@@ -190,12 +190,11 @@ internal sealed partial class EditorWindow
         var checkpointAccent = EditorColors.LightlessYellow;
 
         ImGui.SetCursorPosX(startPos.X + insetX);
-        var clicked = ImGui.Selectable(
-            $"##historyEntry:{entry.StateIndex}",
+        ListEntryCardInteraction interaction = DrawListEntryCardInteraction(
+            $"historyEntry:{entry.StateIndex}",
             false,
-            ImGuiSelectableFlags.None,
             new Vector2(width, height));
-        if (clicked)
+        if (interaction.Clicked)
         {
             _ = TryJumpToHistoryState(entry.StateIndex);
         }
@@ -229,8 +228,8 @@ internal sealed partial class EditorWindow
         var endPos = ImGui.GetCursorPos();
         ImGui.SetCursorPos(new Vector2(startPos.X, endPos.Y));
 
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
+        var min = interaction.Min;
+        var max = interaction.Max;
         var drawList = ImGui.GetWindowDrawList();
         var fill = isCurrent
             ? EditorColors.WithAlpha(accent, 0.18f)
@@ -239,7 +238,9 @@ internal sealed partial class EditorWindow
                 : EditorColors.WithAlpha(EditorColors.ButtonDefault, 0.22f);
         var border = isCurrent
             ? EditorColors.WithAlpha(accent, 0.90f)
-            : EditorColors.WithAlpha(EditorColors.Border, isFuture ? 0.18f : 0.38f);
+            : interaction.Hovered
+                ? EditorColors.WithAlpha(accent, isFuture ? 0.34f : 0.58f)
+                : EditorColors.WithAlpha(EditorColors.Border, isFuture ? 0.18f : 0.38f);
         var text = EditorColors.WithAlpha(EditorColors.Text, isFuture ? 0.62f : 1f);
         var disabledText = EditorColors.WithAlpha(EditorColors.TextDisabled, isFuture ? 0.56f : 0.88f);
         var rounding = 8f * ImGuiHelpers.GlobalScale;
@@ -252,15 +253,16 @@ internal sealed partial class EditorWindow
                 : $"#{entry.StateIndex}";
         var badgeAccent = isCurrent ? accent : entry.HasCheckpoint ? checkpointAccent : accent;
 
-        drawList.AddRectFilled(min, max, ImGui.GetColorU32(fill), rounding, ImDrawFlags.RoundCornersRight);
-        drawList.AddRect(min, max, ImGui.GetColorU32(border), rounding, ImDrawFlags.RoundCornersRight);
-
         var leftBarAccent = entry.HasCheckpoint ? checkpointAccent : accent;
-        drawList.AddRectFilled(
+        DrawListEntryCardFrame(
+            drawList,
             min,
-            new Vector2(min.X + (3f * ImGuiHelpers.GlobalScale), max.Y),
-            ImGui.GetColorU32(EditorColors.WithAlpha(leftBarAccent, isCurrent ? 0.98f : 0.58f)),
-            0f);
+            max,
+            fill,
+            border,
+            EditorColors.WithAlpha(leftBarAccent, isCurrent ? 0.98f : 0.58f),
+            rounding,
+            interaction.Hovered && !isCurrent);
 
         var badgePaddingX = 7f * ImGuiHelpers.GlobalScale;
         var badgePaddingY = 3f * ImGuiHelpers.GlobalScale;
