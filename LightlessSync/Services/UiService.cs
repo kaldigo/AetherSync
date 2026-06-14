@@ -48,7 +48,7 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             _windowSystem.AddWindow(window);
         }
 
-        Mediator.Subscribe<ProfileOpenStandaloneMessage>(this, (msg) =>
+        Mediator.Subscribe<ProfileOpenStandaloneMessage>(this, (msg) => RunOnFramework(() =>
         {
             var resolvedPair = msg.Pair;
             if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
@@ -59,9 +59,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<GroupProfileOpenStandaloneMessage>(this, msg =>
+        Mediator.Subscribe<GroupProfileOpenStandaloneMessage>(this, msg => RunOnFramework(() =>
         {
             var existingWindow = _createdWindows.Find(p => p is StandaloneProfileUi ui
                 && ui.IsGroupProfile
@@ -78,9 +78,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<CloseGroupProfilePreviewMessage>(this, msg =>
+        Mediator.Subscribe<CloseGroupProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
             var window = _createdWindows.Find(p => p is StandaloneProfileUi ui
                 && ui.IsGroupProfile
@@ -93,9 +93,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Remove(window);
                 window.Dispose();
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenSelfProfilePreviewMessage>(this, msg =>
+        Mediator.Subscribe<OpenSelfProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
             if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
                 && ui.Pair is null
@@ -107,9 +107,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<CloseSelfProfilePreviewMessage>(this, msg =>
+        Mediator.Subscribe<CloseSelfProfilePreviewMessage>(this, msg => RunOnFramework(() =>
         {
             var window = _createdWindows.Find(p => p is StandaloneProfileUi ui
                 && ui.Pair is null
@@ -123,9 +123,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Remove(window);
                 window.Dispose();
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenLightfinderProfileMessage>(this, msg =>
+        Mediator.Subscribe<OpenLightfinderProfileMessage>(this, msg => RunOnFramework(() =>
         {
             if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui && ui.IsLightfinderContext && string.Equals(ui.LightfinderCid, msg.HashedCid, StringComparison.Ordinal)))
             {
@@ -133,9 +133,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenUserProfileMessage>(this, msg =>
+        Mediator.Subscribe<OpenUserProfileMessage>(this, msg => RunOnFramework(() =>
         {
             if (!_createdWindows.Exists(p => p is StandaloneProfileUi ui
                 && !ui.IsLightfinderContext
@@ -148,9 +148,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenSyncshellAdminPanel>(this, (msg) =>
+        Mediator.Subscribe<OpenSyncshellAdminPanel>(this, (msg) => RunOnFramework(() =>
         {
             if (!_createdWindows.Exists(p => p is SyncshellAdminUI ui
                 && string.Equals(ui.GroupFullInfo.GID, msg.GroupInfo.GID, StringComparison.Ordinal)))
@@ -159,9 +159,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenPermissionWindow>(this, (msg) =>
+        Mediator.Subscribe<OpenPermissionWindow>(this, (msg) => RunOnFramework(() =>
         {
             var resolvedPair = msg.Pair;
             if (!_createdWindows.Exists(p => p is PermissionWindowUI ui
@@ -172,9 +172,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
                 _createdWindows.Add(window);
                 _windowSystem.AddWindow(window);
             }
-        });
+        }));
 
-        Mediator.Subscribe<OpenPostingDetailMessage>(this, msg =>
+        Mediator.Subscribe<OpenPostingDetailMessage>(this, msg => RunOnFramework(() =>
         {
             var existing = _createdWindows.Find(p => p is PostingDetailUi ui && ui.PostingGuid == msg.Posting.Guid);
             if (existing is PostingDetailUi found)
@@ -186,16 +186,16 @@ public sealed class UiService : DisposableMediatorSubscriberBase
             var window = _uiFactory.CreatePostingDetailUi(msg.Posting);
             _createdWindows.Add(window);
             _windowSystem.AddWindow(window);
-        });
+        }));
 
-        Mediator.Subscribe<RemoveWindowMessage>(this, (msg) =>
+        Mediator.Subscribe<RemoveWindowMessage>(this, (msg) => RunOnFramework(() =>
         {
             _windowSystem.RemoveWindow(msg.Window);
             _createdWindows.Remove(msg.Window);
             _registeredWindows.Remove(msg.Window);
             _uiHiddenWindows.Remove(msg.Window);
             msg.Window.Dispose();
-        });
+        }));
     }
 
     public void ToggleMainUi()
@@ -233,6 +233,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
         _uiBuilder.Draw -= Draw;
     }
+
+    private void RunOnFramework(Action action)
+        => _ = _dalamudUtilService.RunOnFrameworkThread(action);
 
     private void Draw()
     {
