@@ -789,7 +789,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             return;
         }
 
-        using var list = ImRaii.Child("bannedListScroll#" + GroupFullInfo.GID, new Vector2(0, 0), true);
+        float listHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - GetTabFooterReserve());
+        using var list = ImRaii.Child("bannedListScroll#" + GroupFullInfo.GID, new Vector2(0, listHeight), true);
         if (list)
         {
             var style = ImGui.GetStyle();
@@ -1142,6 +1143,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         inviteTab.Dispose();
     }
 
+    private static float GetTabFooterReserve()
+    {
+        var style = ImGui.GetStyle();
+        return (2f + 1.5f + 2f) * ImGuiHelpers.GlobalScale + style.ItemSpacing.Y * 3f;
+    }
+
     private void DrawUserListCustom(IReadOnlyList<UserRow> rows)
     {
         using (ImRaii.ItemWidth(0))
@@ -1159,7 +1166,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         DrawUserListHeader();
 
-        using var list = ImRaii.Child("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, 0), true);
+        float listHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - GetTabFooterReserve());
+        using var list = ImRaii.Child("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, listHeight), true);
         if (!list)
             return;
 
@@ -1169,9 +1177,6 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             return;
         }
 
-        // Only build draw commands for the rows actually visible in the scroll
-        // region. This keeps per-frame work proportional to the viewport rather
-        // than the full roster, which matters for large Syncshells.
         float rowHeight = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.Y;
         Im.ListClipper.Draw(rows, DrawUserRowCustom, rowHeight);
     }
