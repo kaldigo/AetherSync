@@ -5,6 +5,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using ImSharp;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
@@ -72,6 +73,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private bool _groupUsersLoaded;
     private string? _groupUsersLoadError;
     private List<GroupUserDto> _groupUsers = [];
+
+    // Cache for admin rows to avoid unnecessary allocations and sorting
+    private List<UserRow> _adminRowsCache = [];
+    private PairCollectionView? _adminRowsSnapshot;
+    private List<GroupUserDto>? _adminRowsUsers;
+    private string? _adminRowsFilter;
 
     private sealed record UserRow(GroupUserDto Member, Pair? Pair)
     {
@@ -649,7 +656,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             return;
         }
 
-        DrawUserListCustom(BuildAdminRows());
+        DrawUserListCustom(GetAdminRows());
     }
 
     private void DrawMassCleanupSection()
@@ -1153,14 +1160,20 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         DrawUserListHeader();
 
         using var list = ImRaii.Child("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, 0), true);
-        if (list)
+        if (!list)
+            return;
+
+        if (rows.Count == 0)
         {
-            int rowIndex = 0;
-            foreach (var row in rows)
-            {
-                DrawUserRowCustom(row, rowIndex++);
-            }
+            UiSharedService.ColorTextWrapped("No users match your search.", ImGuiColors.DalamudGrey);
+            return;
         }
+
+        // Only build draw commands for the rows actually visible in the scroll
+        // region. This keeps per-frame work proportional to the viewport rather
+        // than the full roster, which matters for large Syncshells.
+        float rowHeight = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.Y;
+        Im.ListClipper.Draw(rows, DrawUserRowCustom, rowHeight);
     }
 
     private static void DrawUserListHeader()
@@ -1446,9 +1459,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         _groupUsersLoaded = true;
     }
 
-    private Dictionary<string, Pair> BuildPairMapForCurrentGroup()
+    private Dictionary<string, Pair> BuildPairMapForCurrentGroup(PairCollectionView snapshot)
     {
-        var snapshot = _pairUiService.GetSnapshot();
         IReadOnlyList<Pair>? pairs = null;
 
         if (!snapshot.GroupPairs.TryGetValue(GroupFullInfo, out pairs))
@@ -1476,11 +1488,28 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         return result;
     }
 
-    private List<UserRow> BuildAdminRows()
+    private IReadOnlyList<UserRow> GetAdminRows()
     {
-        var pairMap = BuildPairMapForCurrentGroup();
+        var snapshot = _pairUiService.GetSnapshot();
+        var filter = _userSearchFilter?.Trim() ?? string.Empty;
 
-        var filter = _userSearchFilter?.Trim();
+        if (!ReferenceEquals(snapshot, _adminRowsSnapshot)
+            || !ReferenceEquals(_groupUsers, _adminRowsUsers)
+            || !string.Equals(filter, _adminRowsFilter, StringComparison.Ordinal))
+        {
+            _adminRowsCache = BuildAdminRows(snapshot, filter);
+            _adminRowsSnapshot = snapshot;
+            _adminRowsUsers = _groupUsers;
+            _adminRowsFilter = filter;
+        }
+
+        return _adminRowsCache;
+    }
+
+    private List<UserRow> BuildAdminRows(PairCollectionView snapshot, string filter)
+    {
+        var pairMap = BuildPairMapForCurrentGroup(snapshot);
+
         bool hasFilter = !string.IsNullOrWhiteSpace(filter);
 
         return _groupUsers
@@ -1489,7 +1518,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 pairMap.TryGetValue(member.User.UID, out var pair);
                 return new UserRow(member, pair);
             })
-            .Where(row => !hasFilter || MatchesUserFilter(row, filter!))
+            .Where(row => !hasFilter || MatchesUserFilter(row, filter))
             .OrderBy(row =>
             {
                 if (string.Equals(row.Uid, GroupFullInfo.OwnerUID, StringComparison.Ordinal)) return 0;
