@@ -13,7 +13,6 @@ using LightlessSync.UI.Tags;
 using LightlessSync.WebAPI;
 using LightlessSync.UI.Services;
 using Microsoft.Extensions.Logging;
-using LightlessSync.PlayerData.Factories;
 
 namespace LightlessSync.Services;
 
@@ -29,7 +28,6 @@ public class UiFactory
     private readonly PerformanceCollectorService _performanceCollectorService;
     private readonly ProfileTagService _profileTagService;
     private readonly DalamudUtilService _dalamudUtilService;
-    private readonly PairFactory _pairFactory;
     private readonly CommunityBoardManager _communityBoardManager;
     private readonly LightlessConfigService _configService;
     private readonly IpcCallerLifestream _lifestreamIpc;
@@ -45,7 +43,6 @@ public class UiFactory
         PerformanceCollectorService performanceCollectorService,
         ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
-        PairFactory pairFactory,
         CommunityBoardManager communityBoardManager,
         LightlessConfigService configService,
         IpcCallerLifestream lifestreamIpc)
@@ -60,7 +57,6 @@ public class UiFactory
         _performanceCollectorService = performanceCollectorService;
         _profileTagService = profileTagService;
         _dalamudUtilService = dalamudUtilService;
-        _pairFactory = pairFactory;
         _communityBoardManager = communityBoardManager;
         _configService = configService;
         _lifestreamIpc = lifestreamIpc;
@@ -91,8 +87,7 @@ public class UiFactory
             _pairUiService,
             dto,
             _performanceCollectorService,
-            _lightlessProfileManager,
-            _pairFactory);
+            _lightlessProfileManager);
     }
 
     public StandaloneProfileUi CreateStandaloneProfileUi(Pair pair)

@@ -10,7 +10,6 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -26,6 +25,7 @@ namespace LightlessSync.UI;
 
 public class SyncshellAdminUI : WindowMediatorSubscriberBase
 {
+    // Fields
     private readonly ApiController _apiController;
     private readonly bool _isModerator = false;
     private readonly bool _isOwner = false;
@@ -50,6 +50,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private bool _bannedUsersLoaded;
     private string? _bannedUsersLoadError;
 
+    // New ban entry fields
     private string _newBanUid = string.Empty;
     private string _newBanReason = string.Empty;
     private Task? _newBanTask;
@@ -59,16 +60,15 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     // Ban editing fields
     private string? _editingBanUid;
     private readonly Dictionary<string, string> _banReasonEdits = new(StringComparer.Ordinal);
-
-    private Task? _banEditTask;
     private string? _banEditError;
 
+    // Prune settings fields
     private Task<GroupPruneSettingsDto>? _pruneSettingsTask;
     private bool _pruneSettingsLoaded;
     private bool _autoPruneEnabled;
     private int _autoPruneDays = 14;
-    private readonly PairFactory _pairFactory;
 
+    // Group user management fields
     private Task<List<GroupUserDto>>? _groupUsersTask;
     private bool _groupUsersLoaded;
     private string? _groupUsersLoadError;
@@ -80,6 +80,11 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private List<GroupUserDto>? _adminRowsUsers;
     private string? _adminRowsFilter;
 
+    /// <summary>
+    /// User row data structure for displaying user information in the admin panel.
+    /// </summary>
+    /// <param name="Member">The group user data.</param>
+    /// <param name="Pair">The associated pair data.</param>
     private sealed record UserRow(GroupUserDto Member, Pair? Pair)
     {
         public string Uid => Member.User.UID;
@@ -99,7 +104,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     }
 
     public SyncshellAdminUI(ILogger<SyncshellAdminUI> logger, LightlessMediator mediator, ApiController apiController,
-        UiSharedService uiSharedService, PairUiService pairUiService, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager, PairFactory pairFactory)
+        UiSharedService uiSharedService, PairUiService pairUiService, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager)
         : base(logger, mediator, "Syncshell Admin Panel (" + groupFullInfo.GroupAliasOrGID + ")", performanceCollectorService)
     {
         GroupFullInfo = groupFullInfo;
@@ -127,7 +132,6 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             MaximumSize = new(700, 2000),
         };
         _pairUiService = pairUiService;
-        _pairFactory = pairFactory;
     }
 
     public GroupFullInfoDto GroupFullInfo { get; private set; }
@@ -280,15 +284,14 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         using (ImRaii.PushColor(ImGuiCol.TabUnfocused, baseTabDim))
         using (ImRaii.PushColor(ImGuiCol.TabUnfocusedActive, accentActive.WithAlpha(0.80f)))
         {
-            using (var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID))
+            using var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID);
+
+            if (tabbar)
             {
-                if (tabbar)
-                {
-                    DrawInvites(perm);
-                    DrawManagement();
-                    DrawPermission(perm);
-                    DrawProfile();
-                }
+                DrawInvites(perm);
+                DrawManagement();
+                DrawPermission(perm);
+                DrawProfile();
             }
         }
 
@@ -1083,7 +1086,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             if (_uiSharedService.IconButton(FontAwesomeIcon.Save))
             {
                 _banEditError = null;
-                _banEditTask = SaveBanReasonViaBanUserAsync(bannedUser.UID);
+                _ = SaveBanReasonViaBanUserAsync(bannedUser.UID);
             }
             UiSharedService.AttachToolTip("Save");
 

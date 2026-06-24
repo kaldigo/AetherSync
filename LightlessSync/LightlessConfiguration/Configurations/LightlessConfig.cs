@@ -35,6 +35,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUiWhenUiHidden { get; set; } = true;
     public bool ShowUiInGpose { get; set; } = true;
     public bool EnableRightClickMenus { get; set; } = true;
+    public bool ShowSettingsSidebarPanel { get; set; } = false;
     public NotificationLocation ErrorNotification { get; set; } = NotificationLocation.Both;
     public string ExportFolder { get; set; } = string.Empty;
     public bool FileScanPaused { get; set; } = false;
