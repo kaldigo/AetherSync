@@ -8,6 +8,7 @@ internal enum SettingsTab
     Assets,
     Housing,
     Layouts,
+    Ui,
     Drawing,
 }
 

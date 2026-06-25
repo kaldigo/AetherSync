@@ -4,7 +4,9 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using ImSharp;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.UI;
+using LightlessSync.UI.Optimization;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI;
@@ -36,7 +38,7 @@ internal sealed partial class EditorWindow
 
     private void DrawHistoryHero(IReadOnlyList<ObjectHistoryEntry> entries)
     {
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var currentStateIndex = Math.Clamp(_objectHistoryManager.CurrentStateIndex, 0, Math.Max(0, entries.Count - 1));
         var checkpointCount = entries.Count(static entry => entry.HasCheckpoint);
         var currentEntry = entries[currentStateIndex];
@@ -91,7 +93,7 @@ internal sealed partial class EditorWindow
 
         using (ImRaii.Disabled(!canUndo))
         {
-            if (DrawAccentIconButton("objectHistoryHeroUndo", FontAwesomeIcon.Undo, "Undo", EditorColors.LightlessBlue))
+            if (DrawAccentIconButton("objectHistoryHeroUndo", FontAwesomeIcon.Undo, "Undo", EditorColors.AccentBlue))
             {
                 _ = TryUndoHistory();
             }
@@ -100,14 +102,14 @@ internal sealed partial class EditorWindow
         ImGui.SameLine();
         using (ImRaii.Disabled(!canRedo))
         {
-            if (DrawAccentIconButton("objectHistoryHeroRedo", FontAwesomeIcon.Redo, "Redo", EditorColors.LightlessPurple))
+            if (DrawAccentIconButton("objectHistoryHeroRedo", FontAwesomeIcon.Redo, "Redo", EditorColors.AccentPurple))
             {
                 _ = TryRedoHistory();
             }
         }
 
         ImGui.SameLine();
-        if (DrawAccentIconButton("objectHistoryHeroCheckpoint", FontAwesomeIcon.Flag, checkpointTooltip, EditorColors.LightlessYellow))
+        if (DrawAccentIconButton("objectHistoryHeroCheckpoint", FontAwesomeIcon.Flag, checkpointTooltip, EditorColors.AccentYellow))
         {
             CommitPendingHistory();
             QueueHistoryCheckpointEditor(_objectHistoryManager.CurrentStateIndex);
@@ -131,17 +133,22 @@ internal sealed partial class EditorWindow
         var itemSpacingY = 2f * ImGuiHelpers.GlobalScale;
         var availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - ImGui.GetStyle().ItemSpacing.Y);
         var innerHeight = MathF.Max(1f, availableHeight - (padding.Y * 2f) - (itemSpacingY * 2f));
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = 8f * ImGuiHelpers.GlobalScale;
 
         DrawPanelCard(
             "object-history-timeline-card",
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            8f * ImGuiHelpers.GlobalScale,
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child("##objectHistoryEntries", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    "##objectHistoryEntries",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (!child)
                 {
                     return;
@@ -159,22 +166,10 @@ internal sealed partial class EditorWindow
                     _focusCurrentHistoryEntry = false;
                 }
 
-                using var zeroItemSpacing = ImRaii.PushStyle(
-                    ImGuiStyleVar.ItemSpacing,
-                    new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-                using var clipper = new Im.ListClipper(entries.Count, itemHeight + itemSpacingY);
-                while (clipper.Step())
-                {
-                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-                    {
-                        DrawHistoryEntryCard(entries[i], itemHeight);
-
-                        if (i + 1 < entries.Count)
-                        {
-                            ImGui.Dummy(new Vector2(0f, itemSpacingY));
-                        }
-                    }
-                }
+                UiVirtualList.Draw(
+                    entries,
+                    UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
+                    (entry, _) => DrawHistoryEntryCard(entry, itemHeight));
             });
     }
 
@@ -187,7 +182,7 @@ internal sealed partial class EditorWindow
         var insetX = 4f * ImGuiHelpers.GlobalScale;
         var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X - (insetX * 2f));
         var accent = EditorColors.HistoryEntryAccent(entry.Kind);
-        var checkpointAccent = EditorColors.LightlessYellow;
+        var checkpointAccent = EditorColors.AccentYellow;
 
         ImGui.SetCursorPosX(startPos.X + insetX);
         ListEntryCardInteraction interaction = DrawListEntryCardInteraction(

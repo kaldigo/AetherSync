@@ -130,7 +130,7 @@ internal sealed partial class Gizmo : IDisposable
         return false;
     }
 
-    private BoundsOverlaySpace BoundsOverlaySpace
+    private BoundsOverlaySpace CurrentBoundsOverlaySpace
     {
         get => Settings.BoundsOverlaySpace;
         set
@@ -285,7 +285,7 @@ internal sealed partial class Gizmo : IDisposable
             ImGui.GetFrameCount(),
             State.InteractionRevision,
             Mode,
-            BoundsOverlaySpace,
+            CurrentBoundsOverlaySpace,
             _host.GetSelectionRevision(),
             _host.GetSceneRevision(),
             mousePos);
@@ -369,7 +369,7 @@ internal sealed partial class Gizmo : IDisposable
             cameraRight,
             cameraUp,
             ObjectSelectionTransformMath.ResolveSelectionGizmoAxisLength(selectedObjects, boundsSnapshots),
-            BoundsOverlaySpace == LightlessSync.Objects.Models.BoundsOverlaySpace.World,
+            CurrentBoundsOverlaySpace == BoundsOverlaySpace.World,
             CanUseScaleGizmo(selectedObjects));
         return true;
     }
@@ -798,13 +798,13 @@ internal sealed partial class Gizmo : IDisposable
             : CreateLocalTransformSnapBasis(TranslationDragState.StartRotationQuaternion);
 
     private ObjectSnapBasis ResolveCurrentSurfaceDragSnapBasis()
-        => BoundsOverlaySpace == LightlessSync.Objects.Models.BoundsOverlaySpace.World
+        => CurrentBoundsOverlaySpace == BoundsOverlaySpace.World
             ? WorldTransformSnapBasis
             : CreateLocalTransformSnapBasis(ObjectTransformMath.CreateRotationQuaternion(SurfaceDragState.LastResolvedRotationDegrees));
 
     private ObjectSnapBasis ResolveSurfaceDragSnapBasis()
         => !SurfaceDragState.IsDragging
-            ? BoundsOverlaySpace == LightlessSync.Objects.Models.BoundsOverlaySpace.World
+            ? CurrentBoundsOverlaySpace == BoundsOverlaySpace.World
                 ? WorldTransformSnapBasis
                 : CreateLocalTransformSnapBasis(SurfaceDragState.StartRotationQuaternion)
             : ResolveCurrentSurfaceDragSnapBasis();

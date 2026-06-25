@@ -16,50 +16,95 @@ internal readonly record struct ObjectResourceScope
     public string ResolvedPath { get; } = string.Empty;
 }
 
-/// <summary> tracked native object root resource handle registration </summary>
-internal struct ObjectResourceHandleRegistration
+internal enum ObjectResourceRegistrationKind
 {
-    private nint _handle;
+    RootHandle,
+    RootInstance,
+}
+
+/// <summary> tracked native object root resource registration </summary>
+internal struct ObjectResourceRegistration
+{
+    private nint _address;
     private Guid _ownerId;
     private ObjectResourceScope _scope;
+    private ObjectResourceRegistrationKind _kind;
+
+    public ObjectResourceRegistration(Guid ownerId)
+    {
+        _address = nint.Zero;
+        _ownerId = ownerId;
+        _scope = default;
+        _kind = default;
+    }
 
     public bool IsRegistered
-        => _handle != nint.Zero;
+        => _address != nint.Zero;
 
-    public void Update(IObjectResourceTracker tracker, nint handle, ObjectResourceScope scope)
-    {
-        _ownerId = _ownerId == Guid.Empty ? Guid.NewGuid() : _ownerId;
-        if (handle == nint.Zero || scope.ResourceCollectionId.Length == 0 || scope.ResolvedPath.Length == 0)
-        {
-            Clear(tracker);
-            return;
-        }
+    public void UpdateRootHandle(IObjectResourceTracker tracker, nint handle, ObjectResourceScope scope)
+        => Update(tracker, ObjectResourceRegistrationKind.RootHandle, handle, scope);
 
-        if (_handle == handle && _scope == scope)
-        {
-            return;
-        }
-
-        if (_handle != handle)
-        {
-            Clear(tracker);
-        }
-
-        tracker.RegisterOrUpdateRootHandle(handle, _ownerId, scope);
-        _handle = handle;
-        _scope = scope;
-    }
+    public void UpdateRootInstance(IObjectResourceTracker tracker, nint instance, ObjectResourceScope scope)
+        => Update(tracker, ObjectResourceRegistrationKind.RootInstance, instance, scope);
 
     public void Clear(IObjectResourceTracker tracker)
     {
-        if (_handle == nint.Zero)
+        if (_address == nint.Zero)
         {
             return;
         }
 
-        tracker.RemoveRootHandle(_handle, _ownerId);
-        _handle = nint.Zero;
+        switch (_kind)
+        {
+            case ObjectResourceRegistrationKind.RootInstance:
+                tracker.RemoveRootInstance(_address, _ownerId);
+                break;
+            default:
+                tracker.RemoveRootHandle(_address, _ownerId);
+                break;
+        }
+
+        _address = nint.Zero;
         _scope = default;
+        _kind = default;
+    }
+
+    private void Update(
+        IObjectResourceTracker tracker,
+        ObjectResourceRegistrationKind kind,
+        nint address,
+        ObjectResourceScope scope)
+    {
+        if (address == nint.Zero || scope.ResourceCollectionId.Length == 0 || scope.ResolvedPath.Length == 0)
+        {
+            Clear(tracker);
+            return;
+        }
+
+        _ownerId = _ownerId == Guid.Empty ? Guid.NewGuid() : _ownerId;
+
+        if (_address == address && _kind == kind && _scope == scope)
+        {
+            return;
+        }
+
+        if (_address != address || _kind != kind)
+        {
+            Clear(tracker);
+        }
+
+        if (kind == ObjectResourceRegistrationKind.RootInstance)
+        {
+            tracker.RegisterOrUpdateRootInstance(address, _ownerId, scope);
+        }
+        else
+        {
+            tracker.RegisterOrUpdateRootHandle(address, _ownerId, scope);
+        }
+
+        _address = address;
+        _kind = kind;
+        _scope = scope;
     }
 }
 
@@ -77,6 +122,14 @@ internal interface IObjectResourceTracker
     void RegisterOrUpdateRootHandle(nint resourceHandleAddress, Guid ownerId, ObjectResourceScope handleScope);
 
     /// <summary>
+    /// Registers or replaces one root sgb instance scope.
+    /// </summary>
+    /// <param name="instanceAddress">the native sgb instance address</param>
+    /// <param name="ownerId">the local scene object registration owner</param>
+    /// <param name="instanceScope">the tracked collection scope for that instance</param>
+    void RegisterOrUpdateRootInstance(nint instanceAddress, Guid ownerId, ObjectResourceScope instanceScope);
+
+    /// <summary>
     /// Registers or replaces one redirected resource handle scope.
     /// </summary>
     /// <param name="resourceHandleAddress">the native redirected resource handle address</param>
@@ -92,6 +145,14 @@ internal interface IObjectResourceTracker
     bool TryGetHandleScope(nint resourceHandleAddress, out ObjectResourceScope handleScope);
 
     /// <summary>
+    /// Tries to resolve one tracked sgb instance scope.
+    /// </summary>
+    /// <param name="instanceAddress">the native sgb instance address</param>
+    /// <param name="instanceScope">the tracked scope metadata when found</param>
+    /// <returns>true when the instance scope is currently registered</returns>
+    bool TryGetInstanceScope(nint instanceAddress, out ObjectResourceScope instanceScope);
+
+    /// <summary>
     /// Removes one registered root resource handle scope.
     /// </summary>
     /// <param name="resourceHandleAddress">the native root resource handle address</param>
@@ -100,16 +161,31 @@ internal interface IObjectResourceTracker
     bool RemoveRootHandle(nint resourceHandleAddress, Guid ownerId);
 
     /// <summary>
+    /// Removes one registered root sgb instance scope.
+    /// </summary>
+    /// <param name="instanceAddress">the native root sgb instance address</param>
+    /// <param name="ownerId">the local scene object registration owner</param>
+    /// <returns>true when an entry was removed</returns>
+    bool RemoveRootInstance(nint instanceAddress, Guid ownerId);
+
+    /// <summary>
     /// Removes one tracked resource handle scope.
     /// </summary>
     /// <param name="resourceHandleAddress">the native tracked resource handle address</param>
     /// <returns>true when a tracked entry was removed</returns>
     bool RemoveTrackedHandle(nint resourceHandleAddress);
+
+    /// <summary>
+    /// Removes one tracked sgb instance scope.
+    /// </summary>
+    /// <param name="instanceAddress">the native tracked sgb instance address</param>
+    /// <returns>true when a tracked entry was removed</returns>
+    bool RemoveTrackedInstance(nint instanceAddress);
 }
 
 internal sealed class ObjectResourceTracker : IObjectResourceTracker
 {
-    private sealed class TrackedHandleScopes
+    private sealed class TrackedResourceScopes
     {
         public readonly Dictionary<Guid, ObjectResourceScope> RootScopes = [];
         public readonly HashSet<ObjectResourceScope> RedirectedScopes = [];
@@ -117,7 +193,8 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
 
     private readonly ILogger<ObjectResourceTracker> _logger;
     private readonly Lock _lock = new();
-    private readonly Dictionary<nint, TrackedHandleScopes> _handleScopes = [];
+    private readonly Dictionary<nint, TrackedResourceScopes> _handleScopes = [];
+    private readonly Dictionary<nint, TrackedResourceScopes> _instanceScopes = [];
 
     public ObjectResourceTracker(ILogger<ObjectResourceTracker> logger)
     {
@@ -125,120 +202,167 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
     }
 
     public void RegisterOrUpdateRootHandle(nint resourceHandleAddress, Guid ownerId, ObjectResourceScope handleScope)
-    {
-        ValidateHandleRegistration(resourceHandleAddress, handleScope);
-        if (ownerId == Guid.Empty)
-        {
-            throw new ArgumentException("root handle owner id must not be empty", nameof(ownerId));
-        }
+        => RegisterOrUpdateRootScope(_handleScopes, resourceHandleAddress, ownerId, handleScope);
 
-        lock (_lock)
-        {
-            TrackedHandleScopes trackedScopes = GetOrAddTrackedScopes(resourceHandleAddress);
-            trackedScopes.RootScopes[ownerId] = handleScope;
-            LogConflictingScopes(resourceHandleAddress, trackedScopes);
-        }
-    }
+    public void RegisterOrUpdateRootInstance(nint instanceAddress, Guid ownerId, ObjectResourceScope instanceScope)
+        => RegisterOrUpdateRootScope(_instanceScopes, instanceAddress, ownerId, instanceScope);
 
     public void RegisterOrUpdateHandleScope(nint resourceHandleAddress, ObjectResourceScope handleScope)
     {
-        ValidateHandleRegistration(resourceHandleAddress, handleScope);
+        ValidateRegistration(resourceHandleAddress, handleScope);
 
         lock (_lock)
         {
-            TrackedHandleScopes trackedScopes = GetOrAddTrackedScopes(resourceHandleAddress);
+            TrackedResourceScopes trackedScopes = GetOrAddTrackedScopes(_handleScopes, resourceHandleAddress);
             trackedScopes.RedirectedScopes.Add(handleScope);
             LogConflictingScopes(resourceHandleAddress, trackedScopes);
         }
     }
 
     public bool TryGetHandleScope(nint resourceHandleAddress, out ObjectResourceScope handleScope)
+        => TryGetScope(_handleScopes, resourceHandleAddress, out handleScope);
+
+    public bool TryGetInstanceScope(nint instanceAddress, out ObjectResourceScope instanceScope)
+        => TryGetScope(_instanceScopes, instanceAddress, out instanceScope);
+
+    public bool RemoveRootHandle(nint resourceHandleAddress, Guid ownerId)
+        => RemoveRootScope(_handleScopes, resourceHandleAddress, ownerId);
+
+    public bool RemoveRootInstance(nint instanceAddress, Guid ownerId)
+        => RemoveRootScope(_instanceScopes, instanceAddress, ownerId);
+
+    public bool RemoveTrackedHandle(nint resourceHandleAddress)
+        => RemoveTrackedScope(_handleScopes, resourceHandleAddress);
+
+    public bool RemoveTrackedInstance(nint instanceAddress)
+        => RemoveTrackedScope(_instanceScopes, instanceAddress);
+
+    private void RegisterOrUpdateRootScope(
+        Dictionary<nint, TrackedResourceScopes> scopesByAddress,
+        nint address,
+        Guid ownerId,
+        ObjectResourceScope scope)
     {
-        handleScope = default;
+        ValidateRegistration(address, scope);
+        if (ownerId == Guid.Empty)
+        {
+            throw new ArgumentException("root scope owner id must not be empty", nameof(ownerId));
+        }
+
         lock (_lock)
         {
-            if (!_handleScopes.TryGetValue(resourceHandleAddress, out TrackedHandleScopes? trackedScopes))
+            TrackedResourceScopes trackedScopes = GetOrAddTrackedScopes(scopesByAddress, address);
+            trackedScopes.RootScopes[ownerId] = scope;
+            LogConflictingScopes(address, trackedScopes);
+        }
+    }
+
+    private bool TryGetScope(
+        Dictionary<nint, TrackedResourceScopes> scopesByAddress,
+        nint address,
+        out ObjectResourceScope scope)
+    {
+        scope = default;
+        lock (_lock)
+        {
+            if (!scopesByAddress.TryGetValue(address, out TrackedResourceScopes? trackedScopes))
             {
                 return false;
             }
 
-            return TryResolveSingleScope(resourceHandleAddress, trackedScopes, out handleScope);
+            return TryResolveSingleScope(address, trackedScopes, out scope);
         }
     }
 
-    public bool RemoveRootHandle(nint resourceHandleAddress, Guid ownerId)
+    private bool RemoveRootScope(Dictionary<nint, TrackedResourceScopes> scopesByAddress, nint address, Guid ownerId)
     {
-        if (resourceHandleAddress == nint.Zero || ownerId == Guid.Empty)
+        if (address == nint.Zero || ownerId == Guid.Empty)
         {
             return false;
         }
 
         lock (_lock)
         {
-            if (!_handleScopes.TryGetValue(resourceHandleAddress, out TrackedHandleScopes? trackedScopes))
+            if (!scopesByAddress.TryGetValue(address, out TrackedResourceScopes? trackedScopes))
             {
                 return false;
             }
 
             bool removed = trackedScopes.RootScopes.Remove(ownerId);
-            bool empty = trackedScopes.RootScopes.Count == 0 && trackedScopes.RedirectedScopes.Count == 0;
-            if (empty)
-            {
-                _handleScopes.Remove(resourceHandleAddress);
-            }
-
+            RemoveAddressIfEmpty(scopesByAddress, address, trackedScopes);
             return removed;
         }
     }
 
-    public bool RemoveTrackedHandle(nint resourceHandleAddress)
+    private bool RemoveTrackedScope(Dictionary<nint, TrackedResourceScopes> scopesByAddress, nint address)
     {
-        if (resourceHandleAddress == nint.Zero)
+        if (address == nint.Zero)
         {
             return false;
         }
 
         lock (_lock)
         {
-            return _handleScopes.Remove(resourceHandleAddress);
+            if (!scopesByAddress.TryGetValue(address, out TrackedResourceScopes? trackedScopes))
+            {
+                return false;
+            }
+
+            bool removed = trackedScopes.RedirectedScopes.Count > 0;
+            trackedScopes.RedirectedScopes.Clear();
+            RemoveAddressIfEmpty(scopesByAddress, address, trackedScopes);
+            return removed;
         }
     }
 
-    private TrackedHandleScopes GetOrAddTrackedScopes(nint resourceHandleAddress)
+    private static void RemoveAddressIfEmpty(
+        Dictionary<nint, TrackedResourceScopes> scopesByAddress,
+        nint address,
+        TrackedResourceScopes trackedScopes)
     {
-        if (_handleScopes.TryGetValue(resourceHandleAddress, out TrackedHandleScopes? trackedScopes))
+        if (trackedScopes.RootScopes.Count == 0 && trackedScopes.RedirectedScopes.Count == 0)
+        {
+            scopesByAddress.Remove(address);
+        }
+    }
+
+    private static TrackedResourceScopes GetOrAddTrackedScopes(
+        Dictionary<nint, TrackedResourceScopes> scopesByAddress,
+        nint address)
+    {
+        if (scopesByAddress.TryGetValue(address, out TrackedResourceScopes? trackedScopes))
         {
             return trackedScopes;
         }
 
-        trackedScopes = new TrackedHandleScopes();
-        _handleScopes.Add(resourceHandleAddress, trackedScopes);
+        trackedScopes = new TrackedResourceScopes();
+        scopesByAddress.Add(address, trackedScopes);
         return trackedScopes;
     }
 
-    private static void ValidateHandleRegistration(nint resourceHandleAddress, ObjectResourceScope handleScope)
+    private static void ValidateRegistration(nint address, ObjectResourceScope scope)
     {
-        if (resourceHandleAddress == nint.Zero)
+        if (address == nint.Zero)
         {
-            throw new ArgumentException("resource handle address must not be zero", nameof(resourceHandleAddress));
+            throw new ArgumentException("resource scope address must not be zero", nameof(address));
         }
 
-        if (handleScope.ResourceCollectionId.Length == 0 || handleScope.ResolvedPath.Length == 0)
+        if (scope.ResourceCollectionId.Length == 0 || scope.ResolvedPath.Length == 0)
         {
-            throw new ArgumentException("tracked handle scope must include collection id and resolved path", nameof(handleScope));
+            throw new ArgumentException("tracked resource scope must include collection id and resolved path", nameof(scope));
         }
     }
 
     private bool TryResolveSingleScope(
-        nint resourceHandleAddress,
-        TrackedHandleScopes trackedScopes,
-        out ObjectResourceScope handleScope)
+        nint address,
+        TrackedResourceScopes trackedScopes,
+        out ObjectResourceScope resolvedScope)
     {
-        handleScope = default;
+        resolvedScope = default;
         bool hasScope = false;
         foreach (ObjectResourceScope scope in trackedScopes.RootScopes.Values)
         {
-            if (!TryAcceptScope(resourceHandleAddress, scope, ref handleScope, ref hasScope))
+            if (!TryAcceptScope(address, scope, ref resolvedScope, ref hasScope))
             {
                 return false;
             }
@@ -246,7 +370,7 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
 
         foreach (ObjectResourceScope scope in trackedScopes.RedirectedScopes)
         {
-            if (!TryAcceptScope(resourceHandleAddress, scope, ref handleScope, ref hasScope))
+            if (!TryAcceptScope(address, scope, ref resolvedScope, ref hasScope))
             {
                 return false;
             }
@@ -256,7 +380,7 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
     }
 
     private bool TryAcceptScope(
-        nint resourceHandleAddress,
+        nint address,
         ObjectResourceScope scope,
         ref ObjectResourceScope currentScope,
         ref bool hasScope)
@@ -274,13 +398,13 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
         }
 
         _logger.LogDebug(
-            "skipping object resource scope for shared handle 0x{HandleAddress:X} because it has conflicting collection scopes",
-            (ulong)resourceHandleAddress);
+            "skipping object resource scope for shared address 0x{Address:X} because it has conflicting collection scopes",
+            (ulong)address);
         currentScope = default;
         return false;
     }
 
-    private void LogConflictingScopes(nint resourceHandleAddress, TrackedHandleScopes trackedScopes)
+    private void LogConflictingScopes(nint address, TrackedResourceScopes trackedScopes)
     {
         if (!HasConflictingScopes(trackedScopes))
         {
@@ -288,11 +412,11 @@ internal sealed class ObjectResourceTracker : IObjectResourceTracker
         }
 
         _logger.LogDebug(
-            "tracked object resource handle 0x{HandleAddress:X} has multiple collection scopes and dependent loads will not guess a collection",
-            (ulong)resourceHandleAddress);
+            "tracked object resource address 0x{Address:X} has multiple collection scopes and dependent loads will not guess a collection",
+            (ulong)address);
     }
 
-    private static bool HasConflictingScopes(TrackedHandleScopes trackedScopes)
+    private static bool HasConflictingScopes(TrackedResourceScopes trackedScopes)
     {
         bool hasScope = false;
         ObjectResourceScope currentScope = default;

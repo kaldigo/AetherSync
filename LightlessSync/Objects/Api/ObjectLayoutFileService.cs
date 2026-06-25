@@ -1,4 +1,4 @@
-using Dalamud.Plugin.Services;
+using LightlessSync.Objects.Filesystem.Configuration;
 using LightlessSync.Objects.Filesystem.Storage;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
@@ -44,13 +44,12 @@ internal sealed record ObjectLayoutImportPayload(
 internal sealed class ObjectLayoutFileService(
     ILogger<ObjectLayoutFileService> logger,
     IObjectLayoutManager layoutManager,
-    IObjectContextService contextService,
-    IDataManager gameData,
+    IObjectRuntimeLocationService locationService,
     IObjectFileSystem fileSystem,
     IObjectHousingModePolicy housingModePolicy,
     ObjectMakePlaceImportMapper makePlaceImportMapper) : IObjectLayoutFileService
 {
-    private readonly record struct ObjectLayoutImportSource(string Json, JsonElement Root, string Path);
+    private readonly record struct ObjectLayoutImportSource(JsonElement Root, string Path);
 
     private delegate bool ImportPayloadParser(ObjectLayoutImportSource source, out ObjectLayoutImportPayload payload, out string errorMessage);
 
@@ -124,7 +123,7 @@ internal sealed class ObjectLayoutFileService(
     {
         payload = null!;
 
-        var json = fileSystem.ReadAllText(path);
+        string json = fileSystem.ReadAllText(path);
         using var rootDocument = JsonDocument.Parse(json);
         var root = rootDocument.RootElement;
         if (!TryResolveImportParser(root, importKind, out var parser, out errorMessage))
@@ -132,7 +131,7 @@ internal sealed class ObjectLayoutFileService(
             return false;
         }
 
-        return parser(new ObjectLayoutImportSource(json, root, path), out payload, out errorMessage);
+        return parser(new ObjectLayoutImportSource(root, path), out payload, out errorMessage);
     }
 
     private bool TryParseObjectLayoutImportPayload(ObjectLayoutImportSource source, out ObjectLayoutImportPayload payload, out string errorMessage)
@@ -158,19 +157,26 @@ internal sealed class ObjectLayoutFileService(
     {
         payload = null!;
 
-        if (!TryDeserializeDocument(source.Json, "The selected MakePlace layout file is empty or invalid.", out ObjectMakePlaceLayoutDocument? document, out errorMessage))
+        if (!TryDeserializeDocument(source.Root, "The selected MakePlace layout file is empty or invalid.", out ObjectMakePlaceLayoutDocument? document, out errorMessage))
         {
             return false;
         }
 
-        var currentContext = contextService.GetCurrentCreationContext();
-        if (!ObjectHousingTerritoryUtility.TryResolveIndoorHouseSize(gameData, currentContext.TerritoryId, out var currentHouseSize))
+        ObjectRuntimeLocationContext currentLocation = locationService.GetCurrentContext();
+        if (currentLocation.Housing.CurrentArea != ObjectHousingArea.Indoor
+            || currentLocation.Housing.CurrentSize is not { } currentSize)
         {
             errorMessage = "MakePlace furniture import currently requires standing in an indoor housing territory.";
             return false;
         }
 
-        return makePlaceImportMapper.TryBuildImportPayload(document!, source.Path, currentContext, currentHouseSize, out payload, out errorMessage);
+        return makePlaceImportMapper.TryBuildImportPayload(
+            document!,
+            source.Path,
+            currentLocation.CreationContext,
+            currentSize.ToString(),
+            out payload,
+            out errorMessage);
     }
 
     private ObjectLayoutFileImportResult CreateImportedLayout(ObjectLayoutImportPayload payload)
@@ -240,13 +246,13 @@ internal sealed class ObjectLayoutFileService(
     }
 
     private static bool TryDeserializeDocument<TDocument>(
-        string json,
+        JsonElement root,
         string invalidMessage,
         out TDocument? document,
         out string errorMessage)
         where TDocument : class
     {
-        document = JsonSerializer.Deserialize<TDocument>(json, ObjectLayoutJsonSerializer.JsonOptions);
+        document = root.Deserialize<TDocument>(ObjectLayoutJsonSerializer.JsonOptions);
         if (document is not null)
         {
             errorMessage = string.Empty;

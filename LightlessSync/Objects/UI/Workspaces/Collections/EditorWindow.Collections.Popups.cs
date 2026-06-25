@@ -24,7 +24,7 @@ internal sealed partial class EditorWindow
             return;
         }
 
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var popupMargin = Scaled(8f);
         var popupSize = ScaledVector(760f, 440f);
         var popupPos = ResolveObjectCollectionPopupPosition(

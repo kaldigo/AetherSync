@@ -112,6 +112,11 @@ internal interface ISceneObject : IDisposable
     /// <param name="radius">the resolved clearance radius when available</param>
     /// <returns>true when a clearance radius was available</returns>
     bool TryGetPlacementClearanceRadius(out float radius);
+
+    /// <summary>
+    /// gets native placement surfaces exposed by this scene object
+    /// </summary>
+    ObjectPlacementSurfaceSupport PlacementSurfaceSupport { get; }
 }
 
 internal struct DeferredVisualState
@@ -178,6 +183,7 @@ internal abstract class SceneObject : ISceneObject
 
     public abstract ObjectKind Kind { get; }
     public virtual bool NeedsFrameworkUpdates => false;
+    public virtual ObjectPlacementSurfaceSupport PlacementSurfaceSupport => ObjectPlacementSurfaceSupport.None;
     public abstract nint Address { get; }
 
     protected SceneObject(IFramework framework, ILogger logger, ObjectSnapshot snapshot)

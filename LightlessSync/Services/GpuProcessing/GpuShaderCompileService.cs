@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using SharpDX.D3DCompiler;
@@ -35,22 +34,12 @@ internal static class GpuShaderCompileService
         string entryPoint,
         string profile)
     {
-        var shaderFlags = ShaderFlags.OptimizationLevel3;
-#if DEBUG
-        shaderFlags |= ShaderFlags.Debug;
-#else
-        if (Debugger.IsAttached)
-        {
-            shaderFlags |= ShaderFlags.Debug;
-        }
-#endif
-
         var shaderSource = LoadShaderSource(resourceAnchorType, resourceName);
         using var compilation = ShaderBytecode.Compile(
             shaderSource,
             entryPoint,
             profile,
-            shaderFlags,
+            ShaderFlags.OptimizationLevel3,
             EffectFlags.None);
 
         if (compilation is null)

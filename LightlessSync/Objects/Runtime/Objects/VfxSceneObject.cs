@@ -21,7 +21,7 @@ internal sealed unsafe class VfxSceneObject : DrawSceneObject
     private readonly IObjectResourceTracker _resourceTracker;
     private bool _needsVisualReplay;
     private bool _needsInitialVisualReplay = true;
-    private ObjectResourceHandleRegistration _rootHandleRegistration;
+    private ObjectResourceRegistration _rootHandleRegistration;
 
     public override ObjectKind Kind
         => ObjectKind.Vfx;
@@ -216,7 +216,7 @@ internal sealed unsafe class VfxSceneObject : DrawSceneObject
         }
 
         var currentRootHandle = ResolveRootHandleAddress(_vfxObject);
-        _rootHandleRegistration.Update(
+        _rootHandleRegistration.UpdateRootHandle(
             _resourceTracker,
             currentRootHandle,
             new ObjectResourceScope(snapshot.CollectionId, _vfxPath));

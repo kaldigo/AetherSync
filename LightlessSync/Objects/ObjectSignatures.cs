@@ -86,7 +86,7 @@ internal static unsafe class ObjectSignatures
     public const string ContextPushBackCommand =
         "E8 ?? ?? ?? ?? 8B 6E 6C";
 
-    public const int SharedGroupResourceEventListenerVtableRva = 0x2175B70;
+    public const int SharedGroupResourceEventListenerVtableRva = 0x21761B0;
     public const int ResourceEventListenerLoadVfuncIndex = 3;
 
     private static readonly SignatureScanTarget[] SignatureScanTargets =
@@ -133,8 +133,6 @@ internal static unsafe class ObjectSignatures
         new((nint)ModelResourceHandle.MemberFunctionPointers.LoadMaterials, "object model material resource load");
     public static readonly AddressHookTarget ResourceHandleIncRef =
         new((nint)ResourceHandle.MemberFunctionPointers.IncRef, "object resource handle add reference");
-    public static readonly AddressHookTarget ResourceHandleDecRef =
-        new((nint)ResourceHandle.MemberFunctionPointers.DecRef, "object resource handle release");
     public static readonly AddressHookTarget SchedulerTimelineLoadResources =
         new((nint)SchedulerTimeline.MemberFunctionPointers.LoadTimelineResources, "object scheduler timeline load resources");
     public static readonly AddressHookTarget BgObjectAnimationLoad =
@@ -265,7 +263,6 @@ internal static unsafe class ObjectSignatures
         MaterialShaderLoad,
         ModelResourceLoadMaterials,
         ResourceHandleIncRef,
-        ResourceHandleDecRef,
         SchedulerTimelineLoadResources,
         BgObjectAnimationLoad,
         LayoutSharedGroupInsertObject,

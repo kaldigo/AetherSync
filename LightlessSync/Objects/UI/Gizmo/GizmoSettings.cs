@@ -10,10 +10,10 @@ internal sealed class GizmoSettings
 
     public static readonly ObjectBoundsSelectedColors DefaultSelectedBoundsColors =
         new(
-            BgObject: EditorColors.LightlessOrange,
-            Furniture: EditorColors.LightlessBlue,
-            Light: EditorColors.LightlessGreen,
-            Vfx: EditorColors.LightlessYellow);
+            BgObject: EditorColors.AccentOrange,
+            Furniture: EditorColors.AccentBlue,
+            Light: EditorColors.AccentGreen,
+            Vfx: EditorColors.AccentYellow);
 
     public static readonly ObjectBoundsInteractionSettings DefaultBoundsInteractionSettings =
         new(

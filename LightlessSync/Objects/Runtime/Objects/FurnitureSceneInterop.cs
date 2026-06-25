@@ -15,8 +15,6 @@ namespace LightlessSync.Objects.Runtime;
 
 internal static unsafe class FurnitureSceneInterop
 {
-    private const int SharedGroupReadyVtableSlot = 22;
-
     public static void AppendSelectionDraws(SharedGroupLayoutInstance* instance, ObjectSnapshot snapshot, ObjectSelectionCollector collector)
     {
         if (instance == null)
@@ -31,12 +29,12 @@ internal static unsafe class FurnitureSceneInterop
     {
         ObjectLayoutInterop.ApplyTransform(instance, snapshot.Transform);
         ObjectLayoutInterop.ApplyVisibilityState((ILayoutInstance*)instance, snapshot.Visible);
-        ObjectLayoutInterop.RefreshVisualSharedGroupState(instance);
+        _ = ObjectLayoutInterop.TryRefreshVisualSharedGroupState(instance);
     }
 
     public static bool TryApplyVisualState(ILogger logger, SharedGroupLayoutInstance* instance, FurnitureModel furnitureModel)
     {
-        if (!IsSharedGroupReady(instance))
+        if (!ObjectLayoutInterop.IsSharedGroupReady(instance))
         {
             return false;
         }
@@ -67,23 +65,6 @@ internal static unsafe class FurnitureSceneInterop
 
     private static bool HasChildInstances(SharedGroupLayoutInstance* instance)
         => (nint)instance->Instances.Instances.First != (nint)instance->Instances.Instances.Last;
-
-    public static bool IsSharedGroupReady(SharedGroupLayoutInstance* instance)
-    {
-        if (instance == null)
-        {
-            return false;
-        }
-
-        var vtable = *(nint**)instance;
-        if (vtable == null)
-        {
-            return false;
-        }
-
-        var readyFunction = (delegate* unmanaged<SharedGroupLayoutInstance*, byte>)vtable[SharedGroupReadyVtableSlot];
-        return readyFunction != null && readyFunction(instance) != 0;
-    }
 
     private static bool TryApplyTransparency(SharedGroupLayoutInstance* instance, float transparency)
     {

@@ -1,5 +1,4 @@
 using LightlessSync.Objects.Utils;
-using Penumbra.String.Classes;
 using System.Collections.Immutable;
 
 namespace LightlessSync.Objects.Resources;
@@ -12,52 +11,35 @@ internal enum ObjectLocalFileKind
     Sound,
 }
 
-internal readonly record struct ObjectLocalFileInfo(string NormalizedPath, ObjectLocalFileKind Kind, ulong Crc64)
-{
-    public bool HasCrc
-        => Kind != ObjectLocalFileKind.DirectRead;
-
-    public static ObjectLocalFileInfo FromPath(string normalizedLocalFilePath, ObjectLocalFileKind kind)
-        => new(
-            normalizedLocalFilePath,
-            kind,
-            kind == ObjectLocalFileKind.DirectRead ? 0 : new FullPath(normalizedLocalFilePath).Crc64);
-}
-
 internal sealed class ObjectLocalFileTracker : IDisposable
 {
     private readonly record struct CollectionLocalFileSnapshot(
         long Revision,
-        IReadOnlyDictionary<ulong, ObjectLocalFileKind> Crc,
         IReadOnlySet<string> Paths);
 
     private readonly IObjectResolvedCollectionStore _collectionStore;
-    private readonly Func<string, ObjectLocalFileInfo?> _tryCreateLocalFileInfo;
+    private readonly Func<string, string?> _tryNormalizeLocalFilePath;
     private readonly Lock _stateLock = new();
     private readonly Dictionary<string, CollectionLocalFileSnapshot> _localFilesByCollection = new(StringComparer.OrdinalIgnoreCase);
     private readonly ObjectDisposalState _disposeState = new();
-    private ImmutableDictionary<ulong, ObjectLocalFileKind> _activeCrc = ImmutableDictionary<ulong, ObjectLocalFileKind>.Empty;
     private ImmutableHashSet<string> _activePaths = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
 
     public ObjectLocalFileTracker(
         IObjectResolvedCollectionStore collectionStore,
-        Func<string, ObjectLocalFileInfo?> tryCreateLocalFileInfo)
+        Func<string, string?> tryNormalizeLocalFilePath)
     {
         _collectionStore = collectionStore;
-        _tryCreateLocalFileInfo = tryCreateLocalFileInfo;
+        _tryNormalizeLocalFilePath = tryNormalizeLocalFilePath;
 
         _collectionStore.CollectionChanged += HandleCollectionChanged;
         Refresh();
     }
 
-    public bool TryGet(ulong crc64, out ObjectLocalFileKind kind)
-        => Volatile.Read(ref _activeCrc).TryGetValue(crc64, out kind);
-
     public bool ContainsLocalFilePath(string normalizedLocalFilePath)
     {
-        ObjectLocalFileInfo? localFileInfo = _tryCreateLocalFileInfo(normalizedLocalFilePath);
-        return localFileInfo is { } info
-            && Volatile.Read(ref _activePaths).Contains(info.NormalizedPath);
+        string? localFilePath = _tryNormalizeLocalFilePath(normalizedLocalFilePath);
+        return localFilePath is not null
+            && Volatile.Read(ref _activePaths).Contains(localFilePath);
     }
 
     public void Refresh()
@@ -175,26 +157,18 @@ internal sealed class ObjectLocalFileTracker : IDisposable
         lock (_stateLock)
         {
             _localFilesByCollection.Clear();
-            Volatile.Write(ref _activeCrc, ImmutableDictionary<ulong, ObjectLocalFileKind>.Empty);
             Volatile.Write(ref _activePaths, ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase));
         }
     }
 
     private void PublishLocked()
     {
-        ImmutableDictionary<ulong, ObjectLocalFileKind>.Builder builder = ImmutableDictionary.CreateBuilder<ulong, ObjectLocalFileKind>();
         ImmutableHashSet<string>.Builder paths = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
         foreach (CollectionLocalFileSnapshot snapshot in _localFilesByCollection.Values)
         {
-            foreach ((ulong crc64, ObjectLocalFileKind kind) in snapshot.Crc)
-            {
-                builder[crc64] = kind;
-            }
-
             paths.UnionWith(snapshot.Paths);
         }
 
-        Volatile.Write(ref _activeCrc, builder.ToImmutable());
         Volatile.Write(ref _activePaths, paths.ToImmutable());
     }
 
@@ -215,7 +189,6 @@ internal sealed class ObjectLocalFileTracker : IDisposable
 
     private CollectionLocalFileSnapshot BuildCollectionLocalFiles(ObjectCollectionResolveData collection)
     {
-        Dictionary<ulong, ObjectLocalFileKind> collectionCrc = [];
         HashSet<string> collectionPaths = new(StringComparer.OrdinalIgnoreCase);
         foreach (ObjectResolvedPath resolvedPath in collection.Redirects.Values)
         {
@@ -224,35 +197,15 @@ internal sealed class ObjectLocalFileTracker : IDisposable
                 continue;
             }
 
-            ObjectLocalFileInfo? localFileInfo = _tryCreateLocalFileInfo(resolvedPath.Path);
-            if (localFileInfo is not { } info)
+            string? localFilePath = _tryNormalizeLocalFilePath(resolvedPath.Path);
+            if (localFilePath is null)
             {
                 continue;
             }
 
-            AddLocalFileInfo(collection, collectionCrc, collectionPaths, info);
+            collectionPaths.Add(localFilePath);
         }
 
-        return new CollectionLocalFileSnapshot(collection.Revision, collectionCrc, collectionPaths);
-    }
-
-    private static void AddLocalFileInfo(
-        ObjectCollectionResolveData collection,
-        IDictionary<ulong, ObjectLocalFileKind> collectionCrc,
-        ISet<string> collectionPaths,
-        ObjectLocalFileInfo info)
-    {
-        collectionPaths.Add(info.NormalizedPath);
-        if (!info.HasCrc)
-        {
-            return;
-        }
-
-        collectionCrc[info.Crc64] = info.Kind;
-        string scopedPath = ObjectScopedResourcePathUtility.Create(collection.ResourceScopeId, info.NormalizedPath);
-        if (scopedPath.Length > 0)
-        {
-            collectionCrc[new FullPath(scopedPath).Crc64] = info.Kind;
-        }
+        return new CollectionLocalFileSnapshot(collection.Revision, collectionPaths);
     }
 }

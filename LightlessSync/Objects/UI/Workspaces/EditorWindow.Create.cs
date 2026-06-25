@@ -94,7 +94,7 @@ internal sealed partial class EditorWindow
             {
                 DrawCheckboxRow("bgobjectCreateVisible", "Visible", ref _bgObjectCreate.Visible);
                 DrawCheckboxRow("bgobjectCreateCoveredFromRain", "Covered From Rain", ref _bgObjectCreate.IsCoveredFromRain);
-                DrawDragFloat3Row("bgobjectCreateScale", "Scale", ref _bgObjectCreate.Scale, 0.01f, 0.01f, 100f, "%.3f");
+                DrawScaleClipboardRow("bgobjectCreateScale", ref _bgObjectCreate.Scale);
                 DrawSliderFloatRow("bgobjectCreateTransparency", "Transparency", ref _bgObjectCreate.Transparency, 0f, 1f, "%.3f");
                 DrawCompactSettingsLabelCell("Dye Color");
                 var dyeColor = _bgObjectCreate.DyeColor;
@@ -170,7 +170,7 @@ internal sealed partial class EditorWindow
                 if (furnitureSettingsTable)
                 {
                     DrawCheckboxRow("furnitureCreateVisible", "Visible", ref _furnitureCreate.Visible);
-                    DrawDragFloat3Row("furnitureCreateScale", "Scale", ref _furnitureCreate.Scale, 0.01f, 0.01f, 100f, "%.3f");
+                    DrawScaleClipboardRow("furnitureCreateScale", ref _furnitureCreate.Scale);
                     DrawSliderFloatRow("furnitureCreateTransparency", "Transparency", ref _furnitureCreate.Transparency, 0f, 1f, "%.3f");
                     var outlineColor = _furnitureCreate.OutlineColor;
                     if (DrawEnumRow("furnitureCreateOutlineColor", "Outline Color", outlineColor, DrawOutlineColorLabel, ref outlineColor))
@@ -354,7 +354,7 @@ internal sealed partial class EditorWindow
                 _vfxCreate.VfxPath = vfxPath;
             }
 
-            DrawDragFloat3Row("vfxCreateScale", "Scale", ref _vfxCreate.Scale, 0.01f, 0.01f, 100f, "%.3f");
+            DrawScaleClipboardRow("vfxCreateScale", ref _vfxCreate.Scale);
 
             DrawCompactSettingsLabelCell("Tint");
             var color = _vfxCreate.Color;

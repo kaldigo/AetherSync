@@ -31,6 +31,7 @@ internal sealed class SettingsCatalog
                 new(SettingsTab.Assets, "Assets", "asset capture catalog runtime observer cache"),
                 new(SettingsTab.Housing, "Housing", "housing house furniture furnishing culling display visibility mode limit"),
                 new(SettingsTab.Layouts, "Layouts", "layout layouts save autosave recovery draft workspace"),
+                new(SettingsTab.Ui, "UI", "ui interface splash screen startup window"),
                 new(SettingsTab.Drawing, "Rendering", "viewport rendering drawing bounds gizmo native imgui depth occlusion"),
             ],
             [
@@ -76,6 +77,16 @@ internal sealed class SettingsCatalog
                     [
                         SettingEntries.CreateLayoutAutosaveEnabled(),
                         SettingEntries.CreateLayoutAutosaveInterval(),
+                    ]),
+                new(
+                    SettingsTab.Ui,
+                    "splashScreen",
+                    FontAwesomeIcon.Book,
+                    "Splash Screen",
+                    "Controls the splash screen behaviour.",
+                    "ui interface splash screen startup start open",
+                    [
+                        SettingEntries.CreateSplashScreenOnStartup(),
                     ]),
                 new(
                     SettingsTab.Drawing,

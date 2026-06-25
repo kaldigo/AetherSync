@@ -11,7 +11,16 @@ internal sealed record ObjectBoundsSnapshot(
     Vector3 Max,
     OrientedBounds? LocalBounds,
     float? PlacementClearanceRadius,
+    ObjectPlacementSurfaceSupport PlacementSurfaceSupport,
     ObjectOverlayShapeSnapshot? OverlayShape);
+
+[Flags]
+internal enum ObjectPlacementSurfaceSupport
+{
+    None = 0,
+    Tabletop = 1 << 0,
+    Wall = 1 << 1,
+}
 
 internal enum ObjectOverlayShapeKind
 {

@@ -1,8 +1,11 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Plugin.Services;
 using System.Numerics;
 
 namespace LightlessSync.UI.Style;
@@ -10,7 +13,7 @@ namespace LightlessSync.UI.Style;
 /// <summary>
 /// A reusable animated header component with a gradient background, some funny stars, and shooting star effects to match the lightless void theme a bit.
 /// </summary>
-public class AnimatedHeader
+public class AnimatedHeader : IDisposable
 {
     private struct Particle
     {
@@ -25,10 +28,11 @@ public class AnimatedHeader
         public int TrailCount;
         public float Twinkle;
         public float Depth;
-        public float Hue;
+        public Vector4 Color;
     }
 
     private readonly record struct StaticStar(Vector2 RelativePosition, float Brightness);
+    private readonly record struct StaticBackgroundCacheKey(int Width, int Height, float Scale, bool DrawStars, Vector4 TopColor, Vector4 BottomColor, Vector4 StarColor);
 
     private enum ParticleType
     {
@@ -41,6 +45,8 @@ public class AnimatedHeader
     private float _particleSpawnTimer;
     private readonly Random _random = new();
     private Vector2 _lastStaticStarSize = Vector2.Zero;
+    private IDalamudTextureWrap? _staticBackgroundTexture;
+    private StaticBackgroundCacheKey _staticBackgroundKey;
 
     private const float _particleSpawnInterval = 0.2f;
     private const int _maxParticles = 50;
@@ -74,6 +80,12 @@ public class AnimatedHeader
     /// <param name="width">Width of the header</param>
     /// <param name="drawContent">Action to draw custom content inside the header</param>
     public void Draw(float width, Action<Vector2, Vector2> drawContent)
+        => DrawCore(width, null, drawContent);
+
+    public void DrawCached(float width, ITextureProvider textureProvider, Action<Vector2, Vector2> drawContent)
+        => DrawCore(width, textureProvider, drawContent);
+
+    private void DrawCore(float width, ITextureProvider? textureProvider, Action<Vector2, Vector2> drawContent)
     {
         var windowPos = ImGui.GetWindowPos();
         var windowPadding = ImGui.GetStyle().WindowPadding;
@@ -82,7 +94,10 @@ public class AnimatedHeader
         var headerEnd = headerStart + new Vector2(width, Height);
         var extendedParticleSize = new Vector2(width, Height + _extendedParticleHeight);
 
-        DrawGradientBackground(headerStart, headerEnd);
+        if (textureProvider is null || !DrawCachedStaticBackground(headerStart, headerEnd, textureProvider))
+        {
+            DrawGradientBackground(headerStart, headerEnd);
+        }
         
         if (EnableParticles)
         {
@@ -96,6 +111,150 @@ public class AnimatedHeader
             DrawBottomGradient(headerStart, headerEnd, width);
         }
     }
+
+    private bool DrawCachedStaticBackground(Vector2 headerStart, Vector2 headerEnd, ITextureProvider textureProvider)
+    {
+        var size = headerEnd - headerStart;
+        if (size.X <= 0f || size.Y <= 0f)
+        {
+            return false;
+        }
+
+        var top = ResolveColor(TopColorKey, TopColor);
+        var bottom = ResolveColor(BottomColorKey, BottomColor);
+        var starBase = ResolveColor(StaticStarColorKey, StaticStarColor);
+        var key = new StaticBackgroundCacheKey(
+            (int)MathF.Ceiling(size.X),
+            (int)MathF.Ceiling(size.Y),
+            ImGuiHelpers.GlobalScale,
+            EnableParticles,
+            top,
+            bottom,
+            starBase);
+
+        try
+        {
+            EnsureStaticBackgroundTexture(key, textureProvider);
+        }
+        catch (Exception)
+        {
+            _staticBackgroundTexture?.Dispose();
+            _staticBackgroundTexture = null;
+            return false;
+        }
+
+        if (_staticBackgroundTexture is null)
+        {
+            return false;
+        }
+
+        ImGui.GetWindowDrawList().AddImage(_staticBackgroundTexture.Handle, headerStart, headerEnd);
+        return true;
+    }
+
+    private void EnsureStaticBackgroundTexture(in StaticBackgroundCacheKey key, ITextureProvider textureProvider)
+    {
+        if (_staticBackgroundTexture != null && key.Equals(_staticBackgroundKey))
+        {
+            return;
+        }
+
+        _staticBackgroundTexture?.Dispose();
+        _staticBackgroundTexture = null;
+
+        EnsureStaticStars(new Vector2(key.Width, key.Height));
+        var pixels = RasterizeStaticBackground(key);
+        _staticBackgroundTexture = textureProvider.CreateFromRaw(
+            new RawImageSpecification(key.Width, key.Height, 28),
+            pixels,
+            "LightlessSync.AnimatedHeader.StaticBackground");
+        _staticBackgroundKey = key;
+    }
+
+    private byte[] RasterizeStaticBackground(in StaticBackgroundCacheKey key)
+    {
+        var pixels = new byte[key.Width * key.Height * 4];
+        for (var y = 0; y < key.Height; y++)
+        {
+            var t = key.Height <= 1 ? 0f : y / (key.Height - 1f);
+            var color = Vector4.Lerp(key.TopColor, key.BottomColor, t);
+            for (var x = 0; x < key.Width; x++)
+            {
+                WritePixel(pixels, key.Width, x, y, color);
+            }
+        }
+
+        if (!key.DrawStars)
+        {
+            return pixels;
+        }
+
+        foreach (var star in _staticStars)
+        {
+            var starColor = key.StarColor with { W = key.StarColor.W * star.Brightness };
+            BlendCircle(pixels, key.Width, key.Height, star.RelativePosition, 1.05f * key.Scale, starColor);
+        }
+
+        return pixels;
+    }
+
+    private static void WritePixel(byte[] pixels, int width, int x, int y, Vector4 color)
+    {
+        var offset = ((y * width) + x) * 4;
+        pixels[offset] = ToByte(color.X);
+        pixels[offset + 1] = ToByte(color.Y);
+        pixels[offset + 2] = ToByte(color.Z);
+        pixels[offset + 3] = ToByte(color.W);
+    }
+
+    private static void BlendPixel(byte[] pixels, int width, int height, int x, int y, Vector4 color)
+    {
+        if ((uint)x >= (uint)width || (uint)y >= (uint)height)
+        {
+            return;
+        }
+
+        var offset = ((y * width) + x) * 4;
+        var sourceAlpha = Math.Clamp(color.W, 0f, 1f);
+        var destAlpha = pixels[offset + 3] / 255f;
+        var outputAlpha = sourceAlpha + (destAlpha * (1f - sourceAlpha));
+        if (outputAlpha <= 0f)
+        {
+            return;
+        }
+
+        pixels[offset] = ToByte(((color.X * sourceAlpha) + ((pixels[offset] / 255f) * destAlpha * (1f - sourceAlpha))) / outputAlpha);
+        pixels[offset + 1] = ToByte(((color.Y * sourceAlpha) + ((pixels[offset + 1] / 255f) * destAlpha * (1f - sourceAlpha))) / outputAlpha);
+        pixels[offset + 2] = ToByte(((color.Z * sourceAlpha) + ((pixels[offset + 2] / 255f) * destAlpha * (1f - sourceAlpha))) / outputAlpha);
+        pixels[offset + 3] = ToByte(outputAlpha);
+    }
+
+    private static void BlendCircle(byte[] pixels, int width, int height, Vector2 center, float radius, Vector4 color)
+    {
+        radius = MathF.Max(0.5f, radius);
+        var minX = Math.Max(0, (int)MathF.Floor(center.X - radius - 1f));
+        var maxX = Math.Min(width - 1, (int)MathF.Ceiling(center.X + radius + 1f));
+        var minY = Math.Max(0, (int)MathF.Floor(center.Y - radius - 1f));
+        var maxY = Math.Min(height - 1, (int)MathF.Ceiling(center.Y + radius + 1f));
+
+        for (var y = minY; y <= maxY; y++)
+        {
+            for (var x = minX; x <= maxX; x++)
+            {
+                var distance = Vector2.Distance(new Vector2(x + 0.5f, y + 0.5f), center);
+                var coverage = Math.Clamp(radius - distance + 0.5f, 0f, 1f);
+                if (coverage <= 0f)
+                {
+                    continue;
+                }
+
+                BlendPixel(pixels, width, height, x, y, color with { W = color.W * coverage });
+            }
+        }
+    }
+
+    private static byte ToByte(float value)
+        => (byte)(Math.Clamp(value, 0f, 1f) * 255f);
 
     /// <summary>
     /// Draws a simple animated header with title and subtitle.
@@ -393,30 +552,27 @@ public class AnimatedHeader
                         bannerStart + particle.TrailBuffer[prevIdx],
                         bannerStart + particle.TrailBuffer[currIdx],
                         ImGui.GetColorU32(baseColor with { W = glowAlpha }),
-                        trailWidth + 4f
-                    );
+                        trailWidth + 4f);
 
                     drawList.AddLine(
                         bannerStart + particle.TrailBuffer[prevIdx],
                         bannerStart + particle.TrailBuffer[currIdx],
                         ImGui.GetColorU32(baseColor with { W = trailAlpha }),
-                        trailWidth
-                    );
+                        trailWidth);
                 }
             }
             else if (particle.Type == ParticleType.TwinklingStar)
             {
-                DrawTwinklingStar(drawList, screenPos, particle.Size, particle.Hue, finalAlpha, particle.Depth);
+                DrawTwinklingStar(drawList, screenPos, particle.Size, particle.Color, finalAlpha, particle.Depth);
             }
 
             _particles[i] = particle;
         }
     }
 
-    private static void DrawTwinklingStar(ImDrawListPtr drawList, Vector2 position, float size, float hue, float alpha, float depth)
+    private static void DrawTwinklingStar(ImDrawListPtr drawList, Vector2 position, float size, Vector4 baseColor, float alpha, float depth)
     {
-        var color = HslToRgb(hue, 1.0f, 0.85f);
-        color.W = alpha;
+        var color = baseColor with { W = alpha };
 
         drawList.AddCircleFilled(position, size, ImGui.GetColorU32(color));
 
@@ -495,7 +651,7 @@ public class AnimatedHeader
             TrailCount = 0,
             Twinkle = (float)_random.NextDouble() * MathF.PI * 2,
             Depth = depth,
-            Hue = hue
+            Color = HslToRgb(hue, 1.0f, 0.85f)
         });
     }
 
@@ -521,7 +677,7 @@ public class AnimatedHeader
             TrailCount = 0,
             Twinkle = 0,
             Depth = 1.0f,
-            Hue = 270f
+            Color = HslToRgb(270f, 1.0f, 0.85f)
         });
     }
     private static Vector4 ResolveColor(string? key, Vector4 fallback)
@@ -539,6 +695,12 @@ public class AnimatedHeader
     {
         _particles.Clear();
         _particleSpawnTimer = 0f;
+    }
+
+    public void Dispose()
+    {
+        _staticBackgroundTexture?.Dispose();
+        _staticBackgroundTexture = null;
     }
 }
 

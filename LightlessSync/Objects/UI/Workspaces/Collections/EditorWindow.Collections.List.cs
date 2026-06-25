@@ -1,8 +1,9 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
-using ImSharp;
 using LightlessSync.Objects.Collections;
+using LightlessSync.Objects.UI.Components;
+using LightlessSync.UI.Optimization;
 using System.Numerics;
 using static LightlessSync.Objects.UI.Components.CollectionStatusUi;
 using static LightlessSync.Objects.UI.Components.EditorCard;
@@ -24,7 +25,7 @@ internal sealed partial class EditorWindow
         IReadOnlyList<ObjectCollectionSnapshot> collections,
         ObjectCollectionSnapshot? selectedCollection)
     {
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var actionButtonEdge = ResolveActionIconButtonEdge(FontAwesomeIcon.Swatchbook, FontAwesomeIcon.Trash);
         var actionWidth = ResolveActionStripWidth(actionButtonEdge, 2);
 
@@ -44,7 +45,7 @@ internal sealed partial class EditorWindow
                     accent,
                     () =>
                     {
-                        if (DrawAccentIconButton("objectCollectionCreate", FontAwesomeIcon.Swatchbook, "Create a new collection", EditorColors.LightlessPurple, actionButtonEdge))
+                        if (DrawAccentIconButton("objectCollectionCreate", FontAwesomeIcon.Swatchbook, "Create a new collection", EditorColors.AccentPurple, actionButtonEdge))
                         {
                             QueueCreateObjectCollectionPopup();
                         }
@@ -68,12 +69,14 @@ internal sealed partial class EditorWindow
         var padding = ResolveObjectListCardPadding();
         var itemSpacingY = ResolveObjectListItemSpacingY();
         var innerHeight = ResolveObjectListCardInnerHeight(padding, itemSpacingY);
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = Scaled(8f);
 
         DrawPanelCard(
             "objectCollectionsListCard",
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            Scaled(8f),
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
@@ -84,7 +87,10 @@ internal sealed partial class EditorWindow
                 }
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child("##objectCollectionsListScroll", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    "##objectCollectionsListScroll",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (!child)
                 {
                     return;
@@ -93,21 +99,10 @@ internal sealed partial class EditorWindow
                 ImGui.Dummy(new Vector2(0f, itemSpacingY));
 
                 var itemHeight = ResolveObjectListEntryHeight();
-                using var zeroItemSpacing = ImRaii.PushStyle(
-                    ImGuiStyleVar.ItemSpacing,
-                    new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-                using var clipper = new Im.ListClipper(collections.Count, itemHeight + itemSpacingY);
-                while (clipper.Step())
-                {
-                    for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
-                    {
-                        DrawObjectCollectionListEntry(collections[index], itemHeight);
-                        if (index + 1 < collections.Count)
-                        {
-                            ImGui.Dummy(new Vector2(0f, itemSpacingY));
-                        }
-                    }
-                }
+                UiVirtualList.Draw(
+                    collections,
+                    UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
+                    (collection, _) => DrawObjectCollectionListEntry(collection, itemHeight));
             });
     }
 

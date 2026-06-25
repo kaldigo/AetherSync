@@ -18,8 +18,15 @@ internal readonly record struct SharedGroupChildState(nint First, nint Last);
 /// </summary>
 internal static unsafe class ObjectLayoutInterop
 {
+    private const int SharedGroupReadyVtableSlot = 22;
     private const int LayoutGetWorldBoundsVtableSlot = 73;
     private const int LayoutGetTransformExtentsVtableSlot = 74;
+    private const int SharedGroupPlacementCategoryOffset = 0x00;
+    private const int SharedGroupPlacementFlagsOffset = 0xC4;
+    private const byte SharedGroupTabletopCategory = 0x0E;
+    private const byte SharedGroupWallCategory = 0x0F;
+    private const ushort SharedGroupTabletopPlacementFlag = 0x0400;
+    private const ushort SharedGroupWallPlacementFlag = 0x0800;
 
     [StructLayout(LayoutKind.Explicit, Size = 0x50)]
     private struct LayoutTransformExtents
@@ -69,20 +76,44 @@ internal static unsafe class ObjectLayoutInterop
     }
 
     /// <summary>
-    /// Refreshes visual sgb children after load or insert work.
+    /// Checks whether a sgb has finished native child setup.
     /// </summary>
-    /// <param name="instance">the sgb layout instance to update.</param>
-    public static void RefreshVisualSharedGroupState(SharedGroupLayoutInstance* instance)
+    /// <param name="instance">the sgb layout instance to inspect.</param>
+    /// <returns>true when the native sgb reports ready.</returns>
+    public static bool IsSharedGroupReady(SharedGroupLayoutInstance* instance)
     {
         if (instance == null)
         {
-            return;
+            return false;
+        }
+
+        var vtable = *(nint**)instance;
+        if (vtable == null)
+        {
+            return false;
+        }
+
+        var readyFunction = (delegate* unmanaged<SharedGroupLayoutInstance*, byte>)vtable[SharedGroupReadyVtableSlot];
+        return readyFunction != null && readyFunction(instance) != 0;
+    }
+
+    /// <summary>
+    /// Refreshes visual sgb children after native child setup is ready.
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to update.</param>
+    /// <returns>true when refresh was applied.</returns>
+    public static bool TryRefreshVisualSharedGroupState(SharedGroupLayoutInstance* instance)
+    {
+        if (!IsSharedGroupReady(instance))
+        {
+            return false;
         }
 
         instance->Instances.ApplyTransforms();
         ((ILayoutInstance*)instance)->SetColliderActive(false);
         instance->Instances.SetCollidersActive(false);
         RefreshNestedVisualSharedGroupState(&instance->Instances);
+        return true;
     }
 
     /// <summary>
@@ -230,6 +261,39 @@ internal static unsafe class ObjectLayoutInterop
         return TryGetPlacementClearanceRadius(ResolveSharedGroupPlacementInstance(instance), out radius);
     }
 
+    /// <summary>
+    /// gets native placement surface support for one sgb
+    /// </summary>
+    /// <param name="instance">the sgb layout instance to inspect</param>
+    /// <returns>the placement surfaces exposed by the shared group</returns>
+    public static ObjectPlacementSurfaceSupport GetSharedGroupPlacementSurfaceSupport(SharedGroupLayoutInstance* instance)
+    {
+        if (instance == null || instance->StainInfo == null)
+        {
+            return ObjectPlacementSurfaceSupport.None;
+        }
+
+        byte* stainInfo = (byte*)instance->StainInfo;
+        byte category = stainInfo[SharedGroupPlacementCategoryOffset];
+        ushort placementFlags = *(ushort*)(stainInfo + SharedGroupPlacementFlagsOffset);
+        ObjectPlacementSurfaceSupport support = ObjectPlacementSurfaceSupport.None;
+
+        // native housing placement reads category +0 and the high flags byte at +0xc5
+        if (category == SharedGroupTabletopCategory
+            || (placementFlags & SharedGroupTabletopPlacementFlag) != 0)
+        {
+            support |= ObjectPlacementSurfaceSupport.Tabletop;
+        }
+
+        if (category == SharedGroupWallCategory
+            || (placementFlags & SharedGroupWallPlacementFlag) != 0)
+        {
+            support |= ObjectPlacementSurfaceSupport.Wall;
+        }
+
+        return support;
+    }
+
     private static Quaternion CreateRotation(Vector3 rotationDegrees)
         => ObjectTransformMath.CreateRotationQuaternion(rotationDegrees);
 
@@ -243,7 +307,7 @@ internal static unsafe class ObjectLayoutInterop
                 continue;
             }
 
-            RefreshVisualSharedGroupState((SharedGroupLayoutInstance*)node->Instance);
+            _ = TryRefreshVisualSharedGroupState((SharedGroupLayoutInstance*)node->Instance);
         }
     }
 

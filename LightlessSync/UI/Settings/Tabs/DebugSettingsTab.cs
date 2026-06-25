@@ -1,10 +1,8 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Lifestream.Enums;
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Objects.UI;
 using LightlessSync.PlayerData.Pairs;
@@ -12,14 +10,11 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.FreyjaUI;
-using LightlessSync.UI.Models;
-using LightlessSync.UI.Services;
-using LightlessSync.UI.Style;
+using LightlessSync.UI.Optimization;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
-using System.Text;
 using System.Text.Json;
 
 namespace LightlessSync.UI.Settings.Tabs;
@@ -48,9 +43,10 @@ public sealed class DebugSettingsTab
         float ContentStartX,
         float ContentWidth);
 
+    private readonly record struct PairDebugCounts(int Total, int Visible, int Online, int Filtered);
+
     private readonly SettingsContext _ctx;
     private string? _debugScrollTarget = null;
-    private string? _debugOpenHeaderTarget = null;
 
     private static readonly string[] _sectionOrder =
     [
@@ -131,7 +127,6 @@ public sealed class DebugSettingsTab
     public void FocusSection(string label)
     {
         _debugScrollTarget = label;
-        _debugOpenHeaderTarget = label;
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)
@@ -309,7 +304,7 @@ public sealed class DebugSettingsTab
             _ctx.IpcManager.Lifestream.GoToHousingAddress(addressEntry);
         }
 
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cube, "Open Lightless Objects"))
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cube, "Open Intoner"))
         {
             _ctx.Mediator.Publish(new UiToggleMessage(typeof(EditorWindow)));
         }
@@ -724,24 +719,15 @@ public sealed class DebugSettingsTab
         MarkDebugAnchor("Pair Diagnostics");
         var snapshot = _ctx.PairUiService.GetSnapshot();
         var pairs = snapshot.PairsByUid.Values;
-        var filteredPairs = pairs
-            .Where(p => !_pairDebugVisibleOnly || p.IsVisible)
-            .Where(p => PairMatchesFilter(p, _pairDebugFilter))
-            .OrderByDescending(p => p.IsVisible)
-            .ThenByDescending(p => p.IsOnline)
-            .ThenBy(p => p.UserData.AliasOrUID, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var visibleCount = pairs.Count(p => p.IsVisible);
-        var onlineCount = pairs.Count(p => p.IsOnline);
+        var counts = CountPairDebugRows(pairs);
         DrawPairDebugFilterCard(
-            visibleCount,
-            onlineCount,
-            snapshot.PairsByUid.Count,
-            filteredPairs.Count,
+            counts.Visible,
+            counts.Online,
+            counts.Total,
+            counts.Filtered,
             _pairDiagnosticsEnabled,
-            snapshot.PairsByUid.Count == 0,
-            filteredPairs.Count == 0);
+            counts.Total == 0,
+            counts.Filtered == 0);
 
         if (!_pairDiagnosticsEnabled)
         {
@@ -753,6 +739,7 @@ public sealed class DebugSettingsTab
             return;
         }
 
+        var filteredPairs = UiFilteredRows.Build(pairs, snapshot.PairsByUid.Count, PairPassesDebugFilters, ComparePairDebugRows);
         if (filteredPairs.Count == 0)
         {
             _selectedPairDebugUid = null;
@@ -789,27 +776,10 @@ public sealed class DebugSettingsTab
                         ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
                         ImGui.TableHeadersRow();
 
-                        foreach (var entry in filteredPairs)
-                        {
-                            var isSelected = string.Equals(entry.UserData.UID, _selectedPairDebugUid, StringComparison.Ordinal);
-                            ImGui.TableNextRow();
-                            ImGui.TableNextColumn();
-                            DrawPairStateIndicator(entry);
-
-                            ImGui.TableNextColumn();
-                            if (ImGui.Selectable($"{entry.UserData.AliasOrUID}##pairDebugSelect_{entry.UserData.UID}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
-                            {
-                                _selectedPairDebugUid = entry.UserData.UID;
-                            }
-
-                            if (ImGui.IsItemHovered())
-                            {
-                                ImGui.SetTooltip($"UID: {entry.UserData.UID}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
-                            }
-
-                            ImGui.TableNextColumn();
-                            ImGui.TextUnformatted(entry.IsVisible ? "Visible" : entry.IsOnline ? "Online" : "Offline");
-                        }
+                        UiVirtualList.DrawTableRows(
+                            filteredPairs,
+                            UiVirtualListOptions.Rows(ImGui.GetTextLineHeightWithSpacing()),
+                            DrawPairDebugColumns);
                     }
                 }
             }
@@ -831,6 +801,73 @@ public sealed class DebugSettingsTab
             ImGui.SetScrollHereY(0f);
             _debugScrollTarget = null;
         }
+    }
+
+    private PairDebugCounts CountPairDebugRows(IEnumerable<Pair> pairs)
+    {
+        var total = 0;
+        var visible = 0;
+        var online = 0;
+        var filtered = 0;
+        foreach (var pair in pairs)
+        {
+            total++;
+            if (pair.IsVisible)
+            {
+                visible++;
+            }
+
+            if (pair.IsOnline)
+            {
+                online++;
+            }
+
+            if (PairPassesDebugFilters(pair))
+            {
+                filtered++;
+            }
+        }
+
+        return new PairDebugCounts(total, visible, online, filtered);
+    }
+
+    private bool PairPassesDebugFilters(Pair pair)
+        => (!_pairDebugVisibleOnly || pair.IsVisible) && PairMatchesFilter(pair, _pairDebugFilter);
+
+    private static int ComparePairDebugRows(Pair left, Pair right)
+    {
+        var visibleCompare = right.IsVisible.CompareTo(left.IsVisible);
+        if (visibleCompare != 0)
+        {
+            return visibleCompare;
+        }
+
+        var onlineCompare = right.IsOnline.CompareTo(left.IsOnline);
+        return onlineCompare != 0
+            ? onlineCompare
+            : string.Compare(left.UserData.AliasOrUID, right.UserData.AliasOrUID, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void DrawPairDebugColumns(Pair entry, int _)
+    {
+        var uid = entry.UserData.UID;
+        var isSelected = string.Equals(uid, _selectedPairDebugUid, StringComparison.Ordinal);
+        ImGui.TableNextColumn();
+        DrawPairStateIndicator(entry);
+
+        ImGui.TableNextColumn();
+        if (ImGui.Selectable($"{entry.UserData.AliasOrUID}##pairDebugSelect_{uid}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+        {
+            _selectedPairDebugUid = uid;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip($"UID: {uid}\nVisible: {entry.IsVisible}\nOnline: {entry.IsOnline}\nDirect pair: {entry.IsDirectlyPaired}");
+        }
+
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(entry.IsVisible ? "Visible" : entry.IsOnline ? "Online" : "Offline");
     }
 
     private static bool PairMatchesFilter(Pair pair, string filter)

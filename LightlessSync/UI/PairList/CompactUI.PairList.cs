@@ -1,0 +1,1329 @@
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Extensions;
+using LightlessSync.API.Dto.Group;
+using LightlessSync.API.Dto.User;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Handlers;
+using LightlessSync.UI.Optimization;
+using LightlessSync.UI.Optimization.Rows;
+using LightlessSync.UI.PairList;
+using LightlessSync.UI.Style;
+using LightlessSync.Utils;
+using System.Numerics;
+using System.Text;
+
+namespace LightlessSync.UI;
+
+public partial class CompactUi
+{
+    private const ImGuiHoveredFlags CompactRowInputHoverFlags =
+        ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
+
+    private enum CompactFolderKind
+    {
+        Tag,
+        SyncshellBundle,
+        SyncshellGroup,
+    }
+
+    private enum CompactSortButtonKind
+    {
+        None,
+        Visible,
+        Online,
+        Offline,
+    }
+
+    private sealed record CompactPairList(IReadOnlyList<CompactPairListRow> Rows)
+    {
+        public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>());
+    }
+
+    private abstract record CompactPairListRow(string Id, int Depth);
+
+    private sealed record CompactFolderRow(
+        string Id,
+        int Depth,
+        CompactFolderKind Kind,
+        string Label,
+        bool LabelUsesMonoFont,
+        FontAwesomeIcon CaretIcon,
+        FontAwesomeIcon Icon,
+        bool CanPause,
+        bool CanMenu,
+        bool AllowRowToggle,
+        CompactSortButtonKind SortButton,
+        string? CountText,
+        string? CountTooltip,
+        string? IconTooltip,
+        FontAwesomeIcon RoleIcon,
+        string? RoleTooltip,
+        IReadOnlyList<PairUiEntry> DrawEntries,
+        IReadOnlyList<PairUiEntry> AllEntries,
+        GroupFullInfoDto? Group = null,
+        IReadOnlyList<CompactSyncshellGroup>? Groups = null) : CompactPairListRow(Id, Depth);
+
+    private sealed record CompactPairRow(
+        string Id,
+        int Depth,
+        PairUiEntry Entry,
+        GroupFullInfoDto? CurrentGroup) : CompactPairListRow(Id, Depth);
+
+    private sealed record CompactSyncshellGroup(
+        string Id,
+        GroupFullInfoDto Group,
+        IReadOnlyList<PairUiEntry> DrawEntries,
+        IReadOnlyList<PairUiEntry> AllEntries);
+
+    private float _compactPairMenuWidth;
+    private float _compactGroupMenuWidth;
+    private float _compactTagMenuWidth;
+    private readonly UiFlatRowClickState _compactRowClickState = new();
+    private readonly UiTextClipCache _compactFolderLabelClipCache = new();
+    private IReadOnlyList<string> _compactIgnoredPerformanceUids = Array.Empty<string>();
+    private bool _compactShowRecentSoundActivity;
+    private bool _compactShowPerformanceIndicator;
+    private bool _compactShowVisiblePairsGreenEye;
+    private bool _compactWarnPreferredPerformanceThresholds;
+    private long _compactVramWarningThresholdBytes;
+    private long _compactTriWarningThreshold;
+
+    private void AddTagFolder(
+        List<CompactPairListRow> rows,
+        string id,
+        IReadOnlyList<PairUiEntry> drawEntries,
+        IReadOnlyList<PairUiEntry> allEntries,
+        int depth)
+    {
+        var isUserTag = IsUserPairTag(id);
+        var onlineCount = isUserTag ? CountOnline(drawEntries) : 0;
+        var isOpen = _tagHandler.IsTagOpen(id);
+        var caretIcon = GetFolderCaretIcon(isOpen);
+        var icon = GetTagFolderIcon(id);
+        var row = new CompactFolderRow(
+            id,
+            depth,
+            CompactFolderKind.Tag,
+            GetTagFolderLabel(id),
+            false,
+            caretIcon,
+            icon,
+            isUserTag && allEntries.Count != 0,
+            isUserTag,
+            true,
+            GetTagSortButton(id),
+            isUserTag ? FormatFolderCount(onlineCount) : null,
+            isUserTag ? FormatFolderCountTooltip(onlineCount, allEntries.Count) : null,
+            null,
+            FontAwesomeIcon.None,
+            null,
+            drawEntries,
+            allEntries);
+
+        rows.Add(row);
+        if (isOpen)
+        {
+            AddPairRows(rows, id, drawEntries, null, depth + 1);
+        }
+    }
+
+    private void AddSyncshellBundle(
+        List<CompactPairListRow> rows,
+        string id,
+        string tag,
+        IReadOnlyList<CompactSyncshellGroup> groups,
+        int depth)
+    {
+        var isOpen = _tagHandler.IsTagOpen(id);
+        var caretIcon = GetFolderCaretIcon(isOpen);
+        var icon = string.IsNullOrEmpty(tag) ? FontAwesomeIcon.UsersRectangle : FontAwesomeIcon.FolderPlus;
+        var onlineCount = CountOnlineDistinct(groups);
+        var row = new CompactFolderRow(
+            id,
+            depth,
+            CompactFolderKind.SyncshellBundle,
+            string.IsNullOrEmpty(tag) ? "All Syncshells" : tag,
+            false,
+            caretIcon,
+            icon,
+            groups.Count > 0,
+            !string.IsNullOrEmpty(tag),
+            string.IsNullOrEmpty(tag),
+            CompactSortButtonKind.None,
+            FormatFolderCount(onlineCount),
+            FormatSyncshellBundleCountTooltip(onlineCount, CountSyncshellBundlePairs(groups)),
+            null,
+            FontAwesomeIcon.None,
+            null,
+            Array.Empty<PairUiEntry>(),
+            Array.Empty<PairUiEntry>(),
+            Groups: groups);
+
+        rows.Add(row);
+        if (isOpen)
+        {
+            foreach (var group in groups)
+            {
+                AddSyncshellGroup(rows, group, depth + 1);
+            }
+        }
+    }
+
+    private void AddSyncshellGroup(List<CompactPairListRow> rows, CompactSyncshellGroup group, int depth)
+    {
+        var isOpen = _tagHandler.IsTagOpen(group.Id);
+        var (labelUsesMonoFont, label) = _idDisplayHandler.GetGroupText(group.Group);
+        var caretIcon = GetFolderCaretIcon(isOpen);
+        var icon = group.Group.GroupPermissions.IsDisableInvites() ? FontAwesomeIcon.Lock : FontAwesomeIcon.Users;
+        var iconTooltip = group.Group.GroupPermissions.IsDisableInvites()
+            ? "Syncshell " + group.Group.GroupAliasOrGID + " is closed for invites"
+            : null;
+        var onlineCount = CountOnline(group.DrawEntries);
+        var (roleIcon, roleTooltip) = GetSyncshellRoleIndicator(group.Group);
+        var row = new CompactFolderRow(
+            group.Id,
+            depth,
+            CompactFolderKind.SyncshellGroup,
+            label,
+            labelUsesMonoFont,
+            caretIcon,
+            icon,
+            true,
+            true,
+            false,
+            CompactSortButtonKind.None,
+            FormatFolderCount(onlineCount),
+            FormatFolderCountTooltip(onlineCount, group.AllEntries.Count),
+            iconTooltip,
+            roleIcon,
+            roleTooltip,
+            group.DrawEntries,
+            group.AllEntries,
+            group.Group);
+
+        rows.Add(row);
+        if (isOpen)
+        {
+            AddPairRows(rows, group.Id, group.DrawEntries, group.Group, depth + 1);
+        }
+    }
+
+    private static void AddPairRows(
+        List<CompactPairListRow> rows,
+        string parentId,
+        IReadOnlyList<PairUiEntry> entries,
+        GroupFullInfoDto? group,
+        int depth)
+    {
+        foreach (var entry in entries)
+        {
+            rows.Add(new CompactPairRow($"{parentId}:{entry.DisplayEntry.Ident.UserId}", depth, entry, group));
+        }
+    }
+
+    private void DrawCompactPairList(CompactPairList pairList)
+    {
+        if (pairList.Rows.Count == 0)
+        {
+            return;
+        }
+
+        CaptureCompactPairListDrawSettings();
+        _compactRowClickState.ResetIfIdle();
+        UiVirtualList.Draw(
+            pairList.Rows,
+            UiVirtualListOptions.Rows(GetCompactRowStride()),
+            DrawCompactPairListRow);
+    }
+
+    private void CaptureCompactPairListDrawSettings()
+    {
+        var config = _configService.Current;
+        var performanceConfig = _playerPerformanceConfig.Current;
+        _compactShowRecentSoundActivity = config.ShowRecentSoundActivityInPairList;
+        _compactShowVisiblePairsGreenEye = config.ShowVisiblePairsGreenEye;
+        _compactShowPerformanceIndicator = performanceConfig.ShowPerformanceIndicator;
+        _compactWarnPreferredPerformanceThresholds = performanceConfig.WarnOnPreferredPermissionsExceedingThresholds;
+        _compactVramWarningThresholdBytes = performanceConfig.VRAMSizeWarningThresholdMiB > 0
+            ? (long)performanceConfig.VRAMSizeWarningThresholdMiB * 1024 * 1024
+            : 0;
+        _compactTriWarningThreshold = performanceConfig.TrisWarningThresholdThousands > 0
+            ? performanceConfig.TrisWarningThresholdThousands * 1000L
+            : 0;
+        _compactIgnoredPerformanceUids = performanceConfig.UIDsToIgnore;
+    }
+
+    private void DrawCompactPairListRow(CompactPairListRow row, int index)
+    {
+        using var id = ImRaii.PushId(row.Id);
+        var frame = BeginCompactPairListRow(row, ShouldDrawCompactRowSeparator(row, index));
+        var suppressRowClick = false;
+
+        switch (row)
+        {
+            case CompactFolderRow folder:
+                DrawCompactFolderRow(folder, ref suppressRowClick);
+                if (EndCompactPairListRow(frame, suppressRowClick) && folder.AllowRowToggle)
+                {
+                    ToggleCompactFolder(folder.Id);
+                }
+                return;
+
+            case CompactPairRow pair:
+                DrawCompactPairRow(pair, ref suppressRowClick);
+                break;
+        }
+
+        EndCompactPairListRow(frame, suppressRowClick);
+    }
+
+    private UiFlatRowFrame BeginCompactPairListRow(CompactPairListRow row, bool drawSeparator)
+    {
+        var style = ImGui.GetStyle();
+        var indent = GetCompactRowIndent(row.Depth);
+        var frame = UiFlatRow.Begin(
+            row.Id,
+            UiFlatRowOptions.Current(ImGui.GetFrameHeight(), GetCompactRowStride()) with
+            {
+                Indent = indent,
+                DrawSeparator = drawSeparator,
+                SeparatorIndent = indent,
+                SeparatorOffsetY = style.ItemSpacing.Y * 0.5f,
+            });
+
+        if (frame.Hovered)
+        {
+            Selune.RegisterHighlight(frame.Min, frame.Max, spanFullWidth: true);
+        }
+
+        return frame;
+    }
+
+    private bool ShouldDrawCompactRowSeparator(CompactPairListRow row, int index)
+    {
+        if (row is CompactFolderRow)
+        {
+            return true;
+        }
+
+        return index + 1 >= _pairList.Rows.Count
+            || _pairList.Rows[index + 1] is not CompactPairRow nextPair
+            || nextPair.Depth != row.Depth;
+    }
+
+    private bool EndCompactPairListRow(UiFlatRowFrame frame, bool suppressRowClick)
+        => _compactRowClickState.End(frame, suppressRowClick);
+
+    private static float GetCompactRowIndent(int depth)
+        => depth <= 0 ? 0f : depth * 20f;
+
+    private static float GetCompactRowStride()
+        => ImGui.GetFrameHeightWithSpacing() + MathF.Max(1f, ImGuiHelpers.GlobalScale);
+
+    private void DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
+    {
+        DrawCompactFolderLeft(row, ref suppressRowClick);
+
+        var labelStart = ImGui.GetCursorPosX();
+        var rightSide = DrawCompactFolderRight(row, ref suppressRowClick);
+        DrawCompactFolderLabel(row, labelStart, rightSide);
+    }
+
+    private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
+    {
+        if (DrawCompactFolderIcons(row, ref suppressRowClick))
+        {
+            ToggleCompactFolder(row.Id);
+            suppressRowClick = true;
+        }
+
+        if (row.CountText is not null)
+        {
+            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, ImGui.GetStyle().ItemSpacing with { X = ImGui.GetStyle().ItemSpacing.X / 2f }))
+            {
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(row.CountText);
+                DrawCompactFolderCountTooltip(row);
+            }
+        }
+
+        DrawCompactFolderRoleIcon(row);
+        ImGui.SameLine();
+    }
+
+    private void DrawCompactFolderCountTooltip(CompactFolderRow row)
+    {
+        if (string.IsNullOrEmpty(row.CountTooltip))
+        {
+            return;
+        }
+
+        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        _uiSharedService.AttachLightlessTextTooltip($"compact-folder-count-{row.Id}", hovered, row.CountTooltip, delaySeconds: 0.15f, wrapEms: 40f);
+    }
+
+    private bool DrawCompactFolderIcons(CompactFolderRow row, ref bool suppressRowClick)
+    {
+        var style = ImGui.GetStyle();
+        var start = ImGui.GetCursorScreenPos();
+        var iconY = start.Y + style.FramePadding.Y;
+        var caretIcon = UiInlineIcon.Resolve(_uiSharedService, row.CaretIcon);
+        var icon = UiInlineIcon.Resolve(_uiSharedService, row.Icon);
+        var iconX = start.X + caretIcon.Size.X + style.ItemSpacing.X;
+        var drawList = ImGui.GetWindowDrawList();
+        var color = ImGui.GetColorU32(ImGuiCol.Text);
+
+        UiInlineIcon.DrawPair(
+            _uiSharedService.IconFont,
+            drawList,
+            new Vector2(start.X, iconY),
+            caretIcon.Text,
+            new Vector2(iconX, iconY),
+            icon.Text,
+            color);
+
+        var frameHeight = ImGui.GetFrameHeight();
+        var clicked = ImGui.InvisibleButton("##folder_caret", new Vector2(caretIcon.Size.X, frameHeight), ImGuiButtonFlags.MouseButtonLeft);
+        SuppressCompactRowClickForLastItem(ref suppressRowClick);
+        ImGui.SameLine(0f, style.ItemSpacing.X);
+        ImGui.Dummy(new Vector2(icon.Size.X, frameHeight));
+        DrawCompactFolderIconTooltip(row);
+        return clicked;
+    }
+
+    private void DrawCompactFolderIconTooltip(CompactFolderRow row)
+    {
+        if (string.IsNullOrEmpty(row.IconTooltip))
+        {
+            return;
+        }
+
+        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        _uiSharedService.AttachLightlessTextTooltip($"compact-folder-icon-{row.Id}", hovered, row.IconTooltip, delaySeconds: 0.15f, wrapEms: 60f);
+    }
+
+    private void DrawCompactFolderRoleIcon(CompactFolderRow row)
+    {
+        if (row.RoleIcon == FontAwesomeIcon.None || string.IsNullOrEmpty(row.RoleTooltip))
+        {
+            return;
+        }
+
+        ImGui.SameLine();
+        ImGui.AlignTextToFramePadding();
+        _uiSharedService.IconText(row.RoleIcon);
+
+        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        _uiSharedService.AttachLightlessTextTooltip($"compact-folder-role-{row.Id}", hovered, row.RoleTooltip, delaySeconds: 0.15f, wrapEms: 60f);
+    }
+
+    private float DrawCompactFolderRight(CompactFolderRow row, ref bool suppressRowClick)
+    {
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var currentRightSide = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
+
+        if (row.CanMenu)
+        {
+            currentRightSide = DrawCompactMenuButton(currentRightSide, ref suppressRowClick, () => DrawCompactFolderMenu(row));
+        }
+
+        if (row.SortButton != CompactSortButtonKind.None)
+        {
+            return DrawCompactSortButton(row, currentRightSide, ref suppressRowClick) - spacingX;
+        }
+
+        if (row.CanPause)
+        {
+            currentRightSide = DrawCompactPauseButton(row, currentRightSide, ref suppressRowClick);
+            currentRightSide -= spacingX;
+        }
+
+        if (row.Kind is CompactFolderKind.SyncshellGroup)
+        {
+            currentRightSide = DrawCompactGroupPermissionIcon(row, currentRightSide);
+        }
+
+        return currentRightSide - spacingX;
+    }
+
+    private float DrawCompactMenuButton(float currentRightSide, ref bool suppressRowClick, Action drawPopup)
+    {
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.EllipsisV);
+        var buttonX = currentRightSide - buttonSize.X;
+        if (DrawCompactRowIconButton(FontAwesomeIcon.EllipsisV, buttonX, ref suppressRowClick, out _))
+        {
+            ImGui.OpenPopup("flyout");
+        }
+
+        if (ImGui.BeginPopup("flyout"))
+        {
+            drawPopup();
+            ImGui.EndPopup();
+        }
+
+        return buttonX - spacingX;
+    }
+
+    private void DrawCompactFolderMenu(CompactFolderRow row)
+    {
+        if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
+        {
+            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, _compactGroupMenuWidth);
+            return;
+        }
+
+        if (row.Kind is CompactFolderKind.Tag)
+        {
+            _compactTagMenuWidth = _pairListMenus.DrawPairTagMenu(row.Id, _compactTagMenuWidth);
+            return;
+        }
+
+        if (row.Kind is CompactFolderKind.SyncshellBundle && row.CanMenu)
+        {
+            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth);
+        }
+    }
+
+    private float DrawCompactSortButton(CompactFolderRow row, float currentRightSide, ref bool suppressRowClick)
+    {
+        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var buttonX = currentRightSide - buttonSize.X - spacingX + 3f;
+        if (DrawCompactRowIconButton(FontAwesomeIcon.Filter, buttonX, ref suppressRowClick, out var buttonOwnsInput))
+        {
+            ImGui.OpenPopup("sort");
+        }
+
+        var label = row.SortButton switch
+        {
+            CompactSortButtonKind.Visible => "Adjust how visible pairs are ordered.",
+            CompactSortButtonKind.Online => "Adjust how online pairs are ordered.",
+            CompactSortButtonKind.Offline => "Adjust how offline pairs are ordered.",
+            _ => string.Empty,
+        };
+
+        _uiSharedService.AttachLightlessTextTooltip($"compact-sort-{row.Id}", buttonOwnsInput, label);
+
+        if (ImGui.BeginPopup("sort"))
+        {
+            DrawCompactSortPopup(row.SortButton);
+            ImGui.EndPopup();
+        }
+
+        return buttonX;
+    }
+
+    private void DrawCompactSortPopup(CompactSortButtonKind kind)
+    {
+        var showRecentSoundActivity = _configService.Current.ShowRecentSoundActivityInPairList;
+        switch (kind)
+        {
+            case CompactSortButtonKind.Visible:
+                DrawCompactSortPopup(
+                    "Visible Pair Ordering",
+                    _configService.Current.VisiblePairSortMode,
+                    mode => PairSortUi.CanSelect(mode, showRecentSoundActivity),
+                    mode => _configService.Current.VisiblePairSortMode = mode,
+                    mode => PairSortUi.Label(mode));
+                break;
+            case CompactSortButtonKind.Online:
+                DrawCompactSortPopup(
+                    "Online Pair Ordering",
+                    _configService.Current.OnlinePairSortMode,
+                    mode => PairSortUi.CanSelect(mode, showRecentSoundActivity),
+                    mode => _configService.Current.OnlinePairSortMode = mode,
+                    mode => PairSortUi.Label(mode));
+                break;
+            case CompactSortButtonKind.Offline:
+                DrawCompactSortPopup(
+                    "Offline Pair Ordering",
+                    _configService.Current.OfflinePairSortMode,
+                    _ => true,
+                    mode => _configService.Current.OfflinePairSortMode = mode,
+                    mode => PairSortUi.Label(mode));
+                break;
+        }
+    }
+
+    private void DrawCompactSortPopup<TMode>(
+        string title,
+        TMode currentMode,
+        Func<TMode, bool> canSelect,
+        Action<TMode> applySelection,
+        Func<TMode, string> label)
+        where TMode : struct, Enum
+    {
+        ImGui.TextUnformatted(title);
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        foreach (var mode in Enum.GetValues<TMode>())
+        {
+            if (!canSelect(mode))
+            {
+                continue;
+            }
+
+            var selected = EqualityComparer<TMode>.Default.Equals(currentMode, mode);
+            if (ImGui.MenuItem(label(mode), string.Empty, selected) && !selected)
+            {
+                applySelection(mode);
+                _configService.Save();
+                Mediator.Publish(new RefreshUiMessage());
+                ImGui.CloseCurrentPopup();
+            }
+        }
+    }
+
+    private float DrawCompactGroupPermissionIcon(CompactFolderRow row, float currentRightSide)
+    {
+        if (row.Group is null)
+        {
+            return currentRightSide;
+        }
+
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var iconSize = _uiSharedService.GetIconSize(FontAwesomeIcon.UsersCog);
+        var iconX = currentRightSide - iconSize.X;
+        var permissions = row.Group.GroupUserPermissions;
+        var suggested = row.Group.GroupPermissions;
+        var soundsDisabled = permissions.IsDisableSounds();
+        var animDisabled = permissions.IsDisableAnimations();
+        var vfxDisabled = permissions.IsDisableVFX();
+        var mismatched = suggested.IsPreferDisableAnimations() != animDisabled
+            || suggested.IsPreferDisableSounds() != soundsDisabled
+            || suggested.IsPreferDisableVFX() != vfxDisabled;
+
+        ImGui.SameLine(iconX);
+        ImGui.AlignTextToFramePadding();
+        _uiSharedService.IconText(FontAwesomeIcon.UsersCog, mismatched ? UIColors.Get("LightlessYellow") : null);
+
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        if (_uiSharedService.LightlessTooltipReady($"compact-group-perm-{row.Group.GID}", hovered))
+        {
+            UiSharedService.DrawLightlessTooltip(() =>
+            {
+                ImGui.TextUnformatted("Syncshell Permissions");
+                ImGuiHelpers.ScaledDummy(2f);
+                DrawCompactPermissionTooltipLine(!soundsDisabled, "Sound Sync");
+                DrawCompactPermissionTooltipLine(!animDisabled, "Animation Sync");
+                DrawCompactPermissionTooltipLine(!vfxDisabled, "VFX Sync");
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                ImGuiHelpers.ScaledDummy(2f);
+                ImGui.TextUnformatted("Suggested Permissions");
+                ImGuiHelpers.ScaledDummy(2f);
+                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableSounds(), "Sound Sync");
+                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableAnimations(), "Animation Sync");
+                DrawCompactPermissionTooltipLine(!suggested.IsPreferDisableVFX(), "VFX Sync");
+            });
+        }
+
+        return iconX - spacingX;
+    }
+
+    private void DrawCompactPermissionTooltipLine(bool enabled, string label)
+    {
+        _uiSharedService.BooleanToColoredIcon(enabled, inline: false);
+        ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+    }
+
+    private float DrawCompactPauseButton(CompactFolderRow row, float currentRightSide, ref bool suppressRowClick)
+    {
+        var allPaused = row.Kind switch
+        {
+            CompactFolderKind.SyncshellGroup when row.Group is not null => row.Group.GroupUserPermissions.IsPaused(),
+            CompactFolderKind.SyncshellBundle => AllGroupsPaused(row),
+            _ => AllPairsPaused(row.AllEntries),
+        };
+        var pauseIcon = allPaused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
+        var buttonSize = _uiSharedService.GetIconButtonSize(pauseIcon);
+        var buttonX = currentRightSide - buttonSize.X;
+        if (DrawCompactRowIconButton(pauseIcon, buttonX, ref suppressRowClick, out var buttonOwnsInput))
+        {
+            ToggleFolderPause(row, allPaused);
+        }
+
+        _uiSharedService.AttachLightlessTextTooltip($"compact-folder-pause-{row.Id}", buttonOwnsInput, allPaused ? "Resume" : "Pause", delaySeconds: 0.08f, wrapEms: 28f);
+        return buttonX;
+    }
+
+    private void ToggleFolderPause(CompactFolderRow row, bool allPaused)
+    {
+        if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
+        {
+            var permissions = row.Group.GroupUserPermissions;
+            permissions.SetPaused(!permissions.IsPaused());
+            _ = _apiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(row.Group.Group, new(_apiController.UID), permissions));
+            return;
+        }
+
+        if (row.Kind is CompactFolderKind.SyncshellBundle)
+        {
+            var affectedGroups = new Dictionary<string, GroupUserPreferredPermissions>(StringComparer.Ordinal);
+            foreach (var group in row.Groups ?? Array.Empty<CompactSyncshellGroup>())
+            {
+                var permissions = group.Group.GroupUserPermissions;
+                permissions.SetPaused(!allPaused);
+                affectedGroups[group.Group.GID] = permissions;
+            }
+
+            if (affectedGroups.Count > 0)
+            {
+                _ = _apiController.SetBulkPermissions(new(new(StringComparer.Ordinal), affectedGroups)).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        var affectedUsers = new Dictionary<string, UserPermissions>(StringComparer.Ordinal);
+        foreach (var entry in row.AllEntries)
+        {
+            var permissions = entry.SelfPermissions;
+            permissions.SetPaused(!allPaused);
+            affectedUsers[entry.DisplayEntry.User.UID] = permissions;
+        }
+
+        if (affectedUsers.Count > 0)
+        {
+            _ = _apiController.SetBulkPermissions(new(affectedUsers, new(StringComparer.Ordinal))).ConfigureAwait(false);
+        }
+    }
+
+    private bool AllGroupsPaused(CompactFolderRow row)
+    {
+        var groups = row.Groups;
+        if (groups is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        foreach (var group in groups)
+        {
+            if (!group.Group.GroupUserPermissions.IsPaused())
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AllPairsPaused(IReadOnlyList<PairUiEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            if (!entry.IsPaused)
+            {
+                return false;
+            }
+        }
+
+        return entries.Count > 0;
+    }
+
+    private void DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
+    {
+        if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
+        {
+            _idDisplayHandler.DrawGroupText(row.Id, row.Group, row.LabelUsesMonoFont, row.Label, labelStart, MathF.Max(rightSide - labelStart, 0f));
+            return;
+        }
+
+        ImGui.SameLine(labelStart);
+        ImGui.AlignTextToFramePadding();
+        var text = _compactFolderLabelClipCache.ClipToWidth(row.Label, MathF.Max(rightSide - labelStart, 0f));
+        ImGui.TextUnformatted(text);
+    }
+
+    private void DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)
+    {
+        var pair = row.Entry.DisplayEntry.Pair;
+        DrawCompactPairLeft(row.Entry, pair);
+
+        ImGui.SameLine();
+        var labelStart = ImGui.GetCursorPosX();
+        var rightSide = DrawCompactPairRight(row, ref suppressRowClick);
+        _idDisplayHandler.DrawPairText(row.Id, row.Entry, labelStart, MathF.Max(rightSide - labelStart, 0f));
+    }
+
+    private void DrawCompactPairLeft(PairUiEntry entry, Pair pair)
+    {
+        ImGui.AlignTextToFramePadding();
+        if (entry.IsPaused)
+        {
+            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+            _uiSharedService.IconText(FontAwesomeIcon.PauseCircle);
+        }
+        else if (!entry.IsOnline)
+        {
+            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed"));
+            _uiSharedService.IconText(entry.PairStatus switch
+            {
+                IndividualPairStatus.OneSided => FontAwesomeIcon.ArrowsLeftRight,
+                IndividualPairStatus.Bidirectional => FontAwesomeIcon.User,
+                _ => FontAwesomeIcon.Users,
+            });
+        }
+        else if (entry.IsVisible)
+        {
+            var color = _compactShowVisiblePairsGreenEye ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessBlue");
+            _uiSharedService.IconText(FontAwesomeIcon.Eye, color);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
+            {
+                Mediator.Publish(new PairFocusCharacterMessage(pair));
+            }
+            if (ImGui.IsItemClicked())
+            {
+                Mediator.Publish(new TargetPairMessage(pair));
+            }
+        }
+        else
+        {
+            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
+            _uiSharedService.IconText(entry.PairStatus == IndividualPairStatus.Bidirectional ? FontAwesomeIcon.User : FontAwesomeIcon.Users);
+        }
+
+        var stateHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (_uiSharedService.LightlessTooltipReady($"compact-pair-state-{entry.Ident.UserId}", stateHovered, 0.10f))
+        {
+            _uiSharedService.DrawLightlessTextTooltip(BuildCompactPairTooltip(entry), wrapEms: 58f);
+        }
+
+        DrawCompactPairWarningIcon(entry, pair);
+        DrawCompactPairStaffIcon(pair);
+    }
+
+    private void DrawCompactPairWarningIcon(PairUiEntry entry, Pair pair)
+    {
+        if (!_compactShowPerformanceIndicator
+            || CompactPerformanceIgnores(pair)
+            || (pair.UserPair.OwnPermissions.IsSticky() && !_compactWarnPreferredPerformanceThresholds))
+        {
+            return;
+        }
+
+        var warnVram = _compactVramWarningThresholdBytes > 0
+            && _compactVramWarningThresholdBytes < entry.LastAppliedApproximateVramBytes;
+        var warnTris = _compactTriWarningThreshold > 0
+            && _compactTriWarningThreshold < entry.LastAppliedDataTris;
+        if (!warnVram && !warnTris)
+        {
+            return;
+        }
+
+        ImGui.SameLine();
+        _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (_uiSharedService.LightlessTooltipReady($"compact-pair-warning-{entry.Ident.UserId}", hovered, 0.10f))
+        {
+            _uiSharedService.DrawLightlessTextTooltip("WARNING: This user exceeds one or more of your defined thresholds.", wrapEms: 60f);
+        }
+    }
+
+    private bool CompactPerformanceIgnores(Pair pair)
+    {
+        foreach (var uid in _compactIgnoredPerformanceUids)
+        {
+            if (string.Equals(uid, pair.UserData.Alias, StringComparison.Ordinal)
+                || string.Equals(uid, pair.UserData.UID, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void DrawCompactPairStaffIcon(Pair pair)
+    {
+        if (!pair.UserData.IsAdmin && !pair.UserData.IsModerator)
+        {
+            return;
+        }
+
+        ImGui.SameLine();
+        var iconId = pair.UserData.IsAdmin ? 67 : 68;
+        var roleColor = UIColors.Get(pair.UserData.IsAdmin ? "LightlessAdminText" : "LightlessModeratorText");
+        var iconPos = ImGui.GetCursorScreenPos();
+        SeStringUtils.RenderIconWithHitbox(iconId, iconPos);
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        if (_uiSharedService.LightlessTooltipReady($"compact-staff-{pair.UserData.UID}", hovered, 0.05f))
+        {
+            UiSharedService.DrawLightlessTooltip(() =>
+            {
+                using (ImRaii.PushColor(ImGuiCol.Text, roleColor))
+                {
+                    ImGui.TextUnformatted(pair.UserData.IsAdmin ? "Official Lightless Developer" : "Official Lightless Moderator");
+                }
+            });
+        }
+    }
+
+    private float DrawCompactPairRight(CompactPairRow row, ref bool suppressRowClick)
+    {
+        var pair = row.Entry.DisplayEntry.Pair;
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var currentRightSide = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
+
+        currentRightSide = DrawCompactMenuButton(currentRightSide, ref suppressRowClick, () =>
+        {
+            _compactPairMenuWidth = _pairListMenus.DrawPairMenu(row.Entry, _compactPairMenuWidth);
+        });
+
+        var pauseIcon = pair.UserPair.OwnPermissions.IsPaused() ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
+        var pauseButtonSize = _uiSharedService.GetIconButtonSize(pauseIcon);
+        currentRightSide -= pauseButtonSize.X;
+        if (DrawCompactRowIconButton(pauseIcon, currentRightSide, ref suppressRowClick, out var buttonOwnsInput))
+        {
+            var permissions = pair.UserPair.OwnPermissions;
+            if (UiSharedService.CtrlPressed() && !permissions.IsPaused())
+            {
+                permissions.SetSticky(true);
+            }
+
+            permissions.SetPaused(!permissions.IsPaused());
+            _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(pair.UserData, permissions));
+        }
+
+        if (_uiSharedService.LightlessTooltipReady($"compact-pair-pause-{pair.UserData.UID}", buttonOwnsInput, 0.08f))
+        {
+            _uiSharedService.DrawLightlessTextTooltip(GetCompactPairPauseTooltip(pair), wrapEms: 64f);
+        }
+
+        currentRightSide -= spacingX;
+        currentRightSide = DrawCompactPairSoundIcon(row.Entry, pair, currentRightSide);
+        currentRightSide = DrawCompactPairPermissionIcon(pair, currentRightSide);
+        currentRightSide = DrawCompactPairGroupRoleIcon(row, currentRightSide);
+        return currentRightSide - spacingX;
+    }
+
+    private float DrawCompactPairGroupRoleIcon(CompactPairRow row, float currentRightSide)
+    {
+        if (row.CurrentGroup is null)
+        {
+            return currentRightSide;
+        }
+
+        var pair = row.Entry.DisplayEntry.Pair;
+        var icon = FontAwesomeIcon.None;
+        var text = string.Empty;
+        if (string.Equals(row.CurrentGroup.OwnerUID, pair.UserData.UID, StringComparison.Ordinal))
+        {
+            icon = FontAwesomeIcon.Crown;
+            text = "User is owner of this syncshell";
+        }
+        else if (row.CurrentGroup.GroupPairUserInfos.TryGetValue(pair.UserData.UID, out var info))
+        {
+            if (info.IsModerator())
+            {
+                icon = FontAwesomeIcon.UserShield;
+                text = "User is moderator in this syncshell";
+            }
+            else if (info.IsPinned())
+            {
+                icon = FontAwesomeIcon.Thumbtack;
+                text = "User is pinned in this syncshell";
+            }
+        }
+
+        if (icon == FontAwesomeIcon.None)
+        {
+            return currentRightSide;
+        }
+
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        currentRightSide -= _uiSharedService.GetIconSize(icon).X;
+        ImGui.SameLine(currentRightSide);
+        _uiSharedService.IconText(icon);
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        _uiSharedService.AttachLightlessTextTooltip($"compact-group-role-{pair.UserData.UID}", hovered, text, delaySeconds: 0.06f, wrapEms: 52f);
+        return currentRightSide - spacingX;
+    }
+
+    private float DrawCompactPairPermissionIcon(Pair pair, float currentRightSide)
+    {
+        var permissions = pair.UserPair.OwnPermissions;
+        var otherPermissions = pair.UserPair.OtherPermissions;
+        var soundsDisabled = permissions.IsDisableSounds() || otherPermissions.IsDisableSounds();
+        var animDisabled = permissions.IsDisableAnimations() || otherPermissions.IsDisableAnimations();
+        var vfxDisabled = permissions.IsDisableVFX() || otherPermissions.IsDisableVFX();
+        var sticky = permissions.IsSticky();
+        if (!soundsDisabled && !animDisabled && !vfxDisabled && !sticky)
+        {
+            return currentRightSide;
+        }
+
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var icon = sticky ? FontAwesomeIcon.ArrowCircleUp : FontAwesomeIcon.InfoCircle;
+        currentRightSide -= _uiSharedService.GetIconSize(icon).X;
+        ImGui.SameLine(currentRightSide);
+        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), soundsDisabled || animDisabled || vfxDisabled))
+            _uiSharedService.IconText(icon);
+
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (_uiSharedService.LightlessTooltipReady($"compact-pair-permissions-{pair.UserData.UID}", hovered, 0.08f))
+        {
+            UiSharedService.DrawLightlessTooltip(() =>
+            {
+                ImGui.TextUnformatted("Individual User permissions");
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                if (sticky)
+                {
+                    _uiSharedService.IconText(icon);
+                    ImGui.SameLine(40 * ImGuiHelpers.GlobalScale);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("Preferred permissions enabled");
+                }
+
+                if (soundsDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableSounds(), "Sound sync");
+                if (animDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableAnimations(), "Animation sync");
+                if (vfxDisabled) DrawCompactPermissionTooltipLine(!permissions.IsDisableVFX(), "VFX sync");
+            });
+        }
+
+        return currentRightSide - spacingX;
+    }
+
+    private float DrawCompactPairSoundIcon(PairUiEntry entry, Pair pair, float currentRightSide)
+    {
+        if (!_compactShowRecentSoundActivity || !entry.LastSoundActivityAt.HasValue)
+        {
+            return currentRightSide;
+        }
+
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        currentRightSide -= _uiSharedService.GetIconSize(FontAwesomeIcon.VolumeUp).X;
+        ImGui.SameLine(currentRightSide);
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, entry.IsSoundActivityCurrentlyPlaying ? 1.0f : 0.85f))
+            _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, UIColors.Get("LightlessGreen"));
+
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (_uiSharedService.LightlessTooltipReady($"compact-sound-{pair.UserData.UID}", hovered, 0.08f))
+        {
+            _uiSharedService.DrawLightlessTextTooltip("Recent sound activity.", wrapEms: 42f);
+        }
+
+        return currentRightSide - spacingX;
+    }
+
+    private static string GetCompactPairPauseTooltip(Pair pair)
+    {
+        var permissions = pair.UserPair.OwnPermissions;
+        if (permissions.IsPaused())
+        {
+            return "Resume pairing with " + pair.UserData.AliasOrUID;
+        }
+
+        if (permissions.IsSticky())
+        {
+            return "Pause pairing with " + pair.UserData.AliasOrUID;
+        }
+
+        return "Pause pairing with " + pair.UserData.AliasOrUID
+            + UiSharedService.TooltipSeparator
+            + "Hold CTRL to enable preferred permissions while pausing."
+            + Environment.NewLine
+            + "This will leave this pair paused even if unpausing syncshells including this pair.";
+    }
+
+    private string BuildCompactPairTooltip(PairUiEntry entry)
+    {
+        var builder = new StringBuilder(256);
+        if (entry.IsPaused)
+        {
+            builder.Append(entry.AliasOrUid);
+            builder.Append(" is paused");
+        }
+        else if (!entry.IsOnline)
+        {
+            builder.Append(entry.AliasOrUid);
+            builder.Append(" is offline");
+        }
+        else if (entry.IsVisible)
+        {
+            builder.Append(entry.AliasOrUid);
+            builder.Append(" is visible: ");
+            builder.Append(entry.DisplayName);
+            builder.Append(Environment.NewLine);
+            builder.Append("Click to target this player");
+        }
+        else
+        {
+            builder.Append(entry.AliasOrUid);
+            builder.Append(" is online");
+        }
+
+        if (entry.PairStatus == IndividualPairStatus.OneSided)
+        {
+            builder.Append(UiSharedService.TooltipSeparator);
+            builder.Append("User has not added you back");
+        }
+        else if (entry.PairStatus == IndividualPairStatus.Bidirectional)
+        {
+            builder.Append(UiSharedService.TooltipSeparator);
+            builder.Append("You are directly Paired");
+        }
+
+        if (entry.LastAppliedDataBytes >= 0)
+        {
+            builder.Append(UiSharedService.TooltipSeparator);
+            builder.Append("Mods Info");
+            builder.Append(Environment.NewLine);
+            builder.Append("Files Size: ");
+            builder.Append(UiSharedService.ByteToString(entry.LastAppliedDataBytes, true));
+        }
+
+        var wroteGroupLine = false;
+        foreach (var group in entry.Groups)
+        {
+            var groupNote = _serverManager.GetNoteForGid(group.GID);
+            builder.Append(wroteGroupLine ? Environment.NewLine : UiSharedService.TooltipSeparator);
+            builder.Append("Paired through ");
+            builder.Append(string.IsNullOrEmpty(groupNote) ? group.GroupAliasOrGID : $"{groupNote} ({group.GroupAliasOrGID})");
+            wroteGroupLine = true;
+        }
+
+        return builder.ToString();
+    }
+
+    private static void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
+        => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactRowInputHoverFlags);
+
+    private bool DrawCompactRowIconButton(FontAwesomeIcon icon, float cursorX, ref bool suppressRowClick, out bool ownsInput)
+    {
+        var clicked = UiRowActionButton.DrawIcon(_uiSharedService, icon, cursorX, CompactRowInputHoverFlags, out ownsInput);
+        DrawCompactListIconButtonHighlight(ownsInput);
+        suppressRowClick |= clicked || ownsInput;
+        return clicked;
+    }
+
+    private static void DrawCompactListIconButtonHighlight(bool isHovered)
+    {
+        var isActive = ImGui.IsItemActive();
+        if (isHovered)
+        {
+            Selune.RegisterHighlight(
+                ImGui.GetItemRectMin(),
+                ImGui.GetItemRectMax(),
+                SeluneHighlightMode.Both,
+                borderOnly: true,
+                borderThicknessOverride: 4f,
+                exactSize: true,
+                clipToElement: true,
+                roundingOverride: ImGui.GetStyle().FrameRounding,
+                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
+                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+        }
+    }
+
+    private void ToggleCompactFolder(string id)
+    {
+        var open = !_tagHandler.IsTagOpen(id);
+        _tagHandler.SetTagOpen(id, open);
+        if (!TryApplyCompactFolderToggle(id, open))
+        {
+            InvalidatePairList(immediate: true);
+        }
+    }
+
+    private bool TryApplyCompactFolderToggle(string id, bool open)
+    {
+        var source = _pairList.Rows;
+        for (var i = 0; i < source.Count; i++)
+        {
+            if (source[i] is not CompactFolderRow folder || !string.Equals(folder.Id, id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var next = FindAfterCompactFolder(source, i, folder.Depth);
+            var rows = new List<CompactPairListRow>(source.Count + (open ? folder.DrawEntries.Count + (folder.Groups?.Count ?? 0) : 0));
+            AddRows(rows, source, 0, i);
+            rows.Add(UpdateCompactFolderCaret(folder, open));
+            if (open)
+            {
+                AddCompactFolderChildren(rows, folder);
+            }
+
+            AddRows(rows, source, next, source.Count);
+            _pairList = new CompactPairList(rows);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void AddCompactFolderChildren(List<CompactPairListRow> rows, CompactFolderRow folder)
+    {
+        switch (folder.Kind)
+        {
+            case CompactFolderKind.Tag:
+                AddPairRows(rows, folder.Id, folder.DrawEntries, null, folder.Depth + 1);
+                break;
+            case CompactFolderKind.SyncshellBundle:
+                foreach (var group in folder.Groups ?? Array.Empty<CompactSyncshellGroup>())
+                {
+                    AddSyncshellGroup(rows, group, folder.Depth + 1);
+                }
+
+                break;
+            case CompactFolderKind.SyncshellGroup when folder.Group is not null:
+                AddPairRows(rows, folder.Id, folder.DrawEntries, folder.Group, folder.Depth + 1);
+                break;
+        }
+    }
+
+    private CompactFolderRow UpdateCompactFolderCaret(CompactFolderRow row, bool open)
+    {
+        var icon = GetFolderCaretIcon(open);
+        return row with
+        {
+            CaretIcon = icon,
+        };
+    }
+
+    private static int FindAfterCompactFolder(IReadOnlyList<CompactPairListRow> rows, int index, int depth)
+    {
+        var next = index + 1;
+        while (next < rows.Count && rows[next].Depth > depth)
+        {
+            next++;
+        }
+
+        return next;
+    }
+
+    private static void AddRows(List<CompactPairListRow> target, IReadOnlyList<CompactPairListRow> source, int start, int end)
+    {
+        for (var i = start; i < end; i++)
+        {
+            target.Add(source[i]);
+        }
+    }
+
+    private static int CountOnline(IReadOnlyList<PairUiEntry> entries)
+    {
+        var count = 0;
+        foreach (var entry in entries)
+        {
+            if (entry.IsOnline)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static int CountOnlineDistinct(IReadOnlyList<CompactSyncshellGroup> groups)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var group in groups)
+        {
+            foreach (var entry in group.DrawEntries)
+            {
+                if (entry.IsOnline)
+                {
+                    seen.Add(entry.Ident.UserId);
+                }
+            }
+        }
+
+        return seen.Count;
+    }
+
+    private static int CountSyncshellBundlePairs(IReadOnlyList<CompactSyncshellGroup> groups)
+    {
+        var count = 0;
+        foreach (var group in groups)
+        {
+            count += group.AllEntries.Count;
+        }
+
+        return count;
+    }
+
+    private static string FormatFolderCount(int count)
+        => "[" + count.ToString() + "]";
+
+    private static string FormatFolderCountTooltip(int onlineCount, int totalCount)
+        => onlineCount.ToString() + " online"
+            + UiSharedService.TooltipSeparator
+            + totalCount.ToString() + " total";
+
+    private static string FormatSyncshellBundleCountTooltip(int onlineCount, int totalCount)
+        => onlineCount.ToString() + " online in all of your joined syncshells"
+            + UiSharedService.TooltipSeparator
+            + totalCount.ToString() + " pairs combined in all of your joined syncshells";
+
+    private (FontAwesomeIcon Icon, string? Tooltip) GetSyncshellRoleIndicator(GroupFullInfoDto group)
+    {
+        if (string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal))
+        {
+            return (FontAwesomeIcon.Crown, "You are the owner of " + group.GroupAliasOrGID);
+        }
+
+        if (group.GroupUserInfo.IsModerator())
+        {
+            return (FontAwesomeIcon.UserShield, "You are a moderator in " + group.GroupAliasOrGID);
+        }
+
+        if (group.GroupUserInfo.IsPinned())
+        {
+            return (FontAwesomeIcon.Thumbtack, "You are pinned in " + group.GroupAliasOrGID);
+        }
+
+        return (FontAwesomeIcon.None, null);
+    }
+
+    private static FontAwesomeIcon GetFolderCaretIcon(bool isOpen)
+        => isOpen ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight;
+
+    private static bool IsUserPairTag(string id)
+        => id is not TagHandler.CustomUnpairedTag
+            and not TagHandler.CustomOnlineTag
+            and not TagHandler.CustomOfflineTag
+            and not TagHandler.CustomVisibleTag
+            and not TagHandler.CustomAllTag
+            and not TagHandler.CustomOfflineSyncshellTag;
+
+    private static CompactSortButtonKind GetTagSortButton(string id)
+        => id switch
+        {
+            TagHandler.CustomVisibleTag => CompactSortButtonKind.Visible,
+            TagHandler.CustomOnlineTag => CompactSortButtonKind.Online,
+            TagHandler.CustomOfflineTag => CompactSortButtonKind.Offline,
+            _ => CompactSortButtonKind.None,
+        };
+
+    private static FontAwesomeIcon GetTagFolderIcon(string id)
+        => id switch
+        {
+            TagHandler.CustomUnpairedTag => FontAwesomeIcon.ArrowsLeftRight,
+            TagHandler.CustomOnlineTag => FontAwesomeIcon.Link,
+            TagHandler.CustomOfflineTag => FontAwesomeIcon.Unlink,
+            TagHandler.CustomOfflineSyncshellTag => FontAwesomeIcon.Unlink,
+            TagHandler.CustomVisibleTag => FontAwesomeIcon.Eye,
+            TagHandler.CustomAllTag => FontAwesomeIcon.User,
+            _ => FontAwesomeIcon.Folder,
+        };
+
+    private static string GetTagFolderLabel(string id)
+        => id switch
+        {
+            TagHandler.CustomUnpairedTag => "One-sided Individual Pairs",
+            TagHandler.CustomOnlineTag => "Online / Paused by you",
+            TagHandler.CustomOfflineTag => "Offline / Paused by other",
+            TagHandler.CustomOfflineSyncshellTag => "Offline Syncshell Users",
+            TagHandler.CustomVisibleTag => "Visible",
+            TagHandler.CustomAllTag => "Users",
+            _ => id,
+        };
+}

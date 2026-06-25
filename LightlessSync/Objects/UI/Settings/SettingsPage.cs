@@ -3,6 +3,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Filesystem.Configuration;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.UI.Settings.Components;
 using System.Numerics;
 
@@ -19,9 +20,10 @@ internal sealed class SettingsPage
     public SettingsPage(
         IObjectConfigurationService configurationService,
         IObjectHousingCullingService housingCullingService,
-        IObjectHousingModePolicy housingModePolicy)
+        IObjectHousingModePolicy housingModePolicy,
+        IEditorOverlayTarget? overlayTarget = null)
     {
-        _drawContext = new DrawContext(configurationService, housingCullingService, housingModePolicy);
+        _drawContext = new DrawContext(configurationService, housingCullingService, housingModePolicy, overlayTarget);
     }
 
     public void Draw()

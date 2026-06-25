@@ -7,7 +7,6 @@ using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI.Components;
-using LightlessSync.Objects.UI.Services;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -67,7 +66,7 @@ internal sealed partial class EditorWindow
         DrawPanelCard(
             "inspector-hero",
             EditorColors.ButtonDefault with { W = 0.30f },
-            EditorColors.LightlessPurple with { W = 0.24f },
+            EditorColors.AccentPurple with { W = 0.24f },
             8f * ImGuiHelpers.GlobalScale,
             new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale),
             () =>
@@ -83,7 +82,7 @@ internal sealed partial class EditorWindow
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
                 using (ImRaii.PushFont(UiBuilder.IconFont))
-                using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.LightlessPurple))
+                using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.AccentPurple))
                 {
                     ImGui.TextUnformatted(FontAwesomeIcon.SlidersH.ToIconString());
                 }
@@ -115,12 +114,14 @@ internal sealed partial class EditorWindow
         var padding = new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale);
         var availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - ImGui.GetStyle().ItemSpacing.Y);
         var innerHeight = MathF.Max(1f, availableHeight - (padding.Y * 2f) - ImGui.GetStyle().ItemSpacing.Y);
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = 8f * ImGuiHelpers.GlobalScale;
 
         DrawPanelCard(
             "inspector-details",
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            8f * ImGuiHelpers.GlobalScale,
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
@@ -131,7 +132,10 @@ internal sealed partial class EditorWindow
                 }
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child("##inspectorDetailsScroll", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    "##inspectorDetailsScroll",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (child)
                 {
                     DrawInspectorSelectedContent(selected, selectedActive);
@@ -208,7 +212,7 @@ internal sealed partial class EditorWindow
         DrawPanelCard(
             "placed-objects-hero",
             EditorColors.ButtonDefault with { W = 0.30f },
-            EditorColors.LightlessPurple with { W = 0.24f },
+            EditorColors.AccentPurple with { W = 0.24f },
             8f * ImGuiHelpers.GlobalScale,
             new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale),
             () =>
@@ -223,7 +227,7 @@ internal sealed partial class EditorWindow
                         ImGui.TableNextRow();
                         ImGui.TableNextColumn();
                         using (ImRaii.PushFont(UiBuilder.IconFont))
-                        using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.LightlessPurple))
+                        using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.AccentPurple))
                         {
                             ImGui.TextUnformatted(FontAwesomeIcon.FolderOpen.ToIconString());
                         }
@@ -302,12 +306,14 @@ internal sealed partial class EditorWindow
         var itemSpacingY = 2f * ImGuiHelpers.GlobalScale;
         var availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - ImGui.GetStyle().ItemSpacing.Y);
         var innerHeight = MathF.Max(1f, availableHeight - (padding.Y * 2f) - (itemSpacingY * 2f));
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = 8f * ImGuiHelpers.GlobalScale;
 
         DrawPanelCard(
             "placed-objects-list",
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            8f * ImGuiHelpers.GlobalScale,
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
@@ -334,7 +340,10 @@ internal sealed partial class EditorWindow
                 }
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child("##placedObjectEntries", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    "##placedObjectEntries",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (child)
                 {
                     var topInset = 2f * ImGuiHelpers.GlobalScale;
@@ -453,7 +462,7 @@ internal sealed partial class EditorWindow
 
     private bool DrawCreateFolderButton()
     {
-        if (!DrawAccentIconButton("objectCreateFolder", FontAwesomeIcon.Folder, "Create Folder", EditorColors.LightlessPurple))
+        if (!DrawAccentIconButton("objectCreateFolder", FontAwesomeIcon.Folder, "Create Folder", EditorColors.AccentPurple))
         {
             return false;
         }
@@ -902,7 +911,7 @@ internal sealed partial class EditorWindow
     private static void DrawPlacedObjectsEmptyState(string text, float height)
     {
         var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X - (1f * ImGuiHelpers.GlobalScale));
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var start = ImGui.GetCursorScreenPos();
         var displayHeight = MathF.Max(120f * ImGuiHelpers.GlobalScale, height);
         var textColor = EditorColors.Text;
@@ -999,9 +1008,9 @@ internal sealed partial class EditorWindow
             ? rightInset
             : 4f * ImGuiHelpers.GlobalScale;
         var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X - resolvedLeftInset - resolvedRightInset);
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var stateBadgeText = isActive ? "Active" : "Inactive";
-        var stateBadgeColor = isActive ? EditorColors.LightlessGreen : EditorColors.LightlessBlue;
+        var stateBadgeColor = isActive ? EditorColors.AccentGreen : EditorColors.AccentBlue;
         var kindBadgeText = snapshot.Kind.ToString();
         var contentAlpha = snapshot.Locked
             ? (isActive ? 0.78f : 0.62f)
@@ -1174,9 +1183,9 @@ internal sealed partial class EditorWindow
 
                 var hoverMin = swatchMin;
                 var hoverMax = new Vector2(labelMaxX, MathF.Max(swatchMax.Y, labelPos.Y + ImGui.GetTextLineHeight()));
-                if (ImGui.IsMouseHoveringRect(hoverMin, hoverMax))
+                if (EditorInputUtility.IsMouseInside(hoverMin, hoverMax))
                 {
-                    ImGui.SetTooltip(colorBadge.Tooltip);
+                    UiSharedService.DrawLightlessTooltipText(colorBadge.Tooltip, accent, wrapEms: 35f);
                 }
             }
         }
@@ -1191,13 +1200,18 @@ internal sealed partial class EditorWindow
             ImGui.GetColorU32(disabledText with { W = 0.88f }),
             ClipTextToWidth(BuildObjectListMeta(snapshot, isActive), metaWidth));
 
-        if (snapshot.Locked && ImGui.IsMouseHoveringRect(min, max))
+        if (snapshot.Locked && EditorInputUtility.IsMouseInside(min, max))
         {
-            ImGui.SetTooltip("locked objects cannot be selected or edited until they are unlocked");
+            UiSharedService.DrawLightlessTooltipText(
+                "locked objects cannot be selected or edited until they are unlocked",
+                EditorColors.AccentYellow,
+                wrapEms: 35f);
         }
-        else if (lockBadgeMin.HasValue && lockBadgeMax.HasValue && ImGui.IsMouseHoveringRect(lockBadgeMin.Value, lockBadgeMax.Value))
+        else if (lockBadgeMin.HasValue
+                 && lockBadgeMax.HasValue
+                 && EditorInputUtility.IsMouseInside(lockBadgeMin.Value, lockBadgeMax.Value))
         {
-            ImGui.SetTooltip("locked");
+            UiSharedService.DrawLightlessTooltipText("locked", EditorColors.AccentYellow, wrapEms: 35f);
         }
 
         return new PlacedObjectRowGeometry(min, max);
@@ -1405,13 +1419,13 @@ internal sealed partial class EditorWindow
         }
 
         var position = snapshot.Transform.Position;
-        if (DrawTransformClipboardDragFloat3Row("commonPosition", "Position", TransformClipboardKind.Position, ref position, 0.05f, -10000f, 10000f, "%.3f"))
+        if (DrawPositionClipboardRow("commonPosition", ref position))
         {
             ApplyInspectorPositionEdit("CommonPosition", "Move Object", ObjectHistoryKind.Move, snapshot, position);
         }
 
         var rotation = snapshot.Transform.RotationDegrees;
-        if (DrawTransformClipboardDragFloat3Row("commonRotation", "Rotation", TransformClipboardKind.Rotation, ref rotation, 0.5f, -360f, 360f, "%.1f"))
+        if (DrawRotationClipboardRow("commonRotation", ref rotation))
         {
             ApplyInspectorRotationEdit("CommonRotation", "Rotate Object", ObjectHistoryKind.Transform, snapshot, rotation);
         }
@@ -1419,7 +1433,7 @@ internal sealed partial class EditorWindow
         if (CanEditInspectorScale(snapshot))
         {
             var scale = snapshot.Transform.Scale;
-            if (DrawTransformClipboardDragFloat3Row("commonScale", "Scale", TransformClipboardKind.Scale, ref scale, 0.01f, 0.01f, 100f, "%.3f"))
+            if (DrawScaleClipboardRow("commonScale", ref scale))
             {
                 ApplyInspectorScaleEdit("CommonScale", "Scale Object", ObjectHistoryKind.Transform, snapshot, scale);
             }
@@ -1428,54 +1442,6 @@ internal sealed partial class EditorWindow
 
     private static bool CanEditInspectorScale(ObjectSnapshot snapshot)
         => snapshot.Model is BgObjectModel or FurnitureModel or VfxModel;
-
-    private bool DrawTransformClipboardDragFloat3Row(
-        string id,
-        string title,
-        TransformClipboardKind kind,
-        ref Vector3 value,
-        float speed,
-        float min,
-        float max,
-        string format)
-    {
-        Vector3 rowValue = value;
-        bool pasted = false;
-        float actionWidth = TransformClipboardControls.ResolveWidth();
-        bool changed = DrawDragFloat3Row(
-            id,
-            title,
-            ref rowValue,
-            speed,
-            min,
-            max,
-            format,
-            actionWidth,
-            () =>
-            {
-                if (!TransformClipboardControls.Draw(_clipboardExportService, id, kind, rowValue, out Vector3 pastedValue))
-                {
-                    return;
-                }
-
-                rowValue = ClampVector3(pastedValue, min, max);
-                pasted = true;
-            });
-
-        if (!changed && !pasted)
-        {
-            return false;
-        }
-
-        value = rowValue;
-        return true;
-    }
-
-    private static Vector3 ClampVector3(Vector3 value, float min, float max)
-        => new(
-            Math.Clamp(value.X, min, max),
-            Math.Clamp(value.Y, min, max),
-            Math.Clamp(value.Z, min, max));
 
     private void DrawObjectCollectionSelectionRow(ObjectSnapshot snapshot)
     {

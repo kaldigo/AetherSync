@@ -56,9 +56,9 @@ internal static class CollectionStatusUi
     public static Vector4 ResolveObjectCollectionAccentColor(ObjectCollectionResolveState compileState)
         => compileState switch
         {
-            ObjectCollectionResolveState.Ready => EditorColors.LightlessPurple,
-            ObjectCollectionResolveState.Resolving or ObjectCollectionResolveState.WaitingForPenumbra => EditorColors.LightlessBlue,
-            ObjectCollectionResolveState.ModMissing or ObjectCollectionResolveState.ResolveFailed => EditorColors.LightlessOrange,
+            ObjectCollectionResolveState.Ready => EditorColors.AccentPurple,
+            ObjectCollectionResolveState.Resolving or ObjectCollectionResolveState.WaitingForPenumbra => EditorColors.AccentBlue,
+            ObjectCollectionResolveState.ModMissing or ObjectCollectionResolveState.ResolveFailed => EditorColors.AccentOrange,
             _ => EditorColors.TextDisabled,
         };
 
@@ -127,7 +127,7 @@ internal static class CollectionStatusUi
                 {
                     ImGuiHelpers.ScaledDummy(4f);
                     ImGui.Separator();
-                    using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.LightlessOrange))
+                    using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.AccentOrange))
                     {
                         ImGui.TextUnformatted("warnings:");
                         foreach (string warning in status.Warnings)
@@ -141,7 +141,7 @@ internal static class CollectionStatusUi
                 {
                     ImGuiHelpers.ScaledDummy(4f);
                     ImGui.Separator();
-                    using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.LightlessBlue))
+                    using (ImRaii.PushColor(ImGuiCol.Text, EditorColors.AccentBlue))
                     {
                         ImGui.TextWrapped("keeping last resolved data");
                     }

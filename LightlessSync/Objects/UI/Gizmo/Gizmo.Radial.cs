@@ -200,17 +200,17 @@ internal sealed partial class Gizmo
             new GizmoWheelSegment(
                 FontAwesomeIcon.Cube,
                 "Local Space",
-                EditorColors.LightlessOrange,
-                BoundsOverlaySpace == BoundsOverlaySpace.Local,
+                EditorColors.AccentOrange,
+                CurrentBoundsOverlaySpace == BoundsOverlaySpace.Local,
                 true,
-                () => BoundsOverlaySpace = BoundsOverlaySpace.Local),
+                () => CurrentBoundsOverlaySpace = BoundsOverlaySpace.Local),
             new GizmoWheelSegment(
                 FontAwesomeIcon.Globe,
                 "World Space",
-                EditorColors.LightlessBlue,
-                BoundsOverlaySpace == LightlessSync.Objects.Models.BoundsOverlaySpace.World,
+                EditorColors.AccentBlue,
+                CurrentBoundsOverlaySpace == BoundsOverlaySpace.World,
                 true,
-                () => BoundsOverlaySpace = LightlessSync.Objects.Models.BoundsOverlaySpace.World),
+                () => CurrentBoundsOverlaySpace = BoundsOverlaySpace.World),
             new GizmoWheelSegment(
                 FontAwesomeIcon.BorderAll,
                 Settings.BoundsInteractionSettings.BoundsEnabled ? "Hide Bounds Overlay" : "Show Bounds Overlay",

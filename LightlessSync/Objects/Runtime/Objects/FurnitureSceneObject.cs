@@ -20,13 +20,17 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
     private SharedGroupChildState _visualChildState;
     private bool _visualChildReady;
     private string _sharedGroupPath = string.Empty;
-    private ObjectResourceHandleRegistration _rootHandleRegistration;
+    private ObjectResourceRegistration _rootHandleRegistration;
+    private ObjectResourceRegistration _rootInstanceRegistration;
 
     public override ObjectKind Kind
         => ObjectKind.Furniture;
 
     public override bool NeedsFrameworkUpdates
         => true;
+
+    public override ObjectPlacementSurfaceSupport PlacementSurfaceSupport
+        => ObjectLayoutInterop.GetSharedGroupPlacementSurfaceSupport(_instance);
 
     protected override ILayoutInstance* LayoutInstance
         => (ILayoutInstance*)_instance;
@@ -47,6 +51,8 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
         _resourceTracker = resourceTracker;
         _emoteGuard = emoteGuard;
         _destroySharedGroup = destroySharedGroup;
+        _rootHandleRegistration = new ObjectResourceRegistration(snapshot.Id);
+        _rootInstanceRegistration = new ObjectResourceRegistration(snapshot.Id);
         UpdateRegisteredRootHandle(snapshot);
     }
 
@@ -150,6 +156,7 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
             _sharedGroupPath);
 
         _rootHandleRegistration.Clear(_resourceTracker);
+        _rootInstanceRegistration.Clear(_resourceTracker);
         _emoteGuard.UnregisterInstanceTree(_instance);
         var instance = _instance;
         _destroySharedGroup(&instance, 0);
@@ -165,7 +172,19 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
     {
         FurnitureSceneInterop.ApplyRuntimeState(_instance, snapshot);
         _visualChildState = ObjectLayoutInterop.GetSharedGroupChildState(_instance);
-        _visualChildReady = FurnitureSceneInterop.IsSharedGroupReady(_instance);
+        _visualChildReady = ObjectLayoutInterop.IsSharedGroupReady(_instance);
+    }
+
+    internal void RefreshCreatedVisualState()
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        _visualChildState = ObjectLayoutInterop.GetSharedGroupChildState(_instance);
+        _visualChildReady = ObjectLayoutInterop.IsSharedGroupReady(_instance);
+        _ = ObjectLayoutInterop.TryRefreshVisualSharedGroupState(_instance);
     }
 
     private bool TryApplyVisualStateUnsafe(FurnitureModel model)
@@ -174,7 +193,14 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
     private void RefreshVisualChildStateUnsafe()
     {
         SharedGroupChildState childState = ObjectLayoutInterop.GetSharedGroupChildState(_instance);
-        bool childReady = FurnitureSceneInterop.IsSharedGroupReady(_instance);
+        bool childReady = ObjectLayoutInterop.IsSharedGroupReady(_instance);
+        if (!childReady)
+        {
+            _visualChildState = childState;
+            _visualChildReady = false;
+            return;
+        }
+
         bool collidersActive = ObjectLayoutInterop.HasActiveVisualSharedGroupColliders(_instance);
         if (childState == _visualChildState && childReady == _visualChildReady && !collidersActive)
         {
@@ -183,7 +209,7 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
 
         _visualChildState = childState;
         _visualChildReady = childReady;
-        ObjectLayoutInterop.RefreshVisualSharedGroupState(_instance);
+        _ = ObjectLayoutInterop.TryRefreshVisualSharedGroupState(_instance);
     }
 
     private void UpdateRegisteredRootHandle(ObjectSnapshot snapshot)
@@ -191,13 +217,34 @@ internal sealed unsafe class FurnitureSceneObject : LayoutSceneObject
         if (_instance == null || snapshot.CollectionId.Length == 0)
         {
             _rootHandleRegistration.Clear(_resourceTracker);
+            _rootInstanceRegistration.Clear(_resourceTracker);
             return;
         }
 
+        var scope = new ObjectResourceScope(snapshot.CollectionId, GetPrimaryPath(_instance, _sharedGroupPath));
+        _rootInstanceRegistration.UpdateRootInstance(_resourceTracker, (nint)_instance, scope);
+
         var currentRootHandle = (nint)_instance->ResourceHandle;
-        _rootHandleRegistration.Update(
+        _rootHandleRegistration.UpdateRootHandle(
             _resourceTracker,
             currentRootHandle,
-            new ObjectResourceScope(snapshot.CollectionId, _sharedGroupPath));
+            scope);
+    }
+
+    private static string GetPrimaryPath(SharedGroupLayoutInstance* instance, string fallbackPath)
+    {
+        if (instance == null)
+        {
+            return fallbackPath;
+        }
+
+        var primaryPath = instance->GetPrimaryPath();
+        if (!primaryPath.HasValue)
+        {
+            return fallbackPath;
+        }
+
+        string path = primaryPath.ToString();
+        return path.Length == 0 ? fallbackPath : path;
     }
 }

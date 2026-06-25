@@ -1,6 +1,8 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
-using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Objects.UI.Components;
+using LightlessSync.Objects.UI.Services.EdgeGlow;
+using LightlessSync.UI;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI;
@@ -46,9 +48,9 @@ internal sealed partial class EditorWindow
         drawList.AddRectFilled(badgeMin, badgeMax, ImGui.GetColorU32(accent with { W = selected ? 0.36f : 0.22f }), 999f);
         drawList.AddText(new Vector2(badgeMin.X + badgePaddingX, badgeMin.Y + badgePaddingY), ImGui.GetColorU32(text), badgeText);
 
-        if (!string.IsNullOrWhiteSpace(badgeTooltip) && ImGui.IsMouseHoveringRect(badgeMin, badgeMax))
+        if (!string.IsNullOrWhiteSpace(badgeTooltip) && EditorInputUtility.IsMouseInside(badgeMin, badgeMax))
         {
-            ImGui.SetTooltip(badgeTooltip);
+            UiSharedService.DrawLightlessTooltipText(badgeTooltip, accent, wrapEms: 35f);
         }
 
         var textWidth = MathF.Max(ResolveMinimumCardTextWidth(), badgeMin.X - min.X - (padX * 2f));

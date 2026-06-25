@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Collections;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -16,16 +17,18 @@ internal sealed partial class EditorWindow
     private void DrawObjectCollectionModsSection(ObjectCollectionSnapshot collection, float minHeight)
     {
         var padding = ScaledVector(8f, 6f);
+        var background = EditorColors.ButtonDefault with { W = 0.20f };
+        var rounding = Scaled(6f);
         DrawPanelCard(
             "objectCollectionsModsSection",
-            EditorColors.ButtonDefault with { W = 0.20f },
-            EditorColors.LightlessPurple with { W = 0.14f },
-            Scaled(6f),
+            background,
+            EditorColors.AccentPurple with { W = 0.14f },
+            rounding,
             padding,
             minHeight,
             () =>
             {
-                var accent = EditorColors.LightlessPurple;
+                var accent = EditorColors.AccentPurple;
                 var addButtonEdge = ResolveActionIconButtonEdge(FontAwesomeIcon.Plus);
                 var contentStartY = ImGui.GetCursorPosY();
                 var emptyStateNote = collection.Record.Entries.Count == 0
@@ -69,10 +72,10 @@ internal sealed partial class EditorWindow
                 var innerHeight = ResolveScrollableCardInnerHeight(minHeight, padding, contentStartY);
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child(
+                using var child = ObjectScrollList.Begin(
                     "##objectCollectionsModsScroll",
                     new Vector2(0f, innerHeight),
-                    false);
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (!child)
                 {
                     return;
@@ -132,8 +135,8 @@ internal sealed partial class EditorWindow
         var max = interaction.Max;
         var drawList = ImGui.GetWindowDrawList();
         var accent = entry.Enabled
-            ? EditorColors.LightlessPurple
-            : EditorColors.LightlessGrey;
+            ? EditorColors.AccentPurple
+            : EditorColors.AccentGrey;
         var fill = EditorColors.ButtonDefault with { W = entry.Enabled ? 0.22f : 0.15f };
         var border = accent with { W = interaction.Hovered ? 0.58f : entry.Enabled ? 0.42f : 0.26f };
         var rounding = Scaled(7f);
@@ -198,10 +201,10 @@ internal sealed partial class EditorWindow
             ImGui.GetColorU32(EditorColors.Text with { W = entry.Enabled ? 1f : 0.72f }),
             ClipTextToWidth(rowLabel, labelWidth));
 
-        if (ImGui.IsMouseHoveringRect(new Vector2(labelX, min.Y), new Vector2(textRight, max.Y))
+        if (EditorInputUtility.IsMouseInside(new Vector2(labelX, min.Y), new Vector2(textRight, max.Y))
             && !string.IsNullOrWhiteSpace(entry.ModDirectory))
         {
-            UiSharedService.AttachToolTip(entry.ModDirectory);
+            UiSharedService.DrawLightlessTooltipText(entry.ModDirectory, accent, wrapEms: 35f);
         }
 
         int priority = entry.Priority;
@@ -225,7 +228,7 @@ internal sealed partial class EditorWindow
                 $"objectCollectionModEnabled:{collection.Record.CollectionId}:{index}",
                 entry.Enabled ? FontAwesomeIcon.Check : FontAwesomeIcon.Ban,
                 entry.Enabled ? "Disable mod for this collection" : "Enable mod for this collection",
-                entry.Enabled ? EditorColors.LightlessPurple : EditorColors.LightlessGrey,
+                entry.Enabled ? EditorColors.AccentPurple : EditorColors.AccentGrey,
                 buttonSize))
         {
             UpdateObjectCollectionEntry(collection, index, entry with { Enabled = !entry.Enabled });

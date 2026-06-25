@@ -75,7 +75,7 @@ internal sealed record ObjectCollectionSnapshot
 
 internal sealed record ObjectCollectionsFile
 {
-    public int Version { get; init; } = 2;
+    public int Version { get; init; } = 1;
     public List<ObjectCollection> Collections { get; init; } = [];
 }
 

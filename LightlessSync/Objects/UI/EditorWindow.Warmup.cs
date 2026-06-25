@@ -1,6 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
-using LightlessSync.UI.FreyjaUI;
+using LightlessSync.Objects.UI.Services.EdgeGlow;
 using System.Numerics;
 using System.Diagnostics.CodeAnalysis;
 using LightlessSync.Objects.Catalog;

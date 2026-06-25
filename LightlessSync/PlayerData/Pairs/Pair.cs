@@ -560,8 +560,8 @@ public class Pair
         using (lease)
         {
             var handler = lease.Handler;
-            var soundActivityAt = includeSoundActivity && handler is PairHandler pairHandler
-                ? pairHandler.GetRecentSoundActivity()?.LastObservedAtUtc
+            var soundActivity = includeSoundActivity && handler is PairHandler pairHandler
+                ? pairHandler.GetRecentSoundActivity()
                 : null;
 
             return new PairDisplayRuntimeState(
@@ -572,7 +572,8 @@ public class Pair
                 includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L,
-                soundActivityAt);
+                soundActivity?.LastObservedAtUtc,
+                soundActivity?.IsCurrentlyPlaying ?? false);
         }
     }
 
@@ -678,7 +679,8 @@ internal readonly record struct PairDisplayRuntimeState(
     long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    DateTime? LastSoundActivityAt)
+    DateTime? LastSoundActivityAt,
+    bool IsSoundActivityCurrentlyPlaying)
 {
-    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null, false);
 }

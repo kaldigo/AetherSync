@@ -3,11 +3,13 @@ using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using ImSharp;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
+using LightlessSync.UI.Optimization;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 
@@ -105,8 +107,13 @@ internal sealed partial class EditorWindow
         _lightCreate.CatalogFilter = currentFilter;
         filteredEntries = FilterLightCatalogEntries(_lightCreate.CatalogFilter);
 
-        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, EditorColors.ButtonDefault with { W = 0.28f });
-        using var child = ImRaii.Child("##lightCatalog_entries", new Vector2(0f, 0f), true);
+        var background = EditorColors.ButtonDefault with { W = 0.28f };
+        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, background);
+        using var child = ObjectScrollList.Begin(
+            "##lightCatalog_entries",
+            new Vector2(0f, 0f),
+            CreateOverlayScrollPanelOptions(background, Scaled(8f), EditorColors.AccentPurple),
+            true);
         if (!child)
         {
             return;
@@ -120,15 +127,11 @@ internal sealed partial class EditorWindow
 
         var itemHeight   = Scaled(48f);
         var itemSpacingY = ResolveObjectListItemSpacingY();
-        using var zeroItemSpacing = ImRaii.PushStyle(
-            ImGuiStyleVar.ItemSpacing,
-            new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-        using var clipper = new Im.ListClipper(filteredEntries.Count, itemHeight + itemSpacingY);
-        while (clipper.Step())
-        {
-            for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+        UiVirtualList.Draw(
+            filteredEntries,
+            UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
+            (entry, _) =>
             {
-                var entry = filteredEntries[i];
                 DrawCatalogSelectionCardCore(
                     $"lightCatalog:{entry.Type}",
                     entry.Name,
@@ -139,13 +142,7 @@ internal sealed partial class EditorWindow
                     itemHeight,
                     entry.BadgeTooltip,
                     badgeUsesIconFont: true);
-
-                if (i + 1 < filteredEntries.Count)
-                {
-                    ImGui.Dummy(new Vector2(0f, itemSpacingY));
-                }
-            }
-        }
+            });
     }
 
     private void DrawBgObjectCatalogBrowser(
@@ -259,13 +256,14 @@ internal sealed partial class EditorWindow
 
     private IReadOnlyList<ObjectCatalogFurnitureResult> FilterHousingFurnitureCatalogEntries(IReadOnlyList<ObjectCatalogFurnitureResult> entries)
     {
-        if (!_housingModePolicy.GetState().IsHousingMode)
+        ObjectHousingModeState state = _housingModePolicy.GetState();
+        if (!state.IsHousingMode)
         {
             return entries;
         }
 
         return entries
-            .Where(entry => _housingModePolicy.AllowsFurniturePath(entry.Entry.PlacementPath))
+            .Where(entry => HousingFurnitureAreaPolicy.AllowsArea(entry.Variant.HousingMetadata, state.Area))
             .ToList();
     }
 
@@ -389,14 +387,19 @@ internal sealed partial class EditorWindow
                     itemHeight);
             });
 
-    private static void DrawCatalogEntriesListCore<TEntry>(
+    private void DrawCatalogEntriesListCore<TEntry>(
         string id,
         IReadOnlyList<TEntry> filteredEntries,
         string emptyText,
         Action<TEntry, float> drawEntry)
     {
-        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, EditorColors.ButtonDefault with { W = 0.28f });
-        using var entriesChild = ImRaii.Child($"{id}_entries", new Vector2(0f, 0f), true);
+        var background = EditorColors.ButtonDefault with { W = 0.28f };
+        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, background);
+        using var entriesChild = ObjectScrollList.Begin(
+            $"{id}_entries",
+            new Vector2(0f, 0f),
+            CreateOverlayScrollPanelOptions(background, Scaled(8f), EditorColors.AccentPurple),
+            true);
         if (!entriesChild)
         {
             return;
@@ -410,18 +413,10 @@ internal sealed partial class EditorWindow
 
         var itemHeight   = Scaled(48f);
         var itemSpacingY = ResolveObjectListItemSpacingY();
-        using var zeroItemSpacing = ImRaii.PushStyle(
-            ImGuiStyleVar.ItemSpacing,
-            new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-        using var clipper = new Im.ListClipper(filteredEntries.Count, itemHeight + itemSpacingY);
-        while (clipper.Step())
-        {
-            for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-            {
-                drawEntry(filteredEntries[i], itemHeight);
-                ImGui.Dummy(new Vector2(0f, itemSpacingY));
-            }
-        }
+        UiVirtualList.Draw(
+            filteredEntries,
+            UiVirtualListOptions.Rows(itemHeight, itemSpacingY) with { DrawTrailingSpacing = true },
+            (entry, _) => drawEntry(entry, itemHeight));
     }
 
     private void DrawBgObjectCatalogEntriesGrid(
@@ -431,8 +426,13 @@ internal sealed partial class EditorWindow
         Action<ObjectCatalogEntry> onSelect,
         string emptyText)
     {
-        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, EditorColors.ButtonDefault with { W = 0.28f });
-        using var entriesChild = ImRaii.Child($"{id}_entries", new Vector2(0f, 0f), true);
+        var background = EditorColors.ButtonDefault with { W = 0.28f };
+        using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, background);
+        using var entriesChild = ObjectScrollList.Begin(
+            $"{id}_entries",
+            new Vector2(0f, 0f),
+            CreateOverlayScrollPanelOptions(background, Scaled(8f), EditorColors.AccentPurple),
+            true);
         if (!entriesChild)
         {
             return;
@@ -448,15 +448,13 @@ internal sealed partial class EditorWindow
         float tileSpacing = ImGui.GetStyle().ItemSpacing.X;
         float availableWidth = Positive(ImGui.GetContentRegionAvail().X);
         float tileEdge = Positive((availableWidth - ((columns - 1) * tileSpacing)) / columns);
-        float rowHeight = tileEdge + tileSpacing;
         int rowCount = (filteredEntries.Count + columns - 1) / columns;
         Vector2 tileSize = new(tileEdge, tileEdge);
 
-        using var zeroItemSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
-        using var clipper = new Im.ListClipper(rowCount, rowHeight);
-        while (clipper.Step())
-        {
-            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+        UiVirtualList.Draw(
+            rowCount,
+            UiVirtualListOptions.Rows(tileEdge, tileSpacing) with { DrawTrailingSpacing = true },
+            row =>
             {
                 for (int column = 0; column < columns; column++)
                 {
@@ -478,10 +476,7 @@ internal sealed partial class EditorWindow
                         ImGui.SameLine(0f, tileSpacing);
                     }
                 }
-
-                ImGui.Dummy(new Vector2(0f, tileSpacing));
-            }
-        }
+            });
     }
 
     private static IReadOnlyList<LightCatalogEntry> FilterLightCatalogEntries(string filter)
@@ -549,7 +544,7 @@ internal sealed partial class EditorWindow
         float headerActionsWidth,
         Action? drawAfterFilter)
     {
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var currentFilter = filter;
         var cardPadding = ResolveObjectListCardPadding();
         DrawPanelCard(
@@ -688,6 +683,7 @@ internal sealed partial class EditorWindow
 
                     currentScroll = ImGui.GetScrollX();
                     maxScroll = ImGui.GetScrollMaxX();
+                    MarkCurrentWindowAsEditorOverlayTarget();
                 }
             }
 
@@ -709,8 +705,8 @@ internal sealed partial class EditorWindow
     {
         using var disabledScope = ImRaii.Disabled(disabled);
         using var normalColor = ImRaii.PushColor(ImGuiCol.Button, EditorColors.ButtonDefault);
-        using var hoveredColor = ImRaii.PushColor(ImGuiCol.ButtonHovered, EditorColors.LightlessPurple with { W = 0.85f });
-        using var activeColor = ImRaii.PushColor(ImGuiCol.ButtonActive, EditorColors.LightlessPurpleDefault with { W = 0.75f });
+        using var hoveredColor = ImRaii.PushColor(ImGuiCol.ButtonHovered, EditorColors.AccentPurple with { W = 0.85f });
+        using var activeColor = ImRaii.PushColor(ImGuiCol.ButtonActive, EditorColors.AccentPurpleDefault with { W = 0.75f });
         return ImGui.ArrowButton(id, direction);
     }
 
@@ -733,7 +729,7 @@ internal sealed partial class EditorWindow
         var start = ImGui.GetCursorScreenPos();
         var width = ImGui.GetContentRegionAvail().X;
         var height = MathF.Max(Scaled(120f), ImGui.GetContentRegionAvail().Y);
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var icon = FontAwesomeIcon.Search.ToIconString();
         var iconColor = accent with { W = 0.8f };
         var textWrapWidth = Positive(width - Scaled(36f));
@@ -788,7 +784,7 @@ internal sealed partial class EditorWindow
         var min = ImGui.GetItemRectMin();
         var max = ImGui.GetItemRectMax();
         var drawList = ImGui.GetWindowDrawList();
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var fill = selected
             ? accent with { W = 0.16f }
             : EditorColors.ButtonDefault with { W = 0.24f };
@@ -928,7 +924,7 @@ internal sealed partial class EditorWindow
             titleIconTooltip = variant.DyeCount == 1
                 ? "1 dye channel"
                 : $"{variant.DyeCount} dye channels";
-            titleIconColor = EditorColors.LightlessOrange with { W = selected ? 0.95f : 0.82f };
+            titleIconColor = EditorColors.AccentOrange with { W = selected ? 0.95f : 0.82f };
         }
 
         uint rowId = variant.HousingRowId != 0 ? variant.HousingRowId : entry.RowId;
@@ -965,7 +961,7 @@ internal sealed partial class EditorWindow
         Vector4? titleIconColor = null)
     {
         var width = ImGui.GetContentRegionAvail().X;
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
 
         ListEntryCardInteraction interaction = DrawListEntryCardInteraction($"catalogEntry:{id}", selected, new Vector2(width, height));
         if (interaction.Clicked)
@@ -1007,9 +1003,9 @@ internal sealed partial class EditorWindow
             drawList.AddText(new Vector2(badgeMin.X + badgePaddingX, badgeMin.Y + badgePaddingY), ImGui.GetColorU32(text), badgeText);
         }
 
-        if (!string.IsNullOrWhiteSpace(badgeTooltip) && ImGui.IsMouseHoveringRect(badgeMin, badgeMax))
+        if (!string.IsNullOrWhiteSpace(badgeTooltip) && EditorInputUtility.IsMouseInside(badgeMin, badgeMax))
         {
-            ImGui.SetTooltip(badgeTooltip);
+            UiSharedService.DrawLightlessTooltipText(badgeTooltip, accent, wrapEms: 35f);
         }
 
         var contentMinX = min.X + padX;
@@ -1073,9 +1069,9 @@ internal sealed partial class EditorWindow
             {
                 var titleIconMin = titleIconPosition;
                 var titleIconMax = new Vector2(titleIconPosition.X + titleIconSize.X, titleIconPosition.Y + titleIconSize.Y);
-                if (ImGui.IsMouseHoveringRect(titleIconMin, titleIconMax))
+                if (EditorInputUtility.IsMouseInside(titleIconMin, titleIconMax))
                 {
-                    ImGui.SetTooltip(titleIconTooltip);
+                    UiSharedService.DrawLightlessTooltipText(titleIconTooltip, iconColor, wrapEms: 35f);
                 }
             }
         }
@@ -1107,31 +1103,4 @@ internal sealed partial class EditorWindow
         return ImGui.CalcTextSize(badgeText);
     }
 
-    private static string ClipTextToWidth(string text, float width)
-    {
-        if (string.IsNullOrEmpty(text) || ImGui.CalcTextSize(text).X <= width)
-        {
-            return text;
-        }
-
-        const string ellipsis = "...";
-        if (ImGui.CalcTextSize(ellipsis).X >= width)
-        {
-            return ellipsis;
-        }
-
-        var length = text.Length;
-        while (length > 0)
-        {
-            var candidate = text[..length] + ellipsis;
-            if (ImGui.CalcTextSize(candidate).X <= width)
-            {
-                return candidate;
-            }
-
-            length--;
-        }
-
-        return ellipsis;
-    }
 }

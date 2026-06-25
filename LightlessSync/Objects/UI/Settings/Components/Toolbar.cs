@@ -44,7 +44,7 @@ internal static class Toolbar
             "objectSettingsSearch",
             ref searchText,
             new SearchFieldStatus(view.Query.HasTokens, view.AllResult.EntryCount, totalSettingCount),
-            EditorColors.LightlessPurple);
+            EditorColors.AccentPurple);
 
         ImGui.TableNextColumn();
         return changed;
@@ -61,7 +61,7 @@ internal static class Toolbar
     {
         float offsetY = MathF.Max(0f, (height - ImGui.GetTextLineHeight()) * 0.5f);
         ImGui.SetCursorPosY(ImGui.GetCursorPosY() + offsetY);
-        DrawSectionIcon(FontAwesomeIcon.Cog, EditorColors.LightlessPurple);
+        DrawSectionIcon(FontAwesomeIcon.Cog, EditorColors.AccentPurple);
         ImGui.SameLine(0f, Scaled(8f));
         ImGui.TextUnformatted("Object Settings");
     }

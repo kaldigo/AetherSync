@@ -11,6 +11,7 @@ internal sealed class ObjectConfiguration
     public required LayoutConfiguration Layouts { get; set; }
     public required LayoutAutoSaveConfiguration LayoutAutoSave { get; set; }
     public required RenderingConfiguration Rendering { get; set; }
+    public required UiConfiguration Ui { get; set; }
 
     public static ObjectConfiguration CreateDefault()
         => new()
@@ -22,6 +23,7 @@ internal sealed class ObjectConfiguration
             Layouts = LayoutConfiguration.CreateDefault(),
             LayoutAutoSave = LayoutAutoSaveConfiguration.CreateDefault(),
             Rendering = RenderingConfiguration.CreateDefault(),
+            Ui = UiConfiguration.CreateDefault(),
         };
 
     public ObjectConfiguration Copy()
@@ -34,5 +36,6 @@ internal sealed class ObjectConfiguration
             Layouts = Layouts.Copy(),
             LayoutAutoSave = LayoutAutoSave.Copy(),
             Rendering = Rendering.Copy(),
+            Ui = Ui.Copy(),
         };
 }

@@ -13,9 +13,9 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
-using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
@@ -30,7 +30,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 {
     #region Services
 
-    private readonly ActorObjectService _actorObjectService;
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly LightFinderScannerService _broadcastScannerService;
@@ -59,13 +58,11 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private List<GroupFullInfoDto> _currentSyncshells = [];
     private GroupJoinDto? _joinDto;
     private GroupJoinInfoDto? _joinInfo;
-    private bool _joinModalOpen = true;
     private volatile IReadOnlyList<GroupJoinDto> _nearbySyncshells = [];
     private DefaultPermissionsDto _ownPermissions = null!;
     private readonly HashSet<string> _recentlyJoined = new(StringComparer.Ordinal);
     private int _selectedNearbyIndex = -1;
     private readonly List<(string Label, string? GID, bool IsAvailable)> _syncshellOptions = new();
-    private LightfinderTab _selectedTab = LightfinderTab.NearbySyncshells;
     private string _userUid = string.Empty;
 
     private const float AnimationSpeed = 6f;
@@ -73,11 +70,12 @@ public class LightFinderUI : WindowMediatorSubscriberBase
     private readonly HashSet<string> _currentVisibleItems = new(StringComparer.Ordinal);
     private readonly HashSet<string> _previousVisibleItems = new(StringComparer.Ordinal);
 
-    private enum LightfinderTab { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help }
-
 #if DEBUG
     private enum LightfinderTabDebug { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help, Debug }
     private LightfinderTabDebug _selectedTabDebug = LightfinderTabDebug.NearbySyncshells;
+#else
+    private enum LightfinderTab { NearbySyncshells, NearbyPlayers, BroadcastSettings, Help }
+    private LightfinderTab _selectedTab = LightfinderTab.NearbySyncshells;
 #endif
 
 #if DEBUG
@@ -100,8 +98,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         PairUiService pairUiService,
         DalamudUtilService dalamudUtilService,
         LightlessProfileManager lightlessProfileManager,
-        ActorObjectService actorObjectService
-,
         LightFinderPlateHandler lightFinderPlateHandler) : base(logger, mediator, "Lightfinder###LightlessLightfinderUI", performanceCollectorService)
     {
         _broadcastService = broadcastService;
@@ -112,7 +108,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         _pairUiService = pairUiService;
         _dalamudUtilService = dalamudUtilService;
         _lightlessProfileManager = lightlessProfileManager;
-        _actorObjectService = actorObjectService;
 
         _animatedHeader.Height = 85f;
 
@@ -504,11 +499,17 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         }
         catch { }
 
-        var broadcasts = _broadcastScannerService.GetActiveSyncshellBroadcasts().ToList();
+        var broadcasts = _broadcastScannerService.GetActiveSyncshellBroadcasts();
+        var broadcastsByGid = UiLookup.IndexFirst(
+            broadcasts,
+            static broadcast => string.IsNullOrEmpty(broadcast.GID) ? null : broadcast.GID,
+            broadcasts.Count,
+            StringComparer.Ordinal);
 
         var cardData = new List<(GroupJoinDto Shell, string BroadcasterName, bool IsOwnBroadcast)>();
 
-        foreach (var shell in _nearbySyncshells.ToArray())
+        var nearbySyncshells = _nearbySyncshells;
+        foreach (var shell in nearbySyncshells)
         {
             if (shell?.Group == null || string.IsNullOrEmpty(shell.Group.GID))
                 continue;
@@ -522,8 +523,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
             }
 #endif
 
-            var broadcast = broadcasts.FirstOrDefault(b => string.Equals(b.GID, shell.Group.GID, StringComparison.Ordinal));
-            if (broadcast == null)
+            if (!broadcastsByGid.TryGetValue(shell.Group.GID, out var broadcast))
                 continue;
 
             var isOwnBroadcast = !string.IsNullOrEmpty(myHashedCid) && string.Equals(broadcast.HashedCID, myHashedCid, StringComparison.Ordinal);
@@ -551,19 +551,13 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
     private void DrawSyncshellList(List<(GroupJoinDto Shell, string BroadcasterName, bool IsOwnBroadcast)> listData)
     {
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 8f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f))
-        using (var list = ImRaii.Child("SyncshellListScroll", new Vector2(-1, -1), border: false))
-        {
-            if (list)
-            {
-                foreach (var (shell, broadcasterName, isOwnBroadcast) in listData)
-                {
-                    DrawSyncshellListItem(shell, broadcasterName, isOwnBroadcast);
-                    ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
-                }
-            }
-        }
+        var scale = ImGuiHelpers.GlobalScale;
+        UiVirtualList.DrawChildWithFrameStyle(
+            "SyncshellListScroll",
+            listData,
+            UiVirtualListOptions.Rows(74f * scale, 2f * scale),
+            (entry, _) => DrawSyncshellListItem(entry.Shell, entry.BroadcasterName, entry.IsOwnBroadcast),
+            new Vector2(-1, -1));
     }
 
     private void DrawSyncshellListItem(GroupJoinDto shell, string broadcasterName, bool isOwnBroadcast)
@@ -634,16 +628,11 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
     private void DrawSyncshellGrid(List<(GroupJoinDto Shell, string BroadcasterName, bool IsOwnBroadcast)> cardData)
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 8f);
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
-
-        foreach (var (shell, _, isOwnBroadcast) in cardData)
-        {
-            DrawSyncshellCompactItem(shell, isOwnBroadcast);
-            ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
-        }
-
-        ImGui.PopStyleVar(2);
+        var scale = ImGuiHelpers.GlobalScale;
+        UiVirtualList.DrawWithFrameStyle(
+            cardData,
+            UiVirtualListOptions.Rows(36f * scale, 2f * scale),
+            (entry, _) => DrawSyncshellCompactItem(entry.Shell, entry.IsOwnBroadcast));
     }
 
     private void DrawSyncshellCompactItem(GroupJoinDto shell, bool isOwnBroadcast)
@@ -736,7 +725,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                         {
                             _joinDto = new GroupJoinDto(shell.Group, shell.Password, shell.GroupUserPreferredPermissions);
                             _joinInfo = info;
-                            _joinModalOpen = true;
                             _ownPermissions = _apiController.DefaultPermissions.DeepClone()!;
                         }
                     }
@@ -983,27 +971,42 @@ public class LightFinderUI : WindowMediatorSubscriberBase
         // Update animations for player items
         UpdateItemAnimations(playerData.Select(p => $"player_{p.HashedCid}"));
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 8f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f))
-        using (var list = ImRaii.Child("NearbyPlayersScroll", new Vector2(-1, -1), border: false))
-        {
-            if (list)
+        var scale = ImGuiHelpers.GlobalScale;
+        var itemHeight = (_compactView ? 36f : 74f) * scale;
+        UiVirtualList.DrawChildWithFrameStyle(
+            "NearbyPlayersScroll",
+            playerData,
+            UiVirtualListOptions.Rows(itemHeight, 2f * scale),
+            (data, _) =>
             {
-                foreach (var data in playerData)
+                if (_compactView)
                 {
-                    if (_compactView)
-                        DrawNearbyPlayerCompactRow(data);
-                    else
-                        DrawNearbyPlayerRow(data);
-                    ImGui.Dummy(new Vector2(0, 2 * ImGuiHelpers.GlobalScale));
+                    DrawNearbyPlayerCompactRow(data);
+                    return;
                 }
-            }
-        }
+
+                DrawNearbyPlayerRow(data);
+            },
+            new Vector2(-1, -1));
     }
 
     private List<NearbyPlayerData> BuildNearbyPlayerData(List<KeyValuePair<string, LightFinderScannerService.BroadcastEntry>> activeBroadcasts)
     {
         var snapshot = _pairUiService.GetSnapshot();
+        var visiblePairsByNameHash = UiLookup.IndexFirst(
+            snapshot.PairsByUid.Values,
+            static pair =>
+            {
+                if (!pair.IsVisible)
+                {
+                    return null;
+                }
+
+                var playerNameHash = pair.GetPlayerNameHash();
+                return string.IsNullOrEmpty(playerNameHash) ? null : playerNameHash;
+            },
+            snapshot.PairsByUid.Count,
+            StringComparer.Ordinal);
         var playerData = new List<NearbyPlayerData>();
 
         foreach (var broadcast in activeBroadcasts)
@@ -1013,10 +1016,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                 continue;
 
             var worldName = _dalamudUtilService.GetWorldNameFromPlayerAddress(address);
-            var pair = snapshot.PairsByUid.Values.FirstOrDefault(p =>
-                p.IsVisible &&
-                !string.IsNullOrEmpty(p.GetPlayerNameHash()) &&
-                string.Equals(p.GetPlayerNameHash(), broadcast.Key, StringComparison.Ordinal));
+            visiblePairsByNameHash.TryGetValue(broadcast.Key, out var pair);
 
             var isDirectlyPaired = pair?.IsDirectlyPaired ?? false;
             var sharedGroups = pair?.UserPair?.Groups ?? [];
@@ -1538,7 +1538,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         _recentlyJoined.RemoveWhere(g => _currentSyncshells.Exists(s => string.Equals(s.GID, g, StringComparison.Ordinal)));
 
-        List<GroupJoinDto>? updatedList = [];
+        List<GroupJoinDto>? updatedList;
 
 #if DEBUG
         if (_useTestSyncshells)
@@ -1702,41 +1702,6 @@ public class LightFinderUI : WindowMediatorSubscriberBase
 
         float widthUsed = cursorLocalX - baseLocal.X;
         return (widthUsed, rowHeight);
-    }
-
-    private static string TruncateTextToWidth(string text, float maxWidth)
-    {
-        if (string.IsNullOrEmpty(text))
-            return text;
-
-        const string ellipsis = "...";
-        float ellipsisWidth = ImGui.CalcTextSize(ellipsis).X;
-
-        if (maxWidth <= ellipsisWidth)
-            return ellipsis;
-
-        int low = 0;
-        int high = text.Length;
-        string best = ellipsis;
-
-        while (low <= high)
-        {
-            int mid = (low + high) / 2;
-            string candidate = string.Concat(text.AsSpan(0, mid), ellipsis);
-            float width = ImGui.CalcTextSize(candidate).X;
-
-            if (width <= maxWidth)
-            {
-                best = candidate;
-                low = mid + 1;
-            }
-            else
-            {
-                high = mid - 1;
-            }
-        }
-
-        return best;
     }
 
     private IDalamudTextureWrap? GetIconWrap(uint iconId)

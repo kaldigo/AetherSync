@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using System.Numerics;
 
@@ -55,9 +56,9 @@ internal sealed partial class EditorWindow
             ? ObjectTransformSnapUtility.SnapScale(scale, TransformSnapSettings.ScaleStep)
             : scale;
 
-    private void DrawTransformSnapToolbarButton()
+    private void DrawTransformSnapToolbarButton(ToolbarSurfaceMode mode)
     {
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         DrawHeaderActionButton(
             "##objectGizmoSnap",
             FontAwesomeIcon.BorderAll,
@@ -70,7 +71,8 @@ internal sealed partial class EditorWindow
             useNeutralHoverFill: true,
             hoverBorderColor: accent,
             drawBackground: DrawTransformSnapToolbarButtonBackground,
-            drawTooltip: DrawTransformSnapToolbarTooltip);
+            drawTooltip: DrawTransformSnapToolbarTooltip,
+            mode: mode);
 
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
@@ -136,7 +138,7 @@ internal sealed partial class EditorWindow
 
     private static void DrawTransformSnapToolbarBand(ImDrawListPtr drawList, Vector2 min, Vector2 max, Vector4 accent, bool enabled, float peakAlpha)
     {
-        if (!enabled || max.X <= min.X || max.Y <= min.Y)
+        if (!enabled || !EditorInputUtility.HasArea(min, max))
         {
             return;
         }
@@ -164,25 +166,25 @@ internal sealed partial class EditorWindow
     }
 
     private void DrawTransformSnapToolbarTooltip()
-    {
-        using var tooltip = ImRaii.Tooltip();
-        ImGui.TextColored(EditorColors.LightlessPurple, "Transform Snap");
-        ImGui.TextDisabled("Left click to toggle all snap modes.");
-        ImGui.TextDisabled("Right click to open snap options.");
-        ImGui.Spacing();
-        ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Position", TransformSnapSettings.PositionEnabled, TransformSnapSettings.PositionStep));
-        ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Rotation", TransformSnapSettings.RotationEnabled, TransformSnapSettings.RotationStepDegrees));
-        ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Scale", TransformSnapSettings.ScaleEnabled, TransformSnapSettings.ScaleStep));
-        ImGui.TextUnformatted($"Dragging: {FormatOnOff(TransformSnapSettings.PositionDragEnabled)}");
-        ImGui.Spacing();
-        ImGui.TextDisabled("Off: hold Ctrl to apply snap");
-        ImGui.TextDisabled("On: hold Ctrl to bypass snap");
-    }
+        => DrawToolbarTooltip(EditorColors.AccentPurple, () =>
+        {
+            ImGui.TextColored(EditorColors.AccentPurple, "Transform Snap");
+            ImGui.TextDisabled("Left click to toggle all snap modes.");
+            ImGui.TextDisabled("Right click to open snap options.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Position", TransformSnapSettings.PositionEnabled, TransformSnapSettings.PositionStep));
+            ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Rotation", TransformSnapSettings.RotationEnabled, TransformSnapSettings.RotationStepDegrees));
+            ImGui.TextUnformatted(BuildTransformSnapTooltipLine("Scale", TransformSnapSettings.ScaleEnabled, TransformSnapSettings.ScaleStep));
+            ImGui.TextUnformatted($"Dragging: {FormatOnOff(TransformSnapSettings.PositionDragEnabled)}");
+            ImGui.Spacing();
+            ImGui.TextDisabled("Off: hold Ctrl to apply snap");
+            ImGui.TextDisabled("On: hold Ctrl to bypass snap");
+        });
 
     private void DrawTransformSnapPopup(Vector2 anchorMin, Vector2 anchorMax)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         var defaults = DefaultTransformSnapSettings;
         var popupWidth = 300f * scale;
         ImGui.SetNextWindowPos(new Vector2(anchorMin.X, anchorMax.Y + (8f * scale)), ImGuiCond.Appearing);
@@ -419,7 +421,7 @@ internal sealed partial class EditorWindow
         var metrics = ResolveSquareIconButtonMetrics(iconText);
         var edge = MathF.Max(30f * scale, metrics.Edge);
         var size = new Vector2(edge, edge);
-        var inactiveAccent = EditorColors.LightlessGrey;
+        var inactiveAccent = EditorColors.AccentGrey;
         var currentAccent = selected || useAccentWhenInactive
             ? accent
             : inactiveAccent;

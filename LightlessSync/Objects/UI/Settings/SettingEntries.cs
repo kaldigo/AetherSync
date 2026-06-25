@@ -85,7 +85,7 @@ internal static class SettingEntries
             new SettingDefinition(
                 "workspaceMode",
                 "Workspace Mode",
-                "Switches Objects between Normal and Housing editing modes.",
+                "Switches Intoner between Normal and Housing editing modes.",
                 "workspace mode normal housing house"),
             WorkspaceModeOptions,
             static context => context.HousingModePolicy.GetState().Mode,
@@ -149,7 +149,7 @@ internal static class SettingEntries
             new SettingDefinition(
                 "disableFurnitureRenderCulling",
                 "Disable Furniture Render Culling",
-                "Keeps loaded housing furniture slots visible after the client loads them. (Doesn't affect furniture spawned by Objects, since culling doesn't affect them at all)",
+                "Keeps loaded housing furniture slots visible after the client loads them. (Doesn't affect furniture spawned by Intoner, since culling doesn't affect them at all)",
                 "housing furniture culling visibility display cap hidden"),
             static context => context.HousingCullingService.DisableFurnitureDisplayCulling,
             static (context, value) => context.HousingCullingService.SetDisableFurnitureDisplayCulling(value),
@@ -185,6 +185,18 @@ internal static class SettingEntries
             static (_, value) => $"Every {FormatInterval(value)}",
             static (_, value) => FormatInterval(value),
             isEnabled: static context => context.ConfigurationService.Current.LayoutAutoSave.Enabled);
+
+    public static ISettingEntry CreateSplashScreenOnStartup()
+        => new ToggleSettingEntry(
+            new SettingDefinition(
+                "showSplashScreenOnStartup",
+                "Show On Startup",
+                "Shows the splash screen automatically when Intoner finishes loading.",
+                "ui interface splash screen startup start open"),
+            static context => context.ConfigurationService.Current.Ui.ShowSplashScreenOnStartup,
+            static (context, value) => context.ConfigurationService.Update(
+                configuration => configuration.Ui.ShowSplashScreenOnStartup = value),
+            ResolveSplashScreenStartupStatus);
 
     public static ISettingEntry CreateDrawMode()
         => new ChoiceSettingEntry<DrawMode>(
@@ -251,18 +263,23 @@ internal static class SettingEntries
         => (context.HousingCullingService.IsHookAvailable, context.HousingCullingService.DisableFurnitureDisplayCulling) switch
         {
             (false, _) => new SettingStatus("Unavailable", EditorColors.DimRed),
-            (_, true)  => new SettingStatus("Active", EditorColors.LightlessGreen),
+            (_, true)  => new SettingStatus("Active", EditorColors.AccentGreen),
             _          => new SettingStatus("Ready", EditorColors.TextDisabled),
         };
 
     private static SettingStatus ResolveLayoutAutosaveStatus(DrawContext context)
         => context.ConfigurationService.Current.LayoutAutoSave.Enabled
-            ? new SettingStatus("Active", EditorColors.LightlessGreen)
+            ? new SettingStatus("Active", EditorColors.AccentGreen)
             : new SettingStatus("Paused", EditorColors.TextDisabled);
+
+    private static SettingStatus ResolveSplashScreenStartupStatus(DrawContext context)
+        => context.ConfigurationService.Current.Ui.ShowSplashScreenOnStartup
+            ? new SettingStatus("Startup", EditorColors.AccentGreen)
+            : new SettingStatus("Manual", EditorColors.TextDisabled);
 
     private static SettingStatus ResolveDrawOverGameUiStatus(DrawContext context)
         => context.ConfigurationService.Current.Rendering.DrawOverGameUi
-            ? new SettingStatus("Over UI", EditorColors.LightlessBlue)
+            ? new SettingStatus("Over UI", EditorColors.AccentBlue)
             : new SettingStatus("Behind UI", EditorColors.TextDisabled);
 
     private static string FormatInterval(int seconds)

@@ -8,8 +8,11 @@ namespace LightlessSync.Objects.Runtime;
 internal sealed class PlacementFixService(
     FurnitureMetadataResolver metadataResolver,
     NativePlacementQuery nativeQuery,
+    IObjectRuntimeLocationService locationService,
+    IObjectHousingModePolicy housingModePolicy,
     IObjectPlacementResolver placementResolver,
     IObjectSceneView sceneView,
+    PlacementValidationContextBuilder contextBuilder,
     PlacementSurfaceResolver surfaceResolver,
     SurfaceAttachmentService surfaceAttachmentService)
 {
@@ -52,7 +55,7 @@ internal sealed class PlacementFixService(
             return true;
         }
 
-        TryResolveCurrentBounds(snapshot.Id, out ObjectBoundsSnapshot? boundsSnapshot);
+        ObjectBoundsSnapshot? boundsSnapshot = FindCurrentBounds(snapshot.Id);
         if (!metadataResolver.TryResolve(snapshot, out HousingFurnitureMetadata metadata)
             || metadata.Surface == HousingPlacementSurface.Wall
             || !TryResolveSnapSurface(snapshot, boundsSnapshot, metadata, out ObjectSurfaceHit hit))
@@ -74,23 +77,29 @@ internal sealed class PlacementFixService(
         ObjectBoundsSnapshot? boundsSnapshot,
         HousingFurnitureMetadata metadata,
         out ObjectSurfaceHit hit)
-        => surfaceResolver.TryResolveSurface(snapshot, boundsSnapshot, metadata, out hit, out _, out _);
-
-    private bool TryResolveCurrentBounds(Guid objectId, out ObjectBoundsSnapshot? boundsSnapshot)
     {
-        boundsSnapshot = null;
+        PlacementValidationContext context = BuildCurrentValidationContext(housingModePolicy.GetState());
+        return surfaceResolver.TryResolveSurface(context, snapshot, boundsSnapshot, metadata, out hit, out _, out _);
+    }
+
+    private PlacementValidationContext BuildCurrentValidationContext(ObjectHousingModeState state)
+        => contextBuilder.Build(
+            sceneView.GetPlacedObjectSnapshots(),
+            sceneView.GetObjectBoundsSnapshots(),
+            state,
+            locationService.ResolveHousingPlacementContext(state));
+
+    private ObjectBoundsSnapshot? FindCurrentBounds(Guid objectId)
+    {
         foreach (ObjectBoundsSnapshot currentBounds in sceneView.GetObjectBoundsSnapshots())
         {
-            if (currentBounds.Id != objectId)
+            if (currentBounds.Id == objectId)
             {
-                continue;
+                return currentBounds;
             }
-
-            boundsSnapshot = currentBounds;
-            return true;
         }
 
-        return false;
+        return null;
     }
 
     private bool TrySnapToAttachedParentSurface(ObjectSnapshot snapshot, out ObjectSnapshot fixedSnapshot)
@@ -119,8 +128,15 @@ internal sealed class PlacementFixService(
     private bool TryMoveToPlayerPlacement(ObjectSnapshot snapshot, out ObjectSnapshot fixedSnapshot)
     {
         fixedSnapshot = snapshot;
-        if (!placementResolver.TryResolveFromPlayer(out ObjectTransform placementTransform)
-            || nativeQuery.CheckPlacementAreaContainment(placementTransform.Position) != PlacementValidationStatus.Valid)
+        ObjectHousingModeState state = housingModePolicy.GetState();
+        if (!state.IsHousingMode
+            || !placementResolver.TryResolveFromPlayer(out ObjectTransform placementTransform))
+        {
+            return false;
+        }
+
+        HousingPlacementContext placementContext = locationService.ResolveHousingPlacementContext(state);
+        if (nativeQuery.CheckPlacementAreaContainment(placementContext, placementTransform.Position) != PlacementValidationStatus.Valid)
         {
             return false;
         }

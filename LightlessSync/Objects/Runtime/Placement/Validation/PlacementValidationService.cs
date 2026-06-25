@@ -4,6 +4,7 @@ namespace LightlessSync.Objects.Runtime;
 
 internal sealed class PlacementValidationService(
     IObjectHousingModePolicy housingModePolicy,
+    IObjectRuntimeLocationService locationService,
     PlacementValidationContextBuilder contextBuilder,
     PlacementRuleRunner ruleRunner,
     AttachmentHierarchyRule attachmentHierarchyRule,
@@ -28,31 +29,32 @@ internal sealed class PlacementValidationService(
         ObjectHousingModeState state = housingModePolicy.GetState();
         if (!state.IsHousingMode)
         {
-            _cache.Clear();
+            ClearCache();
             return EmptyEvaluations;
         }
 
-        PlacementValidationContext context = contextBuilder.Build(localSnapshots, boundsSnapshots);
+        HousingPlacementContext housingPlacementContext = locationService.ResolveHousingPlacementContext(state);
+        PlacementValidationContext context = contextBuilder.Build(localSnapshots, boundsSnapshots, state, housingPlacementContext);
         Dictionary<Guid, PlacementEvaluation> evaluations = [];
-        HashSet<Guid> evaluatedIds = [];
         foreach (ObjectSnapshot snapshot in localSnapshots)
         {
-            if (snapshot.Kind != ObjectKind.Furniture)
-            {
-                continue;
-            }
-
-            evaluatedIds.Add(snapshot.Id);
             if (!context.TryGetBounds(snapshot.Id, out ObjectBoundsSnapshot boundsSnapshot))
             {
                 evaluations[snapshot.Id] = evaluationFactory.Unknown(
                     snapshot.Id,
                     PlacementIssueCode.BoundsUnavailable,
-                    "Furniture bounds are not available yet.");
+                    "Object bounds are not available yet.");
                 continue;
             }
 
-            EvaluationCacheKey cacheKey = new(state, snapshot, boundsSnapshot, context.FootprintSignature, context.AttachmentSignature);
+            EvaluationCacheKey cacheKey = new(
+                state,
+                housingPlacementContext,
+                snapshot,
+                boundsSnapshot,
+                context.FurnitureSetSignature,
+                context.FootprintSignature,
+                context.AttachmentSignature);
             if (_cache.TryGetValue(snapshot.Id, out CachedEvaluation cached)
                 && cached.Key == cacheKey)
             {
@@ -66,16 +68,16 @@ internal sealed class PlacementValidationService(
         }
 
         attachmentHierarchyRule.Apply(context, evaluations);
-        RemoveStaleCacheEntries(evaluatedIds);
+        RemoveStaleCacheEntries(context.SnapshotsById);
         return evaluations;
     }
 
-    private void RemoveStaleCacheEntries(IReadOnlySet<Guid> evaluatedIds)
+    private void RemoveStaleCacheEntries(IReadOnlyDictionary<Guid, ObjectSnapshot> snapshotsById)
     {
         _staleCacheIds.Clear();
         foreach (Guid cachedId in _cache.Keys)
         {
-            if (!evaluatedIds.Contains(cachedId))
+            if (!snapshotsById.ContainsKey(cachedId))
             {
                 _staleCacheIds.Add(cachedId);
             }
@@ -121,12 +123,15 @@ internal sealed class PlacementValidationService(
     private static bool IsTransientIssue(PlacementIssueCode issueCode)
         => issueCode is PlacementIssueCode.MissingPlacementSurface
             or PlacementIssueCode.WallSurfaceUnavailable
-            or PlacementIssueCode.HousingAreaUnavailable;
+            or PlacementIssueCode.HousingAreaUnavailable
+            or PlacementIssueCode.HousingSizeUnavailable;
 
     private readonly record struct EvaluationCacheKey(
         ObjectHousingModeState State,
+        HousingPlacementContext HousingPlacementContext,
         ObjectSnapshot Snapshot,
         ObjectBoundsSnapshot BoundsSnapshot,
+        int FurnitureSetSignature,
         int FootprintSignature,
         int AttachmentSignature);
 

@@ -50,7 +50,7 @@ internal sealed partial class EditorWindow
         return MathF.Max(140f * ImGuiHelpers.GlobalScale, stableWidth);
     }
 
-    private static void DrawObjectPreviewViewport(
+    private void DrawObjectPreviewViewport(
         string id,
         Vector2 viewportSize,
         Vector4 accent,
@@ -136,6 +136,7 @@ internal sealed partial class EditorWindow
 
         var backgroundButtonsHovered = DrawPreviewBackgroundButtons($"{id}-background", imageMin, imageMax, imageRounding, accent, state);
         ImGui.SetCursorPos(cursorAfterViewport);
+        MarkCurrentWindowAsEditorOverlayTarget();
 
         if (hovered && !backgroundButtonsHovered)
         {

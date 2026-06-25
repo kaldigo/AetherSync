@@ -9,18 +9,18 @@ namespace LightlessSync.Objects.UI;
 
 internal static class EditorColors
 {
-    public static Vector4 LightlessPurple        => UIColors.Get("LightlessPurple");
-    public static Vector4 LightlessPurpleActive  => UIColors.Get("LightlessPurpleActive");
-    public static Vector4 LightlessPurpleDefault => UIColors.Get("LightlessPurpleDefault");
+    public static Vector4 AccentPurple        => UIColors.Get("LightlessPurple");
+    public static Vector4 AccentPurpleActive  => UIColors.Get("LightlessPurpleActive");
+    public static Vector4 AccentPurpleDefault => UIColors.Get("LightlessPurpleDefault");
     public static Vector4 ButtonDefault          => UIColors.Get("ButtonDefault");
     public static Vector4 FullBlack              => UIColors.Get("FullBlack");
-    public static Vector4 LightlessBlue          => UIColors.Get("LightlessBlue");
-    public static Vector4 LightlessYellow        => UIColors.Get("LightlessYellow");
-    public static Vector4 LightlessYellow2       => UIColors.Get("LightlessYellow2");
-    public static Vector4 LightlessGreen         => UIColors.Get("LightlessGreen");
-    public static Vector4 LightlessGreenDefault  => UIColors.Get("LightlessGreenDefault");
-    public static Vector4 LightlessOrange        => UIColors.Get("LightlessOrange");
-    public static Vector4 LightlessGrey          => UIColors.Get("LightlessGrey");
+    public static Vector4 AccentBlue          => UIColors.Get("LightlessBlue");
+    public static Vector4 AccentYellow        => UIColors.Get("LightlessYellow");
+    public static Vector4 AccentYellowMuted   => UIColors.Get("LightlessYellow2");
+    public static Vector4 AccentGreen         => UIColors.Get("LightlessGreen");
+    public static Vector4 AccentGreenDefault  => UIColors.Get("LightlessGreenDefault");
+    public static Vector4 AccentOrange        => UIColors.Get("LightlessOrange");
+    public static Vector4 AccentGrey          => UIColors.Get("LightlessGrey");
     public static Vector4 DimRed                 => UIColors.Get("DimRed");
 
     public static Vector4 Text                            => Style(ImGuiCol.Text);
@@ -30,7 +30,7 @@ internal static class EditorColors
     public static Vector4 Button                          => Style(ImGuiCol.Button);
     public static Vector4 ButtonActive                    => Style(ImGuiCol.ButtonActive);
     public static Vector4 WindowBg                        => Style(ImGuiCol.WindowBg);
-    public static Vector4 BoundsOverlayAccent             => LightlessPurple;
+    public static Vector4 BoundsOverlayAccent             => AccentPurple;
     public static Vector4 HousingPlacementInvalid         => Color(1f, 0.16f, 0.14f, 0.82f);
     public static Vector4 GizmoTranslationDragActive      => Color(1f, 0.65f, 0.2f, 1f);
     public static Vector4 GizmoTranslationDragSuppressed  => Color(0.55f, 0.55f, 0.58f, 0.25f);
@@ -78,34 +78,34 @@ internal static class EditorColors
     public static Vector4 BoundsOverlay(ObjectKind kind)
         => kind switch
         {
-            ObjectKind.BgObject  => WithAlpha(LightlessOrange, 0.95f),
-            ObjectKind.Furniture => WithAlpha(LightlessBlue, 0.95f),
-            ObjectKind.Vfx       => WithAlpha(LightlessYellow, 0.95f),
-            ObjectKind.Light     => WithAlpha(LightlessGreen, 0.95f),
+            ObjectKind.BgObject  => WithAlpha(AccentOrange, 0.95f),
+            ObjectKind.Furniture => WithAlpha(AccentBlue, 0.95f),
+            ObjectKind.Vfx       => WithAlpha(AccentYellow, 0.95f),
+            ObjectKind.Light     => WithAlpha(AccentGreen, 0.95f),
             _                    => WithAlpha(Text, 0.90f),
         };
 
     public static Vector4 CatalogAccent(ObjectCatalogKind kind)
         => kind switch
         {
-            ObjectCatalogKind.BgObject  => LightlessOrange,
-            ObjectCatalogKind.Furniture => LightlessBlue,
-            _                           => LightlessPurple,
+            ObjectCatalogKind.BgObject  => AccentOrange,
+            ObjectCatalogKind.Furniture => AccentBlue,
+            _                           => AccentPurple,
         };
 
     public static Vector4 HistoryEntryAccent(ObjectHistoryKind? kind)
         => kind switch
         {
-            ObjectHistoryKind.Create       => LightlessGreen,
-            ObjectHistoryKind.Import       => LightlessBlue,
-            ObjectHistoryKind.Move         => LightlessOrange,
+            ObjectHistoryKind.Create       => AccentGreen,
+            ObjectHistoryKind.Import       => AccentBlue,
+            ObjectHistoryKind.Move         => AccentOrange,
             ObjectHistoryKind.Transform    => Color(0.50f, 0.80f, 1.00f, 1f),
             ObjectHistoryKind.Organization => Color(0.50f, 0.88f, 0.78f, 1f),
-            ObjectHistoryKind.Appearance   => LightlessPurple,
-            ObjectHistoryKind.Visibility   => LightlessYellow,
+            ObjectHistoryKind.Appearance   => AccentPurple,
+            ObjectHistoryKind.Visibility   => AccentYellow,
             ObjectHistoryKind.Remove       => DimRed,
             ObjectHistoryKind.Clear        => DimRed,
-            _                              => LightlessPurple,
+            _                              => AccentPurple,
         };
 
     public static Vector4 GizmoAxisBase(GizmoAxis axis)
@@ -119,6 +119,6 @@ internal static class EditorColors
 
     public static Vector4 BoundsSpaceAccent(BoundsOverlaySpace space)
         => space == BoundsOverlaySpace.World
-            ? LightlessBlue
-            : LightlessOrange;
+            ? AccentBlue
+            : AccentOrange;
 }

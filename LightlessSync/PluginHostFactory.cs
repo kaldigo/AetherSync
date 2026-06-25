@@ -27,6 +27,8 @@ using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Runtime;
 using LightlessSync.Objects.UI;
 using LightlessSync.Objects.UI.Services;
+using LightlessSync.Objects.UI.Services.Backdrop;
+using LightlessSync.Objects.UI.Services.EdgeGlow;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Services;
@@ -50,6 +52,7 @@ using LightlessSync.UI.Components;
 using LightlessSync.UI.Components.Popup;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Handlers;
+using LightlessSync.UI.PairList;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Tags;
 using LightlessSync.WebAPI;
@@ -574,28 +577,10 @@ internal static class PluginHostFactory
         services.AddSingleton<ConfigurationSaveService>();
 
         // Scoped factories / UI
-        services.AddScoped(sp => new DrawEntityFactory(
-            sp.GetRequiredService<ILogger<DrawEntityFactory>>(),
-            sp.GetRequiredService<ApiController>(),
-            sp.GetRequiredService<IdDisplayHandler>(),
-            sp.GetRequiredService<SelectTagForPairUi>(),
-            sp.GetRequiredService<RenamePairTagUi>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<TagHandler>(),
-            sp.GetRequiredService<SelectPairForTagUi>(),
-            sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<LightlessConfigService>(),
-            sp.GetRequiredService<UiSharedService>(),
-            sp.GetRequiredService<PlayerPerformanceConfigService>(),
-            sp.GetRequiredService<LocationShareService>(),
-            sp.GetRequiredService<CharaDataManager>(),
-            sp.GetRequiredService<PairOptimizationService>(),
-            sp.GetRequiredService<SelectTagForSyncshellUi>(),
-            sp.GetRequiredService<RenameSyncshellTagUi>(),
-            sp.GetRequiredService<SelectSyncshellForTagUi>(),
-            sp.GetRequiredService<PairUiService>(),
-            sp.GetRequiredService<IpcCallerLifestream>(),
-            sp.GetRequiredService<BlacklistService>()));
+        services.AddScoped(sp => new PairUiEntryFactory(
+            sp.GetRequiredService<ILogger<PairUiEntryFactory>>(),
+            sp.GetRequiredService<ServerConfigurationManager>()));
+        services.AddScoped<PairListFlyoutMenuRenderer>();
         services.AddScoped<UiFactory>();
         services.AddScoped<SelectTagForPairUi>();
         services.AddScoped<SelectTagForSyncshellUi>();
@@ -615,18 +600,21 @@ internal static class PluginHostFactory
         services.AddSingleton<IGameInputSuppressionService, GameInputSuppressionService>();
         services.AddSingleton<ObjectSelectionGeometryCache>();
         services.AddScoped<ObjectStateLock>();
-        services.AddScoped<IObjectContextService, ObjectContextService>();
+        services.AddScoped<ObjectHousingRuntimeContextResolver>();
+        services.AddScoped<IObjectRuntimeLocationService, ObjectRuntimeLocationService>();
         services.AddScoped<IObjectHousingModePolicy, ObjectHousingModePolicy>();
         services.AddSingleton<NativePlacementCollisionQuery>();
         services.AddScoped<FurnitureMetadataResolver>();
         services.AddScoped<NativePlacementQuery>();
+        services.AddScoped<PlacementSceneRaycaster>();
         services.AddScoped<SurfacePlacementService>();
         services.AddScoped<PlacementSurfaceResolver>();
+        services.AddScoped<PlacementSurfaceContactValidator>();
         services.AddScoped<SurfaceAttachmentService>();
         services.AddScoped<PlacementFixService>();
         services.AddScoped<PlacementValidationContextBuilder>();
         services.AddScoped<PlacementEvaluationFactory>();
-        services.AddScoped<IPlacementRule, FurnitureModelRule>();
+        services.AddScoped<IPlacementRule, HousingPolicyRule>();
         services.AddScoped<IPlacementRule, AreaContainmentRule>();
         services.AddScoped<IPlacementRule, SurfaceRule>();
         services.AddScoped<IPlacementRule, FootprintRule>();
@@ -645,9 +633,12 @@ internal static class PluginHostFactory
         services.AddSingleton<ObjectTextureLodService>();
         services.AddSingleton<ObjectResourceLoadScope>();
         services.AddSingleton<IObjectMemoryResourceService, ObjectMemoryResourceService>();
+        services.AddSingleton<Func<IObjectMemoryResourceService>>(sp => () => sp.GetRequiredService<IObjectMemoryResourceService>());
         services.AddSingleton<IObjectFileReadService, ObjectFileReadService>();
+        services.AddSingleton<Func<IObjectFileReadService>>(sp => () => sp.GetRequiredService<IObjectFileReadService>());
         services.AddSingleton<IObjectResourceTracker, ObjectResourceTracker>();
         services.AddSingleton<IObjectResourceLoader, ObjectResourceLoader>();
+        services.AddSingleton<Func<IObjectResourceLoader>>(sp => () => sp.GetRequiredService<IObjectResourceLoader>());
         services.AddSingleton<IObjectPathResolver, ObjectPathResolver>();
         services.AddSingleton<IObjectStoragePathService, ObjectStoragePathService>();
         services.AddSingleton<IObjectFileSystem, ObjectFileSystem>();
@@ -665,7 +656,9 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectTemporaryScene, ObjectTemporaryScene>();
         services.AddScoped<IObjectLayoutStore, ObjectLayoutStore>();
         services.AddScoped<IObjectLayoutAutoSaveService, ObjectLayoutAutoSaveService>();
+        services.AddScoped<IObjectLayoutRecoveryService, ObjectLayoutRecoveryService>();
         services.AddScoped<IObjectTemporaryCollectionService, ObjectTemporaryCollectionService>();
+        services.AddScoped<Func<IObjectTemporaryCollectionService>>(sp => () => sp.GetRequiredService<IObjectTemporaryCollectionService>());
         services.AddScoped<IObjectSceneState, ObjectSceneState>();
         services.AddScoped<IObjectFolderService, ObjectFolderService>();
         services.AddScoped<IObjectPersistenceState, ObjectPersistenceState>();
@@ -684,7 +677,8 @@ internal static class PluginHostFactory
         services.AddScoped<EdgeGlowRenderer>();
         services.AddSingleton(sp => new BackdropEffectRegistrationService()
             .Register(static renderer => new BlurEffect(renderer))
-            .Register(static renderer => new GlassEffect(renderer)));
+            .Register(static renderer => new GlassEffect(renderer))
+            .Register(static renderer => new SplashScreenBannerEffect(renderer)));
         services.AddScoped<BackdropRenderer>();
         services.AddScoped<ObjectPluginStateApi>();
         services.AddScoped<ObjectLayoutApi>();
@@ -700,6 +694,7 @@ internal static class PluginHostFactory
         services.AddScoped<IObjectLayoutFileService, ObjectLayoutFileService>();
         services.AddScoped<IObjectKindService, ObjectKindService>();
         services.AddScoped<ISceneObjectFactory, SceneObjectFactory>();
+        services.AddScoped<Func<ISceneObjectFactory>>(sp => () => sp.GetRequiredService<ISceneObjectFactory>());
         services.AddScoped<IObjectManager, ObjectManager>();
         services.AddScoped<ObjectIpcProviders>();
         services.AddScoped<WindowMediatorSubscriberBase, SettingsUi>();

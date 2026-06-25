@@ -13,6 +13,7 @@ internal static class ObjectConfigurationNormalizer
         ValidateSection(configuration.Layouts, nameof(configuration.Layouts));
         ValidateSection(configuration.LayoutAutoSave, nameof(configuration.LayoutAutoSave));
         ValidateSection(configuration.Rendering, nameof(configuration.Rendering));
+        ValidateSection(configuration.Ui, nameof(configuration.Ui));
 
         NormalizeHousingMode(configuration.HousingMode);
         NormalizeLayoutAutoSave(configuration.LayoutAutoSave);

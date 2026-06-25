@@ -143,7 +143,7 @@ internal sealed partial class EditorWindow
 
         var iconColor = enabled
             ? hovered || selected
-                ? EditorColors.LightlessBlue
+                ? EditorColors.AccentBlue
                 : EditorColors.Text
             : EditorColors.TextDisabled;
         var labelColor = enabled

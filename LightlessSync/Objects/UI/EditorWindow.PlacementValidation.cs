@@ -131,9 +131,9 @@ internal sealed partial class EditorWindow
     private static Vector4 ResolveHousingPlacementAccent(PlacementValidationStatus status)
         => status switch
         {
-            PlacementValidationStatus.Valid   => EditorColors.LightlessGreen,
+            PlacementValidationStatus.Valid   => EditorColors.AccentGreen,
             PlacementValidationStatus.Invalid => EditorColors.HousingPlacementInvalid,
-            _                                  => EditorColors.LightlessYellow,
+            _                                  => EditorColors.AccentYellow,
         };
 
     private static string ResolveHousingPlacementStatusLabel(PlacementValidationStatus status)
@@ -156,9 +156,9 @@ internal sealed partial class EditorWindow
     private static Vector4 ResolvePlacementFixAccent(PlacementFixKind kind)
         => kind switch
         {
-            PlacementFixKind.SnapToSurface         => EditorColors.LightlessBlue,
-            PlacementFixKind.MoveToPlayerPlacement => EditorColors.LightlessGreen,
-            PlacementFixKind.ClearAttachmentParent => EditorColors.LightlessYellow,
-            _                                      => EditorColors.LightlessPurple,
+            PlacementFixKind.SnapToSurface         => EditorColors.AccentBlue,
+            PlacementFixKind.MoveToPlayerPlacement => EditorColors.AccentGreen,
+            PlacementFixKind.ClearAttachmentParent => EditorColors.AccentYellow,
+            _                                      => EditorColors.AccentPurple,
         };
 }

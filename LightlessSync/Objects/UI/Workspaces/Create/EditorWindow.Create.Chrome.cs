@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -17,7 +18,7 @@ internal sealed partial class EditorWindow
 
     private static void DrawCreateHero(FontAwesomeIcon icon, string title, string description)
     {
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
         DrawPanelCard(
             $"create-hero-{title}",
             EditorColors.ButtonDefault with { W = 0.30f },
@@ -188,7 +189,7 @@ internal sealed partial class EditorWindow
         return changed;
     }
 
-    private static void DrawBottomAlignedCreateActionHost(string id, float hostHeight, Action content)
+    private void DrawBottomAlignedCreateActionHost(string id, float hostHeight, Action content)
     {
         var style = ImGui.GetStyle();
         using var zeroVerticalPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(style.WindowPadding.X, 0f));
@@ -209,18 +210,22 @@ internal sealed partial class EditorWindow
         {
             ImGui.Dummy(new Vector2(0f, bottomInset));
         }
+
+        MarkCurrentWindowAsEditorOverlayTarget();
     }
 
-    private static void DrawScrollableCreateSectionCard(string id, FontAwesomeIcon icon, string title, string description, float height, Action content, Vector4? accentOverride = null)
+    private void DrawScrollableCreateSectionCard(string id, FontAwesomeIcon icon, string title, string description, float height, Action content, Vector4? accentOverride = null)
     {
-        var accent = accentOverride ?? EditorColors.LightlessPurple;
+        var accent = accentOverride ?? EditorColors.AccentPurple;
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = Scaled(8f);
         var padding = ResolveObjectListCardPadding();
 
         DrawPanelCard(
             id,
-            EditorColors.ButtonDefault with { W = 0.24f },
+            background,
             accent with { W = 0.18f },
-            Scaled(8f),
+            rounding,
             padding,
             height,
             () =>
@@ -233,9 +238,10 @@ internal sealed partial class EditorWindow
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
                 _scrollableCreateCardPreviewHovered = false;
-                using var child = ImRaii.Child(
+                using var child = ObjectScrollList.Begin(
                     $"##{id}_scroll",
                     new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, accent),
                     false,
                     ImGuiWindowFlags.NoScrollWithMouse);
                 if (child)
@@ -282,8 +288,8 @@ internal sealed partial class EditorWindow
     {
         DrawPanelCard(
             $"create-action-{id}",
-            EditorColors.LightlessPurple with { W = 0.14f },
-            EditorColors.LightlessPurple with { W = 0.32f },
+            EditorColors.AccentPurple with { W = 0.14f },
+            EditorColors.AccentPurple with { W = 0.32f },
             Scaled(8f),
             ResolveObjectListCardPadding(),
             () =>
@@ -338,7 +344,7 @@ internal sealed partial class EditorWindow
 
     private static bool DrawCreatePrimaryButton(string id, FontAwesomeIcon icon, string label, Vector2 size)
     {
-        var accent = EditorColors.LightlessOrange;
+        var accent = EditorColors.AccentOrange;
         var fill = accent with { W = 0.24f };
         var hoverFill = accent with { W = 0.34f };
         var activeFill = accent with { W = 0.28f };
@@ -399,7 +405,7 @@ internal sealed partial class EditorWindow
     private static bool DrawAccentToggleIconButton(string id, FontAwesomeIcon icon, Vector2 size, bool selected, string? tooltip = null)
     {
         var iconText = icon.ToIconString();
-        var accent = selected ? EditorColors.LightlessPurple : EditorColors.LightlessOrange;
+        var accent = selected ? EditorColors.AccentPurple : EditorColors.AccentOrange;
         var fill = selected
             ? accent with { W = 0.18f }
             : EditorColors.ButtonDefault with { W = 0.88f };

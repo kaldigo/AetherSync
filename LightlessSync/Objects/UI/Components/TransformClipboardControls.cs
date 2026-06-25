@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.UI.Services;
+using LightlessSync.UI;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI.Components;
@@ -59,9 +60,9 @@ internal static class TransformClipboardControls
         using var active = ImRaii.PushColor(ImGuiCol.ButtonActive, accent with { W = enabled ? 0.22f : 0.06f });
         using var text = ImRaii.PushColor(ImGuiCol.Text, textColor);
         using var rounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 5f * ImGuiHelpers.GlobalScale);
-        using var disabled = ImRaii.Disabled(!enabled);
 
         bool clicked;
+        using (ImRaii.Disabled(!enabled))
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             clicked = ImGui.Button($"{icon.ToIconString()}##{id}", size);
@@ -69,7 +70,7 @@ internal static class TransformClipboardControls
 
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip(tooltip);
+            UiSharedService.DrawLightlessTooltipText(tooltip, accent, wrapEms: 35f);
         }
 
         return enabled && clicked;
@@ -93,6 +94,6 @@ internal static class TransformClipboardControls
             TransformClipboardKind.Position => EditorColors.TransformModeAccent(GizmoTransformMode.Translation),
             TransformClipboardKind.Rotation => EditorColors.TransformModeAccent(GizmoTransformMode.Rotation),
             TransformClipboardKind.Scale    => EditorColors.TransformModeAccent(GizmoTransformMode.Scale),
-            _                               => EditorColors.LightlessPurple,
+            _                               => EditorColors.AccentPurple,
         };
 }

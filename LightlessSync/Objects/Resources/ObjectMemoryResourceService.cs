@@ -5,8 +5,6 @@ using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Utils;
 using Microsoft.Extensions.Logging;
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
 using ClientFileDescriptor = FFXIVClientStructs.FFXIV.Client.System.File.FileDescriptor;
 using ClientFileHandle = FFXIVClientStructs.FFXIV.Client.System.File.FileHandle;
 using ClientFileHandleManager = FFXIVClientStructs.FFXIV.Client.System.File.FileHandleManager;
@@ -126,6 +124,7 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
     private readonly ObjectTextureLodService _lodService;
     private readonly ObjectMemoryResourceRegistry _registry = new();
     private readonly ObjectDisposalState _disposeState = new();
+    private readonly ObjectLockedOnce _enableOnce = new();
     private readonly Hook<FileDescriptorReadDelegate>? _fileDescriptorReadHook;
     private readonly Hook<ModelResourceReadDelegate>? _modelResourceReadHook;
     private readonly ModelResourceReadUnpackedDelegate? _modelResourceReadUnpacked;
@@ -170,8 +169,6 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
             sigScanner,
             ObjectSignatures.ResourceUpdateTextureCategory);
 
-        _fileDescriptorReadHook?.Enable();
-        _modelResourceReadHook?.Enable();
     }
 
     public ObjectResolvedPath RegisterResource(string ownerId, string gamePath, byte[] data)
@@ -190,6 +187,7 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
     public bool CanLoadMemoryResource(ObjectMemoryResource memoryResource)
         => !IsDisposing
             && HasLoadableResourceShape(memoryResource)
+            && TryEnableHooks()
             && CanReadResourceKind(ClassifyReadKind(memoryResource.GamePath));
 
     public bool TryGetResource(string memoryResourcePath, out ObjectMemoryResource resource)
@@ -208,32 +206,38 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
             return 0;
         }
 
-        int pathByteCount = Encoding.UTF8.GetByteCount(resource.GamePath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(resource.GamePath, pathBytes, pathByteCount);
-
-        ClientFileMode originalFileMode = fileDescriptor->FileMode;
-        ClientFileInterface* originalFileInterface = fileDescriptor->FileInterface;
-        fixed (byte* pathPointer = pathBytes)
-        fixed (byte* resourceDataPointer = resource.Data)
-        {
-            MemoryFileInterface memoryFile = new();
-            fileDescriptor->FileMode = (ClientFileMode)MemoryFileModeValue;
-            fileDescriptor->FileInterface = &memoryFile.FileInterface;
-
-            try
+        return ObjectResourcePathEncoding.WithNullTerminatedUtf8(
+            resource.GamePath,
+            (Owner: this, FileDescriptor: (nint)fileDescriptor, Data: resource.Data),
+            static (pathPointer, pathByteCount, state) =>
             {
-                using var resourcePath = new ObjectResourceHandlePathScope(fileDescriptor->ResourceHandle, pathPointer, pathByteCount);
-                return ReadMemoryFile(fileDescriptor, resourceDataPointer, (ulong)resource.Data.LongLength);
-            }
-            finally
-            {
-                fileDescriptor->FileMode = originalFileMode;
-                fileDescriptor->FileInterface = originalFileInterface;
-            }
-        }
+                var fileDescriptor = (ClientFileDescriptor*)state.FileDescriptor;
+                ClientFileMode originalFileMode = fileDescriptor->FileMode;
+                ClientFileInterface* originalFileInterface = fileDescriptor->FileInterface;
+                fixed (byte* resourceDataPointer = state.Data)
+                {
+                    MemoryFileInterface memoryFile = new();
+                    fileDescriptor->FileMode = (ClientFileMode)MemoryFileModeValue;
+                    fileDescriptor->FileInterface = &memoryFile.FileInterface;
+
+                    try
+                    {
+                        using var resourcePath = new ObjectResourceHandlePathScope(
+                            fileDescriptor->ResourceHandle,
+                            pathPointer,
+                            pathByteCount);
+                        return state.Owner.ReadMemoryFile(
+                            fileDescriptor,
+                            resourceDataPointer,
+                            (ulong)state.Data.LongLength);
+                    }
+                    finally
+                    {
+                        fileDescriptor->FileMode = originalFileMode;
+                        fileDescriptor->FileInterface = originalFileInterface;
+                    }
+                }
+            });
     }
 
     public bool TryReadTextureResource(TextureResourceHandle* handle, ClientFileDescriptor* descriptor, bool failedToOpen, out byte result)
@@ -285,6 +289,16 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
 
     private bool IsDisposing
         => _disposeState.IsDisposing;
+
+    private bool TryEnableHooks()
+        => _enableOnce.TryExecute(
+            () =>
+            {
+                _fileDescriptorReadHook?.Enable();
+                _modelResourceReadHook?.Enable();
+                return true;
+            },
+            () => !IsDisposing);
 
     private byte ModelResourceReadDetour(ModelResourceHandle* handle, ClientFileDescriptor* descriptor, bool failedToOpen)
     {
@@ -415,7 +429,7 @@ internal sealed unsafe class ObjectMemoryResourceService : IObjectMemoryResource
         return FileOpenSucceeded;
     }
 
-    private static bool IsMemoryFileDescriptor(ClientFileDescriptor* descriptor)
+    internal static bool IsMemoryFileDescriptor(ClientFileDescriptor* descriptor)
         => descriptor != null
             && descriptor->FileMode == (ClientFileMode)MemoryFileModeValue
             && descriptor->FileInterface != null;

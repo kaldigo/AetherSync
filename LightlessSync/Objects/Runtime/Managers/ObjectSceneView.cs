@@ -100,12 +100,12 @@ internal interface IObjectSceneView
 
 internal sealed class ObjectSceneView : IObjectSceneView
 {
-    private readonly IObjectScene                 _scene;
-    private readonly IObjectSceneSnapshotResolver _snapshotResolver;
-    private readonly IObjectFolderService         _objectFolderService;
-    private readonly IObjectPersistenceState      _persistenceState;
-    private readonly IObjectRevisionTracker       _revisionTracker;
-    private readonly IObjectContextService        _contextService;
+    private readonly IObjectScene                  _scene;
+    private readonly IObjectSceneSnapshotResolver  _snapshotResolver;
+    private readonly IObjectFolderService          _objectFolderService;
+    private readonly IObjectPersistenceState       _persistenceState;
+    private readonly IObjectRevisionTracker        _revisionTracker;
+    private readonly IObjectRuntimeLocationService _locationService;
 
     public ObjectSceneView(
         IObjectScene scene,
@@ -113,14 +113,14 @@ internal sealed class ObjectSceneView : IObjectSceneView
         IObjectFolderService objectFolderService,
         IObjectPersistenceState persistenceState,
         IObjectRevisionTracker revisionTracker,
-        IObjectContextService contextService)
+        IObjectRuntimeLocationService locationService)
     {
         _scene = scene;
         _snapshotResolver = snapshotResolver;
         _objectFolderService = objectFolderService;
         _persistenceState = persistenceState;
         _revisionTracker = revisionTracker;
-        _contextService = contextService;
+        _locationService = locationService;
     }
 
     public IReadOnlyList<ObjectSnapshot> GetObjectSnapshots()
@@ -145,7 +145,7 @@ internal sealed class ObjectSceneView : IObjectSceneView
         => _scene.GetRuntimeStateSnapshots(_snapshotResolver.GetSceneSnapshots());
 
     public ObjectCreationContext GetCurrentLocationContext()
-        => _contextService.GetCurrentCreationContext();
+        => _locationService.GetCurrentCreationContext();
 
     public long GetSceneRevision()
         => _revisionTracker.GetSceneRevision();

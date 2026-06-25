@@ -93,6 +93,15 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
             : [.. entries.Select(ToDisplayOffThread)];
     }
 
+    public int GetActiveRequestCount()
+    {
+        lock (_syncRoot)
+        {
+            CleanupExpiredUnsafe();
+            return _requests.Count;
+        }
+    }
+
     public bool RemoveRequest(string hashedCid)
     {
         bool removed;

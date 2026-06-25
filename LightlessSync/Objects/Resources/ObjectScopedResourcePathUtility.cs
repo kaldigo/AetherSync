@@ -9,7 +9,7 @@ internal readonly record struct ObjectScopedResourcePath(long ResourceScopeId, s
 
 internal static class ObjectScopedResourcePathUtility
 {
-    private const string Prefix = "lightless://";
+    private const string Prefix = "intoner://";
     private const string UriMarker = "://";
     private const char Separator = '/';
 
@@ -54,6 +54,9 @@ internal static class ObjectScopedResourcePathUtility
             && (normalizedPath[0] == '|'
                 || normalizedPath.Contains(UriMarker, StringComparison.Ordinal));
     }
+
+    public static bool IsObjectScopedPath(string path)
+        => ObjectStringUtility.TrimOrEmpty(path).StartsWith(Prefix, StringComparison.Ordinal);
 
     public static string Create(long resourceScopeId, string path)
     {

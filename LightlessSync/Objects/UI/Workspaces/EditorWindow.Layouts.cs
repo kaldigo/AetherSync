@@ -5,8 +5,10 @@ using Dalamud.Interface.Utility.Raii;
 using ImSharp;
 using LightlessSync.Objects.Api;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
+using LightlessSync.UI.Optimization;
 using System.Numerics;
 using static LightlessSync.Objects.UI.Components.EditorCard;
 
@@ -27,7 +29,7 @@ internal sealed partial class EditorWindow
         DrawPanelCard(
             "layout-manager-hero",
             EditorColors.ButtonDefault with { W = 0.30f },
-            EditorColors.LightlessPurple with { W = 0.24f },
+            EditorColors.AccentPurple with { W = 0.24f },
             Scaled(8f),
             ResolveObjectListCardPadding(),
             () =>
@@ -39,7 +41,7 @@ internal sealed partial class EditorWindow
                     defaultLayoutId.HasValue
                         ? $"Default layout: {ResolveLayoutName(layouts, defaultLayoutId.Value)}"
                         : "No default layout selected",
-                    EditorColors.LightlessPurple);
+                    EditorColors.AccentPurple);
             });
 
         var unassignedCount = objects.Count(static snapshot => !snapshot.LayoutId.HasValue);
@@ -58,7 +60,7 @@ internal sealed partial class EditorWindow
         DrawPanelCard(
             "layout-list-hero",
             EditorColors.ButtonDefault with { W = 0.30f },
-            EditorColors.LightlessPurple with { W = 0.24f },
+            EditorColors.AccentPurple with { W = 0.24f },
             Scaled(8f),
             ResolveObjectListCardPadding(),
             () =>
@@ -68,7 +70,7 @@ internal sealed partial class EditorWindow
                     FontAwesomeIcon.Folder,
                     "Layouts",
                     BuildLayoutListStatus(layouts, selectedLayout, defaultLayoutId),
-                    EditorColors.LightlessPurple,
+                    EditorColors.AccentPurple,
                     () => DrawLayoutSelectionActions(selectedLayout, defaultLayoutId),
                     wrapSubtitle: true,
                     drawAfterSubtitle: DrawLayoutFileStatus);
@@ -80,12 +82,14 @@ internal sealed partial class EditorWindow
         var padding = ResolveObjectListCardPadding();
         var itemSpacingY = ResolveObjectListItemSpacingY();
         var innerHeight = ResolveObjectListCardInnerHeight(padding, itemSpacingY);
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = Scaled(8f);
 
         DrawPanelCard(
             "layout-list-card",
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            Scaled(8f),
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
@@ -96,7 +100,10 @@ internal sealed partial class EditorWindow
                 }
 
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child("##layoutEntries", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    "##layoutEntries",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (!child)
                 {
                     return;
@@ -105,48 +112,41 @@ internal sealed partial class EditorWindow
                 ImGui.Dummy(new Vector2(0f, itemSpacingY));
 
                 var itemHeight = ResolveObjectListEntryHeight();
-                using var zeroItemSpacing = ImRaii.PushStyle(
-                    ImGuiStyleVar.ItemSpacing,
-                    new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-                using var clipper = new Im.ListClipper(layouts.Count, itemHeight + itemSpacingY);
-                while (clipper.Step())
-                {
-                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-                    {
-                        var layout = layouts[i];
-                        var isSelected = _selectedLayoutId == layout.Id;
-                        var isDefault = defaultLayoutId == layout.Id;
-                        var detail = $"{BuildLayoutObjectCountLabel(layout.Objects.Count)} | updated {layout.UpdatedAtUtc:yyyy-MM-dd HH:mm:ss} UTC";
-                        if (isDefault)
-                        {
-                            detail += " | default";
-                        }
-
-                        if (DrawObjectListEntryCard(
-                            $"layoutEntry:{layout.Id}",
-                            layout.Name,
-                            detail,
-                            isDefault ? "default" : $"{layout.Objects.Count}",
-                            isDefault ? $"default layout | {BuildLayoutObjectCountLabel(layout.Objects.Count)}" : BuildLayoutObjectCountLabel(layout.Objects.Count),
-                            isSelected,
-                            EditorColors.LightlessPurple,
-                            itemHeight))
-                        {
-                            _selectedLayoutId = isSelected ? null : layout.Id;
-                        }
-
-                        if (i + 1 < layouts.Count)
-                        {
-                            ImGui.Dummy(new Vector2(0f, itemSpacingY));
-                        }
-                    }
-                }
+                UiVirtualList.Draw(
+                    layouts,
+                    UiVirtualListOptions.Rows(itemHeight, itemSpacingY),
+                    (layout, _) => DrawLayoutListEntry(layout, defaultLayoutId, itemHeight));
             });
+    }
+
+    private void DrawLayoutListEntry(ObjectLayoutSnapshot layout, Guid? defaultLayoutId, float itemHeight)
+    {
+        var isSelected = _selectedLayoutId == layout.Id;
+        var isDefault = defaultLayoutId == layout.Id;
+        var objectCountLabel = BuildLayoutObjectCountLabel(layout.Objects.Count);
+        var detail = $"{objectCountLabel} | updated {layout.UpdatedAtUtc:yyyy-MM-dd HH:mm:ss} UTC";
+        if (isDefault)
+        {
+            detail += " | default";
+        }
+
+        if (DrawObjectListEntryCard(
+            $"layoutEntry:{layout.Id}",
+            layout.Name,
+            detail,
+            isDefault ? "default" : $"{layout.Objects.Count}",
+            isDefault ? $"default layout | {objectCountLabel}" : objectCountLabel,
+            isSelected,
+            EditorColors.AccentPurple,
+            itemHeight))
+        {
+            _selectedLayoutId = isSelected ? null : layout.Id;
+        }
     }
 
     private void DrawLayoutSaveSection(int objectCount, int unassignedCount)
     {
-        var accent = EditorColors.LightlessBlue;
+        var accent = EditorColors.AccentBlue;
         var padding = ResolveObjectListCardPadding();
 
         DrawPanelCard(
@@ -234,7 +234,7 @@ internal sealed partial class EditorWindow
                     DrawStateRow("Id", currentLayout.Id.ToString());
                 }
             },
-            EditorColors.LightlessGreen);
+            EditorColors.AccentGreen);
     }
 
     private void DrawLayoutSelectionActions(ObjectLayoutSnapshot? selectedLayout, Guid? defaultLayoutId)
@@ -250,7 +250,7 @@ internal sealed partial class EditorWindow
             FontAwesomeIcon.FolderOpen);
 
         var openedImportPopup = false;
-        if (DrawAccentIconButton("layoutImportJson", FontAwesomeIcon.FileImport, "Import Layout From Json", EditorColors.LightlessBlue, actionButtonEdge))
+        if (DrawAccentIconButton("layoutImportJson", FontAwesomeIcon.FileImport, "Import Layout From Json", EditorColors.AccentBlue, actionButtonEdge))
         {
             ImGui.OpenPopup(LayoutImportPopupId);
             openedImportPopup = true;
@@ -278,7 +278,7 @@ internal sealed partial class EditorWindow
         ImGui.SameLine();
         using (ImRaii.Disabled(!canUseSelected))
         {
-            if (DrawAccentIconButton("layoutExportJson", FontAwesomeIcon.Save, "Export Selected Layout To Json", EditorColors.LightlessBlue, actionButtonEdge) && selectedLayout is not null)
+            if (DrawAccentIconButton("layoutExportJson", FontAwesomeIcon.Save, "Export Selected Layout To Json", EditorColors.AccentBlue, actionButtonEdge) && selectedLayout is not null)
             {
                 BeginLayoutExportDialog(selectedLayout);
             }
@@ -300,7 +300,7 @@ internal sealed partial class EditorWindow
         ImGui.SameLine();
         if (canUnload)
         {
-            if (DrawAccentIconButton("layoutUnload", FontAwesomeIcon.Ban, "Clear Default Layout", EditorColors.LightlessYellow, actionButtonEdge))
+            if (DrawAccentIconButton("layoutUnload", FontAwesomeIcon.Ban, "Clear Default Layout", EditorColors.AccentYellow, actionButtonEdge))
             {
                 if (_objectManager.TrySelectLayout(null))
                 {
@@ -311,7 +311,7 @@ internal sealed partial class EditorWindow
         else
         {
             using var disabled = ImRaii.Disabled(!canLoadSelected);
-            if (DrawAccentIconButton("layoutLoadSelected", FontAwesomeIcon.FolderOpen, "Set Selected As Default Layout", EditorColors.LightlessGreen, actionButtonEdge) && selectedLayout is not null)
+            if (DrawAccentIconButton("layoutLoadSelected", FontAwesomeIcon.FolderOpen, "Set Selected As Default Layout", EditorColors.AccentGreen, actionButtonEdge) && selectedLayout is not null)
             {
                 if (_objectManager.TrySelectLayout(selectedLayout.Id))
                 {
@@ -332,7 +332,7 @@ internal sealed partial class EditorWindow
         ImGui.TextColored(
             _layoutFileStatusIsError
                 ? EditorColors.DimRed
-                : EditorColors.LightlessGreen,
+                : EditorColors.AccentGreen,
             _layoutFileStatusMessage);
     }
 

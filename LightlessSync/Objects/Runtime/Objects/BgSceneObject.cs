@@ -16,10 +16,10 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
     private DeferredVisualState _deferredVisualState;
     private readonly IDataManager _gameData;
     private readonly IObjectPathResolver _pathResolver;
-    private readonly IObjectResourceLoader _resourceLoader;
+    private readonly Func<IObjectResourceLoader> _resourceLoaderFactory;
     private readonly IObjectResourceTracker _resourceTracker;
     private string _modelPath = string.Empty;
-    private ObjectResourceHandleRegistration _rootHandleRegistration;
+    private ObjectResourceRegistration _rootHandleRegistration;
 
     public override ObjectKind Kind
         => ObjectKind.BgObject;
@@ -40,7 +40,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         SceneBgObject* bgObject,
         IDataManager gameData,
         IObjectPathResolver pathResolver,
-        IObjectResourceLoader resourceLoader,
+        Func<IObjectResourceLoader> resourceLoaderFactory,
         IObjectResourceTracker resourceTracker,
         string modelPath)
         : base(framework, logger, snapshot)
@@ -48,7 +48,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         _bgObject = bgObject;
         _gameData = gameData;
         _pathResolver = pathResolver;
-        _resourceLoader = resourceLoader;
+        _resourceLoaderFactory = resourceLoaderFactory;
         _resourceTracker = resourceTracker;
         _modelPath = modelPath;
         UpdateRegisteredRootHandle(snapshot);
@@ -183,7 +183,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
 
         var resourceCategory = (ResourceCategory)resourceCategoryValue;
 
-        using (_resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId))
+        using (EnterRootLoadScope(resolvedResource))
         {
             if (!BgObjectSceneInterop.SetModel(_bgObject, resourceCategory, resolvedResource.CreatePath))
             {
@@ -233,6 +233,11 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
     private bool HasLoadedGraphics()
         => BgObjectSceneInterop.IsModelLoaded(_bgObject);
 
+    private IDisposable EnterRootLoadScope(ObjectResolvedRootPath resolvedResource)
+        => resolvedResource.ResourceCollectionId.Length == 0
+            ? default(ObjectResourceLoadScopeToken)
+            : _resourceLoaderFactory().EnterRootLoadScope(resolvedResource.ResourceCollectionId);
+
     private static bool NeedsModelReload(ObjectSnapshot snapshot, ObjectSnapshot previousSnapshot)
     {
         var model = (BgObjectModel)snapshot.Model;
@@ -250,7 +255,7 @@ internal sealed unsafe class BgSceneObject : DrawSceneObject
         }
 
         var currentRootHandle = (nint)_bgObject->ModelResourceHandle;
-        _rootHandleRegistration.Update(
+        _rootHandleRegistration.UpdateRootHandle(
             _resourceTracker,
             currentRootHandle,
             new ObjectResourceScope(snapshot.CollectionId, _modelPath));

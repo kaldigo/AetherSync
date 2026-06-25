@@ -2,8 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
-using LightlessSync.UI;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI.TitleBar;
@@ -22,28 +20,19 @@ internal static class TitleBarIndicatorRenderer
     private const float TextOpacity = 0.94f;
 
     public static void Draw(
-        ImDrawListPtr drawList,
-        Vector2 windowPos,
-        Vector2 windowSize,
-        string windowTitle,
-        ImGuiWindowFlags windowFlags,
-        bool showCloseButton,
-        bool allowPinning,
-        bool allowClickthrough,
-        IReadOnlyList<TitleBarButton>? titleBarButtons,
-        IReadOnlyList<TitleBarIndicator> indicators)
+        TitleBarRenderContext context,
+        IReadOnlyList<TitleBarIndicator> indicators,
+        float reservedLeftEdge = 0f)
     {
-        if (indicators.Count == 0 || !HasTitleBar(windowFlags))
+        if (indicators.Count == 0 || !context.HasTitleBar)
         {
             return;
         }
 
         ImGuiStylePtr style = ImGui.GetStyle();
         float scale = ImGuiHelpers.GlobalScale;
-        float titleBarHeight = ImGui.GetFrameHeight();
-        float leftEdge = ResolveLeftEdge(windowPos, windowTitle, style, scale);
-        float rightEdge = ResolveRightEdge(windowPos, windowSize, windowFlags, showCloseButton, allowPinning, allowClickthrough, titleBarButtons, style, scale);
-        bool preferCompactLabel = IsCollapsed(windowSize, titleBarHeight, style, scale);
+        float leftEdge = MathF.Max(ResolveLeftEdge(context, style, scale), reservedLeftEdge);
+        float rightEdge = ResolveRightEdge(context, style, scale);
         if (rightEdge <= leftEdge)
         {
             return;
@@ -57,7 +46,6 @@ internal static class TitleBarIndicatorRenderer
                     indicator,
                     cursorRight - leftEdge,
                     scale,
-                    preferCompactLabel,
                     out string label,
                     out Vector2 textSize,
                     out Vector2 indicatorSize))
@@ -65,38 +53,31 @@ internal static class TitleBarIndicatorRenderer
                 continue;
             }
 
-            Vector2 indicatorMin = new(cursorRight - indicatorSize.X, windowPos.Y + ((titleBarHeight - indicatorSize.Y) * 0.5f));
+            Vector2 indicatorMin = new(cursorRight - indicatorSize.X, context.Min.Y + ((context.Height - indicatorSize.Y) * 0.5f));
             Vector2 indicatorMax = indicatorMin + indicatorSize;
             if (indicatorMin.X < leftEdge)
             {
                 continue;
             }
 
-            DrawIndicator(drawList, indicator, label, textSize, indicatorMin, indicatorMax, scale);
-            DrawTooltip(indicator, indicatorMin, indicatorMax);
+            DrawIndicator(context.DrawList, indicator, label, textSize, indicatorMin, indicatorMax, scale);
             cursorRight = indicatorMin.X - (IndicatorSpacing * scale);
         }
     }
 
-    private static float ResolveLeftEdge(Vector2 windowPos, string windowTitle, ImGuiStylePtr style, float scale)
+    private static float ResolveLeftEdge(TitleBarRenderContext context, ImGuiStylePtr style, float scale)
     {
-        string title = StripId(windowTitle);
+        string title = StripId(context.WindowTitle);
         Vector2 titleSize = ImGui.CalcTextSize(title);
-        return windowPos.X + style.FramePadding.X + titleSize.X + style.ItemInnerSpacing.X + (TitleGap * scale);
+        return context.Min.X + style.FramePadding.X + titleSize.X + style.ItemInnerSpacing.X + (TitleGap * scale);
     }
 
     private static float ResolveRightEdge(
-        Vector2 windowPos,
-        Vector2 windowSize,
-        ImGuiWindowFlags windowFlags,
-        bool showCloseButton,
-        bool allowPinning,
-        bool allowClickthrough,
-        IReadOnlyList<TitleBarButton>? titleBarButtons,
+        TitleBarRenderContext context,
         ImGuiStylePtr style,
         float scale)
     {
-        int buttonCount = CountTitleBarButtons(windowFlags, showCloseButton, allowPinning, allowClickthrough, titleBarButtons, style);
+        int buttonCount = CountTitleBarButtons(context, style);
         float buttonWidth = ImGui.GetFrameHeight();
         float buttonSpacing = style.ItemInnerSpacing.X;
         float buttonArea = buttonCount > 0
@@ -105,59 +86,41 @@ internal static class TitleBarIndicatorRenderer
         float buttonGap = buttonCount > 0
             ? ButtonGap * scale
             : 0f;
-        return windowPos.X + windowSize.X - style.FramePadding.X - buttonArea - buttonGap;
+        return context.Max.X - style.FramePadding.X - buttonArea - buttonGap;
     }
 
-    private static int CountTitleBarButtons(
-        ImGuiWindowFlags windowFlags,
-        bool showCloseButton,
-        bool allowPinning,
-        bool allowClickthrough,
-        IReadOnlyList<TitleBarButton>? titleBarButtons,
-        ImGuiStylePtr style)
+    private static int CountTitleBarButtons(TitleBarRenderContext context, ImGuiStylePtr style)
     {
         int count = 0;
-        if (!windowFlags.HasFlag(ImGuiWindowFlags.NoCollapse) && style.WindowMenuButtonPosition == ImGuiDir.Right)
+        if (!context.WindowFlags.HasFlag(ImGuiWindowFlags.NoCollapse) && style.WindowMenuButtonPosition == ImGuiDir.Right)
         {
             count++;
         }
 
-        if (showCloseButton)
+        if (context.ShowCloseButton)
         {
             count++;
         }
 
-        if (allowPinning || allowClickthrough)
+        if (context.AllowPinning || context.AllowClickthrough)
         {
             count++;
         }
 
-        count += titleBarButtons?.Count ?? 0;
+        count += context.TitleBarButtons.Count;
         return count;
     }
-
-    private static bool HasTitleBar(ImGuiWindowFlags windowFlags)
-        => !windowFlags.HasFlag(ImGuiWindowFlags.NoDecoration)
-           && !windowFlags.HasFlag(ImGuiWindowFlags.NoTitleBar);
-
-    private static bool IsCollapsed(Vector2 windowSize, float titleBarHeight, ImGuiStylePtr style, float scale)
-        => windowSize.Y <= titleBarHeight + (style.WindowBorderSize * 2f) + (2f * scale);
 
     private static bool TryResolveLabel(
         TitleBarIndicator indicator,
         float availableWidth,
         float scale,
-        bool preferCompactLabel,
         out string label,
         out Vector2 textSize,
         out Vector2 indicatorSize)
-    {
-        string? primary = preferCompactLabel ? indicator.CompactLabel : indicator.Label;
-        string? secondary = preferCompactLabel ? indicator.Label : indicator.CompactLabel;
-        return TryResolveLabel(primary, availableWidth, scale, out label, out textSize, out indicatorSize)
-               || (!string.Equals(primary, secondary, StringComparison.Ordinal)
-                   && TryResolveLabel(secondary, availableWidth, scale, out label, out textSize, out indicatorSize));
-    }
+        => TryResolveLabel(indicator.Label, availableWidth, scale, out label, out textSize, out indicatorSize)
+           || (!string.Equals(indicator.Label, indicator.CompactLabel, StringComparison.Ordinal)
+               && TryResolveLabel(indicator.CompactLabel, availableWidth, scale, out label, out textSize, out indicatorSize));
 
     private static bool TryResolveLabel(
         string? candidate,
@@ -215,16 +178,6 @@ internal static class TitleBarIndicatorRenderer
     {
         using var iconFont = ImRaii.PushFont(UiBuilder.IconFont);
         return (ImGui.CalcTextSize(icon), ImGui.GetFontSize());
-    }
-
-    private static void DrawTooltip(TitleBarIndicator indicator, Vector2 indicatorMin, Vector2 indicatorMax)
-    {
-        if (!ImGui.IsMouseHoveringRect(indicatorMin, indicatorMax) || string.IsNullOrWhiteSpace(indicator.Tooltip))
-        {
-            return;
-        }
-
-        UiSharedService.DrawLightlessTooltipText(indicator.Tooltip);
     }
 
     private static string StripId(string title)

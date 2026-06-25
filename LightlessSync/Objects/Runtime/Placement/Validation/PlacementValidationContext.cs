@@ -3,21 +3,40 @@ using LightlessSync.Objects.Models;
 
 namespace LightlessSync.Objects.Runtime;
 
+internal readonly record struct HousingPolicyValidationState(
+    ObjectHousingModeState HousingModeState,
+    int FurnitureCount,
+    IReadOnlySet<Guid> FurnitureLimitOverflowIds,
+    int FurnitureSetSignature);
+
 internal sealed class PlacementValidationContext(
     IReadOnlyList<ObjectSnapshot> snapshots,
     IReadOnlyDictionary<Guid, ObjectSnapshot> snapshotsById,
     IReadOnlyDictionary<Guid, ObjectBoundsSnapshot> boundsById,
     IReadOnlyDictionary<Guid, HousingFurnitureMetadata> metadataById,
+    HousingPolicyValidationState policyState,
+    HousingPlacementContext housingPlacementContext,
     int footprintSignature,
     int attachmentSignature)
 {
     public IReadOnlyList<ObjectSnapshot> Snapshots { get; } = snapshots;
     public IReadOnlyDictionary<Guid, ObjectSnapshot> SnapshotsById { get; } = snapshotsById;
     public IReadOnlyDictionary<Guid, ObjectBoundsSnapshot> BoundsById { get; } = boundsById;
+    public ObjectHousingModeState HousingModeState
+        => _policyState.HousingModeState;
+
+    public HousingPlacementContext HousingPlacementContext { get; } = housingPlacementContext;
+    public int FurnitureCount
+        => _policyState.FurnitureCount;
+
+    public int FurnitureSetSignature
+        => _policyState.FurnitureSetSignature;
+
     public int FootprintSignature { get; } = footprintSignature;
     public int AttachmentSignature { get; } = attachmentSignature;
 
     private readonly IReadOnlyDictionary<Guid, HousingFurnitureMetadata> _metadataById = metadataById;
+    private readonly HousingPolicyValidationState _policyState = policyState;
 
     public bool TryGetBounds(Guid objectId, out ObjectBoundsSnapshot boundsSnapshot)
     {
@@ -44,13 +63,18 @@ internal sealed class PlacementValidationContext(
         metadata = default!;
         return false;
     }
+
+    public bool IsFurnitureLimitOverflow(Guid objectId)
+        => _policyState.FurnitureLimitOverflowIds.Contains(objectId);
 }
 
 internal sealed class PlacementValidationContextBuilder(FurnitureMetadataResolver metadataResolver)
 {
     public PlacementValidationContext Build(
         IReadOnlyList<ObjectSnapshot> snapshots,
-        IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots)
+        IReadOnlyList<ObjectBoundsSnapshot> boundsSnapshots,
+        ObjectHousingModeState housingModeState,
+        HousingPlacementContext housingPlacementContext)
     {
         Dictionary<Guid, ObjectSnapshot> snapshotsById = BuildSnapshotLookup(snapshots);
         Dictionary<Guid, ObjectBoundsSnapshot> boundsById = BuildBoundsLookup(boundsSnapshots);
@@ -60,6 +84,8 @@ internal sealed class PlacementValidationContextBuilder(FurnitureMetadataResolve
             snapshotsById,
             boundsById,
             metadataById,
+            BuildHousingPolicyState(snapshots, housingModeState),
+            housingPlacementContext,
             BuildFootprintSignature(snapshots, metadataById),
             BuildAttachmentSignature(snapshots, snapshotsById, boundsById));
     }
@@ -98,6 +124,70 @@ internal sealed class PlacementValidationContextBuilder(FurnitureMetadataResolve
         }
 
         return metadataById;
+    }
+
+    private static HousingPolicyValidationState BuildHousingPolicyState(
+        IReadOnlyList<ObjectSnapshot> snapshots,
+        ObjectHousingModeState housingModeState)
+    {
+        List<ObjectSnapshot> furnitureSnapshots = BuildOrderedFurnitureSnapshots(snapshots);
+        return new HousingPolicyValidationState(
+            housingModeState,
+            furnitureSnapshots.Count,
+            BuildFurnitureLimitOverflowIds(furnitureSnapshots, housingModeState.FurnitureLimit),
+            BuildFurnitureSetSignature(furnitureSnapshots));
+    }
+
+    private static List<ObjectSnapshot> BuildOrderedFurnitureSnapshots(IReadOnlyList<ObjectSnapshot> snapshots)
+    {
+        List<ObjectSnapshot> furnitureSnapshots = [];
+        foreach (ObjectSnapshot snapshot in snapshots)
+        {
+            if (snapshot.Kind == ObjectKind.Furniture)
+            {
+                furnitureSnapshots.Add(snapshot);
+            }
+        }
+
+        furnitureSnapshots.Sort(static (left, right) =>
+        {
+            int createdComparison = left.CreatedAtUtc.CompareTo(right.CreatedAtUtc);
+            return createdComparison != 0
+                ? createdComparison
+                : left.Id.CompareTo(right.Id);
+        });
+        return furnitureSnapshots;
+    }
+
+    private static HashSet<Guid> BuildFurnitureLimitOverflowIds(
+        IReadOnlyList<ObjectSnapshot> furnitureSnapshots,
+        int furnitureLimit)
+    {
+        int firstOverflowIndex = Math.Clamp(furnitureLimit, 0, furnitureSnapshots.Count);
+        if (firstOverflowIndex == furnitureSnapshots.Count)
+        {
+            return [];
+        }
+
+        HashSet<Guid> overflowIds = [];
+        for (int index = firstOverflowIndex; index < furnitureSnapshots.Count; ++index)
+        {
+            overflowIds.Add(furnitureSnapshots[index].Id);
+        }
+
+        return overflowIds;
+    }
+
+    private static int BuildFurnitureSetSignature(IReadOnlyList<ObjectSnapshot> furnitureSnapshots)
+    {
+        HashCode hashCode = new();
+        foreach (ObjectSnapshot snapshot in furnitureSnapshots)
+        {
+            hashCode.Add(snapshot.Id);
+            hashCode.Add(snapshot.CreatedAtUtc);
+        }
+
+        return hashCode.ToHashCode();
     }
 
     private static int BuildFootprintSignature(

@@ -170,7 +170,7 @@ internal sealed unsafe class LightSceneObject : DrawSceneObject
             _ => RenderLightShape.PointLight,
         };
 
-    private static RenderLightFlags ToRenderLightFlags(LightlessSync.Objects.Models.LightFlags lightFlags)
+    private static RenderLightFlags ToRenderLightFlags(LightFlags lightFlags)
     {
         RenderLightFlags flags = 0;
         if (lightFlags.EnableMaterialReflection)

@@ -55,7 +55,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     public delegate void SharedGroupLayoutResourceLoadDelegate(ResourceEventListener* listener, ResourceHandle* handle);
     public delegate void LayoutSharedGroupInsertObjectDelegate(LayoutSharedGroupObject* instance, ILayoutInstance* layoutInstance);
     public delegate nint ResourceHandleIncRefDelegate(ResourceHandle* handle);
-    public delegate byte ResourceHandleDecRefDelegate(ResourceHandle* handle);
     public delegate ulong SchedulerTimelineLoadResourcesDelegate(SchedulerTimeline* timeline);
     public delegate SchedulerResource* GetCachedScheduleResourceDelegate(
         SchedulerResourceManagement* resourceManagement,
@@ -64,6 +63,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
 
     private readonly Action[] _enableHooks;
     private readonly Action[] _disposeHooks;
+    private readonly ObjectLockedOnce _enableOnce = new();
 
     public readonly Hook<GetResourceSyncDelegate>? GetResourceSyncHook;
     public readonly Hook<GetResourceAsyncDelegate>? GetResourceAsyncHook;
@@ -76,7 +76,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     public readonly Hook<SharedGroupLayoutResourceLoadDelegate>? SharedGroupLayoutResourceLoadHook;
     public readonly Hook<LayoutSharedGroupInsertObjectDelegate>? LayoutSharedGroupInsertObjectHook;
     public readonly Hook<ResourceHandleIncRefDelegate>? ResourceHandleIncRefHook;
-    public readonly Hook<ResourceHandleDecRefDelegate>? ResourceHandleDecRefHook;
     public readonly Hook<SchedulerTimelineLoadResourcesDelegate>? SchedulerTimelineLoadResourcesHook;
     public readonly Hook<GetCachedScheduleResourceDelegate>? GetCachedScheduleResourceHook;
 
@@ -95,7 +94,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         SharedGroupLayoutResourceLoadDelegate sharedGroupLayoutResourceLoadDetour,
         LayoutSharedGroupInsertObjectDelegate layoutSharedGroupInsertObjectDetour,
         ResourceHandleIncRefDelegate resourceHandleIncRefDetour,
-        ResourceHandleDecRefDelegate resourceHandleDecRefDetour,
         SchedulerTimelineLoadResourcesDelegate schedulerTimelineLoadResourcesDetour,
         GetCachedScheduleResourceDelegate getCachedScheduleResourceDetour)
     {
@@ -110,7 +108,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
         SharedGroupLayoutResourceLoadHook = ObjectInteropHookUtility.CreateHookFromVtable(logger, gameInteropProvider, ObjectSignatures.SharedGroupLayoutResourceLoad, sharedGroupLayoutResourceLoadDetour);
         LayoutSharedGroupInsertObjectHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.LayoutSharedGroupInsertObject, layoutSharedGroupInsertObjectDetour);
         ResourceHandleIncRefHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceHandleIncRef, resourceHandleIncRefDetour);
-        ResourceHandleDecRefHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.ResourceHandleDecRef, resourceHandleDecRefDetour);
         SchedulerTimelineLoadResourcesHook = ObjectInteropHookUtility.CreateHookFromAddress(logger, gameInteropProvider, ObjectSignatures.SchedulerTimelineLoadResources, schedulerTimelineLoadResourcesDetour);
         GetCachedScheduleResourceHook = ObjectInteropHookUtility.CreateHook(logger, gameInteropProvider, sigScanner, ObjectSignatures.CachedScheduleResource, getCachedScheduleResourceDetour);
 
@@ -127,7 +124,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
             ObjectInteropHookUtility.CreateEnableAction(SharedGroupLayoutResourceLoadHook),
             ObjectInteropHookUtility.CreateEnableAction(LayoutSharedGroupInsertObjectHook),
             ObjectInteropHookUtility.CreateEnableAction(ResourceHandleIncRefHook),
-            ObjectInteropHookUtility.CreateEnableAction(ResourceHandleDecRefHook),
             ObjectInteropHookUtility.CreateEnableAction(SchedulerTimelineLoadResourcesHook),
             ObjectInteropHookUtility.CreateEnableAction(GetCachedScheduleResourceHook),
         ];
@@ -145,7 +141,6 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
             ObjectInteropHookUtility.CreateDisposeAction(SharedGroupLayoutResourceLoadHook),
             ObjectInteropHookUtility.CreateDisposeAction(LayoutSharedGroupInsertObjectHook),
             ObjectInteropHookUtility.CreateDisposeAction(ResourceHandleIncRefHook),
-            ObjectInteropHookUtility.CreateDisposeAction(ResourceHandleDecRefHook),
             ObjectInteropHookUtility.CreateDisposeAction(SchedulerTimelineLoadResourcesHook),
             ObjectInteropHookUtility.CreateDisposeAction(GetCachedScheduleResourceHook),
         ];
@@ -174,12 +169,14 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     }
 
     public void Enable()
-    {
-        foreach (var enableHook in _enableHooks)
-        {
-            enableHook();
-        }
-    }
+        => _enableOnce.Execute(
+            () =>
+            {
+                foreach (var enableHook in _enableHooks)
+                {
+                    enableHook();
+                }
+            });
 
     public void Dispose()
     {
@@ -192,8 +189,7 @@ internal sealed unsafe class ObjectResourceHooks : IDisposable
     private bool HasCoreCollectionHooks()
         => GetResourceSyncHook != null
         && GetResourceAsyncHook != null
-        && ResourceHandleIncRefHook != null
-        && ResourceHandleDecRefHook != null;
+        && ResourceHandleIncRefHook != null;
 
     private bool HasModelCollectionHooks()
         => ModelResourceLoadHook != null

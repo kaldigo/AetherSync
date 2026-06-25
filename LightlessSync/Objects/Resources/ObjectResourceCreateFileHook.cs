@@ -1,6 +1,7 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using LightlessSync.Objects.Utils;
+using LightlessSync.Utils;
 using Penumbra.String.Classes;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -10,6 +11,9 @@ namespace LightlessSync.Objects.Resources;
 internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
 {
     private const int PointerPayloadSize = 28;
+    private const int PointerPayloadAddressOffset = 2;
+    private const int PointerPayloadLengthOffset = 18;
+    private const int PointerPayloadByteStride = 2;
     private const int FileNameStorageSize = Utf8GamePath.MaxGamePathLength;
     private const char PointerPayloadPrefix = (char)((byte)'L' | (('?' & 0x00FF) << 8));
     private static readonly nint InvalidHandleValue = new(-1);
@@ -19,6 +23,7 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
     private readonly Hook<CreateFileWDelegate> _createFileHook;
     private readonly ThreadLocal<nint> _fileNameStorage = new(SetupStorage, true);
     private readonly ObjectDisposalState _disposeState = new();
+    private readonly ObjectLockedOnce _enableOnce = new();
 
     public ObjectResourceCreateFileHook(IGameInteropProvider gameInteropProvider)
     {
@@ -28,8 +33,16 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
             "CreateFileW",
             0,
             CreateFileWDetour);
-        _createFileHook.Enable();
     }
+
+    public bool Enable()
+        => _enableOnce.TryExecute(
+            () =>
+            {
+                _createFileHook.Enable();
+                return true;
+            },
+            () => !_disposeState.IsDisposing);
 
     public void Dispose()
     {
@@ -51,25 +64,9 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
     {
         buffer[0] = PointerPayloadPrefix;
 
-        var ptr = (byte*)buffer;
-        var addressValue = (ulong)address;
-        var lengthValue = (uint)length;
-
-        NativeMemory.Fill(ptr + 2, 23, 0xFF);
-
-        ptr[2] = (byte)(addressValue >> 0);
-        ptr[4] = (byte)(addressValue >> 8);
-        ptr[6] = (byte)(addressValue >> 16);
-        ptr[8] = (byte)(addressValue >> 24);
-        ptr[10] = (byte)(addressValue >> 32);
-        ptr[12] = (byte)(addressValue >> 40);
-        ptr[14] = (byte)(addressValue >> 48);
-        ptr[16] = (byte)(addressValue >> 56);
-
-        ptr[18] = (byte)(lengthValue >> 0);
-        ptr[20] = (byte)(lengthValue >> 8);
-        ptr[22] = (byte)(lengthValue >> 16);
-        ptr[24] = (byte)(lengthValue >> 24);
+        byte* ptr = (byte*)buffer;
+        WritePayloadValue(ptr, PointerPayloadAddressOffset, (ulong)address, sizeof(ulong));
+        WritePayloadValue(ptr, PointerPayloadLengthOffset, (uint)length, sizeof(uint));
 
         ptr[PointerPayloadSize - 2] = 0;
         ptr[PointerPayloadSize - 1] = 0;
@@ -108,14 +105,14 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
             return false;
         }
 
-        var span = new Span<char>((char*)fileNameStorage + 4, FileNameStorageSize - 4);
+        Span<char> span = new((char*)fileNameStorage + 4, FileNameStorageSize - 4);
         if (Encoding.UTF8.GetCharCount(actualName) >= span.Length)
         {
             return false;
         }
 
-        var written = Encoding.UTF8.GetChars(actualName, span);
-        for (var i = 0; i < written; ++i)
+        int written = Encoding.UTF8.GetChars(actualName, span);
+        for (int i = 0; i < written; ++i)
         {
             if (span[i] == '/')
             {
@@ -136,25 +133,14 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
             return false;
         }
 
-        var ptr = (byte*)buffer;
+        byte* ptr = (byte*)buffer;
+        ulong address = ReadPayloadValue(ptr, PointerPayloadAddressOffset, sizeof(ulong));
+        ulong length = ReadPayloadValue(ptr, PointerPayloadLengthOffset, sizeof(uint));
 
-        var address = 0ul;
-        address |= (ulong)ptr[2] << 0;
-        address |= (ulong)ptr[4] << 8;
-        address |= (ulong)ptr[6] << 16;
-        address |= (ulong)ptr[8] << 24;
-        address |= (ulong)ptr[10] << 32;
-        address |= (ulong)ptr[12] << 40;
-        address |= (ulong)ptr[14] << 48;
-        address |= (ulong)ptr[16] << 56;
-
-        var length = 0u;
-        length |= (uint)ptr[18] << 0;
-        length |= (uint)ptr[20] << 8;
-        length |= (uint)ptr[22] << 16;
-        length |= (uint)ptr[24] << 24;
-
-        if (address == 0 || length == 0 || length > int.MaxValue)
+        if (address == 0
+            || length == 0
+            || length > int.MaxValue
+            || !PtrGuard.IsReadable((nint)address, (nuint)length))
         {
             fileName = ReadOnlySpan<byte>.Empty;
             return false;
@@ -162,5 +148,26 @@ internal sealed unsafe class ObjectResourceCreateFileHook : IDisposable
 
         fileName = new ReadOnlySpan<byte>((void*)address, (int)length);
         return true;
+    }
+
+    private static void WritePayloadValue(byte* ptr, int offset, ulong value, int byteCount)
+    {
+        for (int i = 0; i < byteCount; ++i)
+        {
+            int index = offset + (i * PointerPayloadByteStride);
+            ptr[index] = (byte)(value >> (i * 8));
+            ptr[index + 1] = 0xFF;
+        }
+    }
+
+    private static ulong ReadPayloadValue(byte* ptr, int offset, int byteCount)
+    {
+        ulong value = 0;
+        for (int i = 0; i < byteCount; ++i)
+        {
+            value |= (ulong)ptr[offset + (i * PointerPayloadByteStride)] << (i * 8);
+        }
+
+        return value;
     }
 }

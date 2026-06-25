@@ -43,7 +43,7 @@ internal interface IClipboardExportService
 
 internal sealed class ClipboardExportService : IClipboardExportService
 {
-    private const string PayloadType = "lightless.objects.clipboard";
+    private const string PayloadType = "intoner.clipboard";
 
     private static readonly JsonSerializerOptions JsonOptions =
         ObjectJsonSerializerOptionsUtility.CreateStrictIndented(JsonNamingPolicy.CamelCase);

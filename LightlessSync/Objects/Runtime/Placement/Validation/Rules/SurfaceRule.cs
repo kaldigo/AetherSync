@@ -1,25 +1,14 @@
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Utils;
-using System.Numerics;
 
 namespace LightlessSync.Objects.Runtime;
 
 internal sealed class SurfaceRule(
-    NativePlacementQuery nativeQuery,
     PlacementSurfaceResolver surfaceResolver,
+    PlacementSurfaceContactValidator contactValidator,
     PlacementEvaluationFactory evaluationFactory) : IPlacementRule
 {
-    private const int FloorClearanceProbeCount = 4;
-
-    private static readonly Vector3[] FloorClearanceDirections =
-    [
-        Vector3.UnitX,
-        -Vector3.UnitX,
-        Vector3.UnitZ,
-        -Vector3.UnitZ,
-    ];
-
     public bool TryEvaluate(
         PlacementValidationContext context,
         ObjectSnapshot snapshot,
@@ -34,19 +23,19 @@ internal sealed class SurfaceRule(
 
         evaluation = metadata.Surface switch
         {
-            HousingPlacementSurface.Wall  => EvaluateWallFurniture(snapshot, boundsSnapshot, metadata),
-            HousingPlacementSurface.Floor => EvaluateFloorFurniture(snapshot, boundsSnapshot, metadata),
-            _                             => EvaluateFloorLikeFurniture(snapshot, boundsSnapshot, metadata),
+            HousingPlacementSurface.Wall  => EvaluateWallFurniture(context, snapshot, boundsSnapshot, metadata),
+            HousingPlacementSurface.Floor => EvaluateFloorFurniture(context, snapshot, boundsSnapshot, metadata),
+            _                             => EvaluateFloorLikeFurniture(context, snapshot, boundsSnapshot, metadata),
         };
         return evaluation.Status != PlacementValidationStatus.Valid;
     }
 
     private PlacementEvaluation EvaluateFloorFurniture(
+        PlacementValidationContext context,
         ObjectSnapshot snapshot,
         ObjectBoundsSnapshot boundsSnapshot,
         HousingFurnitureMetadata metadata)
     {
-        Vector3 placementPosition = snapshot.Transform.Position;
         if (!PlacementSurfaceResolver.TryResolveNativePlacementClearanceRadius(boundsSnapshot, out float radius))
         {
             return evaluationFactory.Unknown(
@@ -55,12 +44,12 @@ internal sealed class SurfaceRule(
                 "Floor furniture native placement clearance is not available yet.");
         }
 
-        if (!surfaceResolver.TryResolveSurface(snapshot, boundsSnapshot, metadata, out ObjectSurfaceHit hit, out PlacementIssueCode issueCode, out string surfaceError))
+        if (!surfaceResolver.TryResolveSurface(context, snapshot, boundsSnapshot, metadata, out ObjectSurfaceHit hit, out PlacementIssueCode issueCode, out string surfaceError))
         {
             return evaluationFactory.Invalid(snapshot, issueCode, surfaceError);
         }
 
-        if (MathF.Abs(placementPosition.Y - hit.Point.Y) > PlacementValidationConstants.SurfaceAlignmentTolerance)
+        if (!contactValidator.IsAlignedToSurface(snapshot, hit))
         {
             return evaluationFactory.Invalid(
                 snapshot,
@@ -68,12 +57,13 @@ internal sealed class SurfaceRule(
                 "Furniture is not aligned to its placement surface.");
         }
 
-        return TryEvaluateFloorClearance(snapshot, placementPosition, radius, out PlacementEvaluation clearanceEvaluation)
-            ? clearanceEvaluation
+        return contactValidator.TryEvaluateFloorClearance(context, snapshot, radius, out issueCode, out string clearanceError)
+            ? evaluationFactory.Invalid(snapshot, issueCode, clearanceError)
             : evaluationFactory.Valid(snapshot.Id);
     }
 
     private PlacementEvaluation EvaluateFloorLikeFurniture(
+        PlacementValidationContext context,
         ObjectSnapshot snapshot,
         ObjectBoundsSnapshot boundsSnapshot,
         HousingFurnitureMetadata metadata)
@@ -84,13 +74,12 @@ internal sealed class SurfaceRule(
             return evaluationFactory.Valid(snapshot.Id);
         }
 
-        if (!surfaceResolver.TryResolveSurface(snapshot, boundsSnapshot, metadata, out ObjectSurfaceHit hit, out PlacementIssueCode issueCode, out string surfaceError))
+        if (!surfaceResolver.TryResolveSurface(context, snapshot, boundsSnapshot, metadata, out ObjectSurfaceHit hit, out PlacementIssueCode issueCode, out string surfaceError))
         {
             return evaluationFactory.Invalid(snapshot, issueCode, surfaceError);
         }
 
-        Vector3 placementPosition = snapshot.Transform.Position;
-        if (MathF.Abs(placementPosition.Y - hit.Point.Y) > PlacementValidationConstants.SurfaceAlignmentTolerance)
+        if (!contactValidator.IsAlignedToSurface(snapshot, hit))
         {
             return evaluationFactory.Invalid(
                 snapshot,
@@ -102,6 +91,7 @@ internal sealed class SurfaceRule(
     }
 
     private PlacementEvaluation EvaluateWallFurniture(
+        PlacementValidationContext context,
         ObjectSnapshot snapshot,
         ObjectBoundsSnapshot boundsSnapshot,
         HousingFurnitureMetadata metadata)
@@ -119,84 +109,12 @@ internal sealed class SurfaceRule(
                 "Wall-mounted placement validation needs furniture bounds.");
         }
 
-        if (TryValidateWallProbe(metadata, probe.Origin, probe.Direction, probe.ExpectedDistance, out string errorMessage, out PlacementIssueCode issueCode)
-            || TryValidateWallProbe(metadata, probe.Origin, -probe.Direction, probe.ExpectedDistance, out errorMessage, out issueCode))
+        if (contactValidator.TryValidateWallContact(context, snapshot, metadata, probe.Origin, probe.Direction, probe.ExpectedDistance, out PlacementIssueCode issueCode, out string errorMessage)
+            || contactValidator.TryValidateWallContact(context, snapshot, metadata, probe.Origin, -probe.Direction, probe.ExpectedDistance, out issueCode, out errorMessage))
         {
             return evaluationFactory.Valid(snapshot.Id);
         }
 
         return evaluationFactory.Invalid(snapshot, issueCode, errorMessage);
-    }
-
-    private bool TryEvaluateFloorClearance(
-        ObjectSnapshot snapshot,
-        Vector3 position,
-        float radius,
-        out PlacementEvaluation evaluation)
-    {
-        for (var index = 0; index < FloorClearanceProbeCount; ++index)
-        {
-            Vector3 direction = FloorClearanceDirections[index];
-            Vector3 rayOrigin = position - (direction * radius) + (Vector3.UnitY * PlacementValidationConstants.NativeRayLift);
-            if (!nativeQuery.TryRaycast(rayOrigin, direction, PlacementValidationConstants.NativeRayMaxDistance, out ObjectSurfaceHit hit))
-            {
-                continue;
-            }
-
-            Vector2 offset = new(position.X - hit.Point.X, position.Z - hit.Point.Z);
-            if (offset.Length() < radius)
-            {
-                evaluation = evaluationFactory.Invalid(
-                    snapshot,
-                    PlacementIssueCode.MissingFloorClearance,
-                    "Floor furniture does not have native placement clearance.");
-                return true;
-            }
-        }
-
-        evaluation = default!;
-        return false;
-    }
-
-    private bool TryValidateWallProbe(
-        HousingFurnitureMetadata metadata,
-        Vector3 probeOrigin,
-        Vector3 direction,
-        float expectedDistance,
-        out string errorMessage,
-        out PlacementIssueCode issueCode)
-    {
-        if (!nativeQuery.TryRaycast(probeOrigin, direction, PlacementValidationConstants.NativeRayMaxDistance, out ObjectSurfaceHit hit)
-            || hit.Material == 0)
-        {
-            issueCode = PlacementIssueCode.WallSurfaceUnavailable;
-            errorMessage = "Wall-mounted furniture requires a wall placement surface.";
-            return false;
-        }
-
-        if (!PlacementSurfacePolicy.TryValidateSurface(metadata, hit, out errorMessage))
-        {
-            issueCode = PlacementIssueCode.InvalidPlacementSurface;
-            return false;
-        }
-
-        if (expectedDistance > 0f && hit.Distance - expectedDistance > PlacementValidationConstants.SurfaceAlignmentTolerance)
-        {
-            issueCode = PlacementIssueCode.WallFloatingFromSurface;
-            errorMessage = "Wall-mounted furniture is floating away from its placement surface.";
-            return false;
-        }
-
-        if (!ObjectMathUtility.TryNormalize(hit.Normal, out Vector3 surfaceNormal)
-            || Vector3.Dot(surfaceNormal, -direction) < WallPlacementGeometry.NormalDotThreshold)
-        {
-            issueCode = PlacementIssueCode.WallNormalMismatch;
-            errorMessage = "Wall-mounted furniture requires a matching wall surface normal.";
-            return false;
-        }
-
-        issueCode = PlacementIssueCode.None;
-        errorMessage = string.Empty;
-        return true;
     }
 }

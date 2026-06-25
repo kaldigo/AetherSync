@@ -12,7 +12,7 @@ namespace LightlessSync.Objects.Runtime;
 
 internal sealed class ObjectSelectionRenderer : IDisposable
 {
-    private const string ShaderResourceName = "LightlessSync.Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl";
+    private const string ShaderResourceName = "Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl";
 
     private static readonly Lazy<byte[]> VertexShaderBytecode = new(
         () => GpuShaderCompileService.CreateVertexShaderBytecode(

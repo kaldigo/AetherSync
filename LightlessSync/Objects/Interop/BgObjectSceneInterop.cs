@@ -1,4 +1,5 @@
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
@@ -16,7 +17,7 @@ internal static unsafe class BgObjectSceneInterop
     private const byte ModelResourceLoadedState = 7;
 
     private static ReadOnlySpan<byte> PoolName
-        => "LightlessSync.BgObject\0"u8;
+        => "Intoner.BgObject\0"u8;
 
     public static SceneBgObject* Create(string modelPath)
     {
@@ -105,9 +106,16 @@ internal static unsafe class BgObjectSceneInterop
             && bgObject->ModelResourceHandle->LoadState >= ModelResourceLoadedState;
 
     public static string GetCurrentModelPath(SceneBgObject* bgObject)
-        => bgObject == null || bgObject->ModelResourceHandle == null
-            ? string.Empty
-            : ObjectResourcePathUtility.NormalizeTrackedPath(bgObject->ModelResourceHandle->FileName.ToString());
+    {
+        if (bgObject == null
+            || bgObject->ModelResourceHandle == null
+            || !ObjectResourcePathEncoding.TryReadHandlePath((ResourceHandle*)bgObject->ModelResourceHandle, out string handlePath))
+        {
+            return string.Empty;
+        }
+
+        return ObjectResourcePathUtility.NormalizeTrackedPath(handlePath);
+    }
 
     private static void ApplyDyeColor(SceneBgObject* bgObject, Vector4 dyeColor)
     {

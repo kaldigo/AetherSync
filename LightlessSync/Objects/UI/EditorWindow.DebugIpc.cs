@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Objects.Api;
 using LightlessSync.Objects.Models;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.UI;
 using Penumbra.Api.Helpers;
 using System.Numerics;
@@ -102,17 +103,22 @@ internal sealed partial class EditorWindow
         var padding = new Vector2(10f * ImGuiHelpers.GlobalScale, 8f * ImGuiHelpers.GlobalScale);
         var availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - ImGui.GetStyle().ItemSpacing.Y);
         var innerHeight = MathF.Max(1f, availableHeight - (padding.Y * 2f) - ImGui.GetStyle().ItemSpacing.Y);
+        var background = EditorColors.ButtonDefault with { W = 0.24f };
+        var rounding = 8f * ImGuiHelpers.GlobalScale;
 
         DrawPanelCard(
             id,
-            EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
-            8f * ImGuiHelpers.GlobalScale,
+            background,
+            EditorColors.AccentPurple with { W = 0.18f },
+            rounding,
             padding,
             () =>
             {
                 using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
-                using var child = ImRaii.Child($"##{id}_scroll", new Vector2(0f, innerHeight), false);
+                using var child = ObjectScrollList.Begin(
+                    $"##{id}_scroll",
+                    new Vector2(0f, innerHeight),
+                    CreateOverlayScrollPanelOptions(background, rounding, EditorColors.AccentPurple));
                 if (child)
                 {
                     DrawObjectIpcTesterContent();
@@ -783,7 +789,7 @@ internal sealed partial class EditorWindow
                                 _furnitureCreate.CustomColor.Z,
                                 _furnitureCreate.CustomColor.W)),
                         _furnitureCreate.Transparency,
-                        (LightlessSync.Objects.Api.ObjectOutlineColor)_furnitureCreate.OutlineColor,
+                        (Api.ObjectOutlineColor)_furnitureCreate.OutlineColor,
                         _furnitureCreate.HousingRowId,
                         _furnitureCreate.ItemRowId,
                         null)));
@@ -830,8 +836,8 @@ internal sealed partial class EditorWindow
             new WorldObjectModelData(
                 Light: new LightModelData(
                     new ObjectVector3(1f, 1f, 1f),
-                    LightlessSync.Objects.Api.ObjectLightType.AreaLight,
-                    LightlessSync.Objects.Api.ObjectLightFalloffType.Quadratic,
+                    Api.ObjectLightType.AreaLight,
+                    Api.ObjectLightFalloffType.Quadratic,
                     new LightFlagsData(true, true, false, false),
                     1f,
                     new LightShapeData(4f, 1f, 45f, 60f, new ObjectVector2(45f, 60f)),

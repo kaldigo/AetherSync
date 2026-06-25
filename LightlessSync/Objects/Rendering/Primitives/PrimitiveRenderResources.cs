@@ -16,7 +16,7 @@ namespace LightlessSync.Objects.Rendering.Primitives;
 
 internal sealed class PrimitiveRenderResources : IDisposable
 {
-    private const string ShaderResourceName = "LightlessSync.Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl";
+    private const string ShaderResourceName = "Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl";
 
     private static readonly PrimitiveLineCorner[] LineCorners =
     [

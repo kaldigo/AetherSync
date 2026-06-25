@@ -75,7 +75,7 @@ public sealed record TemporaryObjectChangeSet(
 /// <summary> temporary object removal </summary>
 /// <param name="SourceKey"> temporary source key </param>
 /// <param name="SourceSessionId"> source session id; use `Guid.Empty` to reuse the current session for this source </param>
-/// <param name="ObjectId"> original source object id before lightless remaps it for temporary runtime use </param>
+/// <param name="ObjectId"> original source object id before runtime remaps it for temporary use </param>
 /// <param name="Revision"> source revision, or '0' to advance it locally </param>
 [MessagePackObject(keyAsPropertyName: true)]
 public sealed record TemporaryObjectRemoval(

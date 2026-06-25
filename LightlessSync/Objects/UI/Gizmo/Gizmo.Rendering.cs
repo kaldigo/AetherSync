@@ -206,8 +206,8 @@ internal sealed partial class Gizmo
         }
 
         var accentColor = alignToSurfaceNormal
-            ? EditorColors.LightlessGreen
-            : EditorColors.LightlessBlue;
+            ? EditorColors.AccentGreen
+            : EditorColors.AccentBlue;
         accentColor.W = isActive ? 0.95f : 0.80f;
         batch.AddScreenCircle(
             screenPos,

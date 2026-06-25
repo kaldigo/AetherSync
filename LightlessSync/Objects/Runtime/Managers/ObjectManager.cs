@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using LightlessSync.Objects.Filesystem.Layouts;
+using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Resources;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
@@ -42,6 +43,14 @@ internal interface IObjectManager
     bool TryDeleteLayout(Guid layoutId);
 
     /// <summary>
+    /// Replaces the current persisted workspace with an autosaved workspace snapshot.
+    /// </summary>
+    /// <param name="workspace">the recovered workspace snapshot</param>
+    /// <param name="message">the recovery result message</param>
+    /// <returns>true when recovery was applied</returns>
+    bool TryRecoverWorkspace(ObjectPersistentWorkspaceSnapshot workspace, out string message);
+
+    /// <summary>
     /// Clears all object state, layouts, and runtime entries.
     /// </summary>
     void ClearAll();
@@ -54,6 +63,11 @@ internal interface IObjectManager
 
 internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectManager
 {
+    private readonly record struct RecoveredWorkspace(
+        Guid? DefaultLayoutId,
+        IReadOnlyList<ObjectSnapshot> StandaloneObjects,
+        IReadOnlyList<ObjectSnapshot> DefaultLayoutObjects);
+
     private readonly IFramework _framework;
     private readonly IObjectLayoutManager _layoutManager;
     private readonly IObjectPersistenceState _persistenceState;
@@ -221,6 +235,50 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
             : true;
     }
 
+    public bool TryRecoverWorkspace(ObjectPersistentWorkspaceSnapshot workspace, out string message)
+    {
+        ArgumentNullException.ThrowIfNull(workspace);
+
+        RecoveredWorkspace recovered = BuildRecoveredWorkspace(workspace);
+        IReadOnlyList<ObjectSnapshot> recoveredObjects = recovered.StandaloneObjects
+            .Concat(recovered.DefaultLayoutObjects)
+            .ToList();
+        if (!_housingModePolicy.TryValidateLayout(recoveredObjects, out message))
+        {
+            return false;
+        }
+
+        if (!TryApplyRecoveredDefaultLayout(recovered, workspace, out message))
+        {
+            return false;
+        }
+
+        if (!_layoutManager.TrySetDefaultLayout(recovered.DefaultLayoutId))
+        {
+            message = "Failed to select the recovered default layout.";
+            return false;
+        }
+
+        _mutationService.ClearAllActiveEntries(removePersistedState: false);
+        _persistenceState.ClearStandaloneSnapshots();
+        foreach (ObjectSnapshot snapshot in recovered.StandaloneObjects)
+        {
+            _persistenceState.UpsertPersistedSnapshot(snapshot);
+        }
+
+        _objectFolderService.TryApplySceneState(BuildRecoveredFolderState(workspace, recovered));
+        IncrementPersistentSceneRevision();
+
+        SceneReloadResult reloadResult = _scene.ReloadForCurrentLocation();
+        message = reloadResult switch
+        {
+            { CanApply: false } => "Recovered the autosave. Objects will load when the current location can display them.",
+            { NeedsRetry: true } => "Recovered the autosave. Some objects need another scene refresh to finish loading.",
+            _ => "Recovered the last autosaved object workspace.",
+        };
+        return true;
+    }
+
     public void ClearAll()
         => ClearAll(persistLayoutChanges: true);
 
@@ -263,6 +321,97 @@ internal sealed class ObjectManager : DisposableMediatorSubscriberBase, IObjectM
 
     private void IncrementSceneRevision(bool persistentChanged = false)
         => _revisionTracker.Increment(persistentChanged);
+
+    private RecoveredWorkspace BuildRecoveredWorkspace(ObjectPersistentWorkspaceSnapshot workspace)
+    {
+        Guid? defaultLayoutId = workspace.DefaultLayoutId.HasValue
+            && _layoutManager.TryGetLayout(workspace.DefaultLayoutId.Value, out _)
+                ? workspace.DefaultLayoutId.Value
+                : null;
+
+        if (!defaultLayoutId.HasValue)
+        {
+            return new RecoveredWorkspace(
+                null,
+                workspace.Objects.Select(static snapshot => snapshot with { LayoutId = null }).ToList(),
+                []);
+        }
+
+        Guid layoutId = defaultLayoutId.Value;
+        List<ObjectSnapshot> defaultLayoutObjects = [];
+        List<ObjectSnapshot> standaloneObjects = [];
+        foreach (ObjectSnapshot snapshot in workspace.Objects)
+        {
+            if (snapshot.LayoutId == layoutId)
+            {
+                defaultLayoutObjects.Add(snapshot with { LayoutId = layoutId });
+            }
+            else
+            {
+                standaloneObjects.Add(snapshot with { LayoutId = null });
+            }
+        }
+
+        return new RecoveredWorkspace(defaultLayoutId, standaloneObjects, defaultLayoutObjects);
+    }
+
+    private bool TryApplyRecoveredDefaultLayout(
+        RecoveredWorkspace recovered,
+        ObjectPersistentWorkspaceSnapshot workspace,
+        out string message)
+    {
+        if (!recovered.DefaultLayoutId.HasValue)
+        {
+            message = string.Empty;
+            return true;
+        }
+
+        if (!_layoutManager.TryReplaceLayoutObjects(recovered.DefaultLayoutId.Value, recovered.DefaultLayoutObjects))
+        {
+            message = $"Failed to restore autosave objects into layout '{workspace.Name}'.";
+            return false;
+        }
+
+        message = string.Empty;
+        return true;
+    }
+
+    private static ObjectFolderSceneState BuildRecoveredFolderState(ObjectPersistentWorkspaceSnapshot workspace, RecoveredWorkspace recovered)
+    {
+        IReadOnlyList<string> standaloneFolders = ResolveRecoveredFolders(workspace, recovered.StandaloneObjects);
+        IReadOnlyList<string> defaultLayoutFolders = recovered.DefaultLayoutId.HasValue
+            ? ResolveRecoveredFolders(workspace, recovered.DefaultLayoutObjects)
+            : [];
+
+        return new ObjectFolderSceneState
+        {
+            StandaloneFolders = standaloneFolders,
+            StandaloneFolderColors = ObjectFolderUtility.OrderFolderColorMap(workspace.FolderColors, standaloneFolders),
+            DefaultLayoutId = recovered.DefaultLayoutId,
+            DefaultLayoutFolders = defaultLayoutFolders,
+            DefaultLayoutFolderColors = ObjectFolderUtility.OrderFolderColorMap(workspace.FolderColors, defaultLayoutFolders),
+        };
+    }
+
+    private static IReadOnlyList<string> ResolveRecoveredFolders(ObjectPersistentWorkspaceSnapshot workspace, IReadOnlyList<ObjectSnapshot> objects)
+    {
+        if (objects.Count == 0)
+        {
+            return [];
+        }
+
+        HashSet<string> objectFolders = new(objects.Select(static snapshot => ObjectFolderUtility.SanitizeFolderPath(snapshot.FolderPath)), StringComparer.OrdinalIgnoreCase);
+        return ObjectFolderUtility.OrderFolders(workspace.Folders.Where(folder => IsRecoveredFolderUsed(folder, objectFolders)).Concat(objectFolders));
+    }
+
+    private static bool IsRecoveredFolderUsed(string folder, IReadOnlySet<string> objectFolders)
+    {
+        string sanitizedFolder = ObjectFolderUtility.SanitizeFolderPath(folder);
+        return !string.IsNullOrWhiteSpace(sanitizedFolder)
+            && objectFolders.Any(objectFolder =>
+                string.Equals(objectFolder, sanitizedFolder, StringComparison.OrdinalIgnoreCase)
+                || objectFolder.StartsWith($"{sanitizedFolder}/", StringComparison.OrdinalIgnoreCase));
+    }
 
     private void HandleFrameworkUpdate(IFramework framework)
     {

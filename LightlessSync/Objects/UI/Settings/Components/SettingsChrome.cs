@@ -106,25 +106,27 @@ internal static class SettingsChrome
     public static FontAwesomeIcon ResolveCategoryIcon(SettingsTab? tab)
         => tab switch
         {
-            null                         => FontAwesomeIcon.ListUl,
+            null                => FontAwesomeIcon.ListUl,
             SettingsTab.Assets  => FontAwesomeIcon.Cube,
             SettingsTab.Housing => FontAwesomeIcon.Home,
             SettingsTab.Layouts => FontAwesomeIcon.LayerGroup,
-            _                            => FontAwesomeIcon.Cog,
+            SettingsTab.Ui      => FontAwesomeIcon.WindowMaximize,
+            _                   => FontAwesomeIcon.Cog,
         };
 
     public static Vector4 ResolveCategoryColor(SettingsTab? tab)
         => tab.HasValue
             ? ResolveTabAccent(tab.Value)
-            : EditorColors.LightlessPurple;
+            : EditorColors.AccentPurple;
 
     public static Vector4 ResolveTabAccent(SettingsTab tab)
         => tab switch
         {
-            SettingsTab.Assets  => EditorColors.LightlessBlue,
-            SettingsTab.Housing => EditorColors.LightlessOrange,
-            SettingsTab.Layouts => EditorColors.LightlessGreen,
-            _                            => EditorColors.LightlessPurple,
+            SettingsTab.Assets  => EditorColors.AccentBlue,
+            SettingsTab.Housing => EditorColors.AccentOrange,
+            SettingsTab.Layouts => EditorColors.AccentGreen,
+            SettingsTab.Ui      => EditorColors.AccentPurple,
+            _                   => EditorColors.AccentPurple,
         };
 
     public static float Scaled(float value)

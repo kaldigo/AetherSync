@@ -38,7 +38,16 @@ internal sealed record ObjectLayoutAutosaveDocument
     public required long PersistentRevision { get; init; }
     public required Guid? DefaultLayoutId { get; init; }
     public required string Name { get; init; }
-    public required List<ObjectLayoutFileObject> Objects { get; init; }
+    public required List<ObjectLayoutAutosaveObject> Objects { get; init; }
     public required List<string> Folders { get; init; }
     public required Dictionary<string, string> FolderColors { get; init; }
+}
+
+/// <summary> json file payload for one autosaved object including layout ownership </summary>
+internal sealed record ObjectLayoutAutosaveObject
+{
+    public Guid? LayoutId { get; init; }
+    public required string FolderPath { get; init; }
+    public required bool Locked { get; init; }
+    public required WorldObject Object { get; init; }
 }

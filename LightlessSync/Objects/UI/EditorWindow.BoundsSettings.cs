@@ -18,12 +18,12 @@ internal sealed partial class EditorWindow
         set => _gizmo.Settings.BoundsInteractionSettings = value;
     }
 
-    private void DrawBoundsToolbarButton()
+    private void DrawBoundsToolbarButton(ToolbarSurfaceMode mode)
     {
         var accent = BoundsInteractionSettings.BoundsEnabled
             ? EditorColors.BoundsOverlayAccent
             : BoundsInteractionSettings.SelectionEnabled
-                ? EditorColors.LightlessBlue
+                ? EditorColors.AccentBlue
                 : (Vector4?)null;
 
         DrawHeaderActionButton(
@@ -38,7 +38,8 @@ internal sealed partial class EditorWindow
             useNeutralHoverFill: true,
             hoverBorderColor: EditorColors.BoundsOverlayAccent,
             drawBackground: DrawBoundsToolbarButtonBackground,
-            drawTooltip: DrawBoundsToolbarTooltip);
+            drawTooltip: DrawBoundsToolbarTooltip,
+            mode: mode);
 
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
@@ -79,7 +80,7 @@ internal sealed partial class EditorWindow
             drawList,
             new Vector2(innerMin.X, innerMin.Y),
             new Vector2(innerMin.X + bandWidth, innerMax.Y),
-            EditorColors.LightlessBlue,
+            EditorColors.AccentBlue,
             BoundsInteractionSettings.SelectionEnabled,
             alpha);
 
@@ -94,17 +95,17 @@ internal sealed partial class EditorWindow
     }
 
     private void DrawBoundsToolbarTooltip()
-    {
-        using var tooltip = ImRaii.Tooltip();
-        ImGui.TextColored(EditorColors.BoundsOverlayAccent, "Target and Bounds");
-        ImGui.TextDisabled("Left click to toggle bounds.");
-        ImGui.TextDisabled("Right click to open target options.");
-        ImGui.Spacing();
-        ImGui.TextUnformatted($"Selection: {FormatOnOff(BoundsInteractionSettings.SelectionEnabled)}");
-        ImGui.TextUnformatted($"Bounds: {FormatOnOff(BoundsInteractionSettings.BoundsEnabled)}");
-        ImGui.TextUnformatted($"Filter: {BuildBoundsFilterSummary(BoundsInteractionSettings.BoundsFilter)}");
-        ImGui.TextUnformatted($"Selected Only: {FormatOnOff(BoundsInteractionSettings.ShowSelectedOnly)}");
-    }
+        => DrawToolbarTooltip(EditorColors.BoundsOverlayAccent, () =>
+        {
+            ImGui.TextColored(EditorColors.BoundsOverlayAccent, "Target and Bounds");
+            ImGui.TextDisabled("Left click to toggle bounds.");
+            ImGui.TextDisabled("Right click to open target options.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted($"Selection: {FormatOnOff(BoundsInteractionSettings.SelectionEnabled)}");
+            ImGui.TextUnformatted($"Bounds: {FormatOnOff(BoundsInteractionSettings.BoundsEnabled)}");
+            ImGui.TextUnformatted($"Filter: {BuildBoundsFilterSummary(BoundsInteractionSettings.BoundsFilter)}");
+            ImGui.TextUnformatted($"Selected Only: {FormatOnOff(BoundsInteractionSettings.ShowSelectedOnly)}");
+        });
 
     private void DrawBoundsOptionsPopup(Vector2 anchorMin, Vector2 anchorMax)
     {

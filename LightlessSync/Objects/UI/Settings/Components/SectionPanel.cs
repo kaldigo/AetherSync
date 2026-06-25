@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.UI;
 using System.Numerics;
 using static LightlessSync.Objects.UI.Components.EditorCard;
@@ -13,9 +14,16 @@ internal static class SectionPanel
 {
     public static void DrawResults(SettingsView view, DrawContext drawContext, float height)
     {
+        var background = EditorColors.ButtonDefault with { W = 0.18f };
         using var childBg = ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
         using var childPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        using var child = ImRaii.Child("##objectSettingsResults", new Vector2(0f, height), false);
+        using var child = ObjectScrollList.Begin(
+            "##objectSettingsResults",
+            new Vector2(0f, height),
+            ObjectScrollListOptions.Panel(background, PanelRounding, EditorColors.AccentPurple) with
+            {
+                OverlayTarget = drawContext.OverlayTarget,
+            });
         if (!child)
         {
             return;

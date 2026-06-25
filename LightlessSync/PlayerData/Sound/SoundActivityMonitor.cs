@@ -55,7 +55,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
         {
             removed = _trackedPairs.Remove(handler);
         }
-        if (removed) Mediator.Publish(new RefreshUiMessage());
+        if (removed) Mediator.Publish(new SoundActivityChangedMessage());
     }
 
     public void ClearFor(PairHandler handler)
@@ -70,7 +70,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
             changed = paths.Count > 0;
             paths.Clear();
         }
-        if (changed) Mediator.Publish(new RefreshUiMessage());
+        if (changed) Mediator.Publish(new SoundActivityChangedMessage());
     }
 
     public PairSoundActivityInfo? GetActivityFor(PairHandler handler)
@@ -81,25 +81,36 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
             if (paths.Count == 0) return null;
 
             var now = DateTime.UtcNow;
+            string? bestPath = null;
+            PathState? bestState = null;
 
-            // Pick currently playing (preferred) or a recently-playing sound for this pair
-            var best = paths
-                .Where(kvp => kvp.Value.ObservedLoadCount > 0
-                    && (kvp.Value.CurrentlyPlaying || (now - kvp.Value.LastObservedAtUtc) <= RecentWindow))
-                .OrderByDescending(kvp => kvp.Value.CurrentlyPlaying)
-                .ThenByDescending(kvp => kvp.Value.LastObservedAtUtc)
-                .Select(kvp => new { Path = kvp.Key, State = kvp.Value })
-                .FirstOrDefault();
-            
-            if (best is null) return null;
+            foreach (var (path, state) in paths)
+            {
+                if (state.ObservedLoadCount == 0
+                    || (!state.CurrentlyPlaying && now - state.LastObservedAtUtc > RecentWindow))
+                {
+                    continue;
+                }
+
+                if (bestState is null
+                    || state.CurrentlyPlaying && !bestState.CurrentlyPlaying
+                    || state.CurrentlyPlaying == bestState.CurrentlyPlaying && state.LastObservedAtUtc > bestState.LastObservedAtUtc)
+                {
+                    bestPath = path;
+                    bestState = state;
+                }
+            }
+
+            if (bestState is null || bestPath is null) return null;
+
             return new PairSoundActivityInfo(
-                SourceObjectKind: best.State.LastSourceObjectKind,
-                GamePath: best.State.LastGamePath,
-                FilePath: best.Path,
-                FirstObservedAtUtc: best.State.FirstObservedAtUtc,
-                LastObservedAtUtc: best.State.LastObservedAtUtc,
-                ObservedLoadCount: best.State.ObservedLoadCount,
-                IsCurrentlyPlaying: best.State.CurrentlyPlaying);
+                SourceObjectKind: bestState.LastSourceObjectKind,
+                GamePath: bestState.LastGamePath,
+                FilePath: bestPath,
+                FirstObservedAtUtc: bestState.FirstObservedAtUtc,
+                LastObservedAtUtc: bestState.LastObservedAtUtc,
+                ObservedLoadCount: bestState.ObservedLoadCount,
+                IsCurrentlyPlaying: bestState.CurrentlyPlaying);
         }
     }
 
@@ -132,7 +143,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
             publishRefresh = true;
         }
 
-        if (publishRefresh) Mediator.Publish(new RefreshUiMessage());
+        if (publishRefresh) Mediator.Publish(new SoundActivityChangedMessage());
     }
 
     // Every PollInterval, build a set of all playing sound filenames
@@ -253,7 +264,7 @@ internal sealed class SoundActivityMonitor : DisposableMediatorSubscriberBase
                 }
             }
         }
-        if (anyChanged) Mediator.Publish(new RefreshUiMessage());
+        if (anyChanged) Mediator.Publish(new SoundActivityChangedMessage());
     }
 
     private (PairHandler? handler, ObjectKind kind) ResolveHandlerForGameObject(IntPtr address)

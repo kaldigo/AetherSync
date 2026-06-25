@@ -292,7 +292,7 @@ internal sealed class ObjectTemporaryObjectApi(IObjectLayoutManager layoutManage
     }
 }
 
-internal sealed class ObjectTemporaryCollectionApi(IObjectTemporaryCollectionService temporaryCollectionService)
+internal sealed class ObjectTemporaryCollectionApi(Func<IObjectTemporaryCollectionService> temporaryCollectionServiceFactory)
 {
     private static readonly TemporarySourceMutationResult InvalidObjectResult = new(TemporarySourceMutationStatus.InvalidObject, 0);
 
@@ -303,7 +303,7 @@ internal sealed class ObjectTemporaryCollectionApi(IObjectTemporaryCollectionSer
             return InvalidObjectResult;
         }
 
-        return ObjectApiMapper.ToDto(temporaryCollectionService.TryApplyTemporaryCollections(
+        return ObjectApiMapper.ToDto(temporaryCollectionServiceFactory().TryApplyTemporaryCollections(
             dto.SourceKey,
             dto.SourceSessionId,
             dto.Name,
@@ -318,7 +318,7 @@ internal sealed class ObjectTemporaryCollectionApi(IObjectTemporaryCollectionSer
             return InvalidObjectResult;
         }
 
-        return ObjectApiMapper.ToDto(temporaryCollectionService.TryUpsertTemporaryCollection(
+        return ObjectApiMapper.ToDto(temporaryCollectionServiceFactory().TryUpsertTemporaryCollection(
             dto.SourceKey,
             dto.SourceSessionId,
             dto.Name,
@@ -329,7 +329,7 @@ internal sealed class ObjectTemporaryCollectionApi(IObjectTemporaryCollectionSer
     public TemporarySourceMutationResult RemoveCollections(TemporaryCollectionsRemoveRequest? dto)
         => dto?.CollectionIds is null
             ? InvalidObjectResult
-            : ObjectApiMapper.ToDto(temporaryCollectionService.TryRemoveTemporaryCollections(
+            : ObjectApiMapper.ToDto(temporaryCollectionServiceFactory().TryRemoveTemporaryCollections(
                 dto.SourceKey,
                 dto.SourceSessionId,
                 dto.CollectionIds,

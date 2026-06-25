@@ -28,7 +28,7 @@ internal sealed partial class EditorWindow
     private static void DrawUtilityWorkspaceHero(string id, FontAwesomeIcon icon, string title, string subtitle)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var accent = EditorColors.LightlessPurple;
+        var accent = EditorColors.AccentPurple;
 
         DrawPanelCard(
             id,
@@ -52,7 +52,7 @@ internal sealed partial class EditorWindow
         DrawPanelCard(
             id,
             EditorColors.ButtonDefault with { W = 0.24f },
-            EditorColors.LightlessPurple with { W = 0.18f },
+            EditorColors.AccentPurple with { W = 0.18f },
             8f * scale,
             padding,
             () => DrawPlacedObjectsEmptyState(emptyStateText, innerHeight));

@@ -6,7 +6,7 @@ using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Utils;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using System.Text;
+using Penumbra.String.Classes;
 using ClientFileDescriptor = FFXIVClientStructs.FFXIV.Client.System.File.FileDescriptor;
 using ClientFileInterface = FFXIVClientStructs.FFXIV.Client.System.File.FileInterface;
 using ClientFileMode = FFXIVClientStructs.FFXIV.Client.System.File.FileMode;
@@ -15,7 +15,7 @@ using ClientFileThread = FFXIVClientStructs.FFXIV.Client.System.File.FileThread;
 namespace LightlessSync.Objects.Resources;
 
 /// <summary>
-/// Tracks active rooted local object resource paths and reports whether Lightless can load them.
+/// Tracks active rooted local object resource paths and reports whether the Intoner resource loader can load them.
 /// </summary>
 internal interface IObjectFileReadService : IDisposable
 {
@@ -52,15 +52,22 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
     private delegate byte SoundOnLoadDelegate(ResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0);
     private delegate byte LoadScdFileLocalDelegate(ResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0);
 
+    private readonly record struct ActiveLocalFileJob(
+        nint ResourceHandle,
+        string Path,
+        ObjectLocalFileKind Kind,
+        ulong PathCrc64,
+        ulong HandleCrc64);
+
     private readonly ILogger<ObjectFileReadService> _logger;
     private readonly IObjectResolvedCollectionStore _collectionStore;
     private readonly ObjectResourceLoadScope _loadScope;
-    private readonly ThreadLocal<bool> _localTextureLoadPending = new(static () => default);
-    private readonly ThreadLocal<bool> _localSoundLoadPending = new(static () => default);
+    private readonly ThreadLocal<ActiveLocalFileJob?> _activeLocalFileJob = new(static () => default);
     private readonly ObjectTextureLodService _lodService;
-    private readonly IObjectMemoryResourceService _memoryResourceService;
+    private readonly Func<IObjectMemoryResourceService> _memoryResourceServiceFactory;
     private readonly ObjectResourceCreateFileHook _createFileHook;
     private readonly ObjectLocalFileTracker _localFileTracker;
+    private readonly ObjectLockedOnce _enableOnce = new();
 
     private readonly Hook<FileJobDelegate>? _fileJobHook;
     private readonly Hook<CheckFileStateDelegate>? _checkFileStateHook;
@@ -81,7 +88,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         LightlessMediator mediator,
         IObjectResolvedCollectionStore collectionStore,
         ObjectResourceLoadScope loadScope,
-        IObjectMemoryResourceService memoryResourceService,
+        Func<IObjectMemoryResourceService> memoryResourceServiceFactory,
         ObjectTextureLodService lodService,
         IGameInteropProvider gameInteropProvider,
         ISigScanner sigScanner) : base(logger, mediator)
@@ -89,7 +96,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         _logger = logger;
         _collectionStore = collectionStore;
         _loadScope = loadScope;
-        _memoryResourceService = memoryResourceService;
+        _memoryResourceServiceFactory = memoryResourceServiceFactory;
         _lodService = lodService;
         _createFileHook = new ObjectResourceCreateFileHook(gameInteropProvider);
 
@@ -148,13 +155,7 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
             sigScanner,
             ObjectSignatures.ResourceRsfService);
 
-        _localFileTracker = new ObjectLocalFileTracker(collectionStore, TryCreateLocalFileInfo);
-
-        _fileJobHook?.Enable();
-        _checkFileStateHook?.Enable();
-        _loadMdlFileExternHook?.Enable();
-        _textureOnLoadHook?.Enable();
-        _soundOnLoadHook?.Enable();
+        _localFileTracker = new ObjectLocalFileTracker(collectionStore, TryNormalizeLoadableLocalFilePath);
     }
 
     protected override void Dispose(bool disposing)
@@ -178,26 +179,21 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         ObjectInteropHookUtility.DisposeHook(_soundOnLoadHook);
         _localFileTracker.Dispose();
         _createFileHook.Dispose();
-        _localTextureLoadPending.Dispose();
-        _localSoundLoadPending.Dispose();
+        _activeLocalFileJob.Dispose();
     }
 
     public bool CanLoadLocalFilePath(string localFilePath)
         => TryGetLoadableLocalFileKind(localFilePath, out _, out _);
 
     public bool CanLoadMemoryResourcePath(string memoryResourcePath)
-        => _memoryResourceService.TryGetResource(memoryResourcePath, out ObjectMemoryResource memoryResource)
+        => TryEnableHooks()
+            && MemoryResourceService.TryGetResource(memoryResourcePath, out ObjectMemoryResource memoryResource)
             && CanLoadMemoryResource(memoryResource);
 
-    private ObjectLocalFileInfo? TryCreateLocalFileInfo(string localFilePath)
-    {
-        if (!TryGetLoadableLocalFileKind(localFilePath, out string normalizedLocalFilePath, out ObjectLocalFileKind kind))
-        {
-            return null;
-        }
-
-        return ObjectLocalFileInfo.FromPath(normalizedLocalFilePath, kind);
-    }
+    private string? TryNormalizeLoadableLocalFilePath(string localFilePath)
+        => TryGetLoadableLocalFileKind(localFilePath, out string normalizedLocalFilePath, out _)
+            ? normalizedLocalFilePath
+            : null;
 
     private bool TryGetLoadableLocalFileKind(string localFilePath, out string normalizedLocalFilePath, out ObjectLocalFileKind kind)
     {
@@ -209,6 +205,11 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         }
 
         if (normalizedLocalFilePath.Length == 0)
+        {
+            return false;
+        }
+
+        if (!TryEnableHooks())
         {
             return false;
         }
@@ -229,44 +230,93 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 
     private byte FileJobDetour(ClientFileThread* fileThread, ClientFileDescriptor* fileDescriptor, int priority, bool isSync)
     {
-        if (IsDisposing
-            || fileDescriptor == null
-            || fileDescriptor->ResourceHandle == null
-            || fileDescriptor->FileMode != ClientFileMode.LoadSqPackResource)
+        try
         {
-            return _fileJobHook!.Original(fileThread, fileDescriptor, priority, isSync);
-        }
+            if (IsDisposing
+                || fileDescriptor == null
+                || fileDescriptor->ResourceHandle == null
+                || fileDescriptor->FileMode != ClientFileMode.LoadSqPackResource)
+            {
+                return CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
+            }
 
-        string handlePath = fileDescriptor->ResourceHandle->FileName.ToString();
-        bool hasScopedPath = ObjectScopedResourcePathUtility.TryParse(handlePath, out ObjectScopedResourcePath scopedPath);
-        string normalizedPath = hasScopedPath
-            ? scopedPath.Path
-            : ObjectResourcePathUtility.NormalizeTrackedPath(handlePath);
-        if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(normalizedPath))
-        {
-            return _memoryResourceService.TryGetResource(normalizedPath, out ObjectMemoryResource memoryResource)
-                && CanLoadMemoryResource(memoryResource)
-                ? _memoryResourceService.ReadResource(fileDescriptor, memoryResource)
-                : (byte)0;
-        }
+            if (!ObjectResourcePathEncoding.TryReadHandlePath(fileDescriptor->ResourceHandle, out string handlePath))
+            {
+                return CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
+            }
 
-        if (!ObjectResourcePathUtility.IsLocalFilePath(normalizedPath))
-        {
+            if (ObjectScopedResourcePathUtility.IsForeignScopedPath(handlePath))
+            {
+                return CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
+            }
+
+            bool isObjectScopedPath = ObjectScopedResourcePathUtility.IsObjectScopedPath(handlePath);
+            bool hasScopedPath = ObjectScopedResourcePathUtility.TryParse(handlePath, out ObjectScopedResourcePath scopedPath);
+            if (isObjectScopedPath
+                && (!hasScopedPath || !_collectionStore.TryGetCollectionByResourceScopeId(scopedPath.ResourceScopeId, out _)))
+            {
+                return 0;
+            }
+
+            string normalizedPath = hasScopedPath
+                ? scopedPath.Path
+                : ObjectResourcePathUtility.NormalizeTrackedPath(handlePath);
+            if (ObjectMemoryResourcePathUtility.IsMemoryResourcePath(normalizedPath))
+            {
+                return MemoryResourceService.TryGetResource(normalizedPath, out ObjectMemoryResource memoryResource)
+                    && CanLoadMemoryResource(memoryResource)
+                    ? MemoryResourceService.ReadResource(fileDescriptor, memoryResource)
+                    : (byte)0;
+            }
+
+            if (!ObjectResourcePathUtility.IsLocalFilePath(normalizedPath))
+            {
+                return hasScopedPath
+                    ? RunFileJobWithTemporaryResourcePath(fileThread, fileDescriptor, priority, isSync, normalizedPath)
+                    : CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
+            }
+
+            if (_readFile != null
+                && (hasScopedPath || _localFileTracker.ContainsLocalFilePath(normalizedPath)))
+            {
+                ObjectLocalFileKind kind = ClassifyCustomLocalFile(normalizedPath);
+                using IDisposable activeJob = EnterActiveLocalFileJob(fileDescriptor->ResourceHandle, normalizedPath, kind);
+                return ReadLocalFile(fileThread, fileDescriptor, priority, isSync, normalizedPath, hasScopedPath);
+            }
+
             return hasScopedPath
-                ? RunFileJobWithTemporaryResourcePath(fileThread, fileDescriptor, priority, isSync, normalizedPath)
-                : _fileJobHook!.Original(fileThread, fileDescriptor, priority, isSync);
+                ? (byte)0
+                : CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
         }
-
-        if (_readFile != null
-            && (hasScopedPath || _localFileTracker.ContainsLocalFilePath(normalizedPath)))
+        catch (Exception ex)
         {
-            return ReadLocalFile(fileThread, fileDescriptor, priority, isSync, normalizedPath, hasScopedPath);
+            LogFileHookFailure(ex, "file job", fileDescriptor == null ? null : fileDescriptor->ResourceHandle);
+            return ShouldFailClosedFileJob(fileDescriptor)
+                ? (byte)0
+                : CallFileJobOriginal(fileThread, fileDescriptor, priority, isSync);
+        }
+    }
+
+    private static bool ShouldFailClosedFileJob(ClientFileDescriptor* fileDescriptor)
+    {
+        if (fileDescriptor == null
+            || fileDescriptor->ResourceHandle == null
+            || !ObjectResourcePathEncoding.TryReadHandlePath(fileDescriptor->ResourceHandle, out string handlePath))
+        {
+            return false;
         }
 
-        return hasScopedPath
-            ? (byte)0
-            : _fileJobHook!.Original(fileThread, fileDescriptor, priority, isSync);
+        if (ObjectScopedResourcePathUtility.IsObjectScopedPath(handlePath))
+        {
+            return true;
+        }
+
+        string normalizedPath = ObjectResourcePathUtility.NormalizeTrackedPath(handlePath);
+        return ObjectMemoryResourcePathUtility.IsMemoryResourcePath(normalizedPath);
     }
+
+    private byte CallFileJobOriginal(ClientFileThread* fileThread, ClientFileDescriptor* fileDescriptor, int priority, bool isSync)
+        => _fileJobHook!.Original(fileThread, fileDescriptor, priority, isSync);
 
     private byte RunFileJobWithTemporaryResourcePath(
         ClientFileThread* fileThread,
@@ -291,121 +341,188 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         bool isSync,
         string normalizedPath,
         bool restoreScopedPath)
-    {
-        var pathByteCount = Encoding.UTF8.GetByteCount(normalizedPath);
-        Span<byte> pathBytes = pathByteCount <= ObjectResourcePathEncoding.StackByteLimit
-            ? stackalloc byte[pathByteCount + 1]
-            : new byte[pathByteCount + 1];
-        ObjectResourcePathEncoding.WriteNullTerminatedUtf8(normalizedPath, pathBytes, pathByteCount);
-
-        fileDescriptor->FileMode = ClientFileMode.LoadUnpackedResource;
-        Span<char> descriptorScratch = stackalloc char[CreateFilePathScratchSize];
-        descriptorScratch.Clear();
-        fixed (char* scratchPointer = descriptorScratch)
-        fixed (byte* pathPointer = pathBytes)
-        {
-            fileDescriptor->FileInterface = (ClientFileInterface*)((byte*)scratchPointer + 1);
-            ObjectResourceCreateFileHook.WritePointerPayload(scratchPointer + CreateFilePathScratchOffset, pathPointer, pathByteCount);
-            ObjectResourceCreateFileHook.WritePointerPayload(GetFilePathPointer(fileDescriptor), pathPointer, pathByteCount);
-
-            if (!restoreScopedPath)
+        => ObjectResourcePathEncoding.WithNullTerminatedUtf8(
+            normalizedPath,
+            (
+                Owner: this,
+                FileThread: (nint)fileThread,
+                FileDescriptor: (nint)fileDescriptor,
+                Priority: priority,
+                IsSync: isSync,
+                RestoreScopedPath: restoreScopedPath),
+            static (pathPointer, pathByteCount, state) =>
             {
-                return _readFile!(fileThread, fileDescriptor, priority, isSync);
-            }
+                var fileDescriptor = (ClientFileDescriptor*)state.FileDescriptor;
+                fileDescriptor->FileMode = ClientFileMode.LoadUnpackedResource;
+                Span<char> descriptorScratch = stackalloc char[CreateFilePathScratchSize];
+                descriptorScratch.Clear();
+                fixed (char* scratchPointer = descriptorScratch)
+                {
+                    fileDescriptor->FileInterface = (ClientFileInterface*)((byte*)scratchPointer + 1);
+                    ObjectResourceCreateFileHook.WritePointerPayload(scratchPointer + CreateFilePathScratchOffset, pathPointer, pathByteCount);
+                    ObjectResourceCreateFileHook.WritePointerPayload(GetFilePathPointer(fileDescriptor), pathPointer, pathByteCount);
 
-            using var resourcePath = new ObjectResourceHandlePathScope(fileDescriptor->ResourceHandle, pathPointer, pathByteCount);
-            return _readFile!(fileThread, fileDescriptor, priority, isSync);
-        }
-    }
+                    if (!state.RestoreScopedPath)
+                    {
+                        return state.Owner._readFile!(
+                            (ClientFileThread*)state.FileThread,
+                            fileDescriptor,
+                            state.Priority,
+                            state.IsSync);
+                    }
+
+                    using var resourcePath = new ObjectResourceHandlePathScope(
+                        fileDescriptor->ResourceHandle,
+                        pathPointer,
+                        pathByteCount);
+                    return state.Owner._readFile!(
+                        (ClientFileThread*)state.FileThread,
+                        fileDescriptor,
+                        state.Priority,
+                        state.IsSync);
+                }
+            });
 
     private nint CheckFileStateDetour(nint service, ulong crc64)
     {
-        if (IsDisposing)
+        try
         {
+            if (IsDisposing)
+            {
+                return _checkFileStateHook!.Original(service, crc64);
+            }
+
+            if (TryGetActiveLocalFileJob(crc64, out ActiveLocalFileJob activeJob))
+            {
+                return activeJob.Kind switch
+                {
+                    ObjectLocalFileKind.Model when CanLoadLocalModels() => CustomModelFileFlag,
+                    ObjectLocalFileKind.Texture when CanLoadLocalTextures() => nint.Zero,
+                    ObjectLocalFileKind.Sound when CanLoadLocalSounds() => nint.Zero,
+                    _ => _checkFileStateHook!.Original(service, crc64),
+                };
+            }
+
             return _checkFileStateHook!.Original(service, crc64);
         }
-
-        if (_localFileTracker.TryGet(crc64, out ObjectLocalFileKind kind))
+        catch (Exception ex)
         {
-            return kind switch
-            {
-                ObjectLocalFileKind.Model when CanLoadLocalModels() => CustomModelFileFlag,
-                ObjectLocalFileKind.Texture when CanLoadLocalTextures() && TrySetLocalLoadPending(_localTextureLoadPending) => nint.Zero,
-                ObjectLocalFileKind.Sound when CanLoadLocalSounds() && TrySetLocalLoadPending(_localSoundLoadPending) => nint.Zero,
-                _ => _checkFileStateHook!.Original(service, crc64),
-            };
+            _logger.LogError(ex, "object resource check file state hook failed");
+            return _checkFileStateHook!.Original(service, crc64);
         }
-
-        return _checkFileStateHook!.Original(service, crc64);
     }
 
     private byte LoadMdlFileExternDetour(ResourceHandle* handle, nint unknown0, bool unknown1, nint state)
     {
-        if (IsDisposing || state != CustomModelFileFlag)
+        try
         {
-            return _loadMdlFileExternHook!.Original(handle, unknown0, unknown1, state);
-        }
+            if (IsDisposing || state != CustomModelFileFlag)
+            {
+                return _loadMdlFileExternHook!.Original(handle, unknown0, unknown1, state);
+            }
 
-        if (_loadMdlFileLocal == null)
+            if (_loadMdlFileLocal == null
+                || !TryGetMatchingActiveLocalFileJob(ObjectLocalFileKind.Model, handle, null, out ActiveLocalFileJob activeJob))
+            {
+                return 0;
+            }
+
+            using var scope = EnterScopedHandleCollectionScope(handle);
+            if (!ObjectResourcePathEncoding.TryReadActualScopedHandlePath(handle, out string actualPath))
+            {
+                return _loadMdlFileLocal(handle, unknown0, unknown1);
+            }
+
+            if (!string.Equals(ObjectResourcePathUtility.NormalizeTrackedPath(actualPath), activeJob.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                return 0;
+            }
+
+            return ObjectResourcePathEncoding.WithTemporaryHandlePath(
+                handle,
+                actualPath,
+                (Owner: this, Handle: (nint)handle, Unknown0: unknown0, Unknown1: unknown1),
+                static state => state.Owner._loadMdlFileLocal!(
+                    (ResourceHandle*)state.Handle,
+                    state.Unknown0,
+                    state.Unknown1));
+        }
+        catch (Exception ex)
         {
-            return 0;
+            LogFileHookFailure(ex, "model extern load", handle);
+            return state == CustomModelFileFlag
+                ? (byte)0
+                : _loadMdlFileExternHook!.Original(handle, unknown0, unknown1, state);
         }
-
-        using var scope = EnterScopedHandleCollectionScope(handle);
-        if (!ObjectResourcePathEncoding.TryReadActualScopedHandlePath(handle, out string actualPath))
-        {
-            return _loadMdlFileLocal(handle, unknown0, unknown1);
-        }
-
-        return ObjectResourcePathEncoding.WithTemporaryHandlePath(
-            handle,
-            actualPath,
-            (Owner: this, Handle: (nint)handle, Unknown0: unknown0, Unknown1: unknown1),
-            static state => state.Owner._loadMdlFileLocal!(
-                (ResourceHandle*)state.Handle,
-                state.Unknown0,
-                state.Unknown1));
     }
 
     private byte TextureOnLoadDetour(TextureResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0)
     {
-        if (_memoryResourceService.TryReadTextureResource(handle, descriptor, unknown0 != 0, out byte memoryResult))
+        byte result = 0;
+        bool calledOriginal = false;
+        try
         {
-            return memoryResult;
-        }
+            if (ObjectMemoryResourceService.IsMemoryFileDescriptor(descriptor)
+             && MemoryResourceService.TryReadTextureResource(handle, descriptor, unknown0 != 0, out byte memoryResult))
+            {
+                return memoryResult;
+            }
 
-        var result = _textureOnLoadHook!.Original(handle, descriptor, unknown0);
-        if (!TryConsumeLocalLoadPending(_localTextureLoadPending))
-        {
+            result = _textureOnLoadHook!.Original(handle, descriptor, unknown0);
+            calledOriginal = true;
+            if (!TryGetMatchingActiveLocalFileJob(ObjectLocalFileKind.Texture, (ResourceHandle*)handle, descriptor, out _))
+            {
+                return result;
+            }
+
+            if (_loadTexFileLocal == null)
+            {
+                return 0;
+            }
+
+            result = _loadTexFileLocal(handle, _lodService.GetLod(handle), descriptor, unknown0 != 0);
+            _updateTextureCategory?.Invoke(handle);
             return result;
         }
-
-        if (_loadTexFileLocal == null)
+        catch (Exception ex)
         {
-            return 0;
+            LogFileHookFailure(ex, "texture on load", (ResourceHandle*)handle);
+            return calledOriginal
+                ? result
+                : _textureOnLoadHook!.Original(handle, descriptor, unknown0);
         }
-
-        result = _loadTexFileLocal(handle, _lodService.GetLod(handle), descriptor, unknown0 != 0);
-        _updateTextureCategory?.Invoke(handle);
-        return result;
     }
 
     private byte SoundOnLoadDetour(ResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0)
     {
-        if (_memoryResourceService.TryReadSoundResource(handle, descriptor, unknown0 != 0, out byte memoryResult))
+        byte result = 0;
+        bool calledOriginal = false;
+        try
         {
-            return memoryResult;
-        }
+            if (ObjectMemoryResourceService.IsMemoryFileDescriptor(descriptor)
+             && MemoryResourceService.TryReadSoundResource(handle, descriptor, unknown0 != 0, out byte memoryResult))
+            {
+                return memoryResult;
+            }
 
-        byte result = CallSoundOnLoadOriginal(handle, descriptor, unknown0);
-        if (!TryConsumeLocalLoadPending(_localSoundLoadPending))
+            result = CallSoundOnLoadOriginal(handle, descriptor, unknown0);
+            calledOriginal = true;
+            if (!TryGetMatchingActiveLocalFileJob(ObjectLocalFileKind.Sound, handle, descriptor, out _))
+            {
+                return result;
+            }
+
+            return _loadScdFileLocal != null
+                ? _loadScdFileLocal(handle, descriptor, unknown0)
+                : (byte)0;
+        }
+        catch (Exception ex)
         {
-            return result;
+            LogFileHookFailure(ex, "sound on load", handle);
+            return calledOriginal
+                ? result
+                : CallSoundOnLoadOriginal(handle, descriptor, unknown0);
         }
-
-        return _loadScdFileLocal != null
-            ? _loadScdFileLocal(handle, descriptor, unknown0)
-            : (byte)0;
     }
 
     private byte CallSoundOnLoadOriginal(ResourceHandle* handle, ClientFileDescriptor* descriptor, byte unknown0)
@@ -432,34 +549,133 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         }
     }
 
-    private bool TrySetLocalLoadPending(ThreadLocal<bool> pendingState)
+    private bool IsDisposing
+        => _disposeState.IsDisposing;
+
+    private bool TryEnableHooks()
+        => _enableOnce.TryExecute(
+            () =>
+            {
+                if (!_createFileHook.Enable())
+                {
+                    return false;
+                }
+
+                _fileJobHook?.Enable();
+                _checkFileStateHook?.Enable();
+                _loadMdlFileExternHook?.Enable();
+                _textureOnLoadHook?.Enable();
+                _soundOnLoadHook?.Enable();
+                return true;
+            },
+            () => !IsDisposing);
+
+    private IDisposable EnterActiveLocalFileJob(ResourceHandle* handle, string normalizedPath, ObjectLocalFileKind kind)
     {
-        if (IsDisposing)
+        if (IsDisposing
+            || handle == null
+            || kind == ObjectLocalFileKind.DirectRead
+            || normalizedPath.Length == 0
+            || !ObjectThreadLocalUtility.TryRead(_activeLocalFileJob, null, out ActiveLocalFileJob? previousJob))
         {
-            return false;
+            return default(ActiveLocalFileJobToken);
         }
 
-        return ObjectThreadLocalUtility.TryWrite(pendingState, true);
+        ulong pathCrc = new FullPath(normalizedPath).Crc64;
+        ulong handleCrc = ObjectResourcePathEncoding.TryReadHandlePath(handle, out string handlePath)
+            ? new FullPath(handlePath).Crc64
+            : 0;
+        ActiveLocalFileJob activeJob = new((nint)handle, normalizedPath, kind, pathCrc, handleCrc);
+        return ObjectThreadLocalUtility.TryWrite(_activeLocalFileJob, activeJob)
+            ? new ActiveLocalFileJobToken(this, previousJob)
+            : default(ActiveLocalFileJobToken);
     }
 
-    private bool TryConsumeLocalLoadPending(ThreadLocal<bool> pendingState)
+    private bool TryGetActiveLocalFileJob(ulong crc64, out ActiveLocalFileJob activeJob)
     {
-        if (IsDisposing)
+        activeJob = default;
+        if (!TryReadActiveLocalFileJob(out ActiveLocalFileJob job))
         {
             return false;
         }
 
-        if (!ObjectThreadLocalUtility.TryRead(pendingState, false, out var pending) || !pending)
+        if (crc64 != job.PathCrc64 && (job.HandleCrc64 == 0 || crc64 != job.HandleCrc64))
         {
             return false;
         }
 
-        _ = ObjectThreadLocalUtility.TryWrite(pendingState, false);
+        activeJob = job;
         return true;
     }
 
-    private bool IsDisposing
-        => _disposeState.IsDisposing;
+    private bool TryGetMatchingActiveLocalFileJob(
+        ObjectLocalFileKind kind,
+        ResourceHandle* handle,
+        ClientFileDescriptor* descriptor,
+        out ActiveLocalFileJob activeJob)
+    {
+        activeJob = default;
+        if (handle == null
+            || !TryReadActiveLocalFileJob(out ActiveLocalFileJob job)
+            || job.Kind != kind
+            || job.ResourceHandle != (nint)handle
+            || (descriptor != null && descriptor->ResourceHandle != handle))
+        {
+            return false;
+        }
+
+        if (TryResolveHandleActualPath(handle, out string actualPath)
+            && ObjectResourcePathUtility.IsLocalFilePath(actualPath)
+            && !string.Equals(ObjectResourcePathUtility.NormalizeLocalFilePath(actualPath), job.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        activeJob = job;
+        return true;
+    }
+
+    private bool TryReadActiveLocalFileJob(out ActiveLocalFileJob activeJob)
+    {
+        activeJob = default;
+        if (IsDisposing
+            || !ObjectThreadLocalUtility.TryRead(_activeLocalFileJob, null, out ActiveLocalFileJob? currentJob)
+            || currentJob is not { } job)
+        {
+            return false;
+        }
+
+        activeJob = job;
+        return true;
+    }
+
+    private static bool TryResolveHandleActualPath(ResourceHandle* handle, out string actualPath)
+    {
+        if (ObjectResourcePathEncoding.TryReadActualScopedHandlePath(handle, out actualPath))
+        {
+            return true;
+        }
+
+        if (!ObjectResourcePathEncoding.TryReadHandlePath(handle, out string handlePath))
+        {
+            actualPath = string.Empty;
+            return false;
+        }
+
+        actualPath = ObjectResourcePathUtility.NormalizeTrackedPath(handlePath);
+        return actualPath.Length > 0;
+    }
+
+    private void RestoreActiveLocalFileJob(ActiveLocalFileJob? previousJob)
+        => _ = ObjectThreadLocalUtility.TryWrite(_activeLocalFileJob, previousJob);
+
+    private void LogFileHookFailure(Exception exception, string hook, ResourceHandle* handle)
+    {
+        string path = ObjectResourcePathEncoding.TryReadHandlePath(handle, out string handlePath)
+            ? handlePath
+            : string.Empty;
+        _logger.LogError(exception, "object resource {Hook} hook failed; path={Path}", hook, path);
+    }
 
     private static char* GetFilePathPointer(ClientFileDescriptor* fileDescriptor)
         => (char*)((byte*)fileDescriptor + FileDescriptorFilePathOffset);
@@ -467,7 +683,8 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
     private ObjectResourceLoadScopeToken EnterScopedHandleCollectionScope(ResourceHandle* handle)
     {
         if (handle == null
-            || !ObjectScopedResourcePathUtility.TryParse(handle->FileName.ToString(), out ObjectScopedResourcePath scopedPath)
+            || !ObjectResourcePathEncoding.TryReadHandlePath(handle, out string handlePath)
+            || !ObjectScopedResourcePathUtility.TryParse(handlePath, out ObjectScopedResourcePath scopedPath)
             || !_collectionStore.TryGetCollectionByResourceScopeId(scopedPath.ResourceScopeId, out ObjectCollectionResolveData collection))
         {
             return default;
@@ -496,8 +713,11 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
 
     private bool CanLoadMemoryResource(ObjectMemoryResource memoryResource)
         => CanHandleCustomFileJobs()
-            && _memoryResourceService.CanLoadMemoryResource(memoryResource)
+            && MemoryResourceService.CanLoadMemoryResource(memoryResource)
             && CanRouteMemoryResourceKind(memoryResource.GamePath);
+
+    private IObjectMemoryResourceService MemoryResourceService
+        => _memoryResourceServiceFactory();
 
     private bool CanRouteMemoryResourceKind(string gamePath)
         => ObjectPathRules.ClassifyObjectResourcePath(gamePath) switch
@@ -531,5 +751,11 @@ internal sealed unsafe class ObjectFileReadService : DisposableMediatorSubscribe
         }
 
         return ObjectLocalFileKind.DirectRead;
+    }
+
+    private readonly struct ActiveLocalFileJobToken(ObjectFileReadService? owner, ActiveLocalFileJob? previousJob) : IDisposable
+    {
+        public void Dispose()
+            => owner?.RestoreActiveLocalFileJob(previousJob);
     }
 }

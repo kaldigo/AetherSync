@@ -44,8 +44,14 @@ internal sealed class DotBackdropRenderer : IDisposable
 
     private bool EnsureTexture(int w, int h, float scale, in DotBackdropStyle style, ITextureProvider textureProvider, string name)
     {
-        if (_cachedTexture != null && w == _cachedWidth && h == _cachedHeight && scale == _cachedScale && style.Equals(_cachedStyle))
+        if (_cachedTexture != null
+            && w == _cachedWidth
+            && h == _cachedHeight
+            && MathF.Abs(scale - _cachedScale) <= 0.0001f
+            && style.Equals(_cachedStyle))
+        {
             return true;
+        }
 
         _cachedTexture?.Dispose();
         _cachedTexture = null;

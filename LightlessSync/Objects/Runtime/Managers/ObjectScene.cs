@@ -129,7 +129,7 @@ internal sealed class ObjectScene : IObjectScene
     private readonly IObjectSceneSnapshotResolver _snapshotResolver;
     private readonly IObjectSceneState     _sceneState;
     private readonly IObjectMutationService _mutationService;
-    private readonly IObjectContextService _contextService;
+    private readonly IObjectRuntimeLocationService _locationService;
     private readonly IObjectResolvedCollectionStore _collectionStore;
 
     public ObjectScene(
@@ -138,7 +138,7 @@ internal sealed class ObjectScene : IObjectScene
         IObjectSceneSnapshotResolver snapshotResolver,
         IObjectSceneState sceneState,
         IObjectMutationService mutationService,
-        IObjectContextService contextService,
+        IObjectRuntimeLocationService locationService,
         IObjectResolvedCollectionStore collectionStore)
     {
         _framework = framework;
@@ -146,7 +146,7 @@ internal sealed class ObjectScene : IObjectScene
         _snapshotResolver = snapshotResolver;
         _sceneState = sceneState;
         _mutationService = mutationService;
-        _contextService = contextService;
+        _locationService = locationService;
         _collectionStore = collectionStore;
     }
 
@@ -157,7 +157,7 @@ internal sealed class ObjectScene : IObjectScene
         => _sceneState.GetBoundsSnapshots();
 
     public ObjectLocationScope GetCurrentLocationScope()
-        => _contextService.GetCurrentLocationScope();
+        => _locationService.GetCurrentLocationScope();
 
     public IReadOnlyList<ObjectRuntimeStateSnapshot> GetRuntimeStateSnapshots(IReadOnlyList<ObjectSnapshot> sceneSnapshots)
     {
@@ -247,7 +247,7 @@ internal sealed class ObjectScene : IObjectScene
     }
 
     private SceneReloadResult ReloadForCurrentLocationInternal()
-        => ReloadForCurrentLocationInternal(_contextService.GetCurrentLocationScope());
+        => ReloadForCurrentLocationInternal(_locationService.GetCurrentLocationScope());
 
     private SceneReloadResult ReloadForCurrentLocationInternal(ObjectLocationScope currentLocation)
     {
@@ -328,7 +328,7 @@ internal sealed class ObjectScene : IObjectScene
             return false;
         }
 
-        currentLocation = _contextService.GetCurrentLocationScope();
+        currentLocation = _locationService.GetCurrentLocationScope();
         return currentLocation.IsValid
             && (refreshState.NeedsRefresh
                 || !refreshState.HasLoadedLocation
@@ -546,6 +546,7 @@ internal sealed class ObjectScene : IObjectScene
             max,
             hasLocalBounds ? localBounds : null,
             hasPlacementClearanceRadius ? placementClearanceRadius : null,
+            sceneObject.PlacementSurfaceSupport,
             overlayShape);
         return true;
     }

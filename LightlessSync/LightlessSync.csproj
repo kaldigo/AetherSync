@@ -96,6 +96,7 @@
     <None Update="images\icon.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <EmbeddedResource Include="images\intoner.png" LogicalName="intoner.png" />
     <EmbeddedResource Include="Changelog\changelog.yaml" />
     <EmbeddedResource Include="Changelog\credits.yaml" />
     <EmbeddedResource Include="Services\TextureCompression\Shaders\IndexDownscale.hlsl">
@@ -126,31 +127,34 @@
       <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLengthReduce.hlsl</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Include="Objects\Runtime\Selection\Shaders\ObjectSelection.hlsl">
-      <LogicalName>LightlessSync.Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl</LogicalName>
+      <LogicalName>Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Include="Objects\Rendering\Primitives\Shaders\ObjectPrimitives.hlsl">
-      <LogicalName>LightlessSync.Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl</LogicalName>
+      <LogicalName>Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Services\Shaders\ObjectWindowBlur.hlsl">
-      <LogicalName>LightlessSync.Objects.UI.Services.Shaders.ObjectWindowBlur.hlsl</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowBlur.hlsl">
+      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowBlur.hlsl</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Services\Shaders\ObjectWindowBackdropCommon.hlsli">
-      <LogicalName>LightlessSync.Objects.UI.Services.Shaders.ObjectWindowBackdropCommon.hlsli</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowBackdropCommon.hlsli">
+      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowBackdropCommon.hlsli</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Services\Shaders\ObjectWindowGlass.hlsl">
-      <LogicalName>LightlessSync.Objects.UI.Services.Shaders.ObjectWindowGlass.hlsl</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowGlass.hlsl">
+      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowGlass.hlsl</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="UI\FreyjaUI\Shaders\EdgeGlowCommon.hlsli">
-      <LogicalName>LightlessSync.UI.FreyjaUI.Shaders.EdgeGlowCommon.hlsli</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectSplashScreenBanner.hlsl">
+      <LogicalName>Objects.UI.Shaders.Window.ObjectSplashScreenBanner.hlsl</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="UI\FreyjaUI\Shaders\EdgeGlowLine.hlsli">
-      <LogicalName>LightlessSync.UI.FreyjaUI.Shaders.EdgeGlowLine.hlsli</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowCommon.hlsli">
+      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowCommon.hlsli</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="UI\FreyjaUI\Shaders\EdgeGlowFullBorder.hlsli">
-      <LogicalName>LightlessSync.UI.FreyjaUI.Shaders.EdgeGlowFullBorder.hlsli</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowLine.hlsli">
+      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowLine.hlsli</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="UI\FreyjaUI\Shaders\EdgeGlow.hlsl">
-      <LogicalName>LightlessSync.UI.FreyjaUI.Shaders.EdgeGlow.hlsl</LogicalName>
+    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowFullBorder.hlsli">
+      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowFullBorder.hlsli</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlow.hlsl">
+      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlow.hlsl</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 

@@ -159,7 +159,7 @@ internal sealed partial class EditorWindow
             ObjectKind.Furniture => BoundsInteractionSettings.SelectedBoundsColors.Furniture,
             ObjectKind.Light => BoundsInteractionSettings.SelectedBoundsColors.Light,
             ObjectKind.Vfx => BoundsInteractionSettings.SelectedBoundsColors.Vfx,
-            _ => EditorColors.LightlessPurpleActive,
+            _ => EditorColors.AccentPurpleActive,
         };
 
     private float ResolveBoundsOverlayOpacity(bool selected)

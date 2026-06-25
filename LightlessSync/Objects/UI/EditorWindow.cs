@@ -8,18 +8,20 @@ using LightlessSync.Objects.Assets;
 using LightlessSync.Objects.Catalog;
 using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Filesystem.Configuration;
+using LightlessSync.Objects.Filesystem.Layouts;
 using LightlessSync.Objects.Interop;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
-using LightlessSync.Objects.UI.Settings;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.UI.Services;
+using LightlessSync.Objects.UI.Services.Backdrop;
+using LightlessSync.Objects.UI.Services.EdgeGlow;
+using LightlessSync.Objects.UI.Settings;
 using LightlessSync.Objects.UI.TitleBar;
-using LightlessSync.Objects.Utils;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
-using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Numerics;
@@ -30,7 +32,6 @@ namespace LightlessSync.Objects.UI;
 
 internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizmoHost
 {
-    private const string ToolbarDockPopupId = "##objectToolbarDockPopup";
     private const string FolderEditorPopupId = "##objectFolderEditorPopup";
     private const string ObjectCollectionCreatePopupId = "##objectCollectionCreatePopup";
 
@@ -167,6 +168,9 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         new("##objectModeDebug", FontAwesomeIcon.Bug, "Debug", WorkspaceMode.Debug),
     ];
 
+    private static readonly TitleBarIconOptions IntonerTitleBarIcon =
+        TitleBarIconOptions.Embedded("Intoner", "intoner.png");
+
     private readonly IDalamudPluginInterface             _pluginInterface;
     private readonly IObjectManager                      _objectManager;
     private readonly IObjectFolderService                _objectFolderService;
@@ -177,6 +181,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly IHistoryCoordinator                 _historyCoordinator;
     private readonly IObjectLayoutManager                _layoutManager;
     private readonly IObjectLayoutFileService            _objectLayoutFileService;
+    private readonly IObjectLayoutRecoveryService        _objectLayoutRecoveryService;
     private readonly IObjectKindService                  _objectKindService;
     private readonly IObjectHousingModePolicy            _housingModePolicy;
     private readonly PlacementValidationService          _placementValidationService;
@@ -186,6 +191,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly IObjectCollectionManager            _objectCollectionManager;
     private readonly IObjectModDataSource                _objectModDataSource;
     private readonly IClipboardExportService             _clipboardExportService;
+    private readonly IObjectConfigurationService          _objectConfigurationService;
     private readonly SettingsPage                        _settingsPage;
     private readonly CatalogPreviewService               _previewService;
     private readonly IRenderer                           _renderer;
@@ -195,6 +201,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly BackdropRenderer                    _windowBackdropRenderer;
     private readonly UiSharedService                     _uiSharedService;
     private readonly EditorTitleBarIndicatorService      _titleBarIndicatorService;
+    private readonly TitleBarIconRenderer               _titleBarIconRenderer;
     private readonly TitleBarWindowMetrics               _titleBarWindowMetrics = new();
     private IReadOnlyList<FurnitureStainOption>          _furnitureStains = [];
     private IReadOnlyDictionary<Guid, PlacementEvaluation> _placementEvaluations =
@@ -211,7 +218,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private readonly HashSet<string>              _collapsedPlacedFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string>              _expandedCollectionModRows = new(StringComparer.OrdinalIgnoreCase);
 
-    private static bool _scrollableCreateCardPreviewHovered;
+    private bool _scrollableCreateCardPreviewHovered;
 
     private static readonly IReadOnlyList<LightCatalogEntry> LightCatalogEntries =
     [
@@ -239,9 +246,12 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     private string _inspectorFurnitureStainFilter = string.Empty;
     private string _layoutFileDialogDirectory = string.Empty;
     private string _layoutFileStatusMessage = string.Empty;
+    private string _splashScreenStatusMessage = string.Empty;
     private Guid? _selectedLayoutId;
     private string _layoutName = string.Empty;
     private bool _layoutFileStatusIsError;
+    private bool _splashScreenStatusIsError;
+    private bool _splashScreenLayoutPickerOpen;
     private Vector4 _windowBodyBackgroundColor;
     private string _selectedObjectCollectionId = string.Empty;
     private string _objectCollectionNameDraft = string.Empty;
@@ -276,6 +286,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         IHistoryCoordinator historyCoordinator,
         IObjectLayoutManager layoutManager,
         IObjectLayoutFileService objectLayoutFileService,
+        IObjectLayoutRecoveryService objectLayoutRecoveryService,
         IObjectPlacementResolver placementResolver,
         IObjectSurfaceTargetService surfaceTargetService,
         SurfacePlacementService surfacePlacementService,
@@ -296,7 +307,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         EdgeGlowRenderer edgeGlowRenderer,
         BackdropRenderer windowBackdropRenderer,
         UiSharedService uiSharedService)
-        : base(logger, mediator, "Lightless Objects", performanceCollectorService, subscribeToUiToggle: false)
+        : base(logger, mediator, "###Objects", performanceCollectorService, subscribeToUiToggle: false)
     {
         _pluginInterface                = pluginInterface;
         _objectManager                  = objectManager;
@@ -308,6 +319,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _historyCoordinator             = historyCoordinator;
         _layoutManager                  = layoutManager;
         _objectLayoutFileService        = objectLayoutFileService;
+        _objectLayoutRecoveryService    = objectLayoutRecoveryService;
         _objectKindService              = objectKindService;
         _housingModePolicy              = housingModePolicy;
         _placementValidationService     = placementValidationService;
@@ -317,7 +329,8 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _objectCollectionManager        = objectCollectionManager;
         _objectModDataSource            = objectModDataSource;
         _clipboardExportService         = clipboardExportService;
-        _settingsPage                   = new SettingsPage(objectConfigurationService, housingCullingService, housingModePolicy);
+        _objectConfigurationService     = objectConfigurationService;
+        _settingsPage                   = new SettingsPage(objectConfigurationService, housingCullingService, housingModePolicy, _editorOverlayLayer);
         _previewService                 = previewService;
         _renderer                       = renderer;
         _drawManager                    = new DrawManager(renderer);
@@ -333,7 +346,9 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _edgeGlowRenderer               = edgeGlowRenderer;
         _windowBackdropRenderer         = windowBackdropRenderer;
         _uiSharedService                = uiSharedService;
+        _titleBarIconRenderer           = new TitleBarIconRenderer(logger, uiSharedService, IntonerTitleBarIcon);
         _titleBarIndicatorService       = new EditorTitleBarIndicatorService(
+            new HousingContextIndicatorProvider(housingModePolicy),
             new HousingFurnitureLimitIndicatorProvider(housingModePolicy));
 
         RespectCloseHotkey = true;
@@ -341,6 +356,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _historyCoordinator.ConnectSelectionHandlers(CaptureCurrentSelectionIds, ApplyHistorySelection);
         WindowBuilder.For(this)
             .SetSizeConstraints(new Vector2(930f, 695f), new Vector2(1200f, 760f))
+            .AddTitleBarButton(FontAwesomeIcon.Book, "Show Splash Screen", ShowSplashScreen)
             .AddTitleBarButton(FontAwesomeIcon.ArrowsAlt, "Toolbar Dock Position", () => _openToolbarDockPopupNextFrame = true)
             .Apply();
     }
@@ -355,6 +371,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             (_renderer as IDisposable)?.Dispose();
             _edgeGlowRenderer.Dispose();
             _windowBackdropRenderer.Dispose();
+            _titleBarIconRenderer.Dispose();
         }
 
         base.Dispose(disposing);
@@ -370,7 +387,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
 
     public override void PostDraw()
     {
-        DrawTitleBarIndicators();
+        DrawTitleBar();
 
         _windowBackgroundColorScope?.Dispose();
         _windowBackgroundColorScope = null;
@@ -380,7 +397,6 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
 
     protected override void DrawInternal()
     {
-        _titleBarWindowMetrics.UpdateFromCurrentWindow();
         _objectCatalog.EnsureWarmup();
         _furnitureStainService.EnsureWarmup();
 
@@ -391,6 +407,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             return;
         }
 
+        bool showSplashScreen = ShouldShowSplashScreen();
         RefreshHistoryContext();
         NormalizeDraftKindForHousingMode();
         var activeObjects = _sceneView.GetObjectSnapshots();
@@ -418,7 +435,10 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
             _selectedLayoutId = null;
         }
 
-        HandleObjectSelectionInput(activeSelectedObjects, boundsSnapshots);
+        if (!showSplashScreen)
+        {
+            HandleObjectSelectionInput(activeSelectedObjects, boundsSnapshots);
+        }
 
         ResolveEditorSelection(objectLookup, activeObjectLookup, out selectedObjects, out activeSelectedObjects, out selected, out selectedActive);
         var gizmoSelected = activeSelectedObjects.Count > 0
@@ -429,16 +449,28 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         DrawWindowBackgroundGlass();
         DrawToolbarDockPopup();
 
-        DrawToolbarLayout(
-            objects,
-            activeObjects,
-            activeObjectIds,
-            kindInfos,
-            catalog,
-            layouts,
-            defaultLayoutId,
-            gizmoSelected,
-            activeSelectedObjects);
+        using (ImRaii.PushStyle(ImGuiStyleVar.DisabledAlpha, 1f))
+        using (ImRaii.Disabled(showSplashScreen))
+        {
+            BeginEditorOverlayFrame();
+            DrawToolbarLayout(
+                objects,
+                activeObjects,
+                activeObjectIds,
+                kindInfos,
+                catalog,
+                layouts,
+                defaultLayoutId,
+                gizmoSelected,
+                activeSelectedObjects);
+        }
+
+        if (showSplashScreen)
+        {
+            DrawSplashScreen();
+            return;
+        }
+
         _drawManager.BeginFrame();
         SubmitBoundsOverlay(boundsSnapshots);
         SubmitHousingPlacementOverlay(boundsSnapshots, _placementEvaluations);
@@ -446,156 +478,29 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         _gizmo.Draw(activeSelectedObjects, boundsSnapshots);
     }
 
-    private void DrawToolbarLayout(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectSnapshot> activeObjects,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<ObjectKindInfo> kindInfos,
-        ObjectCatalogData catalog,
-        IReadOnlyList<ObjectLayoutSnapshot> layouts,
-        Guid? defaultLayoutId,
-        ObjectSnapshot? selected,
-        IReadOnlyList<ObjectSnapshot> activeSelectedObjects)
+    private void DrawTitleBar()
     {
-        switch (_toolbarDockPosition)
-        {
-            case ToolbarDockPosition.Top:
-                DrawHorizontalToolbarLayout(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId, selected, activeSelectedObjects, toolbarOnTop: true);
-                break;
-            case ToolbarDockPosition.Bottom:
-                DrawWorkspaceStrip();
-                DrawHorizontalToolbarLayout(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId, selected, activeSelectedObjects, toolbarOnTop: false);
-                break;
-            case ToolbarDockPosition.Left:
-                DrawVerticalToolbarLayout(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId, selected, activeSelectedObjects, toolbarOnLeft: true);
-                break;
-            case ToolbarDockPosition.Right:
-                DrawVerticalToolbarLayout(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId, selected, activeSelectedObjects, toolbarOnLeft: false);
-                break;
-        }
-    }
-
-    private void DrawTitleBarIndicators()
-    {
-        _titleBarWindowMetrics.TryUpdateFromWindowName(WindowName);
-        if (!_titleBarWindowMetrics.TryGet(out Vector2 windowPos, out Vector2 windowSize))
+        if (!_titleBarWindowMetrics.TryCreateContext(this, out TitleBarRenderContext context))
         {
             return;
         }
 
+        float titleBarIconRightEdge = _titleBarIconRenderer.Draw(context);
+        DrawTitleBarIndicators(context, titleBarIconRightEdge);
+    }
+
+    private void DrawTitleBarIndicators(TitleBarRenderContext context, float titleBarIconRightEdge)
+    {
         IReadOnlyList<ObjectSnapshot> objects = _sceneView.GetPlacedObjectSnapshots();
-        TitleBarIndicatorContext context = TitleBarIndicatorContext.Create(objects);
-        IReadOnlyList<TitleBarIndicator> indicators = _titleBarIndicatorService.Build(context);
+        TitleBarIndicatorContext indicatorContext = TitleBarIndicatorContext.Create(objects);
+        IReadOnlyList<TitleBarIndicator> indicators = _titleBarIndicatorService.Build(indicatorContext);
         TitleBarIndicatorRenderer.Draw(
-            ImGui.GetForegroundDrawList(),
-            windowPos,
-            windowSize,
-            WindowName ?? string.Empty,
-            Flags,
-            ShowCloseButton,
-            AllowPinning,
-            AllowClickthrough,
-            TitleBarButtons,
-            indicators);
+            context,
+            indicators,
+            reservedLeftEdge: titleBarIconRightEdge);
     }
 
-    private void DrawHorizontalToolbarLayout(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectSnapshot> activeObjects,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<ObjectKindInfo> kindInfos,
-        ObjectCatalogData catalog,
-        IReadOnlyList<ObjectLayoutSnapshot> layouts,
-        Guid? defaultLayoutId,
-        ObjectSnapshot? selected,
-        IReadOnlyList<ObjectSnapshot> activeSelectedObjects,
-        bool toolbarOnTop)
-    {
-        var toolbarHeight = ResolveHorizontalToolbarRowHeight();
-        if (toolbarOnTop)
-        {
-            DrawDockedChildPanel(
-                "##objectHorizontalToolbarTopPanel",
-                new Vector2(0f, toolbarHeight),
-                () => DrawHorizontalToolbarPanel(objects, selected, activeSelectedObjects));
-
-            ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y * 0.5f));
-            DrawWorkspaceStrip();
-            DrawBody(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId);
-        }
-        else
-        {
-            var available = ImGui.GetContentRegionAvail();
-            var separatorHeight = ResolveToolbarContentDividerHeight();
-            var bodyHeight = MathF.Max(1f, available.Y - toolbarHeight - separatorHeight);
-            DrawChildPanel(
-                "##objectHorizontalToolbarBottomBodyPanel",
-                new Vector2(0f, bodyHeight),
-                false,
-                ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse | ImGuiWindowFlags.AlwaysUseWindowPadding,
-                () => DrawBody(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId));
-            ImGui.SetCursorPosY(MathF.Max(0f, ImGui.GetCursorPosY() - ImGui.GetStyle().ItemSpacing.Y));
-            DrawToolbarContentDivider();
-            DrawDockedChildPanel(
-                "##objectHorizontalToolbarBottomPanel",
-                new Vector2(0f, toolbarHeight),
-                () => DrawHorizontalToolbarPanel(objects, selected, activeSelectedObjects));
-        }
-    }
-
-    private void DrawVerticalToolbarLayout(
-        IReadOnlyList<ObjectSnapshot> objects,
-        IReadOnlyList<ObjectSnapshot> activeObjects,
-        IReadOnlySet<Guid> activeObjectIds,
-        IReadOnlyList<ObjectKindInfo> kindInfos,
-        ObjectCatalogData catalog,
-        IReadOnlyList<ObjectLayoutSnapshot> layouts,
-        Guid? defaultLayoutId,
-        ObjectSnapshot? selected,
-        IReadOnlyList<ObjectSnapshot> activeSelectedObjects,
-        bool toolbarOnLeft)
-    {
-        var layoutSize = ImGui.GetContentRegionAvail();
-        using var table = ImRaii.Table(
-            "##objectEditorToolbarDockLayout",
-            2,
-            ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoHostExtendY | ImGuiTableFlags.NoPadInnerX | ImGuiTableFlags.NoPadOuterX,
-            layoutSize);
-        if (!table)
-        {
-            return;
-        }
-
-        var toolbarSlotWidth = ResolveVerticalToolbarPanelSlotWidth();
-        if (toolbarOnLeft)
-        {
-            ImGui.TableSetupColumn("Toolbar", ImGuiTableColumnFlags.WidthFixed, toolbarSlotWidth);
-            ImGui.TableSetupColumn("Content", ImGuiTableColumnFlags.WidthStretch, 1f);
-        }
-        else
-        {
-            ImGui.TableSetupColumn("Content", ImGuiTableColumnFlags.WidthStretch, 1f);
-            ImGui.TableSetupColumn("Toolbar", ImGuiTableColumnFlags.WidthFixed, toolbarSlotWidth);
-        }
-
-        ImGui.TableNextRow();
-        if (toolbarOnLeft)
-        {
-            ImGui.TableNextColumn();
-            DrawVerticalToolbarPanel(objects, selected, activeSelectedObjects, alignToInnerEdge: false);
-            ImGui.TableNextColumn();
-            DrawVerticalDockedContent(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId);
-        }
-        else
-        {
-            ImGui.TableNextColumn();
-            DrawVerticalDockedContent(objects, activeObjects, activeObjectIds, kindInfos, catalog, layouts, defaultLayoutId);
-            ImGui.TableNextColumn();
-            DrawVerticalToolbarPanel(objects, selected, activeSelectedObjects, alignToInnerEdge: true);
-        }
-    }
-
-    private void DrawVerticalDockedContent(
+    private void DrawDockCenterContent(
         IReadOnlyList<ObjectSnapshot> objects,
         IReadOnlyList<ObjectSnapshot> activeObjects,
         IReadOnlySet<Guid> activeObjectIds,
@@ -614,364 +519,11 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         DrawWorkspaceToolbarDivider();
     }
 
-    private void DrawToolbarDockPopup()
-    {
-        if (_openToolbarDockPopupNextFrame)
-        {
-            var popupAnchor = ImGui.GetWindowPos() + new Vector2(ImGui.GetWindowSize().X - ImGui.GetStyle().WindowPadding.X, ImGui.GetFrameHeight());
-            ImGui.SetNextWindowPos(popupAnchor, ImGuiCond.Always, new Vector2(1f, 0f));
-            ImGui.OpenPopup(ToolbarDockPopupId);
-            _openToolbarDockPopupNextFrame = false;
-        }
-
-        using var popup = ImRaii.Popup(ToolbarDockPopupId, ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
-        if (!popup)
-        {
-            return;
-        }
-
-        var previousDockPosition = _toolbarDockPosition;
-        DrawToolbarDockPad();
-        if (_toolbarDockPosition != previousDockPosition)
-        {
-            ImGui.CloseCurrentPopup();
-        }
-
-    }
-
-    private void DrawHorizontalToolbarPanel(IReadOnlyList<ObjectSnapshot> objects, ObjectSnapshot? selected, IReadOnlyList<ObjectSnapshot> activeSelectedObjects)
-        => DrawToolbarPanelCore(objects, selected, activeSelectedObjects, vertical: false);
-
-    private void DrawVerticalToolbarPanel(IReadOnlyList<ObjectSnapshot> objects, ObjectSnapshot? selected, IReadOnlyList<ObjectSnapshot> activeSelectedObjects, bool alignToInnerEdge)
-    {
-        var interiorSpacing = ResolveVerticalToolbarInteriorSpacing();
-        using var interiorIndent = alignToInnerEdge
-            ? ImRaii.PushIndent(interiorSpacing)
-            : default;
-
-        DrawToolbarPanelCore(objects, selected, activeSelectedObjects, vertical: true);
-    }
-
-    private void DrawToolbarPanelCore(IReadOnlyList<ObjectSnapshot> objects, ObjectSnapshot? selected, IReadOnlyList<ObjectSnapshot> activeSelectedObjects, bool vertical)
-    {
-        var countsByKind = BuildToolbarObjectCountsByKind(objects);
-
-        DrawToolbarKindGroup(countsByKind, vertical);
-        DrawToolbarGroupSeparator(vertical);
-        DrawToolbarBoundsGroup(vertical);
-        DrawToolbarGroupSeparator(vertical);
-        DrawToolbarGizmoGroup(selected, activeSelectedObjects, vertical);
-        DrawToolbarGroupSeparator(vertical);
-        DrawToolbarHistoryGroup(vertical);
-    }
-
-    private void DrawToolbarKindGroup(IReadOnlyDictionary<ObjectKind, int> countsByKind, bool vertical)
-    {
-        DrawHeaderKindButton("##objectHeaderFurniture", FontAwesomeIcon.Home, "Furniture", countsByKind.GetValueOrDefault(ObjectKind.Furniture), DraftKind.Furniture);
-        if (_housingModePolicy.GetState().IsHousingMode)
-        {
-            return;
-        }
-
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderKindButton("##objectHeaderLight", FontAwesomeIcon.Sun, "Light", countsByKind.GetValueOrDefault(ObjectKind.Light), DraftKind.Light);
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderKindButton("##objectHeaderVfx", FontAwesomeIcon.Magic, "VFX", countsByKind.GetValueOrDefault(ObjectKind.Vfx), DraftKind.Vfx);
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderKindButton("##objectHeaderBgObject", FontAwesomeIcon.Cube, "BgObject", countsByKind.GetValueOrDefault(ObjectKind.BgObject), DraftKind.BgObject);
-    }
-
     private void NormalizeDraftKindForHousingMode()
     {
         if (_housingModePolicy.GetState().IsHousingMode && _draftKind != DraftKind.Furniture)
         {
             _draftKind = DraftKind.Furniture;
-        }
-    }
-
-    private void DrawToolbarHistoryGroup(bool vertical)
-    {
-        var canUndo = _objectHistoryManager.UndoActionKind is not null;
-        var canRedo = _objectHistoryManager.RedoActionKind is not null;
-        var undoAccent = canUndo ? EditorColors.LightlessBlue : (Vector4?)null;
-        var redoAccent = canRedo ? EditorColors.LightlessPurple : (Vector4?)null;
-
-        using (ImRaii.Disabled(!canUndo))
-        {
-            DrawHeaderActionButton(
-                "##objectHistoryUndo",
-                FontAwesomeIcon.Undo,
-                "Undo",
-                "Undo",
-                false,
-                () => _ = TryUndoHistory(),
-                undoAccent,
-                useAccentFill: false,
-                useNeutralHoverFill: true,
-                hoverBorderColor: undoAccent,
-                drawTooltip: () => DrawToolbarHistoryTooltip(undo: true, undoAccent ?? EditorColors.LightlessBlue));
-        }
-
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        using (ImRaii.Disabled(!canRedo))
-        {
-            DrawHeaderActionButton(
-                "##objectHistoryRedo",
-                FontAwesomeIcon.Redo,
-                "Redo",
-                "Redo",
-                false,
-                () => _ = TryRedoHistory(),
-                redoAccent,
-                useAccentFill: false,
-                useNeutralHoverFill: true,
-                hoverBorderColor: redoAccent,
-                drawTooltip: () => DrawToolbarHistoryTooltip(undo: false, redoAccent ?? EditorColors.LightlessPurple));
-        }
-    }
-
-    private void DrawToolbarBoundsGroup(bool vertical)
-    {
-        DrawBoundsToolbarButton();
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderActionButton(
-            "##objectBoundsSpace",
-            GetBoundsSpaceToggleIcon(),
-            GetBoundsSpaceToggleLabel(),
-            "Toggle object space between world and local for bounds and gizmo transforms.",
-            false,
-            ToggleBoundsOverlaySpace,
-            EditorColors.BoundsSpaceAccent(_gizmo.Settings.BoundsOverlaySpace));
-    }
-
-    private void DrawToolbarGizmoGroup(ObjectSnapshot? selected, IReadOnlyList<ObjectSnapshot> activeSelectedObjects, bool vertical)
-    {
-        var scaleEnabled = Gizmo.CanUseScaleGizmo(activeSelectedObjects);
-        var scaleTooltip = ResolveScaleGizmoTooltip(selected, activeSelectedObjects);
-
-        DrawHeaderGizmoModeButton(
-            "##objectGizmoMove",
-            FontAwesomeIcon.ArrowsAlt,
-            "Move",
-            "Toggle the movement gizmo.",
-            GizmoTransformMode.Translation,
-            selected,
-            enabled: true);
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderGizmoModeButton(
-            "##objectGizmoRotate",
-            FontAwesomeIcon.SyncAlt,
-            "Rotate",
-            "Toggle the rotation gizmo.",
-            GizmoTransformMode.Rotation,
-            selected,
-            enabled: true);
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawHeaderGizmoModeButton(
-            "##objectGizmoScale",
-            FontAwesomeIcon.CompressArrowsAlt,
-            "Scale",
-            scaleTooltip,
-            GizmoTransformMode.Scale,
-            selected,
-            enabled: activeSelectedObjects.Count == 0 || scaleEnabled);
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawTransformSnapToolbarButton();
-        if (!vertical)
-        {
-            ImGui.SameLine();
-        }
-
-        DrawSurfaceAlignToolbarButton();
-    }
-
-    private void DrawToolbarGroupSeparator(bool vertical)
-    {
-        if (vertical)
-        {
-            DrawVerticalToolbarGroupSeparator();
-            return;
-        }
-
-        ImGui.SameLine();
-        DrawHeaderVerticalSeparator(ResolveToolbarDockPadEdge());
-        ImGui.SameLine();
-    }
-
-    private static string ResolveScaleGizmoTooltip(ObjectSnapshot? selected, IReadOnlyList<ObjectSnapshot> activeSelectedObjects)
-        => activeSelectedObjects.Count > 1
-            ? "Scale gizmo is only available for one selected bgobject or furniture object."
-            : selected is not null && !Gizmo.CanUseScaleGizmo(selected)
-                ? "Scale gizmo is not available for lights."
-                : "Toggle the scale gizmo.";
-
-    private static Dictionary<ObjectKind, int> BuildToolbarObjectCountsByKind(IReadOnlyList<ObjectSnapshot> objects)
-    {
-        var countsByKind = new Dictionary<ObjectKind, int>();
-        foreach (var entry in objects)
-        {
-            countsByKind.TryGetValue(entry.Kind, out var count);
-            countsByKind[entry.Kind] = count + 1;
-        }
-
-        return countsByKind;
-    }
-
-    private static Vector2 MeasureToolbarIcon(FontAwesomeIcon icon)
-    {
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        {
-            return ImGui.CalcTextSize(icon.ToIconString());
-        }
-    }
-
-    private static float ResolveToolbarDockPadEdge()
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        var iconSize = MeasureToolbarIcon(FontAwesomeIcon.Cube);
-        var labelHeight = ImGui.GetTextLineHeight();
-        var verticalGap = 5f * scale;
-        var verticalPadding = 9f * scale;
-        var minWidth = MathF.Max(iconSize.X + (16f * scale), labelHeight + (16f * scale));
-        var contentHeight = iconSize.Y + verticalGap + labelHeight;
-        return MathF.Max(
-            60f * scale,
-            MathF.Ceiling(MathF.Max(minWidth, contentHeight + (verticalPadding * 2f))));
-    }
-
-    private static float ResolveToolbarIconVerticalBias()
-        => 2f * ImGuiHelpers.GlobalScale;
-
-    private static float ResolveToolbarLabelVerticalBias()
-        => 6f * ImGuiHelpers.GlobalScale;
-
-    private static EdgeGlowStyle CreateSelectedKindButtonEdgeGlowStyle()
-        => new EdgeGlowStyle
-        {
-            Mode = EdgeGlowMode.FullBorder,
-            ColorVariant = EdgeGlowColorVariant.Colorful,
-            Theme = EdgeGlowTheme.Dark,
-            BorderInset = 0.35f,
-            BorderWidth = 2.25f,
-            Duration = 3.35f,
-            Strength = 0.98f,
-            Brightness = 1.25f,
-            Saturation = 1.18f,
-            HueRange = 16f,
-            StrokeOpacity = 0.74f,
-            InnerOpacity = 0.38f,
-            BloomOpacity = 0.82f,
-            InnerShadowAlpha = 0.08f,
-            RenderScale = 1f,
-            FullBorderInnerReachScale = 1.65f,
-            FullBorderSweepScale = 0.58f,
-            ClipToRect = true,
-            ClipPadding = 12f,
-        };
-
-    private void DrawHeaderKindButton(string id, FontAwesomeIcon icon, string label, int count, DraftKind kind)
-    {
-        var buttonEdge = ResolveToolbarDockPadEdge();
-        var buttonSize = new Vector2(buttonEdge, buttonEdge);
-        var selected = _draftKind == kind;
-        var accentColor = EditorColors.LightlessPurple;
-        var drawColor = selected ? accentColor : EditorColors.Text;
-        var neutralButtonColor = ImGui.GetColorU32(ImGuiCol.Button);
-        var iconSize = MeasureToolbarIcon(icon);
-        var labelSize = ImGui.CalcTextSize(label);
-        var contentHeight = iconSize.Y + (5f * ImGuiHelpers.GlobalScale) + labelSize.Y;
-
-        using var hoveredButton = ImRaii.PushColor(ImGuiCol.ButtonHovered, neutralButtonColor);
-        using var activeButton = ImRaii.PushColor(ImGuiCol.ButtonActive, neutralButtonColor);
-
-        if (ImGui.Button(id, buttonSize))
-        {
-            _draftKind = kind;
-            selected = true;
-        }
-
-        if (selected)
-        {
-            _edgeGlowRenderer.DrawAroundLastItem(
-                CreateSelectedKindButtonEdgeGlowStyle());
-        }
-
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
-        var centerX = (min.X + max.X) * 0.5f;
-        var drawList = ImGui.GetWindowDrawList();
-        var iconText = icon.ToIconString();
-        var itemHovered = ImGui.IsItemHovered();
-        var itemActive = ImGui.IsItemActive();
-        var contentStartY = min.Y + ((buttonEdge - contentHeight) * 0.5f);
-
-        if (selected)
-        {
-            var borderColor = accentColor with
-            {
-                W = itemActive ? 1f : itemHovered ? 0.95f : 0.82f,
-            };
-            var borderThickness = MathF.Max(1.25f * ImGuiHelpers.GlobalScale, 1f);
-            var borderInset = MathF.Max(borderThickness * 0.5f, 0.5f);
-            var borderOffset = new Vector2(borderInset, borderInset);
-            drawList.AddRect(
-                min + borderOffset,
-                max - borderOffset,
-                ImGui.GetColorU32(borderColor),
-                ImGui.GetStyle().FrameRounding,
-                ImDrawFlags.None,
-                borderThickness);
-        }
-
-        drawList.AddText(
-            new Vector2(centerX - (labelSize.X * 0.5f), contentStartY + iconSize.Y + (5f * ImGuiHelpers.GlobalScale) + ResolveToolbarLabelVerticalBias()),
-            ImGui.GetColorU32(drawColor),
-            label);
-
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        {
-            drawList.AddText(
-                new Vector2(centerX - (iconSize.X * 0.5f), contentStartY + ResolveToolbarIconVerticalBias()),
-                ImGui.GetColorU32(drawColor),
-                iconText);
-        }
-
-        if (itemHovered)
-        {
-            var countLabel = count == 1 ? "1 placed" : $"{count} placed";
-            ImGui.SetTooltip($"{label}\n{countLabel}");
         }
     }
 
@@ -1049,7 +601,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         }
     }
 
-    private static void DrawChildPanel(string id, Vector2 size, bool border, ImGuiWindowFlags flags, Action draw, bool transparentBackground = true)
+    private void DrawChildPanel(string id, Vector2 size, bool border, ImGuiWindowFlags flags, Action draw, bool transparentBackground = true)
     {
         using var childBg = transparentBackground
             ? ImRaii.PushColor(ImGuiCol.ChildBg, Vector4.Zero)
@@ -1060,20 +612,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         using var child = ImRaii.Child(id, size, border, childFlags);
         if (child)
         {
-            draw();
-        }
-    }
-
-    private void DrawDockedChildPanel(string id, Vector2 size, Action draw)
-    {
-        var style = ImGui.GetStyle();
-        using var zeroParentSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(style.ItemSpacing.X, 0f));
-        using var zeroVerticalPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(style.WindowPadding.X, 0f));
-
-        using var child = ImRaii.Child(id, size, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
-        if (child)
-        {
-            using var restoreInnerSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, style.ItemSpacing);
+            MarkCurrentWindowAsEditorOverlayTarget();
             draw();
         }
     }
@@ -1108,7 +647,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         var windowTint = EditorColors.WithAlpha(backgroundColor, 1f);
         var blurBase = EditorColors.Color(0.45f, 0.45f, 0.45f, 1f);
         var blurTint = Vector4.Lerp(blurBase, windowTint, 0.30f);
-        var edgeBase = Vector4.Lerp(blurTint, EditorColors.LightlessBlue, 0.08f);
+        var edgeBase = Vector4.Lerp(blurTint, EditorColors.AccentBlue, 0.08f);
         return new GlassEffect.Style
         {
             TintColor = new Vector4(blurTint.X, blurTint.Y, blurTint.Z, 0.94f),
@@ -1206,7 +745,7 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
 
     private bool DrawImportClipboardButton()
     {
-        if (!DrawAccentIconButton("objectImportClipboard", FontAwesomeIcon.FileImport, "Import Object From Clipboard", EditorColors.LightlessBlue))
+        if (!DrawAccentIconButton("objectImportClipboard", FontAwesomeIcon.FileImport, "Import Object From Clipboard", EditorColors.AccentBlue))
         {
             return false;
         }
@@ -1328,138 +867,6 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         }
     }
 
-    private void DrawHeaderActionButton(
-        string id,
-        FontAwesomeIcon icon,
-        string label,
-        string tooltip,
-        bool selected,
-        Action onClick,
-        Vector4? accentColor = null,
-        bool useAccentFill = true,
-        bool useNeutralHoverFill = false,
-        Vector4? hoverBorderColor = null,
-        Action<ImDrawListPtr, Vector2, Vector2, bool, bool>? drawBackground = null,
-        Action? drawTooltip = null)
-    {
-        var buttonEdge = ResolveToolbarDockPadEdge();
-        var buttonSize = new Vector2(buttonEdge, buttonEdge);
-        var drawColor = accentColor ?? EditorColors.Text;
-        var neutralButtonColor = ImGui.GetColorU32(ImGuiCol.Button);
-        var iconSize = MeasureToolbarIcon(icon);
-        var labelSize = ImGui.CalcTextSize(label);
-        var contentHeight = iconSize.Y + (5f * ImGuiHelpers.GlobalScale) + labelSize.Y;
-
-        using var selectedButton = selected
-            ? ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive))
-            : default;
-        using var hoveredButton = accentColor.HasValue && useAccentFill
-            ? ImRaii.PushColor(ImGuiCol.ButtonHovered, accentColor.Value with { W = 0.25f })
-            : useNeutralHoverFill
-                ? ImRaii.PushColor(ImGuiCol.ButtonHovered, neutralButtonColor)
-            : default;
-        using var activeButton = accentColor.HasValue && useAccentFill
-            ? ImRaii.PushColor(ImGuiCol.ButtonActive, accentColor.Value with { W = 0.35f })
-            : useNeutralHoverFill
-                ? ImRaii.PushColor(ImGuiCol.ButtonActive, neutralButtonColor)
-            : default;
-
-        if (ImGui.Button(id, buttonSize))
-        {
-            onClick();
-        }
-
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
-        var centerX = (min.X + max.X) * 0.5f;
-        var drawList = ImGui.GetWindowDrawList();
-        var iconText = icon.ToIconString();
-        var itemHovered = ImGui.IsItemHovered();
-        var itemActive = ImGui.IsItemActive();
-        var contentStartY = min.Y + ((buttonEdge - contentHeight) * 0.5f);
-
-        drawBackground?.Invoke(drawList, min, max, itemHovered, itemActive);
-
-        var borderAccentColor = accentColor ?? (itemHovered ? hoverBorderColor : null);
-        if (borderAccentColor.HasValue)
-        {
-            var borderColor = borderAccentColor.Value with
-            {
-                W = itemActive ? 1f : itemHovered ? 0.95f : 0.82f,
-            };
-            var borderThickness = MathF.Max(1.25f * ImGuiHelpers.GlobalScale, 1f);
-            var borderInset = MathF.Max(borderThickness * 0.5f, 0.5f);
-            var borderOffset = new Vector2(borderInset, borderInset);
-            drawList.AddRect(
-                min + borderOffset,
-                max - borderOffset,
-                ImGui.GetColorU32(borderColor),
-                ImGui.GetStyle().FrameRounding,
-                ImDrawFlags.None,
-                borderThickness);
-        }
-
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        {
-            drawList.AddText(
-                new Vector2(centerX - (iconSize.X * 0.5f), contentStartY + ResolveToolbarIconVerticalBias()),
-                ImGui.GetColorU32(drawColor),
-                iconText);
-        }
-
-        drawList.AddText(
-            new Vector2(centerX - (labelSize.X * 0.5f), contentStartY + iconSize.Y + (5f * ImGuiHelpers.GlobalScale) + ResolveToolbarLabelVerticalBias()),
-            ImGui.GetColorU32(drawColor),
-            label);
-
-        if (itemHovered)
-        {
-            if (drawTooltip is not null)
-            {
-                drawTooltip();
-            }
-            else if (!string.IsNullOrWhiteSpace(tooltip))
-            {
-                ImGui.SetTooltip(tooltip);
-            }
-        }
-    }
-
-    private static void DrawHeaderVerticalSeparator(float height)
-    {
-        var separatorWidth = 10f * ImGuiHelpers.GlobalScale;
-        var topInset = 6f * ImGuiHelpers.GlobalScale;
-        var drawList = ImGui.GetWindowDrawList();
-        var start = ImGui.GetCursorScreenPos();
-        var x = start.X + (separatorWidth * 0.5f);
-        drawList.AddLine(
-            new Vector2(x, start.Y + topInset),
-            new Vector2(x, start.Y + height - topInset),
-            ImGui.GetColorU32(ImGuiCol.Separator));
-        ImGui.Dummy(new Vector2(separatorWidth, height));
-    }
-
-    private void DrawToolbarContentDivider()
-    {
-        var style = ImGui.GetStyle();
-        var dividerHeight = ResolveToolbarContentDividerHeight();
-        using var zeroParentSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(style.ItemSpacing.X, 0f));
-        var drawList = ImGui.GetWindowDrawList();
-        var start = ImGui.GetCursorScreenPos();
-        var width = MathF.Max(0f, ImGui.GetContentRegionAvail().X);
-        var thickness = ResolveDividerThickness();
-        var spacing = style.ItemSpacing.Y;
-        var color = ImGui.GetColorU32(ImGuiCol.Separator);
-        var lineCenterY = start.Y + spacing + (thickness * 0.5f);
-
-        drawList.AddLine(
-            new Vector2(start.X, lineCenterY),
-            new Vector2(start.X + width, lineCenterY),
-            color,
-            thickness);
-        ImGui.Dummy(new Vector2(0f, dividerHeight));
-    }
-
     private void DrawWorkspaceToolbarDivider()
     {
         var drawList = ImGui.GetWindowDrawList();
@@ -1477,194 +884,11 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
         ImGui.Dummy(new Vector2(0f, ResolveWorkspaceToolbarDividerHeight()));
     }
 
-    private void DrawVerticalToolbarGroupSeparator()
-    {
-        var separatorHeight = 10f * ImGuiHelpers.GlobalScale;
-        var drawList = ImGui.GetWindowDrawList();
-        var start = ImGui.GetCursorScreenPos();
-        var width = MathF.Min(60f * ImGuiHelpers.GlobalScale, MathF.Max(0f, ImGui.GetContentRegionAvail().X));
-        var color = ImGui.GetColorU32(ImGuiCol.Separator);
-        var thickness = ResolveDividerThickness();
-        var y = start.Y + (separatorHeight * 0.5f);
-        drawList.AddLine(
-            new Vector2(start.X, y),
-            new Vector2(start.X + width, y),
-            color,
-            thickness);
-        ImGui.Dummy(new Vector2(0f, separatorHeight));
-    }
-
-    private void DrawToolbarDockPad()
-    {
-        var buttonEdge = ResolveToolbarDockPadEdge();
-        var tileSize = new Vector2(buttonEdge, buttonEdge);
-        var miniEdge = MathF.Max(16f * ImGuiHelpers.GlobalScale, buttonEdge * 0.28f);
-        var miniSize = new Vector2(miniEdge, miniEdge);
-        var spacing = MathF.Max(3f * ImGuiHelpers.GlobalScale, 2f);
-        var center = ((buttonEdge - miniEdge) * 0.5f);
-        var endCursorPos = ImGui.GetCursorPos() + tileSize;
-
-        using (ImRaii.Group())
-        {
-            var origin = ImGui.GetCursorPos();
-            var originScreen = ImGui.GetCursorScreenPos();
-            ImGui.Dummy(tileSize);
-
-            DrawToolbarDockPadButton("##objectToolbarDockUp", FontAwesomeIcon.ArrowUp, new Vector2(origin.X + center, origin.Y), miniSize, ToolbarDockPosition.Top, "Dock toolbar to the top");
-            DrawToolbarDockPadButton("##objectToolbarDockLeft", FontAwesomeIcon.ArrowLeft, new Vector2(origin.X, origin.Y + center), miniSize, ToolbarDockPosition.Left, "Dock toolbar to the left");
-            DrawToolbarDockPadButton("##objectToolbarDockRight", FontAwesomeIcon.ArrowRight, new Vector2(origin.X + buttonEdge - miniEdge, origin.Y + center), miniSize, ToolbarDockPosition.Right, "Dock toolbar to the right");
-            DrawToolbarDockPadButton("##objectToolbarDockDown", FontAwesomeIcon.ArrowDown, new Vector2(origin.X + center, origin.Y + buttonEdge - miniEdge), miniSize, ToolbarDockPosition.Bottom, "Dock toolbar to the bottom");
-
-            var drawList = ImGui.GetWindowDrawList();
-            var centerPoint = originScreen + new Vector2(center + (miniEdge * 0.5f), center + (miniEdge * 0.5f));
-            var lineColor = EditorColors.WithAlpha(EditorColors.LightlessPurple, 0.45f);
-            var lineThickness = MathF.Max(1f * ImGuiHelpers.GlobalScale, 1f);
-            drawList.AddLine(
-                new Vector2(centerPoint.X, centerPoint.Y - ((miniEdge * 0.5f) + spacing)),
-                new Vector2(centerPoint.X, centerPoint.Y + ((miniEdge * 0.5f) + spacing)),
-                ImGui.GetColorU32(lineColor),
-                lineThickness);
-            drawList.AddLine(
-                new Vector2(centerPoint.X - ((miniEdge * 0.5f) + spacing), centerPoint.Y),
-                new Vector2(centerPoint.X + ((miniEdge * 0.5f) + spacing), centerPoint.Y),
-                ImGui.GetColorU32(lineColor),
-                lineThickness);
-
-            ImGui.SetCursorPos(endCursorPos);
-        }
-    }
-
-    private void DrawToolbarDockPadButton(
-        string id,
-        FontAwesomeIcon icon,
-        Vector2 cursorPos,
-        Vector2 size,
-        ToolbarDockPosition dockPosition,
-        string tooltip)
-    {
-        ImGui.SetCursorPos(cursorPos);
-
-        var selected = _toolbarDockPosition == dockPosition;
-        var accentColor = EditorColors.LightlessPurple;
-        using var button = selected
-            ? ImRaii.PushColor(ImGuiCol.Button, accentColor with { W = 0.24f })
-            : default;
-        using var hovered = ImRaii.PushColor(ImGuiCol.ButtonHovered, accentColor with { W = selected ? 0.30f : 0.18f });
-        using var active = ImRaii.PushColor(ImGuiCol.ButtonActive, accentColor with { W = 0.36f });
-        using var rounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 5f * ImGuiHelpers.GlobalScale);
-
-        if (ImGui.Button(id, size))
-        {
-            _toolbarDockPosition = dockPosition;
-        }
-
-        var min = ImGui.GetItemRectMin();
-        var max = ImGui.GetItemRectMax();
-        var drawList = ImGui.GetWindowDrawList();
-        var iconText = icon.ToIconString();
-        var iconColor = selected ? accentColor : EditorColors.Text;
-        var iconSize = MeasureToolbarIcon(icon);
-
-        using (ImRaii.PushFont(UiBuilder.IconFont))
-        {
-            drawList.AddText(
-                new Vector2(
-                    min.X + ((size.X - iconSize.X) * 0.5f),
-                    min.Y + ((size.Y - iconSize.Y) * 0.5f)),
-                ImGui.GetColorU32(iconColor),
-                iconText);
-        }
-
-        if (selected || ImGui.IsItemHovered())
-        {
-            var borderColor = accentColor with { W = selected ? 0.95f : 0.75f };
-            drawList.AddRect(
-                min,
-                max,
-                ImGui.GetColorU32(borderColor),
-                5f * ImGuiHelpers.GlobalScale,
-                ImDrawFlags.None,
-                MathF.Max(1f * ImGuiHelpers.GlobalScale, 1f));
-        }
-
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip(tooltip);
-        }
-    }
-
-    private float ResolveVerticalToolbarPanelSlotWidth()
-        => ResolveToolbarDockPadEdge() + ResolveVerticalToolbarInteriorSpacing();
-
-    private static float ResolveVerticalToolbarInteriorSpacing()
-        => ImGui.GetStyle().ItemSpacing.X;
-
-    private static float ResolveHorizontalToolbarRowHeight()
-        => ResolveToolbarDockPadEdge();
-
     private static float ResolveDividerThickness()
         => MathF.Max(1f, ImGui.GetStyle().FrameBorderSize + 1f);
 
-    private static float ResolveToolbarContentDividerHeight()
-        => ResolveDividerThickness() + (ImGui.GetStyle().ItemSpacing.Y * 2f);
-
     private static float ResolveWorkspaceToolbarDividerHeight()
         => ResolveDividerThickness() + ImGui.GetStyle().ItemSpacing.Y;
-
-    private FontAwesomeIcon GetBoundsSpaceToggleIcon()
-        => _gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.World
-            ? FontAwesomeIcon.Globe
-            : FontAwesomeIcon.Cube;
-
-    private string GetBoundsSpaceToggleLabel()
-        => _gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.World
-            ? "World"
-            : "Local";
-
-    private void ToggleBoundsOverlaySpace()
-        => _gizmo.Settings.BoundsOverlaySpace = _gizmo.Settings.BoundsOverlaySpace == BoundsOverlaySpace.World
-            ? BoundsOverlaySpace.Local
-            : BoundsOverlaySpace.World;
-
-    private void DrawHeaderGizmoModeButton(
-        string id,
-        FontAwesomeIcon icon,
-        string label,
-        string tooltip,
-        GizmoTransformMode mode,
-        ObjectSnapshot? selected,
-        bool enabled)
-    {
-        var accentColor = GetGizmoModeAccentColor(mode);
-        var isActive = _gizmo.Settings.Mode == mode;
-        Vector4? buttonAccentColor = enabled && isActive ? accentColor : null;
-        Vector4? buttonHoverBorderColor = enabled ? accentColor : null;
-
-        using (ImRaii.Disabled(!enabled))
-        {
-            DrawHeaderActionButton(
-                id,
-                icon,
-                label,
-                selected is null
-                    ? $"{tooltip}\nSelect a placed object to use the gizmo"
-                    : tooltip,
-                false,
-                () => ToggleGizmoMode(mode),
-                buttonAccentColor,
-                useAccentFill: false,
-                useNeutralHoverFill: true,
-                hoverBorderColor: buttonHoverBorderColor);
-        }
-    }
-
-    private static Vector4 GetGizmoModeAccentColor(GizmoTransformMode mode)
-        => EditorColors.TransformModeAccent(mode);
-
-    private void ToggleGizmoMode(GizmoTransformMode mode)
-        => _gizmo.Settings.Mode = _gizmo.Settings.Mode == mode
-            ? GizmoTransformMode.None
-            : mode;
 
     private readonly record struct IconTextButtonMetrics(float Width, float MinimumWidth, Vector2 IconSize, float Spacing);
 
@@ -1783,10 +1007,11 @@ internal sealed partial class EditorWindow : WindowMediatorSubscriberBase, IGizm
     {
         var reservedWidth = metrics.MinimumWidth + metrics.Spacing;
         var availableTextWidth = buttonWidth - reservedWidth;
-        return availableTextWidth <= 0f || ImGui.CalcTextSize("...").X > availableTextWidth
-            ? string.Empty
-            : ClipTextToWidth(text, availableTextWidth);
+        return ClipTextToWidth(text, availableTextWidth);
     }
+
+    private static string ClipTextToWidth(string text, float width)
+        => EditorTextUtility.ClipTextToWidth(text, width);
 
     private readonly record struct SquareIconButtonMetrics(float Edge, Vector2 IconSize);
 

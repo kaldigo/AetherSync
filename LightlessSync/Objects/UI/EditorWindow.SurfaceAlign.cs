@@ -28,7 +28,7 @@ internal sealed partial class EditorWindow
         set => _gizmo.Settings.SurfaceObjectTargetShape = value;
     }
 
-    private void DrawSurfaceAlignToolbarButton()
+    private void DrawSurfaceAlignToolbarButton(ToolbarSurfaceMode mode)
     {
         var accent = ResolveSurfaceAlignAccentColor();
         DrawHeaderActionButton(
@@ -41,9 +41,10 @@ internal sealed partial class EditorWindow
             accent,
             useAccentFill: false,
             useNeutralHoverFill: true,
-            hoverBorderColor: EditorColors.LightlessGreen,
+            hoverBorderColor: EditorColors.AccentGreen,
             drawBackground: DrawSurfaceAlignToolbarButtonBackground,
-            drawTooltip: DrawSurfaceAlignToolbarTooltip);
+            drawTooltip: DrawSurfaceAlignToolbarTooltip,
+            mode: mode);
 
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
@@ -83,7 +84,7 @@ internal sealed partial class EditorWindow
             drawList,
             new Vector2(innerMin.X, innerMin.Y),
             new Vector2(innerMin.X + bandWidth, innerMax.Y),
-            EditorColors.LightlessGreen,
+            EditorColors.AccentGreen,
             SurfaceAlignToNormal,
             alpha);
 
@@ -92,27 +93,27 @@ internal sealed partial class EditorWindow
             drawList,
             new Vector2(rightMinX, innerMin.Y),
             new Vector2(innerMax.X, innerMax.Y),
-            EditorColors.LightlessYellow,
+            EditorColors.AccentYellow,
             SurfaceObjectTargetsEnabled,
             alpha);
     }
 
     private void DrawSurfaceAlignToolbarTooltip()
-    {
-        using var tooltip = ImRaii.Tooltip();
-        ImGui.TextColored(EditorColors.LightlessGreen, "Surface Align");
-        ImGui.TextDisabled("Left click to toggle normal alignment.");
-        ImGui.TextDisabled("Right click to open align options.");
-        ImGui.Spacing();
-        ImGui.TextUnformatted($"Normal: {FormatOnOff(SurfaceAlignToNormal)}");
-        ImGui.TextUnformatted($"Object Targets: {FormatOnOff(SurfaceObjectTargetsEnabled)}");
-        ImGui.TextUnformatted($"Target Shape: {FormatSurfaceObjectTargetShape(SurfaceObjectTargetShape)}");
-    }
+        => DrawToolbarTooltip(EditorColors.AccentGreen, () =>
+        {
+            ImGui.TextColored(EditorColors.AccentGreen, "Surface Align");
+            ImGui.TextDisabled("Left click to toggle normal alignment.");
+            ImGui.TextDisabled("Right click to open align options.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted($"Normal: {FormatOnOff(SurfaceAlignToNormal)}");
+            ImGui.TextUnformatted($"Object Targets: {FormatOnOff(SurfaceObjectTargetsEnabled)}");
+            ImGui.TextUnformatted($"Target Shape: {FormatSurfaceObjectTargetShape(SurfaceObjectTargetShape)}");
+        });
 
     private void DrawSurfaceAlignPopup(Vector2 anchorMin, Vector2 anchorMax)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var accent = EditorColors.LightlessGreen;
+        var accent = EditorColors.AccentGreen;
         var popupWidth = 320f * scale;
         ImGui.SetNextWindowPos(new Vector2(anchorMin.X, anchorMax.Y + (8f * scale)), ImGuiCond.Appearing);
         ImGui.SetNextWindowSize(new Vector2(popupWidth, 0f), ImGuiCond.Appearing);
@@ -165,11 +166,11 @@ internal sealed partial class EditorWindow
     {
         if (SurfaceAlignToNormal)
         {
-            return EditorColors.LightlessGreen;
+            return EditorColors.AccentGreen;
         }
 
         return SurfaceObjectTargetsEnabled
-            ? EditorColors.LightlessYellow
+            ? EditorColors.AccentYellow
             : null;
     }
 

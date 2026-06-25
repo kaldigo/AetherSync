@@ -79,7 +79,7 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
     private readonly IObjectKindService _objectKindService;
     private readonly IObjectRevisionTracker _revisionTracker;
     private readonly IObjectMutationService _mutationService;
-    private readonly IObjectTemporaryCollectionService _temporaryCollectionService;
+    private readonly Lazy<IObjectTemporaryCollectionService> _temporaryCollectionService;
     private readonly IObjectScene _scene;
 
     public ObjectTemporaryScene(
@@ -87,14 +87,14 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
         IObjectKindService objectKindService,
         IObjectRevisionTracker revisionTracker,
         IObjectMutationService mutationService,
-        IObjectTemporaryCollectionService temporaryCollectionService,
+        Func<IObjectTemporaryCollectionService> temporaryCollectionServiceFactory,
         IObjectScene scene)
     {
         _layoutManager = layoutManager;
         _objectKindService = objectKindService;
         _revisionTracker = revisionTracker;
         _mutationService = mutationService;
-        _temporaryCollectionService = temporaryCollectionService;
+        _temporaryCollectionService = new Lazy<IObjectTemporaryCollectionService>(temporaryCollectionServiceFactory);
         _scene = scene;
     }
 
@@ -207,7 +207,7 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
             return result;
         }
 
-        ObjectTemporaryMutationResult collectionResult = _temporaryCollectionService.TryClearTemporaryCollectionSource(
+        ObjectTemporaryMutationResult collectionResult = TemporaryCollectionService.TryClearTemporaryCollectionSource(
             sanitizedSourceKey,
             sessionId,
             revision: 0);
@@ -276,7 +276,7 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
             return result;
         }
 
-        _temporaryCollectionService.ResetTemporarySourceSessionIfNeeded(sourceKey, sessionId);
+        TemporaryCollectionService.ResetTemporarySourceSessionIfNeeded(sourceKey, sessionId);
         return FinalizeTemporaryMutation(result, applyRuntimeChanges);
     }
 
@@ -306,4 +306,7 @@ internal sealed class ObjectTemporaryScene : IObjectTemporaryScene
 
     private void IncrementSceneRevision()
         => _revisionTracker.Increment();
+
+    private IObjectTemporaryCollectionService TemporaryCollectionService
+        => _temporaryCollectionService.Value;
 }

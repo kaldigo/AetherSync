@@ -76,7 +76,7 @@ internal static class BodyPanel
         drawList.AddRect(
             min + new Vector2(borderInset),
             max - new Vector2(borderInset),
-            ImGui.GetColorU32(EditorColors.LightlessPurple with { W = 0.16f }),
+            ImGui.GetColorU32(EditorColors.AccentPurple with { W = 0.16f }),
             PanelRounding,
             ImDrawFlags.None,
             borderThickness);

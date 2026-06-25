@@ -994,7 +994,7 @@ internal sealed class CatalogPreviewService : IDisposable
                 pixels,
                 request.Width,
                 request.Height,
-                $"LightlessSync.ObjectPreview.{mode}.{state.Kind}.{Path.GetFileNameWithoutExtension(state.Path)}");
+                $"Objects.Preview.{mode}.{state.Kind}.{Path.GetFileNameWithoutExtension(state.Path)}");
         }
         catch (OperationCanceledException)
         {

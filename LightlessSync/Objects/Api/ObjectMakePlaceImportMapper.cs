@@ -46,7 +46,7 @@ internal sealed class ObjectMakePlaceImportMapper(
         var snapshots = BuildSnapshots(interiorFurniture, document.InteriorScale, currentContext, out var skippedFurnitureCount);
         if (snapshots.Count == 0)
         {
-            errorMessage = "The selected MakePlace design did not contain any furniture that could be mapped to the Lightless furniture catalog.";
+            errorMessage = "The selected MakePlace design did not contain any furniture that could be mapped to the Intoner furniture catalog.";
             return false;
         }
 

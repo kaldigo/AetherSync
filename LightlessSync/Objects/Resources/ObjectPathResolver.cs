@@ -82,17 +82,17 @@ internal interface IObjectPathResolver
 internal sealed class ObjectPathResolver : IObjectPathResolver
 {
     private readonly IObjectResolvedCollectionStore _collectionStore;
-    private readonly IObjectFileReadService _fileReadService;
-    private readonly IObjectResourceLoader _resourceLoader;
+    private readonly Func<IObjectFileReadService> _fileReadServiceFactory;
+    private readonly Func<IObjectResourceLoader> _resourceLoaderFactory;
 
     public ObjectPathResolver(
         IObjectResolvedCollectionStore collectionStore,
-        IObjectFileReadService fileReadService,
-        IObjectResourceLoader resourceLoader)
+        Func<IObjectFileReadService> fileReadServiceFactory,
+        Func<IObjectResourceLoader> resourceLoaderFactory)
     {
         _collectionStore = collectionStore;
-        _fileReadService = fileReadService;
-        _resourceLoader = resourceLoader;
+        _fileReadServiceFactory = fileReadServiceFactory;
+        _resourceLoaderFactory = resourceLoaderFactory;
     }
 
     public ObjectResolvedRootPath ResolveRootPath(ObjectSnapshot snapshot, ObjectRootPathKind kind, string requestedPath)
@@ -108,7 +108,7 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
          && collection.Redirects.Count > 0)
         {
             resourceCollectionId = requestedCollectionId;
-            if (!_resourceLoader.CanResolveCollectionResources(kind))
+            if (!ResourceLoader.CanResolveCollectionResources(kind))
             {
                 status = ObjectResolvedRootPathStatus.ResourceHooksUnavailable;
             }
@@ -128,13 +128,13 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
 
         if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsLocalFile
-            && !_fileReadService.CanLoadLocalFilePath(resolvedPath.Path))
+            && !FileReadService.CanLoadLocalFilePath(resolvedPath.Path))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedLocalFile;
         }
         else if (status == ObjectResolvedRootPathStatus.Ready
             && resolvedPath.IsMemory
-            && !_fileReadService.CanLoadMemoryResourcePath(resolvedPath.Path))
+            && !FileReadService.CanLoadMemoryResourcePath(resolvedPath.Path))
         {
             status = ObjectResolvedRootPathStatus.UnsupportedMemoryResource;
         }
@@ -163,4 +163,10 @@ internal sealed class ObjectPathResolver : IObjectPathResolver
             _ => false,
         };
     }
+
+    private IObjectFileReadService FileReadService
+        => _fileReadServiceFactory();
+
+    private IObjectResourceLoader ResourceLoader
+        => _resourceLoaderFactory();
 }

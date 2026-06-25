@@ -27,35 +27,9 @@ internal sealed class HousingFurnitureLimitIndicatorProvider(IObjectHousingModeP
             FontAwesomeIcon.Home,
             limitLabel,
             limitLabel,
-            BuildTooltip(state, limitLabel),
             ResolveAccent(count, limit));
         return true;
     }
-
-    private static string BuildTooltip(ObjectHousingModeState state, string limitLabel)
-        => $"Housing Mode Furniture Limit: {limitLabel}"
-           + $"{UiSharedService.TooltipSeparator}"
-           + $"Mode: {FormatHousingSize(state.Size)} {FormatHousingArea(state)}";
-
-    private static string FormatHousingSize(ObjectHousingSize size)
-        => size switch
-        {
-            ObjectHousingSize.Apartment => "Apartment",
-            ObjectHousingSize.Small     => "Small",
-            ObjectHousingSize.Medium    => "Medium",
-            ObjectHousingSize.Large     => "Large",
-            _                           => size.ToString(),
-        };
-
-    private static string FormatHousingArea(ObjectHousingModeState state)
-        => state.Size == ObjectHousingSize.Apartment
-            ? "Interior"
-            : state.Area switch
-            {
-                ObjectHousingArea.Indoor  => "Interior",
-                ObjectHousingArea.Outdoor => "Exterior",
-                _                         => state.Area.ToString(),
-            };
 
     private static Vector4 ResolveAccent(int count, int limit)
     {
@@ -72,9 +46,9 @@ internal sealed class HousingFurnitureLimitIndicatorProvider(IObjectHousingModeP
 
         if (ratio >= 0.90f)
         {
-            return EditorColors.LightlessYellow;
+            return EditorColors.AccentYellow;
         }
 
-        return EditorColors.LightlessBlue;
+        return EditorColors.AccentBlue;
     }
 }

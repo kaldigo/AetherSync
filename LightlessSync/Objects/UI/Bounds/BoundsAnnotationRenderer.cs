@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Rendering.Drawing;
 using LightlessSync.Objects.Runtime;
+using LightlessSync.Objects.UI.Components;
 using LightlessSync.Objects.Utils;
 using LightlessSync.UI;
 using System.Numerics;
@@ -265,7 +266,7 @@ internal sealed class BoundsAnnotationRenderer
 
     private static void DrawTooltip(BoundsAnnotation annotation, Vector2 min, Vector2 max)
     {
-        if (!ImGui.IsMouseHoveringRect(min, max))
+        if (!EditorInputUtility.IsMouseInside(min, max))
         {
             return;
         }

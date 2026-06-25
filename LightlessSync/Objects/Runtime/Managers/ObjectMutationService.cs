@@ -1,4 +1,3 @@
-using Dalamud.Plugin.Services;
 using LightlessSync.Objects.Collections;
 using LightlessSync.Objects.Models;
 using LightlessSync.Objects.Resources;
@@ -423,8 +422,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
     private readonly IObjectPlacementResolver _placementResolver;
     private readonly IObjectKindService _objectKindService;
     private readonly IObjectHousingModePolicy _housingModePolicy;
-    private readonly ISceneObjectFactory _sceneObjectFactory;
-    private readonly IObjectContextService _contextService;
+    private readonly Lazy<ISceneObjectFactory> _sceneObjectFactory;
+    private readonly IObjectRuntimeLocationService _locationService;
     private readonly IObjectCollectionManager _objectCollectionManager;
     private readonly IObjectResolvedCollectionStore _collectionStore;
 
@@ -436,8 +435,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
         IObjectPlacementResolver placementResolver,
         IObjectKindService objectKindService,
         IObjectHousingModePolicy housingModePolicy,
-        ISceneObjectFactory sceneObjectFactory,
-        IObjectContextService contextService,
+        Func<ISceneObjectFactory> sceneObjectFactoryFactory,
+        IObjectRuntimeLocationService locationService,
         IObjectCollectionManager objectCollectionManager,
         IObjectResolvedCollectionStore collectionStore)
     {
@@ -448,8 +447,8 @@ internal sealed class ObjectMutationService : IObjectMutationService
         _placementResolver = placementResolver;
         _objectKindService = objectKindService;
         _housingModePolicy = housingModePolicy;
-        _sceneObjectFactory = sceneObjectFactory;
-        _contextService = contextService;
+        _sceneObjectFactory = new Lazy<ISceneObjectFactory>(sceneObjectFactoryFactory);
+        _locationService = locationService;
         _objectCollectionManager = objectCollectionManager;
         _collectionStore = collectionStore;
     }
@@ -728,7 +727,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
 
         _objectCollectionManager.EnsureCollectionMaterialized(sanitizedSnapshot.CollectionId, [sanitizedSnapshot]);
 
-        if (!_sceneObjectFactory.TryCreateSceneObject(sanitizedSnapshot, out var sceneObject, out string failureCode))
+        if (!SceneObjectFactory.TryCreateSceneObject(sanitizedSnapshot, out var sceneObject, out string failureCode))
         {
             _sceneState.SetRuntimeFailure(sanitizedSnapshot.Id, failureCode);
             id = Guid.Empty;
@@ -910,7 +909,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     private ObjectSnapshot ApplyCreationContext(ObjectSnapshot snapshot, bool refresh = false)
         => !refresh && snapshot.CreatedIn.IsValid
             ? snapshot
-            : snapshot with { CreatedIn = _contextService.GetCurrentCreationContext() };
+            : snapshot with { CreatedIn = _locationService.GetCurrentCreationContext() };
 
     private bool TryBuildDuplicateSnapshot(Guid id, out ObjectSnapshot duplicateSnapshot)
     {
@@ -1499,4 +1498,7 @@ internal sealed class ObjectMutationService : IObjectMutationService
     private bool HasRetryableRuntimeFailure(Guid id)
         => !_sceneState.TryGetRuntimeFailureCode(id, out string? failureCode)
         || ObjectRuntimeFailureCodes.ShouldRetrySceneLoad(failureCode);
+
+    private ISceneObjectFactory SceneObjectFactory
+        => _sceneObjectFactory.Value;
 }

@@ -62,7 +62,7 @@ internal sealed partial class EditorWindow
                     actionWidth,
                     () =>
                     {
-                        if (DrawAccentIconButton("objectCollectionRecompile", FontAwesomeIcon.Redo, "Reresolve this collection", EditorColors.LightlessBlue, actionButtonEdge))
+                        if (DrawAccentIconButton("objectCollectionRecompile", FontAwesomeIcon.Redo, "Reresolve this collection", EditorColors.AccentBlue, actionButtonEdge))
                         {
                             RecompileObjectCollection(collection);
                         }
@@ -70,7 +70,7 @@ internal sealed partial class EditorWindow
                         ImGui.SameLine();
                         using (ImRaii.Disabled(!canApplyToSelected))
                         {
-                            if (DrawAccentIconButton("objectCollectionApplySelected", FontAwesomeIcon.Save, "Apply this collection to selected objects", EditorColors.LightlessGreen, actionButtonEdge))
+                            if (DrawAccentIconButton("objectCollectionApplySelected", FontAwesomeIcon.Save, "Apply this collection to selected objects", EditorColors.AccentGreen, actionButtonEdge))
                             {
                                 ApplyObjectCollectionToSelectedObjects(collection.Record.CollectionId, selectedSnapshots);
                             }
@@ -79,7 +79,7 @@ internal sealed partial class EditorWindow
                         ImGui.SameLine();
                         using (ImRaii.Disabled(!canClearSelected))
                         {
-                            if (DrawAccentIconButton("objectCollectionClearSelected", FontAwesomeIcon.Ban, "Clear the selected objects collection assignment", EditorColors.LightlessYellow, actionButtonEdge))
+                            if (DrawAccentIconButton("objectCollectionClearSelected", FontAwesomeIcon.Ban, "Clear the selected objects collection assignment", EditorColors.AccentYellow, actionButtonEdge))
                             {
                                 ApplyObjectCollectionToSelectedObjects(string.Empty, selectedSnapshots);
                             }

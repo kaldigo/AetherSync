@@ -55,7 +55,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
     private readonly FurnitureEmoteGuard _emoteGuard;
     private readonly IObjectKindService _objectKindService;
     private readonly IObjectResourceTracker _resourceTracker;
-    private readonly IObjectResourceLoader _resourceLoader;
+    private readonly Func<IObjectResourceLoader> _resourceLoaderFactory;
     private readonly IObjectPathResolver _pathResolver;
 
     public SceneObjectFactory(
@@ -66,7 +66,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         FurnitureEmoteGuard emoteGuard,
         IObjectKindService objectKindService,
         IObjectResourceTracker resourceTracker,
-        IObjectResourceLoader resourceLoader,
+        Func<IObjectResourceLoader> resourceLoaderFactory,
         IObjectPathResolver pathResolver)
     {
         _framework = framework;
@@ -75,7 +75,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         _emoteGuard = emoteGuard;
         _objectKindService = objectKindService;
         _resourceTracker = resourceTracker;
-        _resourceLoader = resourceLoader;
+        _resourceLoaderFactory = resourceLoaderFactory;
         _pathResolver = pathResolver;
         _bgObjectLogger = loggerFactory.CreateLogger<BgSceneObject>();
         _furnitureLogger = loggerFactory.CreateLogger<FurnitureSceneObject>();
@@ -125,7 +125,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         }
 
         BgObject* bgObject;
-        using var resourceLoadScope = _resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId);
+        using var resourceLoadScope = EnterRootLoadScope(resolvedResource);
         bgObject = BgObjectSceneInterop.Create(resolvedResource.CreatePath);
 
         if (bgObject == null)
@@ -141,7 +141,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             bgObject,
             _gameData,
             _pathResolver,
-            _resourceLoader,
+            _resourceLoaderFactory,
             _resourceTracker,
             resolvedResource.ResolvedPath);
         return FinalizeSceneObjectCreate(
@@ -191,7 +191,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         var destroySharedGroup = (delegate* unmanaged<SharedGroupLayoutInstance**, nint, void>)_nativeBindings.Furniture.DestroyAddress;
         var applySharedGroupState = (delegate* unmanaged<SharedGroupLayoutInstance*, byte, void>)_nativeBindings.Furniture.ApplyStateAddress;
         SharedGroupLayoutInstance* instance;
-        using var resourceLoadScope = _resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId);
+        using var resourceLoadScope = EnterRootLoadScope(resolvedResource);
         fixed (byte* pathPtr = pathBytes)
         {
             instance = createSharedGroup(
@@ -223,9 +223,6 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             return SceneObjectCreateResult.Failed(ObjectRuntimeFailureCodes.NativeLayoutRejected);
         }
 
-        applySharedGroupState(instance, 0);
-        ObjectLayoutInterop.RefreshVisualSharedGroupState(instance);
-
         var sceneObject = new FurnitureSceneObject(
             _framework,
             _furnitureLogger,
@@ -235,6 +232,10 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
             _resourceTracker,
             _emoteGuard,
             destroySharedGroup);
+
+        applySharedGroupState(instance, 0);
+        sceneObject.RefreshCreatedVisualState();
+
         return FinalizeSceneObjectCreate(
             sceneObject,
             snapshot,
@@ -269,7 +270,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         var lightModel = (LightModel)snapshot.Model;
 
         SceneLight* light;
-        fixed (byte* poolPtr = "LightlessSync.Light\0"u8)
+        fixed (byte* poolPtr = "Intoner.Light\0"u8)
         {
             light = SceneLight.Create(LightSceneObject.ToRenderLightShape(lightModel.LightType), poolPtr);
         }
@@ -328,7 +329,7 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
         pathBytes[^1] = 0;
 
         VfxObject* vfxObject;
-        using var resourceLoadScope = _resourceLoader.EnterRootLoadScope(resolvedResource.ResourceCollectionId);
+        using var resourceLoadScope = EnterRootLoadScope(resolvedResource);
         fixed (byte* pathPtr = pathBytes)
         fixed (byte* poolPtr = VfxPoolName)
         {
@@ -462,6 +463,11 @@ internal sealed unsafe class SceneObjectFactory : ISceneObjectFactory
 
     private bool RootResourceExists(ObjectResolvedRootPath resolvedResource)
         => ObjectResourcePathUtility.Exists(_gameData, resolvedResource);
+
+    private IDisposable EnterRootLoadScope(ObjectResolvedRootPath resolvedResource)
+        => resolvedResource.ResourceCollectionId.Length == 0
+            ? default(ObjectResourceLoadScopeToken)
+            : _resourceLoaderFactory().EnterRootLoadScope(resolvedResource.ResourceCollectionId);
 
     private bool TryResolveRootResource(
         ILogger logger,

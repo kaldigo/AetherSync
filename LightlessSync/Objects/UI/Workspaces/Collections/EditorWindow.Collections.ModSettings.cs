@@ -2,6 +2,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Objects.Collections;
+using LightlessSync.Objects.UI.Components;
+using LightlessSync.UI;
 using System.Numerics;
 
 namespace LightlessSync.Objects.UI;
@@ -22,7 +24,7 @@ internal sealed partial class EditorWindow
     private bool DrawObjectCollectionModSettingsPanel(ObjectCollectionSnapshot collection, ObjectCollectionModSettings entry, int index)
     {
         ObjectCollectionModSettingsView settingsView = _objectModDataSource.GetModSettings(entry);
-        var lineAccent = entry.Enabled ? EditorColors.LightlessPurple : EditorColors.LightlessGrey;
+        var lineAccent = entry.Enabled ? EditorColors.AccentPurple : EditorColors.AccentGrey;
         var lineColor = lineAccent with { W = entry.Enabled ? 0.58f : 0.32f };
         var lineX = ImGui.GetCursorScreenPos().X + Scaled(18f);
         var drawList = ImGui.GetWindowDrawList();
@@ -180,11 +182,11 @@ internal sealed partial class EditorWindow
         string clippedGroupName = ClipTextToWidth(groupName, layout.LabelWidth);
         ImGui.GetWindowDrawList().AddText(layout.LabelPos, ImGui.GetColorU32(labelColor), clippedGroupName);
         if (!string.Equals(clippedGroupName, groupName, StringComparison.Ordinal)
-         && ImGui.IsMouseHoveringRect(
+         && EditorInputUtility.IsMouseInside(
                 new Vector2(layout.LabelPos.X, layout.Min.Y),
                 new Vector2(layout.LabelPos.X + layout.LabelWidth, layout.Max.Y)))
         {
-            ImGui.SetTooltip(groupName);
+            UiSharedService.DrawLightlessTooltipText(groupName, EditorColors.AccentPurple, wrapEms: 35f);
         }
     }
 
@@ -201,16 +203,16 @@ internal sealed partial class EditorWindow
             modEnabled ? EditorColors.Text : EditorColors.TextDisabled with { W = 0.82f });
         using var checkMark = ImRaii.PushColor(
             ImGuiCol.CheckMark,
-            modEnabled ? EditorColors.LightlessPurple : EditorColors.LightlessGrey);
+            modEnabled ? EditorColors.AccentPurple : EditorColors.AccentGrey);
         using var frameBg = ImRaii.PushColor(
             ImGuiCol.FrameBg,
             EditorColors.ButtonDefault with { W = modEnabled ? 0.48f : 0.24f });
         using var frameBgHovered = ImRaii.PushColor(
             ImGuiCol.FrameBgHovered,
-            modEnabled ? EditorColors.ButtonDefault with { W = 0.58f } : EditorColors.LightlessGrey with { W = 0.18f });
+            modEnabled ? EditorColors.ButtonDefault with { W = 0.58f } : EditorColors.AccentGrey with { W = 0.18f });
         using var frameBgActive = ImRaii.PushColor(
             ImGuiCol.FrameBgActive,
-            modEnabled ? EditorColors.ButtonDefault with { W = 0.50f } : EditorColors.LightlessGrey with { W = 0.14f });
+            modEnabled ? EditorColors.ButtonDefault with { W = 0.50f } : EditorColors.AccentGrey with { W = 0.14f });
 
         return group.Kind == ObjectCollectionModSettingsGroupKind.Single
             ? DrawObjectCollectionSingleModGroup(collection, entryIndex, group, layout.ControlWidth)
@@ -231,7 +233,7 @@ internal sealed partial class EditorWindow
                 "resetGroup",
                 FontAwesomeIcon.Undo,
                 group.HasOverride ? "Use default for this group" : "Using default",
-                modEnabled ? accent : EditorColors.LightlessGrey,
+                modEnabled ? accent : EditorColors.AccentGrey,
                 layout.ResetButtonSize))
         {
             return false;
@@ -244,9 +246,9 @@ internal sealed partial class EditorWindow
     private static Vector4 ResolveObjectCollectionModSettingAccent(bool hasOverride, bool modEnabled)
         => modEnabled
             ? hasOverride
-                ? EditorColors.LightlessPurple
+                ? EditorColors.AccentPurple
                 : EditorColors.TextDisabled
-            : EditorColors.LightlessGrey;
+            : EditorColors.AccentGrey;
 
     private static float ResolveObjectCollectionModSettingBorderAlpha(bool hasOverride, bool modEnabled)
         => modEnabled
