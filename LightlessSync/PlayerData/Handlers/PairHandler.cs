@@ -244,7 +244,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     public bool IsVisible => _lifecycleState == PairLifecycleState.Rendered;
 
-    public long LastAppliedDataBytes { get; private set; }
+    public long LastAppliedDataBytes { get; private set; } = -1;
     public long LastAppliedDataTris { get; set; } = -1;
     public long LastAppliedApproximateEffectiveTris { get; set; } = -1;
     public long LastAppliedApproximateVRAMBytes { get; set; } = -1;

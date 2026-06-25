@@ -1036,49 +1036,50 @@ public partial class CompactUi
     private string BuildCompactPairTooltip(PairUiEntry entry)
     {
         var builder = new StringBuilder(256);
-        if (entry.IsPaused)
+        var pair = entry.DisplayEntry.Pair;
+        var ownPaused = pair.UserPair.OwnPermissions.IsPaused();
+        var otherPaused = pair.UserPair.OtherPermissions.IsPaused();
+        var maskAsOffline = otherPaused && !ownPaused;
+        var displayOnline = pair.IsOnline && !maskAsOffline;
+        var displayVisible = pair.IsVisible && !maskAsOffline;
+        var aliasOrUid = pair.UserData.AliasOrUID;
+
+        if (ownPaused)
         {
-            builder.Append(entry.AliasOrUid);
+            builder.Append(aliasOrUid);
             builder.Append(" is paused");
         }
-        else if (!entry.IsOnline)
+        else if (!displayOnline)
         {
-            builder.Append(entry.AliasOrUid);
+            builder.Append(aliasOrUid);
             builder.Append(" is offline");
         }
-        else if (entry.IsVisible)
+        else if (displayVisible)
         {
-            builder.Append(entry.AliasOrUid);
+            builder.Append(aliasOrUid);
             builder.Append(" is visible: ");
-            builder.Append(entry.DisplayName);
+            builder.Append(pair.PlayerName ?? string.Empty);
             builder.Append(Environment.NewLine);
             builder.Append("Click to target this player");
         }
         else
         {
-            builder.Append(entry.AliasOrUid);
+            builder.Append(aliasOrUid);
             builder.Append(" is online");
         }
 
-        if (entry.PairStatus == IndividualPairStatus.OneSided)
+        if (pair.IndividualPairStatus == IndividualPairStatus.OneSided)
         {
             builder.Append(UiSharedService.TooltipSeparator);
             builder.Append("User has not added you back");
         }
-        else if (entry.PairStatus == IndividualPairStatus.Bidirectional)
+        else if (pair.IndividualPairStatus == IndividualPairStatus.Bidirectional)
         {
             builder.Append(UiSharedService.TooltipSeparator);
             builder.Append("You are directly Paired");
         }
 
-        if (entry.LastAppliedDataBytes >= 0)
-        {
-            builder.Append(UiSharedService.TooltipSeparator);
-            builder.Append("Mods Info");
-            builder.Append(Environment.NewLine);
-            builder.Append("Files Size: ");
-            builder.Append(UiSharedService.ByteToString(entry.LastAppliedDataBytes, true));
-        }
+        AppendCompactPairModInfo(builder, pair);
 
         var wroteGroupLine = false;
         foreach (var group in entry.Groups)
@@ -1091,6 +1092,63 @@ public partial class CompactUi
         }
 
         return builder.ToString();
+    }
+
+    private static void AppendCompactPairModInfo(StringBuilder builder, Pair pair)
+    {
+        if (pair.LastAppliedDataBytes < 0)
+        {
+            return;
+        }
+
+        builder.Append(UiSharedService.TooltipSeparator);
+        if (!pair.IsPaired)
+        {
+            builder.Append("(Last) ");
+        }
+
+        builder.Append("Mods Info");
+        AppendCompactPairTooltipMetric(builder, "Files Size", UiSharedService.ByteToString(pair.LastAppliedDataBytes, true));
+
+        if (pair.LastAppliedApproximateVRAMBytes >= 0)
+        {
+            AppendCompactPairTooltipMetric(
+                builder,
+                "Approx. VRAM Usage",
+                UiSharedService.ByteToString(pair.LastAppliedApproximateVRAMBytes, true),
+                pair.LastAppliedApproximateEffectiveVRAMBytes >= 0 ? UiSharedService.ByteToString(pair.LastAppliedApproximateEffectiveVRAMBytes, true) : null);
+        }
+
+        if (pair.LastAppliedDataTris >= 0)
+        {
+            AppendCompactPairTooltipMetric(
+                builder,
+                "Approx. Triangle Count (excl. Vanilla)",
+                FormatCompactPairTooltipTriangles(pair.LastAppliedDataTris),
+                pair.LastAppliedApproximateEffectiveTris >= 0 ? FormatCompactPairTooltipTriangles(pair.LastAppliedApproximateEffectiveTris) : null);
+        }
+    }
+
+    private static string FormatCompactPairTooltipTriangles(long count)
+        => count > 1000
+            ? FormattableString.Invariant($"{count / 1000d:0.0}k")
+            : FormattableString.Invariant($"{count}");
+
+    private static void AppendCompactPairTooltipMetric(StringBuilder builder, string label, string value, string? effectiveValue = null)
+    {
+        builder.Append(Environment.NewLine);
+        builder.Append(label);
+        builder.Append(": ");
+        builder.Append(value);
+
+        if (effectiveValue is null)
+        {
+            return;
+        }
+
+        builder.Append(" (Effective: ");
+        builder.Append(effectiveValue);
+        builder.Append(')');
     }
 
     private static void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
