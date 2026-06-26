@@ -8,6 +8,7 @@ using FFXIVClientStructs.Havok.Common.Base.Math.Quaternion;
 using FFXIVClientStructs.Havok.Common.Base.Math.Vector;
 using FFXIVClientStructs.Havok.Common.Base.Container.String;
 using FFXIVClientStructs.Havok.Common.Base.Object;
+using FFXIVClientStructs.Havok.Common.Base.System.IO.IStream;
 using FFXIVClientStructs.Havok.Common.Base.System.IO.OStream;
 using FFXIVClientStructs.Havok.Common.Base.Types;
 using FFXIVClientStructs.Havok.Common.Serialize.Resource;
@@ -16,6 +17,7 @@ using LightlessSync.PlayerData.Factories;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
@@ -27,6 +29,10 @@ internal sealed partial class PapHavokRuntimeService
     private const string HavokSplineCtorSig = "48 89 5C 24 ?? 57 48 83 EC 40 48 8B DA 48 8B F9 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??";
     private const string HavokInterleavedConversionCtorSig = "48 89 5C 24 ?? 48 89 6C 24 ?? 56 57 41 55 41 56 41 57 48 83 EC ?? 0F 29 74 24";
     private const string PapAlreadyFitsIncomingTargetStateReason = "PAP already fit incoming target skeleton state";
+    private const uint HavokPackfileMagic0 = 0x57E0E057;
+    private const uint HavokPackfileMagic1 = 0x10C0C010;
+    private const int HavokBinaryHeaderSize = 64;
+    private const int MaxHavokPayloadBytes = 64 * 1024 * 1024;
 
     /// <summary>
     /// RebuildScope centralizes lifecycle management of different resources (output paths, allocated memory, etc.).
@@ -2082,6 +2088,9 @@ internal sealed partial class PapHavokRuntimeService
         resource = null;
         failureReason = string.Empty;
 
+        if (!TryValidateHavokPayload(havokBytes, out failureReason))
+            return false;
+
         try
         {
             hkSerializeUtil.LoadOptions loadOptions = default;
@@ -2092,13 +2101,31 @@ internal sealed partial class PapHavokRuntimeService
                 Storage = (int)hkSerializeUtil.LoadOptionBits.Default
             };
 
-            hkSerializeUtil.LoadOptions* pOpts = &loadOptions;
+            hkSerializeUtil.ErrorDetails errorDetails = default;
             fixed (byte* data = havokBytes)
-                resource = hkSerializeUtil.LoadFromBuffer(data, havokBytes.Length, errorResult: null, pOpts);
+            {
+                hkIstream* inputStream = stackalloc hkIstream[1];
+                inputStream->Ctor3(data, havokBytes.Length);
+
+                try
+                {
+                    if (inputStream->isOk() == 0 || inputStream->StreamReader.ptr == null)
+                    {
+                        failureReason = "Could not create Havok memory stream";
+                        return false;
+                    }
+
+                    resource = hkSerializeUtil.Load(inputStream->StreamReader.ptr, &errorDetails, &loadOptions);
+                }
+                finally
+                {
+                    inputStream->Dtor();
+                }
+            }
 
             if (resource == null)
             {
-                failureReason = "Could not load Havok resource";
+                failureReason = FormatHavokLoadFailure(errorDetails);
                 return false;
             }
 
@@ -2109,6 +2136,51 @@ internal sealed partial class PapHavokRuntimeService
             failureReason = $"Could not load Havok resource: {ex.GetType().Name}";
             return false;
         }
+    }
+
+    private static bool TryValidateHavokPayload(ReadOnlySpan<byte> havokBytes, out string failureReason)
+    {
+        failureReason = string.Empty;
+
+        if (havokBytes.Length < HavokBinaryHeaderSize)
+        {
+            failureReason = $"HKX payload is truncated ({havokBytes.Length} bytes)";
+            return false;
+        }
+
+        if (havokBytes.Length > MaxHavokPayloadBytes)
+        {
+            failureReason = $"HKX payload is too large ({havokBytes.Length} bytes)";
+            return false;
+        }
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[..4]) == HavokPackfileMagic0
+            && BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[4..8]) == HavokPackfileMagic1)
+        {
+            return true;
+        }
+
+        var start = 0;
+        while (start < havokBytes.Length && char.IsWhiteSpace((char)havokBytes[start]))
+            start++;
+
+        havokBytes = havokBytes[start..];
+        if (havokBytes.StartsWith("<?xml"u8) || havokBytes.StartsWith("<hkpackfile"u8))
+            return true;
+
+        failureReason = "HKX payload did not start with a recognized Havok packfile header";
+        return false;
+    }
+
+    private static string FormatHavokLoadFailure(hkSerializeUtil.ErrorDetails errorDetails)
+    {
+        if (errorDetails.Id.Value == hkSerializeUtil.ErrorDetails.ErrorId.None)
+            return "Could not load Havok resource";
+
+        var message = errorDetails.DefaultMessage.String;
+        return string.IsNullOrWhiteSpace(message)
+            ? $"Could not load Havok resource: {errorDetails.Id.Value}"
+            : $"Could not load Havok resource: {errorDetails.Id.Value}: {message}";
     }
 
     private static unsafe bool TryGetHavokAnimationContainer(
