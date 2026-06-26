@@ -27,9 +27,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     private readonly ConcurrentDictionary<nint, GameObjectLink> _drawObjectToGameObject = new();
     private readonly ConcurrentDictionary<nint, DrawObjectLink> _gameObjectToDrawObject = new();
 
-    // Monotonic per-gameObject counter incremented on every successful draw-object link.
-    private readonly ConcurrentDictionary<nint, long> _linkGeneration = new();
-
     private readonly Lock _waiterLock = new();
     private readonly Dictionary<nint, List<TaskCompletionSource<bool>>> _drawLinkWaiters = [];
 
@@ -201,7 +198,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     {
         _drawObjectToGameObject.Clear();
         _gameObjectToDrawObject.Clear();
-        _linkGeneration.Clear();
         CompleteAllDrawLinkWaiters(false);
         if (_lastGameObject.IsValueCreated)
         {
@@ -228,7 +224,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             PublishUnlinked(address, drawLink.DrawObject);
         }
 
-        _linkGeneration.TryRemove(address, out _);
         CompleteDrawLinkWaiters(address, false);
     }
 
@@ -299,10 +294,9 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
 
         _gameObjectToDrawObject[gameObject] = new DrawObjectLink(drawObject, objectIndex);
         _drawObjectToGameObject[drawObject] = new GameObjectLink(gameObject, objectIndex);
-        var newGeneration = _linkGeneration.AddOrUpdate(gameObject, 1L, (_, current) => current + 1L);
         if (_logger.IsEnabled(LogLevel.Debug))
         {
-            _logger.LogDebug("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X} gen={Generation}", gameObject, drawObject, newGeneration);
+            _logger.LogDebug("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }
         CompleteDrawLinkWaiters(gameObject, true);
         PublishLinked(gameObject, drawObject);

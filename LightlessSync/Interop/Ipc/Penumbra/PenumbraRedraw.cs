@@ -63,8 +63,15 @@ public sealed class PenumbraRedraw : PenumbraBase
 
     public async Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
-        if (!IsAvailable || DalamudUtil.IsZoning)
+        if (!IsAvailable)
         {
+            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: Penumbra IPC unavailable", applicationId);
+            return;
+        }
+
+        if (DalamudUtil.IsZoning)
+        {
+            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: zoning", applicationId);
             return;
         }
 
@@ -73,6 +80,7 @@ public sealed class PenumbraRedraw : PenumbraBase
         {
             if (handler.GetGameObject() is not ICharacter chara)
             {
+                logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);
                 return;
             }
 

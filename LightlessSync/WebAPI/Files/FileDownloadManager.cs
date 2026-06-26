@@ -7,6 +7,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
@@ -739,7 +740,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Mediator.Publish(new HaltScanMessage(nameof(DownloadFiles)));
         try
         {
-            await DownloadFilesInternal(session, request.Replacements, request.CancellationToken, request.SkipDownscale, request.SkipDecimation).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("download.manager.total"))
+            {
+                await DownloadFilesInternal(session, request.Replacements, request.CancellationToken, request.SkipDownscale, request.SkipDecimation).ConfigureAwait(false);
+            }
             request.Completion.TrySetResult(true);
         }
         catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
@@ -1851,6 +1855,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
+        using var decompressProfile = OperationTimingProfile.MeasureCurrent("download.batch.decompress");
         SetStatus(session, downloadStatusKey, DownloadStatus.Decompressing);
         MarkTransferredFiles(session, downloadStatusKey, 1);
 
@@ -1939,7 +1944,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
-        if (await CanDecodeQueuedBlockInMemoryAsync(fileHash, fileBlockStream, fileLengthBytes, rawSizeLookup, ct).ConfigureAwait(false))
+        bool canDecodeInMemory;
+        using (OperationTimingProfile.MeasureCurrent("download.batch.decode_probe"))
+        {
+            canDecodeInMemory = await CanDecodeQueuedBlockInMemoryAsync(fileHash, fileBlockStream, fileLengthBytes, rawSizeLookup, ct).ConfigureAwait(false);
+        }
+
+        if (canDecodeInMemory)
         {
             return await DecodeAndPersistQueuedBlockEntryInMemoryAsync(
                 session,
@@ -2005,6 +2016,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
+        using var decodeProfile = OperationTimingProfile.MeasureCurrent("download.batch.decode_memory");
         var compressed = new byte[encodedLength];
         await fileBlockStream.ReadExactlyAsync(compressed.AsMemory(0, encodedLength), ct).ConfigureAwait(false);
 
@@ -2047,6 +2059,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
+        using var decodeProfile = OperationTimingProfile.MeasureCurrent("download.batch.decode_file");
         await using var mutationLease = await _assetReadinessService
             .AcquireMutationLeaseAsync(fileHash, replacement.Extension, ct)
             .ConfigureAwait(false);
@@ -2678,14 +2691,24 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         try
         {
-            await Task.WhenAll(batchTask, directTask).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("download.manager.transfer"))
+            {
+                await Task.WhenAll(batchTask, directTask).ConfigureAwait(false);
+            }
         }
         finally
         {
-            await WaitForAllTasksAsync(decompressionTasks).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("download.manager.decompression_wait"))
+            {
+                await WaitForAllTasksAsync(decompressionTasks).ConfigureAwait(false);
+            }
         }
 
-        var dedupResults = await dedupWaitTask.ConfigureAwait(false);
+        bool[] dedupResults;
+        using (OperationTimingProfile.MeasureCurrent("download.manager.dedup_wait"))
+        {
+            dedupResults = await dedupWaitTask.ConfigureAwait(false);
+        }
 
         if (waitTasks.Count > 0 && dedupResults.Any(r => !r))
         {
@@ -2707,17 +2730,22 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
+        using var batchProfile = OperationTimingProfile.MeasureCurrent("download.batch.total");
         var statusKey = chunk.StatusKey;
         // enqueue (no slot)
         SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
 
-        using var requestIdResponse = await SendQueueRequestAsync(
-            HttpMethod.Post,
-            LightlessFiles.RequestEnqueueFullPath(chunk.Items[0].DownloadUri, GetPreferredDownloadFormat()),
-            chunk.Items,
-            ct).ConfigureAwait(false);
+        Guid requestId;
+        using (OperationTimingProfile.MeasureCurrent("download.batch.queue_request"))
+        {
+            using var requestIdResponse = await SendQueueRequestAsync(
+                HttpMethod.Post,
+                LightlessFiles.RequestEnqueueFullPath(chunk.Items[0].DownloadUri, GetPreferredDownloadFormat()),
+                chunk.Items,
+                ct).ConfigureAwait(false);
 
-        var requestId = await ReadRequestIdResponseAsync(requestIdResponse, chunk.Items.Count, ct).ConfigureAwait(false);
+            requestId = await ReadRequestIdResponseAsync(requestIdResponse, chunk.Items.Count, ct).ConfigureAwait(false);
+        }
 
         var blockFile = _fileDbManager.GetCacheFilePath(requestId.ToString("N"), "blk");
         var fi = new FileInfo(blockFile);
@@ -2730,7 +2758,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             var progress = CreateInlineProgress(bytes => AddTransferredBytes(session, statusKey, bytes));
 
             // Download slot held on get
-            await DownloadQueuedBlockFileAsync(session, statusKey, requestId, chunk.Items, blockFile, progress, ct).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("download.batch.transfer"))
+            {
+                await DownloadQueuedBlockFileAsync(session, statusKey, requestId, chunk.Items, blockFile, progress, ct).ConfigureAwait(false);
+            }
 
             // decompress if file exists
             if (!File.Exists(blockFile))
@@ -2748,8 +2779,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     try
                     {
-                        await DecompressBlockFileAsync(session, statusKey, blockFile, replacementLookup, textureOptimization, rawSizeLookup, fi.Name, token, skipDecimation)
-                            .ConfigureAwait(false);
+                        using (OperationTimingProfile.MeasureCurrent("download.batch.decompress_task"))
+                        {
+                            await DecompressBlockFileAsync(session, statusKey, blockFile, replacementLookup, textureOptimization, rawSizeLookup, fi.Name, token, skipDecimation)
+                                .ConfigureAwait(false);
+                        }
                     }
                     finally
                     {
@@ -2803,6 +2837,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         IProgress<long> progress,
         CancellationToken ct)
     {
+        using var directTransferProfile = OperationTimingProfile.MeasureCurrent("download.direct.transfer");
         var hasCandidates = BuildCandidates(directDownload.HasFileDirectUrls);
         var pullCandidates = BuildCandidates(directDownload.PullThroughDirectUrls);
         var slowSettings = BuildSlowDownloadSettings();
@@ -3055,6 +3090,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         TextureDownloadOptimizationSession textureOptimization)
     {
+        using var derivedProfile = OperationTimingProfile.MeasureCurrent("download.direct.derived");
         if (!ShouldUseXuastcDerivedDirect(directDownload, replacement, out var derivedFile))
         {
             return false;
@@ -3232,6 +3268,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
+        using var directProfile = OperationTimingProfile.MeasureCurrent("download.direct.total");
         if (!ShouldUseDirectDownloads())
         {
             Logger.LogWarning("{hash}: Direct download not usable (direct disabled); failing.", directDownload.Hash);
@@ -3285,6 +3322,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 decompressionLimiter,
                 async token =>
                 {
+                    using var decodeProfile = OperationTimingProfile.MeasureCurrent("download.direct.decode");
                     await using var mutationLease = await _assetReadinessService
                         .AcquireMutationLeaseAsync(directDownload.Hash, repl.Extension, token)
                         .ConfigureAwait(false);
@@ -3676,6 +3714,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         string? validatedContentHash = null,
         bool completeOwnedDownload = true)
     {
+        using var persistProfile = OperationTimingProfile.MeasureCurrent("download.persist");
         var fi = new FileInfo(filePath);
         var persisted = false;
 
@@ -3754,8 +3793,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     {
         var task = Task.Run(async () =>
         {
+            var limiterWaitStarted = OperationTimingProfile.GetTimestamp();
             await using (await limiter.AcquireAsync(ct).ConfigureAwait(false))
             {
+                OperationTimingProfile.Current?.RecordElapsed("download.decode_limiter_wait", limiterWaitStarted);
                 await work(ct).ConfigureAwait(false);
             }
         }, ct);
@@ -3780,8 +3821,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
                 try
                 {
+                    var limiterWaitStarted = OperationTimingProfile.GetTimestamp();
                     await using (await limiter.AcquireAsync(ct).ConfigureAwait(false))
                     {
+                        OperationTimingProfile.Current?.RecordElapsed("download.decode_limiter_wait", limiterWaitStarted);
                         await work(ct).ConfigureAwait(false);
                     }
                 }

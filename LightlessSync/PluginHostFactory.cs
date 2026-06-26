@@ -241,6 +241,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<IpcManager>(),
             sp.GetRequiredService<DalamudUtilService>(),
+            sp.GetRequiredService<ActorDrawReadinessService>(),
             sp.GetRequiredService<CharaDataConfigService>(),
             sp.GetRequiredService<CharaDataNearbyManager>(),
             sp.GetRequiredService<CharaDataCharacterHandler>(),
@@ -314,6 +315,12 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<DrawObjectTrackingService>()));
 
+        services.AddSingleton(sp => new ActorDrawReadinessService(
+            framework,
+            clientState,
+            sp.GetRequiredService<ActorObjectService>(),
+            sp.GetRequiredService<DrawObjectTrackingService>()));
+
         services.AddSingleton(sp => new DalamudUtilService(
             sp.GetRequiredService<ILogger<DalamudUtilService>>(),
             clientState,
@@ -326,7 +333,6 @@ internal static class PluginHostFactory
             gameConfig,
             playerState,
             sp.GetRequiredService<ActorObjectService>(),
-            sp.GetRequiredService<DrawObjectTrackingService>(),
             sp.GetRequiredService<BlockedCharacterHandler>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
@@ -337,6 +343,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PairManager>();
         services.AddSingleton<PairPauseService>();
         services.AddSingleton<PairPerformanceMetricsCache>();
+        services.AddSingleton<PairRedrawEventTracker>();
         services.AddSingleton<PairUiService>();
         services.AddSingleton<TextureIconService>();
         services.AddSingleton(sp => new PairHandlerFactory(
@@ -348,6 +355,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PluginWarningNotificationService>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<ActorObjectService>(),
+            sp.GetRequiredService<ActorDrawReadinessService>(),
             framework,
             sp.GetRequiredService<IHostApplicationLifetime>(),
             sp.GetRequiredService<FileCacheManager>(),
@@ -363,7 +371,8 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PapAnimationService>(),
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<BlacklistService>(),
-            sp.GetRequiredService<SoundActivityMonitor>()));
+            sp.GetRequiredService<SoundActivityMonitor>(),
+            sp.GetRequiredService<PairRedrawEventTracker>()));
 
         services.AddSingleton(sp => new DtrEntry(
             sp.GetRequiredService<ILogger<DtrEntry>>(),
@@ -746,7 +755,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PairUiService>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<LightlessProfileManager>(),
-            sp.GetRequiredService<ActorObjectService>(),
             sp.GetRequiredService<LightFinderPlateHandler>()));
 
         services.AddScoped<IPopupHandler, BanUserPopupHandler>();
@@ -765,6 +773,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<IpcManager>(),
             sp.GetRequiredService<TransientResourceManager>(),
             sp.GetRequiredService<DrawObjectTrackingService>(),
+            sp.GetRequiredService<ActorDrawReadinessService>(),
             sp.GetRequiredService<FileCacheManager>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<AnimationRuntimeCacheManager>(),
@@ -839,6 +848,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());
+        services.AddHostedService(sp => sp.GetRequiredService<ActorDrawReadinessService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessMediator>());
         services.AddHostedService(sp => sp.GetRequiredService<ZoneChatService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());

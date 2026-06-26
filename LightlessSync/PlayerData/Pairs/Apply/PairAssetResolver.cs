@@ -214,7 +214,8 @@ internal sealed class PairAssetResolver
                         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
                         {
                             hashState.UpdateSourcePath(string.Empty);
-                            if (!TryResolveActualCachePath(hashState, hash, item, out sourcePath))
+                            if (!TryResolveDerivedTexturePath(hash, item, out sourcePath)
+                                && !TryResolveActualCachePath(hashState, hash, item, out sourcePath))
                             {
                                 MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
                                 continue;
@@ -236,6 +237,7 @@ internal sealed class PairAssetResolver
                             continue;
                         }
 
+                        TrackMaterialIfNeeded(item, resolvedPath);
                         session.SetWorkItemState(item, PairAssetResolutionStatus.Resolved, resolvedPath);
                     }
                 });
@@ -466,6 +468,16 @@ internal sealed class PairAssetResolver
         }
     }
 
+    private void TrackMaterialIfNeeded(PairAssetResolutionWorkItem item, string resolvedPath)
+    {
+        if (!item.GamePathExtension.Equals(".mtrl", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _textureDownscaleService.TrackStoredMaterial(item.GamePath, resolvedPath);
+    }
+
     private bool TryResolveForcedOriginalPath(
         PairAssetResolutionPassCache passCache,
         PairAssetHashResolutionState hashState,
@@ -551,6 +563,21 @@ internal sealed class PairAssetResolver
             _logger.LogTrace(ex, "Failed to recreate cache entry for hash {Hash} at {Path}", hash, candidatePath);
         }
 
+        return true;
+    }
+
+    private bool TryResolveDerivedTexturePath(
+        string hash,
+        PairAssetResolutionWorkItem item,
+        out string resolvedPath)
+    {
+        resolvedPath = string.Empty;
+        if (!item.IsTexturePath || !_textureDerivedCacheService.TryGetExistingXuastcPath(hash, out var derivedPath))
+        {
+            return false;
+        }
+
+        resolvedPath = derivedPath;
         return true;
     }
 

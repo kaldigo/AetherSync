@@ -77,7 +77,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
             return;
         }
 
-        ResetForSessionChange(clearPendingUsers: false);
+        ResetForSessionChange(clearPendingUsers: true);
         ReplaceVisibleUsersSnapshot(visibleUsers);
     }
 

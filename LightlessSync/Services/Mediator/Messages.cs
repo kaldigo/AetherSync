@@ -182,6 +182,7 @@ public record TargetPairMessage(Pair Pair) : MessageBase;
 public record PairFocusCharacterMessage(Pair Pair) : SameThreadMessage;
 public record ModelDecimationCompletedMessage(string Hash, string SourcePath) : MessageBase;
 public record PairOnlineMessage(PairUniqueIdentifier PairIdent) : MessageBase;
+public record PairOutboundFullResendRequestedMessage(PairUniqueIdentifier PairIdent, string Reason) : MessageBase;
 public record CombatStartMessage : MessageBase;
 public record CombatEndMessage : MessageBase;
 public record PerformanceStartMessage : MessageBase;

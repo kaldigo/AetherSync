@@ -3,8 +3,10 @@ using K4os.Compression.LZ4.Legacy;
 using LightlessSync.API.Data;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
@@ -20,6 +22,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 {
     private readonly ApiController _apiController;
     private readonly CharaDataConfigService _configService;
+    private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly CharaDataFileHandler _fileHandler;
     private readonly IpcManager _ipcManager;
@@ -42,6 +45,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     internal CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
         CharaDataFileHandler charaDataFileHandler,
         LightlessMediator lightlessMediator, IpcManager ipcManager, DalamudUtilService dalamudUtilService,
+        ActorDrawReadinessService actorDrawReadiness,
         CharaDataConfigService charaDataConfigService, CharaDataNearbyManager charaDataNearbyManager,
         CharaDataCharacterHandler charaDataCharacterHandler, PairUiService pairUiService) : base(logger, lightlessMediator)
     {
@@ -49,6 +53,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         _fileHandler = charaDataFileHandler;
         _ipcManager = ipcManager;
         _dalamudUtilService = dalamudUtilService;
+        _actorDrawReadiness = actorDrawReadiness;
         _configService = charaDataConfigService;
         _nearbyManager = charaDataNearbyManager;
         _characterHandler = charaDataCharacterHandler;
@@ -835,16 +840,31 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
             DataApplicationProgress = "Applying Penumbra information";
             penumbraCollection = await _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, metaInfo.Uploader.UID + metaInfo.Id).ConfigureAwait(false);
-            var idx = await _dalamudUtilService.RunOnFrameworkThread(() => tempHandler.GetGameObject()?.ObjectIndex).ConfigureAwait(false) ?? 0;
-            await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, idx).ConfigureAwait(false);
-            await _ipcManager.Penumbra.SetTemporaryModsAsync(Logger, applicationId, penumbraCollection, modPaths).ConfigureAwait(false);
-            await _ipcManager.Penumbra.SetManipulationDataAsync(Logger, applicationId, penumbraCollection, manipData ?? string.Empty).ConfigureAwait(false);
+            var objectIndex = await _dalamudUtilService.RunOnFrameworkThread(() => tempHandler.GetGameObject()?.ObjectIndex).ConfigureAwait(false) ?? 0;
+            await _ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
+                Logger,
+                applicationId,
+                new PenumbraTemporaryCollectionState(
+                    penumbraCollection,
+                    objectIndex,
+                    AssignCollection: true,
+                    ModPaths: modPaths,
+                    UpdateModPaths: true,
+                    ManipulationData: manipData ?? string.Empty,
+                    UpdateManipulationData: true)).ConfigureAwait(false);
 
             Logger.LogTrace("[{appId}] Applying Glamourer data and Redrawing", applicationId);
             DataApplicationProgress = "Applying Glamourer and redrawing Character";
             await _ipcManager.Glamourer.ApplyAllAsync(Logger, tempHandler, glamourerData, applicationId, token).ConfigureAwait(false);
             await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, token).ConfigureAwait(false);
-            await _dalamudUtilService.WaitWhileCharacterIsDrawing(Logger, tempHandler, applicationId, ct: token).ConfigureAwait(false);
+            await _actorDrawReadiness
+                .WaitUntilNotDrawingAsync(
+                    Logger,
+                    tempHandler,
+                    applicationId,
+                    ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
+                    token)
+                .ConfigureAwait(false);
             Logger.LogTrace("[{appId}] Removing collection", applicationId);
             await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection).ConfigureAwait(false);
 

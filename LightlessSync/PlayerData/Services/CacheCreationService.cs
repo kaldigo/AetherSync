@@ -1,4 +1,4 @@
-using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
+﻿using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.FileCache;
@@ -643,7 +643,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
                 if (_activeImmediateFragmentRefreshKinds.Contains(objectKind))
                 {
-                    Logger.LogTrace("Skipping repeated immediate state reseed for {obj} while rebuild is already running", objectKind);
+                    Logger.LogTrace("Queueing repeat immediate state reseed for {obj} after active rebuild", objectKind);
+                    _pendingImmediateFragmentRefreshKinds.Add(objectKind);
+                    addedKinds++;
                     continue;
                 }
 

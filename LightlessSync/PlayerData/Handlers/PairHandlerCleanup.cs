@@ -1,6 +1,7 @@
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services;
+using LightlessSync.Services.ActorTracking;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -151,7 +152,14 @@ internal sealed partial class PairHandler
             try
             {
                 await owner._ipcManager.Penumbra.RedrawAsync(owner.Logger, handler, applicationId, token).ConfigureAwait(false);
-                var drawCompleted = await owner._dalamudUtil.WaitWhileCharacterIsDrawing(owner.Logger, handler, applicationId, 10000, token).ConfigureAwait(false);
+                var drawCompleted = await owner._actorDrawReadiness
+                    .WaitUntilNotDrawingAsync(
+                        owner.Logger,
+                        handler,
+                        applicationId,
+                        ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(10000),
+                        token)
+                    .ConfigureAwait(false);
                 if (!drawCompleted)
                 {
                     owner.Logger.LogWarning("[{applicationId}] Redraw safety draw wait did not complete for {name} ({user}), skipping temp collection removal", applicationId, name, alias);

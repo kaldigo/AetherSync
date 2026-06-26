@@ -42,6 +42,7 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
         Mediator.Subscribe<ConnectedMessage>(this, _ => HandleConnected());
         Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnected());
         Mediator.Subscribe<PairOnlineMessage>(this, HandlePairOnline);
+        Mediator.Subscribe<PairOutboundFullResendRequestedMessage>(this, HandlePairOutboundFullResendRequested);
     }
 
     private void HandleConnected()
@@ -64,13 +65,19 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
     }
 
     private void HandlePairOnline(PairOnlineMessage message)
+        => RequestFullResendForPair(message.PairIdent, $"visible online pair {message.PairIdent.UserId}");
+
+    private void HandlePairOutboundFullResendRequested(PairOutboundFullResendRequestedMessage message)
+        => RequestFullResendForPair(message.PairIdent, message.Reason);
+
+    private void RequestFullResendForPair(PairUniqueIdentifier pairIdent, string reason)
     {
         if (!_apiController.IsConnected)
         {
             return;
         }
 
-        var pair = _pairManager.GetPairByUID(message.PairIdent.UserId);
+        var pair = _pairManager.GetPairByUID(pairIdent.UserId);
         if (pair is null || !_pairManager.IsVisibleOutboundSyncTarget(pair))
         {
             return;
@@ -78,10 +85,10 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
 
         if (Logger.IsEnabled(LogLevel.Debug))
         {
-            Logger.LogDebug("Requesting full outbound resend to visible online pair {uid}", message.PairIdent.UserId);
+            Logger.LogDebug("Requesting full outbound resend to visible pair {uid} after {reason}", pairIdent.UserId, reason);
         }
 
-        _pushPump.RequestFullResend([pair.UserData], $"visible online pair {message.PairIdent.UserId}");
+        _pushPump.RequestFullResend([pair.UserData], reason);
     }
 
     private (List<UserData> VisibleUsers, List<UserData> NewVisibleUsers) CaptureVisibleUsers(bool commitSnapshot)

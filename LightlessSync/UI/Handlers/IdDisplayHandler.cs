@@ -150,7 +150,6 @@ public class IdDisplayHandler
             float rowRightLimit = 0f;
             Vector2 nameRectMin;
             Vector2 nameRectMax;
-            float rowTopForStats = 0f;
             float frameHeightForStats = 0f;
 
             using (ImRaii.PushFont(font, textIsUid))
@@ -226,11 +225,7 @@ public class IdDisplayHandler
                 }
             }
 
-            {
-                var style = ImGui.GetStyle();
-                frameHeightForStats = ImGui.GetFrameHeight();
-                rowTopForStats = nameRectMin.Y - style.FramePadding.Y;
-            }
+            frameHeightForStats = ImGui.GetFrameHeight();
 
             var hoveredName = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
 
@@ -316,7 +311,8 @@ public class IdDisplayHandler
                     var metricsFont = ImGui.GetFont();
                     var fontSize = ImGui.GetFontSize() * compactFontScale;
                     var textSize = ImGui.CalcTextSize(performanceText) * compactFontScale;
-                    var textPos = new Vector2(targetX, rowTopForStats + MathF.Max((frameHeightForStats - fontSize) * 0.5f, 0f));
+                    var nameHeight = MathF.Max(nameRectMax.Y - nameRectMin.Y, fontSize);
+                    var textPos = new Vector2(targetX, nameRectMin.Y + MathF.Max((nameHeight - textSize.Y) * 0.5f, 0f));
                     ImGui.GetWindowDrawList().AddText(metricsFont, fontSize, textPos, ImGui.GetColorU32(ImGuiCol.TextDisabled), performanceText);
 
                     if (wasTruncated)

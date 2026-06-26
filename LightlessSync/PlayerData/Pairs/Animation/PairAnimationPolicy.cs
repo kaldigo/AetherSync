@@ -22,7 +22,7 @@ internal sealed partial class PairAnimationPolicy : IPairAnimationPolicy, IDispo
         Dictionary<(string GamePath, string? Hash), string> papOnly,
         CancellationToken token)
         => _getLogIdentifier != null
-            ? StripIncompatiblePapCoreAsync(handlerForApply, desiredData, modApplyState, papOnly, token)
+            ? StripIncompatiblePapCoreAsync(desiredData, modApplyState, papOnly, token)
             : throw new InvalidOperationException("Incoming animation policy not configured");
 
     public Task VerifyOutgoingPlayerAnimationBonesAsync(

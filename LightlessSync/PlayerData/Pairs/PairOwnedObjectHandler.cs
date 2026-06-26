@@ -754,15 +754,16 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         var lastDrawCondition = NativeObjectDrawCondition.ObjectZero;
         while (!token.IsCancellationRequested)
         {
+            if (_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
+            {
+                timeoutAt = Environment.TickCount64 + OwnedObjectDrawWaitTimeoutMs + OwnedObjectFullyLoadedTimeoutMs;
+                await Task.Delay(OwnedObjectApplyPollInterval, token).ConfigureAwait(false);
+                continue;
+            }
+
             if (!CanApply() || _getPlayerAddress() == nint.Zero)
             {
                 return false;
-            }
-
-            if (_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
-            {
-                await Task.Delay(OwnedObjectApplyPollInterval, token).ConfigureAwait(false);
-                continue;
             }
 
             var currentAddress = GetRenderedAddressOrZero();

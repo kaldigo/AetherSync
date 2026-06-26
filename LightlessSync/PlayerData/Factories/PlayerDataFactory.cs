@@ -28,6 +28,7 @@ internal class PlayerDataFactory
     private readonly PapAnimationService _papAnimationService;
     private readonly TransientResourceManager _transientResourceManager;
     private readonly DrawObjectTrackingService _drawObjectTracking;
+    private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly IPairAnimationPolicy _animationPolicy;
 
     // Transient resolved entries threshold
@@ -48,6 +49,7 @@ internal class PlayerDataFactory
         IpcManager ipcManager,
         TransientResourceManager transientResourceManager,
         DrawObjectTrackingService drawObjectTracking,
+        ActorDrawReadinessService actorDrawReadiness,
         FileCacheManager fileReplacementFactory,
         PerformanceCollectorService performanceCollector,
         AnimationRuntimeCacheManager animationRuntimeCacheManager,
@@ -60,6 +62,7 @@ internal class PlayerDataFactory
         _ipcManager = ipcManager;
         _transientResourceManager = transientResourceManager;
         _drawObjectTracking = drawObjectTracking;
+        _actorDrawReadiness = actorDrawReadiness;
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
         _papAnimationService = papAnimationService;
@@ -299,7 +302,14 @@ internal class PlayerDataFactory
 
         var waitRecordingTask = _transientResourceManager.WaitForRecording(ct);
 
-        await _dalamudUtil.WaitWhileCharacterIsDrawing(_logger, playerRelatedObject, Guid.NewGuid(), 30000, ct: ct)
+        await _actorDrawReadiness
+            .WaitUntilNotDrawingAsync(
+                _logger,
+                playerRelatedObject,
+                Guid.NewGuid(),
+                ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000),
+                ct,
+                () => _dalamudUtil.IsAnythingDrawing)
             .ConfigureAwait(false);
 
         // get all remaining paths and resolve them

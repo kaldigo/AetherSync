@@ -36,7 +36,6 @@ internal sealed partial class PapHavokRuntimeService
     {
         private bool _disposed;
         private hkResource* _resource;
-        private string _tempInputPath = string.Empty;
 
         /// <summary>
         /// AllocatedHandles holds memory allocations made when processing _resource.
@@ -57,12 +56,12 @@ internal sealed partial class PapHavokRuntimeService
 
         /// <summary>
         /// Loads an HKX resource from PAP bytes, extracts the animation container, and tracks
-        /// the resource and temp file for cleanup. Combines TryLoadHavokResourceFromBytes +
+        /// the resource for cleanup. Combines TryLoadHavokResourceFromBytes +
         /// TryGetHavokAnimationContainer into one call.
         /// </summary>
-        public bool TryLoadPapResource(byte[] papHavokBytes, string tempFilePrefix, out string failureReason)
+        public bool TryLoadPapResource(byte[] papHavokBytes, out string failureReason)
         {
-            if (!TryLoadHavokResourceFromBytes(papHavokBytes, tempFilePrefix, out _tempInputPath, out _resource, out failureReason))
+            if (!TryLoadHavokResourceFromBytes(papHavokBytes, out _resource, out failureReason))
                 return false;
 
             if (!TryGetHavokAnimationContainer(_resource, out var rootContainer, out var animContainer, out failureReason))
@@ -88,7 +87,6 @@ internal sealed partial class PapHavokRuntimeService
                     Marshal.FreeHGlobal(handle);
             }
 
-            DeleteTempFile(_tempInputPath);
             DeleteTempFile(TempOutputPath);
         }
     }
@@ -385,17 +383,11 @@ internal sealed partial class PapHavokRuntimeService
             return null;
         }
 
-        var tempHkxPath = string.Empty;
         hkResource* resource = null;
 
         try
         {
-            if (!TryLoadHavokResourceFromBytes(
-                    havokData,
-                    "lightless_sklb",
-                    out tempHkxPath,
-                    out resource,
-                    out failureReason))
+            if (!TryLoadHavokResourceFromBytes(havokData, out resource, out failureReason))
             {
                 return null;
             }
@@ -446,8 +438,6 @@ internal sealed partial class PapHavokRuntimeService
         {
             if (resource != null)
                 ((hkReferencedObject*)resource)->RemoveReference();
-
-            DeleteTempFile(tempHkxPath);
         }
     }
 
@@ -782,7 +772,7 @@ internal sealed partial class PapHavokRuntimeService
                 out var targetSkeletons,
                 out var failureReason))
         {
-            return Enumerable.Repeat(new PapValidationResult(false, failureReason), papMetadataEntries.Count).ToArray();
+            return CreateRepeatedResult(new PapValidationResult(false, failureReason), papMetadataEntries.Count);
         }
 
         var results = new PapValidationResult[papMetadataEntries.Count];
@@ -822,6 +812,46 @@ internal sealed partial class PapHavokRuntimeService
             out var reason)
             ? new PapTargetFitResult(true, PapAlreadyFitsIncomingTargetStateReason)
             : new PapTargetFitResult(false, reason);
+    }
+
+    internal IReadOnlyList<PapTargetFitResult> CheckPapsFitTargetSkeletonsOnFrameworkThread(
+        IReadOnlyList<PapMetadata> papMetadataEntries,
+        IReadOnlyCollection<AnimationSkeletonSourceFile> incomingSklbFiles,
+        IReadOnlyCollection<string> fallbackVanillaSkeletonGamePaths,
+        string targetSkeletonSignature)
+    {
+        if (papMetadataEntries.Count == 0)
+            return Array.Empty<PapTargetFitResult>();
+
+        if (!TryGetTargetSkeletonDefinitions(
+                incomingSklbFiles,
+                fallbackVanillaSkeletonGamePaths,
+                targetSkeletonSignature,
+                out var targetSkeletons,
+                out var failureReason))
+        {
+            return CreateRepeatedResult(new PapTargetFitResult(false, failureReason), papMetadataEntries.Count);
+        }
+
+        var results = new PapTargetFitResult[papMetadataEntries.Count];
+        for (var i = 0; i < papMetadataEntries.Count; i++)
+        {
+            results[i] = PapValidationUtility.DoesPapFitTargetSkeletonsAsIs(
+                    papMetadataEntries[i],
+                    targetSkeletons,
+                    out var reason)
+                ? new PapTargetFitResult(true, PapAlreadyFitsIncomingTargetStateReason)
+                : new PapTargetFitResult(false, reason);
+        }
+
+        return results;
+    }
+
+    private static T[] CreateRepeatedResult<T>(T result, int count)
+    {
+        var results = new T[count];
+        Array.Fill(results, result);
+        return results;
     }
 
     internal unsafe PapHavokRebuildResult TryRebuildPapHavokForIncomingSkeletonOnFrameworkThread(
@@ -968,7 +998,7 @@ internal sealed partial class PapHavokRuntimeService
                 return true;
             }
 
-            if (!scope.TryLoadPapResource(papHavokBytes, "lightless_pap_in", out var loadReason))
+            if (!scope.TryLoadPapResource(papHavokBytes, out var loadReason))
                 return new PapHavokRebuildResult(false, false, null, loadReason);
 
             var container = scope.RootContainer;
@@ -1062,7 +1092,8 @@ internal sealed partial class PapHavokRuntimeService
                 allowInterleavedTrackStrip,
                 maxHavokBindingIndex),
             cancellationToken,
-            $"rebuild PAP HKX {hash}");
+            $"rebuild PAP HKX {hash}",
+            "penumbra.havok.pap_rebuild");
 
 #if DEBUG
     /// <summary>
@@ -1077,7 +1108,8 @@ internal sealed partial class PapHavokRuntimeService
         => RunOnHavokWorkerAsync(
             () => DebugStripPapToMaxBoneIndexOnFrameworkThread(inputPapPath, outputPapPath, maxBoneCount),
             cancellationToken,
-            "debug PAP strip");
+            "debug PAP strip",
+            "penumbra.havok.debug_strip");
 
     private unsafe string DebugStripPapToMaxBoneIndexOnFrameworkThread(
         string inputPapPath,
@@ -1102,7 +1134,7 @@ internal sealed partial class PapHavokRuntimeService
         {
             TryCacheLocalPlayerReferencePoses("debug");
 
-            if (!scope.TryLoadPapResource(papHavokBytes, "lightless_debug_pap_in", out reason))
+            if (!scope.TryLoadPapResource(papHavokBytes, out reason))
                 return $"Failed to load HKX: {reason}";
 
             var animContainer = scope.AnimationContainer;
@@ -2044,22 +2076,14 @@ internal sealed partial class PapHavokRuntimeService
 
     private static unsafe bool TryLoadHavokResourceFromBytes(
         byte[] havokBytes,
-        string tempFilePrefix,
-        out string tempHkxPath,
         out hkResource* resource,
         out string failureReason)
     {
-        tempHkxPath = Path.Combine(Path.GetTempPath(), $"{tempFilePrefix}_{Guid.NewGuid():N}.hkx");
         resource = null;
         failureReason = string.Empty;
 
-        IntPtr pathAnsi = IntPtr.Zero;
-
         try
         {
-            File.WriteAllBytes(tempHkxPath, havokBytes);
-            pathAnsi = Marshal.StringToHGlobalAnsi(tempHkxPath);
-
             hkSerializeUtil.LoadOptions loadOptions = default;
             loadOptions.TypeInfoRegistry = hkBuiltinTypeRegistry.Instance()->GetTypeInfoRegistry();
             loadOptions.ClassNameRegistry = hkBuiltinTypeRegistry.Instance()->GetClassNameRegistry();
@@ -2069,12 +2093,12 @@ internal sealed partial class PapHavokRuntimeService
             };
 
             hkSerializeUtil.LoadOptions* pOpts = &loadOptions;
-            resource = hkSerializeUtil.LoadFromFile((byte*)pathAnsi, errorResult: null, pOpts);
+            fixed (byte* data = havokBytes)
+                resource = hkSerializeUtil.LoadFromBuffer(data, havokBytes.Length, errorResult: null, pOpts);
+
             if (resource == null)
             {
                 failureReason = "Could not load Havok resource";
-                DeleteTempFile(tempHkxPath);
-                tempHkxPath = string.Empty;
                 return false;
             }
 
@@ -2083,14 +2107,7 @@ internal sealed partial class PapHavokRuntimeService
         catch (Exception ex)
         {
             failureReason = $"Could not load Havok resource: {ex.GetType().Name}";
-            DeleteTempFile(tempHkxPath);
-            tempHkxPath = string.Empty;
             return false;
-        }
-        finally
-        {
-            if (pathAnsi != IntPtr.Zero)
-                Marshal.FreeHGlobal(pathAnsi);
         }
     }
 

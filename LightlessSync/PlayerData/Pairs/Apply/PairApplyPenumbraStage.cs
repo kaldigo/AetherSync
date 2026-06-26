@@ -1,5 +1,7 @@
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -45,7 +47,16 @@ internal sealed class PairApplyPenumbraStage(
             return new PairApplyPenumbraStageResult(false, null);
         }
 
-        var objectIndex = await dalamudUtil.RunOnFrameworkThread(() => handlerForApply.GetGameObject()?.ObjectIndex).ConfigureAwait(false);
+        int? objectIndex;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.object_index"))
+        {
+            objectIndex = request.PreparedTarget.Matches(handlerForApply)
+                ? request.PreparedTarget.ObjectIndex
+                : await dalamudUtil
+                    .RunOnFrameworkThread<int?>(() => handlerForApply.GetGameObject() is { } gameObject ? gameObject.ObjectIndex : null)
+                    .ConfigureAwait(false);
+        }
+
         if (objectIndex is null)
         {
             logger.LogDebug("[{applicationId}] Unable to resolve object index for {handler} before penumbra apply",
@@ -55,14 +66,25 @@ internal sealed class PairApplyPenumbraStage(
             return new PairApplyPenumbraStageResult(false, null);
         }
 
-        runtime.SplitPapMappings(moddedPaths, out var withoutPap, out var papOnly);
+        Dictionary<string, string> withoutPap;
+        Dictionary<(string GamePath, string? Hash), string> papOnly;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.pap_split"))
+        {
+            runtime.SplitPapMappings(moddedPaths, out withoutPap, out papOnly);
+        }
+
         var appliedModdedPaths = withoutPap;
 
         if (papOnly.Count > 0)
         {
-            var removedPapCount = await animationPolicy
-                .StripIncompatiblePapAsync(handlerForApply, realization.DesiredData, modApplyState, papOnly, token)
-                .ConfigureAwait(false);
+            int removedPapCount;
+            using (OperationTimingProfile.MeasureCurrent("penumbra.pap_filter"))
+            {
+                removedPapCount = await animationPolicy
+                    .StripIncompatiblePapAsync(handlerForApply, realization.DesiredData, modApplyState, papOnly, token)
+                    .ConfigureAwait(false);
+            }
+
             if (removedPapCount > 0)
             {
                 logger.LogDebug("[{applicationId}] Removed {count} incompatible pap or sklb mappings for {handler}",
@@ -84,13 +106,27 @@ internal sealed class PairApplyPenumbraStage(
 
         token.ThrowIfCancellationRequested();
         logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
-        await ipcManager.Penumbra.ApplyTemporaryFilesForObjectAsync(
-            logger,
-            applicationId,
-            penumbraCollection,
-            objectIndex.Value,
-            appliedModdedPaths,
-            !modStateAlreadyApplied).ConfigureAwait(false);
+        bool applied;
+        using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_files"))
+        {
+            applied = await ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
+                logger,
+                applicationId,
+                new PenumbraTemporaryCollectionState(
+                    penumbraCollection,
+                    objectIndex.Value,
+                    AssignCollection: true,
+                    ModPaths: appliedModdedPaths,
+                    UpdateModPaths: !modStateAlreadyApplied,
+                    ManipulationData: null,
+                    UpdateManipulationData: false)).ConfigureAwait(false);
+        }
+
+        if (!applied)
+        {
+            runtime.CacheApplyState(consumedForceApplyMods, "Penumbra collection unavailable during temp file apply", "PenumbraUnavailable");
+            return new PairApplyPenumbraStageResult(false, null);
+        }
 
         if (modStateAlreadyApplied)
         {

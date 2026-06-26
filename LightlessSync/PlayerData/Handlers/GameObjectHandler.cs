@@ -102,24 +102,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private ushort[] MainHandData { get; set; } = new ushort[3];
     private ushort[] OffHandData { get; set; } = new ushort[3];
 
-    public async Task ActOnFrameworkAfterEnsureNoDrawAsync(Action<Dalamud.Game.ClientState.Objects.Types.ICharacter> act, CancellationToken token)
-    {
-        while (await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            EnsureLatestObjectState();
-            if (CurrentDrawCondition != DrawCondition.None) return true;
-            var gameObj = GetGameObject();
-            if (gameObj is Dalamud.Game.ClientState.Objects.Types.ICharacter chara)
-            {
-                act.Invoke(chara);
-            }
-            return false;
-        }).ConfigureAwait(false))
-        {
-            await Task.Delay(250, token).ConfigureAwait(false);
-        }
-    }
-
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {
         _dalamudUtil.EnsureIsOnFramework();
@@ -150,20 +132,23 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
     }
 
-    public async Task<bool> IsBeingDrawnRunOnFrameworkAsync()
-    {
-        return await _dalamudUtil.RunOnFrameworkThread(IsBeingDrawn).ConfigureAwait(false);
-    }
-
-    public async Task<bool> IsTargetBeingDrawnRunOnFrameworkAsync()
-    {
-        return await _dalamudUtil.RunOnFrameworkThread(IsTargetBeingDrawn).ConfigureAwait(false);
-    }
-
     public override string ToString()
     {
         var scope = _isPlayerRelated ? "Local" : "Other";
         return $"{scope}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
+    }
+
+    internal void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
+    {
+        if (runtimeState.Address == nint.Zero)
+            return;
+
+        ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
+        CurrentDrawCondition = MapDrawCondition(runtimeState.DrawCondition);
+        if (runtimeState.DrawCondition == NativeObjectDrawCondition.DrawObjectZero)
+        {
+            DrawObjectAddress = IntPtr.Zero;
+        }
     }
 
     private void CheckAndUpdateObject() => CheckAndUpdateObject(allowPublish: true);
@@ -369,12 +354,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
         if (_actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(Address, out var runtimeState))
         {
-            ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
-            CurrentDrawCondition = MapDrawCondition(runtimeState.DrawCondition);
-            if (runtimeState.DrawCondition == NativeObjectDrawCondition.DrawObjectZero)
-            {
-                DrawObjectAddress = IntPtr.Zero;
-            }
+            ApplyRuntimeState(runtimeState);
         }
         else
         {
@@ -434,8 +414,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return hasChanges;
     }
 
-    private bool IsCurrentGeneration(int gen) => gen == Volatile.Read(ref _generation);
-
     private void FrameworkUpdate()
     {
         try
@@ -446,26 +424,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Error during FrameworkUpdate of {this}", this);
-        }
-    }
-
-    private bool IsBeingDrawn()
-    {
-        EnsureLatestObjectState();
-        return _dalamudUtil.IsAnythingDrawing || CurrentDrawCondition != DrawCondition.None;
-    }
-
-    private bool IsTargetBeingDrawn()
-    {
-        EnsureLatestObjectState();
-        return CurrentDrawCondition != DrawCondition.None;
-    }
-
-    private void EnsureLatestObjectState()
-    {
-        if (!_isPlayerRelated || _haltProcessing || !_frameworkUpdateSubscribed)
-        {
-            CheckAndUpdateObject();
         }
     }
 

@@ -4,6 +4,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using ApiCharacterData = LightlessSync.API.Data.CharacterData;
@@ -19,10 +20,12 @@ internal readonly record struct PairRedrawQueueResult(
 internal sealed class PairRedrawManager(
     ILogger logger,
     IpcManager ipcManager,
-    DalamudUtilService dalamudUtil)
+    DalamudUtilService dalamudUtil,
+    PairRedrawEventTracker redrawEventTracker)
 {
     private const int DeferredTextureReapplyFrames = 5;
     private readonly Lock _lock = new();
+    private PairRedrawEventBaseline? _hardRedrawBaseline;
     private int _playerQueuedRedrawDepth;
     private PairRedrawDecision _nextApplyPlayerRedraw = PairRedrawDecision.None;
     private PairRedrawDecision _queuedPlayerRedraw = PairRedrawDecision.None;
@@ -53,6 +56,7 @@ internal sealed class PairRedrawManager(
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
             _queuedFashionAccessoryRedraw = false;
+            ClearHardRedrawBaselineUnsafe();
         }
     }
 
@@ -60,8 +64,32 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
+            if (_playerQueuedRedrawDepth == 0)
+            {
+                ClearHardRedrawBaselineUnsafe();
+            }
 
             _playerQueuedRedrawDepth++;
+        }
+    }
+
+    public void CaptureHardRedrawBaselineIfQueued(GameObjectHandler handler)
+    {
+        lock (_lock)
+        {
+            if (_queuedPlayerRedraw != PairRedrawDecision.HardRedraw)
+            {
+                return;
+            }
+        }
+
+        var baseline = redrawEventTracker.CaptureBaseline(handler);
+        lock (_lock)
+        {
+            if (_queuedPlayerRedraw == PairRedrawDecision.HardRedraw)
+            {
+                _hardRedrawBaseline = baseline.IsValid ? baseline : null;
+            }
         }
     }
 
@@ -84,6 +112,7 @@ internal sealed class PairRedrawManager(
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
             _queuedFashionAccessoryRedraw = false;
+            ClearHardRedrawBaselineUnsafe();
         }
     }
 
@@ -205,27 +234,37 @@ internal sealed class PairRedrawManager(
 
         if (playerDecision != PairRedrawDecision.None)
         {
-            await ExecutePlayerRedrawAsync(handler, playerDecision, applicationId, token).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("redraw.player"))
+            {
+                await ExecutePlayerRedrawAsync(handler, playerDecision, applicationId, token).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            ClearHardRedrawBaseline();
         }
 
-        if (redrawMinionOrMount)
+        using (OperationTimingProfile.MeasureCurrent("redraw.owned"))
         {
-            await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.MinionOrMount, applicationId, token).ConfigureAwait(false);
-        }
+            if (redrawMinionOrMount)
+            {
+                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.MinionOrMount, applicationId, token).ConfigureAwait(false);
+            }
 
-        if (redrawPet)
-        {
-            await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Pet, applicationId, token).ConfigureAwait(false);
-        }
+            if (redrawPet)
+            {
+                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Pet, applicationId, token).ConfigureAwait(false);
+            }
 
-        if (redrawCompanion)
-        {
-            await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Companion, applicationId, token).ConfigureAwait(false);
-        }
+            if (redrawCompanion)
+            {
+                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Companion, applicationId, token).ConfigureAwait(false);
+            }
 
-        if (redrawFashionAccessory)
-        {
-            await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.FashionAccessory, applicationId, token).ConfigureAwait(false);
+            if (redrawFashionAccessory)
+            {
+                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.FashionAccessory, applicationId, token).ConfigureAwait(false);
+            }
         }
 
         return playerDecision;
@@ -325,6 +364,7 @@ internal sealed class PairRedrawManager(
                 _queuedPetRedraw = false;
                 _queuedCompanionRedraw = false;
                 _queuedFashionAccessoryRedraw = false;
+                ClearHardRedrawBaselineUnsafe();
                 playerDecision = PairRedrawDecision.None;
                 redrawMinionOrMount = false;
                 redrawPet = false;
@@ -343,6 +383,11 @@ internal sealed class PairRedrawManager(
             _queuedPetRedraw = false;
             _queuedCompanionRedraw = false;
             _queuedFashionAccessoryRedraw = false;
+            if (playerDecision != PairRedrawDecision.HardRedraw)
+            {
+                ClearHardRedrawBaselineUnsafe();
+            }
+
             return playerDecision != PairRedrawDecision.None
                 || redrawMinionOrMount
                 || redrawPet
@@ -360,15 +405,111 @@ internal sealed class PairRedrawManager(
         switch (redrawDecision)
         {
             case PairRedrawDecision.HardRedraw:
-                await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                bool shouldIssue;
+                using (OperationTimingProfile.MeasureCurrent("redraw.hard_decision"))
+                {
+                    shouldIssue = ShouldIssueHardRedraw(handler, applicationId);
+                }
+
+                if (shouldIssue)
+                {
+                    using (OperationTimingProfile.MeasureCurrent("redraw.penumbra_direct"))
+                    {
+                        await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    OperationTimingProfile.CountCurrent("redraw.hard_skipped");
+                }
                 break;
             case PairRedrawDecision.DeferredSoftReapply:
-                await dalamudUtil.WaitForFrameworkFramesAsync(DeferredTextureReapplyFrames, token).ConfigureAwait(false);
-                await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                using (OperationTimingProfile.MeasureCurrent("redraw.deferred_wait"))
+                {
+                    await dalamudUtil.WaitForFrameworkFramesAsync(DeferredTextureReapplyFrames, token).ConfigureAwait(false);
+                }
+
+                using (OperationTimingProfile.MeasureCurrent("redraw.glamourer_reapply"))
+                {
+                    await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                }
                 break;
             case PairRedrawDecision.SoftReapply:
-                await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                using (OperationTimingProfile.MeasureCurrent("redraw.glamourer_reapply"))
+                {
+                    await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                }
                 break;
+        }
+    }
+
+    private bool ShouldIssueHardRedraw(GameObjectHandler handler, Guid applicationId)
+    {
+        var baseline = ConsumeHardRedrawBaseline();
+        if (baseline is not { } captured)
+        {
+            logger.LogTrace("[{applicationId}] HardRedraw proceeding: no Penumbra redraw event baseline captured", applicationId);
+            return true;
+        }
+
+        var observation = redrawEventTracker.ObserveRedrawAfter(captured, handler);
+        if (observation.HasEventAfterBaseline)
+        {
+            LogHardRedrawSkipped(handler, applicationId, observation, "already recorded");
+            return false;
+        }
+
+        logger.LogDebug(
+            "[{applicationId}] HardRedraw fallback: no usable Penumbra redraw event observed, issuing Lightless hard redraw ({handler}, status={Status}, baselineAddress={BaselineAddress:X}, baselineIndex={BaselineIndex}, currentAddress={CurrentAddress:X}, currentIndex={CurrentIndex}, baselineSeq={BaselineSequence}, latestSeq={LatestSequence})",
+            applicationId,
+            handler,
+            observation.Status,
+            captured.Address,
+            captured.ObjectIndex,
+            observation.CurrentAddress,
+            observation.CurrentObjectIndex,
+            captured.Sequence,
+            observation.LatestSequence);
+        return true;
+    }
+
+    private void LogHardRedrawSkipped(
+        GameObjectHandler handler,
+        Guid applicationId,
+        PairRedrawEventObservation observation,
+        string reason)
+    {
+        logger.LogDebug(
+            "[{applicationId}] HardRedraw skipped: Penumbra redraw event {Reason} ({handler}, baselineAddress={BaselineAddress:X}, baselineIndex={BaselineIndex}, currentAddress={CurrentAddress:X}, currentIndex={CurrentIndex}, baselineSeq={BaselineSequence}, latestSeq={LatestSequence})",
+            applicationId,
+            reason,
+            handler,
+            observation.Baseline.Address,
+            observation.Baseline.ObjectIndex,
+            observation.CurrentAddress,
+            observation.CurrentObjectIndex,
+            observation.Baseline.Sequence,
+            observation.LatestSequence);
+    }
+
+    private void ClearHardRedrawBaseline()
+    {
+        lock (_lock)
+        {
+            ClearHardRedrawBaselineUnsafe();
+        }
+    }
+
+    private void ClearHardRedrawBaselineUnsafe()
+        => _hardRedrawBaseline = null;
+
+    private PairRedrawEventBaseline? ConsumeHardRedrawBaseline()
+    {
+        lock (_lock)
+        {
+            var baseline = _hardRedrawBaseline;
+            ClearHardRedrawBaselineUnsafe();
+            return baseline;
         }
     }
 
@@ -382,5 +523,4 @@ internal sealed class PairRedrawManager(
             .RedrawIfRenderedAsync(objectKind, applicationId, token)
             .ConfigureAwait(false);
     }
-
 }

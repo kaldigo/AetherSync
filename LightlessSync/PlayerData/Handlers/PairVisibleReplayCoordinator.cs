@@ -183,6 +183,7 @@ internal sealed class PairVisibleReplayCoordinator
 
             if (_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
             {
+                timeoutAt = Environment.TickCount64 + _fullyLoadedTimeoutMs;
                 await Task.Delay(100, token).ConfigureAwait(false);
                 continue;
             }
