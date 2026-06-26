@@ -6,7 +6,6 @@ using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
-using System.Diagnostics;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
@@ -162,9 +161,8 @@ public sealed class PenumbraCollections : PenumbraBase
         string manipulationData,
         string label)
     {
-        var stopwatch = Stopwatch.StartNew();
+        var stopwatch = OperationTimingProfile.StartStopwatch();
         var result = _addTemporaryMod.Invoke(modName, collectionId, modPaths, manipulationData, 0);
-        stopwatch.Stop();
 
         var logLevel = stopwatch.Elapsed >= TemporaryModApplyWarningThreshold
             ? LogLevel.Warning

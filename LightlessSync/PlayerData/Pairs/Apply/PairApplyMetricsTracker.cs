@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
@@ -124,6 +123,9 @@ internal sealed class PairApplyMetricsTracker(
 
     public PairApplyMetricScope BeginStage(PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
     {
+        if (!isProfileEnabled())
+            return default;
+
         return new PairApplyMetricScope(this, lane, applicationBase, stage);
     }
 
@@ -235,11 +237,11 @@ internal sealed class PairApplyMetricsTracker(
 
     internal readonly struct PairApplyMetricScope : IDisposable
     {
-        private readonly PairApplyMetricsTracker _owner;
+        private readonly PairApplyMetricsTracker? _owner;
         private readonly PairApplyLane _lane;
         private readonly Guid _applicationBase;
         private readonly PairApplyMetricStage _stage;
-        private readonly Stopwatch _stopwatch;
+        private readonly ValueStopwatch _stopwatch;
 
         public PairApplyMetricScope(PairApplyMetricsTracker owner, PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
         {
@@ -247,13 +249,12 @@ internal sealed class PairApplyMetricsTracker(
             _lane = lane;
             _applicationBase = applicationBase;
             _stage = stage;
-            _stopwatch = Stopwatch.StartNew();
+            _stopwatch = OperationTimingProfile.StartStopwatch();
         }
 
         public void Dispose()
         {
-            _stopwatch.Stop();
-            _owner.RecordStageDuration(_lane, _applicationBase, _stage, _stopwatch.ElapsedMilliseconds);
+            _owner?.RecordStageDuration(_lane, _applicationBase, _stage, _stopwatch.ElapsedMilliseconds);
         }
     }
 

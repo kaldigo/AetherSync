@@ -1,13 +1,13 @@
 using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -45,7 +45,7 @@ internal sealed class PairAssetResolver
 
     public PairAssetResolutionSession CreateResolutionSession(Guid applicationBase, PairModApplyState modApplyState)
     {
-        var stopwatch = Stopwatch.StartNew();
+        var stopwatch = OperationTimingProfile.StartStopwatch();
         var workItemsByGamePath = new Dictionary<string, PairAssetResolutionWorkItem>(StringComparer.OrdinalIgnoreCase);
         var sequence = 0;
 
@@ -98,7 +98,6 @@ internal sealed class PairAssetResolver
 
         var session = new PairAssetResolutionSession(applicationBase, workItems);
 
-        stopwatch.Stop();
         _logger.LogDebug(
             "[BASE-{appBase}] Prepared asset resolution plan in {time}ms, work items: {count}, hashes: {hashCount}",
             applicationBase,
@@ -111,7 +110,7 @@ internal sealed class PairAssetResolver
 
     public PairAssetResolutionResult RealizePending(PairAssetResolutionSession session, CancellationToken token)
     {
-        var stopwatch = Stopwatch.StartNew();
+        var stopwatch = OperationTimingProfile.StartStopwatch();
         var invalidatedHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         var missingHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         var forbiddenHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
@@ -259,7 +258,6 @@ internal sealed class PairAssetResolver
         }
 
         var result = BuildResolutionSnapshot(session);
-        stopwatch.Stop();
         if (missingHashes.Count > 0 || forbiddenHashes.Count > 0)
         {
             _logger.LogDebug(

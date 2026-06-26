@@ -238,14 +238,11 @@ internal sealed class PairApplyDownloadStage(
                             flowSession.DownloadedTextureHashes.Count,
                             runtime.GetLogIdentifier());
 
-                        long elapsedMs;
-                        var realizeTimer = System.Diagnostics.Stopwatch.StartNew();
+                        var realizeTimer = OperationTimingProfile.StartStopwatch();
                         using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
                         {
                             await runtime.WaitForTextureJobs(flowSession.DownloadedTextureHashes, downloadToken).ConfigureAwait(false);
                         }
-                        realizeTimer.Stop();
-                        elapsedMs = realizeTimer.ElapsedMilliseconds;
                         runtime.InvalidateEffectiveTextureSizes(flowSession.DownloadedTextureHashes);
 
                         logger.LogDebug(
@@ -253,7 +250,7 @@ internal sealed class PairApplyDownloadStage(
                             applicationBase,
                             flowSession.DownloadedTextureHashes.Count,
                             runtime.GetLogIdentifier(),
-                            elapsedMs);
+                            realizeTimer.ElapsedMilliseconds);
                     }
 
                     flowSession.RecordProgress();

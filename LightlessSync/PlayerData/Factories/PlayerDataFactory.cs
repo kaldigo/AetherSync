@@ -8,11 +8,11 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -318,14 +318,14 @@ internal class PlayerDataFactory
         if (await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false))
             throw new InvalidOperationException("DrawObject became null during build (actor despawned)");
 
-        var sw = Stopwatch.StartNew();
+        var sw = OperationTimingProfile.StartStopwatch();
 
         Guid penumbraRequestId = Guid.Empty;
-        Stopwatch? penumbraSw = null;
+        ValueStopwatch penumbraSw = default;
         if (logDebug)
         {
             penumbraRequestId = Guid.NewGuid();
-            penumbraSw = Stopwatch.StartNew();
+            penumbraSw = OperationTimingProfile.StartStopwatch();
             _logger.LogDebug("Penumbra GetCharacterData start {id} for {obj}", penumbraRequestId, playerRelatedObject);
         }
 
@@ -333,7 +333,6 @@ internal class PlayerDataFactory
 
         if (logDebug)
         {
-            penumbraSw!.Stop();
             _logger.LogDebug("Penumbra GetCharacterData done {id} in {elapsedMs}ms (count={count})",
                 penumbraRequestId,
                 penumbraSw.ElapsedMilliseconds,

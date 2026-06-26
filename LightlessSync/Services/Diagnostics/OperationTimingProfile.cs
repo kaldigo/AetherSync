@@ -28,6 +28,9 @@ internal sealed class OperationTimingProfile
     public static IDisposable Activate(OperationTimingProfile? profile)
         => new ActivationScope(profile);
 
+    public static ValueStopwatch StartStopwatch()
+        => ValueStopwatch.StartNew();
+
     public static long GetTimestamp()
         => Stopwatch.GetTimestamp();
 
