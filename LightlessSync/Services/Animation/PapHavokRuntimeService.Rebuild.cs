@@ -31,6 +31,8 @@ internal sealed partial class PapHavokRuntimeService
     private const string PapAlreadyFitsIncomingTargetStateReason = "PAP already fit incoming target skeleton state";
     private const uint HavokPackfileMagic0 = 0x57E0E057;
     private const uint HavokPackfileMagic1 = 0x10C0C010;
+    private const uint HavokTagfileMagic0 = 0xCAB00D1E;
+    private const uint HavokTagfileMagic1 = 0xD011FACE;
     private const int HavokBinaryHeaderSize = 64;
     private const int MaxHavokPayloadBytes = 64 * 1024 * 1024;
 
@@ -2154,8 +2156,10 @@ internal sealed partial class PapHavokRuntimeService
             return false;
         }
 
-        if (BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[..4]) == HavokPackfileMagic0
-            && BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[4..8]) == HavokPackfileMagic1)
+        var firstMagic = BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[..4]);
+        var secondMagic = BinaryPrimitives.ReadUInt32LittleEndian(havokBytes[4..8]);
+        if ((firstMagic == HavokPackfileMagic0 && secondMagic == HavokPackfileMagic1)
+            || (firstMagic == HavokTagfileMagic0 && secondMagic == HavokTagfileMagic1))
         {
             return true;
         }
