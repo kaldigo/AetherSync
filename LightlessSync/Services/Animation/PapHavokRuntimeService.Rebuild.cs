@@ -2111,7 +2111,7 @@ internal sealed partial class PapHavokRuntimeService
 
                 try
                 {
-                    if (inputStream->isOk() == 0 || inputStream->StreamReader.ptr == null)
+                    if (inputStream->StreamReader.ptr == null)
                     {
                         failureReason = "Could not create Havok memory stream";
                         return false;
