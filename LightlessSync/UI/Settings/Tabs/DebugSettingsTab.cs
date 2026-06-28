@@ -4,7 +4,6 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Lifestream.Enums;
 using LightlessSync.API.Data.Enum;
-using LightlessSync.Objects.UI;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
@@ -302,11 +301,6 @@ public sealed class DebugSettingsTab
             _ctx.Logger.LogInformation("going to: {address}", addressEntry);
 
             _ctx.IpcManager.Lifestream.GoToHousingAddress(addressEntry);
-        }
-
-        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Cube, "Open Intoner"))
-        {
-            _ctx.Mediator.Publish(new UiToggleMessage(typeof(EditorWindow)));
         }
 
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Running, "Open Animation Validation Explorer"))

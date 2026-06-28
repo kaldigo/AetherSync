@@ -1,10 +1,8 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
-using LightlessSync.Objects;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OtterTex;
 using System.Runtime.ExceptionServices;
@@ -41,7 +39,6 @@ internal sealed class PluginLifecycle(
             await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
 
             _host = hostFactory(traceDirectory, TrackLightlessPlugin);
-            _host.Services.GetRequiredService<ObjectStartup>().InitializePluginStartup();
 
             _hostStartRequested = true;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);

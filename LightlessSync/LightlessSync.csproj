@@ -91,7 +91,6 @@
     <None Update="images\icon.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <EmbeddedResource Include="images\intoner.png" LogicalName="intoner.png" />
     <EmbeddedResource Include="Changelog\changelog.yaml" />
     <EmbeddedResource Include="Changelog\credits.yaml" />
     <EmbeddedResource Include="Services\TextureCompression\Shaders\IndexDownscale.hlsl">
@@ -120,36 +119,6 @@
     </EmbeddedResource>
     <EmbeddedResource Include="Services\ModelDecimation\Shaders\AverageEdgeLengthReduce.hlsl">
       <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLengthReduce.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\Runtime\Selection\Shaders\ObjectSelection.hlsl">
-      <LogicalName>Objects.Runtime.Selection.Shaders.ObjectSelection.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\Rendering\Primitives\Shaders\ObjectPrimitives.hlsl">
-      <LogicalName>Objects.Rendering.Primitives.Shaders.ObjectPrimitives.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowBlur.hlsl">
-      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowBlur.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowBackdropCommon.hlsli">
-      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowBackdropCommon.hlsli</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectWindowGlass.hlsl">
-      <LogicalName>Objects.UI.Shaders.Window.ObjectWindowGlass.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\Window\ObjectSplashScreenBanner.hlsl">
-      <LogicalName>Objects.UI.Shaders.Window.ObjectSplashScreenBanner.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowCommon.hlsli">
-      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowCommon.hlsli</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowLine.hlsli">
-      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowLine.hlsli</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlowFullBorder.hlsli">
-      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlowFullBorder.hlsli</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Objects\UI\Shaders\EdgeGlow\EdgeGlow.hlsl">
-      <LogicalName>Objects.UI.Shaders.EdgeGlow.EdgeGlow.hlsl</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 

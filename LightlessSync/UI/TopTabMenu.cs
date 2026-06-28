@@ -8,7 +8,6 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.Objects.UI;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
@@ -404,16 +403,6 @@ public sealed class TopTabMenu : IDisposable
             FontAwesomeIcon.UserCog,
             "Your User Menu");
         DrawSidebarSeparator();
-
-#if DEBUG
-        DrawSidebarActionButton(
-            "intoner",
-            FontAwesomeIcon.Cube,
-            "Intoner",
-            false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(EditorWindow))));
-        DrawSidebarSeparator();
-#endif
 
         DrawSidebarActionButton(
             "settings",

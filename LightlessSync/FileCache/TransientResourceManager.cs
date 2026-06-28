@@ -205,28 +205,41 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             PublishTransientSnapshotUnsafe();
         }
 
-        HashSet<string> semiTransientResources;
+        List<string> playerEmoteResources = [];
+        if (objectKind == ObjectKind.Pet)
+        {
+            var remainingPetResources = new List<string>(transientResources.Count);
+            var movedPlayerEmoteResources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var gamePath in transientResources)
+            {
+                if (TransientConfig.TransientPlayerConfig.IsHumanCommonEmotePapPath(gamePath))
+                {
+                    if (movedPlayerEmoteResources.Add(gamePath))
+                    {
+                        playerEmoteResources.Add(gamePath);
+                    }
+                    continue;
+                }
+
+                remainingPetResources.Add(gamePath);
+            }
+
+            transientResources = remainingPetResources;
+        }
+
+        Logger.LogDebug("Persisting {count} transient resources", transientResources.Count + playerEmoteResources.Count);
+        List<string> newlyAddedGamePaths;
+        List<string> newlyAddedPlayerEmotePaths;
         lock (_semiTransientResourcesLock)
         {
             var semiTransientResourcesByKind = EnsureSemiTransientResourcesUnsafe();
-            if (!semiTransientResourcesByKind.TryGetValue(objectKind, out semiTransientResources!))
+            newlyAddedGamePaths = AddSemiTransientResourcesUnsafe(semiTransientResourcesByKind, objectKind, transientResources);
+            newlyAddedPlayerEmotePaths = AddSemiTransientResourcesUnsafe(semiTransientResourcesByKind, ObjectKind.Player, playerEmoteResources);
+
+            if (newlyAddedGamePaths.Count != 0 || newlyAddedPlayerEmotePaths.Count != 0)
             {
-                semiTransientResourcesByKind[objectKind] = semiTransientResources = new(StringComparer.OrdinalIgnoreCase);
                 PublishSemiTransientSnapshotUnsafe();
             }
-        }
-
-        Logger.LogDebug("Persisting {count} transient resources", transientResources.Count);
-        List<string> newlyAddedGamePaths;
-        lock (_semiTransientResourcesLock)
-        {
-            newlyAddedGamePaths = transientResources.Except(semiTransientResources, StringComparer.OrdinalIgnoreCase).ToList();
-            foreach (var gamePath in transientResources)
-            {
-                semiTransientResources.Add(gamePath);
-            }
-
-            PublishSemiTransientSnapshotUnsafe();
         }
 
         bool saveConfig = false;
@@ -253,10 +266,26 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             }
         }
 
+        if (newlyAddedPlayerEmotePaths.Count != 0)
+        {
+            saveConfig = true;
+            foreach (var item in newlyAddedPlayerEmotePaths)
+            {
+                PlayerConfig.AddOrElevate(_dalamudUtil.ClassJobId, item);
+            }
+        }
+
         if (saveConfig)
         {
             Logger.LogTrace("Saving transient.json from {method}", nameof(PersistTransientResources));
             _configurationService.Save();
+        }
+
+        if (newlyAddedPlayerEmotePaths.Count != 0
+            && TryGetCachedObjectAddress(ObjectKind.Player, out var playerAddress))
+        {
+            Logger.LogDebug("Moved {count} human common emote transient paths from Pet to Player", newlyAddedPlayerEmotePaths.Count);
+            Mediator.Publish(new TransientResourceChangedMessage(playerAddress));
         }
     }
 
@@ -524,6 +553,50 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
     }
 
+    private static List<string> AddSemiTransientResourcesUnsafe(
+        ConcurrentDictionary<ObjectKind, HashSet<string>> resourcesByKind,
+        ObjectKind objectKind,
+        IReadOnlyList<string> gamePaths)
+    {
+        if (gamePaths.Count == 0)
+        {
+            return [];
+        }
+
+        if (!resourcesByKind.TryGetValue(objectKind, out var resources))
+        {
+            resourcesByKind[objectKind] = resources = new(StringComparer.OrdinalIgnoreCase);
+        }
+
+        List<string> newlyAdded = [];
+        foreach (var gamePath in gamePaths)
+        {
+            if (resources.Add(gamePath))
+            {
+                newlyAdded.Add(gamePath);
+            }
+        }
+
+        return newlyAdded;
+    }
+
+    private bool TryGetCachedObjectAddress(ObjectKind objectKind, out nint address)
+    {
+        foreach (var kvp in Volatile.Read(ref _cachedFrameAddresses))
+        {
+            if (kvp.Value != objectKind)
+            {
+                continue;
+            }
+
+            address = kvp.Key;
+            return true;
+        }
+
+        address = nint.Zero;
+        return false;
+    }
+
     private void HandleOwnedObjectTracked(OwnedObjectTrackedMessage msg)
     {
         if (msg.Address == nint.Zero)
@@ -674,6 +747,15 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             return;
         }
 
+        if (objectKind == ObjectKind.Pet
+            && TransientConfig.TransientPlayerConfig.IsHumanCommonEmotePapPath(replacedGamePath)
+            && TryGetCachedObjectAddress(ObjectKind.Player, out var playerAddress))
+        {
+            Logger.LogDebug("Moved human common emote transient {path} from Pet to Player", replacedGamePath);
+            objectKind = ObjectKind.Player;
+            gameObjectAddress = playerAddress;
+        }
+
         // ^ all of the code above is just to sanitize the data
 
         var isManagedTransientType = _handledFileTypes.Any(type => gamePath.EndsWith(type, StringComparison.OrdinalIgnoreCase));
@@ -688,7 +770,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         _playerRelatedByAddress.TryGetValue(gameObjectAddress, out var owner);
-        var semiTransientContains = HasSemiTransientResource(replacedGamePath);
+        var semiTransientContains = HasSemiTransientResource(objectKind, replacedGamePath);
         bool transientContains;
         bool isAdded = false;
         lock (_transientResourcesLock)
@@ -941,18 +1023,9 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         return transientResources;
     }
 
-    private bool HasSemiTransientResource(string path)
-    {
-        foreach (var resources in Volatile.Read(ref _semiTransientResourcesSnapshot).Values)
-        {
-            if (resources.Contains(path))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    private bool HasSemiTransientResource(ObjectKind objectKind, string path)
+        => Volatile.Read(ref _semiTransientResourcesSnapshot).TryGetValue(objectKind, out var resources)
+           && resources.Contains(path);
 
     private bool HasTransientResourcesUnsafe(ObjectKind objectKind)
         => TransientResources.TryGetValue(objectKind, out var transientResources)

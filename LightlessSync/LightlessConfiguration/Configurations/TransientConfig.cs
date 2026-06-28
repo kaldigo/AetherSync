@@ -5,7 +5,7 @@ namespace LightlessSync.LightlessConfiguration.Configurations;
 public class TransientConfig : ILightlessConfiguration
 {
     public Dictionary<string, TransientPlayerConfig> TransientConfigs { get; set; } = [];
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public class TransientPlayerConfig
     {
@@ -67,25 +67,35 @@ public class TransientConfig : ILightlessConfiguration
         {
             lock (_cacheLock)
             {
-                // check if it's in the global cache, if yes, do nothing
-                if (GlobalPersistentCache.Contains(gamePath, StringComparer.Ordinal))
-                {
-                    return;
-                }
+                AddOrElevateUnsafe(jobId, NormalizePath(gamePath));
+            }
+        }
 
-                if (ElevateIfNeeded(jobId, gamePath)) return;
+        private void AddOrElevateUnsafe(uint jobId, string gamePath)
+        {
+            if (string.IsNullOrEmpty(gamePath))
+            {
+                return;
+            }
 
-                // check if the jobid is already in the cache to start
-                if (!JobSpecificCache.TryGetValue(jobId, out var jobCache))
-                {
-                    JobSpecificCache[jobId] = jobCache = new();
-                }
+            if (GlobalPersistentCache.Contains(gamePath, StringComparer.Ordinal))
+            {
+                return;
+            }
 
-                // check if the path is already in the job specific cache
-                if (!jobCache.Contains(gamePath, StringComparer.Ordinal))
-                {
-                    jobCache.Add(gamePath);
-                }
+            if (ElevateIfNeeded(jobId, gamePath))
+            {
+                return;
+            }
+
+            if (!JobSpecificCache.TryGetValue(jobId, out var jobCache))
+            {
+                JobSpecificCache[jobId] = jobCache = new();
+            }
+
+            if (!jobCache.Contains(gamePath, StringComparer.Ordinal))
+            {
+                jobCache.Add(gamePath);
             }
         }
 
@@ -107,6 +117,33 @@ public class TransientConfig : ILightlessConfiguration
             }
 
             return changed;
+        }
+
+        public bool RepairHumanCommonEmotePetCache(out int movedEntries)
+        {
+            lock (_cacheLock)
+            {
+                movedEntries = 0;
+
+                foreach (var kvp in JobSpecificPetCache)
+                {
+                    var petCache = kvp.Value;
+                    for (var index = petCache.Count - 1; index >= 0; index--)
+                    {
+                        var normalized = NormalizePath(petCache[index]);
+                        if (!IsHumanCommonEmotePapPath(normalized))
+                        {
+                            continue;
+                        }
+
+                        petCache.RemoveAt(index);
+                        AddOrElevateUnsafe(kvp.Key, normalized);
+                        movedEntries++;
+                    }
+                }
+
+                return movedEntries > 0;
+            }
         }
 
         private static List<string> NormalizeList(List<string> entries, ref bool changed, ref int removedEntries)
@@ -152,6 +189,18 @@ public class TransientConfig : ILightlessConfiguration
                 return string.Empty;
 
             return path.Replace("\\", "/", StringComparison.Ordinal).ToLowerInvariant();
+        }
+
+        public static bool IsHumanCommonEmotePapPath(string? path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+
+            var normalized = NormalizePath(path);
+            return normalized.StartsWith("chara/human/", StringComparison.Ordinal)
+                && normalized.Contains("/animation/", StringComparison.Ordinal)
+                && normalized.Contains("/bt_common/emote/", StringComparison.Ordinal)
+                && normalized.EndsWith(".pap", StringComparison.Ordinal);
         }
     }
 }
