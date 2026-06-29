@@ -20,7 +20,7 @@ public sealed partial class PerformanceSettingsTab
         "Warnings",
         "Auto Pause",
         "Auto Pause Timing",
-        "Height Pause",
+        "Auto Height Pause",
         "Texture Optimization",
         "Model Optimization",
         "Whitelisted UIDs",
@@ -48,7 +48,7 @@ public sealed partial class PerformanceSettingsTab
             "Warnings" => "performance indicator warning threshold vram triangles tris permissions",
             "Auto Pause" => "pause auto pause performance limiter combat gpose threshold vram triangle",
             "Auto Pause Timing" => "auto pause timing duration timer grace period unpause history active timed permanent",
-            "Height Pause" => HeightPauseSearchKeywords,
+            "Auto Height Pause" => HeightPauseSearchKeywords,
             "Texture Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Texture),
             "Model Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Model),
             "Whitelisted UIDs" => "whitelist uid ignore trusted performance warnings",
@@ -76,7 +76,7 @@ public sealed partial class PerformanceSettingsTab
                 SettingsSearchTarget.Create("Active timed auto-pauses", "active timed paused players duration"),
                 SettingsSearchTarget.Create("Recent triggered auto-pause", "history recent triggered auto pause threshold"),
             ],
-            "Height Pause" => GetHeightPauseSearchTargets(),
+            "Auto Height Pause" => GetHeightPauseSearchTargets(),
             "Texture Optimization" => OptimizationSettingsPanel.GetSearchTargets(OptimizationPanelSection.Texture),
             "Model Optimization" => OptimizationSettingsPanel.GetSearchTargets(OptimizationPanelSection.Model),
             "Whitelisted UIDs" =>
@@ -112,7 +112,7 @@ public sealed partial class PerformanceSettingsTab
             case "Auto Pause Timing":
                 DrawAutoPauseTimingSection();
                 break;
-            case "Height Pause":
+            case "Auto Height Pause":
                 DrawHeightPauseSection();
                 break;
             case "Texture Optimization":
