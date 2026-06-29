@@ -1,5 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.Types;
-using Dalamud.Plugin;
+﻿using Dalamud.Plugin;
 using Glamourer.Api.Enums;
 using Glamourer.Api.Helpers;
 using Glamourer.Api.IpcSubscribers;
@@ -16,7 +15,6 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
 {
     private static readonly IpcServiceDescriptor GlamourerDescriptor = new("Glamourer", "Glamourer", new Version(1, 3, 0, 10));
     private readonly ILogger<IpcCallerGlamourer> _logger;
-    private readonly IDalamudPluginInterface _pi;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessMediator _lightlessMediator;
     private readonly RedrawManager _redrawManager;
@@ -47,7 +45,6 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         _glamourerUnlockByName = new UnlockStateName(pi);
 
         _logger = logger;
-        _pi = pi;
         _dalamudUtil = dalamudUtil;
         _lightlessMediator = lightlessMediator;
         _redrawManager = redrawManager;
@@ -94,12 +91,9 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         {
             return await _dalamudUtil.RunOnFrameworkThread(() =>
             {
-                var gameObj = _dalamudUtil.CreateGameObject(character);
-                if (gameObj is ICharacter c)
-                {
-                    return _glamourerGetAllCustomization!.Invoke(c.ObjectIndex).Item2 ?? string.Empty;
-                }
-                return string.Empty;
+                return IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara)
+                    ? _glamourerGetAllCustomization!.Invoke(chara.ObjectIndex).Item2 ?? string.Empty
+                    : string.Empty;
             }).ConfigureAwait(false);
         }
         catch
@@ -138,20 +132,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         token.ThrowIfCancellationRequested();
         await _dalamudUtil.RunOnFrameworkThread(() =>
         {
-            if (handler.GetGameObject() is not ICharacter chara)
-            {
-                return;
-            }
-
-            try
-            {
-                logger.LogDebug("[{appid}] Calling on IPC: GlamourerReapplyDirect", applicationId);
-                _glamourerReapply.Invoke(chara.ObjectIndex, LockCode, ApplyFlag.Once);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Error during GlamourerReapplyDirect", applicationId);
-            }
+            if (IpcTargetResolver.TryGetCharacterObjectIndex(handler, out var objectIndex))
+                ReapplyObjectIndexOnFrameworkThread(logger, objectIndex, applicationId, "GlamourerReapplyDirect", "Error during GlamourerReapplyDirect");
         }).ConfigureAwait(false);
     }
 
@@ -163,18 +145,12 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            try
-            {
-                logger.LogDebug("[{appid}] Calling on IPC: GlamourerReapplyByObjectIndex", applicationId);
-                _glamourerReapply.Invoke(objectIndex, LockCode, ApplyFlag.Once);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Error during GlamourerReapplyByObjectIndex", applicationId);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => ReapplyObjectIndexOnFrameworkThread(
+            logger,
+            objectIndex,
+            applicationId,
+            "GlamourerReapplyByObjectIndex",
+            "Error during GlamourerReapplyByObjectIndex")).ConfigureAwait(false);
     }
 
     public async Task ApplyAllDirectAsync(ILogger logger, GameObjectHandler handler, string? customization, Guid applicationId, CancellationToken token)
@@ -185,23 +161,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            if (handler.GetGameObject() is not ICharacter chara)
-            {
-                return;
-            }
-
-            try
-            {
-                logger.LogDebug("[{appid}] Calling on IPC: GlamourerApplyAllDirect", applicationId);
-                _glamourerApplyAll!.Invoke(customization, chara.ObjectIndex, LockCode);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Failed to apply Glamourer data directly", applicationId);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => ApplyAllDirectOnFrameworkThread(logger, handler, customization, applicationId)).ConfigureAwait(false);
     }
 
     public async Task ApplyAllByObjectIndexAsync(ILogger logger, ushort objectIndex, string? customization, Guid applicationId, CancellationToken token)
@@ -212,18 +172,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            try
-            {
-                logger.LogDebug("[{appid}] Calling on IPC: GlamourerApplyAllByObjectIndex", applicationId);
-                _glamourerApplyAll!.Invoke(customization, objectIndex, LockCode);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Failed to apply Glamourer data by object index", applicationId);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => ApplyAllByObjectIndexOnFrameworkThread(logger, objectIndex, customization, applicationId)).ConfigureAwait(false);
     }
 
     public async Task RevertDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
@@ -234,25 +183,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            if (handler.GetGameObject() is not ICharacter chara)
-            {
-                return;
-            }
-
-            try
-            {
-                logger.LogDebug("[{appid}] Calling On IPC: GlamourerUnlockDirect", applicationId);
-                _glamourerUnlock.Invoke(chara.ObjectIndex, LockCode);
-                logger.LogDebug("[{appid}] Calling On IPC: GlamourerRevertDirect", applicationId);
-                _glamourerRevert.Invoke(chara.ObjectIndex, LockCode);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Error during GlamourerRevertDirect", applicationId);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => RevertDirectOnFrameworkThread(logger, handler, applicationId)).ConfigureAwait(false);
     }
 
     public async Task RevertByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
@@ -263,20 +194,153 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() =>
+        await _dalamudUtil.RunOnFrameworkThread(() => RevertByObjectIndexOnFrameworkThread(logger, objectIndex, applicationId)).ConfigureAwait(false);
+    }
+
+    internal void ApplyAllOrRevertDirectOnFrameworkThread(
+        ILogger logger,
+        GameObjectHandler handler,
+        string? customization,
+        Guid applicationId,
+        int? objectIndex)
+    {
+        if (IpcTargetResolver.TryGetOptionalObjectIndex(objectIndex, out var index))
         {
-            try
-            {
-                logger.LogDebug("[{appid}] Calling On IPC: GlamourerUnlockByObjectIndex", applicationId);
-                _glamourerUnlock.Invoke(objectIndex, LockCode);
-                logger.LogDebug("[{appid}] Calling On IPC: GlamourerRevertByObjectIndex", applicationId);
-                _glamourerRevert.Invoke(objectIndex, LockCode);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{appid}] Error during GlamourerRevertByObjectIndex", applicationId);
-            }
-        }).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(customization))
+                RevertByObjectIndexOnFrameworkThread(logger, index, applicationId);
+            else
+                ApplyAllByObjectIndexOnFrameworkThread(logger, index, customization, applicationId);
+
+            return;
+        }
+
+        if (string.IsNullOrEmpty(customization))
+            RevertDirectOnFrameworkThread(logger, handler, applicationId);
+        else
+            ApplyAllDirectOnFrameworkThread(logger, handler, customization, applicationId);
+    }
+
+    internal void ApplyAllDirectOnFrameworkThread(ILogger logger, GameObjectHandler handler, string? customization, Guid applicationId)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(customization))
+            return;
+
+        if (!IpcTargetResolver.TryGetCharacterObjectIndex(handler, out var objectIndex))
+            return;
+
+        ApplyAllObjectIndexOnFrameworkThread(
+            logger,
+            objectIndex,
+            customization,
+            applicationId,
+            "GlamourerApplyAllDirect",
+            "Failed to apply Glamourer data directly");
+    }
+
+    internal void ApplyAllByObjectIndexOnFrameworkThread(ILogger logger, ushort objectIndex, string? customization, Guid applicationId)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(customization))
+            return;
+
+        ApplyAllObjectIndexOnFrameworkThread(
+            logger,
+            objectIndex,
+            customization,
+            applicationId,
+            "GlamourerApplyAllByObjectIndex",
+            "Failed to apply Glamourer data by object index");
+    }
+
+    internal void RevertDirectOnFrameworkThread(ILogger logger, GameObjectHandler handler, Guid applicationId)
+    {
+        if (!APIAvailable)
+            return;
+
+        if (!IpcTargetResolver.TryGetCharacterObjectIndex(handler, out var objectIndex))
+            return;
+
+        RevertObjectIndexOnFrameworkThread(
+            logger,
+            objectIndex,
+            applicationId,
+            "GlamourerUnlockDirect",
+            "GlamourerRevertDirect",
+            "Error during GlamourerRevertDirect");
+    }
+
+    internal void RevertByObjectIndexOnFrameworkThread(ILogger logger, ushort objectIndex, Guid applicationId)
+    {
+        if (!APIAvailable)
+            return;
+
+        RevertObjectIndexOnFrameworkThread(
+            logger,
+            objectIndex,
+            applicationId,
+            "GlamourerUnlockByObjectIndex",
+            "GlamourerRevertByObjectIndex",
+            "Error during GlamourerRevertByObjectIndex");
+    }
+
+    private void ApplyAllObjectIndexOnFrameworkThread(
+        ILogger logger,
+        ushort objectIndex,
+        string customization,
+        Guid applicationId,
+        string operation,
+        string failureMessage)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        try
+        {
+            logger.LogDebug("[{appid}] Calling on IPC: {operation}", applicationId, operation);
+            _glamourerApplyAll!.Invoke(customization, objectIndex, LockCode);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[{appid}] {message}", applicationId, failureMessage);
+        }
+    }
+
+    private void ReapplyObjectIndexOnFrameworkThread(
+        ILogger logger,
+        ushort objectIndex,
+        Guid applicationId,
+        string operation,
+        string failureMessage)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        try
+        {
+            logger.LogDebug("[{appid}] Calling on IPC: {operation}", applicationId, operation);
+            _glamourerReapply.Invoke(objectIndex, LockCode, ApplyFlag.Once);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[{appid}] {message}", applicationId, failureMessage);
+        }
+    }
+
+    private void RevertObjectIndexOnFrameworkThread(
+        ILogger logger,
+        ushort objectIndex,
+        Guid applicationId,
+        string unlockOperation,
+        string revertOperation,
+        string failureMessage)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        try
+        {
+            logger.LogDebug("[{appid}] Calling On IPC: {operation}", applicationId, unlockOperation);
+            _glamourerUnlock.Invoke(objectIndex, LockCode);
+            logger.LogDebug("[{appid}] Calling On IPC: {operation}", applicationId, revertOperation);
+            _glamourerRevert.Invoke(objectIndex, LockCode);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[{appid}] {message}", applicationId, failureMessage);
+        }
     }
 
     public async Task RevertAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)

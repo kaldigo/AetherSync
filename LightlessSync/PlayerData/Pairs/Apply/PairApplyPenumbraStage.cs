@@ -1,4 +1,5 @@
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
@@ -53,7 +54,7 @@ internal sealed class PairApplyPenumbraStage(
             objectIndex = request.PreparedTarget.Matches(handlerForApply)
                 ? request.PreparedTarget.ObjectIndex
                 : await dalamudUtil
-                    .RunOnFrameworkThread<int?>(() => handlerForApply.GetGameObject() is { } gameObject ? gameObject.ObjectIndex : null)
+                    .RunOnFrameworkThread<int?>(() => IpcTargetResolver.TryGetGameObjectIndex(handlerForApply, out var index) ? index : null)
                     .ConfigureAwait(false);
         }
 

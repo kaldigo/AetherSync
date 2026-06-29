@@ -31,6 +31,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private readonly PairPerformanceMetricsCache _performanceMetricsCache;
     private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _warnedForHeightPlayers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _heightThresholdWarnings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTime> _autoPauseGraceUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerTextureHashesByDataHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerModelHashesByDataHash = new(StringComparer.Ordinal);
@@ -150,7 +151,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         if (exceedsTris)
         {
             Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
-                $"Exceeds triangle threshold: ({triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles)")));
+                $"Exceeds triangle threshold: ({triUsage}/{config.TrisWarningThresholdThousands * 1000} triangles)")));
         }
 
         if (exceedsTris || exceedsVram)
@@ -189,16 +190,19 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         if (!ShouldCheckHeightThresholds(config, pairHandler)
             || IsHeightIgnoredPlayer(config, pairHandler))
         {
+            ClearHeightThresholdWarning(pairHandler);
             return true;
         }
 
         if (!TryEvaluateExceededHeightThreshold(config, charaData, out var evaluation))
         {
+            ClearHeightThresholdWarning(pairHandler);
             _warnedForHeightPlayers[pairHandler.UserData.UID] = false;
             return true;
         }
 
         var details = FormatHeightThresholdDetails(evaluation);
+        _heightThresholdWarnings[pairHandler.UserData.UID] = details;
         if (!CanAutoPauseForHeightThreshold(config, pairHandler))
         {
             WarnOnHeightThresholdIfNeeded(config, pairHandler, details);
@@ -206,6 +210,18 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
 
         return AutoPauseForHeightThreshold(config, pairHandler, details);
+    }
+
+    public bool TryGetHeightThresholdWarning(string uid, out string details)
+    {
+        if (_heightThresholdWarnings.TryGetValue(uid, out var cachedDetails))
+        {
+            details = cachedDetails;
+            return true;
+        }
+
+        details = string.Empty;
+        return false;
     }
 
     public async Task<bool> CheckTriangleUsageThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
@@ -681,6 +697,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     private static bool IsHeightIgnoredPlayer(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
         => IsIgnoredPlayer(config.HeightAutoPauseIgnoredUIDs, pairHandler);
+
+    private void ClearHeightThresholdWarning(IPairPerformanceSubject pairHandler)
+        => _heightThresholdWarnings.TryRemove(pairHandler.UserData.UID, out _);
 
     private static bool ShouldCheckHeightThresholds(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
         => ShouldWarnOnHeightThreshold(config, pairHandler)

@@ -86,13 +86,8 @@ public partial class CompactUi
     private float _compactTagMenuWidth;
     private readonly UiFlatRowClickState _compactRowClickState = new();
     private readonly UiTextClipCache _compactFolderLabelClipCache = new();
-    private IReadOnlyList<string> _compactIgnoredPerformanceUids = Array.Empty<string>();
     private bool _compactShowRecentSoundActivity;
-    private bool _compactShowPerformanceIndicator;
     private bool _compactShowVisiblePairsGreenEye;
-    private bool _compactWarnPreferredPerformanceThresholds;
-    private long _compactVramWarningThresholdBytes;
-    private long _compactTriWarningThreshold;
 
     private void AddTagFolder(
         List<CompactPairListRow> rows,
@@ -245,18 +240,8 @@ public partial class CompactUi
     private void CaptureCompactPairListDrawSettings()
     {
         var config = _configService.Current;
-        var performanceConfig = _playerPerformanceConfig.Current;
         _compactShowRecentSoundActivity = config.ShowRecentSoundActivityInPairList;
         _compactShowVisiblePairsGreenEye = config.ShowVisiblePairsGreenEye;
-        _compactShowPerformanceIndicator = performanceConfig.ShowPerformanceIndicator;
-        _compactWarnPreferredPerformanceThresholds = performanceConfig.WarnOnPreferredPermissionsExceedingThresholds;
-        _compactVramWarningThresholdBytes = performanceConfig.VRAMSizeWarningThresholdMiB > 0
-            ? (long)performanceConfig.VRAMSizeWarningThresholdMiB * 1024 * 1024
-            : 0;
-        _compactTriWarningThreshold = performanceConfig.TrisWarningThresholdThousands > 0
-            ? performanceConfig.TrisWarningThresholdThousands * 1000L
-            : 0;
-        _compactIgnoredPerformanceUids = performanceConfig.UIDsToIgnore;
     }
 
     private void DrawCompactPairListRow(CompactPairListRow row, int index)
@@ -797,24 +782,13 @@ public partial class CompactUi
             _uiSharedService.DrawLightlessTextTooltip(BuildCompactPairTooltip(entry), wrapEms: 58f);
         }
 
-        DrawCompactPairWarningIcon(entry, pair);
+        DrawCompactPairWarningIcon(entry);
         DrawCompactPairStaffIcon(pair);
     }
 
-    private void DrawCompactPairWarningIcon(PairUiEntry entry, Pair pair)
+    private void DrawCompactPairWarningIcon(PairUiEntry entry)
     {
-        if (!_compactShowPerformanceIndicator
-            || CompactPerformanceIgnores(pair)
-            || (pair.UserPair.OwnPermissions.IsSticky() && !_compactWarnPreferredPerformanceThresholds))
-        {
-            return;
-        }
-
-        var warnVram = _compactVramWarningThresholdBytes > 0
-            && _compactVramWarningThresholdBytes < entry.LastAppliedApproximateVramBytes;
-        var warnTris = _compactTriWarningThreshold > 0
-            && _compactTriWarningThreshold < entry.LastAppliedDataTris;
-        if (!warnVram && !warnTris)
+        if (entry.ThresholdWarning is not { } warning)
         {
             return;
         }
@@ -822,24 +796,10 @@ public partial class CompactUi
         ImGui.SameLine();
         _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-        if (_uiSharedService.LightlessTooltipReady($"compact-pair-warning-{entry.Ident.UserId}", hovered, 0.10f))
+        if (_uiSharedService.LightlessTooltipReady(warning.TooltipId, hovered, 0.10f))
         {
-            _uiSharedService.DrawLightlessTextTooltip("WARNING: This user exceeds one or more of your defined thresholds.", wrapEms: 60f);
+            _uiSharedService.DrawLightlessTextTooltip(warning.Text, wrapEms: 64f);
         }
-    }
-
-    private bool CompactPerformanceIgnores(Pair pair)
-    {
-        foreach (var uid in _compactIgnoredPerformanceUids)
-        {
-            if (string.Equals(uid, pair.UserData.Alias, StringComparison.Ordinal)
-                || string.Equals(uid, pair.UserData.UID, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private void DrawCompactPairStaffIcon(Pair pair)

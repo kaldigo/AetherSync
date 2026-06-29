@@ -27,7 +27,8 @@ public partial class CompactUi
         var sortKey = CreateAlphabeticalSortKey();
         var options = new PairUiEntryBuildOptions(
             _playerPerformanceConfig.Current.ShowPerformanceIndicator || UsesPerformanceMetricSort(config.VisiblePairSortMode),
-            config.ShowRecentSoundActivityInPairList);
+            config.ShowRecentSoundActivityInPairList,
+            _playerPerformanceConfig.Current.ShowPerformanceIndicator);
 
         var allEntries = _pairUiEntryFactory.GetAllEntries(pairSnapshot, options);
 

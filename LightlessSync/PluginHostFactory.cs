@@ -568,6 +568,8 @@ internal static class PluginHostFactory
         // Scoped factories / UI
         services.AddScoped(sp => new PairUiEntryFactory(
             sp.GetRequiredService<ILogger<PairUiEntryFactory>>(),
+            sp.GetRequiredService<PlayerPerformanceConfigService>(),
+            sp.GetRequiredService<PlayerPerformanceService>(),
             sp.GetRequiredService<ServerConfigurationManager>()));
         services.AddScoped<PairListFlyoutMenuRenderer>();
         services.AddScoped<UiFactory>();

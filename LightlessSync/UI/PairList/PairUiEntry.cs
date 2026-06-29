@@ -24,6 +24,7 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
+    PairUiThresholdWarning? ThresholdWarning,
     PairUiSoundActivity? RecentSoundActivity)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;

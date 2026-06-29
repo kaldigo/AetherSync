@@ -63,7 +63,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
     public async Task<bool> DespawnActorAsync(nint address)
     {
         if (!APIAvailable) return false;
-        var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
+        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
         if (gameObject == null) return false;
         _logger.LogDebug("Despawning Brio Actor {actor}", gameObject.Name.TextValue);
         return await _dalamudUtilService.RunOnFrameworkThread(() => _despawnActor.Invoke(gameObject)).ConfigureAwait(false);
@@ -72,7 +72,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
     public async Task<bool> ApplyTransformAsync(nint address, WorldData data)
     {
         if (!APIAvailable) return false;
-        var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
+        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
         if (gameObject == null) return false;
         _logger.LogDebug("Applying Transform to Actor {actor}", gameObject.Name.TextValue);
 
@@ -85,7 +85,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
     public async Task<WorldData> GetTransformAsync(nint address)
     {
         if (!APIAvailable) return default;
-        var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
+        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
         if (gameObject == null) return default;
         var data = await _dalamudUtilService.RunOnFrameworkThread(() => _getModelTransform.Invoke(gameObject)).ConfigureAwait(false);
 
@@ -107,7 +107,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
     public async Task<string?> GetPoseAsync(nint address)
     {
         if (!APIAvailable) return null;
-        var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
+        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
         if (gameObject == null) return null;
         _logger.LogDebug("Getting Pose from Actor {actor}", gameObject.Name.TextValue);
 
@@ -117,7 +117,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
     public async Task<bool> SetPoseAsync(nint address, string pose)
     {
         if (!APIAvailable) return false;
-        var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
+        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
         if (gameObject == null) return false;
         _logger.LogDebug("Setting Pose to Actor {actor}", gameObject.Name.TextValue);
 

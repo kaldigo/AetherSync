@@ -1,5 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.SubKinds;
-using Dalamud.Plugin;
+﻿using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
@@ -62,21 +61,7 @@ public sealed class IpcCallerHonorific : IpcServiceBase
     public async Task ClearTitleAsync(nint character)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj is IPlayerCharacter c)
-            {
-                if (c.ObjectIndex == 0)
-                {
-                    _logger.LogTrace("Skipping Honorific clear for local player");
-                    return;
-                }
-
-                _logger.LogTrace("Honorific removing for {addr}", c.Address.ToString("X"));
-                _honorificClearCharacterTitle!.InvokeAction(c.ObjectIndex);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => ClearTitleOnFrameworkThread(character)).ConfigureAwait(false);
     }
 
     public async Task<string> GetTitle()
@@ -90,36 +75,43 @@ public sealed class IpcCallerHonorific : IpcServiceBase
     public async Task SetTitleAsync(IntPtr character, string honorificDataB64)
     {
         if (!APIAvailable) return;
+        await _dalamudUtil.RunOnFrameworkThread(() => SetTitleOnFrameworkThread(character, honorificDataB64)).ConfigureAwait(false);
+    }
+
+    internal void SetTitleOnFrameworkThread(IntPtr character, string honorificDataB64)
+    {
+        if (!APIAvailable) return;
+
         _logger.LogTrace("Applying Honorific data to {chara}", character.ToString("X"));
         try
         {
-            await _dalamudUtil.RunOnFrameworkThread(() =>
-            {
-                var gameObj = _dalamudUtil.CreateGameObject(character);
-                if (gameObj is IPlayerCharacter pc)
-                {
-                    if (pc.ObjectIndex == 0)
-                    {
-                        _logger.LogTrace("Skipping Honorific apply for local player");
-                        return;
-                    }
+            if (!IpcTargetResolver.TryGetRemotePlayerObjectIndex(_dalamudUtil, _logger, character, "Honorific", "apply", out var objectIndex))
+                return;
 
-                    string honorificData = string.IsNullOrEmpty(honorificDataB64) ? string.Empty : Encoding.UTF8.GetString(Convert.FromBase64String(honorificDataB64));
-                    if (string.IsNullOrEmpty(honorificData))
-                    {
-                        _honorificClearCharacterTitle!.InvokeAction(pc.ObjectIndex);
-                    }
-                    else
-                    {
-                        _honorificSetCharacterTitle!.InvokeAction(pc.ObjectIndex, honorificData);
-                    }
-                }
-            }).ConfigureAwait(false);
+            string honorificData = string.IsNullOrEmpty(honorificDataB64) ? string.Empty : Encoding.UTF8.GetString(Convert.FromBase64String(honorificDataB64));
+            if (string.IsNullOrEmpty(honorificData))
+            {
+                _honorificClearCharacterTitle!.InvokeAction(objectIndex);
+            }
+            else
+            {
+                _honorificSetCharacterTitle!.InvokeAction(objectIndex, honorificData);
+            }
         }
         catch (Exception e)
         {
             _logger.LogWarning(e, "Could not apply Honorific data");
         }
+    }
+
+    private void ClearTitleOnFrameworkThread(IntPtr character)
+    {
+        if (!APIAvailable) return;
+        if (!IpcTargetResolver.TryGetRemotePlayerObjectIndex(_dalamudUtil, _logger, character, "Honorific", "clear", out var objectIndex))
+            return;
+
+        _logger.LogTrace("Honorific removing for {addr}", character.ToString("X"));
+        _honorificClearCharacterTitle!.InvokeAction(objectIndex);
     }
 
     protected override IpcConnectionState EvaluateState()

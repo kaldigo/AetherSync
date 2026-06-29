@@ -4,6 +4,7 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Factories;
@@ -43,14 +44,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private sealed record DowntimeData(Guid ApplicationId, PairInboundUpdate InboundUpdate, IReadOnlyList<PairInboundDeltaHint> DeltaHints);
     private readonly record struct RevertActorSnapshot(ushort ObjectIndex, string Name);
-
-    private delegate Task CustomizationLaneOperation(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex);
 
     /// <summary> tracks the active player customize id for cleanup and revert </summary>
     private sealed class PlayerCustomizeIdState
@@ -148,9 +141,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairApplyMetricsTracker          _applyMetricsTracker;
     private readonly PairApplyReplayScheduler         _applyReplayScheduler;
     private readonly PairVisibleReplayCoordinator     _visibleReplayCoordinator;
-    private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
     private readonly PairOwnedObjectSyncCoordinator   _ownedObjectSyncCoordinator;
-    private readonly IReadOnlyDictionary<PlayerChanges, CustomizationLaneOperation> _customizationLaneOperations;
+    private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
+    private readonly PairFrameworkCustomizationApplicator                    _frameworkCustomizationApplicator;
+
     private static readonly ObjectKind[] OwnedObjectKinds = [ObjectKind.Companion, ObjectKind.MinionOrMount, ObjectKind.Pet, ObjectKind.FashionAccessory];
 
     private readonly Lock         _cleanupGate                  = new();
@@ -451,20 +445,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             LoadCachedCharacterDataCore);
 
         // stage setup
+        _frameworkCustomizationApplicator = CreateFrameworkCustomizationApplicator();
         _applyDownloadStage      = CreateApplyDownloadStage();
         _applyPenumbraStage      = CreateApplyPenumbraStage();
         _applyCustomizationStage = CreateApplyCustomizationStage();
         _metricsCoordinator = new PairMetricsCoordinator(FetchPerformanceMetricsFromCacheInternal, EnsurePerformanceMetricsInternalAsync);
-        _customizationLaneOperations = new Dictionary<PlayerChanges, CustomizationLaneOperation>
-        {
-            [PlayerChanges.ModManip] = ApplyCustomizationLaneManipulationAsync,
-            [PlayerChanges.Customize] = ApplyCustomizationLaneCustomizeAsync,
-            [PlayerChanges.Heels] = ApplyCustomizationLaneHeelsAsync,
-            [PlayerChanges.Honorific] = ApplyCustomizationLaneHonorificAsync,
-            [PlayerChanges.Glamourer] = ApplyCustomizationLaneGlamourerAsync,
-            [PlayerChanges.Moodles] = ApplyCustomizationLaneMoodlesAsync,
-            [PlayerChanges.PetNames] = ApplyCustomizationLanePetNamesAsync,
-        };
 
         // startup
         _soundActivityMonitor.Register(this);
@@ -691,6 +676,19 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 StoreAppliedModState));
     }
 
+    private PairFrameworkCustomizationApplicator CreateFrameworkCustomizationApplicator()
+    {
+        return new PairFrameworkCustomizationApplicator(
+            Logger,
+            _dalamudUtil,
+            _ipcManager,
+            new PairFrameworkCustomizationApplicator.Runtime(
+                GetLogIdentifier,
+                GetPlayerCustomizeId,
+                StorePlayerCustomizeId,
+                TryApplyMoodlesOnFrameworkThread));
+    }
+
     private PairApplyCustomizationStage CreateApplyCustomizationStage()
     {
         return new PairApplyCustomizationStage(
@@ -698,6 +696,17 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             new PairApplyCustomizationStage.Runtime(
                 GetLogIdentifier,
                 ApplyCustomizationBatchAsync));
+    }
+
+    private Guid? GetPlayerCustomizeId()
+        => _playerCustomizeId.TryGet(out var customizeId) ? customizeId : null;
+
+    private void StorePlayerCustomizeId(Guid? customizeId)
+    {
+        if (customizeId.HasValue)
+            _playerCustomizeId.Set(customizeId.Value);
+        else
+            _playerCustomizeId.Clear();
     }
 
     private bool ShouldSkipTextureDownscaleForPreferredPair()
@@ -1790,89 +1799,98 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         CancellationToken token,
         int? penumbraAssignedObjectIndex)
     {
-        foreach (var change in customizationChanges.EnumerateCustomizationChangesInOrder())
+        if (customizationChanges.Has(PlayerChanges.ModManip))
         {
-            if (!_customizationLaneOperations.TryGetValue(change, out var customizationLaneOperation))
-            {
-                Logger.LogTrace("[{applicationId}] No lane operation mapped for {change} on {handler}", applicationId, change, GetLogIdentifier());
-                continue;
-            }
-
-            await customizationLaneOperation(
+            await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
+                customizationChanges,
+                realization,
+                applicationId,
+                token,
+                penumbraAssignedObjectIndex,
+                PairFrameworkCustomizationApplicator.Pass.BeforeManipulation).ConfigureAwait(false);
+
+            await ApplyCustomizationLaneManipulationAsync(
+                handler,
                 realization,
                 applicationId,
                 token,
                 penumbraAssignedObjectIndex).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-        }
-    }
 
-    private async Task ApplyCustomizationLaneCustomizeAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
-    {
-        realization.TryGetObjectValue(PairChangeType.CustomizePlus, objectKind, out var customizePlusData);
-
-        _ = _playerCustomizeId.TryGet(out var customizeId);
-
-        var nextCustomizeId = await PairVisualApplyHelper
-            .ApplyCustomizeOrRevertAsync(_ipcManager, handler.Address, customizePlusData, customizeId)
-            .ConfigureAwait(false);
-        if (nextCustomizeId.HasValue)
-        {
-            _playerCustomizeId.Set(nextCustomizeId.Value);
+            await _frameworkCustomizationApplicator.ApplyAsync(
+                handler,
+                objectKind,
+                customizationChanges,
+                realization,
+                applicationId,
+                token,
+                penumbraAssignedObjectIndex,
+                PairFrameworkCustomizationApplicator.Pass.AfterManipulation).ConfigureAwait(false);
         }
         else
         {
-            _playerCustomizeId.Clear();
+            await _frameworkCustomizationApplicator.ApplyAsync(
+                handler,
+                objectKind,
+                customizationChanges,
+                realization,
+                applicationId,
+                token,
+                penumbraAssignedObjectIndex).ConfigureAwait(false);
         }
+
+        token.ThrowIfCancellationRequested();
     }
 
-    private async Task ApplyCustomizationLaneHeelsAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
+    private bool TryApplyMoodlesOnFrameworkThread(nint address, string moodlesData)
     {
-        await _ipcManager.Heels.SetOffsetForPlayerAsync(handler.Address, realization.GetSharedValue(PairChangeType.Heels)).ConfigureAwait(false);
+        if (!_ipcManager.Moodles.APIAvailable || address == nint.Zero)
+            return false;
+
+        bool needsCapture;
+        lock (_moodlesSnapshotGate)
+        {
+            needsCapture = !_moodlesSnapshotCaptured;
+        }
+
+        if (needsCapture)
+        {
+            var snapshot = _ipcManager.Moodles.GetStatusOnFrameworkThread(address);
+            if (snapshot == null)
+                return false;
+
+            lock (_moodlesSnapshotGate)
+            {
+                if (!_moodlesSnapshotCaptured)
+                {
+                    _moodlesOriginalSnapshot = snapshot;
+                    _moodlesSnapshotCaptured = true;
+                }
+            }
+        }
+
+        if (!_ipcManager.Moodles.SetStatusOnFrameworkThread(address, moodlesData))
+            return false;
+
+        var appliedSnapshot = _ipcManager.Moodles.GetStatusOnFrameworkThread(address);
+        lock (_moodlesSnapshotGate)
+        {
+            _moodlesLastAppliedSnapshot = appliedSnapshot ?? moodlesData;
+        }
+
+        return true;
     }
 
-    private async Task ApplyCustomizationLaneHonorificAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
+    private async Task<bool> TryApplyMoodlesAsync(nint address, string moodlesData)
     {
-        await _ipcManager.Honorific.SetTitleAsync(handler.Address, realization.GetSharedValue(PairChangeType.Honorific)).ConfigureAwait(false);
-    }
-
-    private async Task ApplyCustomizationLaneGlamourerAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
-    {
-        realization.TryGetObjectValue(PairChangeType.Glamourer, objectKind, out var glamourerData);
-        await PairVisualApplyHelper
-            .ApplyGlamourerOrRevertDirectAsync(Logger, _ipcManager, handler, glamourerData, applicationId, token, penumbraAssignedObjectIndex)
+        return await _dalamudUtil
+            .RunOnFrameworkThread(() => TryApplyMoodlesOnFrameworkThread(address, moodlesData))
             .ConfigureAwait(false);
     }
 
     private async Task ApplyCustomizationLaneManipulationAsync(
         GameObjectHandler handler,
-        ObjectKind objectKind,
         PlayerRealizationRequest realization,
         Guid applicationId,
         CancellationToken token,
@@ -1902,7 +1920,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (!objectIndex.HasValue)
         {
             objectIndex = await _dalamudUtil
-                .RunOnFrameworkThread<int?>(() => handler.GetGameObject() is { } gameObject ? gameObject.ObjectIndex : null)
+                .RunOnFrameworkThread<int?>(() => IpcTargetResolver.TryGetGameObjectIndex(handler, out var index) ? index : null)
                 .ConfigureAwait(false);
             if (!objectIndex.HasValue)
             {
@@ -1939,94 +1957,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             StoreAppliedManipulation(penumbraCollection, manipulationData);
         }
-    }
-
-    private async Task ApplyCustomizationLaneMoodlesAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
-    {
-        var address = handler.Address;
-        var moodlesData = realization.GetSharedValue(PairChangeType.Moodles);
-        if (!await TryApplyMoodlesAsync(address, moodlesData).ConfigureAwait(false))
-        {
-            Logger.LogTrace("[{applicationId}] Skipping Moodles apply for {handler}: target unavailable or failed to capture baseline snapshot", applicationId, handler);
-            return;
-        }
-    }
-
-    private async Task ApplyCustomizationLanePetNamesAsync(
-        GameObjectHandler handler,
-        ObjectKind objectKind,
-        PlayerRealizationRequest realization,
-        Guid applicationId,
-        CancellationToken token,
-        int? penumbraAssignedObjectIndex)
-    {
-        await _ipcManager.PetNames.SetPlayerData(handler.Address, realization.GetSharedValue(PairChangeType.PetNames)).ConfigureAwait(false);
-    }
-
-    private async Task<bool> CaptureMoodlesSnapshotAsync(nint address)
-    {
-        if (!_ipcManager.Moodles.APIAvailable || address == nint.Zero)
-        {
-            return false;
-        }
-
-        bool needsCapture;
-        lock (_moodlesSnapshotGate)
-        {
-            needsCapture = !_moodlesSnapshotCaptured;
-        }
-
-        if (!needsCapture)
-        {
-            return true;
-        }
-
-        var snapshot = await _ipcManager.Moodles.GetStatusAsync(address).ConfigureAwait(false);
-        if (snapshot == null)
-        {
-            return false;
-        }
-
-        lock (_moodlesSnapshotGate)
-        {
-            if (_moodlesSnapshotCaptured)
-            {
-                return true;
-            }
-
-            _moodlesOriginalSnapshot = snapshot;
-            _moodlesSnapshotCaptured = true;
-        }
-
-        return true;
-    }
-
-    private async Task<bool> TryApplyMoodlesAsync(nint address, string moodlesData)
-    {
-        if (!await CaptureMoodlesSnapshotAsync(address).ConfigureAwait(false))
-        {
-            return false;
-        }
-
-        if (!_ipcManager.Moodles.APIAvailable)
-        {
-            return false;
-        }
-
-        await _ipcManager.Moodles.SetStatusAsync(address, moodlesData).ConfigureAwait(false);
-        var appliedSnapshot = await _ipcManager.Moodles.GetStatusAsync(address).ConfigureAwait(false);
-        lock (_moodlesSnapshotGate)
-        {
-            _moodlesLastAppliedSnapshot = appliedSnapshot ?? moodlesData;
-        }
-
-        return true;
     }
 
     private async Task RevertMoodlesAsync(nint address)
@@ -3247,6 +3177,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return;
             }
 
+            QueuePapMetadataPrewarm(moddedPaths, dispatchToken);
+
             await _applicationDispatchGate.WaitAsync(dispatchToken).ConfigureAwait(false);
 
             try
@@ -3277,7 +3209,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
                 dispatchedApplicationTask = _applicationTask;
                 applyTaskDispatched = true;
-                QueuePapMetadataPrewarm(moddedPaths, token);
                 _applyQueue.SignalIdleStateChanged();
                 _ = _applicationTask.ContinueWith(
                     _ =>
@@ -3336,7 +3267,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
         CancellationToken token)
     {
-        Dictionary<string, string> papPathsByHash = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string>? papPathsByHash = null;
         foreach (var ((gamePath, hash), resolvedPath) in moddedPaths)
         {
             if (string.IsNullOrWhiteSpace(hash)
@@ -3347,10 +3278,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 continue;
             }
 
+            papPathsByHash ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             papPathsByHash.TryAdd(hash, resolvedPath);
         }
 
-        if (papPathsByHash.Count == 0)
+        if (papPathsByHash is null)
             return;
 
         _ = PrewarmPapMetadataAsync(papPathsByHash, token);
@@ -4188,15 +4120,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             var kinds = CollectCustomizationCleanupKinds();
             var actorSnapshot = await _dalamudUtil.RunOnFrameworkThread<RevertActorSnapshot?>(() =>
             {
-                if (handler.Address == nint.Zero)
-                {
+                if (!IpcTargetResolver.TryGetCharacter(handler, out var character))
                     return null;
-                }
-
-                if (handler.GetGameObject() is not Dalamud.Game.ClientState.Objects.Types.ICharacter character)
-                {
-                    return null;
-                }
 
                 var characterName = character.Name.TextValue;
                 if (string.IsNullOrEmpty(characterName))
