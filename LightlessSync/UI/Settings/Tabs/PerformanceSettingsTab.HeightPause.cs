@@ -1,4 +1,7 @@
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.Utils;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
@@ -7,7 +10,7 @@ public sealed partial class PerformanceSettingsTab
     private string _heightUidToAddForIgnore = string.Empty;
     private int _selectedHeightEntry = -1;
 
-    private const string HeightPauseSearchKeywords = "height pause auto pause scale glamourer threshold percent fixed centimeters preferred permissions notification whitelist uid vanity ignore";
+    private const string HeightPauseSearchKeywords = "height pause auto pause scale glamourer threshold percent fixed centimeters meters inches feet preferred permissions notification whitelist uid vanity ignore";
 
     private static SettingsSearchTarget[] GetHeightPauseSearchTargets()
         =>
@@ -15,7 +18,7 @@ public sealed partial class PerformanceSettingsTab
             SettingsSearchTarget.Create("Height threshold warnings", "height warning preferred permissions threshold"),
             SettingsSearchTarget.Create("Height threshold based auto pause", "height pause preferred permissions notification"),
             SettingsSearchTarget.Create("Auto pause height threshold", "height percent vanilla max scale"),
-            SettingsSearchTarget.Create("Auto pause fixed height threshold", "height centimeters cm fixed"),
+            SettingsSearchTarget.Create("Auto pause fixed height threshold", "height centimeters meters inches feet fixed"),
             SettingsSearchTarget.Create("Height whitelist entries", "height whitelist ignore"),
         ];
 
@@ -39,6 +42,7 @@ public sealed partial class PerformanceSettingsTab
         var useFixedHeightThreshold = config.HeightAutoPauseUseFixedHeightThreshold;
         var heightAutoPauseThresholdPercent = config.HeightAutoPauseThresholdPercent;
         var heightAutoPauseFixedHeightCentimeters = config.HeightAutoPauseFixedHeightCentimeters;
+        var fixedHeightUnit = config.HeightAutoPauseFixedHeightUnit;
 
         DrawNestedToggleRow(
             layout.ContentStartX,
@@ -141,12 +145,21 @@ public sealed partial class PerformanceSettingsTab
             AddSettingsCardSectionSpacing(layout.ContentStartX);
             using (ImRaii.Disabled(!useFixedHeightThreshold))
             {
-                DrawIntInputRow(
+                DrawFixedHeightUnitRow(
                     layout.ContentStartX,
                     layout.ContentWidth,
-                    "##auto-pause-fixed-height-centimeters",
-                    "Auto pause fixed height threshold",
-                    "(cm)",
+                    ref fixedHeightUnit,
+                    value =>
+                    {
+                        config.HeightAutoPauseFixedHeightUnit = value;
+                        _ctx.PlayerPerformanceConfigService.Save();
+                    });
+
+                AddSettingsCardSectionSpacing(layout.ContentStartX);
+                DrawFixedHeightThresholdInputRow(
+                    layout.ContentStartX,
+                    layout.ContentWidth,
+                    fixedHeightUnit,
                     ref heightAutoPauseFixedHeightCentimeters,
                     value =>
                     {
@@ -159,12 +172,61 @@ public sealed partial class PerformanceSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Height threshold: when a loading pair exceeds this percent of their race, clan and gender vanilla max height, Lightless warns or pauses the synced pair. Default: 200%.",
-            "Fixed height threshold: when enabled, the height threshold uses centimeters instead of percent.",
+            "Height threshold: when a loading pair exceeds this percent of their race, clan and gender vanilla max height, Lightless warns or pauses the synced pair. Default: 150%.",
+            "Fixed height threshold: when enabled, the height threshold uses a fixed physical height instead of percent.",
             "Pairs with preferred permissions are excluded from warnings and auto pause unless the matching option above is enabled.",
             "Auto pause duration and unpause grace period are configured in Auto Pause Timing.");
 
         EndSettingsCard(title, accent, layout);
+    }
+
+    private static void DrawFixedHeightUnitRow(
+        float contentStartX,
+        float contentWidth,
+        ref HeightThresholdUnit unit,
+        Action<HeightThresholdUnit> onChanged)
+    {
+        var selectedIndex = Array.IndexOf(HeightThresholdUnits.Units, unit);
+        if (selectedIndex < 0)
+        {
+            selectedIndex = 0;
+            unit = HeightThresholdUnits.Units[selectedIndex];
+            onChanged(unit);
+        }
+
+        ImGui.SetCursorPosX(contentStartX);
+        ImGui.SetNextItemWidth(GetSettingsCardInputWidth(contentWidth));
+        if (UiSharedService.Combo(
+                "##auto-pause-fixed-height-unit",
+                ref selectedIndex,
+                HeightThresholdUnits.UnitLabels,
+                HeightThresholdUnits.Units.Length))
+        {
+            unit = HeightThresholdUnits.Units[selectedIndex];
+            onChanged(unit);
+        }
+
+        DrawSettingsCardRowLabel("Fixed height unit");
+    }
+
+    private static void DrawFixedHeightThresholdInputRow(
+        float contentStartX,
+        float contentWidth,
+        HeightThresholdUnit unit,
+        ref int centimeters,
+        Action<int> onChanged)
+    {
+        var value = HeightThresholdUnits.ToDisplayValue(centimeters, unit);
+
+        ImGui.SetCursorPosX(contentStartX);
+        ImGui.SetNextItemWidth(GetSettingsCardInputWidth(contentWidth));
+        if (ImGui.InputFloat("##auto-pause-fixed-height-threshold", ref value, 0f, 0f, HeightThresholdUnits.GetInputFormat(unit)))
+        {
+            centimeters = HeightThresholdUnits.ToCentimeters(value, unit);
+            onChanged(centimeters);
+        }
+
+        DrawSettingsCardRowLabel("Auto pause fixed height threshold", $"({HeightThresholdUnits.GetSuffix(unit)})");
     }
 
     private void DrawHeightWhitelistCard()

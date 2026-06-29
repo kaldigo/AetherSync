@@ -8,6 +8,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -201,7 +202,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             return true;
         }
 
-        var details = FormatHeightThresholdDetails(evaluation);
+        var details = FormatHeightThresholdDetails(evaluation, config.HeightAutoPauseFixedHeightUnit);
         _heightThresholdWarnings[pairHandler.UserData.UID] = details;
         if (!CanAutoPauseForHeightThreshold(config, pairHandler))
         {
@@ -790,7 +791,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private static string FormatHeightCentimeters(float centimeters)
         => centimeters.ToString("0.#", CultureInfo.InvariantCulture);
 
-    private static string FormatHeightThresholdDetails(PlayerHeightThresholdEvaluation evaluation)
+    private static string FormatHeightThresholdDetails(PlayerHeightThresholdEvaluation evaluation, HeightThresholdUnit fixedHeightUnit)
     {
         var actualPercent = FormatHeightPercent(evaluation.PercentOfVanillaMax);
         var rootScaleSuffix = Math.Abs(evaluation.CustomizePlusRootHeightScale - 1f) > 0.0001f
@@ -800,7 +801,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             && evaluation.ActualCentimeters is { } actualCentimeters
             && evaluation.ThresholdCentimeters is { } thresholdCentimeters)
         {
-            return $"{FormatHeightCentimeters(actualCentimeters)} cm/{FormatHeightCentimeters(thresholdCentimeters)} cm ({actualPercent}% of vanilla max height){rootScaleSuffix}";
+            var actualHeight = HeightThresholdUnits.Format(actualCentimeters, fixedHeightUnit);
+            var thresholdHeight = HeightThresholdUnits.Format(thresholdCentimeters, fixedHeightUnit);
+            return $"{actualHeight}/{thresholdHeight} ({actualPercent}% of vanilla max height){rootScaleSuffix}";
         }
 
         var thresholdPercent = evaluation.ThresholdPercent.ToString(CultureInfo.InvariantCulture);

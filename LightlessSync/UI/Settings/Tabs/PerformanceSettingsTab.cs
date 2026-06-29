@@ -749,16 +749,13 @@ public sealed partial class PerformanceSettingsTab
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
     {
-        var scale = ImGuiHelpers.GlobalScale;
         ImGui.SetCursorPosX(contentStartX);
         if (UiSharedService.ToggleSwitch(id, ref value))
         {
             onChanged(value);
         }
 
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
+        DrawSettingsCardRowLabel(label);
     }
 
     private static void DrawIntInputRow(
@@ -770,22 +767,31 @@ public sealed partial class PerformanceSettingsTab
         ref int value,
         Action<int> onChanged)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var inputWidth = MathF.Min(contentWidth * 0.36f, 150f * scale);
-
         ImGui.SetCursorPosX(contentStartX);
-        ImGui.SetNextItemWidth(inputWidth);
+        ImGui.SetNextItemWidth(GetSettingsCardInputWidth(contentWidth));
         if (ImGui.InputInt(id, ref value))
         {
             onChanged(value);
         }
 
+        DrawSettingsCardRowLabel(label, suffix);
+    }
+
+    private static float GetSettingsCardInputWidth(float contentWidth)
+        => MathF.Min(contentWidth * 0.36f, 150f * ImGuiHelpers.GlobalScale);
+
+    private static void DrawSettingsCardRowLabel(string label, string? suffix = null)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
         ImGui.SameLine(0f, 10f * scale);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
 
-        ImGui.SameLine(0f, 6f * scale);
-        ImGui.TextDisabled(suffix);
+        if (!string.IsNullOrEmpty(suffix))
+        {
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.TextDisabled(suffix);
+        }
     }
 
     private readonly record struct SettingsCardLayout(

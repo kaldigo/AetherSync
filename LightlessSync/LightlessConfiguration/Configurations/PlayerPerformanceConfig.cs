@@ -28,6 +28,7 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public int HeightAutoPauseThresholdPercent { get; set; } = 150;
     public bool HeightAutoPauseUseFixedHeightThreshold { get; set; } = false;
     public int HeightAutoPauseFixedHeightCentimeters { get; set; } = 275;
+    public HeightThresholdUnit HeightAutoPauseFixedHeightUnit { get; set; } = HeightThresholdUnit.Centimeters;
     public List<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
     public List<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
