@@ -179,6 +179,8 @@ internal static class PluginHostFactory
         services.AddSingleton<ZoneChatService>();
         services.AddSingleton<ChatEmoteService>();
         services.AddSingleton<IdDisplayHandler>();
+        services.AddSingleton<PlayerHeightCalculationService>();
+        services.AddSingleton<PlayerHeightThresholdService>();
         services.AddSingleton<PlayerPerformanceService>();
         services.AddSingleton<PenumbraTempCollectionJanitor>();
         services.AddSingleton<LocationShareService>();

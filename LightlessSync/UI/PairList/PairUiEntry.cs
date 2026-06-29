@@ -24,9 +24,9 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    DateTime? LastSoundActivityAt,
-    bool IsSoundActivityCurrentlyPlaying)
+    PairUiSoundActivity? RecentSoundActivity)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;
+    public DateTime? LastSoundActivityAt => RecentSoundActivity?.LastObservedAtUtc;
 }

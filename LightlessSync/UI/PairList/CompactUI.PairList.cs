@@ -14,6 +14,7 @@ using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
+using System.Globalization;
 using System.Numerics;
 using System.Text;
 
@@ -993,7 +994,7 @@ public partial class CompactUi
 
     private float DrawCompactPairSoundIcon(PairUiEntry entry, Pair pair, float currentRightSide)
     {
-        if (!_compactShowRecentSoundActivity || !entry.LastSoundActivityAt.HasValue)
+        if (!_compactShowRecentSoundActivity || entry.RecentSoundActivity is not { } recentSoundActivity)
         {
             return currentRightSide;
         }
@@ -1001,16 +1002,76 @@ public partial class CompactUi
         var spacingX = ImGui.GetStyle().ItemSpacing.X;
         currentRightSide -= _uiSharedService.GetIconSize(FontAwesomeIcon.VolumeUp).X;
         ImGui.SameLine(currentRightSide);
-        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, entry.IsSoundActivityCurrentlyPlaying ? 1.0f : 0.85f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, recentSoundActivity.IsCurrentlyPlaying ? 1.0f : 0.85f))
             _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, UIColors.Get("LightlessGreen"));
 
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-        if (_uiSharedService.LightlessTooltipReady($"compact-sound-{pair.UserData.UID}", hovered, 0.08f))
+        if (_uiSharedService.LightlessTooltipReady(recentSoundActivity.TooltipId, hovered, 0.08f))
         {
-            _uiSharedService.DrawLightlessTextTooltip("Recent sound activity.", wrapEms: 42f);
+            UiSharedService.DrawLightlessTooltip(() => DrawRecentSoundTooltip(recentSoundActivity));
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
+        {
+            DisableSoundSyncForPair(pair);
         }
 
         return currentRightSide - spacingX;
+    }
+
+    private static void DrawRecentSoundTooltip(PairUiSoundActivity activity)
+    {
+        if (activity.IsCurrentlyPlaying)
+        {
+            ImGui.TextUnformatted("Currently playing");
+        }
+        else
+        {
+            ImGui.TextUnformatted($"Played {FormatRecentSoundAge(activity.LastObservedAtUtc)}");
+        }
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
+        if (activity.SoundLine.Length > 0)
+        {
+            ImGui.TextUnformatted(activity.SoundLine);
+        }
+
+        ImGui.TextUnformatted(activity.SourceLine);
+        ImGui.TextUnformatted(activity.PlayCountLine);
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        ImGui.TextUnformatted(activity.DisableHintLine);
+    }
+
+    private void DisableSoundSyncForPair(Pair pair)
+    {
+        var permissions = pair.UserPair.OwnPermissions;
+        permissions.SetSticky(true);
+        permissions.SetDisableSounds(true);
+        _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(pair.UserData, permissions));
+        pair.ClearRecentSoundActivity();
+    }
+
+    private static string FormatRecentSoundAge(DateTime observedAtUtc)
+    {
+        var delta = DateTime.UtcNow - observedAtUtc;
+        if (delta <= TimeSpan.FromSeconds(2))
+        {
+            return "just now";
+        }
+
+        if (delta.TotalHours >= 1)
+        {
+            return $"{Math.Floor(delta.TotalHours).ToString(CultureInfo.InvariantCulture)}h {delta.Minutes:D2}m ago";
+        }
+
+        if (delta.TotalMinutes >= 1)
+        {
+            return $"{Math.Floor(delta.TotalMinutes).ToString(CultureInfo.InvariantCulture)}m {delta.Seconds:D2}s ago";
+        }
+
+        return $"{Math.Max(delta.Seconds, 1).ToString(CultureInfo.InvariantCulture)}s ago";
     }
 
     private static string GetCompactPairPauseTooltip(Pair pair)

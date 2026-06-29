@@ -102,8 +102,9 @@ public sealed class PairUiEntryFactory
             runtimeState.LastAppliedApproximateEffectiveTris,
             runtimeState.LastAppliedApproximateVramBytes,
             runtimeState.LastAppliedApproximateEffectiveVramBytes,
-            runtimeState.LastSoundActivityAt,
-            runtimeState.IsSoundActivityCurrentlyPlaying);
+            runtimeState.RecentSoundActivity is { } soundActivity
+                ? PairUiSoundActivity.From(soundActivity, uid, alias)
+                : null);
     }
 }
 

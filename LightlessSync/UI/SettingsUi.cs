@@ -132,6 +132,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         [
             new("Warnings", "Warnings"),
             new("Auto Pause", "Auto Pause"),
+            new("Auto Pause Timing", "Auto Pause Timing"),
+            new("Height Pause", "Height Pause"),
             new("Texture Optimization", "Texture Optimization"),
             new("Model Optimization", "Model Optimization"),
             new("Whitelisted UIDs", "Whitelisted UIDs"),

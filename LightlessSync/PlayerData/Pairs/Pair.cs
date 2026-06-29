@@ -572,8 +572,7 @@ public class Pair
                 includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveTris : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
                 includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L,
-                soundActivity?.LastObservedAtUtc,
-                soundActivity?.IsCurrentlyPlaying ?? false);
+                soundActivity);
         }
     }
 
@@ -679,8 +678,7 @@ internal readonly record struct PairDisplayRuntimeState(
     long LastAppliedApproximateEffectiveTris,
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
-    DateTime? LastSoundActivityAt,
-    bool IsSoundActivityCurrentlyPlaying)
+    PairSoundActivityInfo? RecentSoundActivity)
 {
-    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null, false);
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, -1L, -1L, null);
 }

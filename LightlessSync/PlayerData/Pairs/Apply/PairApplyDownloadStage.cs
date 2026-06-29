@@ -1,7 +1,7 @@
 using LightlessSync.API.Data;
 using LightlessSync.PlayerData.Handlers;
-using LightlessSync.Services.Events;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
@@ -37,8 +37,9 @@ internal sealed class PairApplyDownloadStage(
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
         Func<PairAssetResolutionSession, CancellationToken, PairAssetResolutionResult> RealizePendingAssets,
         Action<IEnumerable<DownloadFileTransfer>> PersistDownloadRawSizes,
+        Func<CharacterData, bool> CheckHeightThresholds,
         Func<PairModApplyState, List<DownloadFileTransfer>, bool> CheckVramThresholds,
-        Func<PairModApplyState, Task<bool>> CheckBothThresholds,
+        Func<PairModApplyState, Task<bool>> CheckPerformanceThresholds,
         Action<string, string> RecordFailure,
         Action<bool, string?, string?> CacheApplyState,
         Action<bool> RestoreApplyIntent,
@@ -57,6 +58,13 @@ internal sealed class PairApplyDownloadStage(
         var downloadToken = request.DownloadToken;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
+
+        if (!runtime.CheckHeightThresholds(realization.DesiredData))
+        {
+            runtime.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
+            runtime.RestoreApplyIntent(consumedForceApplyMods);
+            return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+        }
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
@@ -271,7 +279,7 @@ internal sealed class PairApplyDownloadStage(
                     bool thresholdsOk;
                     using (OperationTimingProfile.MeasureCurrent("download.thresholds"))
                     {
-                        thresholdsOk = await runtime.CheckBothThresholds(modApplyState).ConfigureAwait(false);
+                        thresholdsOk = await runtime.CheckPerformanceThresholds(modApplyState).ConfigureAwait(false);
                     }
                     if (!thresholdsOk)
                     {

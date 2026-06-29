@@ -663,6 +663,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 CreateApplyAssetResolutionSession,
                 RealizeApplyAssets,
                 PersistDownloadRawSizes,
+                CheckHeightThresholds,
                 CheckDownloadVramThresholds,
                 CheckAppliedThresholdsAsync,
                 (reason, condition) => RecordFailure(reason, condition),
@@ -738,9 +739,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, modApplyState, toDownloadFiles, commitMetrics: false);
     }
 
+    private bool CheckHeightThresholds(CharacterData desiredData)
+    {
+        return _playerPerformanceService.CheckHeightUsageThresholds(this, desiredData);
+    }
+
     private Task<bool> CheckAppliedThresholdsAsync(PairModApplyState modApplyState)
     {
-        return _playerPerformanceService.CheckBothThresholds(this, modApplyState);
+        return _playerPerformanceService.CheckPerformanceThresholds(this, modApplyState);
     }
 
     private void ClearDownloadState()
@@ -1183,6 +1189,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return false;
         }
 
+        _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
         _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
         return true;
     }
@@ -1238,9 +1245,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (!string.IsNullOrEmpty(dataHash) && TryApplyCachedMetrics(dataHash))
             {
+                _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
                 _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
                 return;
             }
+
+            _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
 
             if (LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
             {

@@ -20,6 +20,15 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool AutoPausePlayersWithPreferredPermissionsExceedingThresholds { get; set; } = false;
     public int VRAMSizeAutoPauseThresholdMiB { get; set; } = 550;
     public int TrisAutoPauseThresholdThousands { get; set; } = 250;
+    public bool WarnOnExceedingHeightThresholds { get; set; } = false;
+    public bool WarnOnPreferredPermissionsExceedingHeightThresholds { get; set; } = false;
+    public bool AutoPausePlayersExceedingHeightThresholds { get; set; } = false;
+    public bool AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds { get; set; } = false;
+    public bool NotifyOnHeightAutoPause { get; set; } = true;
+    public int HeightAutoPauseThresholdPercent { get; set; } = 150;
+    public bool HeightAutoPauseUseFixedHeightThreshold { get; set; } = false;
+    public int HeightAutoPauseFixedHeightCentimeters { get; set; } = 275;
+    public List<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
     public List<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
