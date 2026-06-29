@@ -1291,12 +1291,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 "Click to copy UID or Alias");
         }
 
-        DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY);
+        DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY, isUserOwner);
 
         ImGui.SetCursorPos(new Vector2(rowStart.X, rowStart.Y + rowHeight + style.ItemSpacing.Y));
     }
 
-    private void DrawUserActions(UserData targetUser, string displayName, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY)
+    private void DrawUserActions(UserData targetUser, string displayName, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY, bool userIsOwner)
     {
         var style = ImGui.GetStyle();
         float frameH = ImGui.GetFrameHeight();
@@ -1323,89 +1323,92 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         bool first = true;
 
-        if (_isOwner)
+        if (!userIsOwner)
         {
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
-            using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
+            if (_isOwner)
             {
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
                 {
-                    _ = ChangeOwnershipAndCloseAsync(targetUser);
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
+                    {
+                        _ = ChangeOwnershipAndCloseAsync(targetUser);
+                    }
                 }
+
+                UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
+                    + displayName + Environment.NewLine
+                    + "WARNING: This action is irreversible and will close screen.");
+
+                first = false;
+
+                using (ImRaii.PushColor(ImGuiCol.Text,
+                           userInfo.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+                {
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
+                    {
+                        userInfo.SetModerator(!userInfo.IsModerator());
+                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    }
+                }
+
+                UiSharedService.AttachToolTip(
+                    userInfo.IsModerator() ? $"Demod {displayName}" : $"Mod {displayName}");
+
+                first = false;
             }
 
-            UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
-                + displayName + Environment.NewLine
-                + "WARNING: This action is irreversible and will close screen.");
-
-            first = false;
-
-            using (ImRaii.PushColor(ImGuiCol.Text,
-                       userInfo.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+            if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
             {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
+                using (ImRaii.PushColor(ImGuiCol.Text,
+                           userInfo.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
                 {
-                    userInfo.SetModerator(!userInfo.IsModerator());
-                    _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
+                    {
+                        userInfo.SetPinned(!userInfo.IsPinned());
+                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    }
                 }
-            }
 
-            UiSharedService.AttachToolTip(
-                userInfo.IsModerator() ? $"Demod {displayName}" : $"Mod {displayName}");
+                UiSharedService.AttachToolTip(
+                    userInfo.IsPinned() ? $"Unpin {displayName}" : $"Pin {displayName}");
 
-            first = false;
-        }
+                first = false;
 
-        if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
-        {
-            using (ImRaii.PushColor(ImGuiCol.Text,
-                       userInfo.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                 {
-                    userInfo.SetPinned(!userInfo.IsPinned());
-                    _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
+                    {
+                        _ = RemoveUserAndRefreshAsync(targetUser);
+                    }
                 }
-            }
 
-            UiSharedService.AttachToolTip(
-                userInfo.IsPinned() ? $"Unpin {displayName}" : $"Pin {displayName}");
+                UiSharedService.AttachToolTip($"Remove {displayName} from Syncshell"
+                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
 
-            first = false;
+                first = false;
 
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                 {
-                    _ = RemoveUserAndRefreshAsync(targetUser);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
+                    {
+                        Mediator.Publish(new OpenBanGroupUserPopupMessage(targetUser, GroupFullInfo));
+                    }
                 }
+
+                UiSharedService.AttachToolTip($"Ban {displayName} from Syncshell"
+                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
             }
-
-            UiSharedService.AttachToolTip($"Remove {displayName} from Syncshell"
-                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-
-            first = false;
-
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
-                {
-                    Mediator.Publish(new OpenBanGroupUserPopupMessage(targetUser, GroupFullInfo));
-                }
-            }
-
-            UiSharedService.AttachToolTip($"Ban {displayName} from Syncshell"
-                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
         }
     }
 
