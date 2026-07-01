@@ -343,7 +343,7 @@ public sealed class TextureMetadataHelper
         if (TryMapFormatToTarget(format, out var mapped))
             current = mapped;
 
-        var prefersBc4 = IsFacePaintOrMarkTexture(texturePath);
+        var prefersBc4 = mapKind != TextureMapKind.Unknown && IsFacePaintOrMarkTexture(texturePath);
 
         var suggestion = mapKind switch
         {

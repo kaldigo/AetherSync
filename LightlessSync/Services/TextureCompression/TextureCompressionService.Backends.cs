@@ -563,7 +563,13 @@ public sealed partial class TextureCompressionService
         try
         {
             var fileInfo = new FileInfo(path);
-            return fileInfo.Exists && fileInfo.Length > 0;
+            if (!fileInfo.Exists || fileInfo.Length <= 0)
+            {
+                return false;
+            }
+
+            return !string.Equals(fileInfo.Extension, ".tex", StringComparison.OrdinalIgnoreCase)
+                || TexFileHelper.IsValidTexFile(path);
         }
         catch
         {

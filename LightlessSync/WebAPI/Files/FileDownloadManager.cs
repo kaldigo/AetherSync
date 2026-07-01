@@ -2691,28 +2691,35 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         try
         {
-            using (OperationTimingProfile.MeasureCurrent("download.manager.transfer"))
+            try
             {
-                await Task.WhenAll(batchTask, directTask).ConfigureAwait(false);
+                using (OperationTimingProfile.MeasureCurrent("download.manager.transfer"))
+                {
+                    await Task.WhenAll(batchTask, directTask).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                using (OperationTimingProfile.MeasureCurrent("download.manager.decompression_wait"))
+                {
+                    await WaitForAllTasksAsync(decompressionTasks).ConfigureAwait(false);
+                }
+            }
+
+            bool[] dedupResults;
+            using (OperationTimingProfile.MeasureCurrent("download.manager.dedup_wait"))
+            {
+                dedupResults = await dedupWaitTask.ConfigureAwait(false);
+            }
+
+            if (waitTasks.Count > 0 && dedupResults.Any(r => !r))
+            {
+                Logger.LogWarning("{dlName}: One or more shared downloads failed; missing files may remain.", objectName);
             }
         }
         finally
         {
-            using (OperationTimingProfile.MeasureCurrent("download.manager.decompression_wait"))
-            {
-                await WaitForAllTasksAsync(decompressionTasks).ConfigureAwait(false);
-            }
-        }
-
-        bool[] dedupResults;
-        using (OperationTimingProfile.MeasureCurrent("download.manager.dedup_wait"))
-        {
-            dedupResults = await dedupWaitTask.ConfigureAwait(false);
-        }
-
-        if (waitTasks.Count > 0 && dedupResults.Any(r => !r))
-        {
-            Logger.LogWarning("{dlName}: One or more shared downloads failed; missing files may remain.", objectName);
+            textureOptimization.Flush(ct);
         }
 
         Logger.LogDebug("Download end: {id}", objectName);

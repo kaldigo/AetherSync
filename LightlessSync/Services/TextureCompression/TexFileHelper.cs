@@ -66,6 +66,22 @@ internal static class TexFileHelper
         }
     }
 
+    public static bool IsValidTexFile(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return TryReadLayout(stream, out var layout)
+                && layout.Meta.Width > 0
+                && layout.Meta.Height > 0
+                && layout.MipCount > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool TryLoadMipChain(string path, int firstMip, out ScratchImage? scratch)
     {
         scratch = null;
@@ -262,7 +278,8 @@ internal static class TexFileHelper
     {
         var width = Math.Max(meta.Width, 1);
         var height = Math.Max(meta.Height, 1);
-        var minSide = meta.Format.IsCompressed() ? 4 : 1;
+        var isCompressed = meta.Format.IsCompressed();
+        var minSide = isCompressed ? 4 : 1;
         var bitsPerPixel = meta.Format.BitsPerPixel();
 
         var expectedOffset = HeaderSize;
@@ -281,7 +298,9 @@ internal static class TexFileHelper
                 return level;
             }
 
-            var mipSize = (int)((long)width * height * bitsPerPixel / 8);
+            var mipWidth = isCompressed ? Math.Max(width, minSide) : width;
+            var mipHeight = isCompressed ? Math.Max(height, minSide) : height;
+            var mipSize = (int)((long)mipWidth * mipHeight * bitsPerPixel / 8);
             if (mipSize > remaining)
             {
                 return level;
