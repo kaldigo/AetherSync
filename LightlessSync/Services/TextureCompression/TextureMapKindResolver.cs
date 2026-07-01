@@ -19,6 +19,8 @@ internal static class TextureMapKindResolver
         (TextureMapKind.Mask, "_mask"),
         (TextureMapKind.Mask, "mask_"),
         (TextureMapKind.Mask, "_msk"),
+        (TextureMapKind.Mask, "_mult"),
+        (TextureMapKind.Mask, "_multi"),
 
         (TextureMapKind.Specular, "_s."),
         (TextureMapKind.Specular, "_s_"),
@@ -31,7 +33,6 @@ internal static class TextureMapKindResolver
         (TextureMapKind.Index, "_idx"),
         (TextureMapKind.Index, "_index"),
         (TextureMapKind.Index, "index_"),
-        (TextureMapKind.Index, "_multi"),
 
         (TextureMapKind.Diffuse, "_d."),
         (TextureMapKind.Diffuse, "_d_"),
