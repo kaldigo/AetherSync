@@ -40,8 +40,8 @@ public sealed partial class PerformanceSettingsTab
         var autoPausePreferredPermissions = config.AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds;
         var notifyOnHeightAutoPause = config.NotifyOnHeightAutoPause;
         var useFixedHeightThreshold = config.HeightAutoPauseUseFixedHeightThreshold;
-        var heightAutoPauseThresholdPercent = config.HeightAutoPauseThresholdPercent;
-        var heightAutoPauseFixedHeightCentimeters = config.HeightAutoPauseFixedHeightCentimeters;
+        var heightAutoPauseThresholdPercent = config.HeightAutoPauseThresholdPercentV2;
+        var heightAutoPauseFixedHeightCentimeters = config.HeightAutoPauseFixedHeightCentimetersV2;
         var fixedHeightUnit = config.HeightAutoPauseFixedHeightUnit;
 
         DrawNestedToggleRow(
@@ -137,7 +137,7 @@ public sealed partial class PerformanceSettingsTab
                     ref heightAutoPauseThresholdPercent,
                     value =>
                     {
-                        config.HeightAutoPauseThresholdPercent = Math.Max(100, value);
+                        config.HeightAutoPauseThresholdPercentV2 = Math.Max(100, value);
                         _ctx.PlayerPerformanceConfigService.Save();
                     });
             }
@@ -163,7 +163,7 @@ public sealed partial class PerformanceSettingsTab
                     ref heightAutoPauseFixedHeightCentimeters,
                     value =>
                     {
-                        config.HeightAutoPauseFixedHeightCentimeters = Math.Max(1, value);
+                        config.HeightAutoPauseFixedHeightCentimetersV2 = Math.Max(1, value);
                         _ctx.PlayerPerformanceConfigService.Save();
                     });
             }
@@ -172,8 +172,8 @@ public sealed partial class PerformanceSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Height threshold: when a loading pair exceeds this percent of their race, clan and gender vanilla max height, Lightless warns or pauses the synced pair. Default: 150%.",
-            "Fixed height threshold: when enabled, the height threshold uses a fixed physical height instead of percent.",
+            "Height threshold: when a loading pair exceeds this percent of their race, clan and gender vanilla max height, Lightless warns or pauses the synced pair. Default: 300%.",
+            "Fixed height threshold: when enabled, the height threshold uses a fixed physical height instead of percent. Default: 350 cm.",
             "Pairs with preferred permissions are excluded from warnings and auto pause unless the matching option above is enabled.",
             "Auto pause duration and unpause grace period are configured in Auto Pause Timing.");
 
