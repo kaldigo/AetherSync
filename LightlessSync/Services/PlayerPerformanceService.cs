@@ -712,9 +712,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         out PlayerHeightThresholdEvaluation evaluation)
         => _playerHeightThresholdService.TryEvaluate(
                charaData,
-               config.HeightAutoPauseThresholdPercent,
+               config.HeightAutoPauseThresholdPercentV2,
                config.HeightAutoPauseUseFixedHeightThreshold,
-               config.HeightAutoPauseFixedHeightCentimeters,
+               config.HeightAutoPauseFixedHeightCentimetersV2,
                out evaluation)
            && evaluation.ExceedsThreshold;
 
