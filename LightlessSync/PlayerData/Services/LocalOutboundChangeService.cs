@@ -83,6 +83,17 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         Mediator.Subscribe<LocalModdedPathRefreshRequestedMessage>(this, _ => QueuePenumbraModdedPathRefresh());
     }
 
+    internal bool HasPendingSourceChanges
+    {
+        get
+        {
+            lock (_pendingLock)
+            {
+                return _pendingTypes != PairChangeType.None;
+            }
+        }
+    }
+
     private void HandleZoneSwitchStart()
     {
         _isZoning = true;
@@ -369,12 +380,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     }
 
     private bool HasPendingChanges()
-    {
-        lock (_pendingLock)
-        {
-            return _pendingTypes != PairChangeType.None;
-        }
-    }
+        => HasPendingSourceChanges;
 
     private void RequestFrameworkUpdateProcessing()
     {

@@ -58,6 +58,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private bool _isZoning = false;
     private long _latestRequestedGeneration;
     private long _lastPublishedGeneration;
+    private int _activeSourceUpdateWorkers;
 
     internal CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator, GameObjectHandlerFactory gameObjectHandlerFactory,
         PlayerDataFactory characterDataFactory, DalamudUtilService dalamudUtil, IpcManager ipcManager,
@@ -102,6 +103,32 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         else
         {
             RequestFrameworkUpdateProcessing();
+        }
+    }
+
+    internal bool HasPendingSourceRefresh
+    {
+        get
+        {
+            if (Volatile.Read(ref _activeSourceUpdateWorkers) > 0)
+            {
+                return true;
+            }
+
+            lock (_cacheCreateLock)
+            {
+                if (_cachesToCreate.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            lock (_immediateFragmentRefreshLock)
+            {
+                return _immediateFragmentRefreshWorkerQueued
+                    || _pendingImmediateFragmentRefreshKinds.Count > 0
+                    || _activeImmediateFragmentRefreshKinds.Count > 0;
+            }
         }
     }
 
@@ -530,6 +557,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
         }
 
+        BeginSourceUpdateWorker();
         _ = Task.Run(async () =>
         {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(creationCts.Token, _runtimeCts.Token);
@@ -582,11 +610,18 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     ReleaseDirectUpdateLock();
                 }
                 Logger.LogDebug("Cache Creation complete");
+                EndSourceUpdateWorker();
             }
         });
 
         return HasPendingCacheCreation();
     }
+
+    private void BeginSourceUpdateWorker()
+        => Interlocked.Increment(ref _activeSourceUpdateWorkers);
+
+    private void EndSourceUpdateWorker()
+        => Interlocked.Decrement(ref _activeSourceUpdateWorkers);
 
     private bool HasPendingCacheCreation()
     {
@@ -632,6 +667,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         }
 
         var buildTargetGeneration = Interlocked.Increment(ref _latestRequestedGeneration);
+        BeginSourceUpdateWorker();
         _ = Task.Run(async () =>
         {
             var lockAcquired = false;
@@ -672,8 +708,10 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 {
                     ReleaseDirectUpdateLock();
                 }
+
+                EndSourceUpdateWorker();
             }
-        }, _runtimeCts.Token);
+        });
     }
 
     private void RequestImmediateStateReseed(IEnumerable<ObjectKind> objectKinds, string reason)

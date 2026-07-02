@@ -15,11 +15,13 @@ internal sealed class PairOutboundUpdateService : IDisposable
     private static readonly TimeSpan OutboundSeedNoPlayerRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan OutboundSeedInitialRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan OutboundSeedMaxRetryDelay = TimeSpan.FromSeconds(30);
+
     private readonly ILogger<PairOutboundUpdateService>    _logger;
     private readonly ApiController                         _apiController;
     private readonly CacheCreationService                  _cacheCreationService;
+    private readonly LocalOutboundChangeService            _localOutboundChangeService;
     private readonly IPairOutboundUpdateIngestor           _outboundUpdateIngestor;
-    private readonly IPairOutboundDistributionCoordinator _outboundDistributionCoordinator;
+    private readonly IPairOutboundDistributionCoordinator  _outboundDistributionCoordinator;
     private readonly LightlessMediator                     _mediator;
 
     private readonly Lock                         _fullResendLock = new();
@@ -28,6 +30,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
     private readonly Lock                         _visibleUsersLock = new();
     private readonly Dictionary<string, UserData> _pendingFullResendUsers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UserData> _visibleUsers = new(StringComparer.Ordinal);
+
     private CancellationTokenSource _workCts = new();
 
     private DateTimeOffset? _scheduledPushAt;
@@ -47,6 +50,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
         ILogger<PairOutboundUpdateService> logger,
         ApiController apiController,
         CacheCreationService cacheCreationService,
+        LocalOutboundChangeService localOutboundChangeService,
         IPairOutboundUpdateIngestor outboundUpdateIngestor,
         IPairOutboundDistributionCoordinator outboundDistributionCoordinator,
         LightlessMediator mediator)
@@ -54,6 +58,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
         _logger = logger;
         _apiController = apiController;
         _cacheCreationService = cacheCreationService;
+        _localOutboundChangeService = localOutboundChangeService;
         _outboundUpdateIngestor = outboundUpdateIngestor;
         _outboundDistributionCoordinator = outboundDistributionCoordinator;
         _mediator = mediator;
@@ -409,6 +414,11 @@ internal sealed class PairOutboundUpdateService : IDisposable
         var token = workCts.Token;
         try
         {
+            if (TryPushCurrentStateFullResend(recipients, reason, token))
+            {
+                return;
+            }
+
             var snapshot = await _cacheCreationService.BuildFullOutboundSnapshotAsync(
                 PairTrackedObjectKinds.All,
                 reason,
@@ -488,6 +498,39 @@ internal sealed class PairOutboundUpdateService : IDisposable
             }
         }
     }
+
+    private bool TryPushCurrentStateFullResend(IReadOnlyCollection<UserData> recipients, string reason, CancellationToken token)
+    {
+        if (!CanUseCurrentStateForFullResend())
+        {
+            return false;
+        }
+
+        token.ThrowIfCancellationRequested();
+        if (!_apiController.IsConnected)
+        {
+            return true;
+        }
+
+        var queuedHeldUsers = _outboundDistributionCoordinator.QueueHeldUsersForFullSync(recipients);
+        if (queuedHeldUsers <= 0)
+        {
+            return true;
+        }
+
+        _logger.LogDebug(
+            "Pushing current full character data {hash} to {count} held visible users after {reason}",
+            CurrentDataHashForLog,
+            queuedHeldUsers,
+            reason);
+        _outboundDistributionCoordinator.PushCharacterData(forced: true);
+        return true;
+    }
+
+    private bool CanUseCurrentStateForFullResend()
+        => _outboundUpdateIngestor.HasCurrentState
+            && !_localOutboundChangeService.HasPendingSourceChanges
+            && !_cacheCreationService.HasPendingSourceRefresh;
 
     private void ResetFullResendState()
     {

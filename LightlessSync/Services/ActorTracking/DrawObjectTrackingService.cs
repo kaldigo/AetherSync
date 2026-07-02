@@ -363,6 +363,10 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (gameObject == nint.Zero)
             return;
 
+        // startup seeding handles actor events received before draw hooks start
+        if (!HooksActive)
+            return;
+
         if (_gameObjectToDrawObject.ContainsKey(gameObject))
             return;
 
