@@ -33,6 +33,8 @@ public sealed class ModelDecimationService : IDisposable
     private readonly ProcessedAssetPathTracker _decimatedPaths = new("decimated");
     private readonly ConcurrentDictionary<string, byte> _failedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _decimationRoundTripSupportByHash = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _unsafeOutputCleanupHashes = new(StringComparer.OrdinalIgnoreCase);
 
     public ModelDecimationService(
         ILogger<ModelDecimationService> logger,
@@ -242,6 +244,7 @@ public sealed class ModelDecimationService : IDisposable
         return IsDecimationEnabled()
             && ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl")
             && IsDecimationAllowed(gamePath)
+            && CanUseDecimationSource(hash, filePath)
             && !ShouldSkipByTriangleCache(hash, threshold);
     }
 
@@ -280,6 +283,12 @@ public sealed class ModelDecimationService : IDisposable
 
         if (!IsDecimationEnabled())
         {
+            return originalPath;
+        }
+
+        if (!CanUseDecimationSource(hash, originalPath))
+        {
+            ClearUnsafeDecimatedModel(hash);
             return originalPath;
         }
 
@@ -343,6 +352,38 @@ public sealed class ModelDecimationService : IDisposable
 
     public bool HasFailed(string hash)
         => !string.IsNullOrWhiteSpace(hash) && _failedHashes.ContainsKey(hash);
+
+    private bool CanUseDecimationSource(string hash, string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return MdlDecimator.SupportsDecimationRoundTrip(sourcePath, _logger);
+        }
+
+        if (_decimationRoundTripSupportByHash.TryGetValue(hash, out var supported))
+        {
+            return supported;
+        }
+
+        supported = MdlDecimator.SupportsDecimationRoundTrip(sourcePath, _logger);
+        _decimationRoundTripSupportByHash[hash] = supported;
+        if (!supported)
+        {
+            _logger.LogDebug("Skipping model decimation for {Hash}; source model uses neck morph data not preserved by the current writer.", hash);
+        }
+
+        return supported;
+    }
+
+    private void ClearUnsafeDecimatedModel(string hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash) || !_unsafeOutputCleanupHashes.TryAdd(hash, 1))
+        {
+            return;
+        }
+
+        TryClearDecimatedModel(hash);
+    }
 
     private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
         => _decimationLimiter.UpdateLimit(thresholds.ModelDecimationConcurrency);
@@ -749,11 +790,8 @@ public sealed class ModelDecimationService : IDisposable
             return false;
         }
 
-        if (!TryNormalizeSettings(settings, out _))
-        {
-            return false;
-        }
-        return true;
+        return CanUseDecimationSource(hash, filePath)
+            && TryNormalizeSettings(settings, out _);
     }
 
     private string? GetExistingDecimatedPath(string hash)
