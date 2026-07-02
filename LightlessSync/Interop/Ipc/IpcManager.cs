@@ -1,4 +1,5 @@
-﻿using LightlessSync.Interop.Ipc.Framework;
+﻿using Dalamud.Plugin;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -7,17 +8,21 @@ namespace LightlessSync.Interop.Ipc;
 
 public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 {
+    private static readonly TimeSpan ApiStateCheckInterval = TimeSpan.FromSeconds(10);
+
     private bool _wasInitialized;
     private int _nextPeriodicApiStateCheckIndex;
+    private readonly IDalamudPluginInterface _pluginInterface;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly IIpcService[] _ipcServices;
-    private readonly Action[] _periodicApiStateChecks;
+    private readonly PeriodicIpcCheck[] _periodicApiStateChecks;
 
     public IpcManager(ILogger<IpcManager> logger, LightlessMediator mediator,
         IpcCallerPenumbra penumbraIpc, IpcCallerGlamourer glamourerIpc, IpcCallerCustomize customizeIpc, IpcCallerHeels heelsIpc,
         IpcCallerHonorific honorificIpc, IpcCallerMoodles moodlesIpc, IpcCallerPetNames ipcCallerPetNames, IpcCallerBrio ipcCallerBrio,
-        IpcCallerLifestream ipcCallerLifestream, PerformanceCollectorService performanceCollector) : base(logger, mediator)
+        IpcCallerLifestream ipcCallerLifestream, IDalamudPluginInterface pluginInterface, PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
+        _pluginInterface = pluginInterface;
         _performanceCollector = performanceCollector;
         CustomizePlus = customizeIpc;
         Heels = heelsIpc;
@@ -40,19 +45,8 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
             Brio,
             Lifestream,
         ];
-        _periodicApiStateChecks =
-        [
-            Penumbra.CheckAPI,
-            Penumbra.CheckModDirectory,
-            Glamourer.CheckAPI,
-            Heels.CheckAPI,
-            CustomizePlus.CheckAPI,
-            Honorific.CheckAPI,
-            Moodles.CheckAPI,
-            PetNames.CheckAPI,
-            Brio.CheckAPI,
-            Lifestream.CheckAPI,
-        ];
+        _periodicApiStateChecks = _ipcServices.Select(static service => new PeriodicIpcCheck(service)).ToArray();
+        _pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
 
         _wasInitialized = Initialized;
         if (_wasInitialized)
@@ -63,14 +57,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
             _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", PeriodicApiStateCheck));
 
-        try
-        {
-            RunFullApiStateCheck();
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Failed to check for some IPC, plugin not installed?");
-        }
+        ScheduleInitialPeriodicChecks();
     }
 
     public bool Initialized => Penumbra.APIAvailable && Glamourer.APIAvailable;
@@ -102,21 +89,57 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 
     private void PeriodicApiStateCheck()
     {
-        var check = _periodicApiStateChecks[_nextPeriodicApiStateCheckIndex];
-        _nextPeriodicApiStateCheckIndex = (_nextPeriodicApiStateCheckIndex + 1) % _periodicApiStateChecks.Length;
+        var now = Environment.TickCount64;
+        var check = GetNextDueApiStateCheck(now);
+        if (check == null)
+        {
+            return;
+        }
 
-        check();
+        _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate>{check.Name}", check.Check);
+        check.ScheduleNext(now);
         PublishInitializedIfNeeded();
     }
 
-    private void RunFullApiStateCheck()
+    private void ScheduleInitialPeriodicChecks()
     {
+        var now = Environment.TickCount64;
+        var staggerMs = (long)(ApiStateCheckInterval.TotalMilliseconds / _periodicApiStateChecks.Length);
+        for (var i = 0; i < _periodicApiStateChecks.Length; i++)
+        {
+            var check = _periodicApiStateChecks[i];
+            check.ScheduleNextAt(now + (long)ApiStateCheckInterval.TotalMilliseconds + (staggerMs * i));
+        }
+    }
+
+    private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args)
+    {
+        var affectedNames = args.AffectedInternalNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var check in _periodicApiStateChecks)
         {
-            check();
+            if (affectedNames.Count == 0 || affectedNames.Contains(check.InternalName))
+            {
+                check.ScheduleFullCheckNow();
+            }
+        }
+    }
+
+    private PeriodicIpcCheck? GetNextDueApiStateCheck(long now)
+    {
+        for (var i = 0; i < _periodicApiStateChecks.Length; i++)
+        {
+            var index = (_nextPeriodicApiStateCheckIndex + i) % _periodicApiStateChecks.Length;
+            var check = _periodicApiStateChecks[index];
+            if (!check.IsDue(now))
+            {
+                continue;
+            }
+
+            _nextPeriodicApiStateCheckIndex = (index + 1) % _periodicApiStateChecks.Length;
+            return check;
         }
 
-        PublishInitializedIfNeeded();
+        return null;
     }
 
     private void PublishInitializedIfNeeded()
@@ -128,5 +151,51 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         }
 
         _wasInitialized = initialized;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _pluginInterface.ActivePluginsChanged -= OnActivePluginsChanged;
+        }
+    }
+
+    private sealed class PeriodicIpcCheck(IIpcService service)
+    {
+        private long _nextDueTick;
+        private bool _forceFullCheck;
+
+        public string InternalName => service.Descriptor.InternalName;
+        public string Name { get; } = $"{service.Descriptor.DisplayName} API";
+
+        public bool IsDue(long now)
+            => now >= _nextDueTick;
+
+        public void Check()
+        {
+            if (_forceFullCheck)
+            {
+                _forceFullCheck = false;
+                service.CheckAPI();
+                return;
+            }
+
+            service.CheckPluginState();
+        }
+
+        public void ScheduleNext(long now)
+            => _nextDueTick = now + (long)ApiStateCheckInterval.TotalMilliseconds;
+
+        public void ScheduleNextAt(long tick)
+            => _nextDueTick = tick;
+
+        public void ScheduleFullCheckNow()
+        {
+            _forceFullCheck = true;
+            _nextDueTick = Environment.TickCount64;
+        }
+
     }
 }

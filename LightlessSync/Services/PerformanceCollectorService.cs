@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace LightlessSync.Services;
@@ -24,16 +25,29 @@ public sealed class PerformanceCollectorService : IHostedService
         _lightlessConfigService = lightlessConfigService;
     }
 
-    public T LogPerformance<T>(object sender, LightlessInterpolatedStringHandler counterName, Func<T> func, int maxEntries = 10000)
+    internal bool IsLoggingEnabled => _lightlessConfigService.Current.LogPerformance;
+
+    public T LogPerformance<T>(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<T> func,
+        int maxEntries = 10000)
     {
-        if (!_lightlessConfigService.Current.LogPerformance) return func.Invoke();
+        if (!IsLoggingEnabled)
+            return func.Invoke();
 
         return Measure(BuildCounterName(sender, counterName), maxEntries, func);
     }
 
-    public Task LogPerformanceAsync(object sender, LightlessInterpolatedStringHandler counterName, Func<Task> func, int maxEntries = 10000)
+    public Task LogPerformanceAsync(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<Task> func,
+        int maxEntries = 10000)
     {
-        if (!_lightlessConfigService.Current.LogPerformance)
+        if (!IsLoggingEnabled)
             return func.Invoke();
 
         return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
@@ -44,9 +58,14 @@ public sealed class PerformanceCollectorService : IHostedService
         await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
     }
 
-    public Task<T> LogPerformanceAsync<T>(object sender, LightlessInterpolatedStringHandler counterName, Func<Task<T>> func, int maxEntries = 10000)
+    public Task<T> LogPerformanceAsync<T>(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<Task<T>> func,
+        int maxEntries = 10000)
     {
-        if (!_lightlessConfigService.Current.LogPerformance)
+        if (!IsLoggingEnabled)
             return func.Invoke();
 
         return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
@@ -57,9 +76,14 @@ public sealed class PerformanceCollectorService : IHostedService
         return await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
     }
 
-    public void LogPerformance(object sender, LightlessInterpolatedStringHandler counterName, Action act, int maxEntries = 10000)
+    public void LogPerformance(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Action act,
+        int maxEntries = 10000)
     {
-        if (!_lightlessConfigService.Current.LogPerformance) { act.Invoke(); return; }
+        if (!IsLoggingEnabled) { act.Invoke(); return; }
 
         Measure(BuildCounterName(sender, counterName), maxEntries, act);
     }
@@ -135,10 +159,7 @@ public sealed class PerformanceCollectorService : IHostedService
 
     private RollingList<(TimeOnly, long)> GetCounterList(string cn, int maxEntries)
     {
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-            list = PerformanceCounters[cn] = new(maxEntries);
-
-        return list;
+        return PerformanceCounters.GetOrAdd(cn, static (_, count) => new RollingList<(TimeOnly, long)>(count), maxEntries);
     }
 
     private void RecordCounterElapsed(string cn, RollingList<(TimeOnly, long)> list, TimeSpan elapsed)

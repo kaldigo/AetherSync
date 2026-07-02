@@ -24,6 +24,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private readonly Lock _scanGate = new();
     private bool _scanWorkerRunning;
     private bool _scanRerunPending;
+    private bool _scanRequestedBeforeCacheReady;
     private DateTime _scanStartedUtc = DateTime.MinValue;
     private DateTime _startupDuplicateSuppressUntilUtc = DateTime.MinValue;
     private string? _lightlessWatcherPath;
@@ -45,29 +46,22 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         _performanceCollector = performanceCollector;
         _dalamudUtil = dalamudUtil;
         _btrfsCompressionManager = btrfsCompressionManager;
+        Mediator.Subscribe<FileCacheInitializedMessage>(this, (_) => HandleFileCacheInitialized());
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
-            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
-            StartLightlessWatcher(configService.Current.CacheFolder);
-            InvokeScan();
+            StartWatchersIfReady();
         });
         Mediator.Subscribe<HaltScanMessage>(this, (msg) => HaltScan(msg.Source));
         Mediator.Subscribe<ResumeScanMessage>(this, (msg) => ResumeScan(msg.Source));
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) =>
         {
-            StartLightlessWatcher(configService.Current.CacheFolder);
-            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
-            InvokeScan();
+            StartWatchersIfReady();
         });
         Mediator.Subscribe<DalamudLogoutMessage>(this, (_) =>
         {
             StopMonitoring();
         });
-        Mediator.Subscribe<PenumbraDirectoryChangedMessage>(this, (msg) =>
-        {
-            StartPenumbraWatcher(msg.ModDirectory);
-            InvokeScan();
-        });
+        Mediator.Subscribe<PenumbraDirectoryChangedMessage>(this, msg => HandlePenumbraDirectoryChanged(msg.ModDirectory));
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -80,16 +74,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         _startupInitialized = true;
         _startupDuplicateSuppressUntilUtc = DateTime.UtcNow + StartupDuplicateSuppressDuration;
 
-        if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(_ipcManager.Penumbra.ModDirectory))
-        {
-            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
-        }
-
-        if (_configService.Current.HasValidSetup())
-        {
-            StartLightlessWatcher(_configService.Current.CacheFolder);
-            InvokeScan();
-        }
+        StartWatchersIfReady();
 
         return Task.CompletedTask;
     }
@@ -107,6 +92,54 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     public bool IsScanRunning => CurrentFileProgress > 0 || TotalFiles > 0;
     public long TotalFiles { get; private set; }
     public long TotalFilesStorage { get; private set; }
+
+    private void HandleFileCacheInitialized()
+    {
+        StartWatchersIfReady();
+
+        bool runPendingScan;
+        lock (_scanGate)
+        {
+            runPendingScan = _scanRequestedBeforeCacheReady;
+            _scanRequestedBeforeCacheReady = false;
+        }
+
+        if (runPendingScan)
+        {
+            InvokeScan();
+        }
+    }
+
+    private void HandlePenumbraDirectoryChanged(string? modDirectory)
+    {
+        var previousWatcherPath = _penumbraWatcherPath;
+        StartWatchersIfReady(modDirectory);
+
+        if (string.IsNullOrEmpty(previousWatcherPath)
+            || string.IsNullOrEmpty(_penumbraWatcherPath)
+            || string.Equals(previousWatcherPath, _penumbraWatcherPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        InvokeScan();
+    }
+
+    private void StartWatchersIfReady(string? penumbraPath = null)
+    {
+        if (!_fileDbManager.IsInitialized || !_configService.Current.HasValidSetup())
+        {
+            return;
+        }
+
+        StartLightlessWatcher(_configService.Current.CacheFolder);
+
+        var resolvedPenumbraPath = penumbraPath ?? _ipcManager.Penumbra.ModDirectory;
+        if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(resolvedPenumbraPath))
+        {
+            StartPenumbraWatcher(resolvedPenumbraPath);
+        }
+    }
 
     private void HaltScan(string source)
     {
@@ -393,6 +426,12 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
     private void HandleChanges(Dictionary<string, WatcherChange> changes)
     {
+        if (!_fileDbManager.IsInitialized)
+        {
+            InvokeScan();
+            return;
+        }
+
         lock (_fileDbManager)
         {
             List<string> deletedEntries = [];
@@ -578,6 +617,16 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
     public void InvokeScan()
     {
+        if (!_fileDbManager.IsInitialized)
+        {
+            lock (_scanGate)
+            {
+                _scanRequestedBeforeCacheReady = true;
+            }
+
+            return;
+        }
+
         lock (_scanGate)
         {
             var now = DateTime.UtcNow;
@@ -623,7 +672,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
                     _scanRerunPending = false;
                     _scanStartedUtc = DateTime.UtcNow;
-                    Logger.LogDebug("Running coalesced full scan request");
+                    Logger.LogDebug("Running queued full scan request");
                 }
             }
         }
@@ -734,12 +783,11 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             {
                 penumbraFiles[folder] =
                 [
-                    .. Directory.GetFiles(folder, "*.*", SearchOption.AllDirectories)
-                                            .AsParallel()
-                                            .Where(f => HasAllowedExtension(f)
-                                                && !f.Contains(@"\bg\", StringComparison.OrdinalIgnoreCase)
-                                                && !f.Contains(@"\bgcommon\", StringComparison.OrdinalIgnoreCase)
-                                                && !f.Contains(@"\ui\", StringComparison.OrdinalIgnoreCase)),
+                    .. Directory.EnumerateFiles(folder, "*.*", SearchOption.AllDirectories)
+                        .Where(f => HasAllowedExtension(f)
+                            && !f.Contains(@"\bg\", StringComparison.OrdinalIgnoreCase)
+                            && !f.Contains(@"\bgcommon\", StringComparison.OrdinalIgnoreCase)
+                            && !f.Contains(@"\ui\", StringComparison.OrdinalIgnoreCase)),
                 ];
             }
             catch (Exception ex)
@@ -750,30 +798,30 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             if (ct.IsCancellationRequested) return;
         }
 
-        var allCacheFiles = Directory.GetFiles(_configService.Current.CacheFolder, "*.*", SearchOption.TopDirectoryOnly)
-                                .AsParallel()
-                                .Where(f =>
-                                {
-                                    var extension = Path.GetExtension(f);
-                                    if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        return false;
-                                    }
+        var allCacheFiles = Directory.EnumerateFiles(_configService.Current.CacheFolder, "*.*", SearchOption.TopDirectoryOnly)
+            .Where(f =>
+            {
+                var extension = Path.GetExtension(f);
+                if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
 
-                                    if (extension.Equals(".bin", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        var baseName = Path.GetFileNameWithoutExtension(f);
-                                        var isHashNamedBin = !string.IsNullOrWhiteSpace(baseName)
-                                            && (baseName.Length == 40 || baseName.Length == 64);
-                                        if (isHashNamedBin && File.Exists(f + ".etag"))
-                                        {
-                                            return false;
-                                        }
-                                    }
+                if (extension.Equals(".bin", StringComparison.OrdinalIgnoreCase))
+                {
+                    var baseName = Path.GetFileNameWithoutExtension(f);
+                    var isHashNamedBin = !string.IsNullOrWhiteSpace(baseName)
+                        && (baseName.Length == 40 || baseName.Length == 64);
+                    if (isHashNamedBin && File.Exists(f + ".etag"))
+                    {
+                        return false;
+                    }
+                }
 
-                                    var val = f.Split('\\')[^1];
-                                    return val.Length is 40 or 64 || (val.Split('.').FirstOrDefault()?.Length ?? 0) is 40 or 64;
-                                });
+                var val = Path.GetFileName(f);
+                var fileBaseName = Path.GetFileNameWithoutExtension(val);
+                return val.Length is 40 or 64 || fileBaseName.Length is 40 or 64;
+            });
 
         if (ct.IsCancellationRequested) return;
 

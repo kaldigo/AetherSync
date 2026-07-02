@@ -138,6 +138,7 @@ public sealed class IpcCallerHonorific : IpcServiceBase
     private void OnHonorificDisposing()
     {
         Interlocked.Increment(ref _localTitleChangeVersion);
+        SetConnectionState(IpcConnectionState.NotReady);
         _logger.LogTrace("Honorific disposing; clearing local title");
         _lightlessMediator.Publish(new HonorificMessage(string.Empty));
     }

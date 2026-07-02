@@ -56,6 +56,7 @@ public sealed class IpcCallerPetNames : IpcServiceBase
 
     private void OnPetNicknamesDispose()
     {
+        SetConnectionState(IpcConnectionState.NotReady);
         _lightlessMediator.Publish(new PetNamesMessage(string.Empty));
     }
 

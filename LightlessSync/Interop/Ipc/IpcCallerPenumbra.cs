@@ -25,6 +25,8 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly GetModDirectory _penumbraGetModDirectory;
     private readonly EventSubscriber _penumbraInit;
     private readonly EventSubscriber _penumbraDispose;
+    private readonly EventSubscriber<bool> _penumbraEnabledChanged;
+    private readonly EventSubscriber<string, bool> _penumbraModDirectoryChanged;
     private readonly EventSubscriber<ModSettingChange, Guid, string, bool> _penumbraModSettingChanged;
 
     private bool _shownPenumbraUnavailable;
@@ -41,6 +43,8 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         _penumbraGetModDirectory = new GetModDirectory(pluginInterface);
         _penumbraInit = Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized);
         _penumbraDispose = Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed);
+        _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
+        _penumbraModDirectoryChanged = ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged);
         _penumbraModSettingChanged = ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged);
 
         _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
@@ -124,7 +128,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
         try
         {
-            ModDirectory = _penumbraGetModDirectory.Invoke().ToLowerInvariant();
+            ModDirectory = NormalizeModDirectory(_penumbraGetModDirectory.Invoke());
         }
         catch (Exception ex)
         {
@@ -196,7 +200,23 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         _redraw.CancelPendingRedraws();
         ModDirectory = string.Empty;
         Mediator.Publish(new PenumbraDisposedMessage());
-        CheckAPI();
+        SetConnectionState(IpcConnectionState.NotReady);
+    }
+
+    private void HandlePenumbraEnabledChanged(bool enabled)
+    {
+        if (enabled)
+        {
+            CheckAPI();
+            return;
+        }
+
+        SetConnectionState(IpcConnectionState.PluginDisabled);
+    }
+
+    private void HandlePenumbraModDirectoryChanged(string path, bool valid)
+    {
+        ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
     }
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
@@ -218,7 +238,12 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
 
         _penumbraModSettingChanged.Dispose();
+        _penumbraModDirectoryChanged.Dispose();
+        _penumbraEnabledChanged.Dispose();
         _penumbraDispose.Dispose();
         _penumbraInit.Dispose();
     }
+
+    private static string NormalizeModDirectory(string? path)
+        => string.IsNullOrWhiteSpace(path) ? string.Empty : path.ToLowerInvariant();
 }

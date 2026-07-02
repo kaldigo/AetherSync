@@ -91,6 +91,7 @@ public sealed class IpcCallerMoodles : IpcServiceBase
 
     private void OnMoodlesUnloading()
     {
+        SetConnectionState(IpcConnectionState.NotReady);
         _lightlessMediator.Publish(new MoodlesClearMessage());
     }
 

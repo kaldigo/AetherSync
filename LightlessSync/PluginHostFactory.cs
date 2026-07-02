@@ -292,14 +292,15 @@ internal static class PluginHostFactory
             clientState,
             condition,
             sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<DrawObjectTrackingService>()));
 
         services.AddSingleton(sp => new ActorDrawReadinessService(
             framework,
             clientState,
             sp.GetRequiredService<ActorObjectService>(),
-            sp.GetRequiredService<DrawObjectTrackingService>()));
+            sp.GetRequiredService<DrawObjectTrackingService>(),
+            sp.GetRequiredService<BlockedCharacterHandler>(),
+            sp.GetRequiredService<PerformanceCollectorService>()));
 
         services.AddSingleton(sp => new DalamudUtilService(
             sp.GetRequiredService<ILogger<DalamudUtilService>>(),
@@ -313,7 +314,6 @@ internal static class PluginHostFactory
             gameConfig,
             playerState,
             sp.GetRequiredService<ActorObjectService>(),
-            sp.GetRequiredService<BlockedCharacterHandler>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<LightlessConfigService>(),
@@ -486,6 +486,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<IpcCallerPetNames>(),
             sp.GetRequiredService<IpcCallerBrio>(),
             sp.GetRequiredService<IpcCallerLifestream>(),
+            pluginInterface,
             sp.GetRequiredService<PerformanceCollectorService>()
             ));
 

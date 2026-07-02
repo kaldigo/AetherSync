@@ -27,10 +27,24 @@ public class GameObjectHandlerFactory
         _serviceProvider = serviceProvider;
     }
 
-    public async Task<GameObjectHandler> Create(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false)
+    public async Task<GameObjectHandler> Create(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false, bool initializeImmediately = true)
     {
         var dalamudUtilService = _serviceProvider.GetRequiredService<DalamudUtilService>();
         var actorObjectService = _serviceProvider.GetRequiredService<ActorObjectService>();
+        if (!initializeImmediately)
+        {
+            return new GameObjectHandler(
+                _loggerFactory.CreateLogger<GameObjectHandler>(),
+                _performanceCollectorService,
+                _lightlessMediator,
+                dalamudUtilService,
+                actorObjectService,
+                objectKind,
+                getAddressFunc,
+                isPlayerRelated,
+                initializeImmediately);
+        }
+
         return await dalamudUtilService.RunOnFrameworkThread(() => new GameObjectHandler(
             _loggerFactory.CreateLogger<GameObjectHandler>(),
             _performanceCollectorService,
@@ -39,6 +53,7 @@ public class GameObjectHandlerFactory
             actorObjectService,
             objectKind,
             getAddressFunc,
-            isPlayerRelated)).ConfigureAwait(false);
+            isPlayerRelated,
+            initializeImmediately)).ConfigureAwait(false);
     }
 }

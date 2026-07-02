@@ -308,8 +308,7 @@ internal class PlayerDataFactory
                 playerRelatedObject,
                 Guid.NewGuid(),
                 ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000),
-                ct,
-                () => _dalamudUtil.IsAnythingDrawing)
+                ct)
             .ConfigureAwait(false);
 
         // get all remaining paths and resolve them

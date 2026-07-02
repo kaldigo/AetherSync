@@ -47,6 +47,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly ILogger<FileCacheManager> _logger;
     private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
     private readonly Timer _checkpointTimer;
+    private readonly CancellationTokenSource _startupCts = new();
+    private readonly TaskCompletionSource _initializationCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task? _initializationTask;
     private long _mutationCountSinceCheckpoint;
     private long _mutationVersion;
     private DateTime _lastCheckpointUtc = DateTime.UtcNow;
@@ -91,6 +94,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public event Action? CacheInventoryReset;
     public event Action? CacheInventoryDirty;
     public LightlessMediator Mediator => _lightlessMediator;
+    public bool IsInitialized => _initializationCompleted.Task.IsCompletedSuccessfully;
+    public Task WaitForInitializationAsync(CancellationToken cancellationToken = default)
+        => cancellationToken.CanBeCanceled
+            ? _initializationCompleted.Task.WaitAsync(cancellationToken)
+            : _initializationCompleted.Task;
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct SizeInfo(long Original, long Compressed);
@@ -3204,7 +3212,34 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return applied;
     }
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Queueing FileCacheManager startup");
+        _initializationTask ??= Task.Run(() => InitializeAsync(_startupCts.Token), CancellationToken.None);
+        return Task.CompletedTask;
+    }
+
+    private async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await InitializeCoreAsync(cancellationToken).ConfigureAwait(false);
+            _initializationCompleted.TrySetResult();
+            _lightlessMediator.Publish(new FileCacheInitializedMessage());
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("FileCacheManager startup canceled");
+            _initializationCompleted.TrySetCanceled(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "FileCacheManager startup failed");
+            _initializationCompleted.TrySetException(ex);
+        }
+    }
+
+    private async Task InitializeCoreAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting FileCacheManager");
 
@@ -3449,16 +3484,38 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         _logger.LogInformation("Started FileCacheManager");
 
         _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
-
-        _lightlessMediator.Publish(new FileCacheInitializedMessage());
-        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _startupCts.Cancel();
+        if (_initializationTask != null)
+        {
+            try
+            {
+                await _initializationTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // shutting down
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Ignoring FileCacheManager startup failure during shutdown");
+            }
+        }
+
         await _checkpointTimer.DisposeAsync().ConfigureAwait(false);
         _lightlessMediator.UnsubscribeAll(this);
-        
-        await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
+
+        if (IsInitialized)
+        {
+            await TryCheckpointAsync(cancellationToken, force: true).ConfigureAwait(false);
+        }
+
+        if (_initializationTask?.IsCompleted ?? true)
+        {
+            _startupCts.Dispose();
+        }
     }
 }

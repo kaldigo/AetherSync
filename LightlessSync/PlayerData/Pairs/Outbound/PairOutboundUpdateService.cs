@@ -1,8 +1,5 @@
 using LightlessSync.API.Data;
-using LightlessSync.API.Data.Enum;
-using LightlessSync.PlayerData;
 using LightlessSync.PlayerData.Services;
-using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
@@ -21,7 +18,6 @@ internal sealed class PairOutboundUpdateService : IDisposable
     private readonly ILogger<PairOutboundUpdateService>    _logger;
     private readonly ApiController                         _apiController;
     private readonly CacheCreationService                  _cacheCreationService;
-    private readonly DalamudUtilService                    _dalamudUtil;
     private readonly IPairOutboundUpdateIngestor           _outboundUpdateIngestor;
     private readonly IPairOutboundDistributionCoordinator _outboundDistributionCoordinator;
     private readonly LightlessMediator                     _mediator;
@@ -51,7 +47,6 @@ internal sealed class PairOutboundUpdateService : IDisposable
         ILogger<PairOutboundUpdateService> logger,
         ApiController apiController,
         CacheCreationService cacheCreationService,
-        DalamudUtilService dalamudUtil,
         IPairOutboundUpdateIngestor outboundUpdateIngestor,
         IPairOutboundDistributionCoordinator outboundDistributionCoordinator,
         LightlessMediator mediator)
@@ -59,7 +54,6 @@ internal sealed class PairOutboundUpdateService : IDisposable
         _logger = logger;
         _apiController = apiController;
         _cacheCreationService = cacheCreationService;
-        _dalamudUtil = dalamudUtil;
         _outboundUpdateIngestor = outboundUpdateIngestor;
         _outboundDistributionCoordinator = outboundDistributionCoordinator;
         _mediator = mediator;
@@ -86,7 +80,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
         ResetForSessionChange(clearPendingUsers: true);
     }
 
-    public void HandleFrameworkUpdate(IReadOnlyCollection<UserData> visibleUsers, IReadOnlyCollection<UserData> newVisibleUsers)
+    public void HandleFrameworkUpdate(IReadOnlyCollection<UserData> visibleUsers, IReadOnlyCollection<UserData> newVisibleUsers, bool playerPresent)
     {
         if (!_apiController.IsConnected)
         {
@@ -95,7 +89,6 @@ internal sealed class PairOutboundUpdateService : IDisposable
 
         ReplaceVisibleUsersSnapshot(visibleUsers);
 
-        var playerPresent = _dalamudUtil.GetIsPlayerPresent();
         if (playerPresent && newVisibleUsers.Count > 0)
         {
             QueueNewVisibleUserResends(newVisibleUsers);

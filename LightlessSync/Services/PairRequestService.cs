@@ -30,7 +30,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         _pairUiService = pairUiService;
         _apiController = apiController;
 
-        Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, _ =>
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
         {
             bool removed;
             lock (_syncRoot)

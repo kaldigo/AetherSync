@@ -34,10 +34,13 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     private readonly Lock _fileWriteLock = new();
     private readonly Timer _flushTimer;
     private readonly FileCacheManager _fileCacheManager;
+    private readonly CancellationTokenSource _disposeCts = new();
     public LightlessMediator Mediator { get; }
 
     private volatile bool _flushInProgress;
     private volatile int _dirty;
+    private int _reconcileRequested;
+    private int _reconcileWorkerRunning;
     private long _generation;
     private bool _disposed;
 
@@ -53,15 +56,10 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         _metricsCsvPath = Path.Combine(configService.ConfigurationDirectory, "PairPerformanceMetrics.csv");
         _flushTimer = new Timer(FlushTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
 
-        LoadFromDisk();
-        if (_fileCacheManager.HasFileCaches)
-        {
-            ReconcileWithFileCache();
-        }
-
         _fileCacheManager.HashRemoved += OnFileCacheHashRemoved;
-        Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => ReconcileWithFileCache());
+        Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => QueueReconcileWithFileCache());
         _flushTimer.Change(FlushIntervalMs, FlushIntervalMs);
+        _ = Task.Run(LoadFromDiskAndReconcileAsync);
     }
 
     public bool TryGetMetrics(string ident, string dataHash, out PairPerformanceMetrics metrics)
@@ -342,6 +340,67 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         }
     }
 
+    private async Task LoadFromDiskAndReconcileAsync()
+    {
+        try
+        {
+            await Task.Run(LoadFromDisk, _disposeCts.Token).ConfigureAwait(false);
+            if (!_disposeCts.IsCancellationRequested && _fileCacheManager.IsInitialized)
+            {
+                QueueReconcileWithFileCache();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+    }
+
+    private void QueueReconcileWithFileCache()
+    {
+        if (_disposed || _disposeCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _reconcileRequested, 1);
+        if (Interlocked.Exchange(ref _reconcileWorkerRunning, 1) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(RunQueuedReconcileAsync);
+    }
+
+    private async Task RunQueuedReconcileAsync()
+    {
+        try
+        {
+            while (Interlocked.Exchange(ref _reconcileRequested, 0) != 0)
+            {
+                _disposeCts.Token.ThrowIfCancellationRequested();
+                await _fileCacheManager.WaitForInitializationAsync(_disposeCts.Token).ConfigureAwait(false);
+                ReconcileWithFileCache();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to run queued pair performance metrics reconcile");
+        }
+        finally
+        {
+            Volatile.Write(ref _reconcileWorkerRunning, 0);
+            if (!_disposeCts.IsCancellationRequested && Volatile.Read(ref _reconcileRequested) != 0)
+            {
+                QueueReconcileWithFileCache();
+            }
+        }
+    }
+
     private void FlushTimerCallback(object? state)
     {
         _ = state;
@@ -469,7 +528,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                         continue;
                     }
 
-                    _textureCache[hash] = new TextureCacheEntry(stamp, originalBytes, effectiveBytes, updatedTicks);
+                    _textureCache.TryAdd(hash, new TextureCacheEntry(stamp, originalBytes, effectiveBytes, updatedTicks));
                     continue;
                 }
 
@@ -485,7 +544,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                         continue;
                     }
 
-                    _modelCache[hash] = new ModelCacheEntry(stamp, originalTriangles, effectiveTriangles, updatedTicks);
+                    _modelCache.TryAdd(hash, new ModelCacheEntry(stamp, originalTriangles, effectiveTriangles, updatedTicks));
                 }
             }
         }
@@ -531,10 +590,12 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         }
 
         _disposed = true;
+        _disposeCts.Cancel();
         _fileCacheManager.HashRemoved -= OnFileCacheHashRemoved;
         Mediator.Unsubscribe<FileCacheInitializedMessage>(this);
         _flushTimer.Change(Timeout.Infinite, Timeout.Infinite);
         FlushPendingChanges();
         _flushTimer.Dispose();
+        _disposeCts.Dispose();
     }
 }

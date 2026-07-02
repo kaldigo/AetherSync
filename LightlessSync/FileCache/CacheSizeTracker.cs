@@ -100,7 +100,10 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         }
 
         _periodicCalculationStarted = true;
-        MarkReadyAndQueueAudit();
+        if (_fileDbManager.IsInitialized)
+        {
+            MarkReadyAndQueueAudit();
+        }
 
         var token = _periodicCalculationTokenSource.Token;
         _ = Task.Run(async () =>

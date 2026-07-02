@@ -785,10 +785,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     internal unsafe void TargetGposeActor(HandledCharaDataEntry actor)
     {
-        var gposeActor = _dalamudUtilService.GetGposeCharacterFromObjectTableByName(actor.Name, true);
-        if (gposeActor != null)
+        if (_dalamudUtilService.TryGetGposeCharacterAddressByName(actor.Name, true, out var gposeActorAddress))
         {
-            DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gposeActor.Address;
+            DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gposeActorAddress;
         }
     }
 

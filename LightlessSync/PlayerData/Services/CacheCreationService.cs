@@ -52,6 +52,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private CancellationTokenSource _creationCts = new();
     private DateTimeOffset? _cacheCreateDueAt;
     private int _disposeState;
+    private int _frameworkUpdateSubscribed;
     private bool _haltCharaDataCreation;
     private bool _immediateFragmentRefreshWorkerQueued;
     private bool _isZoning = false;
@@ -67,26 +68,42 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _localPairModStateCache = localPairModStateCache;
         _transientResourceManager = transientResourceManager;
 
-        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.Create(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isPlayerRelated: true)
+        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.Create(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isPlayerRelated: true, initializeImmediately: false)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isPlayerRelated: true)
+        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isPlayerRelated: true, initializeImmediately: false)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true)
+        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true, initializeImmediately: false)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true)
+        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true, initializeImmediately: false)
             .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.FashionAccessory] = gameObjectHandlerFactory.Create(ObjectKind.FashionAccessory, () => dalamudUtil.GetFashionAccessoryPtr(), isPlayerRelated: true)
+        _playerRelatedObjects[ObjectKind.FashionAccessory] = gameObjectHandlerFactory.Create(ObjectKind.FashionAccessory, () => dalamudUtil.GetFashionAccessoryPtr(), isPlayerRelated: true, initializeImmediately: false)
             .GetAwaiter().GetResult();
     }
 
     public void HandleZoneSwitchStart()
-        => _isZoning = true;
+    {
+        _isZoning = true;
+        StopFrameworkUpdateProcessing();
+    }
 
     public void HandleZoneSwitchEnd()
-        => _isZoning = false;
+    {
+        _isZoning = false;
+        RequestFrameworkUpdateProcessing();
+    }
 
     public void HandleHaltCharaDataCreation(bool resume)
-        => _haltCharaDataCreation = !resume;
+    {
+        _haltCharaDataCreation = !resume;
+        if (_haltCharaDataCreation)
+        {
+            StopFrameworkUpdateProcessing();
+        }
+        else
+        {
+            RequestFrameworkUpdateProcessing();
+        }
+    }
 
     internal void HandleLocalOutboundChangeBatch(LocalOutboundChangeBatch batch)
     {
@@ -395,8 +412,13 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             });
     }
 
-    public void HandleFrameworkUpdate()
-        => ProcessCacheCreation();
+    private void HandleFrameworkUpdate()
+    {
+        if (!ProcessCacheCreation())
+        {
+            StopFrameworkUpdateProcessing();
+        }
+    }
 
     private static void ApplyObjectKinds(IEnumerable<ObjectKind> objectKinds, Action<ObjectKind> handler)
     {
@@ -459,16 +481,18 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             _cachesToCreate.Add(kind);
             _cacheCreateDueAt = DateTimeOffset.UtcNow.Add(CacheDebounceDelay);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
-    private void ProcessCacheCreation()
+    private bool ProcessCacheCreation()
     {
         if (IsDisposed)
         {
-            return;
+            return false;
         }
 
-        if (_isZoning || _haltCharaDataCreation) return;
+        if (_isZoning || _haltCharaDataCreation) return HasPendingCacheCreation();
 
         bool hasCaches;
         DateTimeOffset? cacheCreateDueAt;
@@ -478,13 +502,13 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             cacheCreateDueAt = _cacheCreateDueAt;
         }
 
-        if (!hasCaches) return;
-        if (cacheCreateDueAt is { } dueAt && dueAt > DateTimeOffset.UtcNow) return;
+        if (!hasCaches) return false;
+        if (cacheCreateDueAt is { } dueAt && dueAt > DateTimeOffset.UtcNow) return true;
 
         if (_playerRelatedObjects.Any(p => p.Value.CurrentDrawCondition is
             not (GameObjectHandler.DrawCondition.None or GameObjectHandler.DrawCondition.DrawObjectZero or GameObjectHandler.DrawCondition.ObjectZero)))
         {
-            return;
+            return true;
         }
 
         _creationCts.Cancel();
@@ -498,7 +522,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             objectKindsToCreate = _cachesToCreate.ToList();
             if (objectKindsToCreate.Count == 0)
             {
-                return;
+                return false;
             }
 
             _cachesToCreate.Clear();
@@ -560,6 +584,41 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 Logger.LogDebug("Cache Creation complete");
             }
         });
+
+        return HasPendingCacheCreation();
+    }
+
+    private bool HasPendingCacheCreation()
+    {
+        lock (_cacheCreateLock)
+        {
+            return _cachesToCreate.Count > 0;
+        }
+    }
+
+    private void RequestFrameworkUpdateProcessing()
+    {
+        if (IsDisposed || _isZoning || _haltCharaDataCreation || !HasPendingCacheCreation())
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _frameworkUpdateSubscribed, 1) != 0)
+        {
+            return;
+        }
+
+        Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
+    }
+
+    private void StopFrameworkUpdateProcessing()
+    {
+        if (Interlocked.Exchange(ref _frameworkUpdateSubscribed, 0) == 0)
+        {
+            return;
+        }
+
+        Mediator.Unsubscribe<FrameworkUpdateMessage>(this);
     }
 
     private void RequestImmediateStateUpdate(

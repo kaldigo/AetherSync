@@ -515,7 +515,9 @@ internal class CharaDataGposeTogetherManager : DisposableMediatorSubscriberBase
         {
             if (!string.IsNullOrWhiteSpace(kvp.Value.AssociatedCharaName))
             {
-                kvp.Value.Address = _dalamudUtil.GetGposeCharacterFromObjectTableByName(kvp.Value.AssociatedCharaName, true)?.Address ?? nint.Zero;
+                kvp.Value.Address = _dalamudUtil.TryGetGposeCharacterAddressByName(kvp.Value.AssociatedCharaName, true, out var address)
+                    ? address
+                    : nint.Zero;
                 if (kvp.Value.Address == nint.Zero)
                 {
                     kvp.Value.AssociatedCharaName = string.Empty;

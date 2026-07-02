@@ -154,8 +154,8 @@ public sealed class IpcCallerCustomize : IpcServiceBase
 
     private void OnCustomizePlusScaleChange(ushort c, Guid g)
     {
-        var obj = _dalamudUtil.GetCharacterFromObjectTableByIndex(c);
-        _lightlessMediator.Publish(new CustomizePlusMessage(obj?.Address ?? null));
+        _lightlessMediator.Publish(new CustomizePlusMessage(
+            _dalamudUtil.TryGetCharacterAddressByObjectIndex(c, out var address) ? address : null));
     }
 
     protected override void Dispose(bool disposing)

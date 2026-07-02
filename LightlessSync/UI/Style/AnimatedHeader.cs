@@ -7,6 +7,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using System.Numerics;
+using System.Threading.Tasks;
 
 namespace LightlessSync.UI.Style;
 
@@ -47,6 +48,8 @@ public class AnimatedHeader : IDisposable
     private Vector2 _lastStaticStarSize = Vector2.Zero;
     private IDalamudTextureWrap? _staticBackgroundTexture;
     private StaticBackgroundCacheKey _staticBackgroundKey;
+    private StaticBackgroundCacheKey _pendingStaticBackgroundKey;
+    private Task<byte[]>? _pendingStaticBackgroundPixels;
 
     private const float _particleSpawnInterval = 0.2f;
     private const int _maxParticles = 50;
@@ -159,19 +162,48 @@ public class AnimatedHeader : IDisposable
             return;
         }
 
-        _staticBackgroundTexture?.Dispose();
-        _staticBackgroundTexture = null;
+        if (_pendingStaticBackgroundPixels != null && !_pendingStaticBackgroundKey.Equals(key))
+        {
+            _pendingStaticBackgroundPixels = null;
+        }
 
-        EnsureStaticStars(new Vector2(key.Width, key.Height));
-        var pixels = RasterizeStaticBackground(key);
+        if (_pendingStaticBackgroundPixels == null)
+        {
+            EnsureStaticStars(new Vector2(key.Width, key.Height));
+            var pendingKey = key;
+            var staticStars = _staticStars.ToArray();
+            _pendingStaticBackgroundKey = pendingKey;
+            _pendingStaticBackgroundPixels = Task.Run(() => RasterizeStaticBackground(pendingKey, staticStars));
+            return;
+        }
+
+        if (!_pendingStaticBackgroundPixels.IsCompleted)
+        {
+            return;
+        }
+
+        byte[] pixels;
+        try
+        {
+            pixels = _pendingStaticBackgroundPixels.GetAwaiter().GetResult();
+        }
+        catch
+        {
+            _pendingStaticBackgroundPixels = null;
+            throw;
+        }
+
+        _pendingStaticBackgroundPixels = null;
+        var previousTexture = _staticBackgroundTexture;
         _staticBackgroundTexture = textureProvider.CreateFromRaw(
             new RawImageSpecification(key.Width, key.Height, 28),
             pixels,
             "LightlessSync.AnimatedHeader.StaticBackground");
+        previousTexture?.Dispose();
         _staticBackgroundKey = key;
     }
 
-    private byte[] RasterizeStaticBackground(in StaticBackgroundCacheKey key)
+    private static byte[] RasterizeStaticBackground(in StaticBackgroundCacheKey key, IReadOnlyList<StaticStar> staticStars)
     {
         var pixels = new byte[key.Width * key.Height * 4];
         for (var y = 0; y < key.Height; y++)
@@ -189,7 +221,7 @@ public class AnimatedHeader : IDisposable
             return pixels;
         }
 
-        foreach (var star in _staticStars)
+        foreach (var star in staticStars)
         {
             var starColor = key.StarColor with { W = key.StarColor.W * star.Brightness };
             BlendCircle(pixels, key.Width, key.Height, star.RelativePosition, 1.05f * key.Scale, starColor);
@@ -699,6 +731,7 @@ public class AnimatedHeader : IDisposable
 
     public void Dispose()
     {
+        _pendingStaticBackgroundPixels = null;
         _staticBackgroundTexture?.Dispose();
         _staticBackgroundTexture = null;
     }

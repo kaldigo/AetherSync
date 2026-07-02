@@ -78,6 +78,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly FileCacheManager _fileCacheManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IServiceScopeFactory _serviceScopeFactory;
@@ -93,6 +94,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         ApiController apiController,
         ServerConfigurationManager serverConfigurationManager,
         DalamudUtilService dalamudUtil,
+        FileCacheManager fileCacheManager,
         IServiceScopeFactory serviceScopeFactory,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         IUiBuilder uiBuilder,
@@ -103,6 +105,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _apiController = apiController;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtil = dalamudUtil;
+        _fileCacheManager = fileCacheManager;
         _serviceScopeFactory = serviceScopeFactory;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _uiBuilder = uiBuilder;
@@ -280,6 +283,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         try
         {
             Logger?.LogDebug("Launching Managers");
+            await _fileCacheManager.WaitForInitializationAsync().ConfigureAwait(false);
 
             if (_runtimeServiceScope != null)
             {

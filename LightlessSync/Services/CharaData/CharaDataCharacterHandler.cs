@@ -111,7 +111,7 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
             await _ipcManager.CustomizePlus.RevertByIdAsync(cPlusId).ConfigureAwait(false);
         }
         using var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.GetGposeCharacterFromObjectTableByName(name, _dalamudUtilService.IsInGpose)?.Address ?? IntPtr.Zero, false)
+            () => _dalamudUtilService.TryGetGposeCharacterAddressByName(name, _dalamudUtilService.IsInGpose, out var address) ? address : IntPtr.Zero, false)
             .ConfigureAwait(false);
         if (handler.Address != nint.Zero)
             await _ipcManager.Penumbra.RedrawAsync(Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
@@ -170,7 +170,7 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     public async Task<GameObjectHandler?> TryCreateGameObjectHandler(string name, bool gPoseOnly = false)
     {
         var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.GetGposeCharacterFromObjectTableByName(name, gPoseOnly && _dalamudUtilService.IsInGpose)?.Address ?? IntPtr.Zero, false)
+            () => _dalamudUtilService.TryGetGposeCharacterAddressByName(name, gPoseOnly && _dalamudUtilService.IsInGpose, out var address) ? address : IntPtr.Zero, false)
             .ConfigureAwait(false);
         if (handler.Address == nint.Zero) return null;
         return handler;
@@ -179,7 +179,7 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     public async Task<GameObjectHandler?> TryCreateGameObjectHandler(int index)
     {
         var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.GetCharacterFromObjectTableByIndex(index)?.Address ?? IntPtr.Zero, false)
+            () => _dalamudUtilService.TryGetCharacterAddressByObjectIndex(index, out var address) ? address : IntPtr.Zero, false)
             .ConfigureAwait(false);
         if (handler.Address == nint.Zero) return null;
         return handler;

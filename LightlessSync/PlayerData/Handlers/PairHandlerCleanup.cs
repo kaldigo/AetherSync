@@ -271,19 +271,12 @@ internal sealed partial class PairHandler
                 {
                     address = await owner._dalamudUtil.RunOnFrameworkThread(() =>
                     {
-                        var obj = owner._dalamudUtil.GetCharacterFromObjectTableByIndex(cleanup.ObjectIndex);
-                        if (obj is not Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter player)
-                        {
-                            return nint.Zero;
-                        }
-
-                        if (!DalamudUtilService.TryGetHashedCID(player, out var hash)
+                        if (!owner._dalamudUtil.TryGetCharacterAddressByObjectIndex(cleanup.ObjectIndex, out var candidateAddress)
+                            || !owner._dalamudUtil.TryGetHashedCIDFromAddress(candidateAddress, out var hash)
                             || !owner.IsIdentHash(hash))
-                        {
                             return nint.Zero;
-                        }
 
-                        return player.Address;
+                        return candidateAddress;
                     }).ConfigureAwait(false);
                 }
 

@@ -22,6 +22,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
     private readonly DalamudUtilService _dalamudUtil;
     private CancellationTokenSource? _lightfinderCancelTokens;
     private Action? _connectedHandler;
+    private int _tickWorkerRunning;
     public LightlessMediator Mediator => _mediator;
 
     public bool IsLightFinderAvailable { get; private set; } = false;
@@ -64,12 +65,36 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
         await action().ConfigureAwait(false);
     }
 
-    private async Task<string?> GetLocalHashedCidAsync(string context)
+    private string? GetLocalHashedCid(string context)
     {
         try
         {
-            var cid = _dalamudUtil.GetCID();
-            return cid.ToString().GetHash256();
+            if (_dalamudUtil.TryGetLocalHashedCid(out var hashedCid))
+            {
+                return hashedCid;
+            }
+
+            if (_dalamudUtil.IsOnFrameworkThread)
+            {
+                return GetLocalHashedCidOnFramework(context);
+            }
+
+            _logger.LogDebug("Failed to resolve CID for {Context}: cached CID unavailable", context);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to resolve CID for {Context}", context);
+            return null;
+        }
+    }
+
+    private string? GetLocalHashedCidOnFramework(string context)
+    {
+        try
+        {
+            _dalamudUtil.EnsureIsOnFramework();
+            return _dalamudUtil.GetCID().ToString().GetHash256();
         }
         catch (Exception ex)
         {
@@ -153,7 +178,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _mediator.Subscribe<BroadcastStatusChangedMessage>(this, OnBroadcastStatusChanged);
-        _mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, OnTick);
+        _mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, OnTick);
         _mediator.Subscribe<DisconnectedMessage>(this, _ => OnDisconnected());
 
         IsLightFinderAvailable = false;
@@ -196,7 +221,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             if (cancellationToken.IsCancellationRequested)
                 return;
 
-            var hashedCid = await GetLocalHashedCidAsync("Lightfinder state check").ConfigureAwait(false);
+            var hashedCid = GetLocalHashedCid("Lightfinder state check");
             if (string.IsNullOrEmpty(hashedCid))
                 return;
 
@@ -263,7 +288,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
     public async Task<bool> RefreshBroadcastAsync(bool enabled)
     {
-        string? hashedCid = await GetLocalHashedCidAsync(nameof(RefreshBroadcastAsync)).ConfigureAwait(false);
+        string? hashedCid = GetLocalHashedCid(nameof(RefreshBroadcastAsync));
         if (string.IsNullOrEmpty(hashedCid))
         {
             _logger.LogWarning("HashedCid missing for RefreshBroadcastAsync");
@@ -442,7 +467,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                 return;
             }
 
-            var hashedCid = await GetLocalHashedCidAsync(nameof(ToggleBroadcast)).ConfigureAwait(false);
+            var hashedCid = GetLocalHashedCid(nameof(ToggleBroadcast));
             if (string.IsNullOrEmpty(hashedCid))
             {
                 _logger.LogWarning("ToggleBroadcast - unable to resolve CID.");
@@ -481,8 +506,10 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
         }).ConfigureAwait(false);
     }
 
-    private async void OnTick(PriorityFrameworkUpdateMessage _)
+    private void OnTick(DelayedFrameworkUpdateMessage message)
     {
+        _ = message;
+
         if (!IsLightFinderAvailable)
             return;
 
@@ -494,64 +521,84 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
 
         _lastTtlCheck = DateTime.UtcNow;
 
-        await RequireConnectionAsync(nameof(OnTick), async () => {
-            if (!_syncedOnStartup && _config.Current.BroadcastEnabled)
+        if (Interlocked.Exchange(ref _tickWorkerRunning, 1) != 0)
+            return;
+
+        var hashedCid = GetLocalHashedCid(nameof(OnTick));
+        _ = Task.Run(() => RunTickAsync(hashedCid));
+    }
+
+    private async Task RunTickAsync(string? hashedCid)
+    {
+        try
+        {
+            await RequireConnectionAsync(nameof(OnTick), async () =>
             {
-                try
+                if (!_syncedOnStartup && _config.Current.BroadcastEnabled)
                 {
-                    var hashedCid = await GetLocalHashedCidAsync("startup TTL refresh").ConfigureAwait(false);
-                    if (string.IsNullOrEmpty(hashedCid))
+                    try
                     {
-                        _logger.LogDebug("Skipping TTL refresh; hashed CID unavailable.");
+                        if (string.IsNullOrEmpty(hashedCid))
+                        {
+                            _logger.LogDebug("Skipping TTL refresh; hashed CID unavailable.");
+                            return;
+                        }
+
+                        TimeSpan? ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
+                        if (TryApplyBroadcastEnabled(ttl, "startup TTL refresh"))
+                        {
+                            _syncedOnStartup = true;
+                            _logger.LogDebug("Refreshed broadcast TTL from server on first OnTick: {TTL}", ttl);
+                        }
+                        else
+                        {
+                            _logger.LogWarning("No valid TTL found on OnTick. Disabling broadcast state.");
+                            ApplyBroadcastDisabled(forcePublish: true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to refresh TTL in OnTick");
+                        _syncedOnStartup = false;
+                    }
+                }
+
+                if (_config.Current.BroadcastEnabled)
+                {
+                    if (_waitingForTtlFetch)
+                    {
+                        _logger.LogDebug("OnTick skipped: waiting for TTL fetch");
                         return;
                     }
 
-                    TimeSpan? ttl = await GetBroadcastTtlAsync(hashedCid).ConfigureAwait(false);
-                    if (TryApplyBroadcastEnabled(ttl, "startup TTL refresh"))
+                    DateTime expiry = _config.Current.BroadcastTtl;
+                    _remainingTtl = expiry - DateTime.UtcNow;
+
+                    if (_config.Current.LightfinderAutoRefresh && _remainingTtl <= _autoRefreshGracePeriod)
                     {
-                        _syncedOnStartup = true;
-                        _logger.LogDebug("Refreshed broadcast TTL from server on first OnTick: {TTL}", ttl);
+                        _logger.LogInformation("Auto-refreshing Lightfinder before it expires");
+                        if (!string.IsNullOrEmpty(hashedCid))
+                        {
+                            await RefreshBroadcastAsync(hashedCid, enabled: true).ConfigureAwait(false);
+                        }
                     }
-                    else
+                    else if (_remainingTtl <= TimeSpan.Zero)
                     {
-                        _logger.LogWarning("No valid TTL found on OnTick. Disabling broadcast state.");
+                        _logger.LogDebug("Broadcast TTL expired. Disabling broadcast locally.");
                         ApplyBroadcastDisabled(forcePublish: true);
+                        ShowBroadcastExpiredNotification();
                     }
                 }
-                catch (Exception ex)
+                else
                 {
-                    _logger.LogError(ex, "Failed to refresh TTL in OnTick");
-                    _syncedOnStartup = false;
+                    _remainingTtl = null;
                 }
-            }
-            if (_config.Current.BroadcastEnabled)
-            {
-                if (_waitingForTtlFetch)
-                {
-                    _logger.LogDebug("OnTick skipped: waiting for TTL fetch");
-                    return;
-                }
-
-                DateTime expiry = _config.Current.BroadcastTtl;
-                _remainingTtl = expiry - DateTime.UtcNow;
-
-                if (_config.Current.LightfinderAutoRefresh && _remainingTtl <= _autoRefreshGracePeriod)
-                {
-                    _logger.LogInformation("Auto-refreshing Lightfinder before it expires");
-                    await RefreshBroadcastAsync(enabled: true).ConfigureAwait(false);
-                }
-                else if (_remainingTtl <= TimeSpan.Zero)
-                {
-                    _logger.LogDebug("Broadcast TTL expired. Disabling broadcast locally.");
-                    ApplyBroadcastDisabled(forcePublish: true);
-                    ShowBroadcastExpiredNotification();
-                }
-            }
-            else
-            {
-                _remainingTtl = null;
-            }
-        }).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _tickWorkerRunning, 0);
+        }
     }
 
     private void ShowBroadcastExpiredNotification()

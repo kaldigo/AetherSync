@@ -53,6 +53,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     private bool _hasPenumbraManipulationChange;
     private bool _isZoning;
     private bool _haltCharaDataCreation;
+    private int _frameworkUpdateSubscribed;
 
     internal LocalOutboundChangeService(
         ILogger<LocalOutboundChangeService> logger,
@@ -80,12 +81,12 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         Mediator.Subscribe<TransientResourceChangedMessage>(this, msg => QueueTransientResource(msg.Address));
         Mediator.Subscribe<PenumbraModSettingChangedMessage>(this, msg => QueuePenumbraModSettingChange(msg.Change));
         Mediator.Subscribe<LocalModdedPathRefreshRequestedMessage>(this, _ => QueuePenumbraModdedPathRefresh());
-        Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
     }
 
     private void HandleZoneSwitchStart()
     {
         _isZoning = true;
+        StopFrameworkUpdateProcessing();
         _cacheCreationService.HandleZoneSwitchStart();
     }
 
@@ -93,12 +94,24 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     {
         _isZoning = false;
         _cacheCreationService.HandleZoneSwitchEnd();
+        if (HasPendingChanges())
+        {
+            RequestFrameworkUpdateProcessing();
+        }
     }
 
     private void HandleHaltCharaDataCreation(bool resume)
     {
         _haltCharaDataCreation = !resume;
         _cacheCreationService.HandleHaltCharaDataCreation(resume);
+        if (_haltCharaDataCreation)
+        {
+            StopFrameworkUpdateProcessing();
+        }
+        else if (HasPendingChanges())
+        {
+            RequestFrameworkUpdateProcessing();
+        }
     }
 
     private void QueueCreateCache(ObjectKind objectKind)
@@ -126,6 +139,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
 
             RefreshDebounceLocked(PairChangeType.CustomizePlus);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueHeelsChanged()
@@ -142,6 +157,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             _honorificTitle = newHonorificTitle;
             RefreshDebounceLocked(PairChangeType.Honorific);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueMoodles(nint address)
@@ -155,6 +172,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
 
             RefreshDebounceLocked(PairChangeType.Moodles);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueMoodlesClear()
@@ -165,6 +184,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             _moodlesAddresses.Clear();
             RefreshDebounceLocked(PairChangeType.Moodles);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueMoodlesReadyRefresh()
@@ -176,6 +197,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             _moodlesAddresses.Add(nint.Zero);
             RefreshDebounceLocked(PairChangeType.Moodles);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueuePetNames(string petNamesData)
@@ -186,6 +209,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             _petNamesData = petNamesData;
             RefreshDebounceLocked(PairChangeType.PetNames);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueTransientResource(nint address)
@@ -211,6 +236,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
                 RefreshDebounceLocked(PairChangeType.Manipulation);
             }
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueuePenumbraModdedPathRefresh()
@@ -219,6 +246,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         {
             QueuePenumbraModdedPathRefreshLocked();
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueuePenumbraModdedPathRefreshLocked()
@@ -231,13 +260,18 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     {
         if (!_isZoning && !_haltCharaDataCreation && _dalamudUtil.GetIsPlayerPresent())
         {
-            TryFlushPendingChanges();
+            if (!TryFlushPendingChanges())
+            {
+                StopFrameworkUpdateProcessing();
+            }
         }
-
-        _cacheCreationService.HandleFrameworkUpdate();
+        else if (!HasPendingChanges())
+        {
+            StopFrameworkUpdateProcessing();
+        }
     }
 
-    private void TryFlushPendingChanges()
+    private bool TryFlushPendingChanges()
     {
         LocalOutboundChangeBatch? pendingChanges = null;
         var now = DateTimeOffset.UtcNow;
@@ -245,7 +279,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         {
             if (_pendingTypes == PairChangeType.None || _debounceUntil is not { } debounceUntil || debounceUntil > now)
             {
-                return;
+                return _pendingTypes != PairChangeType.None;
             }
 
             pendingChanges = new LocalOutboundChangeBatch(
@@ -270,6 +304,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         }
 
         _cacheCreationService.HandleLocalOutboundChangeBatch(pendingChanges.Value);
+        return HasPendingChanges();
     }
 
     private void QueueObjectKindChange(HashSet<ObjectKind> kinds, ObjectKind objectKind, PairChangeType pendingType)
@@ -279,6 +314,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             kinds.Add(objectKind);
             RefreshDebounceLocked(pendingType);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueAddressChange(HashSet<nint> addresses, nint address, PairChangeType pendingType)
@@ -288,6 +325,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             addresses.Add(address);
             RefreshDebounceLocked(pendingType);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void QueueSharedFlagChange(ref bool flag, PairChangeType pendingType)
@@ -297,6 +336,8 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
             flag = true;
             RefreshDebounceLocked(pendingType);
         }
+
+        RequestFrameworkUpdateProcessing();
     }
 
     private void RefreshDebounceLocked(PairChangeType pendingType)
@@ -325,5 +366,33 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         _petNamesData = string.Empty;
         _hasPenumbraModdedPathChange = false;
         _hasPenumbraManipulationChange = false;
+    }
+
+    private bool HasPendingChanges()
+    {
+        lock (_pendingLock)
+        {
+            return _pendingTypes != PairChangeType.None;
+        }
+    }
+
+    private void RequestFrameworkUpdateProcessing()
+    {
+        if (_isZoning || _haltCharaDataCreation || !HasPendingChanges() || Interlocked.Exchange(ref _frameworkUpdateSubscribed, 1) != 0)
+        {
+            return;
+        }
+
+        Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
+    }
+
+    private void StopFrameworkUpdateProcessing()
+    {
+        if (Interlocked.Exchange(ref _frameworkUpdateSubscribed, 0) == 0)
+        {
+            return;
+        }
+
+        Mediator.Unsubscribe<FrameworkUpdateMessage>(this);
     }
 }

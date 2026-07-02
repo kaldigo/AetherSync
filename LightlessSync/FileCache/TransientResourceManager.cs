@@ -15,8 +15,6 @@ namespace LightlessSync.FileCache;
 
 public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 {
-    private readonly Lock _cacheAdditionLock = new();
-    private readonly HashSet<string> _cachedHandledPaths = new(StringComparer.Ordinal);
     private readonly TransientConfigService _configurationService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ActorObjectService _actorObjectService;
@@ -24,15 +22,16 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     private readonly Lock _ownedHandlerLock = new();
     private readonly string[] _handledFileTypes = ["tmb", "pap", "avfx", "atex", "sklb", "eid", "phyb", "scd", "skp", "shpk", "kdb"];
     private readonly string[] _handledRecordingFileTypes = ["tex", "mdl", "mtrl"];
-    private readonly HashSet<GameObjectHandler> _playerRelatedPointers = [];
-    private readonly Lock _playerRelatedLock = new();
+    private readonly Dictionary<GameObjectHandler, nint> _playerRelatedAddresses = [];
+    private readonly Dictionary<nint, ObjectKind> _ownedAddresses = [];
+    private readonly Lock _trackedAddressLock = new();
     private readonly Lock _semiTransientResourcesLock = new();
     private readonly Lock _transientResourcesLock = new();
     private readonly Lock _recordedTransientsLock = new();
     private readonly Lock _sendTransientLock = new();
-    private readonly ConcurrentDictionary<nint, GameObjectHandler> _playerRelatedByAddress = new();
     private readonly Dictionary<nint, GameObjectHandler> _ownedHandlers = new();
-    private volatile ConcurrentDictionary<nint, ObjectKind> _cachedFrameAddresses = new();
+    private IReadOnlyDictionary<nint, GameObjectHandler> _playerRelatedByAddressSnapshot = new Dictionary<nint, GameObjectHandler>();
+    private IReadOnlyDictionary<nint, ObjectKind> _cachedAddressesSnapshot = new Dictionary<nint, ObjectKind>();
     private IReadOnlyDictionary<ObjectKind, IReadOnlySet<string>> _semiTransientResourcesSnapshot = new Dictionary<ObjectKind, IReadOnlySet<string>>();
     private IReadOnlyDictionary<ObjectKind, IReadOnlySet<string>> _transientResourcesSnapshot = new Dictionary<ObjectKind, IReadOnlySet<string>>();
     private IReadOnlySet<TransientRecord> _recordedTransientsSnapshot = new HashSet<TransientRecord>();
@@ -52,23 +51,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<PenumbraResourceLoadMessage>(this, Manager_PenumbraResourceLoadEvent);
         Mediator.Subscribe<OwnedObjectTrackedMessage>(this, msg => HandleOwnedObjectTracked(msg));
         Mediator.Subscribe<OwnedObjectUntrackedMessage>(this, msg => HandleOwnedObjectUntracked(msg));
-        Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, (_) => DalamudUtil_FrameworkUpdate());
-        Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
-        {
-            if (!msg.IsPlayerRelated) return;
-            lock (_playerRelatedLock)
-            {
-                _playerRelatedPointers.Add(msg.GameObjectHandler);
-            }
-        });
-        Mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, (msg) =>
-        {
-            if (!msg.IsPlayerRelated) return;
-            lock (_playerRelatedLock)
-            {
-                _playerRelatedPointers.Remove(msg.GameObjectHandler);
-            }
-        });
+        Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, msg => RefreshPlayerRelatedAddress(msg.GameObjectHandler));
+        Mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, msg => RemovePlayerRelatedAddress(msg.GameObjectHandler));
+        Mediator.Subscribe<CreateCacheForObjectMessage>(this, msg => RefreshPlayerRelatedAddress(msg.ObjectToCreateFor));
+        Mediator.Subscribe<ClearCacheForObjectMessage>(this, msg => RefreshPlayerRelatedAddress(msg.ObjectToCreateFor));
+        Mediator.Subscribe<ClassJobChangedMessage>(this, msg => UpdateClassJobCache(msg.GameObjectHandler));
 
         foreach (var descriptor in _actorObjectService.OwnedDescriptors)
         {
@@ -451,56 +438,99 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             }
             _ownedHandlers.Clear();
         }
+
+        lock (_trackedAddressLock)
+        {
+            _playerRelatedAddresses.Clear();
+            _ownedAddresses.Clear();
+            PublishTrackedAddressSnapshotsUnsafe();
+        }
     }
 
-    private void DalamudUtil_FrameworkUpdate()
+    private void RefreshPlayerRelatedAddress(GameObjectHandler handler)
     {
-        _ = Task.Run(() => RefreshPlayerRelatedAddressMap());
+        if (!handler.IsPlayerRelated)
+            return;
 
-        lock (_cacheAdditionLock)
+        var previousAddress = nint.Zero;
+        var currentAddress = handler.Address;
+        lock (_trackedAddressLock)
         {
-            _cachedHandledPaths.Clear();
-        }
-
-        if (_lastClassJobId != _dalamudUtil.ClassJobId)
-        {
-            UpdateClassJobCache();
-        }
-
-        CleanupAbsentObjects();
-    }
-
-    private void RefreshPlayerRelatedAddressMap()
-    {
-        var tempMap = new ConcurrentDictionary<nint, GameObjectHandler>();
-        var updatedFrameAddresses = new ConcurrentDictionary<nint, ObjectKind>();
-
-        lock (_playerRelatedLock)
-        {
-            foreach (var handler in _playerRelatedPointers)
+            _playerRelatedAddresses.TryGetValue(handler, out previousAddress);
+            if (currentAddress == nint.Zero)
             {
-                nint address = handler.Address;
-                if (address != nint.Zero)
-                {
-                    tempMap[address] = handler;
-                    updatedFrameAddresses[address] = handler.ObjectKind;
-                }
+                _playerRelatedAddresses.Remove(handler);
+            }
+            else
+            {
+                _playerRelatedAddresses[handler] = currentAddress;
+            }
+
+            PublishTrackedAddressSnapshotsUnsafe();
+        }
+
+        if (previousAddress != nint.Zero && previousAddress != currentAddress)
+        {
+            CleanupAbsentObject(handler.ObjectKind);
+        }
+    }
+
+    private void RemovePlayerRelatedAddress(GameObjectHandler handler)
+    {
+        if (!handler.IsPlayerRelated)
+            return;
+
+        var previousAddress = nint.Zero;
+        lock (_trackedAddressLock)
+        {
+            if (_playerRelatedAddresses.Remove(handler, out previousAddress))
+            {
+                PublishTrackedAddressSnapshotsUnsafe();
             }
         }
 
-        _playerRelatedByAddress.Clear();
-        foreach (var kvp in tempMap)
+        if (previousAddress != nint.Zero)
         {
-            _playerRelatedByAddress[kvp.Key] = kvp.Value;
+            CleanupAbsentObject(handler.ObjectKind);
         }
-
-        // Atomic swap to stop race with CleanupAbsentObjects
-        _cachedFrameAddresses = updatedFrameAddresses;
     }
 
-    private void UpdateClassJobCache()
+    private void PublishTrackedAddressSnapshotsUnsafe()
     {
-        _lastClassJobId = _dalamudUtil.ClassJobId;
+        var cachedAddresses = new Dictionary<nint, ObjectKind>(_playerRelatedAddresses.Count + _ownedAddresses.Count);
+        var playerRelatedByAddress = new Dictionary<nint, GameObjectHandler>(_playerRelatedAddresses.Count);
+
+        foreach (var (handler, address) in _playerRelatedAddresses)
+        {
+            if (address == nint.Zero)
+                continue;
+
+            cachedAddresses[address] = handler.ObjectKind;
+            playerRelatedByAddress[address] = handler;
+        }
+
+        foreach (var (address, objectKind) in _ownedAddresses)
+        {
+            if (address != nint.Zero)
+            {
+                cachedAddresses[address] = objectKind;
+            }
+        }
+
+        Volatile.Write(ref _cachedAddressesSnapshot, cachedAddresses);
+        Volatile.Write(ref _playerRelatedByAddressSnapshot, playerRelatedByAddress);
+    }
+
+    private void UpdateClassJobCache(GameObjectHandler handler)
+    {
+        if (!handler.IsPlayerRelated || handler.ObjectKind != ObjectKind.Player)
+            return;
+
+        var classJobId = _dalamudUtil.ClassJobId;
+        if (_lastClassJobId == classJobId)
+            return;
+
+        _lastClassJobId = classJobId;
         lock (_semiTransientResourcesLock)
         {
             var semiTransientResources = EnsureSemiTransientResourcesUnsafe();
@@ -509,12 +539,12 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                 value.Clear();
             }
 
-            PlayerConfig.JobSpecificCache.TryGetValue(_dalamudUtil.ClassJobId, out var jobSpecificData);
+            PlayerConfig.JobSpecificCache.TryGetValue(classJobId, out var jobSpecificData);
             semiTransientResources[ObjectKind.Player] = PlayerConfig.GlobalPersistentCache
                 .Concat(jobSpecificData ?? [])
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            PlayerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petSpecificData);
+            PlayerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
             semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
                 petSpecificData ?? [],
                 StringComparer.OrdinalIgnoreCase);
@@ -523,24 +553,18 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private void CleanupAbsentObjects()
+    private void CleanupAbsentObject(ObjectKind objectKind)
     {
-        var removedAny = false;
         lock (_transientResourcesLock)
         {
-            foreach (var kind in Enum.GetValues(typeof(ObjectKind)).Cast<ObjectKind>())
+            if (Volatile.Read(ref _cachedAddressesSnapshot).Any(kvp => kvp.Value == objectKind)
+                || !TransientResources.Remove(objectKind, out _))
             {
-                if (!_cachedFrameAddresses.Any(k => k.Value == kind) && TransientResources.Remove(kind, out _))
-                {
-                    Logger.LogDebug("Object not present anymore: {kind}", kind.ToString());
-                    removedAny = true;
-                }
+                return;
             }
 
-            if (removedAny)
-            {
-                PublishTransientSnapshotUnsafe();
-            }
+            Logger.LogDebug("Object not present anymore: {kind}", objectKind);
+            PublishTransientSnapshotUnsafe();
         }
     }
 
@@ -582,7 +606,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
 
     private bool TryGetCachedObjectAddress(ObjectKind objectKind, out nint address)
     {
-        foreach (var kvp in Volatile.Read(ref _cachedFrameAddresses))
+        foreach (var kvp in Volatile.Read(ref _cachedAddressesSnapshot))
         {
             if (kvp.Value != objectKind)
             {
@@ -618,7 +642,11 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             Logger.LogDebug("ActorObject tracked: {kind} addr={address:X} name={name}", ownedKind, descriptor.Address, descriptor.Name);
         }
 
-        _cachedFrameAddresses[descriptor.Address] = ownedKind;
+        lock (_trackedAddressLock)
+        {
+            _ownedAddresses[descriptor.Address] = ownedKind;
+            PublishTrackedAddressSnapshotsUnsafe();
+        }
 
         if (ownedKind == ObjectKind.Player)
             return;
@@ -637,7 +665,21 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         if (msg.Address == nint.Zero)
             return;
 
-        _cachedFrameAddresses.TryRemove(msg.Address, out _);
+        var removedKind = (ObjectKind?)null;
+        lock (_trackedAddressLock)
+        {
+            if (_ownedAddresses.TryGetValue(msg.Address, out var objectKind) && objectKind == msg.OwnedKind)
+            {
+                removedKind = objectKind;
+                _ownedAddresses.Remove(msg.Address);
+                PublishTrackedAddressSnapshotsUnsafe();
+            }
+        }
+
+        if (removedKind is { } kind)
+        {
+            CleanupAbsentObject(kind);
+        }
 
         lock (_ownedHandlerLock)
         {
@@ -681,7 +723,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                _cachedFrameAddresses[descriptor.Address] = kind;
                 _ownedHandlers[descriptor.Address] = handler;
             }
 
@@ -718,15 +759,6 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         var gameObjectAddress = msg.GameObject;
         var filePath = msg.FilePath;
 
-        // ignore files already processed this frame
-        lock (_cacheAdditionLock)
-        {
-            if (!_cachedHandledPaths.Add(gamePath))
-            {
-                return;
-            }
-        }
-
         // replace individual mtrl stuff
         if (filePath.StartsWith("|", StringComparison.OrdinalIgnoreCase))
         {
@@ -742,7 +774,8 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
         }
 
         // ignore files not belonging to anything player related
-        if (!_cachedFrameAddresses.TryGetValue(gameObjectAddress, out var objectKind))
+        var cachedAddresses = Volatile.Read(ref _cachedAddressesSnapshot);
+        if (!cachedAddresses.TryGetValue(gameObjectAddress, out var objectKind))
         {
             return;
         }
@@ -769,7 +802,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        _playerRelatedByAddress.TryGetValue(gameObjectAddress, out var owner);
+        Volatile.Read(ref _playerRelatedByAddressSnapshot).TryGetValue(gameObjectAddress, out var owner);
         var semiTransientContains = HasSemiTransientResource(objectKind, replacedGamePath);
         bool transientContains;
         bool isAdded = false;
