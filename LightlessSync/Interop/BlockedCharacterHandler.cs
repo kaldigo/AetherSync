@@ -6,26 +6,26 @@ using ClientObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
 namespace LightlessSync.Interop;
 
-public unsafe class BlockedCharacterHandler
+public sealed unsafe class BlockedCharacterHandler
 {
-    private const int BlockStatusCacheDurationMs = 1000;
-    private const int BlockStatusCacheCleanupIntervalMs = 30000;
-    private const int BlockStatusCacheCleanupMinEntries = 512;
+    private const int NativeBlacklistResultTtlMs = 1000;
+    private const int NativeBlacklistPruneIntervalMs = 30000;
+    private const int NativeBlacklistPruneMinEntries = 512;
 
-    private readonly record struct CharaData(ulong AccId, ulong ContentId);
+    private readonly record struct CharacterIds(ulong AccountId, ulong ContentId);
     private readonly record struct BlockStatusCacheEntry(bool IsBlocked, long RefreshAfterTick, bool ReportedBlocked);
 
-    private readonly Dictionary<CharaData, BlockStatusCacheEntry> _blockedCharacterCache = new();
+    private readonly Dictionary<CharacterIds, BlockStatusCacheEntry> _blockedCharacterCache = new();
 
     private readonly ILogger<BlockedCharacterHandler> _logger;
-    private long _nextBlockStatusCacheCleanupTick;
+    private long _nextNativeBlacklistPruneTick;
 
     public BlockedCharacterHandler(ILogger<BlockedCharacterHandler> logger)
     {
         _logger = logger;
     }
 
-    private bool TryGetIdsFromPlayerPointer(nint ptr, ushort objectIndex, out CharaData data)
+    private bool TryGetIdsFromPlayerPointer(nint ptr, ushort objectIndex, out CharacterIds data)
     {
         data = default;
         if (ptr == nint.Zero || objectIndex >= GposeIndexUtils.GposeCameraIndex)
@@ -38,7 +38,7 @@ public unsafe class BlockedCharacterHandler
         }
 
         var castChar = (BattleChara*)gameObject;
-        data = new CharaData(castChar->Character.AccountId, castChar->Character.ContentId);
+        data = new CharacterIds(castChar->Character.AccountId, castChar->Character.ContentId);
         return true;
     }
 
@@ -49,43 +49,43 @@ public unsafe class BlockedCharacterHandler
     {
         firstTime = false;
         cacheHit = false;
-        if (!TryGetIdsFromPlayerPointer(ptr, objectIndex, out var combined))
+        if (!TryGetIdsFromPlayerPointer(ptr, objectIndex, out var ids))
             return false;
 
         var now = Environment.TickCount64;
-        PruneExpiredNotBlockedEntries(now);
-        _blockedCharacterCache.TryGetValue(combined, out var cached);
+        PruneExpiredUnblockedEntries(now);
+        _blockedCharacterCache.TryGetValue(ids, out var cached);
         if (cached.RefreshAfterTick > now)
         {
             cacheHit = true;
             return cached.IsBlocked;
         }
 
-        var blockStatus = InfoProxyBlacklist.Instance()->GetBlockResultType(combined.AccId, combined.ContentId);
+        var blockStatus = InfoProxyBlacklist.Instance()->GetBlockResultType(ids.AccountId, ids.ContentId);
         var isBlocked = blockStatus != InfoProxyBlacklist.BlockResultType.NotBlocked;
         if (isBlocked)
             _logger.LogTrace("CharaPtr {ptr} is BlockStatus: {status}", ptr, blockStatus);
 
         firstTime = isBlocked && !cached.ReportedBlocked;
-        _blockedCharacterCache[combined] = new BlockStatusCacheEntry(
+        _blockedCharacterCache[ids] = new BlockStatusCacheEntry(
             isBlocked,
-            now + BlockStatusCacheDurationMs,
+            now + NativeBlacklistResultTtlMs,
             cached.ReportedBlocked || isBlocked);
 
         return isBlocked;
     }
 
-    private void PruneExpiredNotBlockedEntries(long now)
+    private void PruneExpiredUnblockedEntries(long now)
     {
-        if (_blockedCharacterCache.Count < BlockStatusCacheCleanupMinEntries
-            || _nextBlockStatusCacheCleanupTick > now)
+        if (_blockedCharacterCache.Count < NativeBlacklistPruneMinEntries
+            || _nextNativeBlacklistPruneTick > now)
         {
             return;
         }
 
-        _nextBlockStatusCacheCleanupTick = now + BlockStatusCacheCleanupIntervalMs;
+        _nextNativeBlacklistPruneTick = now + NativeBlacklistPruneIntervalMs;
 
-        List<CharaData>? expiredEntries = null;
+        List<CharacterIds>? expiredEntries = null;
         foreach (var (data, entry) in _blockedCharacterCache)
         {
             if (entry.IsBlocked || entry.ReportedBlocked || entry.RefreshAfterTick > now)

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 using LightlessSync.Interop;
@@ -10,7 +9,7 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.ActorTracking;
 
-/// <summary> centralizes actor draw state waits and per frame runtime state caching </summary>
+/// <summary> coordinates actor draw state waits and global draw-block checks </summary>
 public sealed class ActorDrawReadinessService(
     IFramework framework,
     IClientState clientState,
@@ -21,18 +20,11 @@ public sealed class ActorDrawReadinessService(
 {
     private const int DefaultPollIntervalMs = 250;
     private const int DefaultGlobalBlockRetryDelayMs = 750;
-    private const int MaxRuntimeStateCacheEntries = 256;
 
-    private readonly TaskRegistry<nint> _runtimeStateQueries = new();
-    private readonly ConcurrentDictionary<nint, CachedRuntimeState> _runtimeStateCache = new();
-    private readonly Lock _globalDrawBlockWaitLock = new();
-    private readonly SortedDictionary<int, int> _globalDrawBlockScanIntervals = new();
-    private long _frame;
-    private bool _globalDrawBlockActive;
-    private long _nextGlobalDrawBlockScanTick;
-    private int _globalDrawBlockWaitCount;
+    private readonly ActorRuntimeStateCache _runtimeStates = new(actorObjectService);
+    private readonly GlobalDrawBlockTracker _globalDrawBlock = new(DefaultPollIntervalMs);
 
-    private bool IsGlobalDrawBlocked => Volatile.Read(ref _globalDrawBlockActive);
+    private bool IsGlobalDrawBlocked => _globalDrawBlock.IsActive;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -43,9 +35,8 @@ public sealed class ActorDrawReadinessService(
     public Task StopAsync(CancellationToken cancellationToken)
     {
         framework.Update -= OnFrameworkUpdate;
-        _runtimeStateCache.Clear();
-        ClearGlobalDrawBlockWaits();
-        ClearGlobalDrawBlockState();
+        _runtimeStates.Clear();
+        _globalDrawBlock.Clear();
         return Task.CompletedTask;
     }
 
@@ -91,7 +82,7 @@ public sealed class ActorDrawReadinessService(
             return true;
 
         using var globalDrawBlockWait = options.IncludeGlobalDrawBlock
-            ? BeginGlobalDrawBlockWait(options.PollIntervalMs)
+            ? _globalDrawBlock.BeginWait(options.PollIntervalMs)
             : default;
 
         using var drawWaitProfile = OperationTimingProfile.MeasureCurrent("draw.wait");
@@ -211,7 +202,7 @@ public sealed class ActorDrawReadinessService(
         if (address == nint.Zero)
             return new ActorDrawQuery(address, 0, NativeObjectDrawCondition.ObjectZero, IsDrawing: true, GlobalBlockActive: false);
 
-        var runtimeState = await GetRuntimeStateAsync(address).ConfigureAwait(false);
+        var runtimeState = await _runtimeStates.GetAsync(address).ConfigureAwait(false);
         if (runtimeState.Success)
         {
             handler.ApplyRuntimeState(runtimeState.State);
@@ -225,25 +216,6 @@ public sealed class ActorDrawReadinessService(
             runtimeState.Success ? runtimeState.State.DrawCondition : NativeObjectDrawCondition.ObjectZero,
             targetDrawing || globalDrawing,
             globalDrawing);
-    }
-
-    private async Task<RuntimeStateQuery> GetRuntimeStateAsync(nint address)
-    {
-        var frame = Volatile.Read(ref _frame);
-        if (_runtimeStateCache.TryGetValue(address, out var cached) && cached.Frame == frame)
-            return cached.Query;
-
-        return await _runtimeStateQueries
-            .GetOrStart(address, () => QueryRuntimeStateAsync(address, frame))
-            .ConfigureAwait(false);
-    }
-
-    private async Task<RuntimeStateQuery> QueryRuntimeStateAsync(nint address, long frame)
-    {
-        var result = await actorObjectService.TryGetObjectRuntimeStateAsync(address).ConfigureAwait(false);
-        var query = new RuntimeStateQuery(result.Success, result.State);
-        _runtimeStateCache[address] = new CachedRuntimeState(frame, query);
-        return query;
     }
 
     private async Task WaitForDrawObjectLinkAsync(GameObjectHandler handler, ActorDrawWaitOptions options, CancellationToken token)
@@ -291,7 +263,7 @@ public sealed class ActorDrawReadinessService(
             }
         }
 
-        Volatile.Write(ref _globalDrawBlockActive, drawingDetected);
+        _globalDrawBlock.SetActive(drawingDetected);
     }
 
     private bool ScanRenderedPlayers()
@@ -366,9 +338,6 @@ public sealed class ActorDrawReadinessService(
         => blockedCharacterHandler.IsCharacterBlocked(address, objectIndex, out var firstTime, out _)
             && firstTime;
 
-    private void ClearGlobalDrawBlockState()
-        => Volatile.Write(ref _globalDrawBlockActive, false);
-
     private static bool IsGlobalDrawBlockCondition(NativeObjectDrawCondition drawCondition)
         => drawCondition is NativeObjectDrawCondition.RenderFlags
             or NativeObjectDrawCondition.ModelInSlotLoaded
@@ -379,88 +348,13 @@ public sealed class ActorDrawReadinessService(
 
     private void InvalidateRuntimeState(nint address)
     {
-        if (address != nint.Zero)
-        {
-            _runtimeStateCache.TryRemove(address, out var _);
-        }
-    }
-
-    private GlobalDrawBlockWaitScope BeginGlobalDrawBlockWait(int pollIntervalMs)
-    {
-        var scanIntervalMs = Math.Max(1, pollIntervalMs);
-        lock (_globalDrawBlockWaitLock)
-        {
-            _globalDrawBlockWaitCount++;
-            _globalDrawBlockScanIntervals.TryGetValue(scanIntervalMs, out var count);
-            _globalDrawBlockScanIntervals[scanIntervalMs] = count + 1;
-
-            _nextGlobalDrawBlockScanTick = 0;
-        }
-
-        return new GlobalDrawBlockWaitScope(this, scanIntervalMs);
-    }
-
-    private void EndGlobalDrawBlockWait(int pollIntervalMs)
-    {
-        lock (_globalDrawBlockWaitLock)
-        {
-            if (_globalDrawBlockWaitCount > 0)
-                _globalDrawBlockWaitCount--;
-
-            if (_globalDrawBlockScanIntervals.TryGetValue(pollIntervalMs, out var count))
-            {
-                if (count <= 1)
-                {
-                    _globalDrawBlockScanIntervals.Remove(pollIntervalMs);
-                }
-                else
-                {
-                    _globalDrawBlockScanIntervals[pollIntervalMs] = count - 1;
-                }
-            }
-
-            if (_globalDrawBlockWaitCount != 0)
-                return;
-
-            _globalDrawBlockScanIntervals.Clear();
-            _nextGlobalDrawBlockScanTick = 0;
-        }
-    }
-
-    private void ClearGlobalDrawBlockWaits()
-    {
-        lock (_globalDrawBlockWaitLock)
-        {
-            _globalDrawBlockWaitCount = 0;
-            _globalDrawBlockScanIntervals.Clear();
-            _nextGlobalDrawBlockScanTick = 0;
-        }
-    }
-
-    private bool TryConsumeGlobalDrawBlockScan(out bool hasWaiters)
-    {
-        var now = Environment.TickCount64;
-        lock (_globalDrawBlockWaitLock)
-        {
-            hasWaiters = _globalDrawBlockWaitCount > 0;
-            if (!hasWaiters)
-                return false;
-
-            if (_nextGlobalDrawBlockScanTick > now)
-                return false;
-
-            var scanIntervalMs = _globalDrawBlockScanIntervals.Count > 0
-                ? _globalDrawBlockScanIntervals.First().Key
-                : DefaultPollIntervalMs;
-            _nextGlobalDrawBlockScanTick = now + scanIntervalMs;
-            return true;
-        }
+        _runtimeStates.Invalidate(address);
     }
 
     private void OnFrameworkUpdate(IFramework _)
     {
-        var frame = Interlocked.Increment(ref _frame);
-        var scanGlobalDrawBlock = TryConsumeGlobalDrawBlockScan(out var hasGlobalDrawBlockWaiters);
+        var frame = _runtimeStates.AdvanceFrame();
+        var scanGlobalDrawBlock = _globalDrawBlock.TryConsumeScan(out var hasGlobalDrawBlockWaiters);
         if (scanGlobalDrawBlock)
         {
             performanceCollector.LogPerformance(this, $"GlobalDrawBlockScan",
@@ -468,19 +362,10 @@ public sealed class ActorDrawReadinessService(
         }
         else if (!hasGlobalDrawBlockWaiters)
         {
-            ClearGlobalDrawBlockState();
+            _globalDrawBlock.ClearActiveState();
         }
 
-        if ((frame & 0x3F) != 0 || _runtimeStateCache.Count <= MaxRuntimeStateCacheEntries)
-            return;
-
-        foreach (var (address, cached) in _runtimeStateCache)
-        {
-            if (cached.Frame < frame - 2)
-            {
-                _runtimeStateCache.TryRemove(address, out var _);
-            }
-        }
+        _runtimeStates.Prune(frame);
     }
 
     private readonly record struct ActorDrawQuery(
@@ -491,17 +376,6 @@ public sealed class ActorDrawReadinessService(
         bool GlobalBlockActive)
     {
         public static ActorDrawQuery Empty => new(nint.Zero, 0, NativeObjectDrawCondition.ObjectZero, IsDrawing: true, GlobalBlockActive: false);
-    }
-    private readonly record struct RuntimeStateQuery(bool Success, ActorObjectService.ObjectRuntimeState State);
-    private readonly record struct CachedRuntimeState(long Frame, RuntimeStateQuery Query);
-
-    private readonly struct GlobalDrawBlockWaitScope(ActorDrawReadinessService? owner, int pollIntervalMs) : IDisposable
-    {
-        public void Dispose()
-        {
-            if (owner != null)
-                owner.EndGlobalDrawBlockWait(pollIntervalMs);
-        }
     }
 
     /// <summary> controls how actor draw waits query and retry draw state </summary>

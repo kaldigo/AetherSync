@@ -29,6 +29,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private DateTime _startupDuplicateSuppressUntilUtc = DateTime.MinValue;
     private string? _lightlessWatcherPath;
     private string? _penumbraWatcherPath;
+    private readonly WatcherChangeQueue _penumbraChanges = new();
+    private readonly WatcherChangeQueue _lightlessChanges = new();
     private bool _startupInitialized;
     private static readonly TimeSpan ScanDuplicateSuppressWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan StartupDuplicateSuppressDuration = TimeSpan.FromSeconds(10);
@@ -151,10 +153,6 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         HaltScanLocks.AddOrUpdate(source, 0, static (_, v) => Math.Max(0, v - 1));
     }
 
-    record WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null, bool IsDirectory = false);  
-    private readonly Dictionary<string, WatcherChange> _watcherChanges = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, WatcherChange> _lightlessChanges = new(StringComparer.OrdinalIgnoreCase);
-
     public void StopMonitoring()
     {
         Logger.LogInformation("Stopping monitoring of Penumbra and Lightless storage folders");
@@ -166,9 +164,9 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         _penumbraWatcherPath = null;
     }
 
-    public bool StorageisNTFS { get; private set; } = false;
+    public bool StorageIsNTFS { get; private set; } = false;
 
-    public bool StorageIsBtrfs { get ; private set; } = false;
+    public bool StorageIsBtrfs { get; private set; } = false;
 
     private static string? NormalizeWatcherPath(string? path)
     {
@@ -214,10 +212,10 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         LightlessWatcher?.Dispose();
         var fsType = FileSystemHelper.GetFilesystemType(_configService.Current.CacheFolder, _dalamudUtil.IsWine);
 
-        StorageisNTFS = fsType == FileSystemHelper.FilesystemType.NTFS && !_dalamudUtil.IsWine;
+        StorageIsNTFS = fsType == FileSystemHelper.FilesystemType.NTFS && !_dalamudUtil.IsWine;
         StorageIsBtrfs = fsType == FileSystemHelper.FilesystemType.Btrfs;
 
-        if (StorageisNTFS)
+        if (StorageIsNTFS)
             Logger.LogInformation("Lightless Storage is on NTFS drive");
 
         if (StorageIsBtrfs)
@@ -252,15 +250,10 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         if (_fileDbManager.ShouldSuppressExpectedCacheWatcherChange(e.FullPath, e.ChangeType))
         {
-            //Logger.LogTrace("Ignoring expected lightless cache watcher change {changeType} for {path}", e.ChangeType, e.FullPath);
             return;
         }
 
-        lock (_watcherChanges)
-        {
-            _lightlessChanges[e.FullPath] = new(e.ChangeType);
-        }
-
+        _lightlessChanges.Set(e.FullPath, new(e.ChangeType));
         _ = LightlessWatcherExecution();
     }
 
@@ -318,12 +311,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         if (e.ChangeType is not (WatcherChangeTypes.Changed or WatcherChangeTypes.Deleted or WatcherChangeTypes.Created))
             return;
 
-        lock (_watcherChanges)
-        {
-            _watcherChanges[e.FullPath] = new(e.ChangeType);
-        }
-
-
+        _penumbraChanges.Set(e.FullPath, new(e.ChangeType));
         _ = PenumbraWatcherExecution();
     }
 
@@ -338,12 +326,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 var oldPrefix = NormalizeDirPrefix(e.OldFullPath);
                 var newPrefix = NormalizeDirPrefix(e.FullPath);
 
-                RemovePendingChangesUnderPrefixes(oldPrefix, newPrefix);
-
-                lock (_watcherChanges)
-                {
-                    _watcherChanges[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: true);
-                }
+                _penumbraChanges.RemoveUnderPrefixes(oldPrefix, newPrefix);
+                _penumbraChanges.Set(e.FullPath, new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: true));
 
                 Logger.LogTrace("FSW Directory Renamed (bulk): {old} -> {new}", e.OldFullPath, e.FullPath);
             }
@@ -351,11 +335,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             {
                 if (!HasAllowedExtension(e.FullPath)) return;
 
-                lock (_watcherChanges)
-                {
-                    _watcherChanges.Remove(e.OldFullPath);
-                    _watcherChanges[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: false);
-                }
+                _penumbraChanges.Remove(e.OldFullPath);
+                _penumbraChanges.Set(e.FullPath, new(WatcherChangeTypes.Renamed, e.OldFullPath, IsDirectory: false));
 
                 Logger.LogTrace("FSW File Renamed: {old} -> {new}", e.OldFullPath, e.FullPath);
             }
@@ -396,32 +377,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private async Task LightlessWatcherExecution()
     {
         _lightlessFswCts = _lightlessFswCts.CancelRecreate();
-        var token = _lightlessFswCts.Token;
-        var delay = TimeSpan.FromSeconds(5);
-        Dictionary<string, WatcherChange> changes;
-        lock (_lightlessChanges)
-            changes = _lightlessChanges.ToDictionary(t => t.Key, t => t.Value, StringComparer.Ordinal);
-        try
-        {
-            do
-            {
-                await Task.Delay(delay, token).ConfigureAwait(false);
-            } while (HaltScanLocks.Any(f => f.Value > 0));
-        }
-        catch (TaskCanceledException)
-        {
-            return;
-        }
-
-        lock (_lightlessChanges)
-        {
-            foreach (var key in changes.Keys)
-            {
-                _lightlessChanges.Remove(key);
-            }
-        }
-
-        HandleChanges(changes);
+        await ProcessWatcherChangesAsync(_lightlessChanges, _lightlessFswCts.Token, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
     }
 
     private void HandleChanges(Dictionary<string, WatcherChange> changes)
@@ -521,30 +477,6 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         return full;
     }
 
-    private static bool IsUnderPrefix(string path, string dirPrefix)
-    {
-        if (string.IsNullOrEmpty(path)) return false;
-        return path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void RemovePendingChangesUnderPrefixes(string oldDirPrefix, string newDirPrefix)
-    {
-        lock (_watcherChanges)
-        {
-            List<string> keysToRemove = [];
-            foreach (var key in _watcherChanges.Keys)
-            {
-                if (IsUnderPrefix(key, oldDirPrefix) || IsUnderPrefix(key, newDirPrefix))
-                {
-                    keysToRemove.Add(key);
-                }
-            }
-
-            foreach (var k in keysToRemove)
-                _watcherChanges.Remove(k);
-        }
-    }
-
     private int ApplyDirectoryRenameToCsv(string oldDir, string newDir)
     {
         if (string.IsNullOrEmpty(oldDir) || string.IsNullOrEmpty(newDir))
@@ -587,33 +519,36 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private async Task PenumbraWatcherExecution()
     {
         _penumbraFswCts = _penumbraFswCts.CancelRecreate();
-        var token = _penumbraFswCts.Token;
-        Dictionary<string, WatcherChange> changes;
-        lock (_watcherChanges)
-            changes = _watcherChanges.ToDictionary(t => t.Key, t => t.Value, StringComparer.Ordinal);
-        var delay = TimeSpan.FromSeconds(10);
+        await ProcessWatcherChangesAsync(_penumbraChanges, _penumbraFswCts.Token, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+    }
+
+    private async Task ProcessWatcherChangesAsync(WatcherChangeQueue queue, CancellationToken token, TimeSpan delay)
+    {
+        var changes = queue.Snapshot();
+        if (changes.Count == 0)
+            return;
+
         try
         {
             do
             {
                 await Task.Delay(delay, token).ConfigureAwait(false);
-            } while (HaltScanLocks.Any(f => f.Value > 0));
+            } while (HasActiveScanHalt());
         }
         catch (TaskCanceledException)
         {
             return;
         }
 
-        lock (_watcherChanges)
-        {
-            foreach (var key in changes.Keys)
-            {
-                _watcherChanges.Remove(key);
-            }
-        }
+        if (token.IsCancellationRequested)
+            return;
 
+        queue.RemoveAll(changes.Keys);
         HandleChanges(changes);
     }
+
+    private bool HasActiveScanHalt()
+        => HaltScanLocks.Any(static entry => entry.Value > 0);
 
     public void InvokeScan()
     {
@@ -957,15 +892,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         Logger.LogTrace("Scanner added {count} new files to db", newFiles.Count);
 
-        void ProcessOne(string? cachePath)
+        void ProcessOne(string cachePath)
         {
-            if (_fileDbManager == null || _ipcManager?.Penumbra == null || cachePath == null)
-            {
-                Logger.LogTrace("Potential null in db: {isDbNull} penumbra: {isPenumbraNull} cachepath: {isPathNull}",
-                    _fileDbManager == null, _ipcManager?.Penumbra == null, cachePath == null);
-                return;
-            }
-
             if (!_ipcManager.Penumbra.APIAvailable)
             {
                 Logger.LogWarning("Penumbra not available");
@@ -1000,5 +928,71 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             StartLightlessWatcher(_configService.Current.CacheFolder);
             StartPenumbraWatcher(penumbraDir);
         }
+    }
+
+    private readonly record struct WatcherChange(WatcherChangeTypes ChangeType, string? OldPath = null, bool IsDirectory = false);
+
+    private sealed class WatcherChangeQueue
+    {
+        private readonly Lock _lock = new();
+        private readonly Dictionary<string, WatcherChange> _changes = new(StringComparer.OrdinalIgnoreCase);
+
+        public void Set(string path, WatcherChange change)
+        {
+            lock (_lock)
+            {
+                _changes[path] = change;
+            }
+        }
+
+        public void Remove(string path)
+        {
+            lock (_lock)
+            {
+                _changes.Remove(path);
+            }
+        }
+
+        public Dictionary<string, WatcherChange> Snapshot()
+        {
+            lock (_lock)
+            {
+                return _changes.ToDictionary(static entry => entry.Key, static entry => entry.Value, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public void RemoveAll(IEnumerable<string> paths)
+        {
+            lock (_lock)
+            {
+                foreach (var path in paths)
+                {
+                    _changes.Remove(path);
+                }
+            }
+        }
+
+        public void RemoveUnderPrefixes(string oldDirPrefix, string newDirPrefix)
+        {
+            lock (_lock)
+            {
+                List<string> keysToRemove = [];
+                foreach (var key in _changes.Keys)
+                {
+                    if (IsUnderPrefix(key, oldDirPrefix) || IsUnderPrefix(key, newDirPrefix))
+                    {
+                        keysToRemove.Add(key);
+                    }
+                }
+
+                foreach (var key in keysToRemove)
+                {
+                    _changes.Remove(key);
+                }
+            }
+        }
+
+        private static bool IsUnderPrefix(string path, string dirPrefix)
+            => !string.IsNullOrEmpty(path) && path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase);
     }
 }

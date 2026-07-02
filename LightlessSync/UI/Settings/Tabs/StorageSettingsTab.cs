@@ -246,7 +246,7 @@ public sealed class StorageSettingsTab
 
     private void DrawCompactorSettings()
     {
-        if (_ctx.CacheMonitor.StorageisNTFS)
+        if (_ctx.CacheMonitor.StorageIsNTFS)
         {
             DrawNTFSCompactorSettings();
         }
