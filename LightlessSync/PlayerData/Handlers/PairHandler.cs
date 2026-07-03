@@ -253,7 +253,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     public bool IsDownloading => _downloadManager.IsDownloadingFor(GetDownloadOwnerKey());
     public int PendingDownloadCount
         => _downloadManager.GetPendingDownloadCount(GetDownloadOwnerKey());
-    public int ForbiddenDownloadCount => _downloadManager.ForbiddenTransfers.Count;
+    public int ForbiddenDownloadCount => _downloadManager.ForbiddenTransferCount;
     public PairApplyMetricsInfo GetApplyMetrics() => _applyMetricsTracker.GetSnapshot();
     public Dictionary<string, object?>? GetDownloadManagerDiagnostics() => _downloadManager.GetDiagnosticInfo();
     public AnimationValidationSnapshot? LastAnimationValidationSnapshot => _lastAnimationValidationSnapshot;

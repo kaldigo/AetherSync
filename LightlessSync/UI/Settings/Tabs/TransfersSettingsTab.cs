@@ -779,16 +779,16 @@ public sealed class TransfersSettingsTab
 
     private void DrawBlockedTransfersPage()
     {
-        const string title = "Forbidden transfers";
+        const string title = "Blocked transfers";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
-        var blockedTransfers = _ctx.FileTransferOrchestrator.ForbiddenTransfers;
+        var blockedTransfers = _ctx.FileTransferOrchestrator.GetForbiddenTransfersSnapshot();
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Files that creators marked as forbidden for Lightless transfer appear here.",
-            "Local file paths mean uploads were blocked. Hashes mean downloads were blocked. Acquire the mod through other means instead.");
+            "Files that cannot be transferred through Lightless appear here.",
+            "Local file paths mean uploads were blocked. Hashes mean downloads were blocked. Acquire the mod through other means or reduce files that exceed the upload limit.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         if (blockedTransfers.Count == 0)
@@ -801,7 +801,7 @@ public sealed class TransfersSettingsTab
             DrawTransferTable(2, "BlockedTransfersTable", () =>
             {
                 ImGui.TableSetupColumn("Hash/Filename", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Forbidden by", ImGuiTableColumnFlags.WidthFixed, 220f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Reason", ImGuiTableColumnFlags.WidthFixed, 220f * ImGuiHelpers.GlobalScale);
                 ImGui.TableHeadersRow();
 
                 foreach (var item in blockedTransfers)

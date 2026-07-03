@@ -158,7 +158,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private bool IsBlacklisted(string? uid) => !string.IsNullOrWhiteSpace(uid) && _blacklist?.IsBlacklisted(uid) == true;
     public List<DownloadFileTransfer> CurrentDownloads => [.. _activeSessions.Values.SelectMany(s => s.Downloads)];
-    public List<FileTransfer> ForbiddenTransfers => _orchestrator.ForbiddenTransfers;
+    public int ForbiddenTransferCount => _orchestrator.ForbiddenTransferCount;
     public bool IsReady => _orchestrator.IsInitialized;
     public bool IsDownloading => !_activeSessions.IsEmpty || _downloadQueues.Any(kvp => !kvp.Value.IsEmpty);
     public DownloadPreparationMetrics GetPreparationMetrics()
@@ -174,7 +174,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             ["isDownloading"] = IsDownloading,
             ["currentDownloadCount"] = CurrentDownloads.Count,
-            ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
+            ["forbiddenTransferCount"] = _orchestrator.ForbiddenTransferCount,
             ["directDownloadsConfigEnabled"] = _configService.Current.UseDirectDownloads,
             ["preferXuastcTextureDownloads"] = _configService.Current.PreferXuastcTextureDownloads,
             ["requestXuastcDerivedDownloads"] = ShouldRequestXuastcDerivedMetadata(),
@@ -402,8 +402,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 return false;
             }
 
-            _orchestrator.ForbiddenTransfers.Add(CreateTransferFromDto(dto));
-            return true;
+            return _orchestrator.AddForbiddenTransfer(CreateTransferFromDto(dto));
         }
     }
 
@@ -421,8 +420,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 return true;
             }
 
-            if (_orchestrator.ForbiddenTransfers.Exists(
-                    f => string.Equals(f.Hash, hash, StringComparison.OrdinalIgnoreCase)))
+            if (_orchestrator.HasForbiddenTransfer(hash))
             {
                 _forbiddenTransferHashes.Add(hash);
                 return true;

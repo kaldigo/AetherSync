@@ -27,13 +27,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private const int _maxChunkUploadSessionAttempts = 2;
     private const int _maxChunkUploadChunkAttempts = 2;
     private static readonly JsonSerializerOptions HttpJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly TimeSpan _oversizedUploadNotificationCooldown = TimeSpan.FromMinutes(5);
 
     private readonly FileCacheManager _fileDbManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly FileTransferOrchestrator _orchestrator;
     private readonly ServerConfigurationManager _serverManager;
     private readonly ConcurrentDictionary<string, DateTime> _verifiedUploadedHashes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTime> _notifiedOversizedUploadHashes = new(StringComparer.Ordinal);
     private readonly Lock _currentUploadsLock = new();
+    private readonly Lock _oversizedUploadNotificationLock = new();
     private readonly Lock _uploadThrottleLock = new();
     private UploadThrottle? _uploadThrottle;
     private readonly Dictionary<string, FileTransfer> _currentUploadsByHash = new(StringComparer.Ordinal);
@@ -157,19 +160,20 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         var parallelUploads = Math.Clamp(_lightlessConfigService.Current.ParallelUploads, 1, 8);
         using SemaphoreSlim uploadSlots = new(parallelUploads, parallelUploads);
         List<Task> uploadTasks = new();
+        ConcurrentBag<string> blockedUploadHashes = [];
 
         int i = 1;
         foreach (var file in filesToUpload)
         {
             progress.Report($"Uploading file {i++}/{filesToUpload.Count}. Please wait until the upload is completed.");
-            uploadTasks.Add(UploadSingleFileAsync(file, uploadSlots, cancellationToken));
+            uploadTasks.Add(UploadSingleFileAsync(file, uploadSlots, blockedUploadHashes, cancellationToken));
         }
 
         await Task.WhenAll(uploadTasks).ConfigureAwait(false);
 
-        return [];
+        return [.. blockedUploadHashes];
 
-        async Task UploadSingleFileAsync(UploadFileDto fileDto, SemaphoreSlim gate, CancellationToken token)
+        async Task UploadSingleFileAsync(UploadFileDto fileDto, SemaphoreSlim gate, ConcurrentBag<string> blockedHashes, CancellationToken token)
         {
             await gate.WaitAsync(token).ConfigureAwait(false);
             try
@@ -182,7 +186,11 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                     Logger.LogDebug("[{hash}] Starting upload for {filePath}", fileDto.Hash, cacheEntry.ResolvedFilepath);
                 }
 
-                await UploadFile(fileDto.Hash, postProgress: false, token).ConfigureAwait(false);
+                var result = await UploadFile(fileDto.Hash, postProgress: false, token).ConfigureAwait(false);
+                if (result == UploadFileResult.Blocked)
+                {
+                    blockedHashes.Add(fileDto.Hash);
+                }
             }
             finally
             {
@@ -208,9 +216,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
         }
 
+        var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
         foreach (var kvp in data.FileReplacements)
         {
-            data.FileReplacements[kvp.Key].RemoveAll(i => _orchestrator.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, i.Hash, StringComparison.OrdinalIgnoreCase)));
+            data.FileReplacements[kvp.Key].RemoveAll(i => forbiddenHashes.Contains(i.Hash));
         }
 
         return data;
@@ -323,8 +332,15 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private HashSet<string> GetUnverifiedFiles(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
     {
         HashSet<string> unverifiedUploadHashes = new(StringComparer.Ordinal);
+        var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
+
         foreach (var item in fileReplacements.SelectMany(c => c.Value.Where(f => string.IsNullOrEmpty(f.FileSwapPath)).Select(v => v.Hash).Distinct(StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToList())
         {
+            if (forbiddenHashes.Contains(item))
+            {
+                continue;
+            }
+
             if (!_verifiedUploadedHashes.TryGetValue(item, out var verifiedTime))
             {
                 verifiedTime = DateTime.MinValue;
@@ -360,15 +376,85 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
     {
-        var forbiddenHashes = _orchestrator.ForbiddenTransfers
-            .Select(static transfer => transfer.Hash)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
 
         return fileReplacements.ToDictionary(
             static kvp => kvp.Key,
             kvp => kvp.Value
                 .Where(replacement => !forbiddenHashes.Contains(replacement.Hash))
                 .ToList());
+    }
+
+    private bool IsOverUploadLimit(long uploadSize, out long maxUploadSize)
+    {
+        maxUploadSize = _orchestrator.MaxUploadSizeBytes;
+        return maxUploadSize > 0 && uploadSize > maxUploadSize;
+    }
+
+    private UploadFileResult BlockOversizedUpload(string fileHash, long uploadSize, long maxUploadSize, string formatName, Exception? exception)
+    {
+        var reason = maxUploadSize > 0
+            ? $"File too large to upload: {UiSharedService.ByteToString(uploadSize)} > {UiSharedService.ByteToString(maxUploadSize)}"
+            : $"File too large to upload: {UiSharedService.ByteToString(uploadSize)}";
+
+        Logger.LogWarning(exception,
+            "[{hash}] Blocking {format} upload because it exceeds the server upload size limit: {size} / {limit}",
+            fileHash,
+            formatName,
+            UiSharedService.ByteToString(uploadSize),
+            maxUploadSize > 0 ? UiSharedService.ByteToString(maxUploadSize) : "unknown");
+
+        AddForbiddenUploadTransfer(new UploadFileDto
+        {
+            Hash = fileHash,
+            IsForbidden = true,
+            ForbiddenBy = reason,
+        });
+
+        NotifyOversizedUploadBlocked(fileHash, uploadSize, maxUploadSize);
+        return UploadFileResult.Blocked;
+    }
+
+    private void AddForbiddenUploadTransfer(UploadFileDto file)
+    {
+        _orchestrator.AddForbiddenTransfer(new UploadFileTransfer(file)
+        {
+            LocalFile = _fileDbManager.GetFileCacheByHash(file.Hash)?.ResolvedFilepath ?? string.Empty,
+        });
+
+        _verifiedUploadedHashes[file.Hash] = DateTime.UtcNow;
+    }
+
+    private void NotifyOversizedUploadBlocked(string fileHash, long uploadSize, long maxUploadSize)
+    {
+        if (!ShouldNotifyOversizedUpload(fileHash))
+        {
+            return;
+        }
+
+        var sizeText = UiSharedService.ByteToString(uploadSize);
+        var limitText = maxUploadSize > 0 ? $" Server limit: {UiSharedService.ByteToString(maxUploadSize)}." : string.Empty;
+        Mediator.Publish(new NotificationMessage(
+            "Upload blocked",
+            $"A file in your appearance is too large to upload ({sizeText}).{limitText} Lightless skipped it so other uploads can continue, nearby pairs may not see the affected mod.",
+            NotificationType.Warning,
+            TimeSpan.FromSeconds(60)));
+    }
+
+    private bool ShouldNotifyOversizedUpload(string fileHash)
+    {
+        var now = DateTime.UtcNow;
+        lock (_oversizedUploadNotificationLock)
+        {
+            if (_notifiedOversizedUploadHashes.TryGetValue(fileHash, out var lastNotification)
+                && now - lastNotification < _oversizedUploadNotificationCooldown)
+            {
+                return false;
+            }
+
+            _notifiedOversizedUploadHashes[fileHash] = now;
+            return true;
+        }
     }
 
     private void Reset()
@@ -384,7 +470,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         _verifiedUploadedHashes.Clear();
     }
 
-    private async Task UploadFile(string fileHash, bool postProgress, CancellationToken uploadToken)
+    private async Task<UploadFileResult> UploadFile(string fileHash, bool postProgress, CancellationToken uploadToken)
     {
         if (!_orchestrator.IsInitialized) throw new InvalidOperationException("FileTransferManager is not initialized");
 
@@ -396,10 +482,20 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 using var ascfFile = await _fileDbManager.PrepareAscfUploadAsync(fileHash, uploadToken).ConfigureAwait(false);
                 UpdateTrackedUploadTotal(fileHash, ascfFile.Length);
-                Logger.LogInformation("[{hash}] Uploading {size} as .ascf", fileHash, UiSharedService.ByteToString(ascfFile.Length));
-                await UploadAscfWithTransportFallback(ascfFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
-                _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
-                return;
+                if (IsOverUploadLimit(ascfFile.Length, out var maxUploadSize))
+                {
+                    Logger.LogWarning("[{hash}] Skipping .ascf upload because {size} exceeds server upload limit {limit}; using wrapped LZ4 upload",
+                        fileHash,
+                        UiSharedService.ByteToString(ascfFile.Length),
+                        UiSharedService.ByteToString(maxUploadSize));
+                }
+                else
+                {
+                    Logger.LogInformation("[{hash}] Uploading {size} as .ascf", fileHash, UiSharedService.ByteToString(ascfFile.Length));
+                    await UploadAscfWithTransportFallback(ascfFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
+                    _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+                    return UploadFileResult.Uploaded;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -420,8 +516,26 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         using var compressedFile = await _fileDbManager.PrepareCompressedUploadAsync(fileHash, uploadToken).ConfigureAwait(false);
         UpdateTrackedUploadTotal(fileHash, compressedFile.Length);
+        if (IsOverUploadLimit(compressedFile.Length, out var compressedMaxUploadSize))
+        {
+            return BlockOversizedUpload(fileHash, compressedFile.Length, compressedMaxUploadSize, "wrapped LZ4", null);
+        }
+
         Logger.LogInformation("[{hash}] Uploading {size} as wrapped LZ4", fileHash, UiSharedService.ByteToString(compressedFile.Length));
-        await UploadWrappedFile(compressedFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
+        try
+        {
+            await UploadWrappedFile(compressedFile, fileHash, postProgress, uploadToken).ConfigureAwait(false);
+            return UploadFileResult.Uploaded;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsOversizedUploadRejection(ex))
+        {
+            var maxUploadSize = _orchestrator.MaxUploadSizeBytes;
+            return BlockOversizedUpload(fileHash, compressedFile.Length, maxUploadSize, "wrapped LZ4", ex);
+        }
     }
 
     private async Task UploadAscfWithTransportFallback(FileCacheManager.PreparedAscfUpload ascfFile, string fileHash, bool postProgress, CancellationToken uploadToken)
@@ -617,6 +731,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             throw;
         }
+        catch (Exception ex) when (!useAlternativeUpload && IsOversizedUploadRejection(ex))
+        {
+            throw;
+        }
         catch (Exception ex) when (!useAlternativeUpload)
         {
             Logger.LogWarning("[{hash}] Wrapped LZ4 upload failed with {type}: {message}. Trying alternative file upload",
@@ -695,11 +813,15 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private static bool ShouldFallbackToWrappedUpload(Exception ex)
     {
+        if (IsOversizedUploadRejection(ex))
+        {
+            return true;
+        }
+
         if (ex is HttpRequestException
             {
                 StatusCode: HttpStatusCode.NotFound
                     or HttpStatusCode.MethodNotAllowed
-                    or HttpStatusCode.RequestEntityTooLarge
             })
         {
             return true;
@@ -749,6 +871,26 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
 
         return ex.InnerException != null && ShouldRetryAscfChunkUpload(ex.InnerException);
+    }
+
+    private static bool IsOversizedUploadRejection(Exception ex)
+    {
+        if (ex is HttpRequestException { StatusCode: HttpStatusCode.RequestEntityTooLarge })
+        {
+            return true;
+        }
+
+        if (ex is FileUploadHttpException
+            {
+                StatusCode: HttpStatusCode.BadRequest,
+                ResponseBody: { } responseBody
+            }
+            && responseBody.Contains("totalSize is invalid", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && IsOversizedUploadRejection(ex.InnerException);
     }
 
     private Progress<UploadProgress>? CreateUploadProgress(string fileHash, bool postProgress, long uploadedBase = 0, long? totalOverride = null)
@@ -809,7 +951,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 Logger.LogWarning("[{hash}] Upload returned HTTP {status}", fileHash, response.StatusCode);
             }
 
-            response.EnsureSuccessStatusCode();
+            throw new FileUploadHttpException(response.StatusCode, responseBody);
         }
     }
 
@@ -873,15 +1015,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         foreach (var file in filesToUpload.Where(c => c.IsForbidden))
         {
-            if (_orchestrator.ForbiddenTransfers.TrueForAll(f => !string.Equals(f.Hash, file.Hash, StringComparison.Ordinal)))
-            {
-                _orchestrator.ForbiddenTransfers.Add(new UploadFileTransfer(file)
-                {
-                    LocalFile = _fileDbManager.GetFileCacheByHash(file.Hash)?.ResolvedFilepath ?? string.Empty,
-                });
-            }
-
-            _verifiedUploadedHashes[file.Hash] = DateTime.UtcNow;
+            AddForbiddenUploadTransfer(file);
         }
 
         long totalSize;
@@ -950,6 +1084,34 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 gate.Release();
             }
+        }
+    }
+
+    private enum UploadFileResult
+    {
+        Uploaded,
+        Blocked,
+    }
+
+    private sealed class FileUploadHttpException : HttpRequestException
+    {
+        public FileUploadHttpException(HttpStatusCode statusCode, string? responseBody)
+            : base(CreateMessage(statusCode, responseBody), null, statusCode)
+        {
+            ResponseBody = responseBody;
+        }
+
+        public string? ResponseBody { get; }
+
+        private static string CreateMessage(HttpStatusCode statusCode, string? responseBody)
+        {
+            var message = $"Upload returned HTTP {statusCode}";
+            if (string.IsNullOrWhiteSpace(responseBody))
+            {
+                return message;
+            }
+
+            return $"{message}: {(responseBody.Length > 512 ? responseBody[..512] : responseBody)}";
         }
     }
 
