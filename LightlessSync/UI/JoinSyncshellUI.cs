@@ -141,7 +141,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10, 8)))
         {
             InputField("Syncshell ID", "##syncshellId", "Enter Syncshell ID", ref _desiredSyncshellToJoin, false, formStartX, formWidth);
-            InputField("Password", "##syncshellpw", "Enter password", ref _syncshellPassword, true, formStartX, formWidth);
+            InputField("Password (if required)", "##syncshellpw", "Leave empty if none", ref _syncshellPassword, true, formStartX, formWidth);
         }
 
         ImGuiHelpers.ScaledDummy(8f);
@@ -154,8 +154,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
 
         using (ImRaii.Disabled(
                    _isJoining ||
-                   string.IsNullOrEmpty(_desiredSyncshellToJoin) ||
-                   string.IsNullOrEmpty(_syncshellPassword)))
+                   string.IsNullOrEmpty(_desiredSyncshellToJoin)))
         {
             if (_uiSharedService.IconTextButton(btnIcon, btnText))
             {
