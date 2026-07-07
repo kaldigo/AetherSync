@@ -11,10 +11,11 @@ using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
+using LightlessSync.UI.Models;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
-using System.Numerics;
 using Penumbra.Api.Enums;
+using System.Numerics;
 using LocalFileReplacementData = LightlessSync.PlayerData.Data.LocalFileReplacementData;
 
 namespace LightlessSync.Services.Mediator;
@@ -98,7 +99,8 @@ public record HonorificReadyMessage : MessageBase;
 public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
-    (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null) : MessageBase;
+    (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,
+     List<LightlessNotificationAction>? Actions = null) : MessageBase;
 public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
@@ -122,7 +124,7 @@ public record LocalCharacterDataSnapshotUpdatedMessage(
     bool VisualStateInvalidated,
     bool FileReplacementsInvalidated,
     bool IsReseed) : SameThreadMessage;
-public record LightlessNotificationMessage(LightlessSync.UI.Models.LightlessNotification Notification) : MessageBase;
+public record LightlessNotificationMessage(LightlessNotification Notification) : MessageBase;
 public record LightlessNotificationDismissMessage(string NotificationId) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
 public record CharacterDataAnalyzedMessage : MessageBase;

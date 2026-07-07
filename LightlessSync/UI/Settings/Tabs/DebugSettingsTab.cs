@@ -272,6 +272,20 @@ public sealed class DebugSettingsTab
 
         UiSharedService.AttachToolTip("Use this when reporting mods being rejected from the server.");
 
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.WeightHanging, "[DEBUG] Test size limit rejection notification"))
+        {
+            _ = _ctx.FileTransferManager.TestSizeLimitNotification();
+        }
+
+        UiSharedService.AttachToolTip("Fires the upload size limit notification for a random Penumbra cache file.");
+
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "[DEBUG] Test forbidden upload notification"))
+        {
+            _ = _ctx.FileTransferManager.TestForbiddenUploadNotification();
+        }
+
+        UiSharedService.AttachToolTip("Fires the server rejected upload notification for a random Penumbra cache file.");
+
         if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Home, "Teleport to Limsa [LIFESTREAM TEST]") && _ctx.IpcManager.Lifestream.APIAvailable)
         {
             _ctx.IpcManager.Lifestream.ExecuteLifestreamCommand("limsa");

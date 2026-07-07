@@ -21,8 +21,11 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly PenumbraRedraw _redraw;
     private readonly PenumbraTexture _textures;
 
+    private readonly DalamudUtilService _dalamudUtil;
     private readonly GetEnabledState _penumbraEnabled;
     private readonly GetModDirectory _penumbraGetModDirectory;
+    private readonly GetModList _penumbraGetModList;
+    private readonly OpenMainWindow _penumbraOpenMainWindow;
     private readonly EventSubscriber _penumbraInit;
     private readonly EventSubscriber _penumbraDispose;
     private readonly EventSubscriber<bool> _penumbraEnabledChanged;
@@ -39,8 +42,11 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         LightlessMediator mediator,
         RedrawManager redrawManager) : base(logger, mediator, pluginInterface, PenumbraDescriptor)
     {
+        _dalamudUtil = dalamudUtil;
         _penumbraEnabled = new GetEnabledState(pluginInterface);
         _penumbraGetModDirectory = new GetModDirectory(pluginInterface);
+        _penumbraGetModList = new GetModList(pluginInterface);
+        _penumbraOpenMainWindow = new OpenMainWindow(pluginInterface);
         _penumbraInit = Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized);
         _penumbraDispose = Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed);
         _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
@@ -117,6 +123,54 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     public Task ConvertTextureFileDirectAsync(TextureConversionJob job, CancellationToken token)
         => _textures.ConvertTextureFileDirectAsync(job, token);
+
+    public async Task<string?> GetModDisplayNameAsync(string modFolderName)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(modFolderName))
+        {
+            return null;
+        }
+
+        try
+        {
+            var modList = await _dalamudUtil.RunOnFrameworkThread(() => _penumbraGetModList.Invoke()).ConfigureAwait(false);
+            foreach (var (directory, name) in modList)
+            {
+                if (string.Equals(directory, modFolderName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return name;
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to resolve Penumbra mod name for folder {folder}", modFolderName);
+            return null;
+        }
+    }
+
+    public void OpenModPage(string modFolderName, string modName = "")
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(modFolderName))
+        {
+            return;
+        }
+
+        try
+        {
+            var result = _penumbraOpenMainWindow.Invoke(TabType.Mods, modFolderName, modName);
+            if (result != PenumbraApiEc.Success)
+            {
+                Logger.LogDebug("OpenMainWindow Penumbra for mod {folder} returned {result}", modFolderName, result);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to open Penumbra mod page for {folder}", modFolderName);
+        }
+    }
 
     public void CheckModDirectory()
     {

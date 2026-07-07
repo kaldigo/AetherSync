@@ -1,14 +1,17 @@
+using Dalamud.Interface;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.Files;
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.Routes;
 using LightlessSync.FileCache;
+using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
+using LightlessSync.UI.Models;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -26,10 +29,11 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private const int _defaultAscfUploadChunkSize = 4 * 1024 * 1024;
     private const int _maxChunkUploadSessionAttempts = 2;
     private const int _maxChunkUploadChunkAttempts = 2;
-    private static readonly JsonSerializerOptions HttpJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions _httpJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan _oversizedUploadNotificationCooldown = TimeSpan.FromMinutes(5);
 
     private readonly FileCacheManager _fileDbManager;
+    private readonly IpcManager _ipcManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly FileTransferOrchestrator _orchestrator;
     private readonly ServerConfigurationManager _serverManager;
@@ -47,11 +51,13 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         LightlessConfigService lightlessConfigService,
         FileTransferOrchestrator orchestrator,
         FileCacheManager fileDbManager,
+        IpcManager ipcManager,
         ServerConfigurationManager serverManager) : base(logger, mediator)
     {
         _lightlessConfigService = lightlessConfigService;
         _orchestrator = orchestrator;
         _fileDbManager = fileDbManager;
+        _ipcManager = ipcManager;
         _serverManager = serverManager;
 
         Mediator.Subscribe<DisconnectedMessage>(this, (msg) =>
@@ -300,7 +306,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         try
         {
-            var result = JsonSerializer.Deserialize<List<UploadFileDto>>(content, HttpJsonOptions);
+            var result = JsonSerializer.Deserialize<List<UploadFileDto>>(content, _httpJsonOptions);
             if (result is null)
             {
                 Logger.LogWarning(
@@ -391,7 +397,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         return maxUploadSize > 0 && uploadSize > maxUploadSize;
     }
 
-    private UploadFileResult BlockOversizedUpload(string fileHash, long uploadSize, long maxUploadSize, string formatName, Exception? exception)
+    private async Task<UploadFileResult> BlockOversizedUpload(string fileHash, long uploadSize, long maxUploadSize, string formatName, Exception? exception)
     {
         var reason = maxUploadSize > 0
             ? $"File too large to upload: {UiSharedService.ByteToString(uploadSize)} > {UiSharedService.ByteToString(maxUploadSize)}"
@@ -411,34 +417,191 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             ForbiddenBy = reason,
         });
 
-        NotifyOversizedUploadBlocked(fileHash, uploadSize, maxUploadSize);
+        await NotifyOversizedUploadBlocked(fileHash, uploadSize, maxUploadSize).ConfigureAwait(false);
         return UploadFileResult.Blocked;
     }
 
-    private void AddForbiddenUploadTransfer(UploadFileDto file)
+    private bool AddForbiddenUploadTransfer(UploadFileDto file)
     {
-        _orchestrator.AddForbiddenTransfer(new UploadFileTransfer(file)
+        var newlyForbidden = _orchestrator.AddForbiddenTransfer(new UploadFileTransfer(file)
         {
             LocalFile = _fileDbManager.GetFileCacheByHash(file.Hash)?.ResolvedFilepath ?? string.Empty,
         });
 
         _verifiedUploadedHashes[file.Hash] = DateTime.UtcNow;
+        return newlyForbidden;
     }
 
-    private void NotifyOversizedUploadBlocked(string fileHash, long uploadSize, long maxUploadSize)
+    private async Task NotifyOversizedUploadBlocked(string fileHash, long uploadSize, long maxUploadSize)
     {
         if (!ShouldNotifyOversizedUpload(fileHash))
         {
             return;
         }
 
+        var cacheEntry = _fileDbManager.GetFileCacheByHash(fileHash);
+        var fileName = GetNotificationFileName(fileHash, cacheEntry);
+        var (modText, actions) = await BuildModNotificationContext(cacheEntry).ConfigureAwait(false);
+
         var sizeText = UiSharedService.ByteToString(uploadSize);
         var limitText = maxUploadSize > 0 ? $" Server limit: {UiSharedService.ByteToString(maxUploadSize)}." : string.Empty;
         Mediator.Publish(new NotificationMessage(
-            "Upload blocked",
-            $"A file in your appearance is too large to upload ({sizeText}).{limitText} Lightless skipped it so other uploads can continue, nearby pairs may not see the affected mod.",
-            NotificationType.Warning,
-            TimeSpan.FromSeconds(60)));
+            "Upload blocked: file too large",
+            $"{fileName} ({sizeText}){modText} is too large to upload.{limitText} Lightless skipped it so other uploads can continue, nearby pairs may not see the affected mod.",
+            NotificationType.Error,
+            TimeSpan.FromSeconds(15),
+            actions));
+    }
+
+    private async Task NotifyForbiddenUpload(UploadFileDto file)
+    {
+        if (!ShouldNotifyOversizedUpload(file.Hash))
+        {
+            return;
+        }
+
+        var cacheEntry = _fileDbManager.GetFileCacheByHash(file.Hash);
+        var fileName = GetNotificationFileName(file.Hash, cacheEntry);
+        var (modText, actions) = await BuildModNotificationContext(cacheEntry).ConfigureAwait(false);
+
+        var reasonText = string.IsNullOrWhiteSpace(file.ForbiddenBy) ? string.Empty : $" Reason: {file.ForbiddenBy}.";
+        Mediator.Publish(new NotificationMessage(
+            "Upload rejected by server",
+            $"{fileName}{modText} was rejected by the server and will not be uploaded.{reasonText} Nearby pairs may not see the affected mod.",
+            NotificationType.Error,
+            TimeSpan.FromSeconds(15),
+            actions));
+    }
+
+    private static string GetNotificationFileName(string fileHash, FileCacheEntity? cacheEntry)
+    {
+        var filePath = cacheEntry?.ResolvedFilepath;
+        return string.IsNullOrWhiteSpace(filePath) ? fileHash : Path.GetFileName(filePath);
+    }
+
+    private async Task<(string ModText, List<LightlessNotificationAction> Actions)> BuildModNotificationContext(FileCacheEntity? cacheEntry)
+    {
+        var modText = string.Empty;
+        List<LightlessNotificationAction> actions = [];
+
+        var modFolder = GetPenumbraModFolder(cacheEntry);
+        if (!string.IsNullOrEmpty(modFolder))
+        {
+            var modName = await _ipcManager.Penumbra.GetModDisplayNameAsync(modFolder).ConfigureAwait(false);
+            modText = $" from mod \"{modName ?? modFolder}\"";
+            actions.Add(new LightlessNotificationAction
+            {
+                Id = "open_penumbra",
+                Label = "Open in Penumbra",
+                Icon = FontAwesomeIcon.ExternalLinkAlt,
+                Color = UIColors.Get("LightlessPurple"),
+                IsPrimary = true,
+                Tooltip = "Opens the mod page in Penumbra",
+                OnClick = _ => _ipcManager.Penumbra.OpenModPage(modFolder, modName ?? string.Empty),
+            });
+        }
+
+        actions.Add(new LightlessNotificationAction
+        {
+            Id = "dismiss",
+            Label = "Close",
+            Icon = FontAwesomeIcon.Times,
+            Color = UIColors.Get("DimRed"),
+            Tooltip = "Dismisses this notification",
+            OnClick = n => Mediator.Publish(new LightlessNotificationDismissMessage(n.Id)),
+        });
+
+        return (modText, actions);
+    }
+
+    private static string? GetPenumbraModFolder(FileCacheEntity? cacheEntry)
+    {
+        var prefixedPath = cacheEntry?.PrefixedFilePath;
+        if (string.IsNullOrEmpty(prefixedPath)
+            || !prefixedPath.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var remainder = prefixedPath[FileCacheManager.PenumbraPrefix.Length..].TrimStart('\\', '/');
+        var separatorIndex = remainder.IndexOfAny(['\\', '/']);
+        return separatorIndex > 0 ? remainder[..separatorIndex] : null;
+    }
+
+    public async Task TestSizeLimitNotification()
+    {
+        try
+        {
+            var entry = GetRandomPenumbraCacheFileForTest();
+            if (entry == null)
+            {
+                return;
+            }
+
+            long fileSize = 0;
+            try
+            {
+                fileSize = new FileInfo(entry.ResolvedFilepath).Length;
+            }
+            catch
+            {
+                // size is informational only
+            }
+
+            await NotifyOversizedUploadBlocked(entry.Hash, fileSize, _orchestrator.MaxUploadSizeBytes).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Size limit notification test failed");
+        }
+    }
+
+    public async Task TestForbiddenUploadNotification()
+    {
+        try
+        {
+            var entry = GetRandomPenumbraCacheFileForTest();
+            if (entry == null)
+            {
+                return;
+            }
+
+            await NotifyForbiddenUpload(new UploadFileDto
+            {
+                Hash = entry.Hash,
+                IsForbidden = true,
+                ForbiddenBy = "Debug test rejection",
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Forbidden upload notification test failed");
+        }
+    }
+
+    private FileCacheEntity? GetRandomPenumbraCacheFileForTest()
+    {
+        var penumbraFiles = _fileDbManager.GetAllFileCaches()
+            .Where(e => e.PrefixedFilePath.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (penumbraFiles.Count == 0)
+        {
+            Mediator.Publish(new NotificationMessage(
+                "Notification test",
+                "No Penumbra-sourced files found in the local file cache.",
+                NotificationType.Warning,
+                TimeSpan.FromSeconds(5)));
+            return null;
+        }
+
+        var entry = penumbraFiles[Random.Shared.Next(penumbraFiles.Count)];
+        lock (_oversizedUploadNotificationLock)
+        {
+            _notifiedOversizedUploadHashes.Remove(entry.Hash);
+        }
+
+        return entry;
     }
 
     private bool ShouldNotifyOversizedUpload(string fileHash)
@@ -476,6 +639,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         uploadToken.ThrowIfCancellationRequested();
 
+        var ascfSizeRejected = false;
+
         if (_orchestrator.SupportsAscfUpload)
         {
             try
@@ -503,6 +668,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             }
             catch (Exception ex) when (ShouldFallbackToWrappedUpload(ex))
             {
+                ascfSizeRejected = IsOversizedUploadRejection(ex);
                 Logger.LogWarning("[{hash}] .ascf upload cannot be used ({type}: {message}); using wrapped LZ4 upload",
                     fileHash,
                     ex.GetType().Name,
@@ -518,7 +684,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         UpdateTrackedUploadTotal(fileHash, compressedFile.Length);
         if (IsOverUploadLimit(compressedFile.Length, out var compressedMaxUploadSize))
         {
-            return BlockOversizedUpload(fileHash, compressedFile.Length, compressedMaxUploadSize, "wrapped LZ4", null);
+            return await BlockOversizedUpload(fileHash, compressedFile.Length, compressedMaxUploadSize, "wrapped LZ4", null).ConfigureAwait(false);
         }
 
         Logger.LogInformation("[{hash}] Uploading {size} as wrapped LZ4", fileHash, UiSharedService.ByteToString(compressedFile.Length));
@@ -531,10 +697,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             throw;
         }
-        catch (Exception ex) when (IsOversizedUploadRejection(ex))
+        catch (Exception ex) when (ascfSizeRejected || IsOversizedUploadRejection(ex))
         {
             var maxUploadSize = _orchestrator.MaxUploadSizeBytes;
-            return BlockOversizedUpload(fileHash, compressedFile.Length, maxUploadSize, "wrapped LZ4", ex);
+            return await BlockOversizedUpload(fileHash, compressedFile.Length, maxUploadSize, "wrapped LZ4", ex).ConfigureAwait(false);
         }
     }
 
@@ -1015,7 +1181,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
         foreach (var file in filesToUpload.Where(c => c.IsForbidden))
         {
-            AddForbiddenUploadTransfer(file);
+            if (AddForbiddenUploadTransfer(file))
+            {
+                await NotifyForbiddenUpload(file).ConfigureAwait(false);
+            }
         }
 
         long totalSize;
