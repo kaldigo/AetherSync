@@ -345,6 +345,7 @@ internal sealed class PairOutboundUpdateIngestor : IPairOutboundUpdateIngestor
         {
             _pendingUpdates.Clear();
             ResetPendingSummaryUnsafe();
+            _hasDispatchedState = false;
             TouchStateUnsafe();
         }
 

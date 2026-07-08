@@ -16,6 +16,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Lumina.Excel.Sheets;
@@ -43,13 +44,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private readonly IDataManager _gameData;
     private readonly IGameConfig _gameConfig;
     private readonly IPlayerState _playerState;
-    private readonly BlockedCharacterHandler _blockedCharacterHandler;
     private readonly IFramework _framework;
     private readonly IGameGui _gameGui;
     private readonly ILogger<DalamudUtilService> _logger;
     private readonly IObjectTable _objectTable;
     private readonly ActorObjectService _actorObjectService;
-    private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly ITargetManager _targetManager;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly LightlessConfigService _configService;
@@ -59,18 +58,17 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private uint? _classJobId = 0;
     private DateTime _delayedFrameworkUpdateCheck = DateTime.UtcNow;
     private static readonly TimeSpan DelayedFrameworkUpdateInterval = TimeSpan.FromMilliseconds(150);
-    private string _lastGlobalBlockPlayer = string.Empty;
-    private string _lastGlobalBlockReason = string.Empty;
     private uint _lastZone = 0;
     private ushort _lastWorldId = 0;
     private uint _lastMapId = 0;
     private bool _sentBetweenAreas = false;
     private long _pairApplyBlockedUntilTick = 0;
     private Lazy<ulong> _cid;
+    private string _hashedCid = string.Empty;
 
     public DalamudUtilService(ILogger<DalamudUtilService> logger, IClientState clientState, IObjectTable objectTable, IFramework framework,
         IGameGui gameGui, ICondition condition, IDataManager gameData, ITargetManager targetManager, IGameConfig gameConfig, IPlayerState playerState,
-        ActorObjectService actorObjectService, DrawObjectTrackingService drawObjectTracking, BlockedCharacterHandler blockedCharacterHandler, LightlessMediator mediator, PerformanceCollectorService performanceCollector,
+        ActorObjectService actorObjectService, LightlessMediator mediator, PerformanceCollectorService performanceCollector,
         LightlessConfigService configService, PlayerPerformanceConfigService playerPerformanceConfigService)
     {
         _logger = logger;
@@ -83,9 +81,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _gameConfig = gameConfig;
         _playerState = playerState;
         _actorObjectService = actorObjectService;
-        _drawObjectTracking = drawObjectTracking;
         _targetManager = targetManager;
-        _blockedCharacterHandler = blockedCharacterHandler;
         Mediator = mediator;
         _performanceCollector = performanceCollector;
         _configService = configService;
@@ -158,6 +154,13 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     }
 
     private Lazy<ulong> RebuildCID() => new(GetCID);
+
+    private void RefreshCachedCid()
+    {
+        _cid = RebuildCID();
+        var cid = _cid.Value;
+        Volatile.Write(ref _hashedCid, cid == 0 ? string.Empty : cid.ToString().GetHash256());
+    }
 
     public bool IsWine { get; init; }
     private Dictionary<uint, string> BuildTerritoryData(Dalamud.Game.ClientLanguage language)
@@ -355,12 +358,8 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (target == null)
             return null;
 
-        var targetIndex = target->ObjectIndex;
-        return NativeGameObjectUtils.TryGetGameObjectByIndex(targetIndex, (nint)target, out var gameObject)
-            ? _objectTable.CreateObjectReference((nint)gameObject)
-            : null;
+        return _objectTable.CreateObjectReference((nint)target);
     }
-    public bool IsAnythingDrawing { get; private set; } = false;
     public bool IsInCutscene { get; private set; } = false;
     public bool IsInGpose { get; private set; } = false;
     public bool IsGameUiHidden => _gameGui.GameUiHidden;
@@ -433,16 +432,26 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public unsafe ICharacter? GetCharacterFromObjectTableByIndex(int index)
     {
         EnsureIsOnFramework();
+        return TryGetCharacterAddressByObjectIndex(index, out var address)
+            ? _objectTable.CreateObjectReference(address) as ICharacter
+            : null;
+    }
+
+    public unsafe bool TryGetCharacterAddressByObjectIndex(int index, out nint address)
+    {
+        EnsureIsOnFramework();
+        address = nint.Zero;
         if (index < 0 || index > ushort.MaxValue)
-            return null;
+            return false;
 
         if (!NativeGameObjectUtils.TryGetGameObjectByIndex((ushort)index, nint.Zero, out var gameObject)
             || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
         {
-            return null;
+            return false;
         }
 
-        return _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
+        address = (nint)gameObject;
+        return true;
     }
 
     public unsafe IntPtr GetCompanionPtr(IntPtr? playerPointer = null)
@@ -480,9 +489,18 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public unsafe ICharacter? GetGposeCharacterFromObjectTableByName(string name, bool onlyGposeCharacters = false)
     {
         EnsureIsOnFramework();
+        return TryGetGposeCharacterAddressByName(name, onlyGposeCharacters, out var address)
+            ? _objectTable.CreateObjectReference(address) as ICharacter
+            : null;
+    }
+
+    public unsafe bool TryGetGposeCharacterAddressByName(string name, bool onlyGposeCharacters, out nint address)
+    {
+        EnsureIsOnFramework();
+        address = nint.Zero;
         var manager = GameObjectManager.Instance();
         if (manager == null)
-            return null;
+            return false;
 
         var objects = manager->Objects.IndexSorted;
         for (var i = 0; i < objects.Length; i++)
@@ -500,10 +518,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
                 continue;
 
-            return _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
+            address = (nint)gameObject;
+            return true;
         }
 
-        return null;
+        return false;
     }
 
     public unsafe IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
@@ -769,7 +788,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     public string GetPlayerNameHashed()
     {
-        return _cid.Value.ToString().GetHash256();
+        return TryGetLocalHashedCid(out var hashedCid)
+            ? hashedCid
+            : _cid.Value.ToString().GetHash256();
+    }
+
+    public bool TryGetLocalHashedCid(out string hashedCid)
+    {
+        hashedCid = Volatile.Read(ref _hashedCid);
+        return !string.IsNullOrEmpty(hashedCid);
     }
 
     public static unsafe bool TryGetHashedCID(IPlayerCharacter? playerCharacter, out string hashedCid)
@@ -1035,16 +1062,27 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
         if (_framework.IsInFrameworkUpdateThread)
         {
-            _performanceCollector.LogPerformance(this, $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}", act);
+            using (OperationTimingProfile.MeasureCurrent("framework.work"))
+            {
+                _performanceCollector.LogPerformance(this, $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}", act);
+            }
             return;
         }
 
+        var queuedAt = OperationTimingProfile.GetTimestamp();
         await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            await _framework.Run(() => _performanceCollector.LogPerformance(
-                this,
-                $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
-                act)).ConfigureAwait(false);
+            await _framework.Run(() =>
+            {
+                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
+                using (OperationTimingProfile.MeasureCurrent("framework.work"))
+                {
+                    _performanceCollector.LogPerformance(
+                        this,
+                        $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
+                        act);
+                }
+            }).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1053,16 +1091,27 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
         if (_framework.IsInFrameworkUpdateThread)
         {
-            await _performanceCollector.LogPerformanceAsync(this, $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", asyncAct).ConfigureAwait(false);
+            using (OperationTimingProfile.MeasureCurrent("framework.work"))
+            {
+                await _performanceCollector.LogPerformanceAsync(this, $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", asyncAct).ConfigureAwait(false);
+            }
             return;
         }
 
+        var queuedAt = OperationTimingProfile.GetTimestamp();
         await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            await _framework.Run(() => _performanceCollector.LogPerformanceAsync(
-                this,
-                $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}",
-                asyncAct)).ConfigureAwait(false);
+            await _framework.Run(async () =>
+            {
+                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
+                using (OperationTimingProfile.MeasureCurrent("framework.work"))
+                {
+                    await _performanceCollector.LogPerformanceAsync(
+                        this,
+                        $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}",
+                        asyncAct).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1071,15 +1120,26 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
         if (_framework.IsInFrameworkUpdateThread)
         {
-            return _performanceCollector.LogPerformance(this, $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
+            using (OperationTimingProfile.MeasureCurrent("framework.work"))
+            {
+                return _performanceCollector.LogPerformance(this, $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
+            }
         }
 
+        var queuedAt = OperationTimingProfile.GetTimestamp();
         return await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            return await _framework.Run(() => _performanceCollector.LogPerformance(
-                this,
-                $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
-                func)).ConfigureAwait(false);
+            return await _framework.Run(() =>
+            {
+                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
+                using (OperationTimingProfile.MeasureCurrent("framework.work"))
+                {
+                    return _performanceCollector.LogPerformance(
+                        this,
+                        $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
+                        func);
+                }
+            }).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1150,7 +1210,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                 Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
             }
 
-            _cid = RebuildCID();
+            RefreshCachedCid();
             Mediator.Publish(new DalamudLoginMessage());
         });
     }
@@ -1166,86 +1226,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             IsLoggedIn = false;
             _lastWorldId = 0;
+            Volatile.Write(ref _hashedCid, string.Empty);
             Mediator.Publish(new DalamudLogoutMessage());
         });
-    }
-
-    public async Task<bool> WaitWhileCharacterIsDrawing(ILogger logger, GameObjectHandler handler, Guid redrawId, int timeOut = 5000, CancellationToken? ct = null)
-    {
-        if (!_clientState.IsLoggedIn) return true;
-
-        var token = ct ?? CancellationToken.None;
-        const int drawWaitGlobalBlockRetryLimit = 2;
-        const int drawWaitGlobalBlockRetryDelayMs = 750;
-        var maxAttempts = drawWaitGlobalBlockRetryLimit + 1;
-
-        if (_drawObjectTracking.HooksActive && handler.Address != IntPtr.Zero && !_drawObjectTracking.HasDrawObjectLinked(handler.Address))
-        {
-            var linkTimeout = Math.Clamp(timeOut / 4, 250, 3000);
-            await _drawObjectTracking.WaitForDrawObjectLinkedAsync(handler.Address, linkTimeout, token).ConfigureAwait(false);
-        }
-
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            const int tick = 250;
-            int curWaitTime = 0;
-            var stillDrawing = false;
-            try
-            {
-                logger.LogTrace("[{redrawId}] Starting wait for {handler} to draw (attempt {attempt}/{maxAttempts})", redrawId, handler, attempt, maxAttempts);
-                await Task.Delay(tick, token).ConfigureAwait(true);
-                curWaitTime += tick;
-
-                while (!token.IsCancellationRequested && curWaitTime < timeOut)
-                {
-                    stillDrawing = await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false); // 0b100000000000 is "still rendering" or something
-                    if (!stillDrawing)
-                    {
-                        break;
-                    }
-
-                    logger.LogTrace("[{redrawId}] Waiting for {handler} to finish drawing", redrawId, handler);
-                    curWaitTime += tick;
-                    await Task.Delay(tick, token).ConfigureAwait(true);
-                }
-
-                if (!stillDrawing)
-                {
-                    logger.LogTrace("[{redrawId}] Finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
-                    return true;
-                }
-
-                if (token.IsCancellationRequested)
-                {
-                    logger.LogTrace("[{redrawId}] Draw wait canceled after {curWaitTime}ms for {handler}", redrawId, curWaitTime, handler);
-                    return false;
-                }
-
-                var globalBlockActive = IsAnythingDrawing;
-                if (!globalBlockActive || attempt >= maxAttempts)
-                {
-                    logger.LogDebug("[{redrawId}] Draw wait timeout for {handler} after {curWaitTime}ms (globalBlock={globalBlock}, attempts={attempt}/{maxAttempts})",
-                        redrawId, handler, curWaitTime, globalBlockActive, attempt, maxAttempts);
-                    return false;
-                }
-
-                logger.LogDebug("[{redrawId}] Draw wait timed out for {handler} with global draw block active; retrying in {delayMs}ms ({attempt}/{maxAttempts})",
-                    redrawId, handler, drawWaitGlobalBlockRetryDelayMs, attempt, maxAttempts);
-                await Task.Delay(drawWaitGlobalBlockRetryDelayMs, token).ConfigureAwait(true);
-            }
-            catch (AccessViolationException ex)
-            {
-                logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
-                return false;
-            }
-            catch (OperationCanceledException)
-            {
-                logger.LogTrace("[{redrawId}] Draw wait canceled for {handler}", redrawId, handler);
-                return false;
-            }
-        }
-
-        return false;
     }
 
     public unsafe void WaitWhileGposeCharacterIsDrawing(IntPtr characterAddress, int timeOut = 5000)
@@ -1295,43 +1278,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return WorldData.Value.TryGetValue(worldId, out var worldName) ? worldName : null;
     }
 
-    private unsafe void CheckCharacterForDrawing(nint address, string characterName)
-    {
-        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(address, IsWine, out var gameObj))
-            return;
-
-        CheckCharacterForDrawing(gameObj, characterName);
-    }
-
-    private unsafe void CheckCharacterForDrawing(GameObject* gameObj, string characterName)
-    {
-        var drawCondition = NativeGameObjectUtils.GetDrawCondition(gameObj, IsWine);
-        var blockReason = GetGlobalDrawBlockReason(drawCondition);
-        if (blockReason != null)
-        {
-            if (!string.Equals(_lastGlobalBlockPlayer, characterName, StringComparison.Ordinal)
-                || !string.Equals(_lastGlobalBlockReason, blockReason, StringComparison.Ordinal))
-            {
-                _lastGlobalBlockPlayer = characterName;
-                _lastGlobalBlockReason = blockReason;
-                _logger.LogTrace("Global draw block: START => {name} ({reason})", characterName, _lastGlobalBlockReason);
-            }
-
-            IsAnythingDrawing = true;
-        }
-    }
-
-    private static string? GetGlobalDrawBlockReason(NativeObjectDrawCondition drawCondition)
-    {
-        return drawCondition switch
-        {
-            NativeObjectDrawCondition.RenderFlags => "RenderFlags",
-            NativeObjectDrawCondition.ModelInSlotLoaded => "HasModelInSlotLoaded",
-            NativeObjectDrawCondition.ModelFilesInSlotLoaded => "HasModelFilesInSlotLoaded",
-            _ => null,
-        };
-    }
-
     private void FrameworkOnUpdate(IFramework framework)
     {
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
@@ -1352,8 +1298,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}", () =>
         {
-            IsAnythingDrawing = false;
-
             if (!isNormalFrameworkUpdate)
             {
                 if (_gameConfig != null
@@ -1375,51 +1319,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             if (!clientLoggedIn)
             {
                 return;
-            }
-
-            _performanceCollector.LogPerformance(this, $"TrackedActorsToState",
-                () =>
-                {
-                    if (_clientState.IsLoggedIn && localPlayer != null)
-                    {
-                        if (!IsAnythingDrawing)
-                        {
-                            var localAddress = (nint)localPlayer;
-                            if (localAddress != nint.Zero)
-                            {
-                                var localName = ((GameObject*)localPlayer)->NameString ?? string.Empty;
-                                if (string.IsNullOrEmpty(localName)
-                                    && _actorObjectService.TryGetTrackedDescriptor(localAddress, out var localDescriptor))
-                                {
-                                    localName = localDescriptor.Name;
-                                }
-
-                                if (!string.IsNullOrEmpty(localName))
-                                {
-                                    CheckCharacterForDrawing(localAddress, localName);
-                                }
-                            }
-                        }
-
-                        if (IsAnythingDrawing)
-                            return;
-
-                        if (_actorObjectService.DrawHooksActive)
-                        {
-                            CheckRenderedPlayersForDrawing();
-                        }
-                        else
-                        {
-                            CheckTrackedPlayersForDrawing();
-                        }
-                    }
-                });
-
-            if (!IsAnythingDrawing && !string.IsNullOrEmpty(_lastGlobalBlockPlayer))
-            {
-                _logger.LogTrace("Global draw block: END => {name}", _lastGlobalBlockPlayer);
-                _lastGlobalBlockPlayer = string.Empty;
-                _lastGlobalBlockReason = string.Empty;
             }
 
             // Checks on conditions
@@ -1561,74 +1460,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
             Mediator.Publish(new PriorityFrameworkUpdateMessage());
         });
-    }
-
-    private void CheckRenderedPlayersForDrawing()
-    {
-        var playerAddresses = _actorObjectService.RenderedPlayerAddresses;
-        if (playerAddresses.Count == 0)
-        {
-            CheckTrackedPlayersForDrawing();
-            return;
-        }
-
-        for (var i = 0; i < playerAddresses.Count; i++)
-        {
-            var playerAddress = playerAddresses[i];
-            if (playerAddress == nint.Zero)
-                continue;
-
-            if (!_actorObjectService.TryGetTrackedDescriptor(playerAddress, out var actor))
-                continue;
-
-            CheckTrackedPlayerForDrawing(actor);
-            if (IsAnythingDrawing)
-                break;
-        }
-    }
-
-    private void CheckTrackedPlayersForDrawing()
-    {
-        var playerDescriptors = _actorObjectService.PlayerDescriptors;
-        for (var i = 0; i < playerDescriptors.Count; i++)
-        {
-            CheckTrackedPlayerForDrawing(playerDescriptors[i]);
-            if (IsAnythingDrawing)
-                break;
-        }
-    }
-
-    private unsafe void CheckTrackedPlayerForDrawing(ActorObjectService.ActorDescriptor actor)
-    {
-        var playerAddress = actor.Address;
-        if (playerAddress == nint.Zero)
-            return;
-
-        if (actor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
-            return;
-
-        if (!NativeGameObjectUtils.TryGetGameObjectByIndex(actor.ObjectIndex, playerAddress, out var gameObject)
-            || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-        {
-            return;
-        }
-
-        if (_blockedCharacterHandler.IsCharacterBlocked(playerAddress, actor.ObjectIndex, out bool firstTime) && firstTime)
-        {
-            _logger.LogTrace("Skipping character {addr}, blocked/muted", playerAddress.ToString("X"));
-            return;
-        }
-
-        var charaName = actor.Name;
-        if (string.IsNullOrEmpty(charaName))
-        {
-            charaName = gameObject->NameString ?? string.Empty;
-        }
-
-        if (!string.IsNullOrEmpty(charaName))
-        {
-            CheckCharacterForDrawing(gameObject, charaName);
-        }
     }
 
     /// <summary>

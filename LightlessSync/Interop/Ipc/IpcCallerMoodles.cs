@@ -25,6 +25,13 @@ public sealed class IpcCallerMoodles : IpcServiceBase
     private readonly DalamudUtilService _dalamudUtil;
     private readonly LightlessMediator _lightlessMediator;
 
+    private enum StatusOperation
+    {
+        Get,
+        Set,
+        Revert,
+    }
+
     public IpcCallerMoodles(ILogger<IpcCallerMoodles> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil,
         LightlessMediator lightlessMediator) : base(logger, lightlessMediator, pi, MoodlesDescriptor)
     {
@@ -84,6 +91,7 @@ public sealed class IpcCallerMoodles : IpcServiceBase
 
     private void OnMoodlesUnloading()
     {
+        SetConnectionState(IpcConnectionState.NotReady);
         _lightlessMediator.Publish(new MoodlesClearMessage());
     }
 
@@ -105,41 +113,71 @@ public sealed class IpcCallerMoodles : IpcServiceBase
     {
         if (!APIAvailable) return null;
 
-        try
-        {
-            return await _dalamudUtil.RunOnFrameworkThread(() => _moodlesGetStatus.InvokeFunc(address)).ConfigureAwait(false);
-
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Could not Get Moodles Status");
-            return null;
-        }
+        return await _dalamudUtil.RunOnFrameworkThread(() => GetStatusOnFrameworkThread(address)).ConfigureAwait(false);
     }
 
     public async Task SetStatusAsync(nint pointer, string status)
     {
         if (!APIAvailable) return;
-        try
-        {
-            await _dalamudUtil.RunOnFrameworkThread(() => _moodlesSetStatus.InvokeAction(pointer, status)).ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            _logger.LogWarning(e, "Could not Set Moodles Status");
-        }
+        await _dalamudUtil.RunOnFrameworkThread(() => SetStatusOnFrameworkThread(pointer, status)).ConfigureAwait(false);
     }
 
     public async Task RevertStatusAsync(nint pointer)
     {
         if (!APIAvailable) return;
+        await _dalamudUtil.RunOnFrameworkThread(() => RevertStatusOnFrameworkThread(pointer)).ConfigureAwait(false);
+    }
+
+    internal string? GetStatusOnFrameworkThread(nint address)
+    {
+        return RunStatusOperation(() => _moodlesGetStatus.InvokeFunc(address), null, StatusOperation.Get);
+    }
+
+    internal bool SetStatusOnFrameworkThread(nint pointer, string status)
+    {
+        return RunStatusOperation(() =>
+        {
+            _moodlesSetStatus.InvokeAction(pointer, status);
+            return true;
+        }, false, StatusOperation.Set);
+    }
+
+    internal bool RevertStatusOnFrameworkThread(nint pointer)
+    {
+        return RunStatusOperation(() =>
+        {
+            _moodlesRevertStatus.InvokeAction(pointer);
+            return true;
+        }, false, StatusOperation.Revert);
+    }
+
+    private T RunStatusOperation<T>(Func<T> action, T fallback, StatusOperation operation)
+    {
+        if (!APIAvailable) return fallback;
+
         try
         {
-            await _dalamudUtil.RunOnFrameworkThread(() => _moodlesRevertStatus.InvokeAction(pointer)).ConfigureAwait(false);
+            _dalamudUtil.EnsureIsOnFramework();
+            return action();
         }
         catch (Exception e)
         {
-            _logger.LogWarning(e, "Could not Set Moodles Status");
+            LogStatusOperationFailure(e, operation);
+            return fallback;
+        }
+    }
+
+    private void LogStatusOperationFailure(Exception exception, StatusOperation operation)
+    {
+        switch (operation)
+        {
+            case StatusOperation.Get:
+                _logger.LogWarning(exception, "Could not Get Moodles Status");
+                return;
+            case StatusOperation.Set:
+            case StatusOperation.Revert:
+                _logger.LogWarning(exception, "Could not Set Moodles Status");
+                return;
         }
     }
 

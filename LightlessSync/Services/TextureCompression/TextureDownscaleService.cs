@@ -1,9 +1,9 @@
-using System.Collections.Concurrent;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
+using System.Collections.Concurrent;
 
 // 
 // OtterTex made by Ottermandias
@@ -94,6 +94,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         => ScheduleDownscale(
             hash,
             filePath,
+            gamePath: null,
             () => mapKind,
             preserveOriginal: _playerPerformanceConfigService.Current.KeepOriginalTextureFiles,
             cancellationToken);
@@ -106,8 +107,50 @@ public sealed partial class TextureDownscaleService : IDisposable
         => ScheduleDownscale(
             hash,
             filePath,
+            gamePath: null,
             mapKindFactory,
             preserveOriginal: _playerPerformanceConfigService.Current.KeepOriginalTextureFiles,
+            cancellationToken);
+
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        string? gamePath,
+        TextureMapKind mapKind,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(
+            hash,
+            filePath,
+            gamePath,
+            () => mapKind,
+            preserveOriginal: _playerPerformanceConfigService.Current.KeepOriginalTextureFiles,
+            cancellationToken);
+
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        string? gamePath,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(
+            hash,
+            filePath,
+            gamePath,
+            () => _textureMetadataHelper.DetermineMapKind(gamePath, filePath),
+            preserveOriginal: _playerPerformanceConfigService.Current.KeepOriginalTextureFiles,
+            cancellationToken);
+
+    public void ScheduleDownscale(
+        string hash,
+        string filePath,
+        string? gamePath,
+        bool preserveOriginal,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(
+            hash,
+            filePath,
+            gamePath,
+            () => _textureMetadataHelper.DetermineMapKind(gamePath, filePath),
+            preserveOriginal,
             cancellationToken);
 
     public void ScheduleDownscale(
@@ -116,6 +159,21 @@ public sealed partial class TextureDownscaleService : IDisposable
         Func<TextureMapKind> mapKindFactory,
         bool preserveOriginal,
         CancellationToken cancellationToken = default)
+        => ScheduleDownscale(
+            hash,
+            filePath,
+            gamePath: null,
+            mapKindFactory,
+            preserveOriginal,
+            cancellationToken);
+
+    private void ScheduleDownscale(
+        string hash,
+        string filePath,
+        string? gamePath,
+        Func<TextureMapKind> mapKindFactory,
+        bool preserveOriginal,
+        CancellationToken cancellationToken)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
         {
@@ -130,12 +188,14 @@ public sealed partial class TextureDownscaleService : IDisposable
 
         if (_downscaleDeduplicator.TryGetExisting(hash, out _))
         {
+            _logger.LogTrace("Skipping downscale schedule for {Hash}; texture job is already active.", hash);
             return;
         }
 
         _downscaleDeduplicator.GetOrStart(hash, () => ExecuteScheduledDownscaleAsync(
             hash,
             filePath,
+            gamePath,
             mapKindFactory,
             preserveOriginal,
             cancellationToken));
@@ -148,16 +208,19 @@ public sealed partial class TextureDownscaleService : IDisposable
             return false;
         }
 
-        var performanceConfig = _playerPerformanceConfigService.Current;
-        return performanceConfig.EnableNonIndexTextureMipTrim
-            || performanceConfig.EnableIndexTextureDownscale
-            || performanceConfig.EnableUncompressedTextureCompression;
+        return HasEnabledTextureProcessing;
     }
+
+    internal bool HasEnabledTextureProcessing
+        => PairOptimizationService.IsTextureOptimizationEnabled(_playerPerformanceConfigService.Current);
+
+    internal TextureMapKind DetermineMapKind(string? gamePath, string? localTexturePath)
+        => _textureMetadataHelper.DetermineMapKind(gamePath, localTexturePath);
 
     public IReadOnlyDictionary<string, long> GetScheduleDecisionCounts()
         => _scheduleDecisionCounts.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
 
-    internal TextureScheduleDecision EvaluateScheduleDecision(string hash, string filePath, string? gamePath)
+    internal TextureScheduleDecision EvaluateScheduleDecision(string hash, string filePath, string? gamePath, TextureMapKind? mapKindOverride = null)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "tex"))
         {
@@ -165,9 +228,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         var performanceConfig = _playerPerformanceConfigService.Current;
-        if (!performanceConfig.EnableNonIndexTextureMipTrim
-            && !performanceConfig.EnableIndexTextureDownscale
-            && !performanceConfig.EnableUncompressedTextureCompression)
+        if (!PairOptimizationService.IsTextureOptimizationEnabled(performanceConfig))
         {
             return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipNoFeatureEnabled, "all texture optimization features disabled");
         }
@@ -182,7 +243,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             return RecordScheduleDecision(TextureMapKind.Unknown, TextureScheduleDecisionKind.SkipPathMissing, "source path missing");
         }
 
-        var mapKind = _textureMetadataHelper.DetermineMapKind(gamePath, filePath);
+        var mapKind = mapKindOverride ?? _textureMetadataHelper.DetermineMapKind(gamePath, filePath);
 
         if (!TryReadTexHeader(filePath, out var headerInfo))
         {
@@ -192,7 +253,9 @@ public sealed partial class TextureDownscaleService : IDisposable
         var targetMaxDimension = ResolveTargetMaxDimension();
         var onlyDownscaleUncompressed = performanceConfig.OnlyDownscaleUncompressedTextures;
         var isIndexTexture = IsIndexMap(mapKind);
-        var needsMipTrim = !isIndexTexture
+        var mapKindKnown = mapKind != TextureMapKind.Unknown;
+        var needsMipTrim = mapKindKnown
+            && !isIndexTexture
             && performanceConfig.EnableNonIndexTextureMipTrim
             && headerInfo.MipLevels > 1
             && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format))
@@ -203,6 +266,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             && (!onlyDownscaleUncompressed || !IsBlockCompressedFormat(headerInfo.Format));
         var needsAutoCompress = TryResolveInlineAutoCompressionTarget(
             filePath,
+            gamePath,
             mapKind,
             headerInfo,
             DXGIFormat.Unknown,
@@ -237,9 +301,13 @@ public sealed partial class TextureDownscaleService : IDisposable
         _compressionLimiter.UpdateLimit(thresholds.TextureCompressionConcurrency);
     }
 
+    public IReadOnlyList<string> TrackStoredMaterial(string? gamePath, string filePath)
+        => _textureMetadataHelper.TrackStoredMaterial(gamePath, filePath);
+
     private async Task ExecuteScheduledDownscaleAsync(
         string hash,
         string filePath,
+        string? gamePath,
         Func<TextureMapKind> mapKindFactory,
         bool preserveOriginal,
         CancellationToken cancellationToken)
@@ -270,7 +338,7 @@ public sealed partial class TextureDownscaleService : IDisposable
                 return;
             }
 
-            await DownscaleInternalAsync(hash, filePath, mapKind, preserveOriginal, token).ConfigureAwait(false);
+            await DownscaleInternalAsync(hash, filePath, gamePath, mapKind, preserveOriginal, token).ConfigureAwait(false);
         }, cancellationToken, $"Downscale {hash}").ConfigureAwait(false);
     }
 

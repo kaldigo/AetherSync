@@ -89,6 +89,7 @@ public sealed partial class TextureDownscaleService
 
     private bool TryResolveInlineAutoCompressionTarget(
         string sourcePath,
+        string? gamePath,
         TextureMapKind mapKind,
         TexHeaderInfo? headerInfo,
         DXGIFormat sourceFormat,
@@ -119,7 +120,7 @@ public sealed partial class TextureDownscaleService
             return false;
         }
 
-        var suggestion = TextureMetadataHelper.GetSuggestedTarget(sourceTextureFormat.ToString(), mapKind, sourcePath);
+        var suggestion = TextureMetadataHelper.GetSuggestedTarget(sourceTextureFormat.ToString(), mapKind, gamePath ?? sourcePath);
         if (suggestion is null)
         {
             return false;
@@ -204,6 +205,7 @@ public sealed partial class TextureDownscaleService
     private async Task TryAutoCompressAsync(
         string hash,
         string texturePath,
+        string? gamePath,
         TextureMapKind mapKind,
         TexHeaderInfo? headerInfo,
         CancellationToken cancellationToken,
@@ -213,6 +215,15 @@ public sealed partial class TextureDownscaleService
         var performanceConfig = _playerPerformanceConfigService.Current;
         if (!performanceConfig.EnableUncompressedTextureCompression)
         {
+            return;
+        }
+
+        if (!TryResolveLiveSourcePath(hash, texturePath, out texturePath))
+        {
+            _logger.LogDebug(
+                "Skipping auto-compress for texture {Hash}; source path missing and no live replacement path was found: {Path}",
+                hash,
+                texturePath);
             return;
         }
 
@@ -226,7 +237,7 @@ public sealed partial class TextureDownscaleService
             .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(mutableTexturePath))
         {
-            _logger.LogWarning(
+            _logger.LogDebug(
                 "Skipping auto-compress for texture {Hash}; no mutable cache path resolved from: {Path}",
                 hash,
                 texturePath);
@@ -287,7 +298,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        var suggestion = TextureMetadataHelper.GetSuggestedTarget(info.Value.Format.ToString(), mapKind, sourceTexturePath);
+        var suggestion = TextureMetadataHelper.GetSuggestedTarget(info.Value.Format.ToString(), mapKind, gamePath ?? sourceTexturePath);
         if (suggestion is null)
         {
             return;
@@ -345,14 +356,14 @@ public sealed partial class TextureDownscaleService
             || format == TexFile.TextureFormat.B5G5R5A1;
 
     private static bool IsIndexMap(TextureMapKind kind)
-        => kind is TextureMapKind.Mask
-            or TextureMapKind.Index;
+        => kind == TextureMapKind.Index;
 
     private async Task<bool> TryFinalizeDownscaledScratchAsync(
         string hash,
         string sourcePath,
         string destination,
         TextureMapKind mapKind,
+        string? gamePath,
         bool preserveOriginal,
         TexHeaderInfo? headerInfo,
         DXGIFormat sourceFormat,
@@ -384,6 +395,7 @@ public sealed partial class TextureDownscaleService
 
             var hasInlineAutoCompressionTarget = TryResolveInlineAutoCompressionTarget(
                 sourcePath,
+                gamePath,
                 mapKind,
                 headerInfo,
                 sourceFormat,
@@ -437,7 +449,7 @@ public sealed partial class TextureDownscaleService
 
                 if (attemptedInlineAutoCompression && shouldRunAutoCompressFallback)
                 {
-                    await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                    await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 }
 
                 return true;

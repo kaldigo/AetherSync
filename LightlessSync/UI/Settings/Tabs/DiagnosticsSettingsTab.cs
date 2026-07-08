@@ -300,7 +300,7 @@ public sealed class DiagnosticsSettingsTab
             DrawTableRow("Penumbra Monitor", _ctx.CacheMonitor.PenumbraWatcher?.Path ?? "Not monitoring");
             DrawTableRow("Lightless Monitor", _ctx.CacheMonitor.LightlessWatcher?.Path ?? "Not monitoring");
             DrawTableRow("File Compactor", _ctx.ConfigService.Current.UseCompactor ? "Enabled" : "Disabled");
-            DrawTableRow("NTFS Storage", _ctx.CacheMonitor.StorageisNTFS ? "Yes" : "No");
+            DrawTableRow("NTFS Storage", _ctx.CacheMonitor.StorageIsNTFS ? "Yes" : "No");
 
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
@@ -796,7 +796,7 @@ public sealed class DiagnosticsSettingsTab
                     ["location"] = _ctx.ConfigService.Current.CacheFolder,
                     ["maxLocalCacheInGiB"] = _ctx.ConfigService.Current.MaxLocalCacheInGiB,
                     ["useCompactor"] = _ctx.ConfigService.Current.UseCompactor,
-                    ["storageIsNTFS"] = _ctx.CacheMonitor.StorageisNTFS,
+                    ["storageIsNTFS"] = _ctx.CacheMonitor.StorageIsNTFS,
                     ["storageIsBtrfs"] = _ctx.CacheMonitor.StorageIsBtrfs,
                     ["skippedInitialValidation"] = _ctx.ConfigService.Current.SkippedInitialValidation,
                     ["lastValidatedVersion"] = _ctx.ConfigService.Current.LastValidatedVersion,

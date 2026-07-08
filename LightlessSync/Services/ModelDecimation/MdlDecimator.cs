@@ -611,6 +611,13 @@ internal static partial class MdlDecimator
                 logger.LogDebug("Skipping model decimation; source file locked or unreadable: {Path}", sourcePath);
                 return false;
             }
+
+            if (!SupportsDecimationRoundTrip(data, logger, sourcePath))
+            {
+                logger.LogDebug("Skipping model decimation; source model uses neck morph data not preserved by the current writer: {Path}", sourcePath);
+                return false;
+            }
+
             var mdl = new MdlFile(data);
             if (!mdl.Valid)
             {

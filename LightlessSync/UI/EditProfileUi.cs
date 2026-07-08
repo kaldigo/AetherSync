@@ -295,6 +295,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             {
                 _pfpTextureWrap?.Dispose();
                 _pfpTextureWrap = null;
+                _bannerTextureWrap?.Dispose();
+                _bannerTextureWrap = null;
             }
         });
         Mediator.Subscribe<ConnectedMessage>(this, msg =>
@@ -494,8 +496,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     new UserData(_apiController.UID),
                     Disabled: false,
                     IsNSFW: null,
-                    ProfilePictureBase64: GetCurrentProfilePictureBase64(profile),
-                    BannerPictureBase64: GetCurrentProfileBannerBase64(profile),
+                    ProfilePictureBase64: null,
+                    BannerPictureBase64: null,
                     _descriptionText,
                     Tags: GetServerTagPayload()));
             },
@@ -507,8 +509,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     new UserData(_apiController.UID),
                     Disabled: false,
                     IsNSFW: null,
-                    ProfilePictureBase64: GetCurrentProfilePictureBase64(profile),
-                    BannerPictureBase64: GetCurrentProfileBannerBase64(profile),
+                    ProfilePictureBase64: null,
+                    BannerPictureBase64: null,
                     Description: string.Empty,
                     Tags: GetServerTagPayload()));
             },
@@ -867,7 +869,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             "Your profile picture must be no larger than 512x512 pixels and under 2 MiB.",
             () =>
             {
-                var existingBanner = GetCurrentProfileBannerBase64(profile);
                 _fileDialogManager.OpenFileDialog("Select new Profile picture", _imageFileDialogFilter, (success, file) =>
                 {
                     if (!success)
@@ -880,13 +881,12 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
                         _showProfileImageError = false;
                         var currentTags = GetServerTagPayload();
-                        _queuedProfileImage = fileContent;
                         await _apiController.UserSetProfile(new UserProfileDto(
                             new UserData(_apiController.UID),
                             Disabled: false,
                             IsNSFW: null,
                             ProfilePictureBase64: Convert.ToBase64String(fileContent),
-                            BannerPictureBase64: existingBanner,
+                            BannerPictureBase64: null,
                             Description: null,
                             Tags: currentTags)).ConfigureAwait(false);
                     });
@@ -899,7 +899,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     Disabled: false,
                     IsNSFW: null,
                     ProfilePictureBase64: string.Empty,
-                    BannerPictureBase64: GetCurrentProfileBannerBase64(profile),
+                    BannerPictureBase64: null,
                     Description: null,
                     Tags: GetServerTagPayload()));
             });
@@ -915,7 +915,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             "Your banner image must be no larger than 840x260 pixels and under 2 MiB.",
             () =>
             {
-                var existingProfile = GetCurrentProfilePictureBase64(profile);
                 _fileDialogManager.OpenFileDialog("Select new Profile banner", _imageFileDialogFilter, (success, file) =>
                 {
                     if (!success)
@@ -932,7 +931,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                             new UserData(_apiController.UID),
                             Disabled: false,
                             IsNSFW: null,
-                            ProfilePictureBase64: existingProfile,
+                            ProfilePictureBase64: null,
                             BannerPictureBase64: Convert.ToBase64String(fileContent),
                             Description: null,
                             Tags: currentTags)).ConfigureAwait(false);
@@ -945,7 +944,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     new UserData(_apiController.UID),
                     Disabled: false,
                     IsNSFW: null,
-                    ProfilePictureBase64: GetCurrentProfilePictureBase64(profile),
+                    ProfilePictureBase64: null,
                     BannerPictureBase64: string.Empty,
                     Description: null,
                     Tags: GetServerTagPayload()));
@@ -978,8 +977,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 new UserData(_apiController.UID),
                 Disabled: false,
                 IsNSFW: null,
-                ProfilePictureBase64: GetCurrentProfilePictureBase64(profile),
-                BannerPictureBase64: GetCurrentProfileBannerBase64(profile),
+                ProfilePictureBase64: null,
+                BannerPictureBase64: null,
                 Description: null,
                 Tags: payload)),
             allowReorder: true,
@@ -3093,26 +3092,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             _isNsfw = _userServerIsNsfw;
     }
 
-    private string? GetCurrentProfilePictureBase64(LightlessUserProfileData profile)
-    {
-        if (_queuedProfileImage is { Length: > 0 })
-            return Convert.ToBase64String(_queuedProfileImage);
-
-        if (!string.IsNullOrWhiteSpace(profile.Base64ProfilePicture) && !string.Equals(profile.Description, LoadingProfileDescription, StringComparison.Ordinal))
-            return profile.Base64ProfilePicture;
-
-        return _profileImage.Length > 0 ? Convert.ToBase64String(_profileImage) : null;
-    }
-
-    private string? GetCurrentProfileBannerBase64(LightlessUserProfileData profile)
-    {
-        if (!string.IsNullOrWhiteSpace(profile.Base64BannerPicture) && !string.Equals(profile.Description, LoadingProfileDescription, StringComparison.Ordinal))
-            return profile.Base64BannerPicture;
-
-        return _bannerImage.Length > 0 ? Convert.ToBase64String(_bannerImage) : null;
-    }
-
-
     private static bool IsSupportedImageFormat(IImageFormat? format)
     {
         if (format is null)
@@ -3476,7 +3455,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             _profileImage = profileBytes;
             _pfpTextureWrap?.Dispose();
             _pfpTextureWrap = _profileImage.Length > 0 ? _uiSharedService.LoadImage(_profileImage) : null;
-            _queuedProfileImage = null;
         }
 
         var bannerBytes = profile.BannerImageData.Value;

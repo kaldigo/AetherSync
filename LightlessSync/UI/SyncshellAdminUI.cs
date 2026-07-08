@@ -5,11 +5,11 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using ImSharp;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
@@ -25,6 +25,7 @@ namespace LightlessSync.UI;
 
 public class SyncshellAdminUI : WindowMediatorSubscriberBase
 {
+    // Fields
     private readonly ApiController _apiController;
     private readonly bool _isModerator = false;
     private readonly bool _isOwner = false;
@@ -49,6 +50,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     private bool _bannedUsersLoaded;
     private string? _bannedUsersLoadError;
 
+    // New ban entry fields
     private string _newBanUid = string.Empty;
     private string _newBanReason = string.Empty;
     private Task? _newBanTask;
@@ -58,21 +60,31 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     // Ban editing fields
     private string? _editingBanUid;
     private readonly Dictionary<string, string> _banReasonEdits = new(StringComparer.Ordinal);
-
-    private Task? _banEditTask;
     private string? _banEditError;
 
+    // Prune settings fields
     private Task<GroupPruneSettingsDto>? _pruneSettingsTask;
     private bool _pruneSettingsLoaded;
     private bool _autoPruneEnabled;
     private int _autoPruneDays = 14;
-    private readonly PairFactory _pairFactory;
 
+    // Group user management fields
     private Task<List<GroupUserDto>>? _groupUsersTask;
     private bool _groupUsersLoaded;
     private string? _groupUsersLoadError;
     private List<GroupUserDto> _groupUsers = [];
 
+    // Cache for admin rows to avoid unnecessary allocations and sorting
+    private List<UserRow> _adminRowsCache = [];
+    private PairCollectionView? _adminRowsSnapshot;
+    private List<GroupUserDto>? _adminRowsUsers;
+    private string? _adminRowsFilter;
+
+    /// <summary>
+    /// User row data structure for displaying user information in the admin panel.
+    /// </summary>
+    /// <param name="Member">The group user data.</param>
+    /// <param name="Pair">The associated pair data.</param>
     private sealed record UserRow(GroupUserDto Member, Pair? Pair)
     {
         public string Uid => Member.User.UID;
@@ -92,7 +104,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
     }
 
     public SyncshellAdminUI(ILogger<SyncshellAdminUI> logger, LightlessMediator mediator, ApiController apiController,
-        UiSharedService uiSharedService, PairUiService pairUiService, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager, PairFactory pairFactory)
+        UiSharedService uiSharedService, PairUiService pairUiService, GroupFullInfoDto groupFullInfo, PerformanceCollectorService performanceCollectorService, LightlessProfileManager lightlessProfileManager)
         : base(logger, mediator, "Syncshell Admin Panel (" + groupFullInfo.GroupAliasOrGID + ")", performanceCollectorService)
     {
         GroupFullInfo = groupFullInfo;
@@ -120,7 +132,6 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             MaximumSize = new(700, 2000),
         };
         _pairUiService = pairUiService;
-        _pairFactory = pairFactory;
     }
 
     public GroupFullInfoDto GroupFullInfo { get; private set; }
@@ -273,15 +284,14 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         using (ImRaii.PushColor(ImGuiCol.TabUnfocused, baseTabDim))
         using (ImRaii.PushColor(ImGuiCol.TabUnfocusedActive, accentActive.WithAlpha(0.80f)))
         {
-            using (var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID))
+            using var tabbar = ImRaii.TabBar("syncshell_tab_" + GroupFullInfo.GID);
+
+            if (tabbar)
             {
-                if (tabbar)
-                {
-                    DrawInvites(perm);
-                    DrawManagement();
-                    DrawPermission(perm);
-                    DrawProfile();
-                }
+                DrawInvites(perm);
+                DrawManagement();
+                DrawPermission(perm);
+                DrawProfile();
             }
         }
 
@@ -649,7 +659,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             return;
         }
 
-        DrawUserListCustom(BuildAdminRows());
+        DrawUserListCustom(GetAdminRows());
     }
 
     private void DrawMassCleanupSection()
@@ -782,7 +792,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             return;
         }
 
-        using var list = ImRaii.Child("bannedListScroll#" + GroupFullInfo.GID, new Vector2(0, 0), true);
+        float listHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - GetTabFooterReserve());
+        using var list = ImRaii.Child("bannedListScroll#" + GroupFullInfo.GID, new Vector2(0, listHeight), true);
         if (list)
         {
             var style = ImGui.GetStyle();
@@ -1075,7 +1086,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
             if (_uiSharedService.IconButton(FontAwesomeIcon.Save))
             {
                 _banEditError = null;
-                _banEditTask = SaveBanReasonViaBanUserAsync(bannedUser.UID);
+                _ = SaveBanReasonViaBanUserAsync(bannedUser.UID);
             }
             UiSharedService.AttachToolTip("Save");
 
@@ -1135,6 +1146,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         inviteTab.Dispose();
     }
 
+    private static float GetTabFooterReserve()
+    {
+        var style = ImGui.GetStyle();
+        return (2f + 1.5f + 2f) * ImGuiHelpers.GlobalScale + style.ItemSpacing.Y * 3f;
+    }
+
     private void DrawUserListCustom(IReadOnlyList<UserRow> rows)
     {
         using (ImRaii.ItemWidth(0))
@@ -1152,15 +1169,19 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         DrawUserListHeader();
 
-        using var list = ImRaii.Child("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, 0), true);
-        if (list)
+        float listHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - GetTabFooterReserve());
+        using var list = ImRaii.Child("userListScroll#" + GroupFullInfo.Group.AliasOrGID, new Vector2(0, listHeight), true);
+        if (!list)
+            return;
+
+        if (rows.Count == 0)
         {
-            int rowIndex = 0;
-            foreach (var row in rows)
-            {
-                DrawUserRowCustom(row, rowIndex++);
-            }
+            UiSharedService.ColorTextWrapped("No users match your search.", ImGuiColors.DalamudGrey);
+            return;
         }
+
+        float rowHeight = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.Y;
+        Im.ListClipper.Draw(rows, DrawUserRowCustom, rowHeight);
     }
 
     private static void DrawUserListHeader()
@@ -1270,12 +1291,12 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 "Click to copy UID or Alias");
         }
 
-        DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY);
+        DrawUserActions(row.User, row.User.AliasOrUID ?? row.Uid, userInfo, isUserOwner, baselineY, isUserOwner);
 
         ImGui.SetCursorPos(new Vector2(rowStart.X, rowStart.Y + rowHeight + style.ItemSpacing.Y));
     }
 
-    private void DrawUserActions(UserData targetUser, string displayName, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY)
+    private void DrawUserActions(UserData targetUser, string displayName, GroupPairUserInfo userInfo, bool isUserOwner, float baselineY, bool userIsOwner)
     {
         var style = ImGui.GetStyle();
         float frameH = ImGui.GetFrameHeight();
@@ -1302,89 +1323,92 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         bool first = true;
 
-        if (_isOwner)
+        if (!userIsOwner)
         {
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
-            using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
+            if (_isOwner)
             {
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
+                using (ImRaii.Disabled(!UiSharedService.ShiftPressed()))
                 {
-                    _ = ChangeOwnershipAndCloseAsync(targetUser);
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Crown))
+                    {
+                        _ = ChangeOwnershipAndCloseAsync(targetUser);
+                    }
                 }
+
+                UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
+                    + displayName + Environment.NewLine
+                    + "WARNING: This action is irreversible and will close screen.");
+
+                first = false;
+
+                using (ImRaii.PushColor(ImGuiCol.Text,
+                           userInfo.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+                {
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
+                    {
+                        userInfo.SetModerator(!userInfo.IsModerator());
+                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    }
+                }
+
+                UiSharedService.AttachToolTip(
+                    userInfo.IsModerator() ? $"Demod {displayName}" : $"Mod {displayName}");
+
+                first = false;
             }
 
-            UiSharedService.AttachToolTip("Hold SHIFT and click to transfer ownership of this Syncshell to "
-                + displayName + Environment.NewLine
-                + "WARNING: This action is irreversible and will close screen.");
-
-            first = false;
-
-            using (ImRaii.PushColor(ImGuiCol.Text,
-                       userInfo.IsModerator() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
+            if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
             {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.UserShield))
+                using (ImRaii.PushColor(ImGuiCol.Text,
+                           userInfo.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
                 {
-                    userInfo.SetModerator(!userInfo.IsModerator());
-                    _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
+                    {
+                        userInfo.SetPinned(!userInfo.IsPinned());
+                        _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    }
                 }
-            }
 
-            UiSharedService.AttachToolTip(
-                userInfo.IsModerator() ? $"Demod {displayName}" : $"Mod {displayName}");
+                UiSharedService.AttachToolTip(
+                    userInfo.IsPinned() ? $"Unpin {displayName}" : $"Pin {displayName}");
 
-            first = false;
-        }
+                first = false;
 
-        if (userInfo == GroupPairUserInfo.None || (!userInfo.IsModerator() && !isUserOwner))
-        {
-            using (ImRaii.PushColor(ImGuiCol.Text,
-                       userInfo.IsPinned() ? UIColors.Get("DimRed") : UIColors.Get("PairBlue")))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Thumbtack))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                 {
-                    userInfo.SetPinned(!userInfo.IsPinned());
-                    _ = SetGroupUserInfoAndRefreshAsync(targetUser, userInfo);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
+                    {
+                        _ = RemoveUserAndRefreshAsync(targetUser);
+                    }
                 }
-            }
 
-            UiSharedService.AttachToolTip(
-                userInfo.IsPinned() ? $"Unpin {displayName}" : $"Pin {displayName}");
+                UiSharedService.AttachToolTip($"Remove {displayName} from Syncshell"
+                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
 
-            first = false;
+                first = false;
 
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
+                using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
                 {
-                    _ = RemoveUserAndRefreshAsync(targetUser);
+                    if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
+
+                    if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
+                    {
+                        Mediator.Publish(new OpenBanGroupUserPopupMessage(targetUser, GroupFullInfo));
+                    }
                 }
+
+                UiSharedService.AttachToolTip($"Ban {displayName} from Syncshell"
+                    + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
             }
-
-            UiSharedService.AttachToolTip($"Remove {displayName} from Syncshell"
-                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
-
-            first = false;
-
-            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed")))
-            using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
-            {
-                if (!first) ImGui.SameLine(0f, style.ItemSpacing.X);
-
-                if (_uiSharedService.IconButton(FontAwesomeIcon.Ban))
-                {
-                    Mediator.Publish(new OpenBanGroupUserPopupMessage(targetUser, GroupFullInfo));
-                }
-            }
-
-            UiSharedService.AttachToolTip($"Ban {displayName} from Syncshell"
-                + UiSharedService.TooltipSeparator + "Hold CTRL to enable this button");
         }
     }
 
@@ -1446,9 +1470,8 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         _groupUsersLoaded = true;
     }
 
-    private Dictionary<string, Pair> BuildPairMapForCurrentGroup()
+    private Dictionary<string, Pair> BuildPairMapForCurrentGroup(PairCollectionView snapshot)
     {
-        var snapshot = _pairUiService.GetSnapshot();
         IReadOnlyList<Pair>? pairs = null;
 
         if (!snapshot.GroupPairs.TryGetValue(GroupFullInfo, out pairs))
@@ -1476,11 +1499,28 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         return result;
     }
 
-    private List<UserRow> BuildAdminRows()
+    private IReadOnlyList<UserRow> GetAdminRows()
     {
-        var pairMap = BuildPairMapForCurrentGroup();
+        var snapshot = _pairUiService.GetSnapshot();
+        var filter = _userSearchFilter?.Trim() ?? string.Empty;
 
-        var filter = _userSearchFilter?.Trim();
+        if (!ReferenceEquals(snapshot, _adminRowsSnapshot)
+            || !ReferenceEquals(_groupUsers, _adminRowsUsers)
+            || !string.Equals(filter, _adminRowsFilter, StringComparison.Ordinal))
+        {
+            _adminRowsCache = BuildAdminRows(snapshot, filter);
+            _adminRowsSnapshot = snapshot;
+            _adminRowsUsers = _groupUsers;
+            _adminRowsFilter = filter;
+        }
+
+        return _adminRowsCache;
+    }
+
+    private List<UserRow> BuildAdminRows(PairCollectionView snapshot, string filter)
+    {
+        var pairMap = BuildPairMapForCurrentGroup(snapshot);
+
         bool hasFilter = !string.IsNullOrWhiteSpace(filter);
 
         return _groupUsers
@@ -1489,7 +1529,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
                 pairMap.TryGetValue(member.User.UID, out var pair);
                 return new UserRow(member, pair);
             })
-            .Where(row => !hasFilter || MatchesUserFilter(row, filter!))
+            .Where(row => !hasFilter || MatchesUserFilter(row, filter))
             .OrderBy(row =>
             {
                 if (string.Equals(row.Uid, GroupFullInfo.OwnerUID, StringComparison.Ordinal)) return 0;

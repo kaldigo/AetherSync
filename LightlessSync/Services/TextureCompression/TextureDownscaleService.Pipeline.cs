@@ -16,6 +16,7 @@ public sealed partial class TextureDownscaleService
     private async Task DownscaleInternalAsync(
         string hash,
         string sourcePath,
+        string? gamePath,
         TextureMapKind mapKind,
         bool preserveOriginal,
         CancellationToken cancellationToken)
@@ -94,11 +95,19 @@ public sealed partial class TextureDownscaleService
                         sourcePath,
                         destination,
                         mapKind,
+                        gamePath,
                         preserveOriginal,
                         registerDownscaledPath: true,
                         cancellationToken,
                         allowGpuCompression)
                     .ConfigureAwait(false);
+                return;
+            }
+
+            if (mapKind == TextureMapKind.Unknown)
+            {
+                _logger.LogTrace("Skipping downscale for texture {Hash}; texture map kind is unknown.", hash);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
@@ -125,6 +134,7 @@ public sealed partial class TextureDownscaleService
                                     sourcePath,
                                     destination,
                                     mapKind,
+                                    gamePath,
                                     preserveOriginal,
                                     headerInfo,
                                     trimmedScratch.Meta.Format,
@@ -136,7 +146,7 @@ public sealed partial class TextureDownscaleService
                             }
                         }
 
-                        await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                        await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                         return;
                     }
                 }
@@ -147,14 +157,14 @@ public sealed partial class TextureDownscaleService
                 }
 
                 _logger.LogTrace("Skipping downscale for non-index texture {Hash}; no mip reduction required.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
             if (!performanceConfig.EnableIndexTextureDownscale)
             {
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; feature disabled.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
@@ -163,14 +173,14 @@ public sealed partial class TextureDownscaleService
                 headerValue.Height <= targetMaxDimension)
             {
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; header dimensions {Width}x{Height} within target.", hash, headerValue.Width, headerValue.Height);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
             if (onlyDownscaleUncompressed && headerInfo.HasValue && IsBlockCompressedFormat(headerInfo.Value.Format))
             {
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; block compressed format {Format}.", hash, headerInfo.Value.Format);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
@@ -185,13 +195,14 @@ public sealed partial class TextureDownscaleService
             if (targetSize.width == width && targetSize.height == height)
             {
                 _logger.LogTrace("Skipping downscale for index texture {Hash}; already within bounds.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
             var hasReencodeTarget = TryResolveCompressionTarget(headerInfo, sourceFormat, out var reencodeTarget);
             var hasInlineAutoCompressionTarget = TryResolveInlineAutoCompressionTarget(
                 sourcePath,
+                gamePath,
                 mapKind,
                 headerInfo,
                 sourceFormat,
@@ -348,6 +359,7 @@ public sealed partial class TextureDownscaleService
                         sourcePath,
                         destination,
                         mapKind,
+                        gamePath,
                         preserveOriginal,
                         headerInfo,
                         sourceFormat,
@@ -363,7 +375,7 @@ public sealed partial class TextureDownscaleService
                 _logger.LogTrace(
                     "Skipping downscale for index texture {Hash}; failed to finalize output.",
                     hash);
-                await TryAutoCompressAsync(hash, sourcePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -392,6 +404,7 @@ public sealed partial class TextureDownscaleService
         string sourcePath,
         string destination,
         TextureMapKind mapKind,
+        string? gamePath,
         bool preserveOriginal,
         bool registerDownscaledPath,
         CancellationToken cancellationToken,
@@ -408,7 +421,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        await TryAutoCompressAsync(hash, destination, mapKind, null, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
+        await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, allowGpuCompression, preserveOriginal).ConfigureAwait(false);
     }
 
     private async Task<T> RunWithCompressionSemaphoreAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)

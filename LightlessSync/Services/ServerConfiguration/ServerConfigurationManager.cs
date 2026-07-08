@@ -1,3 +1,4 @@
+using Dalamud.Bindings.ImGui;
 using Dalamud.Utility;
 using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration;
@@ -215,7 +216,7 @@ public class ServerConfigurationManager
 
         if (currentServer.SecretKeys.TryGetValue(auth.Single().SecretKeyIdx, out var secretKey))
         {
-            _logger.LogTrace("GetSecretKey accessed, returning {key} ({keyValue}) for {chara} on {world}", secretKey.FriendlyName, string.Join("", secretKey.Key.Take(10)), charaName, worldId);
+            _logger.LogTrace("GetSecretKey accessed, returning configured key for {chara} on {world}", charaName, worldId);
             return secretKey.Key;
         }
 
@@ -806,14 +807,14 @@ public class ServerConfigurationManager
     public Task<ProviderCapability> CheckDiscordOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetDiscordOAuthEndpointFullPath, "Discord Auth");
 
-    public Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token)
-        => GetOAuthTokenAsync(discordAuthUri, serverUri, TimeSpan.FromSeconds(60), LightlessAuth.GetDiscordOAuthTokenFullPath, "Discord", token);
+    public Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
+        => GetOAuthTokenAsync(discordAuthUri, serverUri, TimeSpan.FromSeconds(60), LightlessAuth.GetDiscordOAuthTokenFullPath, "Discord", token, urlHandling);
 
     public Task<ProviderCapability> CheckXIVAuthOAuth(string serverUri)
         => CheckOAuthEndpointAsync(serverUri, LightlessAuth.GetXIVAuthEndpointFullPath, "XIVAuth");
 
-    public Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token)
-        => GetOAuthTokenAsync(xivAuthUri, serverUri, TimeSpan.FromSeconds(120), LightlessAuth.GetXIVAuthTokenFullPath, "XIVAuth", token);
+    public Task<string?> GetXIVAuthOAuthToken(Uri xivAuthUri, string serverUri, CancellationToken token, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
+        => GetOAuthTokenAsync(xivAuthUri, serverUri, TimeSpan.FromSeconds(120), LightlessAuth.GetXIVAuthTokenFullPath, "XIVAuth", token, urlHandling);
 
     private async Task<ProviderCapability> CheckOAuthEndpointAsync(string serverUri, Func<Uri, Uri> endpointFactory, string providerName)
     {
@@ -841,10 +842,15 @@ public class ServerConfigurationManager
         TimeSpan timeout,
         Func<Uri, string, Uri> tokenEndpointFactory,
         string providerName,
-        CancellationToken token)
+        CancellationToken token,
+        OAuth2UrlHandling urlHandling)
     {
         var sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(64)).ToLowerInvariant();
-        Util.OpenLink(BuildOAuthSessionUri(authUri, sessionId));
+        var sessionUri = BuildOAuthSessionUri(authUri, sessionId);
+        if (urlHandling == OAuth2UrlHandling.CopyToClipboard)
+            ImGui.SetClipboardText(sessionUri);
+        else
+            Util.OpenLink(sessionUri);
 
         string? oauthToken = null;
         using CancellationTokenSource timeOutCts = new(timeout);

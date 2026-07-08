@@ -17,6 +17,9 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
     private readonly PairOutboundUpdateService _pushPump;
     private readonly Lock _visibleUsersLock = new();
     private readonly HashSet<string> _previouslyVisibleUids = new(StringComparer.Ordinal);
+    private List<UserData> _visibleUsers = [];
+    private int _visibleUsersGeneration = -1;
+    private bool _visibleUsersDirty = true;
 
     public VisibleUserDataDistributor(
         ILogger<VisibleUserDataDistributor> logger,
@@ -41,7 +44,10 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
 
         Mediator.Subscribe<ConnectedMessage>(this, _ => HandleConnected());
         Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnected());
+        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateVisibleUsersSnapshot());
+        Mediator.Subscribe<VisibilityChange>(this, _ => InvalidateVisibleUsersSnapshot());
         Mediator.Subscribe<PairOnlineMessage>(this, HandlePairOnline);
+        Mediator.Subscribe<PairOutboundFullResendRequestedMessage>(this, HandlePairOutboundFullResendRequested);
     }
 
     private void HandleConnected()
@@ -54,7 +60,7 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
     {
         var playerPresent = _dalamudUtil.GetIsPlayerPresent();
         var (visibleUsers, newVisibleUsers) = CaptureVisibleUsers(commitSnapshot: playerPresent);
-        _pushPump.HandleFrameworkUpdate(visibleUsers, newVisibleUsers);
+        _pushPump.HandleFrameworkUpdate(visibleUsers, newVisibleUsers, playerPresent);
     }
 
     private void HandleDisconnected()
@@ -65,12 +71,21 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
 
     private void HandlePairOnline(PairOnlineMessage message)
     {
+        InvalidateVisibleUsersSnapshot();
+        RequestFullResendForPair(message.PairIdent, $"visible online pair {message.PairIdent.UserId}");
+    }
+
+    private void HandlePairOutboundFullResendRequested(PairOutboundFullResendRequestedMessage message)
+        => RequestFullResendForPair(message.PairIdent, message.Reason);
+
+    private void RequestFullResendForPair(PairUniqueIdentifier pairIdent, string reason)
+    {
         if (!_apiController.IsConnected)
         {
             return;
         }
 
-        var pair = _pairManager.GetPairByUID(message.PairIdent.UserId);
+        var pair = _pairManager.GetPairByUID(pairIdent.UserId);
         if (pair is null || !_pairManager.IsVisibleOutboundSyncTarget(pair))
         {
             return;
@@ -78,10 +93,10 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
 
         if (Logger.IsEnabled(LogLevel.Debug))
         {
-            Logger.LogDebug("Requesting full outbound resend to visible online pair {uid}", message.PairIdent.UserId);
+            Logger.LogDebug("Requesting full outbound resend to visible pair {uid} after {reason}", pairIdent.UserId, reason);
         }
 
-        _pushPump.RequestFullResend([pair.UserData], $"visible online pair {message.PairIdent.UserId}");
+        _pushPump.RequestFullResend([pair.UserData], reason);
     }
 
     private (List<UserData> VisibleUsers, List<UserData> NewVisibleUsers) CaptureVisibleUsers(bool commitSnapshot)
@@ -115,19 +130,46 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
 
     private List<UserData> CaptureVisibleUsersSnapshot()
     {
+        var visibilityGeneration = _actorObjectService.VisibilityGeneration;
+        lock (_visibleUsersLock)
+        {
+            if (!_visibleUsersDirty && _visibleUsersGeneration == visibilityGeneration)
+            {
+                return _visibleUsers;
+            }
+        }
+
+        var (visibleUsers, stableGeneration) = ReadStableVisibleUsersSnapshot();
+        lock (_visibleUsersLock)
+        {
+            if (!_visibleUsersDirty && _visibleUsersGeneration == stableGeneration)
+            {
+                return _visibleUsers;
+            }
+
+            _visibleUsers = visibleUsers;
+            _visibleUsersGeneration = stableGeneration;
+            _visibleUsersDirty = false;
+            return _visibleUsers;
+        }
+    }
+
+    private (List<UserData> VisibleUsers, int VisibilityGeneration) ReadStableVisibleUsersSnapshot()
+    {
         var visibleUsers = new List<UserData>();
+        var generationAfter = _actorObjectService.VisibilityGeneration;
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var generationBefore = _actorObjectService.VisibilityGeneration;
             visibleUsers = _pairManager.GetVisibleUsers();
-            var generationAfter = _actorObjectService.VisibilityGeneration;
+            generationAfter = _actorObjectService.VisibilityGeneration;
             if (generationBefore == generationAfter)
             {
-                return visibleUsers;
+                return (visibleUsers, generationAfter);
             }
         }
 
-        return visibleUsers;
+        return (visibleUsers, generationAfter);
     }
 
     private void ResetVisibleUsersSnapshot()
@@ -135,6 +177,17 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
         lock (_visibleUsersLock)
         {
             _previouslyVisibleUids.Clear();
+            _visibleUsers = [];
+            _visibleUsersGeneration = -1;
+            _visibleUsersDirty = true;
+        }
+    }
+
+    private void InvalidateVisibleUsersSnapshot()
+    {
+        lock (_visibleUsersLock)
+        {
+            _visibleUsersDirty = true;
         }
     }
 }

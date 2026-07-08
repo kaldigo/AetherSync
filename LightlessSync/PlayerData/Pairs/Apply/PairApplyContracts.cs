@@ -2,6 +2,25 @@ using LightlessSync.PlayerData.Handlers;
 
 namespace LightlessSync.PlayerData.Pairs;
 
+/// <summary> actor identity captured after an apply readiness wait </summary>
+internal readonly record struct PairApplyTargetReadiness(nint Address, int ObjectIndex)
+{
+    public bool IsValid
+        => Address != nint.Zero;
+
+    public bool Matches(GameObjectHandler handler)
+        => IsValid && handler.Address == Address && handler.ObjectIndex == ObjectIndex;
+
+    public static PairApplyTargetReadiness Capture(GameObjectHandler handler)
+        => new(handler.Address, handler.ObjectIndex);
+}
+
+/// <summary> target preparation outcome used by apply orchestration </summary>
+internal readonly record struct PairApplyTargetPreparationResult(
+    bool Success,
+    Guid PenumbraCollection,
+    PairApplyTargetReadiness FullyLoadedTarget);
+
 /// <summary> readiness result for apply target checks </summary>
 internal enum PairApplyHandlerReadyState
 {
@@ -40,6 +59,7 @@ internal readonly record struct PairApplyPenumbraStageRequest(
     GameObjectHandler HandlerForApply,
     Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
     Guid PenumbraCollection,
+    PairApplyTargetReadiness PreparedTarget,
     CancellationToken Token);
 
 /// <summary> penumbra stage outcome used by apply dispatch </summary>
@@ -52,6 +72,7 @@ internal readonly record struct PairApplyCustomizationStageRequest(
     Guid ApplicationId,
     PlayerRealizationRequest Realization,
     CancellationToken Token,
+    PairApplyTargetReadiness PreparedTarget,
     int? PenumbraAssignedObjectIndex);
 
 /// <summary> customization stage outcome used by apply orchestration </summary>

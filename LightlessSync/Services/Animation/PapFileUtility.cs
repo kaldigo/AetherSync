@@ -25,17 +25,15 @@ public static class PapFileUtility
         papFileLayout = null;
         failureReason = string.Empty;
 
-        if (!TryReadPapLayout(papPath, out var papLayout, out failureReason))
-            return false;
-
-        papFileLayout = papLayout;
-
-        if (!TryOpenReadStreamWithRetry(papPath, out var stream, out failureReason))
+        if (!TryOpenExistingPapReadStream(papPath, out var stream, out failureReason))
             return false;
 
         using (stream)
         using (var reader = new BinaryReader(stream))
         {
+            if (!TryReadPapLayout(reader, stream, papPath, out var papLayout, out failureReason))
+                return false;
+
             var sizeLong = (long)papLayout.FooterPosition - papLayout.HavokPosition;
             if (sizeLong <= 8 || sizeLong > int.MaxValue)
             {
@@ -52,6 +50,7 @@ public static class PapFileUtility
             }
 
             havokBytes = bytes;
+            papFileLayout = papLayout;
             return true;
         }
     }
@@ -59,6 +58,90 @@ public static class PapFileUtility
     public static bool TryReadPapLayout(string papPath, out PapFileLayout papLayout, out string failureReason)
     {
         papLayout = null!;
+        failureReason = string.Empty;
+
+        if (!TryOpenExistingPapReadStream(papPath, out var stream, out failureReason))
+            return false;
+
+        using (stream)
+        using (var reader = new BinaryReader(stream))
+            return TryReadPapLayout(reader, stream, papPath, out papLayout, out failureReason);
+    }
+
+    private static bool TryReadPapLayout(
+        BinaryReader reader,
+        Stream stream,
+        string papPath,
+        out PapFileLayout papLayout,
+        out string failureReason)
+    {
+        papLayout = null!;
+        failureReason = string.Empty;
+
+        if (stream.Length < PapHeaderSize)
+        {
+            failureReason = $"PAP header is truncated ({stream.Length} bytes)";
+            return false;
+        }
+
+        stream.Position = 0;
+        var magic = reader.ReadInt32();
+        if (magic != PapMagic)
+        {
+            failureReason = $"Invalid PAP magic 0x{magic:X8}";
+            return false;
+        }
+
+        _ = reader.ReadInt32(); // version
+        var animCount = reader.ReadInt16();
+        _ = reader.ReadInt16(); // model id
+        _ = reader.ReadByte();  // skeleton type
+        _ = reader.ReadByte();  // variant
+        var infoOffset = reader.ReadInt32();
+
+        var havokPosition = reader.ReadInt32();
+        var footerPosition = reader.ReadInt32();
+
+        if (havokPosition <= 0 || havokPosition >= stream.Length)
+        {
+            failureReason = $"Invalid HKX offset {havokPosition}";
+            return false;
+        }
+
+        if (footerPosition <= havokPosition || footerPosition > stream.Length)
+        {
+            failureReason = $"Invalid footer offset {footerPosition}";
+            return false;
+        }
+
+        // Scan PAP entry table for the highest havok_index referenced by any entry.
+        // Each entry is 40 bytes (32 name + 2 type + 2 havok_index + 4 face).
+        const int entrySize = 40;
+        const int havokIndexOffsetInEntry = 34;
+        var maxHavokBindingIndex = -1;
+
+        if (animCount > 0)
+        {
+            var entryTableEnd = (long)infoOffset + (long)animCount * entrySize;
+            if (entryTableEnd <= stream.Length)
+            {
+                for (var i = 0; i < animCount; i++)
+                {
+                    stream.Position = infoOffset + (long)i * entrySize + havokIndexOffsetInEntry;
+                    var havokIndex = reader.ReadInt16();
+                    if (havokIndex > maxHavokBindingIndex)
+                        maxHavokBindingIndex = havokIndex;
+                }
+            }
+        }
+
+        papLayout = new PapFileLayout(papPath, havokPosition, footerPosition, maxHavokBindingIndex);
+        return true;
+    }
+
+    private static bool TryOpenExistingPapReadStream(string papPath, out FileStream stream, out string failureReason)
+    {
+        stream = null!;
         failureReason = string.Empty;
 
         if (string.IsNullOrWhiteSpace(papPath))
@@ -73,71 +156,7 @@ public static class PapFileUtility
             return false;
         }
 
-        if (!TryOpenReadStreamWithRetry(papPath, out var stream, out failureReason))
-            return false;
-
-        using (stream)
-        {
-            if (stream.Length < PapHeaderSize)
-            {
-                failureReason = $"PAP header is truncated ({stream.Length} bytes)";
-                return false;
-            }
-
-            using var reader = new BinaryReader(stream);
-            var magic = reader.ReadInt32();
-            if (magic != PapMagic)
-            {
-                failureReason = $"Invalid PAP magic 0x{magic:X8}";
-                return false;
-            }
-
-            _ = reader.ReadInt32(); // version
-            var animCount = reader.ReadInt16();
-            _ = reader.ReadInt16(); // model id
-            _ = reader.ReadByte();  // skeleton type
-            _ = reader.ReadByte();  // variant
-            var infoOffset = reader.ReadInt32();
-
-            var havokPosition = reader.ReadInt32();
-            var footerPosition = reader.ReadInt32();
-
-            if (havokPosition <= 0 || havokPosition >= stream.Length)
-            {
-                failureReason = $"Invalid HKX offset {havokPosition}";
-                return false;
-            }
-
-            if (footerPosition <= havokPosition || footerPosition > stream.Length)
-            {
-                failureReason = $"Invalid footer offset {footerPosition}";
-                return false;
-            }
-
-            // Scan PAP entry table for the highest havok_index referenced by any entry.
-            // Each entry is 40 bytes (32 name + 2 type + 2 havok_index + 4 face).
-            const int entrySize = 40;
-            const int havokIndexOffsetInEntry = 34;
-            var maxHavokBindingIndex = -1;
-
-            if (animCount > 0)
-            {
-                var entryTableEnd = (long)infoOffset + (long)animCount * entrySize;
-                if (entryTableEnd <= stream.Length)
-                {
-                    for (var i = 0; i < animCount; i++)
-                    {
-                        stream.Position = infoOffset + (long)i * entrySize + havokIndexOffsetInEntry;
-                        var havokIndex = reader.ReadInt16();
-                        if (havokIndex > maxHavokBindingIndex)
-                            maxHavokBindingIndex = havokIndex;
-                    }
-                }
-            }
-
-            papLayout = new PapFileLayout(papPath, havokPosition, footerPosition, maxHavokBindingIndex);
-            return true;
-        }
+        return TryOpenReadStreamWithRetry(papPath, out stream, out failureReason);
     }
 
     public static bool TryRewritePapWithHavokPayload(

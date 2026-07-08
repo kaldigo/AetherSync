@@ -23,7 +23,8 @@ public sealed record PapMetadata(
 
 public sealed record PapMetadataLoadResult(
     PapMetadata Metadata,
-    byte[]? HavokBytes);
+    byte[]? HavokBytes,
+    PapFileLayout? Layout);
 
 public sealed record PapHavokParseResult(
     bool Success,

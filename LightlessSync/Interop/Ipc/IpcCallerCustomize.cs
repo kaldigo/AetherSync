@@ -1,5 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.Types;
-using Dalamud.Plugin;
+﻿using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Utility;
 using LightlessSync.Interop.Ipc.Framework;
@@ -47,51 +46,71 @@ public sealed class IpcCallerCustomize : IpcServiceBase
     public async Task RevertAsync(nint character)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj is ICharacter c)
-            {
-                _logger.LogTrace("CustomizePlus reverting for {chara}", c.Address.ToString("X"));
-                _customizePlusRevertCharacter!.InvokeFunc(c.ObjectIndex);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => RevertOnFrameworkThread(character)).ConfigureAwait(false);
     }
 
     public async Task<Guid?> SetBodyScaleAsync(nint character, string scale)
     {
         if (!APIAvailable) return null;
-        return await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj is ICharacter c)
-            {
-                string decodedScale = Encoding.UTF8.GetString(Convert.FromBase64String(scale));
-                _logger.LogTrace("CustomizePlus applying for {chara}", c.Address.ToString("X"));
-                if (scale.IsNullOrEmpty())
-                {
-                    _customizePlusRevertCharacter!.InvokeFunc(c.ObjectIndex);
-                    return null;
-                }
-                else
-                {
-                    var result = _customizePlusSetBodyScaleToCharacter!.InvokeFunc(c.ObjectIndex, decodedScale);
-                    return result.Item2;
-                }
-            }
-
-            return null;
-        }).ConfigureAwait(false);
+        return await _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale)).ConfigureAwait(false);
     }
 
     public async Task RevertByIdAsync(Guid? profileId)
     {
         if (!APIAvailable || profileId == null) return;
 
-        await _dalamudUtil.RunOnFrameworkThread(() =>
+        await _dalamudUtil.RunOnFrameworkThread(() => RevertByIdOnFrameworkThread(profileId.Value)).ConfigureAwait(false);
+    }
+
+    internal Guid? ApplyOrRevertOnFrameworkThread(nint character, string? scale, Guid? currentProfileId)
+    {
+        if (!APIAvailable) return null;
+
+        if (!string.IsNullOrEmpty(scale))
+            return SetBodyScaleOnFrameworkThread(character, scale);
+
+        if (currentProfileId.HasValue)
+            RevertByIdOnFrameworkThread(currentProfileId.Value);
+
+        return null;
+    }
+
+    internal void RevertOnFrameworkThread(nint character)
+    {
+        if (!APIAvailable) return;
+
+        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+            return;
+
+        _logger.LogTrace("CustomizePlus reverting for {chara}", chara.Address.ToString("X"));
+        _customizePlusRevertCharacter!.InvokeFunc(chara.ObjectIndex);
+    }
+
+    internal Guid? SetBodyScaleOnFrameworkThread(nint character, string scale)
+    {
+        if (!APIAvailable) return null;
+
+        if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+            return null;
+
+        string decodedScale = Encoding.UTF8.GetString(Convert.FromBase64String(scale));
+        _logger.LogTrace("CustomizePlus applying for {chara}", chara.Address.ToString("X"));
+        if (scale.IsNullOrEmpty())
         {
-            _ = _customizePlusDeleteByUniqueId.InvokeFunc(profileId.Value);
-        }).ConfigureAwait(false);
+            _customizePlusRevertCharacter!.InvokeFunc(chara.ObjectIndex);
+            return null;
+        }
+
+        var result = _customizePlusSetBodyScaleToCharacter!.InvokeFunc(chara.ObjectIndex, decodedScale);
+        return result.Item2;
+    }
+
+    internal void RevertByIdOnFrameworkThread(Guid profileId)
+    {
+        if (!APIAvailable) return;
+
+        _dalamudUtil.EnsureIsOnFramework();
+        _ = _customizePlusDeleteByUniqueId.InvokeFunc(profileId);
     }
 
     public async Task<string?> GetScaleAsync(nint character)
@@ -99,16 +118,13 @@ public sealed class IpcCallerCustomize : IpcServiceBase
         if (!APIAvailable) return null;
         var scale = await _dalamudUtil.RunOnFrameworkThread(() =>
         {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj is ICharacter c)
-            {
-                var res = _customizePlusGetActiveProfile.InvokeFunc(c.ObjectIndex);
-                _logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
-                if (res.Item1 != 0 || res.Item2 == null) return string.Empty;
-                return _customizePlusGetProfileById.InvokeFunc(res.Item2.Value).Item2;
-            }
+            if (!IpcTargetResolver.TryGetCharacter(_dalamudUtil, character, out var chara))
+                return string.Empty;
 
-            return string.Empty;
+            var res = _customizePlusGetActiveProfile.InvokeFunc(chara.ObjectIndex);
+            _logger.LogTrace("CustomizePlus GetActiveProfile returned {err}", res.Item1);
+            if (res.Item1 != 0 || res.Item2 == null) return string.Empty;
+            return _customizePlusGetProfileById.InvokeFunc(res.Item2.Value).Item2;
         }).ConfigureAwait(false);
         if (string.IsNullOrEmpty(scale)) return string.Empty;
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(scale));
@@ -138,8 +154,8 @@ public sealed class IpcCallerCustomize : IpcServiceBase
 
     private void OnCustomizePlusScaleChange(ushort c, Guid g)
     {
-        var obj = _dalamudUtil.GetCharacterFromObjectTableByIndex(c);
-        _lightlessMediator.Publish(new CustomizePlusMessage(obj?.Address ?? null));
+        _lightlessMediator.Publish(new CustomizePlusMessage(
+            _dalamudUtil.TryGetCharacterAddressByObjectIndex(c, out var address) ? address : null));
     }
 
     protected override void Dispose(bool disposing)

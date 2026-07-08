@@ -11,10 +11,11 @@ using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
+using LightlessSync.UI.Models;
 using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.Files.Models;
-using System.Numerics;
 using Penumbra.Api.Enums;
+using System.Numerics;
 using LocalFileReplacementData = LightlessSync.PlayerData.Data.LocalFileReplacementData;
 
 namespace LightlessSync.Services.Mediator;
@@ -98,7 +99,8 @@ public record HonorificReadyMessage : MessageBase;
 public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
-    (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null) : MessageBase;
+    (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,
+     List<LightlessNotificationAction>? Actions = null) : MessageBase;
 public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
@@ -122,7 +124,7 @@ public record LocalCharacterDataSnapshotUpdatedMessage(
     bool VisualStateInvalidated,
     bool FileReplacementsInvalidated,
     bool IsReseed) : SameThreadMessage;
-public record LightlessNotificationMessage(LightlessSync.UI.Models.LightlessNotification Notification) : MessageBase;
+public record LightlessNotificationMessage(LightlessNotification Notification) : MessageBase;
 public record LightlessNotificationDismissMessage(string NotificationId) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
 public record CharacterDataAnalyzedMessage : MessageBase;
@@ -133,7 +135,7 @@ public record HubReconnectedMessage(string? Arg) : SameThreadMessage;
 public record HubClosedMessage(Exception? Exception) : SameThreadMessage;
 public record ResumeScanMessage(string Source) : SameThreadMessage;
 public record FileCacheInitializedMessage : MessageBase;
-public record DownloadReadyMessage(Guid RequestId) : MessageBase;
+public record DownloadReadyMessage(Guid RequestId) : SameThreadMessage;
 public record DownloadStartedMessage(
     string DownloadKey,
     GameObjectHandler? Handler,
@@ -176,11 +178,13 @@ public record OpenPermissionWindow(Pair Pair) : MessageBase;
 public record DownloadLimitChangedMessage() : SameThreadMessage;
 public record PairProcessingLimitChangedMessage : SameThreadMessage;
 public record PairDataChangedMessage : MessageBase;
+public record SoundActivityChangedMessage : MessageBase;
 public record CensusUpdateMessage(byte Gender, byte RaceId, byte TribeId) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;
 public record PairFocusCharacterMessage(Pair Pair) : SameThreadMessage;
 public record ModelDecimationCompletedMessage(string Hash, string SourcePath) : MessageBase;
 public record PairOnlineMessage(PairUniqueIdentifier PairIdent) : MessageBase;
+public record PairOutboundFullResendRequestedMessage(PairUniqueIdentifier PairIdent, string Reason) : MessageBase;
 public record CombatStartMessage : MessageBase;
 public record CombatEndMessage : MessageBase;
 public record PerformanceStartMessage : MessageBase;

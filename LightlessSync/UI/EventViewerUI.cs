@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.Services;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Optimization;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -17,26 +18,14 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
 {
     private readonly EventAggregator _eventAggregator;
     private readonly UiSharedService _uiSharedService;
+    private readonly UiDerivedListCache<EventFilterKey, Event> _filteredEvents = new();
     private List<Event> _currentEvents = new();
-    private Lazy<List<Event>> _filteredEvents;
+    private int _eventSnapshotVersion;
     private string _filterFreeText = string.Empty;
     private string _filterCharacter = string.Empty;
     private string _filterUid = string.Empty;
     private string _filterSource = string.Empty;
     private string _filterEvent = string.Empty;
-
-    private List<Event> CurrentEvents
-    {
-        get
-        {
-            return _currentEvents;
-        }
-        set
-        {
-            _currentEvents = value;
-            _filteredEvents = RecreateFilter();
-        }
-    }
 
     public EventViewerUI(ILogger<EventViewerUI> logger, LightlessMediator mediator,
         EventAggregator eventAggregator, UiSharedService uiSharedService, PerformanceCollectorService performanceCollectorService)
@@ -47,36 +36,6 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
         WindowBuilder.For(this)
             .SetSizeConstraints(new Vector2(600, 500), new Vector2(1000, 2000))
             .Apply();
-        _filteredEvents = RecreateFilter();
-    }
-
-    private Lazy<List<Event>> RecreateFilter()
-    {
-        return new(() =>
-            CurrentEvents.Where(f =>
-                (string.IsNullOrEmpty(_filterFreeText)
-                || (f.EventSource.Contains(_filterFreeText, StringComparison.OrdinalIgnoreCase)
-                    || f.Character.Contains(_filterFreeText, StringComparison.OrdinalIgnoreCase)
-                    || f.UID.Contains(_filterFreeText, StringComparison.OrdinalIgnoreCase)
-                    || f.Message.Contains(_filterFreeText, StringComparison.OrdinalIgnoreCase)
-                ))
-                &&
-                (string.IsNullOrEmpty(_filterUid)
-                    || (f.UID.Contains(_filterUid, StringComparison.OrdinalIgnoreCase))
-                )
-                &&
-                (string.IsNullOrEmpty(_filterSource)
-                    || (f.EventSource.Contains(_filterSource, StringComparison.OrdinalIgnoreCase))
-                )
-                &&
-                (string.IsNullOrEmpty(_filterCharacter)
-                    || (f.Character.Contains(_filterCharacter, StringComparison.OrdinalIgnoreCase))
-                )
-                &&
-                (string.IsNullOrEmpty(_filterEvent)
-                    || (f.Message.Contains(_filterEvent, StringComparison.OrdinalIgnoreCase))
-                )
-             ).ToList());
     }
 
     private void ClearFilters()
@@ -86,12 +45,12 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
         _filterUid = string.Empty;
         _filterSource = string.Empty;
         _filterEvent = string.Empty;
-        _filteredEvents = RecreateFilter();
+        _filteredEvents.Clear();
     }
 
     public override void OnOpen()
     {
-        CurrentEvents = _eventAggregator.EventList.Value.OrderByDescending(f => f.EventTime).ToList();
+        RefreshEvents();
         ClearFilters();
     }
 
@@ -101,7 +60,7 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowsToCircle, "Refresh events"))
             {
-                CurrentEvents = _eventAggregator.EventList.Value.OrderByDescending(f => f.EventTime).ToList();
+                RefreshEvents();
             }
         }
 
@@ -145,9 +104,11 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
             changedFilter |= ImGui.InputText("Filter by Character", ref _filterCharacter, 50);
             ImGui.SetNextItemWidth(200);
             changedFilter |= ImGui.InputText("Filter by Event", ref _filterEvent, 50);
-            if (changedFilter) _filteredEvents = RecreateFilter();
+            if (changedFilter) _filteredEvents.Clear();
         }
         foldOut.Dispose();
+
+        var filteredEvents = _filteredEvents.Get(CreateFilterKey(), BuildFilteredEvents);
 
         var cursorPos = ImGui.GetCursorPosY();
         var max = ImGui.GetWindowContentRegionMax();
@@ -166,65 +127,106 @@ internal class EventViewerUI : WindowMediatorSubscriberBase
             ImGui.TableSetupColumn("Character");
             ImGui.TableSetupColumn("Event", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableHeadersRow();
-            foreach (var ev in _filteredEvents.Value)
-            {
-                var icon = ev.EventSeverity switch
-                {
-                    EventSeverity.Informational => FontAwesomeIcon.InfoCircle,
-                    EventSeverity.Warning => FontAwesomeIcon.ExclamationTriangle,
-                    EventSeverity.Error => FontAwesomeIcon.Cross,
-                    _ => FontAwesomeIcon.QuestionCircle
-                };
-
-                var iconColor = ev.EventSeverity switch
-                {
-                    EventSeverity.Informational => new Vector4(),
-                    EventSeverity.Warning => UIColors.Get("LightlessYellow"),
-                    EventSeverity.Error => ImGuiColors.DalamudRed,
-                    _ => new Vector4()
-                };
-
-                ImGui.TableNextColumn();
-                _uiSharedService.IconText(icon, iconColor == new Vector4() ? null : iconColor);
-                UiSharedService.AttachToolTip(ev.EventSeverity.ToString());
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(ev.EventTime.ToString("G", CultureInfo.CurrentCulture));
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(ev.EventSource);
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(string.IsNullOrEmpty(ev.UID) ? "--" : ev.UID);
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(string.IsNullOrEmpty(ev.Character) ? "--" : ev.Character);
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                var msg = ev.Message ?? string.Empty;
-                var maxWidth = ImGui.GetContentRegionAvail().X;
-
-                if (maxWidth <= 0f)
-                {
-                    ImGui.TextUnformatted(string.Empty);
-                    return;
-                }
-
-                var fullText = msg;
-                if (ImGui.CalcTextSize(msg).X > maxWidth)
-                {
-                    while (msg.Length > 1 && ImGui.CalcTextSize(msg + "...").X > maxWidth)
-                        msg = msg[..^1];
-
-                    msg += "...";
-                }
-
-                ImGui.TextUnformatted(msg);
-
-                // show a tooltip w/ full message if we truncated it
-                if (!string.Equals(msg, fullText, StringComparison.Ordinal))
-                    UiSharedService.AttachToolTip(fullText);
-            }
+            UiVirtualList.DrawTableRows(
+                filteredEvents,
+                UiVirtualListOptions.Rows(ImGui.GetFrameHeightWithSpacing()),
+                DrawEventColumns);
         }
     }
+
+    private void RefreshEvents()
+    {
+        _currentEvents = _eventAggregator.EventList.Value.OrderByDescending(f => f.EventTime).ToList();
+        _eventSnapshotVersion++;
+        _filteredEvents.Clear();
+    }
+
+    private EventFilterKey CreateFilterKey()
+        => new(_eventSnapshotVersion, _filterFreeText, _filterSource, _filterUid, _filterCharacter, _filterEvent);
+
+    private List<Event> BuildFilteredEvents()
+    {
+        var rows = new List<Event>(_currentEvents.Count);
+        foreach (var ev in _currentEvents)
+        {
+            if (EventPassesFilters(ev))
+            {
+                rows.Add(ev);
+            }
+        }
+
+        return rows;
+    }
+
+    private bool EventPassesFilters(Event ev)
+        => EventMatchesAnyColumn(ev, _filterFreeText)
+           && UiSearch.Matches(ev.UID, _filterUid)
+           && UiSearch.Matches(ev.EventSource, _filterSource)
+           && UiSearch.Matches(ev.Character, _filterCharacter)
+           && UiSearch.Matches(ev.Message, _filterEvent);
+
+    private static bool EventMatchesAnyColumn(Event ev, string filter)
+        => filter.Length == 0
+           || UiSearch.Matches(ev.EventSource, filter)
+           || UiSearch.Matches(ev.Character, filter)
+           || UiSearch.Matches(ev.UID, filter)
+           || UiSearch.Matches(ev.Message, filter);
+
+    private void DrawEventColumns(Event ev, int _)
+    {
+        ImGui.TableSetColumnIndex(0);
+        _uiSharedService.IconText(EventIcon(ev.EventSeverity), EventIconColor(ev.EventSeverity));
+        UiSharedService.AttachToolTip(ev.EventSeverity.ToString());
+
+        ImGui.TableSetColumnIndex(1);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(ev.EventTime.ToString("G", CultureInfo.CurrentCulture));
+
+        ImGui.TableSetColumnIndex(2);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(ev.EventSource);
+
+        ImGui.TableSetColumnIndex(3);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(string.IsNullOrEmpty(ev.UID) ? "--" : ev.UID);
+
+        ImGui.TableSetColumnIndex(4);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(string.IsNullOrEmpty(ev.Character) ? "--" : ev.Character);
+
+        ImGui.TableSetColumnIndex(5);
+        ImGui.AlignTextToFramePadding();
+        var fullText = ev.Message ?? string.Empty;
+        var text = UiText.ClipToWidth(fullText, ImGui.GetContentRegionAvail().X);
+        ImGui.TextUnformatted(text);
+        if (!string.Equals(text, fullText, StringComparison.Ordinal))
+        {
+            UiSharedService.AttachToolTip(fullText);
+        }
+    }
+
+    private static FontAwesomeIcon EventIcon(EventSeverity severity)
+        => severity switch
+        {
+            EventSeverity.Informational => FontAwesomeIcon.InfoCircle,
+            EventSeverity.Warning => FontAwesomeIcon.ExclamationTriangle,
+            EventSeverity.Error => FontAwesomeIcon.Cross,
+            _ => FontAwesomeIcon.QuestionCircle
+        };
+
+    private static Vector4? EventIconColor(EventSeverity severity)
+        => severity switch
+        {
+            EventSeverity.Warning => UIColors.Get("LightlessYellow"),
+            EventSeverity.Error => ImGuiColors.DalamudRed,
+            _ => null
+        };
+
+    private readonly record struct EventFilterKey(
+        int Version,
+        string FreeText,
+        string Source,
+        string Uid,
+        string Character,
+        string Event);
 }

@@ -21,10 +21,15 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly PenumbraRedraw _redraw;
     private readonly PenumbraTexture _textures;
 
+    private readonly DalamudUtilService _dalamudUtil;
     private readonly GetEnabledState _penumbraEnabled;
     private readonly GetModDirectory _penumbraGetModDirectory;
+    private readonly GetModList _penumbraGetModList;
+    private readonly OpenMainWindow _penumbraOpenMainWindow;
     private readonly EventSubscriber _penumbraInit;
     private readonly EventSubscriber _penumbraDispose;
+    private readonly EventSubscriber<bool> _penumbraEnabledChanged;
+    private readonly EventSubscriber<string, bool> _penumbraModDirectoryChanged;
     private readonly EventSubscriber<ModSettingChange, Guid, string, bool> _penumbraModSettingChanged;
 
     private bool _shownPenumbraUnavailable;
@@ -37,10 +42,15 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         LightlessMediator mediator,
         RedrawManager redrawManager) : base(logger, mediator, pluginInterface, PenumbraDescriptor)
     {
+        _dalamudUtil = dalamudUtil;
         _penumbraEnabled = new GetEnabledState(pluginInterface);
         _penumbraGetModDirectory = new GetModDirectory(pluginInterface);
+        _penumbraGetModList = new GetModList(pluginInterface);
+        _penumbraOpenMainWindow = new OpenMainWindow(pluginInterface);
         _penumbraInit = Initialized.Subscriber(pluginInterface, HandlePenumbraInitialized);
         _penumbraDispose = Disposed.Subscriber(pluginInterface, HandlePenumbraDisposed);
+        _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
+        _penumbraModDirectoryChanged = ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged);
         _penumbraModSettingChanged = ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged);
 
         _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
@@ -69,39 +79,17 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
     }
 
-    public Task AssignTemporaryCollectionAsync(ILogger logger, Guid collectionId, int objectIndex)
-        => _collections.AssignTemporaryCollectionAsync(logger, collectionId, objectIndex);
-
     public Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
         => _collections.CreateTemporaryCollectionAsync(logger, uid);
 
     public Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
         => _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId);
 
-    public Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)
-        => _collections.SetTemporaryModsAsync(logger, applicationId, collectionId, modPaths);
-
-    public Task ApplyTemporaryFilesForObjectAsync(ILogger logger, Guid applicationId, Guid collectionId, int objectIndex, Dictionary<string, string> modPaths, bool updateModPaths)
-        => _collections.ApplyTemporaryFilesForObjectAsync(logger, applicationId, collectionId, objectIndex, modPaths, updateModPaths);
-
-    public Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
-        => _collections.SetManipulationDataAsync(logger, applicationId, collectionId, manipulationData);
-
-    public Task<bool> ApplyManipulationDataForHandlerAsync(
-        ILogger logger,
-        Guid applicationId,
-        Guid collectionId,
-        string manipulationData,
-        GameObjectHandler handler,
-        int? assignedObjectIndex,
-        bool updateManipulationData)
-        => _collections.ApplyManipulationDataForHandlerAsync(logger, applicationId, collectionId, manipulationData, handler, assignedObjectIndex, updateManipulationData);
+    public Task<bool> ApplyTemporaryCollectionStateAsync(ILogger logger, Guid applicationId, PenumbraTemporaryCollectionState state)
+        => _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state);
 
     public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
         => _collections.GetCollectionForObjectAsync(objectIndex);
-
-    public Task ApplyCollectionBatchAsync(ILogger logger, Guid applicationId, Guid collectionId, int objectIndex, Dictionary<string, string> modPaths, string manipulationData)
-        => _collections.ApplyCollectionBatchAsync(logger, applicationId, collectionId, objectIndex, modPaths, manipulationData);
 
     public Task<Dictionary<string, HashSet<string>>?> GetCharacterData(ILogger logger, GameObjectHandler handler)
         => _resources.GetCharacterDataAsync(logger, handler);
@@ -136,6 +124,54 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public Task ConvertTextureFileDirectAsync(TextureConversionJob job, CancellationToken token)
         => _textures.ConvertTextureFileDirectAsync(job, token);
 
+    public async Task<string?> GetModDisplayNameAsync(string modFolderName)
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(modFolderName))
+        {
+            return null;
+        }
+
+        try
+        {
+            var modList = await _dalamudUtil.RunOnFrameworkThread(() => _penumbraGetModList.Invoke()).ConfigureAwait(false);
+            foreach (var (directory, name) in modList)
+            {
+                if (string.Equals(directory, modFolderName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return name;
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to resolve Penumbra mod name for folder {folder}", modFolderName);
+            return null;
+        }
+    }
+
+    public void OpenModPage(string modFolderName, string modName = "")
+    {
+        if (!APIAvailable || string.IsNullOrEmpty(modFolderName))
+        {
+            return;
+        }
+
+        try
+        {
+            var result = _penumbraOpenMainWindow.Invoke(TabType.Mods, modFolderName, modName);
+            if (result != PenumbraApiEc.Success)
+            {
+                Logger.LogDebug("OpenMainWindow Penumbra for mod {folder} returned {result}", modFolderName, result);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to open Penumbra mod page for {folder}", modFolderName);
+        }
+    }
+
     public void CheckModDirectory()
     {
         if (!APIAvailable)
@@ -146,7 +182,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
         try
         {
-            ModDirectory = _penumbraGetModDirectory.Invoke().ToLowerInvariant();
+            ModDirectory = NormalizeModDirectory(_penumbraGetModDirectory.Invoke());
         }
         catch (Exception ex)
         {
@@ -218,7 +254,23 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         _redraw.CancelPendingRedraws();
         ModDirectory = string.Empty;
         Mediator.Publish(new PenumbraDisposedMessage());
-        CheckAPI();
+        SetConnectionState(IpcConnectionState.NotReady);
+    }
+
+    private void HandlePenumbraEnabledChanged(bool enabled)
+    {
+        if (enabled)
+        {
+            CheckAPI();
+            return;
+        }
+
+        SetConnectionState(IpcConnectionState.PluginDisabled);
+    }
+
+    private void HandlePenumbraModDirectoryChanged(string path, bool valid)
+    {
+        ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
     }
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
@@ -240,7 +292,12 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         }
 
         _penumbraModSettingChanged.Dispose();
+        _penumbraModDirectoryChanged.Dispose();
+        _penumbraEnabledChanged.Dispose();
         _penumbraDispose.Dispose();
         _penumbraInit.Dispose();
     }
+
+    private static string NormalizeModDirectory(string? path)
+        => string.IsNullOrWhiteSpace(path) ? string.Empty : path.ToLowerInvariant();
 }

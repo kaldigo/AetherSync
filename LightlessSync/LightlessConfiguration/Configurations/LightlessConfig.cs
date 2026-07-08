@@ -35,6 +35,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUiWhenUiHidden { get; set; } = true;
     public bool ShowUiInGpose { get; set; } = true;
     public bool EnableRightClickMenus { get; set; } = true;
+    public bool ShowSettingsSidebarPanel { get; set; } = false;
     public NotificationLocation ErrorNotification { get; set; } = NotificationLocation.Both;
     public string ExportFolder { get; set; } = string.Empty;
     public bool FileScanPaused { get; set; } = false;
@@ -47,6 +48,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool OpenPopupOnAdd { get; set; } = true;
     public int ParallelDownloads { get; set; } = 10;
     public int ParallelUploads { get; set; } = 8;
+    public int DownloadDecompressionConcurrency { get; set; } = TransferConcurrencyLimits.DefaultDownloadDecompressionConcurrency;
     public bool EnablePairProcessingLimiter { get; set; } = true;
     public int MaxConcurrentPairApplications { get; set; } = 3;
     public int DownloadSpeedLimitInBytes { get; set; } = 0;

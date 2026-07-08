@@ -1,5 +1,6 @@
 using LightlessSync.API.Data;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -36,8 +37,9 @@ internal sealed class PairApplyDownloadStage(
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
         Func<PairAssetResolutionSession, CancellationToken, PairAssetResolutionResult> RealizePendingAssets,
         Action<IEnumerable<DownloadFileTransfer>> PersistDownloadRawSizes,
+        Func<CharacterData, bool> CheckHeightThresholds,
         Func<PairModApplyState, List<DownloadFileTransfer>, bool> CheckVramThresholds,
-        Func<PairModApplyState, Task<bool>> CheckBothThresholds,
+        Func<PairModApplyState, Task<bool>> CheckPerformanceThresholds,
         Action<string, string> RecordFailure,
         Action<bool, string?, string?> CacheApplyState,
         Action<bool> RestoreApplyIntent,
@@ -56,6 +58,13 @@ internal sealed class PairApplyDownloadStage(
         var downloadToken = request.DownloadToken;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
+
+        if (!runtime.CheckHeightThresholds(realization.DesiredData))
+        {
+            runtime.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
+            runtime.RestoreApplyIntent(consumedForceApplyMods);
+            return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+        }
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
@@ -84,10 +93,13 @@ internal sealed class PairApplyDownloadStage(
             {
                 case DownloadFlowState.ResolvePending:
                 {
-                    var resolution = runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken);
-                    flowSession.PendingReplacements = resolution.MissingFiles;
-                    flowSession.ModdedPaths = resolution.ModdedDictionary;
-                    moddedPaths = resolution.ModdedDictionary;
+                    using (OperationTimingProfile.MeasureCurrent("download.resolve"))
+                    {
+                        var resolution = runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken);
+                        flowSession.PendingReplacements = resolution.MissingFiles;
+                        flowSession.ModdedPaths = resolution.ModdedDictionary;
+                        moddedPaths = resolution.ModdedDictionary;
+                    }
 
                     if (flowSession.PendingReplacements.Count == 0)
                     {
@@ -134,9 +146,13 @@ internal sealed class PairApplyDownloadStage(
                         break;
                     }
 
-                    var preparation = await downloadManager
-                        .PrepareDownloadsAsync(handlerForDownload, flowSession.PendingReplacements, flowSession.CachedTransfersByHash, downloadToken, ownerKey)
-                        .ConfigureAwait(false);
+                    DownloadPreparationResult preparation;
+                    using (OperationTimingProfile.MeasureCurrent("download.prepare"))
+                    {
+                        preparation = await downloadManager
+                            .PrepareDownloadsAsync(handlerForDownload, flowSession.PendingReplacements, flowSession.CachedTransfersByHash, downloadToken, ownerKey)
+                            .ConfigureAwait(false);
+                    }
                     flowSession.CacheTransfers(preparation.DiscoveredTransfers);
 
                     switch (preparation.Disposition)
@@ -167,7 +183,7 @@ internal sealed class PairApplyDownloadStage(
                             flowState = DownloadFlowState.WaitForStateChange;
                             break;
                         default:
-                            throw new ArgumentOutOfRangeException();
+                            throw new InvalidOperationException($"Unsupported download preparation disposition: {preparation.Disposition}");
                     }
 
                     break;
@@ -175,7 +191,10 @@ internal sealed class PairApplyDownloadStage(
                 case DownloadFlowState.WaitForStateChange:
                 {
                     var timeout = flowSession.GetWaitTimeout();
-                    await downloadManager.WaitForDownloadStateChangeAsync(flowSession.ObservedDownloadStateVersion, timeout, downloadToken).ConfigureAwait(false);
+                    using (OperationTimingProfile.MeasureCurrent("download.wait_state"))
+                    {
+                        await downloadManager.WaitForDownloadStateChangeAsync(flowSession.ObservedDownloadStateVersion, timeout, downloadToken).ConfigureAwait(false);
+                    }
                     flowState = DownloadFlowState.ResolvePending;
                     break;
                 }
@@ -199,7 +218,10 @@ internal sealed class PairApplyDownloadStage(
                         skipDecimationForPair,
                         ownerUid: ownerKey);
 
-                    await nextDownloadTask.ConfigureAwait(false);
+                    using (OperationTimingProfile.MeasureCurrent("download.execute"))
+                    {
+                        await nextDownloadTask.ConfigureAwait(false);
+                    }
 
                     if (downloadToken.IsCancellationRequested)
                     {
@@ -224,9 +246,11 @@ internal sealed class PairApplyDownloadStage(
                             flowSession.DownloadedTextureHashes.Count,
                             runtime.GetLogIdentifier());
 
-                        var realizeTimer = System.Diagnostics.Stopwatch.StartNew();
-                        await runtime.WaitForTextureJobs(flowSession.DownloadedTextureHashes, downloadToken).ConfigureAwait(false);
-                        realizeTimer.Stop();
+                        var realizeTimer = OperationTimingProfile.StartStopwatch();
+                        using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
+                        {
+                            await runtime.WaitForTextureJobs(flowSession.DownloadedTextureHashes, downloadToken).ConfigureAwait(false);
+                        }
                         runtime.InvalidateEffectiveTextureSizes(flowSession.DownloadedTextureHashes);
 
                         logger.LogDebug(
@@ -252,7 +276,12 @@ internal sealed class PairApplyDownloadStage(
                             flowSession.PendingReplacements.Count);
                     }
 
-                    if (!await runtime.CheckBothThresholds(modApplyState).ConfigureAwait(false))
+                    bool thresholdsOk;
+                    using (OperationTimingProfile.MeasureCurrent("download.thresholds"))
+                    {
+                        thresholdsOk = await runtime.CheckPerformanceThresholds(modApplyState).ConfigureAwait(false);
+                    }
+                    if (!thresholdsOk)
                     {
                         runtime.RecordFailure("Auto pause triggered by performance thresholds", "PerformanceThreshold");
                         runtime.RestoreApplyIntent(consumedForceApplyMods);
@@ -268,7 +297,7 @@ internal sealed class PairApplyDownloadStage(
                     runtime.CacheApplyState(consumedForceApplyMods, flowSession.FailureReason, flowSession.FailureCondition);
                     return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
                 default:
-                    throw new ArgumentOutOfRangeException();
+                    throw new InvalidOperationException($"Unsupported download flow state: {flowState}");
             }
         }
 

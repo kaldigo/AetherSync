@@ -1,5 +1,4 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Mediator;
@@ -14,6 +13,12 @@ namespace LightlessSync.PlayerData.Handlers;
 
 public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighPriorityMediatorSubscriber
 {
+    private const int ActiveFrameworkCheckIntervalMs = 100;
+    private const int ActiveFrameworkCheckDurationMs = 3000;
+    private const int IdleFrameworkCheckIntervalMs = 1000;
+    private const int WeaponStateOffset = 0xA20;
+    private const int WeaponStateSize = 6;
+
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ActorObjectService _actorObjectService;
     private readonly Func<IntPtr> _getAddress;
@@ -26,10 +31,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private uint _lastEntityId = uint.MaxValue;
     private Task? _delayedZoningTask;
     private bool _haltProcessing = false;
+    private long _activeFrameworkCheckUntilTick;
+    private long _nextFrameworkCheckTick;
     private CancellationTokenSource _zoningCts = new();
 
     public GameObjectHandler(ILogger<GameObjectHandler> logger, PerformanceCollectorService performanceCollector,
-        LightlessMediator mediator, DalamudUtilService dalamudUtil, ActorObjectService actorObjectService, ObjectKind objectKind, Func<IntPtr> getAddress, bool isPlayerRelated = false) : base(logger, mediator)
+        LightlessMediator mediator, DalamudUtilService dalamudUtil, ActorObjectService actorObjectService, ObjectKind objectKind, Func<IntPtr> getAddress, bool isPlayerRelated = false, bool initializeImmediately = true) : base(logger, mediator)
     {
         _performanceCollector = performanceCollector;
         ObjectKind = objectKind;
@@ -52,6 +59,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             Mediator.Subscribe<CutsceneEndMessage>(this, _ =>
             {
                 _haltProcessing = false;
+                RequestImmediateFrameworkCheck();
                 ZoneSwitchEnd();
             });
             Mediator.Subscribe<PenumbraStartRedrawMessage>(this, msg =>
@@ -66,13 +74,32 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 if (msg.Address == Address)
                 {
                     _haltProcessing = false;
+                    RequestImmediateFrameworkCheck();
                 }
+            });
+            Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, msg =>
+            {
+                if (IsRelevantOwnedSlotChange(msg))
+                    RequestImmediateFrameworkCheck();
+            });
+            Mediator.Subscribe<DrawObjectLinkedMessage>(this, msg =>
+            {
+                if (IsKnownAddress(msg.GameObject))
+                    RequestImmediateFrameworkCheck();
+            });
+            Mediator.Subscribe<DrawObjectUnlinkedMessage>(this, msg =>
+            {
+                if (IsKnownAddress(msg.GameObject))
+                    RequestImmediateFrameworkCheck();
             });
         }
 
         Mediator.Publish(new GameObjectHandlerCreatedMessage(this, _isPlayerRelated));
 
-        _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
+        if (initializeImmediately)
+        {
+            CheckAndUpdateObject();
+        }
     }
 
     public enum DrawCondition
@@ -101,24 +128,6 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private byte[] EquipSlotData { get; set; } = new byte[40];
     private ushort[] MainHandData { get; set; } = new ushort[3];
     private ushort[] OffHandData { get; set; } = new ushort[3];
-
-    public async Task ActOnFrameworkAfterEnsureNoDrawAsync(Action<Dalamud.Game.ClientState.Objects.Types.ICharacter> act, CancellationToken token)
-    {
-        while (await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            EnsureLatestObjectState();
-            if (CurrentDrawCondition != DrawCondition.None) return true;
-            var gameObj = GetGameObject();
-            if (gameObj is Dalamud.Game.ClientState.Objects.Types.ICharacter chara)
-            {
-                act.Invoke(chara);
-            }
-            return false;
-        }).ConfigureAwait(false))
-        {
-            await Task.Delay(250, token).ConfigureAwait(false);
-        }
-    }
 
     public Dalamud.Game.ClientState.Objects.Types.IGameObject? GetGameObject()
     {
@@ -150,20 +159,23 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
     }
 
-    public async Task<bool> IsBeingDrawnRunOnFrameworkAsync()
-    {
-        return await _dalamudUtil.RunOnFrameworkThread(IsBeingDrawn).ConfigureAwait(false);
-    }
-
-    public async Task<bool> IsTargetBeingDrawnRunOnFrameworkAsync()
-    {
-        return await _dalamudUtil.RunOnFrameworkThread(IsTargetBeingDrawn).ConfigureAwait(false);
-    }
-
     public override string ToString()
     {
         var scope = _isPlayerRelated ? "Local" : "Other";
         return $"{scope}/{ObjectKind}:{Name} ({Address:X},{DrawObjectAddress:X})";
+    }
+
+    internal void ApplyRuntimeState(ActorObjectService.ObjectRuntimeState runtimeState)
+    {
+        if (runtimeState.Address == nint.Zero)
+            return;
+
+        ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
+        CurrentDrawCondition = MapDrawCondition(runtimeState.DrawCondition);
+        if (runtimeState.DrawCondition == NativeObjectDrawCondition.DrawObjectZero)
+        {
+            DrawObjectAddress = IntPtr.Zero;
+        }
     }
 
     private void CheckAndUpdateObject() => CheckAndUpdateObject(allowPublish: true);
@@ -173,18 +185,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         var prevAddr = Address;
         var prevDrawObj = DrawObjectAddress;
 
-        static bool CompareAndUpdateWeapon(in Weapon weapon, ushort[] buf3)
-        {
-            bool changed = false;
-
-            if (buf3[0] != weapon.ModelSetId) { buf3[0] = weapon.ModelSetId; changed = true; }
-            if (buf3[1] != weapon.Variant) { buf3[1] = weapon.Variant; changed = true; }
-            if (buf3[2] != weapon.SecondaryId) { buf3[2] = weapon.SecondaryId; changed = true; }
-
-            return changed;
-        }
-
-        var nextAddr = _getAddress();
+        var nextAddr = GetCurrentAddress();
 
         string? nameFromSnapshot = null;
         nint nextDrawObj = 0;
@@ -261,13 +262,22 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         }
 
         bool drawObjDiff = DrawObjectAddress != prevDrawObj;
+        if (ObjectKind != ObjectKind.Player)
+        {
+            if (Address != 0 && (addrDiff || entityIdDiff || drawObjDiff || nameChange))
+            {
+                Mediator.Publish(new CreateCacheForObjectMessage(this));
+            }
 
-        if (Address != 0 && PtrGuard.TryRead(Address, _dalamudUtil.IsWine, out Character charaSnap))
+            return;
+        }
+
+        if (Address != 0 && TryGetLiveCharacterPointer(out var chara))
         {
             bool equipDiff = false;
             bool customizeDiff = false;
 
-            var classJob = charaSnap.CharacterData.ClassJob;
+            var classJob = chara->CharacterData.ClassJob;
             if (classJob != _classJob)
             {
                 _classJob = classJob;
@@ -276,35 +286,27 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             var equipSpan = MemoryMarshal.AsBytes(
                 MemoryMarshal.CreateReadOnlySpan(
-                    ref charaSnap.DrawData.EquipmentModelIds[0], 10));
+                    ref chara->DrawData.EquipmentModelIds[0], 10));
 
             equipDiff = CompareAndUpdateEquipByteData(equipSpan);
 
-            ref var mh = ref charaSnap.DrawData.Weapon(WeaponSlot.MainHand);
-            ref var oh = ref charaSnap.DrawData.Weapon(WeaponSlot.OffHand);
+            ref var mh = ref chara->DrawData.Weapon(WeaponSlot.MainHand);
+            ref var oh = ref chara->DrawData.Weapon(WeaponSlot.OffHand);
 
-            if (PtrGuard.TryRead((nint)mh.DrawObject, _dalamudUtil.IsWine, out Weapon mhWeapon))
-                equipDiff |= CompareAndUpdateWeapon(in mhWeapon, MainHandData);
-
-            if (PtrGuard.TryRead((nint)oh.DrawObject, _dalamudUtil.IsWine, out Weapon ohWeapon))
-                equipDiff |= CompareAndUpdateWeapon(in ohWeapon, OffHandData);
-
-            if (equipDiff && !_isPlayerRelated)
-            {
-                return;
-            }
+            equipDiff |= CompareAndUpdateWeaponData((nint)mh.DrawObject, MainHandData);
+            equipDiff |= CompareAndUpdateWeaponData((nint)oh.DrawObject, OffHandData);
 
             Span<byte> cust = stackalloc byte[26];
             for (int i = 0; i < 26; i++)
-                cust[i] = charaSnap.DrawData.CustomizeData.Data[i];
+                cust[i] = chara->DrawData.CustomizeData.Data[i];
 
             customizeDiff = CompareAndUpdateCustomizeData(cust);
 
             if (_isPlayerRelated && ObjectKind == ObjectKind.Player)
             {
-                var gender = charaSnap.DrawData.CustomizeData.Sex;
-                var raceId = charaSnap.DrawData.CustomizeData.Race;
-                var tribeId = charaSnap.DrawData.CustomizeData.Tribe;
+                var gender = chara->DrawData.CustomizeData.Sex;
+                var raceId = chara->DrawData.CustomizeData.Race;
+                var tribeId = chara->DrawData.CustomizeData.Tribe;
 
                 if (gender != Gender || raceId != RaceId || tribeId != TribeId)
                 {
@@ -369,12 +371,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
         if (_actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(Address, out var runtimeState))
         {
-            ObjectIndex = runtimeState.ObjectIndex != 0 ? runtimeState.ObjectIndex : ObjectIndex;
-            CurrentDrawCondition = MapDrawCondition(runtimeState.DrawCondition);
-            if (runtimeState.DrawCondition == NativeObjectDrawCondition.DrawObjectZero)
-            {
-                DrawObjectAddress = IntPtr.Zero;
-            }
+            ApplyRuntimeState(runtimeState);
         }
         else
         {
@@ -386,6 +383,16 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private unsafe bool TryReadLiveGameObject(nint address, out FFXIVGameObject snapshot)
         => NativeGameObjectUtils.TryReadLiveGameObject(address, _dalamudUtil.IsWine, out snapshot);
+
+    private unsafe bool TryGetLiveCharacterPointer(out Character* character)
+    {
+        character = null;
+        if (!NativeGameObjectUtils.TryGetLiveGameObjectByAddress(Address, _dalamudUtil.IsWine, out var gameObject))
+            return false;
+
+        character = (Character*)gameObject;
+        return true;
+    }
 
     private static DrawCondition MapDrawCondition(NativeObjectDrawCondition drawCondition)
         => drawCondition switch
@@ -434,12 +441,41 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         return hasChanges;
     }
 
-    private bool IsCurrentGeneration(int gen) => gen == Volatile.Read(ref _generation);
+    private bool CompareAndUpdateWeaponData(nint drawObjectAddress, ushort[] buf3)
+    {
+        Span<byte> weaponState = stackalloc byte[WeaponStateSize];
+        if (!PtrGuard.TryReadBytes(drawObjectAddress + WeaponStateOffset, _dalamudUtil.IsWine, weaponState))
+            return false;
+
+        var modelSetId = MemoryMarshal.Read<ushort>(weaponState);
+        var secondaryId = MemoryMarshal.Read<ushort>(weaponState[2..]);
+        var variant = MemoryMarshal.Read<ushort>(weaponState[4..]);
+        bool changed = false;
+
+        if (buf3[0] != modelSetId) { buf3[0] = modelSetId; changed = true; }
+        if (buf3[1] != variant) { buf3[1] = variant; changed = true; }
+        if (buf3[2] != secondaryId) { buf3[2] = secondaryId; changed = true; }
+
+        return changed;
+    }
 
     private void FrameworkUpdate()
     {
         try
         {
+            PublishClassJobChangedIfNeeded();
+
+            var now = Environment.TickCount64;
+            if (now < Volatile.Read(ref _nextFrameworkCheckTick))
+            {
+                return;
+            }
+
+            var interval = now <= Volatile.Read(ref _activeFrameworkCheckUntilTick)
+                ? ActiveFrameworkCheckIntervalMs
+                : IdleFrameworkCheckIntervalMs;
+            Volatile.Write(ref _nextFrameworkCheckTick, now + interval);
+
             var zoningDelayActive = !(_delayedZoningTask?.IsCompleted ?? true);
             _performanceCollector.LogPerformance(this, $"CheckAndUpdateObject>{(_isPlayerRelated ? "Local" : "Other")}+{ObjectKind}/{(string.IsNullOrEmpty(Name) ? "Unk" : Name)}", () => CheckAndUpdateObject(allowPublish: !zoningDelayActive));
         }
@@ -449,24 +485,72 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         }
     }
 
-    private bool IsBeingDrawn()
+    private IntPtr GetCurrentAddress()
     {
-        EnsureLatestObjectState();
-        return _dalamudUtil.IsAnythingDrawing || CurrentDrawCondition != DrawCondition.None;
-    }
-
-    private bool IsTargetBeingDrawn()
-    {
-        EnsureLatestObjectState();
-        return CurrentDrawCondition != DrawCondition.None;
-    }
-
-    private void EnsureLatestObjectState()
-    {
-        if (!_isPlayerRelated || _haltProcessing || !_frameworkUpdateSubscribed)
+        if (_isPlayerRelated)
         {
-            CheckAndUpdateObject();
+            var trackedAddress = GetTrackedLocalAddress();
+            if (trackedAddress != nint.Zero)
+                return trackedAddress;
         }
+
+        return _getAddress();
+    }
+
+    private nint GetTrackedLocalAddress()
+        => ObjectKind switch
+        {
+            ObjectKind.Player => _actorObjectService.LocalPlayerAddress,
+            ObjectKind.Pet => _actorObjectService.LocalPetAddress,
+            ObjectKind.MinionOrMount => _actorObjectService.LocalMinionOrMountAddress,
+            ObjectKind.Companion => _actorObjectService.LocalCompanionAddress,
+            ObjectKind.FashionAccessory => _actorObjectService.LocalFashionAccessoryAddress,
+            _ => nint.Zero,
+        };
+
+    private bool IsKnownAddress(nint address)
+    {
+        if (address == nint.Zero)
+            return false;
+
+        return address == Address || address == GetTrackedLocalAddress();
+    }
+
+    private bool IsRelevantOwnedSlotChange(OwnedObjectSlotChangedMessage msg)
+    {
+        if (msg.OwnedKind != ObjectKind)
+            return false;
+
+        var trackedAddress = GetTrackedLocalAddress();
+        return msg.PreviousAddress == Address
+            || msg.CurrentAddress == Address
+            || (trackedAddress != nint.Zero && msg.CurrentAddress == trackedAddress);
+    }
+
+    private void RequestImmediateFrameworkCheck()
+    {
+        var now = Environment.TickCount64;
+        Volatile.Write(ref _nextFrameworkCheckTick, 0);
+
+        var activeUntil = now + ActiveFrameworkCheckDurationMs;
+        if (activeUntil > Volatile.Read(ref _activeFrameworkCheckUntilTick))
+        {
+            Volatile.Write(ref _activeFrameworkCheckUntilTick, activeUntil);
+        }
+    }
+
+    private void PublishClassJobChangedIfNeeded()
+    {
+        if (!_isPlayerRelated || ObjectKind != ObjectKind.Player || Address == IntPtr.Zero || _haltProcessing)
+            return;
+
+        var classJob = (byte)Math.Min(byte.MaxValue, _dalamudUtil.ClassJobId);
+        if (classJob == _classJob)
+            return;
+
+        _classJob = classJob;
+        Mediator.Publish(new ClassJobChangedMessage(this));
+        RequestImmediateFrameworkCheck();
     }
 
     private void EnableFrameworkUpdates()
@@ -499,6 +583,8 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         {
             Logger.LogWarning(ex, "Zoning CTS cancel issue");
         }
+
+        RequestImmediateFrameworkCheck();
     }
 
     private void ZoneSwitchStart()

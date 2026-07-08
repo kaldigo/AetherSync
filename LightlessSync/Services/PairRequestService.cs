@@ -30,7 +30,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         _pairUiService = pairUiService;
         _apiController = apiController;
 
-        Mediator.Subscribe<PriorityFrameworkUpdateMessage>(this, _ =>
+        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
         {
             bool removed;
             lock (_syncRoot)
@@ -91,6 +91,15 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         return _dalamudUtil.IsOnFrameworkThread
             ? [.. entries.Select(ToDisplay)]
             : [.. entries.Select(ToDisplayOffThread)];
+    }
+
+    public int GetActiveRequestCount()
+    {
+        lock (_syncRoot)
+        {
+            CleanupExpiredUnsafe();
+            return _requests.Count;
+        }
     }
 
     public bool RemoveRequest(string hashedCid)

@@ -2,15 +2,15 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.API.Data;
+using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
-using LightlessSync.Services.Mediator;
-using LightlessSync.API.Data;
 using System.Numerics;
 
 namespace LightlessSync.UI.Settings.Tabs;
 
-public sealed class PerformanceSettingsTab
+public sealed partial class PerformanceSettingsTab
 {
     private readonly SettingsContext _ctx;
     private string? _scrollTarget = null;
@@ -19,6 +19,8 @@ public sealed class PerformanceSettingsTab
     [
         "Warnings",
         "Auto Pause",
+        "Auto Pause Timing",
+        "Auto Height Pause",
         "Texture Optimization",
         "Model Optimization",
         "Whitelisted UIDs",
@@ -44,7 +46,9 @@ public sealed class PerformanceSettingsTab
         => sectionKey switch
         {
             "Warnings" => "performance indicator warning threshold vram triangles tris permissions",
-            "Auto Pause" => "pause auto pause performance limiter combat gpose",
+            "Auto Pause" => "pause auto pause performance limiter combat gpose threshold vram triangle",
+            "Auto Pause Timing" => "auto pause timing duration timer grace period unpause history active timed permanent",
+            "Auto Height Pause" => HeightPauseSearchKeywords,
             "Texture Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Texture),
             "Model Optimization" => OptimizationSettingsPanel.GetSearchSectionKeywords(OptimizationPanelSection.Model),
             "Whitelisted UIDs" => "whitelist uid ignore trusted performance warnings",
@@ -65,6 +69,14 @@ public sealed class PerformanceSettingsTab
                 SettingsSearchTarget.Create("Safety pauses", "combat bard performing instance duty auto pause sync"),
                 SettingsSearchTarget.Create("Threshold based auto pause", "vram triangle threshold preferred permissions pause"),
             ],
+            "Auto Pause Timing" =>
+            [
+                SettingsSearchTarget.Create("Auto pause duration", "duration timer permanent timed"),
+                SettingsSearchTarget.Create("Unpause grace period", "grace period unpause repeat"),
+                SettingsSearchTarget.Create("Active timed auto-pauses", "active timed paused players duration"),
+                SettingsSearchTarget.Create("Recent triggered auto-pause", "history recent triggered auto pause threshold"),
+            ],
+            "Auto Height Pause" => GetHeightPauseSearchTargets(),
             "Texture Optimization" => OptimizationSettingsPanel.GetSearchTargets(OptimizationPanelSection.Texture),
             "Model Optimization" => OptimizationSettingsPanel.GetSearchTargets(OptimizationPanelSection.Model),
             "Whitelisted UIDs" =>
@@ -96,6 +108,12 @@ public sealed class PerformanceSettingsTab
                 break;
             case "Auto Pause":
                 DrawAutoPauseSection();
+                break;
+            case "Auto Pause Timing":
+                DrawAutoPauseTimingSection();
+                break;
+            case "Auto Height Pause":
+                DrawHeightPauseSection();
                 break;
             case "Texture Optimization":
                 _ctx.OptimizationSettingsPanel.DrawSettingsSection(OptimizationPanelSection.Texture);
@@ -284,15 +302,21 @@ public sealed class PerformanceSettingsTab
         var autoPausePreferredPermissions = _ctx.PlayerPerformanceConfigService.Current.AutoPausePlayersWithPreferredPermissionsExceedingThresholds;
         var autoPauseVramThreshold = _ctx.PlayerPerformanceConfigService.Current.VRAMSizeAutoPauseThresholdMiB;
         var autoPauseTriangleThreshold = _ctx.PlayerPerformanceConfigService.Current.TrisAutoPauseThresholdThousands;
-        var autoPauseExpirationHours = _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours;
 
         DrawAutoPauseSafetyCard(ref pauseInCombat, ref pauseWhilePerforming, ref pauseInInstanceDuty);
         DrawAutoPauseThresholdCard(
             ref autoPauseThresholds,
             ref autoPausePreferredPermissions,
             ref autoPauseVramThreshold,
-            ref autoPauseTriangleThreshold,
-            ref autoPauseExpirationHours);
+            ref autoPauseTriangleThreshold);
+    }
+
+    private void DrawAutoPauseTimingSection()
+    {
+        var autoPauseExpirationHours = _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours;
+        var autoPauseGracePeriodMinutes = _ctx.PlayerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes;
+
+        DrawAutoPauseTimingCard(ref autoPauseExpirationHours, ref autoPauseGracePeriodMinutes);
         DrawAutoPauseManagementCard();
         DrawAutoPauseHistoryCard();
     }
@@ -351,18 +375,22 @@ public sealed class PerformanceSettingsTab
         ref bool autoPauseThresholds,
         ref bool autoPausePreferredPermissions,
         ref int autoPauseVramThreshold,
-        ref int autoPauseTriangleThreshold,
-        ref int autoPauseExpirationHours)
+        ref int autoPauseTriangleThreshold)
     {
         const string title = "Threshold based auto pause";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        if (UiSharedService.ToggleSwitch("##auto-pause-thresholds", ref autoPauseThresholds))
-        {
-            _ctx.PlayerPerformanceConfigService.Current.AutoPausePlayersExceedingThresholds = autoPauseThresholds;
-            _ctx.PlayerPerformanceConfigService.Save();
-        }
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##auto-pause-thresholds",
+            "Threshold based auto pause",
+            ref autoPauseThresholds,
+            value =>
+            {
+                _ctx.PlayerPerformanceConfigService.Current.AutoPausePlayersExceedingThresholds = value;
+                _ctx.PlayerPerformanceConfigService.Save();
+            });
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
@@ -412,19 +440,6 @@ public sealed class PerformanceSettingsTab
                     _ctx.PlayerPerformanceConfigService.Save();
                 });
 
-            AddSettingsCardSectionSpacing(layout.ContentStartX);
-            DrawIntInputRow(
-                layout.ContentStartX,
-                layout.ContentWidth,
-                "##auto-pause-expiration-hours",
-                "Auto pause duration",
-                "(hour(s), 0 = permanent)",
-                ref autoPauseExpirationHours,
-                value =>
-                {
-                    _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours = Math.Max(0, value);
-                    _ctx.PlayerPerformanceConfigService.Save();
-                });
         }
 
         DrawSettingsCardInfoCallout(
@@ -432,7 +447,50 @@ public sealed class PerformanceSettingsTab
             layout.ContentWidth,
             "VRAM threshold: when a loading player exceeds this amount, Lightless pauses the synced player. Default: 550 MiB.",
             "Triangle threshold: when a loading player exceeds this amount, Lightless pauses the synced player. Default: 250 thousand.",
-            "Auto pause duration: how many hour(s) a player should stay paused after being auto-paused. Set to 0 to keep them paused until you unpause them manually.");
+            "Auto pause duration and unpause grace period are configured in Auto Pause Timing.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawAutoPauseTimingCard(ref int autoPauseExpirationHours, ref int autoPauseGracePeriodMinutes)
+    {
+        const string title = "Auto pause timing";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+
+        DrawIntInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##auto-pause-expiration-hours",
+            "Auto pause duration",
+            "(hour(s), 0 = permanent)",
+            ref autoPauseExpirationHours,
+            value =>
+            {
+                _ctx.PlayerPerformanceConfigService.Current.AutoPauseExpirationHours = Math.Max(0, value);
+                _ctx.PlayerPerformanceConfigService.Save();
+            });
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawIntInputRow(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##auto-pause-grace-period",
+            "Unpause grace period",
+            "(minute(s), 0 = off)",
+            ref autoPauseGracePeriodMinutes,
+            value =>
+            {
+                _ctx.PlayerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes = Math.Max(0, value);
+                _ctx.PlayerPerformanceConfigService.Save();
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Auto pause duration: how many hour(s) a player should stay paused after being auto-paused. Set to 0 to keep them paused until you unpause them manually.",
+            "Unpause grace period: after you unpause a player, they will not be auto-paused again for this many minute(s) even if they exceed a threshold. Set to 0 to disable.",
+            "These settings are shared by threshold based auto pause and height threshold based auto pause.");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -511,7 +569,7 @@ public sealed class PerformanceSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Shows players currently paused by the performance thresholds and their remaining time.",
+            "Shows players currently paused by threshold auto pause and their remaining time.",
             "Timed pauses are cleared automatically when the timer expires or if you manually unpause them.");
 
         EndSettingsCard(title, accent, layout);
@@ -593,7 +651,7 @@ public sealed class PerformanceSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Shows a log of the most recent auto-pause events triggered by performance thresholds.");
+            "Shows a log of the most recent threshold auto-pause events.");
 
         EndSettingsCard(title, accent, layout);
     }
@@ -611,70 +669,93 @@ public sealed class PerformanceSettingsTab
             "Hint: UIDs are case sensitive.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
-        ImGui.SetCursorPosX(layout.ContentStartX);
-        ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
-        ImGui.InputText("##ignoreuid", ref _uidToAddForIgnore, 20);
-        ImGui.SameLine();
-        using (ImRaii.Disabled(string.IsNullOrEmpty(_uidToAddForIgnore)))
+        DrawWhitelistEditor(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "##ignoreuid",
+            "UID whitelist",
+            _ctx.PlayerPerformanceConfigService.Current.UIDsToIgnore,
+            ref _uidToAddForIgnore,
+            ref _selectedEntry);
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawWhitelistEditor(
+        float contentStartX,
+        float contentWidth,
+        string inputId,
+        string listLabel,
+        List<string> entries,
+        ref string pendingEntry,
+        ref int selectedEntry)
+    {
+        var addButtonLabel = $"Add UID/Vanity ID to whitelist{inputId}";
+        var deleteButtonLabel = $"Delete selected UID{inputId}";
+
+        if (selectedEntry >= entries.Count)
         {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, "Add UID/Vanity ID to whitelist"))
+            selectedEntry = -1;
+        }
+
+        ImGui.SetCursorPosX(contentStartX);
+        ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
+        ImGui.InputText(inputId, ref pendingEntry, 20);
+        ImGui.SameLine();
+        using (ImRaii.Disabled(string.IsNullOrEmpty(pendingEntry)))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Plus, addButtonLabel))
             {
-                if (!_ctx.PlayerPerformanceConfigService.Current.UIDsToIgnore.Contains(_uidToAddForIgnore, StringComparer.Ordinal))
+                if (!entries.Contains(pendingEntry, StringComparer.Ordinal))
                 {
-                    _ctx.PlayerPerformanceConfigService.Current.UIDsToIgnore.Add(_uidToAddForIgnore);
+                    entries.Add(pendingEntry);
                     _ctx.PlayerPerformanceConfigService.Save();
                 }
 
-                _uidToAddForIgnore = string.Empty;
+                pendingEntry = string.Empty;
             }
         }
 
-        var playerList = _ctx.PlayerPerformanceConfigService.Current.UIDsToIgnore;
-        AddSettingsCardSectionSpacing(layout.ContentStartX);
-        ImGui.SetCursorPosX(layout.ContentStartX);
-        ImGui.SetNextItemWidth(MathF.Min(320f * ImGuiHelpers.GlobalScale, layout.ContentWidth));
-        using (var listBox = ImRaii.ListBox("UID whitelist"))
+        AddSettingsCardSectionSpacing(contentStartX);
+        ImGui.SetCursorPosX(contentStartX);
+        ImGui.SetNextItemWidth(MathF.Min(320f * ImGuiHelpers.GlobalScale, contentWidth));
+        using (var listBox = ImRaii.ListBox(listLabel))
         {
             if (listBox)
             {
-                for (var i = 0; i < playerList.Count; i++)
+                for (var i = 0; i < entries.Count; i++)
                 {
-                    var shouldBeSelected = _selectedEntry == i;
-                    if (ImGui.Selectable(playerList[i] + "##" + i, shouldBeSelected))
+                    var shouldBeSelected = selectedEntry == i;
+                    if (ImGui.Selectable(entries[i] + "##" + listLabel + i, shouldBeSelected))
                     {
-                        _selectedEntry = i;
+                        selectedEntry = i;
                     }
                 }
             }
         }
 
-        AddSettingsCardSectionSpacing(layout.ContentStartX);
-        ImGui.SetCursorPosX(layout.ContentStartX);
-        using (ImRaii.Disabled(_selectedEntry == -1))
+        AddSettingsCardSectionSpacing(contentStartX);
+        ImGui.SetCursorPosX(contentStartX);
+        using (ImRaii.Disabled(selectedEntry == -1))
         {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, "Delete selected UID"))
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Trash, deleteButtonLabel))
             {
-                _ctx.PlayerPerformanceConfigService.Current.UIDsToIgnore.RemoveAt(_selectedEntry);
-                _selectedEntry = -1;
+                entries.RemoveAt(selectedEntry);
+                selectedEntry = -1;
                 _ctx.PlayerPerformanceConfigService.Save();
             }
         }
-
-        EndSettingsCard(title, accent, layout);
     }
 
     private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
     {
-        var scale = ImGuiHelpers.GlobalScale;
         ImGui.SetCursorPosX(contentStartX);
         if (UiSharedService.ToggleSwitch(id, ref value))
         {
             onChanged(value);
         }
 
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
+        DrawSettingsCardRowLabel(label);
     }
 
     private static void DrawIntInputRow(
@@ -686,22 +767,31 @@ public sealed class PerformanceSettingsTab
         ref int value,
         Action<int> onChanged)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var inputWidth = MathF.Min(contentWidth * 0.36f, 150f * scale);
-
         ImGui.SetCursorPosX(contentStartX);
-        ImGui.SetNextItemWidth(inputWidth);
+        ImGui.SetNextItemWidth(GetSettingsCardInputWidth(contentWidth));
         if (ImGui.InputInt(id, ref value))
         {
             onChanged(value);
         }
 
+        DrawSettingsCardRowLabel(label, suffix);
+    }
+
+    private static float GetSettingsCardInputWidth(float contentWidth)
+        => MathF.Min(contentWidth * 0.36f, 150f * ImGuiHelpers.GlobalScale);
+
+    private static void DrawSettingsCardRowLabel(string label, string? suffix = null)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
         ImGui.SameLine(0f, 10f * scale);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
 
-        ImGui.SameLine(0f, 6f * scale);
-        ImGui.TextDisabled(suffix);
+        if (!string.IsNullOrEmpty(suffix))
+        {
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.TextDisabled(suffix);
+        }
     }
 
     private readonly record struct SettingsCardLayout(

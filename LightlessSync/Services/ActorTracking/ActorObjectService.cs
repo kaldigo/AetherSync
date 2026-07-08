@@ -55,7 +55,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly IClientState _clientState;
     private readonly ICondition _condition;
     private readonly LightlessMediator _mediator;
-    private readonly PerformanceCollectorService _performanceCollector;
     private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly bool _isWine;
 
@@ -87,7 +86,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         IClientState clientState,
         ICondition condition,
         LightlessMediator mediator,
-        PerformanceCollectorService performanceCollector,
         DrawObjectTrackingService drawObjectTracking)
     {
         _logger = logger;
@@ -96,7 +94,6 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _clientState = clientState;
         _condition = condition;
         _mediator = mediator;
-        _performanceCollector = performanceCollector;
         _drawObjectTracking = drawObjectTracking;
         _isWine = Dalamud.Utility.Util.IsWine();
 
@@ -825,6 +822,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         if (manager == null)
             return;
 
+        var descriptors = new List<ActorDescriptor>();
         var localPlayerAddress = GetLocalPlayerAddress();
         var localEntityId = localPlayerAddress != nint.Zero ? ActorEntityIdUtils.Normalize(((Character*)localPlayerAddress)->EntityId) : 0;
         var objects = manager->Objects.IndexSorted;
@@ -845,8 +843,10 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             if (descriptor is null || !IsTrackableDescriptor(descriptor.Value))
                 continue;
 
-            TrackDescriptor(descriptor.Value);
+            descriptors.Add(descriptor.Value);
         }
+
+        TrackInitialDescriptors(descriptors);
     }
 
     private unsafe void TrackGameObject(GameObject* gameObject)
@@ -892,7 +892,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Debug))
+        if (_logger.IsEnabled(LogLevel.Trace))
         {
             _logger.LogTrace(
                 "Actor tracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind} local={Local} gpose={Gpose}",
@@ -902,6 +902,45 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
                 descriptor.OwnedKind?.ToString() ?? "<none>",
                 descriptor.IsLocalPlayer,
                 descriptor.IsInGpose);
+        }
+    }
+
+    private void TrackInitialDescriptors(IReadOnlyList<ActorDescriptor> descriptors)
+    {
+        if (descriptors.Count == 0)
+            return;
+
+        var plan = new MutationPlan();
+        var seenAddresses = new HashSet<nint>();
+        for (var i = 0; i < descriptors.Count; i++)
+        {
+            var descriptor = descriptors[i];
+            if (!seenAddresses.Add(descriptor.Address))
+                continue;
+
+            if (_trackedActors.TryGetValue(descriptor.Address, out var existingAtAddress))
+            {
+                if (!existingAtAddress.Equals(descriptor))
+                {
+                    plan.Changed.Add((existingAtAddress, descriptor));
+                }
+            }
+            else
+            {
+                plan.Added.Add(descriptor);
+            }
+
+            if (TryGetCanonicalReplacementDescriptor(descriptor, _trackedActors.Values, out var replacedDescriptor))
+            {
+                plan.Replacements.Add((replacedDescriptor, descriptor));
+            }
+        }
+
+        CommitMutation(plan);
+
+        if (_logger.IsEnabled(LogLevel.Trace))
+        {
+            _logger.LogTrace("Initial actor tracking collected {Count} actors", descriptors.Count);
         }
     }
 
@@ -921,7 +960,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         plan.Removed.Add(descriptor);
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Debug))
+        if (_logger.IsEnabled(LogLevel.Trace))
         {
             _logger.LogTrace(
                 "Actor untracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind}",

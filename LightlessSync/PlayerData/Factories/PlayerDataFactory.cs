@@ -8,11 +8,11 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -28,6 +28,7 @@ internal class PlayerDataFactory
     private readonly PapAnimationService _papAnimationService;
     private readonly TransientResourceManager _transientResourceManager;
     private readonly DrawObjectTrackingService _drawObjectTracking;
+    private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly IPairAnimationPolicy _animationPolicy;
 
     // Transient resolved entries threshold
@@ -48,6 +49,7 @@ internal class PlayerDataFactory
         IpcManager ipcManager,
         TransientResourceManager transientResourceManager,
         DrawObjectTrackingService drawObjectTracking,
+        ActorDrawReadinessService actorDrawReadiness,
         FileCacheManager fileReplacementFactory,
         PerformanceCollectorService performanceCollector,
         AnimationRuntimeCacheManager animationRuntimeCacheManager,
@@ -60,6 +62,7 @@ internal class PlayerDataFactory
         _ipcManager = ipcManager;
         _transientResourceManager = transientResourceManager;
         _drawObjectTracking = drawObjectTracking;
+        _actorDrawReadiness = actorDrawReadiness;
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
         _papAnimationService = papAnimationService;
@@ -299,7 +302,13 @@ internal class PlayerDataFactory
 
         var waitRecordingTask = _transientResourceManager.WaitForRecording(ct);
 
-        await _dalamudUtil.WaitWhileCharacterIsDrawing(_logger, playerRelatedObject, Guid.NewGuid(), 30000, ct: ct)
+        await _actorDrawReadiness
+            .WaitUntilNotDrawingAsync(
+                _logger,
+                playerRelatedObject,
+                Guid.NewGuid(),
+                ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000),
+                ct)
             .ConfigureAwait(false);
 
         // get all remaining paths and resolve them
@@ -308,14 +317,14 @@ internal class PlayerDataFactory
         if (await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false))
             throw new InvalidOperationException("DrawObject became null during build (actor despawned)");
 
-        var sw = Stopwatch.StartNew();
+        var sw = OperationTimingProfile.StartStopwatch();
 
         Guid penumbraRequestId = Guid.Empty;
-        Stopwatch? penumbraSw = null;
+        ValueStopwatch penumbraSw = default;
         if (logDebug)
         {
             penumbraRequestId = Guid.NewGuid();
-            penumbraSw = Stopwatch.StartNew();
+            penumbraSw = OperationTimingProfile.StartStopwatch();
             _logger.LogDebug("Penumbra GetCharacterData start {id} for {obj}", penumbraRequestId, playerRelatedObject);
         }
 
@@ -323,7 +332,6 @@ internal class PlayerDataFactory
 
         if (logDebug)
         {
-            penumbraSw!.Stop();
             _logger.LogDebug("Penumbra GetCharacterData done {id} in {elapsedMs}ms (count={count})",
                 penumbraRequestId,
                 penumbraSw.ElapsedMilliseconds,

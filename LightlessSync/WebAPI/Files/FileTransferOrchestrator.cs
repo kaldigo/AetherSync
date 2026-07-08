@@ -16,9 +16,11 @@ namespace LightlessSync.WebAPI.Files;
 
 public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 {
-    private readonly ConcurrentDictionary<Guid, bool> _downloadReady = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
+    private readonly List<FileTransfer> _forbiddenTransfers = [];
+    private readonly Lock _forbiddenTransfersLock = new();
     private readonly Lock _semaphoreModificationLock = new();
     private readonly TokenProvider _tokenProvider;
 
@@ -53,7 +55,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             FilesCdnUri = null;
             FileTransfers = new FileTransferCapabilitiesDto();
         });
-        Mediator.Subscribe<DownloadReadyMessage>(this, msg => _downloadReady[msg.RequestId] = true);
+        Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
 
     /// <summary>
@@ -66,15 +68,22 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool SupportsAscfResume => FileTransfers.SupportsAscfResume;
     public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
     public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
+    public long MaxUploadSizeBytes => FileTransfers.MaxUploadSizeBytes;
     public bool SupportsXuastcDerivedDownload => FileTransfers.SupportsXuastcDerivedDownload;
     public string XuastcDerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.XuastcDerivedProfile)
         ? LightlessFiles.DerivedXuastcDefaultProfile
         : FileTransfers.XuastcDerivedProfile;
 
-    /// <summary>
-    /// Forbidden file transfers given by server
-    /// </summary>
-    public List<FileTransfer> ForbiddenTransfers { get; } = [];
+    public int ForbiddenTransferCount
+    {
+        get
+        {
+            lock (_forbiddenTransfersLock)
+            {
+                return _forbiddenTransfers.Count;
+            }
+        }
+    }
 
     /// <summary>
     /// Is the FileTransferOrchestrator initialized
@@ -94,24 +103,81 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["filesCdnUri"] = FilesCdnUri?.ToString(),
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
-            ["forbiddenTransferCount"] = ForbiddenTransfers.Count,
+            ["forbiddenTransferCount"] = ForbiddenTransferCount,
             ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.UseDirectDownloads,
             ["supportsAscfUpload"] = SupportsAscfUpload,
             ["supportsAscfDownload"] = SupportsAscfDownload,
             ["supportsAscfResume"] = SupportsAscfResume,
             ["supportsAscfChunkUpload"] = SupportsAscfChunkUpload,
             ["ascfUploadChunkSizeBytes"] = AscfUploadChunkSizeBytes,
+            ["maxUploadSizeBytes"] = MaxUploadSizeBytes,
             ["supportsXuastcDerivedDownload"] = SupportsXuastcDerivedDownload,
             ["xuastcDerivedProfile"] = XuastcDerivedProfile,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }
 
+    public bool AddForbiddenTransfer(FileTransfer transfer)
+    {
+        if (string.IsNullOrWhiteSpace(transfer.Hash))
+        {
+            return false;
+        }
+
+        lock (_forbiddenTransfersLock)
+        {
+            if (_forbiddenTransfers.Exists(f => string.Equals(f.Hash, transfer.Hash, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            _forbiddenTransfers.Add(transfer);
+            return true;
+        }
+    }
+
+    public bool HasForbiddenTransfer(string hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return false;
+        }
+
+        lock (_forbiddenTransfersLock)
+        {
+            return _forbiddenTransfers.Exists(f => string.Equals(f.Hash, hash, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public HashSet<string> GetForbiddenTransferHashes()
+    {
+        lock (_forbiddenTransfersLock)
+        {
+            return _forbiddenTransfers
+                .Select(static transfer => transfer.Hash)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public List<FileTransfer> GetForbiddenTransfersSnapshot()
+    {
+        lock (_forbiddenTransfersLock)
+        {
+            return [.. _forbiddenTransfers];
+        }
+    }
+
     /// <summary>
     /// Clears the download request for the given guid
     /// </summary>
     /// <param name="guid">Guid of download request</param>
-    public void ClearDownloadRequest(Guid guid) => _downloadReady.Remove(guid, out _);
+    public void ClearDownloadRequest(Guid guid)
+    {
+        if (_downloadReady.Remove(guid, out var signal))
+        {
+            signal.TrySetCanceled();
+        }
+    }
 
     /// <summary>
     /// Is the download ready for the given guid
@@ -119,7 +185,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="guid">Guid of download request</param>
     /// <returns>Completion of the download</returns>
     public bool IsDownloadReady(Guid guid)
-        => _downloadReady.TryGetValue(guid, out bool isReady) && isReady;
+        => _downloadReady.TryGetValue(guid, out var signal) && signal.Task.IsCompletedSuccessfully;
+
+    /// <summary>
+    /// Completes when the server signals the download request for the given guid is ready
+    /// </summary>
+    /// <param name="guid">Guid of download request</param>
+    public Task WaitForDownloadReadyAsync(Guid guid, CancellationToken ct)
+        => GetDownloadReadySignal(guid).Task.WaitAsync(ct);
+
+    private TaskCompletionSource GetDownloadReadySignal(Guid guid)
+        => _downloadReady.GetOrAdd(guid, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
 
     /// <summary>
     /// Release a download slot after download is complete

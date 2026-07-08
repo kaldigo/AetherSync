@@ -3,7 +3,6 @@ using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Plugin.Services;
-using System;
 using System.Numerics;
 
 namespace LightlessSync.UI.FreyjaUI;
@@ -30,35 +29,65 @@ internal readonly record struct DotBackdropStyle(Vector4 BaseDotColor)
 
 internal sealed class DotBackdropRenderer : IDisposable
 {
+    private readonly record struct TextureCacheKey(int Width, int Height, float Scale, DotBackdropStyle Style, string Name);
+
     private IDalamudTextureWrap? _cachedTexture;
-    private int _cachedWidth;
-    private int _cachedHeight;
-    private float _cachedScale;
-    private DotBackdropStyle _cachedStyle;
+    private TextureCacheKey _cachedKey;
+    private TextureCacheKey _pendingKey;
+    private Task<byte[]>? _pendingPixels;
 
     public void Dispose()
     {
+        _pendingPixels = null;
         _cachedTexture?.Dispose();
         _cachedTexture = null;
     }
 
     private bool EnsureTexture(int w, int h, float scale, in DotBackdropStyle style, ITextureProvider textureProvider, string name)
     {
-        if (_cachedTexture != null && w == _cachedWidth && h == _cachedHeight && scale == _cachedScale && style.Equals(_cachedStyle))
+        var key = new TextureCacheKey(w, h, scale, style, name);
+        if (_cachedTexture != null && key.Equals(_cachedKey))
+        {
             return true;
+        }
 
-        _cachedTexture?.Dispose();
-        _cachedTexture = null;
+        if (_pendingPixels != null && !_pendingKey.Equals(key))
+        {
+            _pendingPixels = null;
+        }
 
-        var pixels = RasterizeDots(w, h, style, scale);
+        if (_pendingPixels == null)
+        {
+            var rasterStyle = style;
+            _pendingKey = key;
+            _pendingPixels = Task.Run(() => RasterizeDots(w, h, rasterStyle, scale));
+            return _cachedTexture != null;
+        }
+
+        if (!_pendingPixels.IsCompleted)
+        {
+            return _cachedTexture != null;
+        }
+
+        byte[] pixels;
+        try
+        {
+            pixels = _pendingPixels.GetAwaiter().GetResult();
+        }
+        catch
+        {
+            _pendingPixels = null;
+            throw;
+        }
+
+        _pendingPixels = null;
+        var previousTexture = _cachedTexture;
         _cachedTexture = textureProvider.CreateFromRaw(
             new RawImageSpecification(w, h, 28), // DXGI_FORMAT_R8G8B8A8_UNORM = 28
             pixels,
             name);
-        _cachedWidth = w;
-        _cachedHeight = h;
-        _cachedScale = scale;
-        _cachedStyle = style;
+        previousTexture?.Dispose();
+        _cachedKey = key;
         return true;
     }
 
@@ -76,11 +105,15 @@ internal sealed class DotBackdropRenderer : IDisposable
 
         try
         {
-            EnsureTexture(w, h, scale, style, textureProvider, "DotBackdrop");
+            if (!EnsureTexture(w, h, scale, style, textureProvider, "DotBackdrop"))
+            {
+                DrawBackground(drawList, min, size, style);
+                return;
+            }
         }
         catch (Exception)
         {
-            DrawImmediate(drawList, min, size, style, null, default);
+            DrawBackground(drawList, min, size, style);
             return;
         }
 
@@ -206,11 +239,15 @@ internal sealed class DotBackdropRenderer : IDisposable
 
         try
         {
-            EnsureTexture(w, h, scale, style, textureProvider, "DotBackdropHybrid");
+            if (!EnsureTexture(w, h, scale, style, textureProvider, "DotBackdropHybrid"))
+            {
+                DrawBackground(drawList, min, size, style);
+                return;
+            }
         }
         catch (Exception)
         {
-            DrawImmediate(drawList, min, size, style, rippleAnimator, rippleLayout);
+            DrawBackground(drawList, min, size, style);
             return;
         }
 
@@ -359,10 +396,7 @@ internal sealed class DotBackdropRenderer : IDisposable
             return;
         }
 
-        if (style.BackgroundColor.W > 0f)
-        {
-            drawList.AddRectFilled(min, min + size, ImGui.GetColorU32(style.BackgroundColor), 0f);
-        }
+        DrawBackground(drawList, min, size, style);
 
         var scale = ImGuiHelpers.GlobalScale;
         var inset = MathF.Max(0f, style.Inset * scale);
@@ -436,5 +470,13 @@ internal sealed class DotBackdropRenderer : IDisposable
         }
 
         drawList.PopClipRect();
+    }
+
+    private static void DrawBackground(ImDrawListPtr drawList, Vector2 min, Vector2 size, in DotBackdropStyle style)
+    {
+        if (style.BackgroundColor.W > 0f)
+        {
+            drawList.AddRectFilled(min, min + size, ImGui.GetColorU32(style.BackgroundColor), 0f);
+        }
     }
 }

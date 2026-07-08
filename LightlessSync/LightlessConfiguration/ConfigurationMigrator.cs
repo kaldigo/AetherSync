@@ -45,6 +45,46 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             transientConfigService.Save();
         }
 
+        if (transientConfigService.Current.Version == 2)
+        {
+            _logger.LogInformation("Migrating Transient Config V2 => V3");
+            var totalRemoved = 0;
+            var totalMoved = 0;
+            var configCount = 0;
+            var changedCount = 0;
+            foreach (var config in transientConfigService.Current.TransientConfigs.Values)
+            {
+                var changed = false;
+                if (config.NormalizePaths(out var removed))
+                {
+                    changed = true;
+                }
+
+                if (config.RepairHumanCommonEmotePetCache(out var moved))
+                {
+                    changed = true;
+                }
+
+                if (changed)
+                {
+                    changedCount++;
+                }
+
+                totalRemoved += removed;
+                totalMoved += moved;
+                configCount++;
+            }
+
+            _logger.LogInformation(
+                "Transient config repair: processed {count} entries, updated {updated}, removed {removed} paths, moved {moved} human common emote paths from pet cache",
+                configCount,
+                changedCount,
+                totalRemoved,
+                totalMoved);
+            transientConfigService.Current.Version = 3;
+            transientConfigService.Save();
+        }
+
         if (serverConfigService.Current.Version == 1)
         {
             _logger.LogInformation("Migrating Server Config V1 => V2");

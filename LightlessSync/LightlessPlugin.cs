@@ -2,22 +2,17 @@ using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.Objects;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.PlayerData.Services;
-using LightlessSync.Objects.Runtime;
-using LightlessSync.Objects.Utils;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
-using Dalamud.Plugin.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Serilog;
 using System.Reflection;
 
 namespace LightlessSync;
@@ -83,16 +78,15 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtil;
+    private readonly FileCacheManager _fileCacheManager;
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
-    private readonly ObjectStartup _objectStartup;
     private readonly IUiBuilder _uiBuilder;
     private readonly TitleScreenUi _titleScreenUi;
     private readonly WindowSystem _titleScreenWindowSystem;
     private UiService? _uiService;
-    private readonly IFramework _framework;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
 
@@ -100,10 +94,9 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         ApiController apiController,
         ServerConfigurationManager serverConfigurationManager,
         DalamudUtilService dalamudUtil,
-        IFramework framework,
+        FileCacheManager fileCacheManager,
         IServiceScopeFactory serviceScopeFactory,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
-        ObjectStartup objectStartup,
         IUiBuilder uiBuilder,
         TitleScreenUi titleScreenUi,
         LightlessMediator mediator) : base(logger, mediator)
@@ -112,10 +105,9 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _apiController = apiController;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtil = dalamudUtil;
-        _framework = framework;
+        _fileCacheManager = fileCacheManager;
         _serviceScopeFactory = serviceScopeFactory;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
-        _objectStartup = objectStartup;
         _uiBuilder = uiBuilder;
         _titleScreenUi = titleScreenUi;
         _titleScreenWindowSystem = new WindowSystem("LightlessTitleScreen");
@@ -278,37 +270,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
             return;
         }
 
-        var shouldClearActiveObjects = _objectStartup.HasCreatedRuntimeServices;
-        _objectStartup.DisposeRuntimeScope();
-        if (shouldClearActiveObjects)
-        {
-            TryClearActiveRuntimeObjects(runtimeScope);
-        }
-
         runtimeScope.Dispose();
-    }
-
-    private void TryClearActiveRuntimeObjects(IServiceScope runtimeScope)
-    {
-        try
-        {
-            var mutationService = runtimeScope.ServiceProvider.GetService<IObjectMutationService>();
-            if (mutationService is null)
-            {
-                return;
-            }
-
-            if (ObjectFrameworkUtility.TryRunOnFrameworkThread(_framework, () => mutationService.ClearAllActiveEntries(removePersistedState: false)))
-            {
-                return;
-            }
-
-            Logger?.LogWarning("Framework is unloading, skipping active object clear before runtime scope dispose");
-        }
-        catch (Exception ex)
-        {
-            Logger?.LogWarning(ex, "Error while clearing active object scene before runtime scope dispose");
-        }
     }
 
     private async Task WaitForPlayerAndLaunchCharacterManager()
@@ -321,6 +283,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         try
         {
             Logger?.LogDebug("Launching Managers");
+            await _fileCacheManager.WaitForInitializationAsync().ConfigureAwait(false);
 
             if (_runtimeServiceScope != null)
             {
@@ -328,7 +291,6 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
             }
 
             _runtimeServiceScope = _serviceScopeFactory.CreateScope();
-            _objectStartup.InitializeRuntimeScope(_runtimeServiceScope.ServiceProvider);
             _uiService = _runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<CommandManagerService>();
             if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())

@@ -1,14 +1,22 @@
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
-using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
-using System.Diagnostics;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
+
+public readonly record struct PenumbraTemporaryCollectionState(
+    Guid CollectionId,
+    int ObjectIndex,
+    bool AssignCollection,
+    Dictionary<string, string>? ModPaths,
+    bool UpdateModPaths,
+    string? ManipulationData,
+    bool UpdateManipulationData);
 
 public sealed class PenumbraCollections : PenumbraBase
 {
@@ -34,21 +42,6 @@ public sealed class PenumbraCollections : PenumbraBase
     }
 
     public override string Name => "Penumbra.Collections";
-
-    public async Task AssignTemporaryCollectionAsync(ILogger logger, Guid collectionId, int objectIndex)
-    {
-        if (!IsAvailable || collectionId == Guid.Empty)
-        {
-            return;
-        }
-
-        await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var result = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
-            logger.LogTrace("Assigning Temp Collection {CollectionId} to index {ObjectIndex}, Success: {Result}", collectionId, objectIndex, result);
-            return result;
-        }).ConfigureAwait(false);
-    }
 
     public async Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
     {
@@ -84,156 +77,63 @@ public sealed class PenumbraCollections : PenumbraBase
         }).ConfigureAwait(false);
     }
 
-    public async Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collectionId, Dictionary<string, string> modPaths)
-    {
-        if (!IsAvailable || collectionId == Guid.Empty)
-        {
-            return;
-        }
-
-        await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var stopwatch = Stopwatch.StartNew();
-            var addResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
-            stopwatch.Stop();
-
-            if (stopwatch.Elapsed >= TemporaryModApplyWarningThreshold)
-            {
-                logger.LogWarning(
-                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
-                    applicationId,
-                    collectionId,
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    modPaths.Count,
-                    addResult);
-            }
-            else
-            {
-                logger.LogTrace(
-                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
-                    applicationId,
-                    collectionId,
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    modPaths.Count,
-                    addResult);
-            }
-        }).ConfigureAwait(false);
-    }
-
-    public async Task ApplyTemporaryFilesForObjectAsync(
+    public async Task<bool> ApplyTemporaryCollectionStateAsync(
         ILogger logger,
         Guid applicationId,
-        Guid collectionId,
-        int objectIndex,
-        Dictionary<string, string> modPaths,
-        bool updateModPaths)
+        PenumbraTemporaryCollectionState state)
     {
-        if (!IsAvailable || collectionId == Guid.Empty)
-        {
-            return;
-        }
-
-        await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
-            logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex} before temp files apply: {Result}",
-                applicationId,
-                collectionId,
-                objectIndex,
-                assignResult);
-
-            if (!updateModPaths)
-            {
-                return;
-            }
-
-            var stopwatch = Stopwatch.StartNew();
-            var addResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
-            stopwatch.Stop();
-
-            if (stopwatch.Elapsed >= TemporaryModApplyWarningThreshold)
-            {
-                logger.LogWarning(
-                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
-                    applicationId,
-                    collectionId,
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    modPaths.Count,
-                    addResult);
-            }
-            else
-            {
-                logger.LogTrace(
-                    "[{ApplicationId}] Setting temp files mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
-                    applicationId,
-                    collectionId,
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    modPaths.Count,
-                    addResult);
-            }
-        }).ConfigureAwait(false);
-    }
-
-    public async Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collectionId, string manipulationData)
-    {
-        if (!IsAvailable || collectionId == Guid.Empty)
-        {
-            return;
-        }
-
-        await DalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
-            logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
-        }).ConfigureAwait(false);
-    }
-
-    public async Task<bool> ApplyManipulationDataForHandlerAsync(
-        ILogger logger,
-        Guid applicationId,
-        Guid collectionId,
-        string manipulationData,
-        GameObjectHandler handler,
-        int? assignedObjectIndex,
-        bool updateManipulationData)
-    {
-        if (!IsAvailable || collectionId == Guid.Empty)
+        if (!IsAvailable || state.CollectionId == Guid.Empty)
         {
             return false;
         }
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
         {
-            var gameObject = handler.GetGameObject();
-            if (gameObject is null)
+            if (state.AssignCollection)
             {
-                logger.LogTrace("[{ApplicationId}] Skipping manipulation apply for {Handler}: game object unavailable",
-                    applicationId,
-                    handler);
-                return false;
-            }
+                PenumbraApiEc assignResult;
+                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
+                {
+                    assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, forceAssignment: true);
+                }
 
-            var objectIndex = gameObject.ObjectIndex;
-            if (!assignedObjectIndex.HasValue || assignedObjectIndex.Value != objectIndex)
-            {
-                var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
-                logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex} before temp meta apply: {Result}",
+                logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}",
                     applicationId,
-                    collectionId,
-                    objectIndex,
+                    state.CollectionId,
+                    state.ObjectIndex,
                     assignResult);
             }
 
-            if (!updateManipulationData)
+            if (state.UpdateModPaths)
             {
-                logger.LogTrace("[{ApplicationId}] Skipping temp meta mod for {CollectionId}: data already applied",
-                    applicationId,
-                    collectionId);
-                return true;
+                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_files_inner"))
+                {
+                    ApplyTemporaryMod(
+                        logger,
+                        applicationId,
+                        state.CollectionId,
+                        "LightlessChara_Files",
+                        state.ModPaths ?? [],
+                        string.Empty,
+                        "files");
+                }
             }
 
-            var result = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
-            logger.LogTrace("[{ApplicationId}] Setting temp meta mod for {CollectionId}, Success: {Result}", applicationId, collectionId, result);
+            if (state.UpdateManipulationData)
+            {
+                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_meta_inner"))
+                {
+                    ApplyTemporaryMod(
+                        logger,
+                        applicationId,
+                        state.CollectionId,
+                        "LightlessChara_Meta",
+                        [],
+                        state.ManipulationData ?? string.Empty,
+                        "meta");
+                }
+            }
+
             return true;
         }).ConfigureAwait(false);
     }
@@ -252,42 +152,30 @@ public sealed class PenumbraCollections : PenumbraBase
         }).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Applies a batch of collection changes, including assignment, mod setting, and manipulation data, in a single operation to minimize IPC overhead and ensure consistency.
-    /// </summary>
-    /// <param name="logger">The logger to use for tracing the batch operations.</param>
-    /// <param name="applicationId">The application ID for logging purposes.</param>
-    /// <param name="collectionId">The ID of the collection to apply changes to.</param>
-    /// <param name="objectIndex">The index of the object to assign the collection to.</param>
-    /// <param name="modPaths">A dictionary of mod paths to set for the collection.</param>
-    /// <param name="manipulationData">The manipulation data to set for the collection.</param>
-    /// <returns>Task Completion Status</returns>
-    public async Task ApplyCollectionBatchAsync(
+    private void ApplyTemporaryMod(
         ILogger logger,
         Guid applicationId,
         Guid collectionId,
-        int objectIndex,
+        string modName,
         Dictionary<string, string> modPaths,
-        string manipulationData)
+        string manipulationData,
+        string label)
     {
-        if (!IsAvailable || collectionId == Guid.Empty)
-        {
-            return;
-        }
+        var stopwatch = OperationTimingProfile.StartStopwatch();
+        var result = _addTemporaryMod.Invoke(modName, collectionId, modPaths, manipulationData, 0);
 
-        await DalamudUtil.RunOnFrameworkThread(async () =>
-        {
-            var assignResult = _assignTemporaryCollection.Invoke(collectionId, objectIndex, forceAssignment: true);
-            logger.LogTrace("[{ApplicationId}] Batch: assign collection {CollectionId} to {ObjectIndex}: {Result}", applicationId, collectionId, objectIndex, assignResult);
-
-            var filesResult = _addTemporaryMod.Invoke("LightlessChara_Files", collectionId, modPaths, string.Empty, 0);
-            logger.LogTrace("[{ApplicationId}] Batch: set files mod for {CollectionId}: {Result}", applicationId, collectionId, filesResult);
-
-            var metaResult = _addTemporaryMod.Invoke("LightlessChara_Meta", collectionId, [], manipulationData, 0);
-            logger.LogTrace("[{ApplicationId}] Batch: set meta mod for {CollectionId}: {Result}", applicationId, collectionId, metaResult);
-
-            await Task.CompletedTask.ConfigureAwait(false);
-        }).ConfigureAwait(false);
+        var logLevel = stopwatch.Elapsed >= TemporaryModApplyWarningThreshold
+            ? LogLevel.Warning
+            : LogLevel.Trace;
+        logger.Log(
+            logLevel,
+            "[{ApplicationId}] Setting temp {Label} mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
+            applicationId,
+            label,
+            collectionId,
+            stopwatch.Elapsed.TotalMilliseconds,
+            modPaths.Count,
+            result);
     }
 
     protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)

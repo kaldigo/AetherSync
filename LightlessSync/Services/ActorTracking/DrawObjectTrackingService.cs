@@ -27,9 +27,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     private readonly ConcurrentDictionary<nint, GameObjectLink> _drawObjectToGameObject = new();
     private readonly ConcurrentDictionary<nint, DrawObjectLink> _gameObjectToDrawObject = new();
 
-    // Monotonic per-gameObject counter incremented on every successful draw-object link.
-    private readonly ConcurrentDictionary<nint, long> _linkGeneration = new();
-
     private readonly Lock _waiterLock = new();
     private readonly Dictionary<nint, List<TaskCompletionSource<bool>>> _drawLinkWaiters = [];
 
@@ -201,7 +198,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     {
         _drawObjectToGameObject.Clear();
         _gameObjectToDrawObject.Clear();
-        _linkGeneration.Clear();
         CompleteAllDrawLinkWaiters(false);
         if (_lastGameObject.IsValueCreated)
         {
@@ -228,7 +224,6 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             PublishUnlinked(address, drawLink.DrawObject);
         }
 
-        _linkGeneration.TryRemove(address, out _);
         CompleteDrawLinkWaiters(address, false);
     }
 
@@ -275,8 +270,19 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (gameObject == nint.Zero || drawObject == nint.Zero)
             return;
 
-        if (_gameObjectToDrawObject.TryGetValue(gameObject, out var existingDraw)
-            && existingDraw.DrawObject != drawObject)
+        var hasExistingDraw = _gameObjectToDrawObject.TryGetValue(gameObject, out var existingDraw);
+        if (hasExistingDraw && existingDraw.DrawObject == drawObject)
+        {
+            if (!_drawObjectToGameObject.TryGetValue(drawObject, out var currentActor)
+                || currentActor.GameObject == gameObject)
+            {
+                SetDrawObjectLink(gameObject, drawObject, objectIndex);
+                CompleteDrawLinkWaiters(gameObject, true);
+                return;
+            }
+        }
+
+        if (hasExistingDraw && existingDraw.DrawObject != drawObject)
         {
             _drawObjectToGameObject.TryRemove(existingDraw.DrawObject, out _);
             if (_logger.IsEnabled(LogLevel.Debug))
@@ -297,12 +303,10 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             PublishUnlinked(existingActor.GameObject, drawObject);
         }
 
-        _gameObjectToDrawObject[gameObject] = new DrawObjectLink(drawObject, objectIndex);
-        _drawObjectToGameObject[drawObject] = new GameObjectLink(gameObject, objectIndex);
-        var newGeneration = _linkGeneration.AddOrUpdate(gameObject, 1L, (_, current) => current + 1L);
-        if (_logger.IsEnabled(LogLevel.Debug))
+        SetDrawObjectLink(gameObject, drawObject, objectIndex);
+        if (_logger.IsEnabled(LogLevel.Trace))
         {
-            _logger.LogDebug("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X} gen={Generation}", gameObject, drawObject, newGeneration);
+            _logger.LogTrace("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }
         CompleteDrawLinkWaiters(gameObject, true);
         PublishLinked(gameObject, drawObject);
@@ -316,12 +320,18 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (_drawObjectToGameObject.TryRemove(drawObject, out var gameObject))
         {
             _gameObjectToDrawObject.TryRemove(gameObject.GameObject, out _);
-            if (_logger.IsEnabled(LogLevel.Debug))
+            if (_logger.IsEnabled(LogLevel.Trace))
             {
-                _logger.LogDebug("[Draw] unlink: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject.GameObject, drawObject);
+                _logger.LogTrace("[Draw] unlink: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject.GameObject, drawObject);
             }
             PublishUnlinked(gameObject.GameObject, drawObject);
         }
+    }
+
+    private void SetDrawObjectLink(nint gameObject, nint drawObject, ushort objectIndex)
+    {
+        _gameObjectToDrawObject[gameObject] = new DrawObjectLink(drawObject, objectIndex);
+        _drawObjectToGameObject[drawObject] = new GameObjectLink(gameObject, objectIndex);
     }
 
     private void PublishLinked(nint gameObject, nint drawObject)
@@ -353,6 +363,10 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (gameObject == nint.Zero)
             return;
 
+        // startup seeding handles actor events received before draw hooks start
+        if (!HooksActive)
+            return;
+
         if (_gameObjectToDrawObject.ContainsKey(gameObject))
             return;
 
@@ -375,9 +389,9 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (drawObject == nint.Zero)
             return;
 
-        if (_logger.IsEnabled(LogLevel.Debug))
+        if (_logger.IsEnabled(LogLevel.Trace))
         {
-            _logger.LogDebug("[Draw] backfill link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
+            _logger.LogTrace("[Draw] backfill link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }
         LinkDrawObject(gameObject, drawObject, obj->ObjectIndex);
     }

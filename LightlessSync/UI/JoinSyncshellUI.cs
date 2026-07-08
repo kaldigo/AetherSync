@@ -49,11 +49,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         _configService = configService;
         _pairUiService = pairUiService;
 
-        SizeConstraints = new()
-        {
-            MinimumSize = new(400, 400),
-            MaximumSize = new(400, 400)
-        };
+        ApplySizeConstraints();
 
         _animatedHeader.Height = 85f;
         _animatedHeader.EnableBottomGradient = true;
@@ -65,8 +61,20 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         Mediator.Subscribe<DisconnectedMessage>(this, (_) => IsOpen = false);
     }
 
+    private void ApplySizeConstraints()
+    {
+        var baseSize = new Vector2(400, 400) * ImGuiHelpers.GlobalScale;
+        SizeConstraints = new()
+        {
+            MinimumSize = baseSize,
+            MaximumSize = baseSize
+        };
+    }
+
     public override void OnOpen()
     {
+        ApplySizeConstraints();
+
         _desiredSyncshellToJoin = string.Empty;
         _syncshellPassword = string.Empty;
         _previousPassword = string.Empty;
@@ -133,7 +141,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10, 8)))
         {
             InputField("Syncshell ID", "##syncshellId", "Enter Syncshell ID", ref _desiredSyncshellToJoin, false, formStartX, formWidth);
-            InputField("Password", "##syncshellpw", "Enter password", ref _syncshellPassword, true, formStartX, formWidth);
+            InputField("Password (if required)", "##syncshellpw", "Leave empty if none", ref _syncshellPassword, true, formStartX, formWidth);
         }
 
         ImGuiHelpers.ScaledDummy(8f);
@@ -146,8 +154,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
 
         using (ImRaii.Disabled(
                    _isJoining ||
-                   string.IsNullOrEmpty(_desiredSyncshellToJoin) ||
-                   string.IsNullOrEmpty(_syncshellPassword)))
+                   string.IsNullOrEmpty(_desiredSyncshellToJoin)))
         {
             if (_uiSharedService.IconTextButton(btnIcon, btnText))
             {
@@ -252,15 +259,18 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         else
             DrawPermissionMatchNote();
 
-        var windowHeight = ImGui.GetWindowSize().Y;
-        ImGui.SetCursorPosY(windowHeight - 50f);
+        var footerHeight = ImGui.GetFrameHeightWithSpacing()
+                           + ImGui.GetStyle().ItemSpacing.Y
+                           + (6f * ImGuiHelpers.GlobalScale);
+        var pinnedY = ImGui.GetWindowSize().Y - footerHeight - ImGui.GetStyle().WindowPadding.Y;
+        ImGui.SetCursorPosY(MathF.Max(ImGui.GetCursorPosY(), pinnedY));
 
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(6f);
 
         var btnText = $"Finalize and join {info.GroupAliasOrGID}";
 
-        var btnWidth = ImGui.CalcTextSize(btnText).X + 35f;
+        var btnWidth = ImGui.CalcTextSize(btnText).X + (35f * ImGuiHelpers.GlobalScale);
 
         ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - btnWidth);
 

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 
@@ -36,7 +36,8 @@ internal enum PairApplyMetricStage
 /// <summary> tracks apply timings and cancel or drop reasons per lane </summary>
 internal sealed class PairApplyMetricsTracker(
     ILogger logger,
-    Func<string> getLogIdentifier)
+    Func<string> getLogIdentifier,
+    Func<bool> isProfileEnabled)
 {
     private sealed class LaneMetrics
     {
@@ -122,7 +123,19 @@ internal sealed class PairApplyMetricsTracker(
 
     public PairApplyMetricScope BeginStage(PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
     {
+        if (!isProfileEnabled())
+            return default;
+
         return new PairApplyMetricScope(this, lane, applicationBase, stage);
+    }
+
+    public PairApplyProfileScope BeginProfile(PairApplyLane lane, Guid applicationBase)
+    {
+        if (!isProfileEnabled())
+            return default;
+
+        var profile = new OperationTimingProfile("pair apply", applicationBase);
+        return new PairApplyProfileScope(this, lane, applicationBase, profile);
     }
 
     public PairApplyMetricsInfo GetSnapshot()
@@ -152,6 +165,7 @@ internal sealed class PairApplyMetricsTracker(
     {
         var metrics = GetLaneMetrics(lane);
         metrics.RecordStageDuration(stage, elapsedMs);
+        OperationTimingProfile.Current?.RecordMilliseconds($"stage.{GetStageLabel(stage)}", elapsedMs);
         logger.LogTrace(
             "[BASE-{appBase}] Dispatch stage complete for {handler}: lane={lane}, stage={stage}, elapsedMs={elapsed}",
             applicationBase,
@@ -159,6 +173,17 @@ internal sealed class PairApplyMetricsTracker(
             lane,
             GetStageLabel(stage),
             elapsedMs);
+    }
+
+    private void LogProfile(PairApplyLane lane, Guid applicationBase, OperationTimingProfile profile)
+    {
+        logger.LogInformation(
+            "[BASE-{appBase}] Pair apply profile for {handler}: lane={lane}, total={totalMs:0.###}ms {summary}",
+            applicationBase,
+            getLogIdentifier(),
+            lane,
+            profile.ElapsedMs,
+            profile.FormatSummary());
     }
 
     private static PairApplyLaneMetricInfo CreateLaneSnapshot(string label, LaneMetrics metrics)
@@ -212,11 +237,11 @@ internal sealed class PairApplyMetricsTracker(
 
     internal readonly struct PairApplyMetricScope : IDisposable
     {
-        private readonly PairApplyMetricsTracker _owner;
+        private readonly PairApplyMetricsTracker? _owner;
         private readonly PairApplyLane _lane;
         private readonly Guid _applicationBase;
         private readonly PairApplyMetricStage _stage;
-        private readonly Stopwatch _stopwatch;
+        private readonly ValueStopwatch _stopwatch;
 
         public PairApplyMetricScope(PairApplyMetricsTracker owner, PairApplyLane lane, Guid applicationBase, PairApplyMetricStage stage)
         {
@@ -224,13 +249,37 @@ internal sealed class PairApplyMetricsTracker(
             _lane = lane;
             _applicationBase = applicationBase;
             _stage = stage;
-            _stopwatch = Stopwatch.StartNew();
+            _stopwatch = OperationTimingProfile.StartStopwatch();
         }
 
         public void Dispose()
         {
-            _stopwatch.Stop();
-            _owner.RecordStageDuration(_lane, _applicationBase, _stage, _stopwatch.ElapsedMilliseconds);
+            _owner?.RecordStageDuration(_lane, _applicationBase, _stage, _stopwatch.ElapsedMilliseconds);
+        }
+    }
+
+    internal readonly struct PairApplyProfileScope : IDisposable
+    {
+        private readonly PairApplyMetricsTracker? _owner;
+        private readonly PairApplyLane _lane;
+        private readonly Guid _applicationBase;
+        private readonly OperationTimingProfile? _profile;
+        private readonly IDisposable? _activation;
+
+        public PairApplyProfileScope(PairApplyMetricsTracker owner, PairApplyLane lane, Guid applicationBase, OperationTimingProfile profile)
+        {
+            _owner = owner;
+            _lane = lane;
+            _applicationBase = applicationBase;
+            _profile = profile;
+            _activation = OperationTimingProfile.Activate(profile);
+        }
+
+        public void Dispose()
+        {
+            _activation?.Dispose();
+            if (_owner is not null && _profile is not null)
+                _owner.LogProfile(_lane, _applicationBase, _profile);
         }
     }
 }

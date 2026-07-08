@@ -28,6 +28,7 @@ public sealed class PairHandlerFactory
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly ActorObjectService _actorObjectService;
+    private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly IFramework _framework;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly FileCacheManager _fileCacheManager;
@@ -44,7 +45,7 @@ public sealed class PairHandlerFactory
     private readonly LightlessConfigService _configService;
     private readonly BlacklistService _blacklistService;
     private readonly SoundActivityMonitor _soundActivityMonitor;
-
+    private readonly PairRedrawEventTracker _redrawEventTracker;
     internal PairHandlerFactory(
         ILoggerFactory loggerFactory,
         LightlessMediator mediator,
@@ -54,6 +55,7 @@ public sealed class PairHandlerFactory
         PluginWarningNotificationService pluginWarningNotificationManager,
         DalamudUtilService dalamudUtilService,
         ActorObjectService actorObjectService,
+        ActorDrawReadinessService actorDrawReadiness,
         IFramework framework,
         IHostApplicationLifetime lifetime,
         FileCacheManager fileCacheManager,
@@ -69,7 +71,8 @@ public sealed class PairHandlerFactory
         PapAnimationService papAnimationService,
         LightlessConfigService configService,
         BlacklistService blacklistService,
-        SoundActivityMonitor soundActivityMonitor)
+        SoundActivityMonitor soundActivityMonitor,
+        PairRedrawEventTracker redrawEventTracker)
     {
         _loggerFactory = loggerFactory;
         _mediator = mediator;
@@ -79,6 +82,7 @@ public sealed class PairHandlerFactory
         _pluginWarningNotificationManager = pluginWarningNotificationManager;
         _dalamudUtilService = dalamudUtilService;
         _actorObjectService = actorObjectService;
+        _actorDrawReadiness = actorDrawReadiness;
         _framework = framework;
         _lifetime = lifetime;
         _fileCacheManager = fileCacheManager;
@@ -95,6 +99,7 @@ public sealed class PairHandlerFactory
         _configService = configService;
         _blacklistService = blacklistService;
         _soundActivityMonitor = soundActivityMonitor;
+        _redrawEventTracker = redrawEventTracker;
     }
 
     public IPairHandler Create(Pair pair)
@@ -117,6 +122,7 @@ public sealed class PairHandlerFactory
             _dalamudUtilService,
             _framework,
             _actorObjectService,
+            _actorDrawReadiness,
             _lifetime,
             _fileCacheManager,
             _playerPerformanceConfigService,
@@ -131,6 +137,7 @@ public sealed class PairHandlerFactory
             _papAnimationService,
             _configService,
             _blacklistService,
-            _soundActivityMonitor);
+            _soundActivityMonitor,
+            _redrawEventTracker);
     }
 }

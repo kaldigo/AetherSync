@@ -67,7 +67,7 @@ public sealed class PenumbraTexture : PenumbraBase
                     return;
                 }
 
-                var gameObject = await DalamudUtil.CreateGameObjectAsync(player).ConfigureAwait(false);
+                var gameObject = await IpcTargetResolver.GetGameObjectAsync(DalamudUtil, player).ConfigureAwait(false);
                 if (gameObject == null)
                 {
                     return;

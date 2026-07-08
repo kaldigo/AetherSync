@@ -1,0 +1,268 @@
+using System.Collections.Concurrent;
+using LightlessSync.API.Data;
+using LightlessSync.FileCache;
+using LightlessSync.Utils;
+using Microsoft.Extensions.Logging;
+
+namespace LightlessSync.Services.TextureCompression;
+
+public sealed class TextureDownloadOptimizationService
+{
+    private readonly ILogger<TextureDownloadOptimizationService> _logger;
+    private readonly FileCacheManager _fileCacheManager;
+    private readonly TextureDerivedCacheService _derivedCacheService;
+    private readonly TextureDownscaleService _downscaleService;
+
+    public TextureDownloadOptimizationService(
+        ILogger<TextureDownloadOptimizationService> logger,
+        FileCacheManager fileCacheManager,
+        TextureDerivedCacheService derivedCacheService,
+        TextureDownscaleService downscaleService)
+    {
+        _logger = logger;
+        _fileCacheManager = fileCacheManager;
+        _derivedCacheService = derivedCacheService;
+        _downscaleService = downscaleService;
+    }
+
+    public TextureDownloadOptimizationSession CreateSession(IEnumerable<FileReplacementData> replacements, bool scheduleTextures)
+        => new(this, scheduleTextures ? BuildTextureLookup(replacements) : []);
+
+    internal bool HasEnabledTextureProcessing
+        => _downscaleService.HasEnabledTextureProcessing;
+
+    internal IReadOnlyList<string> TrackStoredMaterial(string gamePath, string filePath)
+        => _downscaleService.TrackStoredMaterial(gamePath, filePath);
+
+    internal void ScheduleTexture(string hash, string filePath, string gamePath, CancellationToken token, string source)
+        => ScheduleTexture(hash, filePath, gamePath, mapKindOverride: null, token, source);
+
+    private void ScheduleTexture(
+        string hash,
+        string filePath,
+        string gamePath,
+        TextureMapKind? mapKindOverride,
+        CancellationToken token,
+        string source)
+    {
+        if (!AssetPathClassifier.IsTexturePath(gamePath))
+            return;
+
+        var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, gamePath, mapKindOverride);
+        if (decision.ShouldSchedule)
+        {
+            _downscaleService.ScheduleDownscale(hash, filePath, gamePath, decision.MapKind, token);
+            return;
+        }
+
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "Skipping {Source} texture processing for {Hash}; {Reason} ({Decision})",
+                source,
+                hash,
+                decision.Reason,
+                decision.Kind);
+        }
+    }
+
+    internal void AddMaterialTextureCandidates(
+        IReadOnlyList<string> texturePaths,
+        IReadOnlyDictionary<string, List<TextureReference>> textureLookup,
+        ConcurrentDictionary<string, PendingTextureReference> pendingTextures)
+    {
+        if (texturePaths.Count == 0 || textureLookup.Count == 0)
+            return;
+
+        foreach (var texturePath in texturePaths)
+        {
+            if (!textureLookup.TryGetValue(TextureMapKindResolver.NormalizeLookupPath(texturePath), out var references))
+                continue;
+
+            foreach (var reference in references)
+            {
+                if (TryResolveTextureSourcePath(reference.Hash, out var sourcePath))
+                    AddPendingTexture(pendingTextures, reference.Hash, sourcePath, reference.GamePath, "material index");
+            }
+        }
+    }
+
+    private bool TryResolveTextureSourcePath(string hash, out string path)
+    {
+        path = string.Empty;
+        if (string.IsNullOrWhiteSpace(hash))
+            return false;
+
+        var cachePath = _fileCacheManager.GetCacheFilePath(hash, "tex");
+        var preferredPath = _derivedCacheService.GetPreferredPath(hash, cachePath);
+        if (!string.IsNullOrWhiteSpace(preferredPath) && File.Exists(preferredPath))
+        {
+            path = preferredPath;
+            return true;
+        }
+
+        if (!File.Exists(cachePath))
+            return false;
+
+        path = cachePath;
+        return true;
+    }
+
+    private static Dictionary<string, List<TextureReference>> BuildTextureLookup(IEnumerable<FileReplacementData> replacements)
+    {
+        Dictionary<string, List<TextureReference>> lookup = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var replacement in replacements)
+        {
+            if (string.IsNullOrWhiteSpace(replacement.Hash))
+                continue;
+
+            foreach (var gamePath in replacement.GamePaths ?? [])
+            {
+                if (!AssetPathClassifier.IsTexturePath(gamePath))
+                    continue;
+
+                var normalizedPath = TextureMapKindResolver.NormalizeLookupPath(gamePath);
+                if (string.IsNullOrEmpty(normalizedPath))
+                    continue;
+
+                if (!lookup.TryGetValue(normalizedPath, out var references))
+                    lookup[normalizedPath] = references = [];
+
+                if (!references.Any(reference => string.Equals(reference.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase)))
+                    references.Add(new TextureReference(replacement.Hash, gamePath));
+            }
+        }
+
+        return lookup;
+    }
+
+    internal void SchedulePendingTexture(PendingTextureReference pending, CancellationToken token)
+    {
+        var sourcePath = TryResolveTextureSourcePath(pending.Hash, out var resolvedPath)
+            ? resolvedPath
+            : pending.FilePath;
+        var (gamePath, mapKind) = ResolvePendingMapKind(pending, sourcePath);
+        ScheduleTexture(pending.Hash, sourcePath, gamePath, mapKind, token, pending.Source);
+    }
+
+    private (string GamePath, TextureMapKind MapKind) ResolvePendingMapKind(PendingTextureReference pending, string sourcePath)
+    {
+        var selectedPath = pending.GamePaths.FirstOrDefault() ?? string.Empty;
+        var selectedKind = TextureMapKind.Unknown;
+        var hasUnknownKind = false;
+
+        foreach (var gamePath in pending.GamePaths)
+        {
+            var kind = _downscaleService.DetermineMapKind(gamePath, sourcePath);
+            if (kind == TextureMapKind.Unknown)
+            {
+                hasUnknownKind = true;
+                continue;
+            }
+
+            if (selectedKind == TextureMapKind.Unknown)
+            {
+                selectedPath = gamePath;
+                selectedKind = kind;
+                continue;
+            }
+
+            if (selectedKind != kind)
+                return (sourcePath, TextureMapKind.Unknown);
+        }
+
+        if (hasUnknownKind && pending.GamePaths.Length > 1)
+            return (sourcePath, TextureMapKind.Unknown);
+
+        return (selectedPath, selectedKind);
+    }
+
+    internal void AddPendingTexture(
+        ConcurrentDictionary<string, PendingTextureReference> pendingTextures,
+        string hash,
+        string filePath,
+        string gamePath,
+        string source)
+    {
+        if (!AssetPathClassifier.IsTexturePath(gamePath))
+            return;
+
+        var pending = PendingTextureReference.Create(hash, filePath, gamePath, source);
+        pendingTextures.AddOrUpdate(hash, pending, (_, existing) => existing.Add(filePath, gamePath, source));
+    }
+
+    internal readonly record struct TextureReference(string Hash, string GamePath);
+    internal readonly record struct PendingTextureReference(string Hash, string FilePath, string Source, string[] GamePaths)
+    {
+        public static PendingTextureReference Create(string hash, string filePath, string gamePath, string source)
+            => new(hash, filePath, source, [gamePath]);
+
+        public PendingTextureReference Add(string filePath, string gamePath, string source)
+        {
+            var paths = GamePaths.Any(path => string.Equals(path, gamePath, StringComparison.OrdinalIgnoreCase))
+                ? GamePaths
+                : [.. GamePaths, gamePath];
+            var sourceLabel = string.Equals(Source, source, StringComparison.OrdinalIgnoreCase)
+                ? Source
+                : "session";
+            var selectedPath = File.Exists(filePath) ? filePath : FilePath;
+            return new PendingTextureReference(Hash, selectedPath, sourceLabel, paths);
+        }
+    }
+}
+
+public sealed class TextureDownloadOptimizationSession
+{
+    private readonly TextureDownloadOptimizationService _service;
+    private readonly IReadOnlyDictionary<string, List<TextureDownloadOptimizationService.TextureReference>> _textureLookup;
+    private readonly ConcurrentDictionary<string, TextureDownloadOptimizationService.PendingTextureReference> _pendingTextures = new(StringComparer.OrdinalIgnoreCase);
+
+    internal TextureDownloadOptimizationSession(
+        TextureDownloadOptimizationService service,
+        IReadOnlyDictionary<string, List<TextureDownloadOptimizationService.TextureReference>> textureLookup)
+    {
+        _service = service;
+        _textureLookup = textureLookup;
+    }
+
+    private bool IsActive => _textureLookup.Count > 0;
+
+    public void ScheduleTexture(string hash, string filePath, string gamePath, CancellationToken token, string source)
+    {
+        if (!token.IsCancellationRequested && IsActive && _service.HasEnabledTextureProcessing)
+            AddPendingTexture(hash, filePath, gamePath, source);
+    }
+
+    public void TrackStoredFile(string hash, string filePath, string gamePath, CancellationToken token)
+    {
+        if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing)
+            return;
+
+        var materialTextures = _service.TrackStoredMaterial(gamePath, filePath);
+
+        AddPendingTexture(hash, filePath, gamePath, "queued");
+        _service.AddMaterialTextureCandidates(materialTextures, _textureLookup, _pendingTextures);
+    }
+
+    public void Flush(CancellationToken token)
+    {
+        if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing || _pendingTextures.Count == 0)
+            return;
+
+        foreach (var hash in _pendingTextures.Keys.ToArray())
+        {
+            if (token.IsCancellationRequested)
+                return;
+
+            if (!_pendingTextures.TryRemove(hash, out var pending))
+                continue;
+
+            _service.SchedulePendingTexture(pending, token);
+        }
+    }
+
+    private void AddPendingTexture(string hash, string filePath, string gamePath, string source)
+    {
+        _service.AddPendingTexture(_pendingTextures, hash, filePath, gamePath, source);
+    }
+}

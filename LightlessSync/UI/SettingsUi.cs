@@ -60,6 +60,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         0.06f,
         0.8f,
         SettingsMainRippleLayers);
+
+    private static readonly Vector4 SettingsSidebarPanelColor = new(0.10f, 0.10f, 0.12f, 0.82f);
     private readonly DotBackdropRenderer _sidebarDotBackdropRenderer = new();
     private readonly DotBackdropRenderer _infoColumnDotBackdropRenderer = new();
 
@@ -130,6 +132,8 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         [
             new("Warnings", "Warnings"),
             new("Auto Pause", "Auto Pause"),
+            new("Auto Pause Timing", "Auto Pause Timing"),
+            new("Auto Height Pause", "Auto Height Pause"),
             new("Texture Optimization", "Texture Optimization"),
             new("Model Optimization", "Model Optimization"),
             new("Whitelisted UIDs", "Whitelisted UIDs"),
@@ -899,26 +903,71 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
                 new Vector2(width, height),
                 contentInset,
                 UIColors.Get("LightlessPurple").WithAlpha(0.20f),
-                () =>
-                {
-                    var nodes = BuildSelectionListNodes();
-                    var style = new SelectionListStyle(
-                        new Vector4(0.68f, 0.68f, 0.72f, 0.92f),
-                        ImGuiColors.DalamudWhite with { W = 0.98f },
-                        ImGuiColors.DalamudWhite with { W = 0.92f },
-                        new Vector4(0.72f, 0.72f, 0.76f, 0.92f),
-                        UIColors.Get("LightlessPurpleActive"),
-                        UIColors.Get("LightlessPurple").WithAlpha(0.28f),
-                        UIColors.Get("LightlessPurple").WithAlpha(0.08f));
-                    var result = SelectionList.Draw("settings-selection-list", nodes, style);
-                    HandleSelectionListResult(result);
-                });
+                DrawSidebarSelectionList);
         }
         finally
         {
             ImGui.PopStyleColor(2);
             ImGui.PopStyleVar(3);
         }
+    }
+
+    /// <summary>
+    /// Draws backdraw for the sidebar selection list
+    /// </summary>
+    private void DrawSidebarSelectionList()
+    {
+        var nodes = BuildSelectionListNodes();
+        var style = new SelectionListStyle(
+            new Vector4(0.68f, 0.68f, 0.72f, 0.92f),
+            ImGuiColors.DalamudWhite with { W = 0.98f },
+            ImGuiColors.DalamudWhite with { W = 0.92f },
+            new Vector4(0.72f, 0.72f, 0.76f, 0.92f),
+            UIColors.Get("LightlessPurpleActive"),
+            UIColors.Get("LightlessPurple").WithAlpha(0.28f),
+            UIColors.Get("LightlessPurple").WithAlpha(0.08f));
+
+        if (!_configService.Current.ShowSettingsSidebarPanel)
+        {
+            HandleSelectionListResult(SelectionList.Draw("settings-selection-list", nodes, style));
+            return;
+        }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var rounding = 7f * scale;
+        var verticalPadding = 8f * scale;
+        var leftPadding = 8f * scale;
+        var drawList = ImGui.GetWindowDrawList();
+        var panelMin = ImGui.GetCursorScreenPos();
+        var panelWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+
+        drawList.ChannelsSplit(2);
+        drawList.ChannelsSetCurrent(1);
+
+        SelectionListResult result;
+        using (ImRaii.Group())
+        {
+            ImGui.Dummy(new Vector2(0f, verticalPadding));
+            ImGui.Indent(leftPadding);
+            result = SelectionList.Draw("settings-selection-list", nodes, style);
+            ImGui.Unindent(leftPadding);
+            ImGui.Dummy(new Vector2(0f, verticalPadding * 0.5f));
+        }
+
+        var panelMax = new Vector2(panelMin.X + panelWidth, ImGui.GetItemRectMax().Y);
+
+        drawList.ChannelsSetCurrent(0);
+        drawList.AddRectFilled(panelMin, panelMax, ImGui.GetColorU32(SettingsSidebarPanelColor), rounding);
+        drawList.AddRect(
+            panelMin,
+            panelMax,
+            ImGui.GetColorU32(UIColors.Get("LightlessPurple").WithAlpha(0.28f)),
+            rounding,
+            ImDrawFlags.None,
+            1f * scale);
+        drawList.ChannelsMerge();
+
+        HandleSelectionListResult(result);
     }
 
     private void DrawPatternedInsetColumn(

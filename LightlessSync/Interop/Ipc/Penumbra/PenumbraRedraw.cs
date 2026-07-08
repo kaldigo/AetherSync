@@ -1,4 +1,3 @@
-using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
@@ -63,16 +62,24 @@ public sealed class PenumbraRedraw : PenumbraBase
 
     public async Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
-        if (!IsAvailable || DalamudUtil.IsZoning)
+        if (!IsAvailable)
         {
+            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: Penumbra IPC unavailable", applicationId);
+            return;
+        }
+
+        if (DalamudUtil.IsZoning)
+        {
+            logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: zoning", applicationId);
             return;
         }
 
         token.ThrowIfCancellationRequested();
         await DalamudUtil.RunOnFrameworkThread(() =>
         {
-            if (handler.GetGameObject() is not ICharacter chara)
+            if (!IpcTargetResolver.TryGetCharacter(handler, out var chara))
             {
+                logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);
                 return;
             }
 

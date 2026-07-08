@@ -79,8 +79,14 @@ namespace LightlessSync.Utils
         }
 
         public static bool IsReadable(nint addr, nuint size)
+            => TryGetReadableRegionSize(addr, size, out nuint readableSize)
+            && readableSize >= size;
+
+        public static bool TryGetReadableRegionSize(nint addr, nuint maxSize, out nuint readableSize)
         {
-            if (addr == 0 || size == 0) return false;
+            readableSize = 0;
+            if (addr == 0 || maxSize == 0)
+                return false;
 
             if (VirtualQuery(addr, out var mbi, (nuint)Marshal.SizeOf<MemoryBasicInformation>()) == 0)
                 return false;
@@ -91,21 +97,53 @@ namespace LightlessSync.Utils
 
             if (mbi.State != Commit) return false;
             if ((mbi.Protect & PageGuard) != 0) return false;
-            if (mbi.Protect == NoAccess) return false;
+            if ((mbi.Protect & NoAccess) != 0) return false;
 
-            ulong start = (ulong)addr;
-            ulong end = start + size - 1;
-            ulong r0 = (ulong)mbi.BaseAddress;
-            ulong r1 = r0 + mbi.RegionSize - 1;
+            nuint start = (nuint)addr;
+            nuint regionBase = (nuint)mbi.BaseAddress;
+            if (mbi.RegionSize == 0 || start < regionBase)
+                return false;
 
-            return start >= r0 && end <= r1;
+            nuint offset = start - regionBase;
+            if (offset >= mbi.RegionSize)
+                return false;
+
+            readableSize = mbi.RegionSize - offset;
+            if (readableSize > maxSize)
+                readableSize = maxSize;
+
+            return readableSize > 0;
         }
 
-        public static unsafe bool TryReadBytes(nint addr, bool isWine, Span<byte> destination)
+        public static bool TryReadBytes(nint addr, bool isWine, Span<byte> destination)
         {
             if (destination.Length == 0) return false;
             if (!LooksLikePtr(addr, isWine)) return false;
 
+            return TryReadProcessBytes(addr, destination);
+        }
+
+        public static bool TryReadUnalignedBytes(nint addr, Span<byte> destination)
+        {
+            if (addr == 0 || destination.Length == 0)
+                return false;
+
+            return TryReadProcessBytes(addr, destination);
+        }
+
+        public static bool TryReadUnaligned<T>(nint addr, out T value) where T : unmanaged
+        {
+            value = default;
+            Span<byte> buf = stackalloc byte[Marshal.SizeOf<T>()];
+            if (!TryReadUnalignedBytes(addr, buf))
+                return false;
+
+            value = MemoryMarshal.Read<T>(buf);
+            return true;
+        }
+
+        private static unsafe bool TryReadProcessBytes(nint addr, Span<byte> destination)
+        {
             fixed (byte* pDest = destination)
             {
                 return ReadProcessMemory(
@@ -123,12 +161,7 @@ namespace LightlessSync.Utils
             value = default;
             if (!LooksLikePtr(addr, isWine)) return false;
 
-            Span<byte> buf = stackalloc byte[Marshal.SizeOf<T>()];
-            if (!TryReadBytes(addr, isWine, buf))
-                return false;
-
-            value = MemoryMarshal.Read<T>(buf);
-            return true;
+            return TryReadUnaligned(addr, out value);
         }
 
         public static string Utf8Z(ReadOnlySpan<byte> bytes)

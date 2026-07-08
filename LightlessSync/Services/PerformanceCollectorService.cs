@@ -1,10 +1,11 @@
 ﻿using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace LightlessSync.Services;
@@ -24,94 +25,122 @@ public sealed class PerformanceCollectorService : IHostedService
         _lightlessConfigService = lightlessConfigService;
     }
 
-    public T LogPerformance<T>(object sender, LightlessInterpolatedStringHandler counterName, Func<T> func, int maxEntries = 10000)
+    internal bool IsLoggingEnabled => _lightlessConfigService.Current.LogPerformance;
+
+    public T LogPerformance<T>(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<T> func,
+        int maxEntries = 10000)
     {
-        if (!_lightlessConfigService.Current.LogPerformance) return func.Invoke();
+        if (!IsLoggingEnabled)
+            return func.Invoke();
 
-        var cn = BuildCounterName(sender, counterName);
-        var list = GetCounterList(cn, maxEntries);
+        return Measure(BuildCounterName(sender, counterName), maxEntries, func);
+    }
 
-        var stopwatch = Stopwatch.StartNew();
+    public Task LogPerformanceAsync(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<Task> func,
+        int maxEntries = 10000)
+    {
+        if (!IsLoggingEnabled)
+            return func.Invoke();
+
+        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
+    }
+
+    private async Task LogPerformanceAsync(object sender, string counterName, Func<Task> func, int maxEntries)
+    {
+        await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
+    }
+
+    public Task<T> LogPerformanceAsync<T>(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Func<Task<T>> func,
+        int maxEntries = 10000)
+    {
+        if (!IsLoggingEnabled)
+            return func.Invoke();
+
+        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
+    }
+
+    private async Task<T> LogPerformanceAsync<T>(object sender, string counterName, Func<Task<T>> func, int maxEntries)
+    {
+        return await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
+    }
+
+    public void LogPerformance(
+        object sender,
+        [InterpolatedStringHandlerArgument("")]
+        LightlessInterpolatedStringHandler counterName,
+        Action act,
+        int maxEntries = 10000)
+    {
+        if (!IsLoggingEnabled) { act.Invoke(); return; }
+
+        Measure(BuildCounterName(sender, counterName), maxEntries, act);
+    }
+
+    private T Measure<T>(string counterName, int maxEntries, Func<T> func)
+    {
+        var list = GetCounterList(counterName, maxEntries);
+        var stopwatch = OperationTimingProfile.StartStopwatch();
         try
         {
             return func.Invoke();
         }
         finally
         {
-            stopwatch.Stop();
-            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
+            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
         }
     }
 
-    public Task LogPerformanceAsync(object sender, LightlessInterpolatedStringHandler counterName, Func<Task> func, int maxEntries = 10000)
+    private void Measure(string counterName, int maxEntries, Action act)
     {
-        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
-    }
-
-    private async Task LogPerformanceAsync(object sender, string counterName, Func<Task> func, int maxEntries)
-    {
-        if (!_lightlessConfigService.Current.LogPerformance)
-        {
-            await func.Invoke().ConfigureAwait(false);
-            return;
-        }
-
-        var cn = BuildCounterName(sender, counterName);
-        var list = GetCounterList(cn, maxEntries);
-
-        var stopwatch = Stopwatch.StartNew();
-        try
-        {
-            await func.Invoke().ConfigureAwait(false);
-        }
-        finally
-        {
-            stopwatch.Stop();
-            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
-        }
-    }
-
-    public Task<T> LogPerformanceAsync<T>(object sender, LightlessInterpolatedStringHandler counterName, Func<Task<T>> func, int maxEntries = 10000)
-    {
-        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
-    }
-
-    private async Task<T> LogPerformanceAsync<T>(object sender, string counterName, Func<Task<T>> func, int maxEntries)
-    {
-        if (!_lightlessConfigService.Current.LogPerformance)
-            return await func.Invoke().ConfigureAwait(false);
-
-        var cn = BuildCounterName(sender, counterName);
-        var list = GetCounterList(cn, maxEntries);
-
-        var stopwatch = Stopwatch.StartNew();
-        try
-        {
-            return await func.Invoke().ConfigureAwait(false);
-        }
-        finally
-        {
-            stopwatch.Stop();
-            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
-        }
-    }
-
-    public void LogPerformance(object sender, LightlessInterpolatedStringHandler counterName, Action act, int maxEntries = 10000)
-    {
-        if (!_lightlessConfigService.Current.LogPerformance) { act.Invoke(); return; }
-
-        var cn = BuildCounterName(sender, counterName);
-        var list = GetCounterList(cn, maxEntries);
-
-        var stopwatch = Stopwatch.StartNew();
+        var list = GetCounterList(counterName, maxEntries);
+        var stopwatch = OperationTimingProfile.StartStopwatch();
         try
         {
             act.Invoke();
         }
         finally
         {
-            stopwatch.Stop();
-            RecordCounterElapsed(cn, list, stopwatch.Elapsed);
+            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
+        }
+    }
+
+    private async Task<T> MeasureAsync<T>(string counterName, int maxEntries, Func<Task<T>> func)
+    {
+        var list = GetCounterList(counterName, maxEntries);
+        var stopwatch = OperationTimingProfile.StartStopwatch();
+        try
+        {
+            return await func.Invoke().ConfigureAwait(false);
+        }
+        finally
+        {
+            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
+        }
+    }
+
+    private async Task MeasureAsync(string counterName, int maxEntries, Func<Task> func)
+    {
+        var list = GetCounterList(counterName, maxEntries);
+        var stopwatch = OperationTimingProfile.StartStopwatch();
+        try
+        {
+            await func.Invoke().ConfigureAwait(false);
+        }
+        finally
+        {
+            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
         }
     }
 
@@ -130,10 +159,7 @@ public sealed class PerformanceCollectorService : IHostedService
 
     private RollingList<(TimeOnly, long)> GetCounterList(string cn, int maxEntries)
     {
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-            list = PerformanceCounters[cn] = new(maxEntries);
-
-        return list;
+        return PerformanceCounters.GetOrAdd(cn, static (_, count) => new RollingList<(TimeOnly, long)>(count), maxEntries);
     }
 
     private void RecordCounterElapsed(string cn, RollingList<(TimeOnly, long)> list, TimeSpan elapsed)

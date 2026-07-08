@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.FreyjaUI;
@@ -264,6 +265,7 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
         var maxParallelDownloads = cfg.ParallelDownloads;
+        var downloadDecompressionConcurrency = TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(cfg.DownloadDecompressionConcurrency);
         var maxParallelUploads = cfg.ParallelUploads;
 
         SetCardContentStart(layout.ContentStartX);
@@ -278,6 +280,24 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Controls how many download slots can be active at once.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        if (UiSharedService.SliderInt(
+                "Download Decompression Workers##transfer",
+                ref downloadDecompressionConcurrency,
+                TransferConcurrencyLimits.MinDownloadDecompressionConcurrency,
+                TransferConcurrencyLimits.MaxDownloadDecompressionConcurrency))
+        {
+            cfg.DownloadDecompressionConcurrency = downloadDecompressionConcurrency;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "Controls how many downloaded files may decode or transcode at the same time.",
+            "Higher values can finish many files sooner, but use more CPU while decompression is active.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);
@@ -759,16 +779,16 @@ public sealed class TransfersSettingsTab
 
     private void DrawBlockedTransfersPage()
     {
-        const string title = "Forbidden transfers";
+        const string title = "Blocked transfers";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
-        var blockedTransfers = _ctx.FileTransferOrchestrator.ForbiddenTransfers;
+        var blockedTransfers = _ctx.FileTransferOrchestrator.GetForbiddenTransfersSnapshot();
 
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            "Files that creators marked as forbidden for Lightless transfer appear here.",
-            "Local file paths mean uploads were blocked. Hashes mean downloads were blocked. Acquire the mod through other means instead.");
+            "Files that cannot be transferred through Lightless appear here.",
+            "Local file paths mean uploads were blocked. Hashes mean downloads were blocked. Acquire the mod through other means or reduce files that exceed the upload limit.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         if (blockedTransfers.Count == 0)
@@ -781,7 +801,7 @@ public sealed class TransfersSettingsTab
             DrawTransferTable(2, "BlockedTransfersTable", () =>
             {
                 ImGui.TableSetupColumn("Hash/Filename", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Forbidden by", ImGuiTableColumnFlags.WidthFixed, 220f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Reason", ImGuiTableColumnFlags.WidthFixed, 220f * ImGuiHelpers.GlobalScale);
                 ImGui.TableHeadersRow();
 
                 foreach (var item in blockedTransfers)

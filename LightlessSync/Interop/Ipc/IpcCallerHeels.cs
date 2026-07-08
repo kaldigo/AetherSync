@@ -71,29 +71,35 @@ public sealed class IpcCallerHeels : IpcServiceBase
     public async Task RestoreOffsetForPlayerAsync(IntPtr character)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj != null)
-            {
-                _logger.LogTrace("Restoring Heels data to {chara}", character.ToString("X"));
-                _heelsUnregisterPlayer.InvokeAction(gameObj.ObjectIndex);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => RestoreOffsetForPlayerOnFrameworkThread(character)).ConfigureAwait(false);
     }
 
     public async Task SetOffsetForPlayerAsync(IntPtr character, string data)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() =>
-        {
-            var gameObj = _dalamudUtil.CreateGameObject(character);
-            if (gameObj != null)
-            {
-                _logger.LogTrace("Applying Heels data to {chara}", character.ToString("X"));
-                _heelsRegisterPlayer.InvokeAction(gameObj.ObjectIndex, data);
-            }
-        }).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(() => SetOffsetForPlayerOnFrameworkThread(character, data)).ConfigureAwait(false);
+    }
+
+    internal void RestoreOffsetForPlayerOnFrameworkThread(IntPtr character)
+    {
+        if (!APIAvailable) return;
+
+        if (!IpcTargetResolver.TryGetGameObjectIndex(_dalamudUtil, character, out var objectIndex))
+            return;
+
+        _logger.LogTrace("Restoring Heels data to {chara}", character.ToString("X"));
+        _heelsUnregisterPlayer.InvokeAction(objectIndex);
+    }
+
+    internal void SetOffsetForPlayerOnFrameworkThread(IntPtr character, string data)
+    {
+        if (!APIAvailable) return;
+
+        if (!IpcTargetResolver.TryGetGameObjectIndex(_dalamudUtil, character, out var objectIndex))
+            return;
+
+        _logger.LogTrace("Applying Heels data to {chara}", character.ToString("X"));
+        _heelsRegisterPlayer.InvokeAction(objectIndex, data);
     }
 
     protected override void Dispose(bool disposing)

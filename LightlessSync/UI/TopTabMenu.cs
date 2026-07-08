@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
@@ -11,26 +12,24 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Objects.UI;
-using LightlessSync.UI.Models;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Style;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using System.Numerics;
 
 namespace LightlessSync.UI;
 
-public class TopTabMenu
+public sealed class TopTabMenu : IDisposable
 {
     private readonly ApiController _apiController;
 
     private readonly LightlessMediator _lightlessMediator;
 
     private readonly PairRequestService _pairRequestService;
-    private readonly DalamudUtilService _dalamudUtilService;
     private readonly BlacklistService _blacklistService;
     private readonly LightFinderService _lightFinderService;
     private readonly LightFinderScannerService _lightFinderScannerService;
+    private readonly ITextureProvider _textureProvider;
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
     private readonly UiSharedService _uiSharedService;
     private readonly ChatConfigService _chatConfigService;
@@ -38,32 +37,38 @@ public class TopTabMenu
     private readonly Func<bool> _isCompactChatOpen;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
+    private readonly DotBackdropRenderer _filterInputDotRenderer = new();
+    private readonly DotBackdropRenderer _filterButtonDotRenderer = new();
     private string _filter = string.Empty;
     private int _globalControlCountdown = 0;
     private float _pairRequestsHeight = 150f;
     private string _pairToAdd = string.Empty;
-    private ulong _cachedCid;
-    private string _cachedCidHash = string.Empty;
     private Vector2 _sidebarPopupAnchor;
 
     private SelectedTab _selectedTab = SelectedTab.None;
     private PairCollectionView? _currentSnapshot;
     private const string CompactSidebarPopupId = "##compact_sidebar_popup";
 
-    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, Action toggleCompactChat, Func<bool> isCompactChatOpen, Func<CompactUiSidebarPosition> getCompactSidebarPosition)
+    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, ITextureProvider textureProvider, Action toggleCompactChat, Func<bool> isCompactChatOpen, Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
         _lightlessMediator = lightlessMediator;
         _apiController = apiController;
         _pairRequestService = pairRequestService;
-        _dalamudUtilService = dalamudUtilService;
         _uiSharedService = uiSharedService;
         _lightFinderService = lightFinderService;
         _lightFinderScannerService = lightFinderScannerService;
         _blacklistService = blacklistService;
         _chatConfigService = chatConfigService;
+        _textureProvider = textureProvider;
         _toggleCompactChat = toggleCompactChat;
         _isCompactChatOpen = isCompactChatOpen;
         _getCompactSidebarPosition = getCompactSidebarPosition;
+    }
+
+    public void Dispose()
+    {
+        _filterInputDotRenderer.Dispose();
+        _filterButtonDotRenderer.Dispose();
     }
 
     private enum SelectedTab
@@ -75,6 +80,8 @@ public class TopTabMenu
         UserConfig,
         Settings
     }
+
+    private readonly record struct SyncshellMenuCounts(int Owned, int Total);
 
     public string Filter
     {
@@ -338,7 +345,7 @@ public class TopTabMenu
 
     private void DrawSidebarInternal()
     {
-        var requestCount = _pairRequestService.GetActiveRequests().Count;
+        var requestCount = _pairRequestService.GetActiveRequestCount();
         var nearbyCount = GetNearbySyncshellCount();
 
         ImGuiHelpers.ScaledDummy(0.25f);
@@ -396,16 +403,6 @@ public class TopTabMenu
             FontAwesomeIcon.UserCog,
             "Your User Menu");
         DrawSidebarSeparator();
-
-#if DEBUG
-        DrawSidebarActionButton(
-            "lightless_objects",
-            FontAwesomeIcon.Cube,
-            "Lightless Objects",
-            false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(EditorWindow))));
-        DrawSidebarSeparator();
-#endif
 
         DrawSidebarActionButton(
             "settings",
@@ -590,11 +587,7 @@ public class TopTabMenu
         var buttonOffsetX = MathF.Max(0f, (contentWidth - buttonSize.X) * 0.5f);
         var rounding = 10f * scale;
         var iconText = icon.ToIconString();
-        Vector2 iconSize;
-        using (_uiSharedService.IconFont.Push())
-        {
-            iconSize = ImGui.CalcTextSize(iconText);
-        }
+        var iconSize = _uiSharedService.GetIconSize(icon);
 
         using var pushId = ImRaii.PushId(id);
         ImGui.SetCursorPosX(contentMinX + buttonOffsetX);
@@ -708,13 +701,13 @@ public class TopTabMenu
 
     private void DrawIncomingPairRequests(float availableWidth)
     {
-        var requests = _pairRequestService.GetActiveRequests();
-        var count = requests.Count;
+        var count = _pairRequestService.GetActiveRequestCount();
         if (count == 0)
         {
             return;
         }
 
+        var requests = _pairRequestService.GetActiveRequests();
         var label = $"Incoming Pair Requests - {count}##IncomingPairRequestsHeader";
 
         using (ImRaii.PushColor(ImGuiCol.Header, UIColors.Get("LightlessPurple")))
@@ -925,7 +918,7 @@ public class TopTabMenu
         var frameHeight = ImGui.GetFrameHeight();
         var inputWidth = MathF.Max(1f, availableWidth - buttonSize - spacingX);
         var inputRectMin = ImGui.GetCursorScreenPos();
-        DrawFilterControlPattern(inputRectMin, new Vector2(inputWidth, frameHeight));
+        DrawFilterControlPattern(_filterInputDotRenderer, inputRectMin, new Vector2(inputWidth, frameHeight));
 
         using var frameBg = ImRaii.PushColor(ImGuiCol.FrameBg, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
         using var frameBgHovered = ImRaii.PushColor(ImGuiCol.FrameBgHovered, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
@@ -945,7 +938,7 @@ public class TopTabMenu
         var disableClear = string.IsNullOrEmpty(Filter);
         using var disabled = ImRaii.Disabled(disableClear);
         var buttonRectMin = ImGui.GetCursorScreenPos();
-        DrawFilterControlPattern(buttonRectMin, new Vector2(buttonSize, frameHeight));
+        DrawFilterControlPattern(_filterButtonDotRenderer, buttonRectMin, new Vector2(buttonSize, frameHeight));
         using var buttonBg = ImRaii.PushColor(ImGuiCol.Button, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
         using var buttonBgHovered = ImRaii.PushColor(ImGuiCol.ButtonHovered, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
         using var buttonBgActive = ImRaii.PushColor(ImGuiCol.ButtonActive, ImGui.ColorConvertFloat4ToU32(Vector4.Zero));
@@ -961,42 +954,25 @@ public class TopTabMenu
             enabled: !disableClear);
     }
 
-    private void DrawFilterControlPattern(Vector2 rectMin, Vector2 size)
+    private void DrawFilterControlPattern(DotBackdropRenderer renderer, Vector2 rectMin, Vector2 size)
     {
         if (size.X <= 0f || size.Y <= 0f)
         {
             return;
         }
 
-        var scale = ImGuiHelpers.GlobalScale;
-        var inset = new Vector2(6f * scale, 5f * scale);
-        var spacing = 8f * scale;
-        var radius = MathF.Max(0.55f, 0.72f * scale);
-        var patternMin = rectMin + inset;
-        var patternMax = rectMin + size - inset;
-
-        if (patternMax.X <= patternMin.X || patternMax.Y <= patternMin.Y)
-        {
-            return;
-        }
-
-        var drawList = ImGui.GetWindowDrawList();
-        var dotColor = UIColors.Get("LightlessGrey").WithAlpha(0.16f);
-
-        drawList.PushClipRect(patternMin, patternMax, true);
-
-        var startX = MathF.Ceiling(patternMin.X / spacing) * spacing;
-        var startY = MathF.Ceiling(patternMin.Y / spacing) * spacing;
-
-        for (float y = startY; y < patternMax.Y; y += spacing)
-        {
-            for (float x = startX; x < patternMax.X; x += spacing)
+        renderer.DrawCached(
+            ImGui.GetWindowDrawList(),
+            rectMin,
+            size,
+            new DotBackdropStyle(UIColors.Get("LightlessGrey").WithAlpha(0.16f))
             {
-                drawList.AddCircleFilled(new Vector2(x, y), radius, ImGui.GetColorU32(dotColor), 8);
-            }
-        }
-
-        drawList.PopClipRect();
+                Inset = 6f,
+                RowSpacing = 7f,
+                Spacing = 8f,
+                Radius = 0.72f
+            },
+            _textureProvider);
     }
 
     private static void RegisterFilterControlBorder(Vector2 rectMin, Vector2 rectMax, bool hovered, bool active, bool enabled = true)
@@ -1279,10 +1255,9 @@ public class TopTabMenu
     private void DrawSyncshellMenu(float availableWidth, float spacingX)
     {
         var buttonX = (availableWidth - (spacingX)) / 2f;
+        var counts = GetSyncshellMenuCounts();
 
-        using (ImRaii.Disabled(Snapshot.GroupPairs.Keys
-            .Distinct()
-            .Count(g => string.Equals(g.OwnerUID, _apiController.UID, StringComparison.Ordinal)) >= _apiController.ServerInfo.MaxGroupsCreatedByUser))
+        using (ImRaii.Disabled(counts.Owned >= _apiController.ServerInfo.MaxGroupsCreatedByUser))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Create new Syncshell", buttonX))
             {
@@ -1291,7 +1266,7 @@ public class TopTabMenu
             ImGui.SameLine();
         }
 
-        using (ImRaii.Disabled(Snapshot.GroupPairs.Keys.Distinct().Count() >= _apiController.ServerInfo.MaxGroupsJoinedByUser))
+        using (ImRaii.Disabled(counts.Total >= _apiController.ServerInfo.MaxGroupsJoinedByUser))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Join existing Syncshell", buttonX))
             {
@@ -1299,43 +1274,30 @@ public class TopTabMenu
             }
         }
     }
-    
+
+    private SyncshellMenuCounts GetSyncshellMenuCounts()
+    {
+        var owned = 0;
+        var total = 0;
+
+        foreach (var group in Snapshot.GroupPairs.Keys)
+        {
+            total++;
+            if (string.Equals(group.OwnerUID, _apiController.UID, StringComparison.Ordinal))
+            {
+                owned++;
+            }
+        }
+
+        return new SyncshellMenuCounts(owned, total);
+    }
+
     private int GetNearbySyncshellCount()
     {
         if (!_lightFinderService.IsBroadcasting)
             return 0;
 
-        var myHashedCid = GetCachedCidHash();
-        _nearbySyncshellBuffer.Clear();
-        foreach (var broadcast in _lightFinderScannerService.GetActiveSyncshellBroadcasts())
-        {
-            var gid = broadcast.GID;
-            if (string.IsNullOrEmpty(gid))
-            {
-                continue;
-            }
-
-            if (string.Equals(broadcast.HashedCID, myHashedCid, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            _nearbySyncshellBuffer.Add(gid);
-        }
-
-        return _nearbySyncshellBuffer.Count;
-    }
-
-    private string GetCachedCidHash()
-    {
-        var cid = _dalamudUtilService.GetCID();
-        if (cid != _cachedCid || string.IsNullOrEmpty(_cachedCidHash))
-        {
-            _cachedCid = cid;
-            _cachedCidHash = cid.ToString().GetHash256();
-        }
-
-        return _cachedCidHash;
+        return _lightFinderScannerService.CountActiveSyncshellBroadcastGroups(_nearbySyncshellBuffer, excludeLocal: true);
     }
 
     private void DrawUserConfig(float availableWidth, float spacingX)
@@ -1366,15 +1328,16 @@ public class TopTabMenu
     private async Task GlobalControlCountdown(int countdown)
     {
 #if DEBUG
-        return;
-#endif
-
+        _ = countdown;
+        await Task.CompletedTask.ConfigureAwait(false);
+#else
         _globalControlCountdown = countdown;
         while (_globalControlCountdown > 0)
         {
             await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             _globalControlCountdown--;
         }
+#endif
     }
 
     private void PopupIndividualSetting(string popupTitle, string enableText, string disableText,

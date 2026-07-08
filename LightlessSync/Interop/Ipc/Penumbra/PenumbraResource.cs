@@ -2,9 +2,9 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
-using System.Diagnostics;
 using System.Globalization;
 using Penumbra.Api.Helpers;
 using Penumbra.Api.IpcSubscribers;
@@ -44,7 +44,7 @@ public sealed class PenumbraResource : PenumbraBase
         }
 
         var requestId = Guid.NewGuid();
-        var totalTimer = Stopwatch.StartNew();
+        var totalTimer = OperationTimingProfile.StartStopwatch();
         logger.LogTrace("[{requestId}] Requesting Penumbra.GetGameObjectResourcePaths for {handler}", requestId, handler);
 
         var result = await DalamudUtil.RunOnFrameworkThread(() =>
@@ -57,15 +57,13 @@ public sealed class PenumbraResource : PenumbraBase
             }
 
             logger.LogTrace("[{requestId}] Invoking Penumbra.GetGameObjectResourcePaths for index {index}", requestId, idx.Value);
-            var invokeTimer = Stopwatch.StartNew();
+            var invokeTimer = OperationTimingProfile.StartStopwatch();
             var data = _gameObjectResourcePaths.Invoke(idx.Value)[0];
-            invokeTimer.Stop();
             logger.LogTrace("[{requestId}] Penumbra.GetGameObjectResourcePaths returned {count} entries in {elapsedMs}ms",
                 requestId, data?.Count ?? 0, invokeTimer.ElapsedMilliseconds);
             return data;
         }).ConfigureAwait(false);
 
-        totalTimer.Stop();
         logger.LogTrace("[{requestId}] Penumbra.GetGameObjectResourcePaths finished in {elapsedMs}ms (null: {isNull})",
             requestId, totalTimer.ElapsedMilliseconds, result is null);
 

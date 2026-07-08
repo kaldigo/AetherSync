@@ -1,5 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.SubKinds;
-using Dalamud.Plugin;
+﻿using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
@@ -57,6 +56,7 @@ public sealed class IpcCallerPetNames : IpcServiceBase
 
     private void OnPetNicknamesDispose()
     {
+        SetConnectionState(IpcConnectionState.NotReady);
         _lightlessMediator.Publish(new PetNamesMessage(string.Empty));
     }
 
@@ -109,25 +109,30 @@ public sealed class IpcCallerPetNames : IpcServiceBase
     {
         if (!APIAvailable) return;
 
-        _logger.LogTrace("Applying Pet Nicknames data to {chara}", character.ToString("X"));
+        await _dalamudUtil.RunOnFrameworkThread(() => SetPlayerDataOnFrameworkThread(character, playerData)).ConfigureAwait(false);
+    }
 
+    public async Task ClearPlayerData(nint characterPointer)
+    {
+        if (!APIAvailable) return;
+        await _dalamudUtil.RunOnFrameworkThread(() => ClearPlayerDataOnFrameworkThread(characterPointer)).ConfigureAwait(false);
+    }
+
+    internal void SetPlayerDataOnFrameworkThread(nint character, string playerData)
+    {
+        if (!APIAvailable) return;
+
+        _logger.LogTrace("Applying Pet Nicknames data to {chara}", character.ToString("X"));
         try
         {
-            await _dalamudUtil.RunOnFrameworkThread(() =>
+            _dalamudUtil.EnsureIsOnFramework();
+            if (string.IsNullOrEmpty(playerData))
             {
-                if (string.IsNullOrEmpty(playerData))
-                {
-                    var gameObj = _dalamudUtil.CreateGameObject(character);
-                    if (gameObj is IPlayerCharacter pc)
-                    {
-                        _clearPlayerData.InvokeAction(pc.ObjectIndex);
-                    }
-                }
-                else
-                {
-                    _setPlayerData.InvokeAction(playerData);
-                }
-            }).ConfigureAwait(false);
+                ClearPlayerDataOnFrameworkThread(character);
+                return;
+            }
+
+            _setPlayerData.InvokeAction(playerData);
         }
         catch (Exception e)
         {
@@ -135,20 +140,18 @@ public sealed class IpcCallerPetNames : IpcServiceBase
         }
     }
 
-    public async Task ClearPlayerData(nint characterPointer)
+    internal void ClearPlayerDataOnFrameworkThread(nint characterPointer)
     {
         if (!APIAvailable) return;
+
         try
         {
-            await _dalamudUtil.RunOnFrameworkThread(() =>
+            _dalamudUtil.EnsureIsOnFramework();
+            if (IpcTargetResolver.TryGetPlayerCharacter(_dalamudUtil, characterPointer, out var player))
             {
-                var gameObj = _dalamudUtil.CreateGameObject(characterPointer);
-                if (gameObj is IPlayerCharacter pc)
-                {
-                    _logger.LogTrace("Pet Nicknames removing for {addr}", pc.Address.ToString("X"));
-                    _clearPlayerData.InvokeAction(pc.ObjectIndex);
-                }
-            }).ConfigureAwait(false);
+                _logger.LogTrace("Pet Nicknames removing for {addr}", player.Address.ToString("X"));
+                _clearPlayerData.InvokeAction(player.ObjectIndex);
+            }
         }
         catch (Exception e)
         {

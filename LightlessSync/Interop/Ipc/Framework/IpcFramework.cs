@@ -28,6 +28,7 @@ public interface IIpcService : IDisposable
     IDalamudPluginInterface PluginInterface { get; }
     bool APIAvailable { get; }
     void CheckAPI();
+    void CheckPluginState();
 }
 
 public interface IIpcInterop : IDisposable
@@ -102,7 +103,38 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
         UpdateState(newState);
     }
 
+    public virtual void CheckPluginState()
+    {
+        var pluginState = EvaluatePluginState();
+        if (pluginState != IpcConnectionState.Available)
+        {
+            UpdateState(pluginState);
+            return;
+        }
+
+        if (State != IpcConnectionState.Available)
+        {
+            CheckAPI();
+        }
+    }
+
     protected virtual IpcConnectionState EvaluateState()
+    {
+        var pluginState = EvaluatePluginState();
+        if (pluginState != IpcConnectionState.Available)
+        {
+            return pluginState;
+        }
+
+        if (!IsPluginReady())
+        {
+            return IpcConnectionState.NotReady;
+        }
+
+        return IpcConnectionState.Available;
+    }
+
+    protected virtual IpcConnectionState EvaluatePluginState()
     {
         try
         {
@@ -124,11 +156,6 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
             if (!IsPluginEnabled(plugin))
             {
                 return IpcConnectionState.PluginDisabled;
-            }
-
-            if (!IsPluginReady())
-            {
-                return IpcConnectionState.NotReady;
             }
 
             return IpcConnectionState.Available;
@@ -153,6 +180,9 @@ public abstract class IpcServiceBase : DisposableMediatorSubscriberBase, IIpcSer
         interop.OnConnectionStateChanged(State);
         return interop;
     }
+
+    protected void SetConnectionState(IpcConnectionState newState)
+        => UpdateState(newState);
 
     private void UpdateState(IpcConnectionState newState)
     {

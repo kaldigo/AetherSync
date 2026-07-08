@@ -10,7 +10,7 @@ internal sealed class PairApplyCustomizationStage(
 {
     internal sealed record Runtime(
         Func<string> GetLogIdentifier,
-        Func<PairApplyObjectChangeEntry, PlayerRealizationRequest, CancellationToken, Guid, int?, Task<bool>> ApplyCustomizationBatch);
+        Func<PairApplyObjectChangeEntry, PlayerRealizationRequest, CancellationToken, Guid, PairApplyTargetReadiness, int?, Task<bool>> ApplyCustomizationBatch);
 
     public async Task<PairApplyCustomizationStageResult> ExecuteAsync(PairApplyCustomizationStageRequest request)
     {
@@ -40,6 +40,7 @@ internal sealed class PairApplyCustomizationStage(
                 realization,
                 token,
                 applicationId,
+                request.PreparedTarget,
                 penumbraAssignedObjectIndex).ConfigureAwait(false);
             if (!applied)
             {

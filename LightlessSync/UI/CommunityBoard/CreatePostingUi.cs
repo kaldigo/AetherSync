@@ -588,6 +588,13 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 return;
             }
 
+            var maxStart = DateTimeOffset.UtcNow.AddMonths(1);
+            if (_state.Start > maxStart)
+            {
+                _state.Start = maxStart;
+                _state.End = _state.End > maxStart.AddHours(24) ? maxStart.AddHours(24) : _state.End;
+            }
+
             var request = new PostingCreateRequest
             {
                 Title = _state.Title.Trim(),

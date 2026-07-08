@@ -25,7 +25,6 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
-using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using System.Numerics;
@@ -75,7 +74,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private readonly Dictionary<string, DateTime> _oauthTokenExpiry = [];
     private bool _penumbraExists = false;
     private bool _petNamesExists = false;
-    private bool _lifestreamExists = false;
     private int _serverSelectionIndex = -1;
     public UiSharedService(ILogger<UiSharedService> logger, IpcManager ipcManager, ApiController apiController,
         CacheMonitor cacheMonitor, FileDialogManager fileDialogManager,
@@ -112,7 +110,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                 _moodlesExists = _ipcManager.Moodles.APIAvailable;
                 _petNamesExists = _ipcManager.PetNames.APIAvailable;
                 _brioExists = _ipcManager.Brio.APIAvailable;
-                _lifestreamExists = _ipcManager.Lifestream.APIAvailable;
             }));
 
         UidFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
@@ -288,11 +285,19 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         float wrapEms = 42f,
         bool useColoredSeparator = true)
     {
+        if (!hoveredThisFrame && _ltTooltipHoverId == 0)
+            return;
+
         uint id = ImGui.GetID(stableId);
 
         if (!TooltipReady(id, hoveredThisFrame, delaySeconds))
             return;
 
+        DrawLightlessTextTooltip(text, wrapEms, useColoredSeparator);
+    }
+
+    public void DrawLightlessTextTooltip(string text, float wrapEms = 42f, bool useColoredSeparator = true)
+    {
         DrawLightlessTooltip(() =>
         {
             RenderTooltipText(
@@ -505,6 +510,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public static bool CtrlPressed() => (GetKeyState(0xA2) & 0x8000) != 0 || (GetKeyState(0xA3) & 0x8000) != 0;
 
     public static void DrawGrouped(Action imguiDrawAction, float rounding = 5f, float? expectedWidth = null)
+        => DrawGrouped(imguiDrawAction, ImGuiColors.DalamudGrey2, rounding, expectedWidth);
+
+    public static void DrawGrouped(Action imguiDrawAction, Vector4 borderColor, float rounding = 5f, float? expectedWidth = null)
     {
         var cursorPos = ImGui.GetCursorPos();
         using (ImRaii.Group())
@@ -521,7 +529,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.GetWindowDrawList().AddRect(
             ImGui.GetItemRectMin() - ImGui.GetStyle().ItemInnerSpacing,
             ImGui.GetItemRectMax() + ImGui.GetStyle().ItemInnerSpacing,
-            Color(ImGuiColors.DalamudGrey2), rounding);
+            Color(borderColor), rounding);
     }
 
     public static void DrawGroupedCenteredColorText(string text, Vector4 color, float? maxWidth = null)
@@ -1761,11 +1769,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.SameLine();
         ColorText("Brio", GetBoolColor(_brioExists));
         AttachToolTip(BuildPluginTooltip("Brio", _brioExists, _ipcManager.Brio.State));
-
-        ImGui.SameLine();
-        ColorText("Lifestream", GetBoolColor(_lifestreamExists));
-        AttachToolTip(BuildPluginTooltip("Lifestream", _lifestreamExists, _ipcManager.Lifestream.State));
-
+        
         if (!_penumbraExists || !_glamourerExists)
         {
             ImGui.TextColored(ImGuiColors.DalamudRed, "You need to install both Penumbra and Glamourer and keep them up to date to use Lightless Sync.");
@@ -2064,72 +2068,73 @@ private static void SetOptionalContentStart(float? contentStartX)
 
     private readonly Dictionary<FontAwesomeIcon, Vector2> _iconButtonSizeCache = [];
     private readonly Dictionary<FontAwesomeIcon, Vector2> _iconSizeCache = [];
+    private readonly Dictionary<FontAwesomeIcon, string> _iconTextCache = [];
+    private readonly Dictionary<IconTextButtonSizeKey, float> _iconTextButtonSizeCache = [];
     private float _iconCacheScale;
+    private float _iconCacheFontSize;
+    private Vector2 _iconCacheFramePadding;
+
+    private readonly record struct IconTextButtonSizeKey(FontAwesomeIcon Icon, string Text);
 
     public Vector2 GetIconButtonSize(FontAwesomeIcon icon)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        if (MathF.Abs(scale - _iconCacheScale) > 0.0001f)
-        {
-            _iconButtonSizeCache.Clear();
-            _iconSizeCache.Clear();
-            _iconCacheScale = scale;
-        }
+        EnsureIconSizeCacheCurrent();
 
         if (_iconButtonSizeCache.TryGetValue(icon, out var cached))
             return cached;
 
         using var font = IconFont.Push();
-        var size = ImGuiHelpers.GetButtonSize(icon.ToIconString());
+        var size = ImGuiHelpers.GetButtonSize(GetIconText(icon));
         _iconButtonSizeCache[icon] = size;
         return size;
     }
 
     public Vector2 GetIconSize(FontAwesomeIcon icon)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        if (MathF.Abs(scale - _iconCacheScale) > 0.0001f)
-        {
-            _iconButtonSizeCache.Clear();
-            _iconSizeCache.Clear();
-            _iconCacheScale = scale;
-        }
+        EnsureIconSizeCacheCurrent();
 
         if (_iconSizeCache.TryGetValue(icon, out var cached))
             return cached;
 
         using var font = IconFont.Push();
-        var size = ImGui.CalcTextSize(icon.ToIconString());
+        var size = ImGui.CalcTextSize(GetIconText(icon));
         _iconSizeCache[icon] = size;
         return size;
     }
 
     public float GetIconTextButtonSize(FontAwesomeIcon icon, string text)
     {
-        Vector2 vector;
-        using (IconFont.Push())
-            vector = ImGui.CalcTextSize(icon.ToIconString());
+        EnsureIconSizeCacheCurrent();
 
-        Vector2 vector2 = ImGui.CalcTextSize(text);
-        float num = 3f * ImGuiHelpers.GlobalScale;
-        return vector.X + vector2.X + ImGui.GetStyle().FramePadding.X * 2f + num;
+        var displayText = SplitIconTextButtonText(text).DisplayText;
+        var key = new IconTextButtonSizeKey(icon, displayText);
+        if (_iconTextButtonSizeCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var spacing = 3f * ImGuiHelpers.GlobalScale;
+        var size = GetIconSize(icon).X
+            + ImGui.CalcTextSize(displayText).X
+            + (ImGui.GetStyle().FramePadding.X * 2f)
+            + spacing;
+        _iconTextButtonSizeCache[key] = size;
+        return size;
     }
 
     public bool IconButton(FontAwesomeIcon icon, float? height = null)
     {
-        string text = icon.ToIconString();
+        var text = GetIconText(icon);
 
         ImGui.PushID(text);
-        Vector2 vector;
-        using (IconFont.Push())
-            vector = ImGui.CalcTextSize(text);
+        var iconSize = GetIconSize(icon);
         ImDrawListPtr windowDrawList = ImGui.GetWindowDrawList();
         Vector2 cursorScreenPos = ImGui.GetCursorScreenPos();
-        float x = vector.X + ImGui.GetStyle().FramePadding.X * 2f;
+        float x = iconSize.X + ImGui.GetStyle().FramePadding.X * 2f;
         float frameHeight = height ?? ImGui.GetFrameHeight();
         bool result = ImGui.Button(string.Empty, new Vector2(x, frameHeight));
         Vector2 pos = new Vector2(cursorScreenPos.X + ImGui.GetStyle().FramePadding.X,
-            cursorScreenPos.Y + (height ?? ImGui.GetFrameHeight()) / 2f - (vector.Y / 2f));
+            cursorScreenPos.Y + (frameHeight / 2f) - (iconSize.Y / 2f));
         using (IconFont.Push())
             windowDrawList.AddText(pos, ImGui.GetColorU32(ImGuiCol.Text), text);
         ImGui.PopID();
@@ -2139,7 +2144,7 @@ private static void SetOptionalContentStart(float? contentStartX)
 
     public void IconText(FontAwesomeIcon icon, uint color)
     {
-        FontText(icon.ToIconString(), IconFont, color);
+        FontText(GetIconText(icon), IconFont, color);
     }
 
     public void IconText(FontAwesomeIcon icon, Vector4? color = null)
@@ -2300,18 +2305,54 @@ private static void SetOptionalContentStart(float? contentStartX)
         ImGui.TextUnformatted(text);
     }
 
+    private void EnsureIconSizeCacheCurrent()
+    {
+        var style = ImGui.GetStyle();
+        var scale = ImGuiHelpers.GlobalScale;
+        var fontSize = ImGui.GetFontSize();
+        if (MathF.Abs(scale - _iconCacheScale) <= 0.0001f
+            && MathF.Abs(fontSize - _iconCacheFontSize) <= 0.0001f
+            && Vector2.DistanceSquared(style.FramePadding, _iconCacheFramePadding) <= 0.0001f)
+        {
+            return;
+        }
+
+        _iconButtonSizeCache.Clear();
+        _iconSizeCache.Clear();
+        _iconTextButtonSizeCache.Clear();
+        _iconCacheScale = scale;
+        _iconCacheFontSize = fontSize;
+        _iconCacheFramePadding = style.FramePadding;
+    }
+
+    public string GetIconText(FontAwesomeIcon icon)
+    {
+        if (_iconTextCache.TryGetValue(icon, out var cached))
+        {
+            return cached;
+        }
+
+        var text = icon.ToIconString();
+        _iconTextCache[icon] = text;
+        return text;
+    }
+
+    private static (string DisplayText, string IdText) SplitIconTextButtonText(string text)
+    {
+        var idSeparatorIndex = text.IndexOf("##", StringComparison.Ordinal);
+        if (idSeparatorIndex < 0)
+        {
+            return (text, text);
+        }
+
+        var displayText = text[..idSeparatorIndex];
+        var idText = text[(idSeparatorIndex + 2)..];
+        return (displayText, string.IsNullOrEmpty(idText) ? displayText : idText);
+    }
+
     private bool IconTextButtonInternal(FontAwesomeIcon icon, string text, Vector4? defaultColor = null, float? width = null, bool? center = null)
     {
-        string displayText = text;
-        string idText = text;
-        int idSeparatorIndex = text.IndexOf("##", StringComparison.Ordinal);
-        if (idSeparatorIndex >= 0)
-        {
-            displayText = text[..idSeparatorIndex];
-            idText = text[(idSeparatorIndex + 2)..];
-            if (string.IsNullOrEmpty(idText))
-                idText = displayText;
-        }
+        var (displayText, idText) = SplitIconTextButtonText(text);
 
         if (SettingsActionButtonScope.IsEnabled && !defaultColor.HasValue)
         {
@@ -2328,16 +2369,14 @@ private static void SetOptionalContentStart(float? contentStartX)
 
         ImGui.PushID(idText);
 
-        Vector2 vector;
-        using (IconFont.Push())
-            vector = ImGui.CalcTextSize(icon.ToIconString());
-
-        Vector2 vector2 = ImGui.CalcTextSize(displayText);
+        var iconText = GetIconText(icon);
+        var iconSize = GetIconSize(icon);
+        Vector2 textSize = ImGui.CalcTextSize(displayText);
         ImDrawListPtr windowDrawList = ImGui.GetWindowDrawList();
         Vector2 cursorScreenPos = ImGui.GetCursorScreenPos();
         float num2 = 3f * ImGuiHelpers.GlobalScale;
 
-        float totalTextWidth = vector.X + num2 + vector2.X;
+        float totalTextWidth = iconSize.X + num2 + textSize.X;
         float x = width ?? totalTextWidth + ImGui.GetStyle().FramePadding.X * 2f;
         float frameHeight = ImGui.GetFrameHeight();
 
@@ -2348,15 +2387,15 @@ private static void SetOptionalContentStart(float? contentStartX)
         Vector2 pos = shouldCenter
         ? new Vector2(
             cursorScreenPos.X + (x - totalTextWidth) / 2f,
-            cursorScreenPos.Y + (frameHeight - vector.Y) / 2f)
+            cursorScreenPos.Y + (frameHeight - iconSize.Y) / 2f)
         : new Vector2(
             cursorScreenPos.X + ImGui.GetStyle().FramePadding.X,
             cursorScreenPos.Y + ImGui.GetStyle().FramePadding.Y);
 
         using (IconFont.Push())
-            windowDrawList.AddText(pos, ImGui.GetColorU32(ImGuiCol.Text), icon.ToIconString());
+            windowDrawList.AddText(pos, ImGui.GetColorU32(ImGuiCol.Text), iconText);
 
-        Vector2 pos2 = new Vector2(pos.X + vector.X + num2, cursorScreenPos.Y + ImGui.GetStyle().FramePadding.Y);
+        Vector2 pos2 = new Vector2(pos.X + iconSize.X + num2, cursorScreenPos.Y + ImGui.GetStyle().FramePadding.Y);
         windowDrawList.AddText(pos2, ImGui.GetColorU32(ImGuiCol.Text), displayText);
         ImGui.PopID();
         if (num > 0)

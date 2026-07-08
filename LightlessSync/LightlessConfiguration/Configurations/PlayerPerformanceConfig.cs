@@ -20,6 +20,16 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool AutoPausePlayersWithPreferredPermissionsExceedingThresholds { get; set; } = false;
     public int VRAMSizeAutoPauseThresholdMiB { get; set; } = 550;
     public int TrisAutoPauseThresholdThousands { get; set; } = 250;
+    public bool WarnOnExceedingHeightThresholds { get; set; } = false;
+    public bool WarnOnPreferredPermissionsExceedingHeightThresholds { get; set; } = false;
+    public bool AutoPausePlayersExceedingHeightThresholds { get; set; } = false;
+    public bool AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds { get; set; } = false;
+    public bool NotifyOnHeightAutoPause { get; set; } = true;
+    public int HeightAutoPauseThresholdPercentV2 { get; set; } = 300;
+    public bool HeightAutoPauseUseFixedHeightThreshold { get; set; } = false;
+    public int HeightAutoPauseFixedHeightCentimetersV2 { get; set; } = 350;
+    public HeightThresholdUnit HeightAutoPauseFixedHeightUnit { get; set; } = HeightThresholdUnit.Centimeters;
+    public List<string> HeightAutoPauseIgnoredUIDs { get; set; } = [];
     public List<string> UIDsToIgnore { get; set; } = [];
     public bool PauseInInstanceDuty { get; set; } = false;
     public bool PauseWhilePerforming { get; set; } = true;
@@ -63,6 +73,8 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
 
     // Auto-pause related settings and data structures for tracking auto-paused players and their history
     public int AutoPauseExpirationHours { get; set; } = 0;
+    // Grace period (in minutes) after manually unpausing a player during which threshold auto-pause is suppressed. 0 = disabled.
+    public int AutoPauseGracePeriodMinutes { get; set; } = 0;
     public Dictionary<string, DateTime> AutoPausedPlayers { get; set; } = new(StringComparer.Ordinal);
     public List<AutoPauseHistoryEntry> AutoPauseHistory { get; set; } = [];
 }

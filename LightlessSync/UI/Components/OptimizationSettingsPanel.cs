@@ -6,6 +6,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Settings;
 using LightlessSync.UI.Services;
 using LightlessSync.Utils;
@@ -1221,9 +1222,9 @@ public sealed class OptimizationSettingsPanel
         }
 
         var savedTris = Math.Max(0L, totalOriginalTris - totalEffectiveTris);
-        var originalText = FormatTriangleCount(totalOriginalTris);
-        var effectiveText = FormatTriangleCount(totalEffectiveTris);
-        var savedText = FormatTriangleCount(savedTris);
+        var originalText = UiPerformanceText.FormatTriangleCount(totalOriginalTris, includeSuffix: true);
+        var effectiveText = UiPerformanceText.FormatTriangleCount(totalEffectiveTris, includeSuffix: true);
+        var savedText = UiPerformanceText.FormatTriangleCount(savedTris, includeSuffix: true);
 
         ImGui.TextUnformatted($"Total triangle usage (original): {originalText}");
         ImGui.TextUnformatted($"Total triangle usage (effective): {effectiveText}");
@@ -1238,23 +1239,4 @@ public sealed class OptimizationSettingsPanel
         }
     }
 
-    private static string FormatTriangleCount(long triangleCount)
-    {
-        if (triangleCount < 0)
-        {
-            return "n/a";
-        }
-
-        if (triangleCount >= 1_000_000)
-        {
-            return FormattableString.Invariant($"{triangleCount / 1_000_000d:0.#}m tris");
-        }
-
-        if (triangleCount >= 1_000)
-        {
-            return FormattableString.Invariant($"{triangleCount / 1_000d:0.#}k tris");
-        }
-
-        return $"{triangleCount} tris";
-    }
 }

@@ -96,7 +96,7 @@ public sealed class GeneralSettingsTab
         {
             "Import & Export" => "notes clipboard user notes export import",
             "Popup & Auto Fill" => "popup auto fill autofill notes player character names",
-            "Behavior" => "window ui hidden gpose particles right click context menu dtr tooltip",
+            "Behavior" => "window ui hidden gpose particles right click context menu dtr tooltip sidebar panel backdrop readable",
             "Lightfinder" => "light finder broadcast nameplate indicator icon renderer connection dtr colors",
             "Pair List" => "pair list uid alias notes online visible sort display performance stats",
             "Blacklist" => "blacklist block blocked uid ignore hide",
@@ -129,6 +129,7 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Behavior", "Show Lightless windows in group pose", "gpose group pose window visibility"),
                 SettingsSearchTarget.ForSection("Behavior", "Enable Particle Effects", "particles effects ui visuals"),
                 SettingsSearchTarget.ForSection("Behavior", "Enable Game Right Click Menu Entries", "context menu right click game ui entries"),
+                SettingsSearchTarget.ForSection("Behavior", "Show settings sidebar background panel", "settings sidebar panel background backdrop readable navigation dots box"),
             ],
             "Lightfinder" =>
             [
@@ -365,6 +366,7 @@ public sealed class GeneralSettingsTab
         var showUiInGpose = _ctx.ConfigService.Current.ShowUiInGpose;
         var enableParticleEffects = _ctx.ConfigService.Current.EnableParticleEffects;
         var enableRightClickMenu = _ctx.ConfigService.Current.EnableRightClickMenus;
+        var showSettingsSidebarPanel = _ctx.ConfigService.Current.ShowSettingsSidebarPanel;
 
         using var behaviorSection = BeginGeneralSection("Behavior", unifiedSection);
         if (behaviorSection.Visible)
@@ -400,6 +402,14 @@ public sealed class GeneralSettingsTab
             }
 
             _ctx.UiShared.DrawHelpText("This will add all Lightless related right click menu entries in the game UI.");
+
+            if (UiSharedService.ToggleSwitch("Show settings sidebar background panel", ref showSettingsSidebarPanel))
+            {
+                _ctx.ConfigService.Current.ShowSettingsSidebarPanel = showSettingsSidebarPanel;
+                _ctx.ConfigService.Save();
+            }
+
+            _ctx.UiShared.DrawHelpText("Draws a panel behind the settings window's navigation list so the dotted background is muted, making the section labels easier to read.");
 
             behaviorSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }

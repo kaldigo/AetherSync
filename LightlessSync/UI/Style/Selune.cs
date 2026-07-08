@@ -149,6 +149,19 @@ public sealed class SeluneBrush
         }
     }
 
+    internal bool HasRenderableHighlights()
+    {
+        foreach (var highlight in _highlights)
+        {
+            if (highlight.HasHighlight)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal IReadOnlyList<SeluneHighlightRenderState> GetRenderStates(Vector2 windowPos)
     {
         _renderStates.Clear();
@@ -432,16 +445,22 @@ public sealed class SeluneCanvas : IDisposable
     {
         UpdateFadeOnce(deltaTime);
 
+        var hasHighlights = drawHighlight && _brush.HasRenderableHighlights();
+        if (!drawBackground && !hasHighlights)
+        {
+            return;
+        }
+
         SeluneRenderer.DrawGradient(
             _drawList,
             _windowPos,
             _windowSize,
             gradientTopY,
             gradientBottomY,
-            _brush.GetRenderStates(_windowPos),
+            hasHighlights ? _brush.GetRenderStates(_windowPos) : Array.Empty<SeluneHighlightRenderState>(),
             _settings,
             drawBackground,
-            drawHighlight);
+            hasHighlights);
     }
 
     internal void RegisterHighlight(

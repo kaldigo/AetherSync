@@ -20,6 +20,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
     private readonly ConcurrentDictionary<string, BroadcastEntry> _broadcastCache = new(StringComparer.Ordinal);
     private readonly Queue<string> _lookupQueue = new();
     private readonly HashSet<string> _lookupQueuedCids = [];
+    private readonly Lock _syncshellSyncRoot = new();
     private readonly HashSet<string> _syncshellCids = [];
     private volatile bool _pendingLocalBroadcast;
     private TimeSpan? _pendingLocalTtl;
@@ -165,7 +166,10 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
             _broadcastCache.Clear();
             _lookupQueue.Clear();
             _lookupQueuedCids.Clear();
-            _syncshellCids.Clear();
+            lock (_syncshellSyncRoot)
+            {
+                _syncshellCids.Clear();
+            }
             _pendingLocalBroadcast = false;
             _pendingLocalTtl = null;
 
@@ -225,14 +229,21 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 .Select(e => e.Key)
                 .ToHashSet(StringComparer.Ordinal);
 
-        if (!_syncshellCids.SetEquals(newSet))
+        lock (_syncshellSyncRoot)
         {
+            if (_syncshellCids.SetEquals(newSet))
+            {
+                return;
+            }
+
             _syncshellCids.Clear();
             foreach (var cid in newSet)
+            {
                 _syncshellCids.Add(cid);
-
-            Mediator.Publish(new SyncshellBroadcastsUpdatedMessage());
+            }
         }
+
+        Mediator.Publish(new SyncshellBroadcastsUpdatedMessage());
     }
 
     public List<BroadcastStatusInfoDto> GetActiveSyncshellBroadcasts(bool excludeLocal = false)
@@ -253,6 +264,38 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 TTL = e.Value.ExpiryTime - now,
                 GID = e.Value.GID
             })];
+    }
+
+    public int CountActiveSyncshellBroadcastGroups(HashSet<string> groupBuffer, bool excludeLocal = false)
+    {
+        groupBuffer.Clear();
+        var now = DateTime.UtcNow;
+        var localCid = excludeLocal && TryGetLocalHashedCid(out var currentCid)
+            ? currentCid
+            : null;
+
+        lock (_syncshellSyncRoot)
+        {
+            foreach (var cid in _syncshellCids)
+            {
+                if (string.Equals(cid, localCid, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!_broadcastCache.TryGetValue(cid, out var entry) ||
+                    !entry.IsBroadcasting ||
+                    entry.ExpiryTime <= now ||
+                    string.IsNullOrEmpty(entry.GID))
+                {
+                    continue;
+                }
+
+                groupBuffer.Add(entry.GID);
+            }
+        }
+
+        return groupBuffer.Count;
     }
 
     public bool TryGetLocalHashedCid(out string hashedCid)

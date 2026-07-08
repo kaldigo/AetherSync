@@ -96,7 +96,7 @@ internal sealed class CharaDataFileHandler
             return null;
 
         using var tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-                        () => _dalamudUtilService.GetCharacterFromObjectTableByIndex(chara.ObjectIndex)?.Address ?? IntPtr.Zero, isPlayerRelated: false).ConfigureAwait(false);
+                        () => _dalamudUtilService.TryGetCharacterAddressByObjectIndex(chara.ObjectIndex, out var address) ? address : IntPtr.Zero, isPlayerRelated: false).ConfigureAwait(false);
         PlayerData.Data.CharacterData newCdata = new();
         var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);
         newCdata.SetFragment(ObjectKind.Player, fragment);
