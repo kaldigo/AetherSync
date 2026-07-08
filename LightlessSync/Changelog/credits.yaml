@@ -28,11 +28,11 @@ credits:
         role: "Moderator"
       - name: "Kruwu"
         role: "Moderator"
-      - name: "Lexi"
-        role: "Moderator"
       - name: "Metaknight"
         role: "Moderator"
       - name: "Minmoose"
+        role: "Moderator"
+      - name: "Riot"
         role: "Moderator"
       
 
@@ -43,6 +43,8 @@ credits:
       - name: "Nihal"
         role: "Moderator"
       - name: "Tani"
+        role: "Moderator"
+      - name: "Lexi"
         role: "Moderator"
 
   - category: "Plugin Integration & IPC Support"
