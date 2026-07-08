@@ -1,10 +1,43 @@
-tagline: "Lightless Sync v3.1.0.0"
+tagline: "Lightless Sync v3.1.4.0"
 subline: ""
 changelog:
+  - name: "v3.1.4.0"
+    tagline: "Location Sharing, Auto-Pause Rework, Event-Based Mediator & more"
+    date: "July 8th 2026"
+    isCurrent: true
+    versions:
+      - number: "New Features"
+        icon: ""
+        items:
+          - "Location sharing can now be toggled on the syncshell so all users of the syncshell can see the location you're sharing."
+          - "Characters exceeding the height threshold you set in the Auto-pause menu are now automatically paused. The Auto-pause settings have also been restructured with additional information."
+          - "Auto-pause now has an optional grace period: when you unpause a triggered pause, you won't instantly be paused again for the amount of time you set."
+          - "Added notifications when uploads are interrupted for exceeding the upload limit or for forbidden files. The notification includes a button to open Penumbra at the mod containing the rejected or oversized file."
+          - "Decompression workers can now be adjusted in the Transfers Settings (previously fixed at a single worker). More workers can speed up decompression, adjust to your needs and what your PC can handle. Note: each worker needs its own CPU thread."
+      - number: "UI Changes"
+        icon: ""
+        items:
+          - "The Character Data Hub has been redesigned to better match the plugin's style, with a new layout for the tables and cards, easier-to-read sections, performance improvements, and bug fixes."
+          - "Admin panel performance is vastly improved, user rows are now cached, so managing large syncshells should feel much smoother. Some scaling issues have also been fixed."
+          - "Linux users who can't click the Discord or XIVAuth authenticate button can now shift-click the Authorize button to copy the URL to their clipboard and paste it into their own browser."
+      - number: "Performance Changes"
+        icon: ""
+        items:
+          - "The Mediator is now an event-based system instead of polling-based. Everything related to downloading should feel snappier and more responsive, roughly 1ms-250ms faster now that the 250ms polling rate has been removed. More info in this PR: https://git.lightless-sync.org/Lightless-Sync/LightlessClient/pulls/236"
+          - "The Penumbra IPC handler has been optimized to run pair handling and mod application faster. This was needed for our new actor tracking clean-up, so the IPC application no longer hops between threads."
+          - "File Cache has been further optimized for file monitoring, and transient handling with blocked characters has been reworked."
+      - number: "Bug Fixes"
+        icon: ""
+        items:
+          - "Fixed mask textures incorrectly getting BC5 compressed."
+          - "Fixed sound activity-based auto-pause."
+          - "Texture download optimization and downscale pipeline fixes."
+          - "Pap/Havok animation runtime rebuild fixes (missing havok magic)."
+          - "Removed owner-only actions from the Syncshell Admin Panel user list when you don't have permissions for them."
+          - "Fixed joining Syncshells that do not require a password."
   - name: "v3.1.0.0"
     tagline: "Lightless Community Board, ASCF, BLAKE3 & more"
     date: "June 1st 2026"
-    isCurrent: true
     versions:
       - number: "Lightless Community Board - New Feature"
         icon: ""
