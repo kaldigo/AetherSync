@@ -461,7 +461,7 @@ public partial class CompactUi
     {
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, _compactGroupMenuWidth);
+            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, row.AllEntries, _compactGroupMenuWidth);
             return;
         }
 

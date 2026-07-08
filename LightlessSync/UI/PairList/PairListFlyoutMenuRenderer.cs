@@ -149,7 +149,7 @@ public sealed class PairListFlyoutMenuRenderer
         return CaptureMenuWidth(menuWidth);
     }
 
-    public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, float menuWidth)
+    public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, IReadOnlyList<PairUiEntry> allEntries, float menuWidth)
     {
         ImGui.TextUnformatted("Syncshell Menu (" + group.GroupAliasOrGID + ")");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -196,6 +196,7 @@ public sealed class PairListFlyoutMenuRenderer
         DrawLeaveSyncshellTooltip(group);
 
         DrawSyncshellPermissionActions(group, menuWidth);
+        DrawLocationSharingMenu(() => allEntries.Select(entry => entry.DisplayEntry.User.UID).ToList());
         DrawSyncshellAdminActions(group, menuWidth);
 
         return CaptureMenuWidth(menuWidth);
@@ -374,6 +375,9 @@ public sealed class PairListFlyoutMenuRenderer
     }
 
     private void DrawLocationSharingMenu()
+        => DrawLocationSharingMenu(() => [_pair.UserData.UID]);
+
+    private void DrawLocationSharingMenu(Func<List<string>> resolveUsers)
     {
         ImGui.SetCursorPosX(10f);
         _uiSharedService.IconText(FontAwesomeIcon.Globe);
@@ -384,18 +388,18 @@ public sealed class PairListFlyoutMenuRenderer
         }
 
         if (ImGui.MenuItem("Share for 30 Mins"))
-            _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddMinutes(30));
+            _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddMinutes(30));
         if (ImGui.MenuItem("Share for 1 Hour"))
-            _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddHours(1));
+            _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddHours(1));
         if (ImGui.MenuItem("Share for 3 Hours"))
-            _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.UtcNow.AddHours(3));
+            _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.UtcNow.AddHours(3));
         if (ImGui.MenuItem("Share until manually stop"))
-            _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.MaxValue);
+            _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.MaxValue);
 
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
         if (ImGui.MenuItem("Stop Sharing"))
-            _ = ToggleLocationSharing([_pair.UserData.UID], DateTimeOffset.MinValue);
+            _ = ToggleLocationSharing(resolveUsers(), DateTimeOffset.MinValue);
 
         ImGui.EndMenu();
     }
