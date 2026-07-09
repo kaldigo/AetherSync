@@ -859,6 +859,7 @@ public partial class CompactUi
         }
 
         currentRightSide -= spacingX;
+        currentRightSide = DrawCompactPairLocationIcon(pair, currentRightSide, ref suppressRowClick);
         currentRightSide = DrawCompactPairSoundIcon(row.Entry, pair, currentRightSide);
         currentRightSide = DrawCompactPairPermissionIcon(pair, currentRightSide);
         currentRightSide = DrawCompactPairGroupRoleIcon(row, currentRightSide);
@@ -1002,6 +1003,145 @@ public partial class CompactUi
 
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         ImGui.TextUnformatted(activity.DisableHintLine);
+    }
+
+    private float DrawCompactPairLocationIcon(Pair pair, float currentRightSide, ref bool suppressRowClick)
+    {
+        var uid = pair.UserData.UID;
+        var location = _locationShareService.GetUserLocation(uid);
+        var sharesLocationWithSelf = !string.IsNullOrEmpty(location);
+        var sharingExpireAt = _locationShareService.GetSharingStatus(uid);
+        var sharesLocationToPair = sharingExpireAt > DateTimeOffset.UtcNow;
+
+        if (!sharesLocationWithSelf && !sharesLocationToPair)
+        {
+            return currentRightSide;
+        }
+
+        var iconColor = sharesLocationWithSelf switch
+        {
+            true when sharesLocationToPair => UIColors.Get("LightlessGreen"),
+            true => UIColors.Get("LightlessPurple"),
+            _ => UIColors.Get("LightlessYellow"),
+        };
+
+        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        currentRightSide -= _uiSharedService.GetIconSize(FontAwesomeIcon.Globe).X;
+        ImGui.SameLine(currentRightSide);
+        _uiSharedService.IconText(FontAwesomeIcon.Globe, iconColor);
+        SuppressCompactRowClickForLastItem(ref suppressRowClick);
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && sharesLocationWithSelf && _ipcManager.Lifestream.APIAvailable)
+        {
+            ImGui.OpenPopup("location");
+        }
+
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        if (_uiSharedService.LightlessTooltipReady($"compact-pair-location-{uid}", hovered, 0.08f))
+        {
+            UiSharedService.DrawLightlessTooltip(() => DrawCompactPairLocationTooltip(pair, location, sharesLocationWithSelf, sharesLocationToPair, sharingExpireAt));
+        }
+
+        DrawCompactPairLocationPopup(pair, location);
+        return currentRightSide - spacingX;
+    }
+
+    private void DrawCompactPairLocationTooltip(Pair pair, string location, bool sharesLocationWithSelf, bool sharesLocationToPair, DateTimeOffset sharingExpireAt)
+    {
+        if (!pair.IsOnline)
+        {
+            ImGui.TextUnformatted("User not online. (´･ω･`)?");
+        }
+        else if (sharesLocationWithSelf)
+        {
+            _uiSharedService.IconText(FontAwesomeIcon.LocationArrow);
+            ImGui.SameLine();
+            ImGui.TextUnformatted(location);
+            if (_ipcManager.Lifestream.APIAvailable)
+            {
+                UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+                ImGui.TextUnformatted("Click to teleport to this location");
+            }
+        }
+        else
+        {
+            ImGui.TextUnformatted("NOT Sharing location with you. o(TヘTo)");
+        }
+
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+        if (sharesLocationToPair)
+        {
+            ImGui.TextUnformatted("Sharing your location. ヾ(•ω•`)o");
+            if (sharingExpireAt != DateTimeOffset.MaxValue)
+            {
+                ImGui.TextUnformatted("Expires at " + sharingExpireAt.ToLocalTime().ToString("g"));
+            }
+        }
+        else
+        {
+            ImGui.TextUnformatted("NOT sharing your location. ￣へ￣");
+        }
+    }
+
+    private void DrawCompactPairLocationPopup(Pair pair, string location)
+    {
+        if (!ImGui.BeginPopup("location"))
+        {
+            return;
+        }
+
+        if (_locationShareService.GetLocationForLifestreamByUid(pair.UserData.UID) is { } locationInfo)
+        {
+            var housingAddress = _locationShareService.GetAddressBookEntryByLocation(locationInfo);
+            var mapAddress = _locationShareService.GetMapAddressByLocation(locationInfo);
+            var lifestreamAvailable = _ipcManager.Lifestream.APIAvailable;
+
+            ImGui.TextUnformatted("Teleport to user?");
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+            if (!lifestreamAvailable)
+            {
+                ImGui.TextUnformatted("Lifestream IPC is not available. Please ensure Lifestream is enabled");
+            }
+            else if (housingAddress != null || mapAddress != null)
+            {
+                ImGui.TextUnformatted($"Go to {location}?");
+                ImGui.TextUnformatted("NOTE: Teleporting to maps with multiple aetherytes or instances may not be accurate currently. (ie. Thavnair, Yanxia)");
+            }
+            else
+            {
+                ImGui.TextUnformatted("Lifestream cannot teleport here. If you are in a residential area, please make sure you're inside a plot.");
+            }
+
+            UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+            if (lifestreamAvailable && (housingAddress != null || mapAddress != null))
+            {
+                if (locationInfo.HouseId is not 0 && housingAddress != null)
+                {
+                    if (ImGui.Button("Navigate"))
+                    {
+                        _ipcManager.Lifestream.GoToHousingAddress(housingAddress.Value);
+                        ImGui.CloseCurrentPopup();
+                    }
+                }
+                else if (mapAddress != null && locationInfo.HouseId is 0)
+                {
+                    if (ImGui.Button("Navigate"))
+                    {
+                        _ipcManager.Lifestream.ExecuteLifestreamCommand(mapAddress);
+                        ImGui.CloseCurrentPopup();
+                    }
+                }
+
+                ImGui.SameLine();
+            }
+
+            if (ImGui.Button("Close"))
+            {
+                ImGui.CloseCurrentPopup();
+            }
+        }
+
+        ImGui.EndPopup();
     }
 
     private void DisableSoundSyncForPair(Pair pair)
