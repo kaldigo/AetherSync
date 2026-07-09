@@ -73,6 +73,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly ChatConfigService _chatConfigService;
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
+    private readonly LocationShareService _locationShareService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
@@ -158,6 +159,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         PlayerPerformanceConfigService playerPerformanceConfig,
         PairRequestService pairRequestService,
         DalamudUtilService dalamudUtilService,
+        LocationShareService locationShareService,
         NotificationService lightlessNotificationService,
         LightFinderScannerService lightFinderScannerService,
         ChatConfigService chatConfigService,
@@ -190,6 +192,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _ipcManager = ipcManager;
         _broadcastService = broadcastService;
         _dalamudUtilService = dalamudUtilService;
+        _locationShareService = locationShareService;
         _zoneChatUi = zoneChatUi;
         _oauthPanel = oauthPanel;
         _tabMenu = new TopTabMenu(
