@@ -89,6 +89,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private UiService? _uiService;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
+    private bool _titleScreenWindowSystemActive;
 
     public LightlessPlugin(ILogger<LightlessPlugin> logger, LightlessConfigService lightlessConfigService,
         ApiController apiController,
@@ -238,7 +239,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         }
         else
         {
-            _titleScreenUi.Toggle();
+            ToggleTitleScreenUi();
         }
     }
 
@@ -250,13 +251,22 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         }
         else
         {
-            _titleScreenUi.Toggle();
+            ToggleTitleScreenUi();
         }
     }
 
     private void OnDrawTitleScreen()
     {
-        _titleScreenWindowSystem.Draw();
+        if (_titleScreenWindowSystemActive)
+        {
+            _titleScreenWindowSystem.Draw();
+        }
+    }
+
+    private void ToggleTitleScreenUi()
+    {
+        _titleScreenWindowSystemActive = true;
+        _titleScreenUi.Toggle();
     }
 
     private void DisposeRuntimeScope()

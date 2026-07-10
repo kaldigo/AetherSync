@@ -216,6 +216,7 @@ public record ChatChannelMessageAdded(string ChannelKey, ChatMessageEntry Messag
 public record GroupCollectionChangedMessage : MessageBase;
 public record OpenUserProfileMessage(UserData User) : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
+public record LocationShareStateChangedMessage : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;
 public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
 public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;

@@ -23,17 +23,13 @@ internal static class UiVirtualList
         IReadOnlyList<TItem> items,
         UiVirtualListOptions options,
         Action<TItem, int> drawItem)
-        => Draw(items.Count, options, index => drawItem(items[index], index));
+        => DrawItems(items, options, drawItem, drawTableRows: false);
 
     public static void DrawTableRows<TItem>(
         IReadOnlyList<TItem> items,
         UiVirtualListOptions options,
         Action<TItem, int> drawColumns)
-        => Draw(items.Count, options, index =>
-        {
-            ImGui.TableNextRow(ImGuiTableRowFlags.None, options.ItemHeight);
-            drawColumns(items[index], index);
-        });
+        => DrawItems(items, options, drawColumns, drawTableRows: true);
 
     public static void DrawWithFrameStyle<TItem>(
         IReadOnlyList<TItem> items,
@@ -103,6 +99,41 @@ internal static class UiVirtualList
             for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
             {
                 drawItem(index);
+                if (itemSpacingY > 0f && (options.DrawTrailingSpacing || index + 1 < count))
+                {
+                    ImGui.Dummy(new Vector2(0f, itemSpacingY));
+                }
+            }
+        }
+    }
+
+    private static void DrawItems<TItem>(
+        IReadOnlyList<TItem> items,
+        UiVirtualListOptions options,
+        Action<TItem, int> drawItem,
+        bool drawTableRows)
+    {
+        var count = items.Count;
+        if (count <= 0)
+        {
+            return;
+        }
+
+        var itemSpacingY = MathF.Max(0f, options.ItemSpacingY);
+        using var zeroItemSpacing = itemSpacingY > 0f
+            ? ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f))
+            : default;
+        using var clipper = new Im.ListClipper(count, MathF.Max(1f, options.ItemHeight + itemSpacingY));
+        while (clipper.Step())
+        {
+            for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+            {
+                if (drawTableRows)
+                {
+                    ImGui.TableNextRow(ImGuiTableRowFlags.None, options.ItemHeight);
+                }
+
+                drawItem(items[index], index);
                 if (itemSpacingY > 0f && (options.DrawTrailingSpacing || index + 1 < count))
                 {
                     ImGui.Dummy(new Vector2(0f, itemSpacingY));

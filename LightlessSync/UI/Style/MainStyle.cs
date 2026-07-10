@@ -15,12 +15,31 @@ internal static class MainStyle
     public readonly record struct StyleFloatOption(string Key, string Label, float DefaultValue, ImGuiStyleVar Target, float? Min = null, float? Max = null, float Speed = 0.25f, string? Description = null);
     public readonly record struct StyleVector2Option(string Key, string Label, Func<Vector2> DefaultValue, ImGuiStyleVar Target, Vector2? Min = null, Vector2? Max = null, float Speed = 0.25f, string? Description = null);
 
+    private readonly record struct ResolvedColor(ImGuiCol Target, Vector4 Value);
+    private readonly record struct ResolvedFloat(ImGuiStyleVar Target, float Value);
+    private readonly record struct ResolvedVector2(ImGuiStyleVar Target, Vector2 Value);
+
     private static LightlessConfigService? _config;
     private static UiThemeConfigService? _themeConfig;
+    private static LightlessConfig? _resolvedConfig;
+    private static UiThemeConfig? _resolvedTheme;
+    private static ResolvedColor[] _resolvedColors = [];
+    private static ResolvedFloat[] _resolvedFloats = [];
+    private static ResolvedVector2[] _resolvedVectors = [];
+    private static bool _resolvedStyleDirty = true;
+
     public static void Init(LightlessConfigService config, UiThemeConfigService themeConfig)
     {
+        if (_config is not null)
+            _config.ConfigSave -= OnStyleConfigSave;
+        if (_themeConfig is not null)
+            _themeConfig.ConfigSave -= OnStyleConfigSave;
+
         _config = config;
         _themeConfig = themeConfig;
+        _config.ConfigSave += OnStyleConfigSave;
+        _themeConfig.ConfigSave += OnStyleConfigSave;
+        InvalidateResolvedStyle();
     }
     public static bool ShouldUseTheme => _config?.Current.UseLightlessRedesign ?? false;
 
@@ -120,24 +139,26 @@ internal static class MainStyle
         if (_hasPushed)
             PopStyle();
 
-        if (!ShouldUseTheme)
+        var config = _config?.Current;
+        if (config?.UseLightlessRedesign != true || _themeConfig is null)
         {
             _hasPushed = false;
             return;
         }
 
+        var theme = _themeConfig.Current;
+        EnsureResolvedStyle(config, theme);
+
         _hasPushed = true;
-        _pushedColorCount = 0;
-        _pushedStyleVarCount = 0;
+        foreach (var color in _resolvedColors)
+            ImGui.PushStyleColor(color.Target, color.Value);
+        foreach (var vector in _resolvedVectors)
+            ImGui.PushStyleVar(vector.Target, vector.Value);
+        foreach (var value in _resolvedFloats)
+            ImGui.PushStyleVar(value.Target, value.Value);
 
-        foreach (var option in _colorOptions)
-            Push(option.Target, ResolveColor(option));
-
-        foreach (var option in _vector2Options)
-            PushStyleVar(option.Target, ResolveVector(option));
-
-        foreach (var option in _floatOptions)
-            PushStyleVar(option.Target, ResolveFloat(option));
+        _pushedColorCount = _resolvedColors.Length;
+        _pushedStyleVarCount = _resolvedVectors.Length + _resolvedFloats.Length;
     }
 
     public static void PopStyle()
@@ -155,19 +176,67 @@ internal static class MainStyle
         _pushedStyleVarCount = 0;
     }
 
-    private static Vector4 ResolveColor(StyleColorOption option)
+    private static void OnStyleConfigSave(object? sender, EventArgs e)
+        => InvalidateResolvedStyle();
+
+    private static void InvalidateResolvedStyle()
+    {
+        _resolvedStyleDirty = true;
+        _resolvedConfig = null;
+        _resolvedTheme = null;
+    }
+
+    private static void EnsureResolvedStyle(LightlessConfig config, UiThemeConfig theme)
+    {
+        if (!_resolvedStyleDirty
+            && ReferenceEquals(_resolvedConfig, config)
+            && ReferenceEquals(_resolvedTheme, theme))
+        {
+            return;
+        }
+
+        var colors = new ResolvedColor[_colorOptions.Length];
+        for (var index = 0; index < _colorOptions.Length; index++)
+        {
+            var option = _colorOptions[index];
+            colors[index] = new ResolvedColor(option.Target, ResolveColor(option, theme));
+        }
+
+        var vectors = new ResolvedVector2[_vector2Options.Length];
+        for (var index = 0; index < _vector2Options.Length; index++)
+        {
+            var option = _vector2Options[index];
+            vectors[index] = new ResolvedVector2(option.Target, ResolveVector(option, theme));
+        }
+
+        var floats = new ResolvedFloat[_floatOptions.Length];
+        for (var index = 0; index < _floatOptions.Length; index++)
+        {
+            var option = _floatOptions[index];
+            floats[index] = new ResolvedFloat(option.Target, ResolveFloat(option, theme));
+        }
+
+        _resolvedColors = colors;
+        _resolvedVectors = vectors;
+        _resolvedFloats = floats;
+        _resolvedConfig = config;
+        _resolvedTheme = theme;
+        _resolvedStyleDirty = false;
+    }
+
+    private static Vector4 ResolveColor(StyleColorOption option, UiThemeConfig theme)
     {
         var defaultValue = NormalizeColorVector(option.DefaultValue());
-        if (_themeConfig?.Current.StyleOverrides.TryGetValue(option.Key, out var overrideValue) == true && overrideValue.Color is { } packed)
+        if (theme.StyleOverrides.TryGetValue(option.Key, out var overrideValue) && overrideValue.Color is { } packed)
             return PackedColorToVector4(packed);
 
         return defaultValue;
     }
 
-    private static Vector2 ResolveVector(StyleVector2Option option)
+    private static Vector2 ResolveVector(StyleVector2Option option, UiThemeConfig theme)
     {
         var value = option.DefaultValue();
-        if (_themeConfig?.Current.StyleOverrides.TryGetValue(option.Key, out var overrideValue) == true && overrideValue.Vector2 is { } vectorOverride)
+        if (theme.StyleOverrides.TryGetValue(option.Key, out var overrideValue) && overrideValue.Vector2 is { } vectorOverride)
         {
             value = vectorOverride;
         }
@@ -179,10 +248,10 @@ internal static class MainStyle
         return value;
     }
 
-    private static float ResolveFloat(StyleFloatOption option)
+    private static float ResolveFloat(StyleFloatOption option, UiThemeConfig theme)
     {
         var value = option.DefaultValue;
-        if (_themeConfig?.Current.StyleOverrides.TryGetValue(option.Key, out var overrideValue) == true && overrideValue.Float is { } floatOverride)
+        if (theme.StyleOverrides.TryGetValue(option.Key, out var overrideValue) && overrideValue.Float is { } floatOverride)
         {
             value = floatOverride;
         }
@@ -192,25 +261,6 @@ internal static class MainStyle
         if (option.Max.HasValue)
             value = MathF.Min(option.Max.Value, value);
         return value;
-    }
-
-    private static void Push(ImGuiCol col, Vector4 rgba)
-    {
-        rgba = NormalizeColorVector(rgba);
-        ImGui.PushStyleColor(col, rgba);
-        _pushedColorCount++;
-    }
-
-    private static void PushStyleVar(ImGuiStyleVar var, float value)
-    {
-        ImGui.PushStyleVar(var, value);
-        _pushedStyleVarCount++;
-    }
-
-    private static void PushStyleVar(ImGuiStyleVar var, Vector2 value)
-    {
-        ImGui.PushStyleVar(var, value);
-        _pushedStyleVarCount++;
     }
 
     private static Vector4 Rgba(byte r, byte g, byte b, byte a = 255)

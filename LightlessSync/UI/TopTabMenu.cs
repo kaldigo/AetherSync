@@ -48,6 +48,7 @@ public sealed class TopTabMenu : IDisposable
     private SelectedTab _selectedTab = SelectedTab.None;
     private PairCollectionView? _currentSnapshot;
     private const string CompactSidebarPopupId = "##compact_sidebar_popup";
+    private const string SidebarButtonTooltipId = "##sidebar_button_tooltip";
 
     public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, ITextureProvider textureProvider, Action toggleCompactChat, Func<bool> isCompactChatOpen, Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
@@ -351,6 +352,7 @@ public sealed class TopTabMenu : IDisposable
         ImGuiHelpers.ScaledDummy(0.25f);
 
         DrawSidebarPopupButton(
+            "Individual",
             SelectedTab.Individual,
             FontAwesomeIcon.User,
             requestCount > 0 ? $"Individual Pair Menu ({requestCount} requests)" : "Individual Pair Menu",
@@ -358,58 +360,65 @@ public sealed class TopTabMenu : IDisposable
         DrawSidebarSeparator();
 
         DrawSidebarPopupButton(
+            "Syncshell",
             SelectedTab.Syncshell,
             FontAwesomeIcon.Users,
             "Syncshell Menu");
         DrawSidebarSeparator();
 
-        DrawSidebarActionButton(
+        if (DrawSidebarButton(
             "chat",
             FontAwesomeIcon.Comments,
             _chatConfigService.Current.UseCompactUiChat ? "Lightless Chat (Compact)" : "Lightless Chat",
-            _chatConfigService.Current.UseCompactUiChat && _isCompactChatOpen() && TabSelection == SelectedTab.None,
-            () =>
+            _chatConfigService.Current.UseCompactUiChat && _isCompactChatOpen() && TabSelection == SelectedTab.None))
+        {
+            if (_chatConfigService.Current.UseCompactUiChat)
             {
-                if (_chatConfigService.Current.UseCompactUiChat)
-                {
-                    _toggleCompactChat();
-                }
-                else
-                {
-                    _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
-                }
-            });
+                _toggleCompactChat();
+            }
+            else
+            {
+                _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
+            }
+        }
         DrawSidebarSeparator();
 
-        DrawSidebarActionButton(
+        if (DrawSidebarButton(
             "lightfinder",
             FontAwesomeIcon.Compass,
             nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
             false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI))),
-            nearbyCount);
+            nearbyCount))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+        }
         DrawSidebarSeparator();
 
-        DrawSidebarActionButton(
+        if (DrawSidebarButton(
             "community_board",
             FontAwesomeIcon.CalendarCheck,
             "Open Community Board",
-            false,
-            () => _lightlessMediator.Publish(new OpenCommunityBoardMessage()));
+            false))
+        {
+            _lightlessMediator.Publish(new OpenCommunityBoardMessage());
+        }
         DrawSidebarSeparator();
 
         DrawSidebarPopupButton(
+            "UserConfig",
             SelectedTab.UserConfig,
             FontAwesomeIcon.UserCog,
             "Your User Menu");
         DrawSidebarSeparator();
 
-        DrawSidebarActionButton(
+        if (DrawSidebarButton(
             "settings",
             FontAwesomeIcon.Cog,
             "Your Lightless Settings",
-            false,
-            () => _lightlessMediator.Publish(new UiToggleMessage(typeof(SettingsUi))));
+            false))
+        {
+            _lightlessMediator.Publish(new UiToggleMessage(typeof(SettingsUi)));
+        }
     }
 
     private void DrawSidebarPopup()
@@ -532,10 +541,10 @@ public sealed class TopTabMenu : IDisposable
         ImGui.Separator();
     }
 
-    private void DrawSidebarPopupButton(SelectedTab tab, FontAwesomeIcon icon, string tooltip, int badgeCount = 0)
+    private void DrawSidebarPopupButton(string id, SelectedTab tab, FontAwesomeIcon icon, string tooltip, int badgeCount = 0)
     {
         var isActive = TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
-        if (!DrawSidebarButton(tab.ToString(), icon, tooltip, isActive, badgeCount))
+        if (!DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
         {
             return;
         }
@@ -546,14 +555,6 @@ public sealed class TopTabMenu : IDisposable
             ? new Vector2(ImGui.GetItemRectMin().X - popupOffset, ImGui.GetItemRectMin().Y)
             : new Vector2(ImGui.GetItemRectMax().X + popupOffset, ImGui.GetItemRectMin().Y);
         ImGui.OpenPopup(CompactSidebarPopupId);
-    }
-
-    private void DrawSidebarActionButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, Action onClick, int badgeCount = 0)
-    {
-        if (DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
-        {
-            onClick();
-        }
     }
 
     private void DrawSidebarSeparator()
@@ -578,7 +579,7 @@ public sealed class TopTabMenu : IDisposable
             MathF.Max(1f, scale));
     }
 
-    private bool DrawSidebarButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, int badgeCount)
+    private bool DrawSidebarButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, int badgeCount = 0)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var buttonSize = GetSidebarButtonSize();
@@ -586,7 +587,7 @@ public sealed class TopTabMenu : IDisposable
         var contentWidth = UiSharedService.GetWindowContentRegionWidth();
         var buttonOffsetX = MathF.Max(0f, (contentWidth - buttonSize.X) * 0.5f);
         var rounding = 10f * scale;
-        var iconText = icon.ToIconString();
+        var iconText = _uiSharedService.GetIconText(icon);
         var iconSize = _uiSharedService.GetIconSize(icon);
 
         using var pushId = ImRaii.PushId(id);
@@ -649,7 +650,7 @@ public sealed class TopTabMenu : IDisposable
             DrawSidebarBadge(badgeCount);
         }
 
-        _uiSharedService.AttachLightlessToolTip(tooltip, $"{id}_sidebar_tooltip");
+        _uiSharedService.AttachLightlessToolTip(tooltip, SidebarButtonTooltipId);
         return clicked;
     }
 

@@ -7,6 +7,8 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 {
     protected readonly ILogger _logger;
     protected readonly PerformanceCollectorService _performanceCollectorService;
+    private readonly Action _drawAction;
+    private readonly string _drawPerformanceCounterName;
 
     protected WindowMediatorSubscriberBase(ILogger logger, LightlessMediator mediator, string name,
         PerformanceCollectorService performanceCollectorService, bool subscribeToUiToggle = true) : base(name)
@@ -14,6 +16,8 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
         _logger = logger;
         Mediator = mediator;
         _performanceCollectorService = performanceCollectorService;
+        _drawAction = DrawInternal;
+        _drawPerformanceCounterName = PerformanceCollectorService.BuildCounterName(this, "Draw");
         _logger.LogTrace("Creating {type}", GetType());
 
         if (subscribeToUiToggle)
@@ -38,7 +42,7 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
     public override void Draw()
     {
-        _performanceCollectorService.LogPerformance(this, $"Draw", DrawInternal);
+        _performanceCollectorService.LogPerformance(_drawPerformanceCounterName, _drawAction);
     }
 
     protected abstract void DrawInternal();
