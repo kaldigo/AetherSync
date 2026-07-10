@@ -1175,9 +1175,9 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
         ImGui.TextUnformatted(_posting.HasTempGroup
             ? "This posting uses a temporary syncshell."
-            : "This syncshell is password protected.");
+            : "Enter the syncshell password to join.");
         ImGui.SetNextItemWidth(280f * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##posting_pw", "Password", ref _passwordInput, 64, ImGuiInputTextFlags.Password);
+        ImGui.InputTextWithHint("##posting_pw", "Leave empty if none", ref _passwordInput, 64, ImGuiInputTextFlags.Password);
 
         if (!string.IsNullOrEmpty(_joinError))
         {
@@ -1187,7 +1187,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
         ImGuiHelpers.ScaledDummy(4f);
 
-        using (ImRaii.Disabled(_isJoining || string.IsNullOrEmpty(_passwordInput)))
+        using (ImRaii.Disabled(_isJoining))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.SignInAlt, _isJoining ? "Joining…" : "Join"))
             {
