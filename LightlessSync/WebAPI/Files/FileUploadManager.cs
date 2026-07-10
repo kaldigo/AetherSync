@@ -24,6 +24,11 @@ namespace LightlessSync.WebAPI.Files;
 
 public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 {
+    internal readonly record struct UploadMetrics(int TotalUploads, int DoneUploads, long TransferredBytes, long TotalBytes)
+    {
+        public bool HasUploads => TotalUploads > 0 || TotalBytes > 0;
+    }
+
     private const string _binaryContentType = "application/octet-stream";
     private const int _minAscfUploadChunkSize = 256 * 1024;
     private const int _defaultAscfUploadChunkSize = 4 * 1024 * 1024;
@@ -114,6 +119,29 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         lock (_currentUploadsLock)
         {
             return CurrentUploads.ToList();
+        }
+    }
+
+    internal UploadMetrics GetCurrentUploadMetrics()
+    {
+        lock (_currentUploadsLock)
+        {
+            int doneUploads = 0;
+            long transferredBytes = 0;
+            long totalBytes = 0;
+
+            foreach (FileTransfer upload in CurrentUploads)
+            {
+                if (upload.IsTransferred)
+                {
+                    doneUploads++;
+                }
+
+                transferredBytes += upload.Transferred;
+                totalBytes += upload.Total;
+            }
+
+            return new UploadMetrics(CurrentUploads.Count, doneUploads, transferredBytes, totalBytes);
         }
     }
 

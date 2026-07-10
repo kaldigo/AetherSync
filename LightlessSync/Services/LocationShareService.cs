@@ -12,6 +12,8 @@ namespace LightlessSync.Services
 {
     public class LocationShareService : DisposableMediatorSubscriberBase
     {
+        private readonly record struct LocationCacheEntry(LocationInfo Location, DateTimeOffset ExpiresAt);
+
         private readonly DalamudUtilService _dalamudUtilService;
         private readonly ApiController _apiController;
         private IMemoryCache _locations = new MemoryCache(new MemoryCacheOptions());
@@ -31,6 +33,7 @@ namespace LightlessSync.Services
                 _resetToken.Cancel();
                 _resetToken.Dispose();
                 _resetToken = new CancellationTokenSource();
+                NotifyStateChanged();
             });
             Mediator.Subscribe<ConnectedMessage>(this, (msg) =>
             {
@@ -64,12 +67,14 @@ namespace LightlessSync.Services
             if (_locations.TryGetValue(msg.User.UID, out _) && msg.LocationInfo.ServerId is 0)
             {
                 _locations.Remove(msg.User.UID);
+                NotifyStateChanged();
                 return;
             }
 
             if ( msg.LocationInfo.ServerId is not 0 && msg.ExpireAt > DateTime.UtcNow)
             {
                 AddLocationInfo(msg.User.UID, msg.LocationInfo, msg.ExpireAt);
+                NotifyStateChanged();
             }
         }
 
@@ -78,7 +83,7 @@ namespace LightlessSync.Services
             var options = new MemoryCacheEntryOptions()
                 .SetAbsoluteExpiration(expireAt)
                 .AddExpirationToken(new CancellationChangeToken(_resetToken.Token));
-            _locations.Set(uid, location, options);
+            _locations.Set(uid, new LocationCacheEntry(location, expireAt), options);
         }
 
         private async Task RequestAllLocation()
@@ -95,6 +100,8 @@ namespace LightlessSync.Services
                 {
                     AddStatus(dto.User.UID, dto.ExpireAt);
                 }
+
+                NotifyStateChanged();
             }
             catch (Exception e)
             {
@@ -111,38 +118,18 @@ namespace LightlessSync.Services
             _sharingStatus.Set(uid, expireAt, options);
         }
 
-        public string GetUserLocation(string uid)
+        internal LocationShareSnapshot GetSnapshot(string uid)
         {
-            try
-            {
-                if (_locations.TryGetValue<LocationInfo>(uid, out var location))
-                {
-                    return _dalamudUtilService.LocationToString(location);
-                }
-                return String.Empty;
-            }
-            catch (Exception e)
-            {
-                Logger.LogError(e,"GetUserLocation error : ");
-                throw;
-            }
-        }
+            var hasLocation = _locations.TryGetValue<LocationCacheEntry>(uid, out var location);
+            var sharingUntil = _sharingStatus.TryGetValue<DateTimeOffset>(uid, out var expiresAt)
+                ? expiresAt
+                : DateTimeOffset.MinValue;
 
-        public LocationInfo? GetLocationForLifestreamByUid(string uid)
-        {
-            try
-            {
-                if (_locations.TryGetValue<LocationInfo>(uid, out var location))
-                {    
-                    return location;
-                }
-                return null;
-            }
-            catch (Exception e)
-            {
-                Logger.LogError(e,"GetLocationInfoByUid error : ");
-                throw;
-            }
+            return new LocationShareSnapshot(
+                hasLocation ? location.Location : null,
+                hasLocation ? _dalamudUtilService.LocationToString(location.Location) : string.Empty,
+                hasLocation ? location.ExpiresAt : DateTimeOffset.MinValue,
+                sharingUntil);
         }
 
         public AddressBookEntryTuple? GetAddressBookEntryByLocation(LocationInfo location)
@@ -266,30 +253,24 @@ namespace LightlessSync.Services
             return liString;
         }
 
-        public DateTimeOffset GetSharingStatus(string uid)
-        {
-            try
-            {
-                if (_sharingStatus.TryGetValue<DateTimeOffset>(uid, out var expireAt))
-                {
-                    return expireAt;
-                }
-                return DateTimeOffset.MinValue;
-            }
-            catch (Exception e)
-            {
-                Logger.LogError(e,"GetSharingStatus error : ");
-                throw;
-            }
-        }
-
         public void UpdateSharingStatus(List<string> users, DateTimeOffset expireAt)
         {
             foreach (var user in users)
             {
                 AddStatus(user, expireAt);
             }
+
+            NotifyStateChanged();
         }
+
+        private void NotifyStateChanged()
+            => Mediator.Publish(new LocationShareStateChangedMessage());
         
     }
+
+    internal readonly record struct LocationShareSnapshot(
+        LocationInfo? ReceivedLocation,
+        string ReceivedLocationText,
+        DateTimeOffset ReceivedUntil,
+        DateTimeOffset SharedUntil);
 }

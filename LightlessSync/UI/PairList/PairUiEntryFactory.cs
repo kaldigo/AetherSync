@@ -13,17 +13,20 @@ namespace LightlessSync.UI.PairList;
 public sealed class PairUiEntryFactory
 {
     private readonly ILogger<PairUiEntryFactory> _logger;
+    private readonly LocationShareService _locationShareService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
 
     internal PairUiEntryFactory(
         ILogger<PairUiEntryFactory> logger,
+        LocationShareService locationShareService,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
         ServerConfigurationManager serverConfigurationManager)
     {
         _logger = logger;
+        _locationShareService = locationShareService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _playerPerformanceService = playerPerformanceService;
         _serverConfigurationManager = serverConfigurationManager;
@@ -71,6 +74,7 @@ public sealed class PairUiEntryFactory
         var userData = pair.UserData;
         var uid = userData.UID;
         var runtimeState = pair.GetDisplayRuntimeState(options.IncludePerformanceMetrics, options.IncludeSoundActivity);
+        var location = PairUiLocation.From(_locationShareService.GetSnapshot(uid));
 
         var alias = userData.AliasOrUID;
         if (string.IsNullOrWhiteSpace(alias))
@@ -120,7 +124,8 @@ public sealed class PairUiEntryFactory
             thresholdWarning,
             runtimeState.RecentSoundActivity is { } soundActivity
                 ? PairUiSoundActivity.From(soundActivity, uid, alias)
-                : null);
+                : null,
+            location);
     }
 
     private PairUiThresholdWarning? CreateThresholdWarning(

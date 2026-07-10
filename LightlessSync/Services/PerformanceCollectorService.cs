@@ -88,6 +88,13 @@ public sealed class PerformanceCollectorService : IHostedService
         Measure(BuildCounterName(sender, counterName), maxEntries, act);
     }
 
+    internal void LogPerformance(string counterName, Action act, int maxEntries = 10000)
+    {
+        if (!IsLoggingEnabled) { act.Invoke(); return; }
+
+        Measure(counterName, maxEntries, act);
+    }
+
     private T Measure<T>(string counterName, int maxEntries, Func<T> func)
     {
         var list = GetCounterList(counterName, maxEntries);
@@ -151,7 +158,7 @@ public sealed class PerformanceCollectorService : IHostedService
         return string.Concat(owner, _counterSplit, counter);
     }
 
-    private static string BuildCounterName(object sender, string counterName)
+    internal static string BuildCounterName(object sender, string counterName)
     {
         var owner = sender.GetType().Name;
         return string.Concat(owner, _counterSplit, counterName);

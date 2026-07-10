@@ -5,7 +5,9 @@ namespace LightlessSync.Utils;
 public class RollingList<T> : IEnumerable<T>
 {
     private readonly Lock _addLock = new();
-    private readonly LinkedList<T> _list = new();
+    private T[] _items;
+    private int _start;
+    private int _count;
 
     public RollingList(int maximumCount)
     {
@@ -13,19 +15,31 @@ public class RollingList<T> : IEnumerable<T>
             throw new ArgumentException(message: null, nameof(maximumCount));
 
         MaximumCount = maximumCount;
+        _items = new T[Math.Min(maximumCount, 16)];
     }
 
-    public int Count => _list.Count;
+    public int Count
+    {
+        get
+        {
+            lock (_addLock)
+                return _count;
+        }
+    }
+
     public int MaximumCount { get; }
 
     public T this[int index]
     {
         get
         {
-            if (index < 0 || index >= Count)
-                throw new ArgumentOutOfRangeException(nameof(index));
+            lock (_addLock)
+            {
+                if ((uint)index >= (uint)_count)
+                    throw new ArgumentOutOfRangeException(nameof(index));
 
-            return _list.Skip(index).First();
+                return _items[GetPhysicalIndex(index)];
+            }
         }
     }
 
@@ -33,13 +47,13 @@ public class RollingList<T> : IEnumerable<T>
     {
         lock (_addLock)
         {
-            if (_list.Count == 0)
+            if (_count == 0)
             {
                 value = default!;
                 return false;
             }
 
-            value = _list.Last!.Value;
+            value = _items[GetPhysicalIndex(_count - 1)];
             return true;
         }
     }
@@ -48,7 +62,10 @@ public class RollingList<T> : IEnumerable<T>
     {
         lock (_addLock)
         {
-            return new List<T>(_list);
+            var snapshot = new List<T>(_count);
+            for (var index = 0; index < _count; index++)
+                snapshot.Add(_items[GetPhysicalIndex(index)]);
+            return snapshot;
         }
     }
 
@@ -56,15 +73,35 @@ public class RollingList<T> : IEnumerable<T>
     {
         lock (_addLock)
         {
-            if (_list.Count == MaximumCount)
+            if (_count < MaximumCount)
             {
-                _list.RemoveFirst();
+                if (_count == _items.Length)
+                    Grow();
+
+                _items[GetPhysicalIndex(_count)] = value;
+                _count++;
+                return;
             }
-            _list.AddLast(value);
+
+            _items[_start] = value;
+            _start = (_start + 1) % MaximumCount;
         }
     }
 
-    public IEnumerator<T> GetEnumerator() => _list.GetEnumerator();
+    public IEnumerator<T> GetEnumerator() => Snapshot().GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    private int GetPhysicalIndex(int index)
+        => (_start + index) % _items.Length;
+
+    private void Grow()
+    {
+        var resized = new T[Math.Min(MaximumCount, _items.Length * 2)];
+        for (var index = 0; index < _count; index++)
+            resized[index] = _items[GetPhysicalIndex(index)];
+
+        _items = resized;
+        _start = 0;
+    }
 }

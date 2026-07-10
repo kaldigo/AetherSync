@@ -18,6 +18,11 @@ namespace LightlessSync.UI.Handlers;
 public class IdDisplayHandler
 {
     private const string GroupTextTooltip = "Left click to switch between ID display and alias\nRight click to edit notes for this syncshell\nMiddle Mouse Button to open syncshell profile in a separate window";
+    private const string GroupTextTooltipId = "group_text_tooltip";
+    private const string GroupEditTooltipId = "group_edit_tooltip";
+    private const string PairNameTooltipId = "pair_name_tooltip";
+    private const string PairPerformanceTooltipId = "pair_performance_tooltip";
+    private const string PairEditTooltipId = "pair_edit_tooltip";
 
     private readonly LightlessConfigService _lightlessConfigService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
@@ -52,13 +57,13 @@ public class IdDisplayHandler
         _uiSharedService = uiSharedService;
     }
 
-    public void DrawGroupText(string id, GroupFullInfoDto group, float textPosX, float editBoxWidth)
+    public void DrawGroupText(GroupFullInfoDto group, float textPosX, float editBoxWidth)
     {
         (bool textIsUid, string playerText) = GetGroupText(group);
-        DrawGroupText(id, group, textIsUid, playerText, textPosX, editBoxWidth);
+        DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
     }
 
-    public void DrawGroupText(string id, GroupFullInfoDto group, bool textIsUid, string playerText, float textPosX, float editBoxWidth)
+    public void DrawGroupText(GroupFullInfoDto group, bool textIsUid, string playerText, float textPosX, float editBoxWidth)
     {
         ImGui.SameLine(textPosX);
         if (!string.Equals(_editEntry, group.GID, StringComparison.Ordinal))
@@ -70,7 +75,7 @@ public class IdDisplayHandler
             }
 
             var groupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-            _uiSharedService.AttachLightlessTextTooltip($"group_text_{id}", groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
+            _uiSharedService.AttachLightlessTextTooltip(GroupTextTooltipId, groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
@@ -123,7 +128,7 @@ public class IdDisplayHandler
             }
 
             var saveHover = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-            _uiSharedService.AttachLightlessTextTooltip($"save_group_{id}", saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
+            _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
         }
     }
 
@@ -138,9 +143,8 @@ public class IdDisplayHandler
             config.ShowCharacterNameInsteadOfNotesForVisible,
             config.PreferNotesOverNamesForVisible);
 
-        void ToolTip(string suffix, bool hovered, string text, float wrapEms = 70f, float delay = 0.05f)
-            => _uiSharedService.AttachLightlessTextTooltip(
-                $"tt_pairtext_{suffix}_{pair.UserData.UID}", hovered, text, delaySeconds: delay, wrapEms: wrapEms);
+        void ToolTip(string stableId, bool hovered, string text, float wrapEms = 70f, float delay = 0.05f)
+            => _uiSharedService.AttachLightlessTextTooltip(stableId, hovered, text, delaySeconds: delay, wrapEms: wrapEms);
 
         if (!string.Equals(_editEntry, pair.UserData.UID, StringComparison.Ordinal))
         {
@@ -245,7 +249,7 @@ public class IdDisplayHandler
                         + Environment.NewLine
                         + "Middle mouse button to open their profile in a separate window";
 
-                    ToolTip("name_help", hoveredName, help, wrapEms: 78f, delay: 0.03f);
+                    ToolTip(PairNameTooltipId, hoveredName, help, wrapEms: 78f, delay: 0.03f);
                 }
                 else if (_popupTime < DateTime.UtcNow && !_popupShown)
                 {
@@ -318,7 +322,7 @@ public class IdDisplayHandler
                     if (wasTruncated)
                     {
                         var hoveredPerf = ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
-                        ToolTip("perf_full", hoveredPerf, compactPerformanceText, wrapEms: 52f, delay: 0.05f);
+                        ToolTip(PairPerformanceTooltipId, hoveredPerf, compactPerformanceText, wrapEms: 52f, delay: 0.05f);
                     }
                 }
 
@@ -343,7 +347,7 @@ public class IdDisplayHandler
 
             var hoveredEdit = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
             var editTip = "Hit ENTER to save" + UiSharedService.TooltipSeparator + "Right click to cancel";
-            ToolTip("edit_help", hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
+            ToolTip(PairEditTooltipId, hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
         }
     }
 

@@ -54,12 +54,11 @@ public sealed class OptimizationSummaryCard
         _optimizationSettingsPanel = new OptimizationSettingsPanel(uiSharedService, playerPerformanceConfig, pairUiService);
     }
 
-    public bool Draw(int activeDownloads, PairCollectionView snapshot)
-        => Draw(activeDownloads, snapshot, default);
+    public bool Draw(PairCollectionView snapshot)
+        => Draw(snapshot, default);
 
-    public bool Draw(int activeDownloads, PairCollectionView snapshot, DownloadSummary downloadSummary)
+    public bool Draw(PairCollectionView snapshot, DownloadSummary downloadSummary)
     {
-        _ = activeDownloads;
         var totals = GetPerformanceTotals(snapshot);
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessPurple");
@@ -73,7 +72,7 @@ public sealed class OptimizationSummaryCard
         var secondLineRowDownShift = 1.5f * scale;
         var coreStatsContentHeight = (lineHeight * 2f) + lineSpacing;
         var transferContentHeight = (lineHeight * 2f) + lineSpacing;
-        var uploadSummary = GetUploadSummary();
+        var uploadSummary = _fileTransferManager.GetCurrentUploadMetrics();
         var uploadValue = BuildUploadValue(uploadSummary);
         var downloadValue = BuildDownloadValue(downloadSummary);
         var uploadLabel = uploadValue;
@@ -119,7 +118,7 @@ public sealed class OptimizationSummaryCard
             BackgroundMode = SeluneGradientMode.Vertical,
         };
         using var footerSelune = Selune.Begin(_optimizationBrush, ImGui.GetWindowDrawList(), windowPos, windowSize, _footerSeluneSettings);
-        footerSelune.DrawGradient(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
+        footerSelune.DrawBackground(gradientTop, gradientBottom, ImGui.GetIO().DeltaTime);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
@@ -300,7 +299,6 @@ public sealed class OptimizationSummaryCard
                                 FontAwesomeIcon.Images,
                                 textureButtonSize,
                                 "Texture Optimization",
-                                () => OpenOptimizationPopup(OptimizationPanelSection.Texture),
                                 alignedX,
                                 statusIconSpacing,
                                 buttonBorderThickness,
@@ -316,7 +314,6 @@ public sealed class OptimizationSummaryCard
                                 FontAwesomeIcon.ProjectDiagram,
                                 modelButtonSize,
                                 "Model Optimization",
-                                () => OpenOptimizationPopup(OptimizationPanelSection.Model),
                                 alignedX,
                                 statusIconSpacing,
                                 buttonBorderThickness,
@@ -703,29 +700,7 @@ public sealed class OptimizationSummaryCard
     private float GetIconWidth(FontAwesomeIcon icon)
         => _uiSharedService.GetIconSize(icon).X;
 
-    private UploadSummary GetUploadSummary()
-    {
-        var currentUploads = _fileTransferManager.GetCurrentUploadsSnapshot();
-        int totalUploads = currentUploads.Count;
-        int doneUploads = 0;
-        long totalUploaded = 0;
-        long totalToUpload = 0;
-
-        foreach (var upload in currentUploads)
-        {
-            if (upload.IsTransferred)
-            {
-                doneUploads++;
-            }
-
-            totalUploaded += upload.Transferred;
-            totalToUpload += upload.Total;
-        }
-
-        return new UploadSummary(totalUploads, doneUploads, totalUploaded, totalToUpload);
-    }
-
-    private static string BuildUploadValue(UploadSummary summary)
+    private static string BuildUploadValue(FileUploadManager.UploadMetrics summary)
     {
         if (!summary.HasUploads)
         {
@@ -749,7 +724,7 @@ public sealed class OptimizationSummaryCard
             : $"{UiSharedService.ByteToString(summary.TransferredBytes)}/{UiSharedService.ByteToString(summary.TotalBytes)}";
     }
 
-    private static string BuildUploadTooltip(UploadSummary summary)
+    private static string BuildUploadTooltip(FileUploadManager.UploadMetrics summary)
     {
         if (!summary.HasUploads)
         {
@@ -962,7 +937,6 @@ public sealed class OptimizationSummaryCard
         FontAwesomeIcon buttonIcon,
         Vector2 buttonSize,
         string tooltipTitle,
-        Action openPopup,
         float alignedX,
         float iconSpacing,
         float buttonBorderThickness,
@@ -982,9 +956,9 @@ public sealed class OptimizationSummaryCard
         ImGui.SameLine(0f, iconSpacing);
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
-            if (ImGui.Button(buttonIcon.ToIconString(), buttonSize))
+            if (ImGui.Button(_uiSharedService.GetIconText(buttonIcon), buttonSize))
             {
-                openPopup();
+                OpenOptimizationPopup(section);
             }
         }
 
@@ -1114,10 +1088,4 @@ public sealed class OptimizationSummaryCard
         public bool HasDownloads => TotalFiles > 0 || TotalBytes > 0;
     }
 
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct UploadSummary(int TotalUploads, int DoneUploads, long TransferredBytes, long TotalBytes)
-    {
-        public int ActiveUploads => Math.Max(0, TotalUploads - DoneUploads);
-        public bool HasUploads => TotalUploads > 0 || TotalBytes > 0;
-    }
 }

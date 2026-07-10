@@ -11,10 +11,12 @@ namespace LightlessSync.UI.Components.Popup;
 
 public class PopupHandler : WindowMediatorSubscriberBase
 {
-    protected bool _openPopup = false;
     private readonly HashSet<IPopupHandler> _handlers;
+    private readonly Lock _popupStateLock = new();
     private readonly UiSharedService _uiSharedService;
+    private Action? _pendingPopupOpen;
     private IPopupHandler? _currentHandler = null;
+    private bool _openPopup;
 
     public PopupHandler(ILogger<PopupHandler> logger, LightlessMediator mediator, IEnumerable<IPopupHandler> popupHandlers,
         PerformanceCollectorService performanceCollectorService, UiSharedService uiSharedService)
@@ -30,40 +32,41 @@ public class PopupHandler : WindowMediatorSubscriberBase
           | ImGuiWindowFlags.NoTitleBar
           | ImGuiWindowFlags.NoFocusOnAppearing;
 
-        IsOpen = true;
+        IsOpen = false;
 
         _handlers = popupHandlers.ToHashSet();
 
-        Mediator.Subscribe<OpenBanUserPopupMessage>(this, (msg) =>
+        Mediator.Subscribe<OpenBanUserPopupMessage>(this, msg => QueuePopupOpen(() =>
         {
-            _openPopup = true;
             _currentHandler = _handlers.OfType<BanUserPopupHandler>().Single();
             ((BanUserPopupHandler)_currentHandler).Open(msg);
-            IsOpen = true;
-        });
+        }));
 
-        Mediator.Subscribe<OpenBanGroupUserPopupMessage>(this, (msg) =>
+        Mediator.Subscribe<OpenBanGroupUserPopupMessage>(this, msg => QueuePopupOpen(() =>
         {
-            _openPopup = true;
             _currentHandler = _handlers.OfType<BanUserPopupHandler>().Single();
             ((BanUserPopupHandler)_currentHandler).Open(msg);
-            IsOpen = true;
-        });
+        }));
 
-        Mediator.Subscribe<OpenCensusPopupMessage>(this, (msg) =>
+        Mediator.Subscribe<OpenCensusPopupMessage>(this, _ => QueuePopupOpen(() =>
         {
-            _openPopup = true;
             _currentHandler = _handlers.OfType<CensusPopupHandler>().Single();
-            IsOpen = true;
-        });
+        }));
         _uiSharedService = uiSharedService;
         DisableWindowSounds = true;
+        DisableFadeInFadeOut = true;
     }
 
     protected override void DrawInternal()
     {
-        if (_currentHandler == null) return;
+        ApplyPendingPopupOpen();
+        if (_currentHandler == null)
+        {
+            ClosePopupHost();
+            return;
+        }
 
+        var requestedOpen = _openPopup;
         if (_openPopup)
         {
             ImGui.OpenPopup(WindowName);
@@ -74,7 +77,16 @@ public class PopupHandler : WindowMediatorSubscriberBase
         ImGui.SetNextWindowSize(_currentHandler!.PopupSize * ImGuiHelpers.GlobalScale);
         ImGui.SetNextWindowPos(viewportSize / 2, ImGuiCond.Always, new Vector2(0.5f));
         using var popup = ImRaii.Popup(WindowName, ImGuiWindowFlags.Modal);
-        if (!popup) return;
+        if (!popup)
+        {
+            if (!requestedOpen)
+            {
+                ClosePopupHost();
+            }
+
+            return;
+        }
+
         _currentHandler.DrawContent();
         if (_currentHandler.ShowClose)
         {
@@ -82,7 +94,48 @@ public class PopupHandler : WindowMediatorSubscriberBase
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Close"))
             {
                 ImGui.CloseCurrentPopup();
+                ClosePopupHost();
             }
+        }
+    }
+
+    private void ClosePopupHost()
+    {
+        lock (_popupStateLock)
+        {
+            if (_pendingPopupOpen is not null)
+            {
+                IsOpen = true;
+                return;
+            }
+
+            _openPopup = false;
+            _currentHandler = null;
+            IsOpen = false;
+        }
+    }
+
+    private void QueuePopupOpen(Action open)
+    {
+        lock (_popupStateLock)
+        {
+            _pendingPopupOpen = open;
+            IsOpen = true;
+        }
+    }
+
+    private void ApplyPendingPopupOpen()
+    {
+        lock (_popupStateLock)
+        {
+            if (_pendingPopupOpen is not { } open)
+            {
+                return;
+            }
+
+            _pendingPopupOpen = null;
+            open();
+            _openPopup = true;
         }
     }
 }

@@ -25,7 +25,8 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
     PairUiThresholdWarning? ThresholdWarning,
-    PairUiSoundActivity? RecentSoundActivity)
+    PairUiSoundActivity? RecentSoundActivity,
+    PairUiLocation? Location)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;

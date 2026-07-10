@@ -419,6 +419,11 @@ public sealed class SeluneCanvas : IDisposable
         DrawInternal(gradientTopY, gradientBottomY, deltaTime, true, true);
     }
 
+    public void DrawBackground(float gradientTopY, float gradientBottomY, float deltaTime)
+    {
+        DrawInternal(gradientTopY, gradientBottomY, deltaTime, true, false);
+    }
+
     public void DrawHighlightOnly(float gradientTopY, float gradientBottomY, float deltaTime)
     {
         DrawInternal(gradientTopY, gradientBottomY, deltaTime, false, true);

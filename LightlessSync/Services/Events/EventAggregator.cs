@@ -63,7 +63,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         {
             lock (_eventsLock)
             {
-                return [.. _events];
+                return _events.Snapshot();
             }
         });
     }
