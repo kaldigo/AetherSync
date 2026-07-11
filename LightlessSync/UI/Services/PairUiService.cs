@@ -18,6 +18,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
         _pairManager = pairManager;
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot());
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
+        Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidateSnapshot());
     }
 
     public PairCollectionView GetSnapshot()

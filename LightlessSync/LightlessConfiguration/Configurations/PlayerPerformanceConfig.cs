@@ -50,15 +50,8 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool EnableModelDecimation { get; set; } = ModelDecimationDefaults.EnableAutoDecimation;
     public int ModelDecimationTriangleThreshold { get; set; } = ModelDecimationDefaults.TriangleThreshold;
     public double ModelDecimationTargetRatio { get; set; } = ModelDecimationDefaults.TargetRatio;
-    // legacy config key kept for backward compatibility
-    public bool ModelDecimationNormalizeTangents { get; set; } = ModelDecimationDefaults.NormalizeTangents;
     public bool ModelDecimationAvoidBodyIntersection { get; set; } = ModelDecimationDefaults.AvoidBodyIntersection;
-    public bool EnableGpuModelProcessing { get; set; } = ModelDecimationDefaults.EnableGpuProcessing;
-    public ModelDecimationAdvancedSettings ModelDecimationAdvanced { get; set; } = new();
-    public int BatchModelDecimationTriangleThreshold { get; set; } = ModelDecimationDefaults.BatchTriangleThreshold;
     public double BatchModelDecimationTargetRatio { get; set; } = ModelDecimationDefaults.BatchTargetRatio;
-    // legacy config key kept for backward compatibility
-    public bool BatchModelDecimationNormalizeTangents { get; set; } = ModelDecimationDefaults.BatchNormalizeTangents;
     public bool BatchModelDecimationAvoidBodyIntersection { get; set; } = ModelDecimationDefaults.BatchAvoidBodyIntersection;
     public bool ShowBatchModelDecimationWarning { get; set; } = ModelDecimationDefaults.ShowBatchDecimationWarning;
     public bool KeepOriginalModelFiles { get; set; } = ModelDecimationDefaults.KeepOriginalModelFiles;

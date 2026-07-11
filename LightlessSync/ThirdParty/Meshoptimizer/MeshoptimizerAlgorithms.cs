@@ -1,8 +1,8 @@
 namespace LightlessSync.ThirdParty.Meshoptimizer
 {
-    // ported from zeux/meshoptimizer src/vcacheoptimizer.cpp and src/vfetchoptimizer.cpp
+    // managed ports from zeux/meshoptimizer v1.2 (9d9890c7)
     // see LICENSE.md for attribution and license details
-    internal static class MeshoptimizerAlgorithms
+    internal static partial class MeshoptimizerAlgorithms
     {
         private const int CacheSize = 16;
         private const int CacheSizeMax = 16;

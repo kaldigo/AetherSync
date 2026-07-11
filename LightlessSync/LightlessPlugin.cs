@@ -1,5 +1,6 @@
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
+using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
@@ -77,6 +78,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private static readonly Version MinimumStorageValidationVersion = new(3, 1, 0);
 
     private readonly ApiController _apiController;
+    private readonly IClientState _clientState;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileCacheManager;
     private readonly LightlessConfigService _lightlessConfigService;
@@ -86,14 +88,17 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly IUiBuilder _uiBuilder;
     private readonly TitleScreenUi _titleScreenUi;
     private readonly WindowSystem _titleScreenWindowSystem;
+    private readonly Lock _runtimeLock = new();
     private UiService? _uiService;
     private IServiceScope? _runtimeServiceScope;
     private Task? _launchTask = null;
+    private UiOpenRequest? _pendingUiOpenRequest;
     private bool _titleScreenWindowSystemActive;
 
     public LightlessPlugin(ILogger<LightlessPlugin> logger, LightlessConfigService lightlessConfigService,
         ApiController apiController,
         ServerConfigurationManager serverConfigurationManager,
+        IClientState clientState,
         DalamudUtilService dalamudUtil,
         FileCacheManager fileCacheManager,
         IServiceScopeFactory serviceScopeFactory,
@@ -105,6 +110,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _lightlessConfigService = lightlessConfigService;
         _apiController = apiController;
         _serverConfigurationManager = serverConfigurationManager;
+        _clientState = clientState;
         _dalamudUtil = dalamudUtil;
         _fileCacheManager = fileCacheManager;
         _serviceScopeFactory = serviceScopeFactory;
@@ -122,7 +128,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(LightlessPlugin), Services.Events.EventSeverity.Informational,
             $"Starting Lightless Sync {version.Major}.{version.Minor}.{version.Build}")));
 
-        Mediator.Subscribe<SwitchToMainUiMessage>(this, (msg) => { if (_launchTask == null || _launchTask.IsCompleted) _launchTask = Task.Run(WaitForPlayerAndLaunchCharacterManager); });
+        Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => StartCharacterManager());
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) => DalamudUtilOnLogIn());
         Mediator.Subscribe<DalamudLogoutMessage>(this, (_) => DalamudUtilOnLogOut());
 
@@ -132,6 +138,10 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _uiBuilder.OpenConfigUi += OnOpenConfigUi;
         _uiBuilder.OpenMainUi += OnOpenMainUi;
         _uiBuilder.Draw += OnDrawTitleScreen;
+        if (_clientState.IsLoggedIn)
+        {
+            StartCharacterManager();
+        }
 
         return Task.CompletedTask;
     }
@@ -221,7 +231,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     {
         Logger?.LogDebug("Client login");
         _titleScreenUi.IsOpen = false;
-        if (_launchTask == null || _launchTask.IsCompleted) _launchTask = Task.Run(WaitForPlayerAndLaunchCharacterManager);
+        StartCharacterManager();
     }
 
     private void DalamudUtilOnLogOut()
@@ -232,27 +242,36 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     }
 
     private void OnOpenConfigUi()
-    {
-        if (_uiService != null)
-        {
-            _uiService.ToggleUi();
-        }
-        else
-        {
-            ToggleTitleScreenUi();
-        }
-    }
+        => OpenUi(UiOpenRequest.Config);
 
     private void OnOpenMainUi()
+        => OpenUi(UiOpenRequest.Main);
+
+    private void OpenUi(UiOpenRequest request)
     {
-        if (_uiService != null)
+        if (!_clientState.IsLoggedIn)
         {
-            _uiService.ToggleMainUi();
-        }
-        else
-        {
+            lock (_runtimeLock)
+            {
+                _pendingUiOpenRequest = null;
+            }
+
             ToggleTitleScreenUi();
+            return;
         }
+
+        lock (_runtimeLock)
+        {
+            if (_uiService is { } uiService)
+            {
+                OpenUi(uiService, request);
+                return;
+            }
+
+            _pendingUiOpenRequest = request;
+        }
+
+        StartCharacterManager();
     }
 
     private void OnDrawTitleScreen()
@@ -271,29 +290,47 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
     private void DisposeRuntimeScope()
     {
-        _uiService = null;
-        _pairPerformanceMetricsCache.ClearAll();
-        var runtimeScope = _runtimeServiceScope;
-        _runtimeServiceScope = null;
-        if (runtimeScope == null)
+        IServiceScope? runtimeScope;
+        lock (_runtimeLock)
         {
-            return;
+            _pendingUiOpenRequest = null;
+            _uiService = null;
+            runtimeScope = _runtimeServiceScope;
+            _runtimeServiceScope = null;
         }
 
-        runtimeScope.Dispose();
+        _pairPerformanceMetricsCache.ClearAll();
+        runtimeScope?.Dispose();
+    }
+
+    private void StartCharacterManager()
+    {
+        lock (_runtimeLock)
+        {
+            if (_launchTask is { IsCompleted: false })
+            {
+                return;
+            }
+
+            _launchTask = Task.Run(WaitForPlayerAndLaunchCharacterManager);
+        }
     }
 
     private async Task WaitForPlayerAndLaunchCharacterManager()
     {
-        while (!await _dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false))
-        {
-            await Task.Delay(100).ConfigureAwait(false);
-        }
-
         try
         {
+            while (!await _dalamudUtil.GetIsPlayerPresentAsync().ConfigureAwait(false))
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+
             Logger?.LogDebug("Launching Managers");
             await _fileCacheManager.WaitForInitializationAsync().ConfigureAwait(false);
+            if (!_clientState.IsLoggedIn)
+            {
+                return;
+            }
 
             if (_runtimeServiceScope != null)
             {
@@ -301,13 +338,14 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
             }
 
             _runtimeServiceScope = _serviceScopeFactory.CreateScope();
-            _uiService = _runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>();
+            SetUiService(_runtimeServiceScope.ServiceProvider.GetRequiredService<UiService>());
             _runtimeServiceScope.ServiceProvider.GetRequiredService<CommandManagerService>();
             if (!_lightlessConfigService.Current.HasValidSetup() || !_serverConfigurationManager.HasValidConfig())
             {
                 Mediator.Publish(new SwitchToIntroUiMessage());
                 return;
             }
+
             _runtimeServiceScope.ServiceProvider.GetRequiredService<TransientResourceManager>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<LocalOutboundChangeService>();
             _runtimeServiceScope.ServiceProvider.GetRequiredService<VisibleUserDataDistributor>();
@@ -328,5 +366,39 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         {
             Logger?.LogCritical(ex, "Error during launch of managers");
         }
+    }
+
+    private void SetUiService(UiService uiService)
+    {
+        UiOpenRequest? pendingRequest;
+        lock (_runtimeLock)
+        {
+            _uiService = uiService;
+            pendingRequest = _pendingUiOpenRequest;
+            _pendingUiOpenRequest = null;
+        }
+
+        if (pendingRequest.HasValue)
+        {
+            OpenUi(uiService, pendingRequest.Value);
+        }
+    }
+
+    private static void OpenUi(UiService uiService, UiOpenRequest request)
+    {
+        if (request == UiOpenRequest.Config)
+        {
+            uiService.ToggleUi();
+        }
+        else
+        {
+            uiService.ToggleMainUi();
+        }
+    }
+
+    private enum UiOpenRequest
+    {
+        Config,
+        Main,
     }
 }

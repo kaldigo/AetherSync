@@ -77,10 +77,9 @@ public sealed class OptimizationSettingsPanel
                 SettingsSearchTarget.Create("Enable model decimation", "generate decimated model copy download"),
                 SettingsSearchTarget.Create("Decimate above (triangles)", "triangle threshold model decimation"),
                 SettingsSearchTarget.Create("Target triangle ratio", "ratio original triangle count percent"),
-                SettingsSearchTarget.Create("Behavior & Exceptions", "model behavior exceptions gpu keep original preferred direct pairs"),
-                SettingsSearchTarget.Create("Model behavior", "body intersection gpu processing original model files preferred pairs"),
+                SettingsSearchTarget.Create("Behavior & Exceptions", "model behavior exceptions keep original preferred direct pairs"),
+                SettingsSearchTarget.Create("Model behavior", "body intersection original model files preferred pairs"),
                 SettingsSearchTarget.Create("Avoid body intersection", "body materials collision guard clothing clipping"),
-                SettingsSearchTarget.Create("Use GPU model processing", "gpu model processing decimation"),
                 SettingsSearchTarget.Create("Keep original model files", "keep original model decimated copy"),
                 SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip model decimation"),
                 SettingsSearchTarget.Create("Decimation Targets", "body face head tails ears clothing accessories hair target"),
@@ -778,7 +777,6 @@ public sealed class OptimizationSettingsPanel
         var bg = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.12f);
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
         const string avoidBodyDesc = "Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation.";
-        const string gpuProcessingDesc = "Uses the GPU for model processing during decimation. May improve processing speed and reduce the performance loss during it.";
         const string keepOriginalDesc = "Keeps the original model alongside the decimated copy.";
         const string skipPreferredDesc = "Leaves models untouched for preferred/direct pairs.";
 
@@ -810,27 +808,6 @@ public sealed class OptimizationSettingsPanel
                     }
                     UiSharedService.AttachToolTip($"{avoidBodyDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AvoidBodyIntersection ? "On" : "Off")}).");
                 }, avoidBodyDesc, searchAccent: baseColor);
-
-                DrawInlineDescriptionRow("Use GPU model processing", () =>
-                {
-                    var gpuAssist = performanceConfig.EnableGpuModelProcessing;
-                    if (UiSharedService.CheckboxWithBorder("##model-gpu-assist", ref gpuAssist, baseColor))
-                    {
-                        performanceConfig.EnableGpuModelProcessing = gpuAssist;
-                        _performanceConfigService.Save();
-                    }
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-                    {
-                        performanceConfig.EnableGpuModelProcessing = ModelDecimationDefaults.EnableGpuProcessing;
-                        _performanceConfigService.Save();
-                    }
-                    UiSharedService.AttachToolTip($"{gpuProcessingDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.EnableGpuProcessing ? "On" : "Off")}).");
-                }, gpuProcessingDesc, drawLabelSuffix: () =>
-                {
-                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-                    UiSharedService.AttachToolTip("Experimental.");
-                },
-                searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Keep original model files", () =>
                 {

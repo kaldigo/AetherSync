@@ -31,4 +31,14 @@ public sealed record PairUiEntry(
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;
     public DateTime? LastSoundActivityAt => RecentSoundActivity?.LastObservedAtUtc;
+
+    public long GetVramBytes(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveVramBytes >= 0
+            ? LastAppliedApproximateEffectiveVramBytes
+            : LastAppliedApproximateVramBytes;
+
+    public long GetTriangleCount(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveTris >= 0
+            ? LastAppliedApproximateEffectiveTris
+            : LastAppliedDataTris;
 }

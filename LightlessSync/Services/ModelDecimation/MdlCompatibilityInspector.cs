@@ -3,51 +3,64 @@ using Lumina.Data.Parsing;
 using Microsoft.Extensions.Logging;
 using Penumbra.GameData.Files.ModelStructs;
 using MdlFile = Penumbra.GameData.Files.MdlFile;
-using MsLogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace LightlessSync.Services.ModelDecimation;
 
-internal static partial class MdlDecimator
+internal enum MdlDecimationSupport
+{
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+internal static class MdlCompatibilityInspector
 {
     private const int VertexDeclarationElementSize = 8;
     private const int StringBlockHeaderSize = 8;
 
-    internal static bool SupportsDecimationRoundTrip(string sourcePath, MsLogger logger)
+    public static MdlDecimationSupport Inspect(string sourcePath, ILogger logger)
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
-            return true;
+            return MdlDecimationSupport.Unknown;
         }
 
         try
         {
             using var stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            return SupportsDecimationRoundTrip(stream);
+            return Inspect(stream);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             logger.LogTrace(ex, "Failed to inspect model header for decimation support: {Path}", sourcePath);
-            return true;
+            return MdlDecimationSupport.Unknown;
         }
     }
 
-    private static bool SupportsDecimationRoundTrip(byte[] data, MsLogger logger, string sourcePath)
+    public static MdlDecimationSupport Inspect(byte[] data)
     {
         try
         {
-            using var stream = new MemoryStream(data);
-            return SupportsDecimationRoundTrip(stream);
+            using var stream = new MemoryStream(data, writable: false);
+            return Inspect(stream);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            logger.LogTrace(ex, "Failed to inspect model header for decimation support: {Path}", sourcePath);
-            return true;
+            return MdlDecimationSupport.Unknown;
         }
     }
 
-    private static bool SupportsDecimationRoundTrip(Stream stream)
-        => !TryReadModelHeader(stream, out var modelHeader)
-            || modelHeader.NeckMorphCount == 0;
+    private static MdlDecimationSupport Inspect(Stream stream)
+    {
+        if (!TryReadModelHeader(stream, out var modelHeader))
+        {
+            return MdlDecimationSupport.Unknown;
+        }
+
+        return modelHeader.NeckMorphCount == 0
+            ? MdlDecimationSupport.Supported
+            : MdlDecimationSupport.Unsupported;
+    }
 
     private static bool TryReadModelHeader(Stream stream, out ModelHeader modelHeader)
     {
@@ -63,7 +76,7 @@ internal static partial class MdlDecimator
         _ = reader.ReadUInt16();
         _ = reader.ReadUInt16();
         var stringSize = reader.ReadUInt32();
-        if (!TryAdvance(stream, stringSize))
+        if (!TryAdvance(stream, stringSize) || stream.Length - stream.Position < System.Runtime.InteropServices.Marshal.SizeOf<ModelHeader>())
         {
             return false;
         }

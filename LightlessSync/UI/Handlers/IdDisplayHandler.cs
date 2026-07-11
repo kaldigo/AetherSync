@@ -291,7 +291,7 @@ public class IdDisplayHandler
             if (ImGui.IsItemClicked(ImGuiMouseButton.Middle))
                 _mediator.Publish(new ProfileOpenStandaloneMessage(pair));
 
-            if (TryGetCompactPerformanceMetrics(pair, out var metrics)
+            if (TryGetCompactPerformanceMetrics(entry, out var metrics)
                 && _compactPerformanceTextCache.TryResolve(pair.UserData.UID, metrics, out var compactPerformanceText))
             {
                 ImGui.SameLine();
@@ -442,7 +442,7 @@ public class IdDisplayHandler
         return (textIsUid, playerText);
     }
 
-    private bool TryGetCompactPerformanceMetrics(Pair pair, out UiPerformanceTextMetrics metrics)
+    private bool TryGetCompactPerformanceMetrics(PairUiEntry entry, out UiPerformanceTextMetrics metrics)
     {
         metrics = default;
         var config = _playerPerformanceConfigService.Current;
@@ -451,14 +451,14 @@ public class IdDisplayHandler
             return false;
         }
 
-        var vramBytes = pair.LastAppliedApproximateEffectiveVRAMBytes >= 0
-            ? pair.LastAppliedApproximateEffectiveVRAMBytes
-            : pair.LastAppliedApproximateVRAMBytes;
-        var triangleCount = pair.LastAppliedApproximateEffectiveTris >= 0
-            ? pair.LastAppliedApproximateEffectiveTris
-            : pair.LastAppliedDataTris;
+        var lightlessConfig = _lightlessConfigService.Current;
+        var useVisibleSortMetrics = entry.IsVisible && lightlessConfig.ShowVisibleUsersSeparately;
+        var preferEffectiveVram = !useVisibleSortMetrics || lightlessConfig.VisiblePairSortMode != VisiblePairSortMode.VramUsage;
+        var preferEffectiveTriangles = !useVisibleSortMetrics || lightlessConfig.VisiblePairSortMode != VisiblePairSortMode.TriangleCount;
 
-        metrics = new UiPerformanceTextMetrics(vramBytes, triangleCount);
+        metrics = new UiPerformanceTextMetrics(
+            entry.GetVramBytes(preferEffectiveVram),
+            entry.GetTriangleCount(preferEffectiveTriangles));
         return metrics.HasData;
     }
 

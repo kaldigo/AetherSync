@@ -4,6 +4,7 @@ using LightlessSync.FileFormats.Ascf;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
@@ -639,7 +640,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         return normalized.Contains("\\xuastc\\", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("\\downscaled\\", StringComparison.OrdinalIgnoreCase)
-            || normalized.Contains("\\decimated\\", StringComparison.OrdinalIgnoreCase);
+            || normalized.Contains($"\\{ModelDecimationCache.FolderName}\\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string BuildVersionHeader() => $"{FileCacheVersionHeaderPrefix}{FileCacheVersion}";
@@ -2430,7 +2431,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "downscaled", $"{hash}.tex"), notificationBatch);
         TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, TextureDerivedCacheService.XuastcFolderName, $"{hash}.tex"), notificationBatch);
-        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "decimated", $"{hash}.mdl"), notificationBatch);
+        TryDeleteDerivedCacheFile(ModelDecimationCache.GetPath(cacheFolder, hash), notificationBatch);
     }
 
     private void TryDeleteDerivedCacheFile(string path, CacheInventoryNotificationBatch? notificationBatch = null)
@@ -3035,7 +3036,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             CacheFolder,
             Path.Combine(CacheFolder, TextureDerivedCacheService.XuastcFolderName),
             Path.Combine(CacheFolder, "downscaled"),
-            Path.Combine(CacheFolder, "decimated"),
+            Path.Combine(CacheFolder, ModelDecimationCache.FolderName),
         };
 
         foreach (var directory in directories)

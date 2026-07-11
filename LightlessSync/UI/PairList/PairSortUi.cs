@@ -14,9 +14,9 @@ internal static class PairSortUi
     {
         VisiblePairSortMode.Alphabetical              => "Alphabetical (ascending A-Z)",
         VisiblePairSortMode.AlphhabeticalDecending    => "Alphabetical (descending Z-A)",
-        VisiblePairSortMode.VramUsage                 => "VRAM usage (descending)",
+        VisiblePairSortMode.VramUsage                 => "Original VRAM usage (descending)",
         VisiblePairSortMode.EffectiveVramUsage        => "Effective VRAM usage (descending)",
-        VisiblePairSortMode.TriangleCount             => "Triangle count (descending)",
+        VisiblePairSortMode.TriangleCount             => "Original triangle count (descending)",
         VisiblePairSortMode.EffectiveTriangleCount    => "Effective triangle count (descending)",
         VisiblePairSortMode.RecentSoundActivity       => "Recent sound activity",
         VisiblePairSortMode.PreferredDirectPairs      => "Preferred permissions & Direct pairs",

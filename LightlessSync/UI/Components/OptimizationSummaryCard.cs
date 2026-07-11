@@ -673,7 +673,6 @@ public sealed class OptimizationSummaryCard
         var targetColor = targets.Count > 0 ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed");
         var threshold = config.ModelDecimationTriangleThreshold.ToString("N0", CultureInfo.InvariantCulture);
         var targetRatio = FormatPercent(config.ModelDecimationTargetRatio);
-        var gpuModelProcessing = config.EnableGpuModelProcessing;
 
         return
         [
@@ -681,7 +680,6 @@ public sealed class OptimizationSummaryCard
             new OptimizationTooltipLine("Triangle threshold", threshold),
             new OptimizationTooltipLine("Target ratio", targetRatio),
             new OptimizationTooltipLine("Avoid body intersection", FormatOnOff(config.ModelDecimationAvoidBodyIntersection), GetOnOffColor(config.ModelDecimationAvoidBodyIntersection)),
-            new OptimizationTooltipLine("GPU model processing", FormatOnOff(gpuModelProcessing), GetOnOffColor(gpuModelProcessing)),
             new OptimizationTooltipLine("Keep original models", FormatOnOff(config.KeepOriginalModelFiles), GetOnOffColor(config.KeepOriginalModelFiles)),
             new OptimizationTooltipLine("Skip preferred pairs", FormatOnOff(config.SkipModelDecimationForPreferredPairs), GetOnOffColor(config.SkipModelDecimationForPreferredPairs)),
             new OptimizationTooltipLine("Targets", targetLabel, targetColor),

@@ -267,6 +267,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         });
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<SoundActivityChangedMessage>(this, _ => InvalidatePairListForSoundActivity());
         Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidatePairList(immediate: true));

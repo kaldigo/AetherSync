@@ -617,6 +617,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 ShouldRecomputePerformanceMetrics,
                 MarkPerformanceMetricsClean,
                 StorePerformanceMetrics,
+                NotifyPerformanceMetricsChanged,
                 timestamp => _lastSuccessfulApplyAt = timestamp,
                 ClearFailureState,
                 (reason, condition) => RecordFailure(reason, condition)));
@@ -1272,6 +1273,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             StorePerformanceMetrics(sanitized);
+            NotifyPerformanceMetricsChanged();
             _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
         }
         finally
@@ -1384,6 +1386,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         ApplyCachedMetrics(metrics);
+        NotifyPerformanceMetricsChanged();
         return true;
     }
 
@@ -1417,6 +1420,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             BuildPerformanceMetricsPolicyKey(),
             new PairPerformanceMetrics(LastAppliedDataTris, LastAppliedApproximateVRAMBytes, LastAppliedApproximateEffectiveVRAMBytes, LastAppliedApproximateEffectiveTris));
     }
+
+    private void NotifyPerformanceMetricsChanged()
+        => Mediator.Publish(new PairPerformanceMetricsChangedMessage());
 
     private static CharacterData CloneCharacterData(CharacterData data)
     {

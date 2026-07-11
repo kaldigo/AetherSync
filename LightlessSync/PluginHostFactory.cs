@@ -140,7 +140,9 @@ internal static class PluginHostFactory
         });
         services.AddSingleton<TitleScreenUi>(sp =>
         {
-            var ui = new TitleScreenUi(sp.GetRequiredService<LightlessConfigService>());
+            var ui = new TitleScreenUi(
+                sp.GetRequiredService<LightlessConfigService>(),
+                sp.GetRequiredService<IClientState>());
             return ui;
         });
         services.AddSingleton<LightlessProfileManager>();
@@ -155,6 +157,7 @@ internal static class PluginHostFactory
         services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
         services.AddSingleton<TextureDownloadOptimizationService>();
+        services.AddSingleton<MdlDecimationPipeline>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<LocalCharacterDataSnapshotTracker>();

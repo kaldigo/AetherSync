@@ -313,16 +313,16 @@ public partial class CompactUi
         return sortMode switch
         {
             VisiblePairSortMode.VramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.LastAppliedApproximateVramBytes, sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetVramBytes(preferEffective: false), sortKey)),
 
             VisiblePairSortMode.EffectiveVramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.LastAppliedApproximateEffectiveVramBytes, sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetVramBytes(preferEffective: true), sortKey)),
 
             VisiblePairSortMode.TriangleCount =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.LastAppliedDataTris, sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetTriangleCount(preferEffective: false), sortKey)),
 
             VisiblePairSortMode.EffectiveTriangleCount =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.LastAppliedApproximateEffectiveTris, sortKey)),
+                SortVisibleByStatus(entryList, e => SortByMetric(e, x => x.GetTriangleCount(preferEffective: true), sortKey)),
 
             VisiblePairSortMode.Alphabetical =>
                 SortVisibleByStatus(entryList, e => SortAlphabetically(e, descending: false, sortKey)),

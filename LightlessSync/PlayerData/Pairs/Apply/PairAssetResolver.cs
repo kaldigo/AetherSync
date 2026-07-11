@@ -591,12 +591,11 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        if (candidatePath.Contains($"{Path.DirectorySeparatorChar}xuastc{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+        if (ModelDecimationCache.IsDerivedPath(candidatePath)
+            || candidatePath.Contains($"{Path.DirectorySeparatorChar}xuastc{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.DirectorySeparatorChar}downscaled{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.DirectorySeparatorChar}decimated{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}xuastc{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}downscaled{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}decimated{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}downscaled{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

@@ -38,7 +38,6 @@ internal static class ModelDecimationFilters
         "/body/",
         "chara/equipment/e0000/model/",
         "chara/equipment/e9903/model/",
-        "chara/equipment/e9903/model/",
         "chara/equipment/e0279/model/",
     ];
 
@@ -116,6 +115,11 @@ internal static class ModelDecimationFilters
         }
 
         var normalized = NormalizePath(materialPath);
+        if (normalized.Contains("/body/", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
         var nameStart = normalized.LastIndexOf('/');
         var fileName = nameStart >= 0 ? normalized[(nameStart + 1)..] : normalized;
         foreach (var marker in BodyMaterials)
