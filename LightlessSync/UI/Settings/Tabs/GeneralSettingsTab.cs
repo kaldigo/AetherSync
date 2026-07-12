@@ -63,7 +63,7 @@ public sealed class GeneralSettingsTab
     // Lightfinder state
     private string _lightfinderIconInput = string.Empty;
     private bool _showLightfinderRendererWarning = false;
-    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.Pictomancy;
+    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.ImGuiOverlay;
     private bool _lightfinderIconInputInitialized = false;
     private int _lightfinderIconPresetIndex = -1;
     private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets =

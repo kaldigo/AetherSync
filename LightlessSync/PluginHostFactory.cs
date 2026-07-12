@@ -266,11 +266,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<CharaDataManager>(),
             sp.GetRequiredService<LightlessMediator>()));
 
-        services.AddSingleton(sp => new PictomancyService(
-            sp.GetRequiredService<ILogger<PictomancyService>>(),
-            pluginInterface,
-            framework));
-
         // Tag (Groups) UIs
         services.AddSingleton<SelectPairForTagUi>();
         services.AddSingleton<RenamePairTagUi>();
@@ -388,8 +383,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairUiService>(),
-            pluginInterface,
-            sp.GetRequiredService<PictomancyService>()));
+            pluginInterface));
 
         services.AddSingleton(sp => new LightFinderNativePlateHandler(
             sp.GetRequiredService<ILogger<LightFinderNativePlateHandler>>(),
