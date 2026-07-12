@@ -1,4 +1,5 @@
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -49,8 +50,7 @@ internal readonly record struct PairApplyDownloadStageRequest(
 internal readonly record struct PairApplyDownloadStageResult(
     bool ContinueDispatch,
     Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-    IReadOnlyCollection<string> DownloadedTextureHashes,
-    IReadOnlyCollection<string> DownloadedModelHashes);
+    PairAssetOptimizationScheduleResult Optimization);
 
 /// <summary> immutable input for one penumbra stage pass </summary>
 internal readonly record struct PairApplyPenumbraStageRequest(

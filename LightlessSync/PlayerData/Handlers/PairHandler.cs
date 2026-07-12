@@ -116,6 +116,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly TextureDownscaleService          _textureDownscaleService;
     private readonly TextureDerivedCacheService       _textureDerivedCacheService;
     private readonly ModelDecimationService           _modelDecimationService;
+    private readonly PairAssetOptimizationScheduler   _assetOptimizationScheduler;
     private readonly PairPerformanceMetricsCache      _performanceMetricsCache;
     private readonly PapAnimationService              _papAnimationService;
     private readonly PenumbraTempCollectionJanitor    _tempCollectionJanitor;
@@ -333,6 +334,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache performanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
         PapAnimationService papAnimationService,
@@ -363,6 +365,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _textureDownscaleService          = textureDownscaleService;
         _textureDerivedCacheService       = textureDerivedCacheService;
         _modelDecimationService           = modelDecimationService;
+        _assetOptimizationScheduler       = assetOptimizationScheduler;
         _performanceMetricsCache          = performanceMetricsCache;
         _tempCollectionJanitor            = tempCollectionJanitor;
         _papAnimationService              = papAnimationService;
@@ -660,9 +663,33 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 RestoreApplyIntent,
                 () => _charaHandler,
                 ClearDownloadState,
+                SchedulePairAssetOptimization,
                 () => _playerPerformanceConfigService.Current.OptimizeTexturesBeforeApply,
                 (hashes, token) => _textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
                 _playerPerformanceService.InvalidateEffectiveTextureSizes));
+    }
+
+    private PairAssetOptimizationScheduleResult SchedulePairAssetOptimization(
+        CharacterData data,
+        bool optimizeTextures,
+        bool optimizeModels,
+        CancellationToken cancellationToken)
+    {
+        var config = _playerPerformanceConfigService.Current;
+        optimizeTextures &= PairOptimizationService.IsTextureOptimizationEnabled(config);
+        optimizeModels &= config.EnableModelDecimation;
+        if (!optimizeTextures && !optimizeModels)
+            return PairAssetOptimizationScheduleResult.Empty;
+
+        var targets = _assetOptimizationScheduler.CollectTargets(data, optimizeTextures, optimizeModels);
+        return _assetOptimizationScheduler.Schedule(
+            targets,
+            optimizeTextures,
+            optimizeModels,
+            forceRebuild: false,
+            _pair.ShouldUseOriginalTexture,
+            _pair.ShouldUseOriginalModel,
+            cancellationToken);
     }
 
     private PairApplyPenumbraStage CreateApplyPenumbraStage()
@@ -2910,8 +2937,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         ApplyContext ApplyContext,
         GameObjectHandler HandlerForApply,
         Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-        IReadOnlyCollection<string> DownloadedTextureHashes,
-        IReadOnlyCollection<string> DownloadedModelHashes);
+        PairAssetOptimizationScheduleResult Optimization);
 
     /// <summary> per object customization batch used after heavy download </summary>
     private readonly record struct CustomizationApplyContext(
@@ -3077,8 +3103,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     applyStageContext,
                     handlerForApply,
                     moddedPaths,
-                    downloadStageResult.DownloadedTextureHashes,
-                    downloadStageResult.DownloadedModelHashes);
+                    downloadStageResult.Optimization);
                 _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
                 dispatchedApplicationTask = _applicationTask;
                 applyTaskDispatched = true;
@@ -3208,7 +3233,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private void ScheduleOptimizationCompletionReapply(Guid applicationBase, CharacterData charaData, IReadOnlyCollection<string> textureHashes, IReadOnlyCollection<string> modelHashes, CancellationToken cancellationToken)
+    private void ScheduleOptimizationCompletionReapply(
+        Guid applicationBase,
+        CharacterData charaData,
+        PairAssetOptimizationScheduleResult optimization,
+        CancellationToken cancellationToken)
     {
         var config = _playerPerformanceConfigService.Current;
 
@@ -3216,39 +3245,30 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             && !config.OptimizeTexturesBeforeApply; // skip reapply if we optimize before apply
         var modelOptimizationEnabled = config.EnableModelDecimation;
 
-        if (!textureOptimizationEnabled && !modelOptimizationEnabled)
+        var textureWork = textureOptimizationEnabled ? optimization.TextureWork : [];
+        var modelWork = modelOptimizationEnabled ? optimization.ModelWork : [];
+        if (textureWork.Count == 0 && modelWork.Count == 0)
         {
             return;
         }
-
-        var safeTextureHashes = textureOptimizationEnabled
-            ? textureHashes.Where(static hash => !string.IsNullOrWhiteSpace(hash)).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var safeModelHashes = modelOptimizationEnabled
-            ? modelHashes.Where(static hash => !string.IsNullOrWhiteSpace(hash)).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (safeTextureHashes.Count == 0 && safeModelHashes.Count == 0)
-        {
-            return;
-        }
-
-        CollectOptimizationHashesFromCharacterData(charaData, safeTextureHashes, safeModelHashes, collectTextureHashes: textureOptimizationEnabled);
 
         var dataHash = charaData.DataHash.Value;
-        _ = WaitForOptimizationAndReapplyAsync(applicationBase, safeTextureHashes, safeModelHashes, dataHash, cancellationToken);
+        _ = WaitForOptimizationAndReapplyAsync(applicationBase, textureWork, modelWork, dataHash, cancellationToken);
     }
 
     private async Task WaitForOptimizationAndReapplyAsync(
         Guid applicationBase,
-        IReadOnlyCollection<string> textureHashes,
-        IReadOnlyCollection<string> modelHashes,
+        IReadOnlyList<PairAssetOptimizationWork> textureWork,
+        IReadOnlyList<PairAssetOptimizationWork> modelWork,
         string dataHash,
         CancellationToken token)
     {
         try
         {
-            await WaitForOptimizationStabilizationAsync(textureHashes, modelHashes, token).ConfigureAwait(false);
+            await Task.WhenAll(
+                    _textureDownscaleService.WaitForPendingJobsAsync(textureWork.Select(static work => work.Hash), token),
+                    _modelDecimationService.WaitForPendingJobsAsync(modelWork.Select(static work => work.Hash), token))
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -3260,14 +3280,27 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        if (textureHashes.Count > 0)
+        var completedTextureHashes = textureWork
+            .Where(work => _textureDownscaleService.GetOutputVersion(work.Hash) > work.OutputVersion)
+            .Select(static work => work.Hash)
+            .ToArray();
+        var completedModelHashes = modelWork
+            .Where(work => _modelDecimationService.GetOutputVersion(work.Hash) > work.OutputVersion)
+            .Select(static work => work.Hash)
+            .ToArray();
+        if (completedTextureHashes.Length == 0 && completedModelHashes.Length == 0)
         {
-            _playerPerformanceService.InvalidateEffectiveTextureSizes(textureHashes);
+            return;
         }
 
-        if (modelHashes.Count > 0)
+        if (completedTextureHashes.Length > 0)
         {
-            _playerPerformanceService.InvalidateEffectiveModelMetrics(modelHashes);
+            _playerPerformanceService.InvalidateEffectiveTextureSizes(completedTextureHashes);
+        }
+
+        if (completedModelHashes.Length > 0)
+        {
+            _playerPerformanceService.InvalidateEffectiveModelMetrics(completedModelHashes);
         }
 
         MarkPerformanceMetricsDirty();
@@ -3289,83 +3322,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             GetLogIdentifier(),
             dataHash);
         ApplyLastReceivedData(forced: true);
-    }
-
-    private static void CollectOptimizationHashesFromCharacterData(
-        CharacterData charaData,
-        HashSet<string> textureHashes,
-        HashSet<string> modelHashes,
-        bool collectTextureHashes)
-    {
-        foreach (var replacements in charaData.FileReplacements.Values)
-        {
-            foreach (var replacement in replacements)
-            {
-                if (string.IsNullOrWhiteSpace(replacement.Hash))
-                {
-                    continue;
-                }
-
-                var hasTexturePath = false;
-                var hasModelPath = false;
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    if (!hasTexturePath && AssetPathClassifier.IsTexturePath(gamePath))
-                    {
-                        hasTexturePath = true;
-                    }
-
-                    if (!hasModelPath && AssetPathClassifier.IsModelPath(gamePath))
-                    {
-                        hasModelPath = true;
-                    }
-
-                    if (hasTexturePath && hasModelPath)
-                    {
-                        break;
-                    }
-                }
-
-                if (hasTexturePath && collectTextureHashes)
-                {
-                    textureHashes.Add(replacement.Hash);
-                }
-
-                if (hasModelPath)
-                {
-                    modelHashes.Add(replacement.Hash);
-                }
-            }
-        }
-    }
-
-    private async Task WaitForOptimizationStabilizationAsync(
-        IReadOnlyCollection<string> textureHashes,
-        IReadOnlyCollection<string> modelHashes,
-        CancellationToken token)
-    {
-        const int stabilizationPasses = 3;
-        var stabilizationDelay = TimeSpan.FromMilliseconds(150);
-
-        for (var pass = 0; pass < stabilizationPasses; pass++)
-        {
-            if (textureHashes.Count > 0)
-            {
-                await _textureDownscaleService.WaitForPendingJobsAsync(textureHashes, token).ConfigureAwait(false);
-            }
-
-            if (modelHashes.Count > 0)
-            {
-                await _modelDecimationService.WaitForPendingJobsAsync(modelHashes, token).ConfigureAwait(false);
-            }
-
-            if (pass + 1 >= stabilizationPasses)
-            {
-                break;
-            }
-
-            await Task.Delay(stabilizationDelay, token).ConfigureAwait(false);
-        }
     }
 
     private void CacheApplyState(
@@ -3395,8 +3351,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var handlerForApply = executionContext.HandlerForApply;
         var changeSet = realization.ChangeSet;
         var moddedPaths = executionContext.ModdedPaths;
-        var downloadedTextureHashes = executionContext.DownloadedTextureHashes;
-        var downloadedModelHashes = executionContext.DownloadedModelHashes;
+        var optimization = executionContext.Optimization;
         var token = applyContext.Token;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         var requiresPenumbraState = changeSet.RequiresModdedPathUpdate;
@@ -3562,13 +3517,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                         }
                     }
 
-                    if (committedData is not null && (downloadedTextureHashes.Count > 0 || downloadedModelHashes.Count > 0))
+                    if (committedData is not null && (optimization.TextureWork.Count > 0 || optimization.ModelWork.Count > 0))
                     {
                         ScheduleOptimizationCompletionReapply(
                             applicationBase,
                             committedData,
-                            downloadedTextureHashes,
-                            downloadedModelHashes,
+                            optimization,
                             token);
                     }
                 }

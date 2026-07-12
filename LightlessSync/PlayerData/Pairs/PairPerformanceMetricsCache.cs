@@ -37,8 +37,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     private readonly CancellationTokenSource _disposeCts = new();
     public LightlessMediator Mediator { get; }
 
-    private volatile bool _flushInProgress;
-    private volatile int _dirty;
+    private int _dirty;
     private int _reconcileRequested;
     private int _reconcileWorkerRunning;
     private long _generation;
@@ -408,23 +407,33 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     }
 
     private void FlushPendingChanges()
+        => FlushPendingChanges(force: false);
+
+    private void FlushPendingChanges(bool force)
     {
-        if (_disposed || Volatile.Read(ref _dirty) == 0 || _flushInProgress)
+        if ((!force && _disposed) || Volatile.Read(ref _dirty) == 0)
         {
             return;
         }
 
-        _flushInProgress = true;
         try
         {
             lock (_fileWriteLock)
             {
+                if ((!force && _disposed) || Volatile.Read(ref _dirty) == 0)
+                {
+                    return;
+                }
+
+                var generation = Volatile.Read(ref _generation);
+                var textureEntries = _textureCache.ToArray();
+                var modelEntries = _modelCache.ToArray();
                 Directory.CreateDirectory(Path.GetDirectoryName(_metricsCsvPath)!);
 
                 var sb = new StringBuilder();
                 sb.AppendLine($"{MetricsVersionHeaderPrefix}{MetricsVersion}");
 
-                foreach (var entry in _textureCache.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
+                foreach (var entry in textureEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
                 {
                     sb.Append("tex").Append(CsvSplit)
                         .Append(entry.Key).Append(CsvSplit)
@@ -435,7 +444,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                         .AppendLine();
                 }
 
-                foreach (var entry in _modelCache.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
+                foreach (var entry in modelEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
                 {
                     sb.Append("mdl").Append(CsvSplit)
                         .Append(entry.Key).Append(CsvSplit)
@@ -447,16 +456,15 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                 }
 
                 File.WriteAllText(_metricsCsvPath, sb.ToString());
-                Volatile.Write(ref _dirty, 0);
+                if (generation == Volatile.Read(ref _generation))
+                {
+                    Volatile.Write(ref _dirty, 0);
+                }
             }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to flush pair performance metrics cache");
-        }
-        finally
-        {
-            _flushInProgress = false;
         }
     }
 
@@ -594,7 +602,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         _fileCacheManager.HashRemoved -= OnFileCacheHashRemoved;
         Mediator.Unsubscribe<FileCacheInitializedMessage>(this);
         _flushTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        FlushPendingChanges();
+        FlushPendingChanges(force: true);
         _flushTimer.Dispose();
         _disposeCts.Dispose();
     }

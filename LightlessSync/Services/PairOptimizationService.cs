@@ -1,6 +1,4 @@
 using LightlessSync.API.Data;
-using LightlessSync.FileCache;
-using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
@@ -20,10 +18,8 @@ public sealed class PairOptimizationService : IDisposable
     private const int OptimizationWorkerCount = 2;
 
     private readonly ILogger<PairOptimizationService> _logger;
-    private readonly FileCacheManager _fileCacheManager;
-    private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly PlayerPerformanceService _playerPerformanceService;
-    private readonly LightlessConfigService _configService;
+    private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairManager _pairManager;
@@ -36,19 +32,15 @@ public sealed class PairOptimizationService : IDisposable
 
     public PairOptimizationService(
         ILogger<PairOptimizationService> logger,
-        FileCacheManager fileCacheManager,
-        PlayerPerformanceConfigService performanceConfigService,
         PlayerPerformanceService playerPerformanceService,
-        LightlessConfigService configService,
+        PairAssetOptimizationScheduler assetOptimizationScheduler,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
         PairManager pairManager)
     {
         _logger = logger;
-        _fileCacheManager = fileCacheManager;
-        _performanceConfigService = performanceConfigService;
         _playerPerformanceService = playerPerformanceService;
-        _configService = configService;
+        _assetOptimizationScheduler = assetOptimizationScheduler;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _pairManager = pairManager;
@@ -87,21 +79,21 @@ public sealed class PairOptimizationService : IDisposable
                         pairIdent,
                         data,
                         "Manual pair reprocess",
-                        out var textureTargets,
-                        out var modelTargets))
+                        textureOptimizationsEnabled,
+                        modelOptimizationsEnabled,
+                        out var targets))
                 {
                     return;
                 }
 
-                if (!TryBeginManualReprocess(pairIdent, textureTargets.Count, modelTargets.Count))
+                if (!TryBeginManualReprocess(pairIdent, targets.Textures.Count, targets.Models.Count))
                 {
                     return;
                 }
 
                 StartPairAssetReprocessCore(
                     pairIdent,
-                    textureTargets,
-                    modelTargets,
+                    targets,
                     textureOptimizationsEnabled,
                     modelOptimizationsEnabled);
             });
@@ -109,8 +101,7 @@ public sealed class PairOptimizationService : IDisposable
 
     private void StartPairAssetReprocessCore(
         PairUniqueIdentifier pairIdent,
-        IReadOnlyDictionary<string, string> textureTargets,
-        IReadOnlyDictionary<string, string> modelTargets,
+        PairAssetOptimizationTargets targets,
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
@@ -124,81 +115,37 @@ public sealed class PairOptimizationService : IDisposable
 
         try
         {
-            var performanceConfig = _performanceConfigService.Current;
-            var scheduledTextureHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var scheduledModelHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var missingTextureSources = false;
-            var missingModelSources = false;
             SetPairOptimizationOverrideState(
                 pairIdent,
-                textureTargets,
-                modelTargets,
+                targets,
                 textureOptimizationsEnabled,
                 modelOptimizationsEnabled,
                 useOriginal: false);
 
             if (textureOptimizationsEnabled)
-            {
-                _textureDownscaleService.SetDownscaleSuppressed(textureTargets.Keys, suppressed: false);
-                foreach (var (hash, gamePath) in textureTargets)
-                {
-                    if (!TryGetActualCacheFilePath(hash, gamePath, out var sourcePath))
-                    {
-                        missingTextureSources = true;
-                        continue;
-                    }
-
-                    if (performanceConfig.KeepOriginalTextureFiles && HasOriginalCacheFile(hash, "tex"))
-                    {
-                        _textureDownscaleService.TryClearDownscaledTexture(hash, deleteFile: true);
-                    }
-
-                    var scheduleDecision = _textureDownscaleService.EvaluateScheduleDecision(hash, sourcePath, gamePath);
-                    if (!scheduleDecision.ShouldSchedule)
-                    {
-                        continue;
-                    }
-
-                    _textureDownscaleService.ScheduleDownscale(
-                        hash,
-                        sourcePath,
-                        gamePath,
-                        preserveOriginal: true,
-                        cancellationToken: _optimizationQueueCts.Token);
-                    scheduledTextureHashes.Add(hash);
-                }
-            }
+                _textureDownscaleService.SetDownscaleSuppressed(targets.Textures.Select(static target => target.Hash), suppressed: false);
 
             if (modelOptimizationsEnabled)
+                _modelDecimationService.SetDecimationSuppressed(targets.Models.Select(static target => target.Hash), suppressed: false);
+
+            var scheduled = _assetOptimizationScheduler.Schedule(
+                targets,
+                textureOptimizationsEnabled,
+                modelOptimizationsEnabled,
+                forceRebuild: true,
+                skipTexture: null,
+                skipModel: null,
+                _optimizationQueueCts.Token);
+
+            if (scheduled.TextureHashes.Count == 0 && scheduled.ModelHashes.Count == 0)
             {
-                _modelDecimationService.SetDecimationSuppressed(modelTargets.Keys, suppressed: false);
-                foreach (var (hash, gamePath) in modelTargets)
-                {
-                    if (!TryGetActualCacheFilePath(hash, gamePath, out var sourcePath))
-                    {
-                        missingModelSources = true;
-                        continue;
-                    }
-
-                    if (performanceConfig.KeepOriginalModelFiles && HasOriginalCacheFile(hash, "mdl"))
-                    {
-                        _modelDecimationService.TryClearDecimatedModel(hash, deleteFile: true);
-                    }
-
-                    _modelDecimationService.ScheduleDecimationPreserveOriginal(hash, sourcePath, gamePath, _optimizationQueueCts.Token);
-                    scheduledModelHashes.Add(hash);
-                }
-            }
-
-            if (scheduledTextureHashes.Count == 0 && scheduledModelHashes.Count == 0)
-            {
-                if (missingTextureSources || missingModelSources)
+                if (scheduled.MissingTextureSources > 0 || scheduled.MissingModelSources > 0)
                 {
                     _logger.LogDebug(
                         "Manual pair reprocess for {PairIdent} found missing local sources (textures: {MissingTextures}, models: {MissingModels}); requesting reapply to redownload originals.",
                         pairIdent,
-                        missingTextureSources,
-                        missingModelSources);
+                        scheduled.MissingTextureSources > 0,
+                        scheduled.MissingModelSources > 0);
                     ReapplyPair(pairIdent);
                     completionStatus = "completed (reapply only)";
                 }
@@ -212,8 +159,8 @@ public sealed class PairOptimizationService : IDisposable
 
             EnqueueOptimizationWork(new PairOptimizationWorkItem(
                 pairIdent,
-                scheduledTextureHashes.ToList(),
-                scheduledModelHashes.ToList()));
+                scheduled.TextureHashes.ToList(),
+                scheduled.ModelHashes.ToList()));
             manualWorkQueued = true;
         }
         catch (OperationCanceledException) when (_optimizationQueueCts.IsCancellationRequested)
@@ -510,16 +457,16 @@ public sealed class PairOptimizationService : IDisposable
                         pairIdent,
                         data,
                         "Restore original pair assets",
-                        out var textureTargets,
-                        out var modelTargets))
+                        textureOptimizationsEnabled,
+                        modelOptimizationsEnabled,
+                        out var targets))
                 {
                     return;
                 }
 
                 RestorePairOriginalAssetsCore(
                     pairIdent,
-                    textureTargets,
-                    modelTargets,
+                    targets,
                     textureOptimizationsEnabled,
                     modelOptimizationsEnabled);
             });
@@ -527,8 +474,7 @@ public sealed class PairOptimizationService : IDisposable
 
     private void RestorePairOriginalAssetsCore(
         PairUniqueIdentifier pairIdent,
-        IReadOnlyDictionary<string, string> textureTargets,
-        IReadOnlyDictionary<string, string> modelTargets,
+        PairAssetOptimizationTargets targets,
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
@@ -541,15 +487,14 @@ public sealed class PairOptimizationService : IDisposable
         {
             SetPairOptimizationOverrideState(
                 pairIdent,
-                textureTargets,
-                modelTargets,
+                targets,
                 textureOptimizationsEnabled,
                 modelOptimizationsEnabled,
                 useOriginal: true);
 
             if (textureOptimizationsEnabled)
             {
-                foreach (var hash in textureTargets.Keys)
+                foreach (var hash in targets.Textures.Select(static target => target.Hash))
                 {
                     if (!CanDeleteProcessedTextureForPair(pairIdent, hash))
                     {
@@ -566,7 +511,7 @@ public sealed class PairOptimizationService : IDisposable
 
             if (modelOptimizationsEnabled)
             {
-                foreach (var hash in modelTargets.Keys)
+                foreach (var hash in targets.Models.Select(static target => target.Hash))
                 {
                     if (!CanDeleteProcessedModelForPair(pairIdent, hash))
                     {
@@ -612,129 +557,37 @@ public sealed class PairOptimizationService : IDisposable
         pair.ApplyLastReceivedData(forced: true);
     }
 
-    private void PopulatePairAssetTargets(
-        PairUniqueIdentifier pairIdent,
-        CharacterData data,
-        Dictionary<string, string> textureTargets,
-        Dictionary<string, string> modelTargets)
-    {
-        CollectPairAssetTargets(data, textureTargets, modelTargets);
-        if (textureTargets.Count > 0 || modelTargets.Count > 0)
-        {
-            return;
-        }
-
-        var pair = _pairManager.GetPairByUID(pairIdent.UserId);
-        if (pair is null)
-        {
-            return;
-        }
-
-        var fallbackData = pair.LastReceivedCharacterData;
-        if (fallbackData is null || ReferenceEquals(fallbackData, data))
-        {
-            return;
-        }
-
-        CollectPairAssetTargets(fallbackData, textureTargets, modelTargets);
-        if (textureTargets.Count == 0 && modelTargets.Count == 0)
-        {
-            return;
-        }
-
-        _logger.LogDebug(
-            "Manual pair optimization for {PairIdent} used handler fallback data because primary pair snapshot had no hash based .tex/.mdl targets.",
-            pairIdent);
-    }
-
-    private static void CollectPairAssetTargets(
-        CharacterData data,
-        Dictionary<string, string> textureTargets,
-        Dictionary<string, string> modelTargets)
-    {
-        foreach (var replacements in data.FileReplacements.Values)
-        {
-            foreach (var replacement in replacements)
-            {
-                if (string.IsNullOrWhiteSpace(replacement.Hash))
-                {
-                    continue;
-                }
-
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    if (gamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
-                    {
-                        textureTargets.TryAdd(replacement.Hash, gamePath);
-                    }
-                    else if (gamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
-                    {
-                        modelTargets.TryAdd(replacement.Hash, gamePath);
-                    }
-                }
-            }
-        }
-    }
-
-    private bool TryGetActualCacheFilePath(string hash, string gamePath, out string path)
-    {
-        path = string.Empty;
-        if (string.IsNullOrWhiteSpace(hash) || string.IsNullOrWhiteSpace(gamePath))
-        {
-            return false;
-        }
-
-        var extension = Path.GetExtension(gamePath).TrimStart('.').ToLowerInvariant();
-        if (string.IsNullOrWhiteSpace(extension))
-        {
-            return false;
-        }
-
-        var actualPath = _fileCacheManager.GetCacheFilePath(hash, extension);
-        if (!File.Exists(actualPath))
-        {
-            return false;
-        }
-
-        path = actualPath;
-        return true;
-    }
-
-    private bool HasOriginalCacheFile(string hash, string extension)
-    {
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        var cacheFolder = _configService.Current.CacheFolder;
-        if (string.IsNullOrWhiteSpace(cacheFolder))
-        {
-            return false;
-        }
-
-        var expectedPath = _fileCacheManager.GetCacheFilePath(hash, extension);
-        return File.Exists(expectedPath);
-    }
-
     private bool TryCollectPairAssetTargets(
         PairUniqueIdentifier pairIdent,
         CharacterData? data,
         string operationLabel,
-        out Dictionary<string, string> textureTargets,
-        out Dictionary<string, string> modelTargets)
+        bool includeTextures,
+        bool includeModels,
+        out PairAssetOptimizationTargets targets)
     {
-        textureTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        modelTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        targets = new PairAssetOptimizationTargets([], []);
         if (data is null)
         {
             return false;
         }
 
-        PopulatePairAssetTargets(pairIdent, data, textureTargets, modelTargets);
-        if (textureTargets.Count > 0 || modelTargets.Count > 0)
+        targets = _assetOptimizationScheduler.CollectTargets(data, includeTextures, includeModels);
+        if (targets.Textures.Count > 0 || targets.Models.Count > 0)
         {
             return true;
+        }
+
+        var fallbackData = _pairManager.GetPairByUID(pairIdent.UserId)?.LastReceivedCharacterData;
+        if (fallbackData is not null && !ReferenceEquals(fallbackData, data))
+        {
+            targets = _assetOptimizationScheduler.CollectTargets(fallbackData, includeTextures, includeModels);
+            if (targets.Textures.Count > 0 || targets.Models.Count > 0)
+            {
+                _logger.LogDebug(
+                    "Manual pair optimization for {PairIdent} used handler fallback data because primary pair snapshot had no hash based .tex/.mdl targets.",
+                    pairIdent);
+                return true;
+            }
         }
 
         _logger.LogDebug(
@@ -772,20 +625,19 @@ public sealed class PairOptimizationService : IDisposable
 
     private void SetPairOptimizationOverrideState(
         PairUniqueIdentifier pairIdent,
-        IReadOnlyDictionary<string, string> textureTargets,
-        IReadOnlyDictionary<string, string> modelTargets,
+        PairAssetOptimizationTargets targets,
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled,
         bool useOriginal)
     {
         if (textureOptimizationsEnabled)
         {
-            _textureDownscaleService.SetDownscaleSuppressed(textureTargets.Keys, suppressed: false);
+            _textureDownscaleService.SetDownscaleSuppressed(targets.Textures.Select(static target => target.Hash), suppressed: false);
         }
 
         if (modelOptimizationsEnabled)
         {
-            _modelDecimationService.SetDecimationSuppressed(modelTargets.Keys, suppressed: false);
+            _modelDecimationService.SetDecimationSuppressed(targets.Models.Select(static target => target.Hash), suppressed: false);
         }
 
         var pair = _pairManager.GetPairByUID(pairIdent.UserId);
@@ -796,12 +648,12 @@ public sealed class PairOptimizationService : IDisposable
 
         if (textureOptimizationsEnabled)
         {
-            pair.SetUseOriginalTextureOverrides(textureTargets.Keys, useOriginal);
+            pair.SetUseOriginalTextureOverrides(targets.Textures.Select(static target => target.Hash), useOriginal);
         }
 
         if (modelOptimizationsEnabled)
         {
-            pair.SetUseOriginalModelOverrides(modelTargets.Keys, useOriginal);
+            pair.SetUseOriginalModelOverrides(targets.Models.Select(static target => target.Hash), useOriginal);
         }
     }
 

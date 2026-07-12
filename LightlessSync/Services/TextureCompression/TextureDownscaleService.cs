@@ -47,6 +47,7 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly TaskRegistry<string> _downscaleDeduplicator = new();
     private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _scheduleDecisionCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
     private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
@@ -124,6 +125,21 @@ public sealed partial class TextureDownscaleService : IDisposable
             gamePath,
             () => mapKind,
             preserveOriginal: _playerPerformanceConfigService.Current.KeepOriginalTextureFiles,
+            cancellationToken);
+
+    internal void ScheduleDownscale(
+        string hash,
+        string filePath,
+        string? gamePath,
+        TextureMapKind mapKind,
+        bool preserveOriginal,
+        CancellationToken cancellationToken = default)
+        => ScheduleDownscale(
+            hash,
+            filePath,
+            gamePath,
+            () => mapKind,
+            preserveOriginal,
             cancellationToken);
 
     public void ScheduleDownscale(
@@ -457,6 +473,9 @@ public sealed partial class TextureDownscaleService : IDisposable
 
         return _downscaledPaths.GetPreferredPath(hash, originalPath, () => GetExistingDownscaledPath(hash));
     }
+
+    internal long GetOutputVersion(string hash)
+        => _outputVersions.TryGetValue(hash, out var version) ? version : 0;
 
     public bool TryClearDownscaledTexture(string hash, bool deleteFile = true)
     {

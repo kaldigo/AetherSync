@@ -37,6 +37,36 @@ public sealed class TextureDownloadOptimizationService
     internal void ScheduleTexture(string hash, string filePath, string gamePath, CancellationToken token, string source)
         => ScheduleTexture(hash, filePath, gamePath, mapKindOverride: null, token, source);
 
+    internal bool ScheduleTexture(
+        string hash,
+        string filePath,
+        IReadOnlyCollection<string> gamePaths,
+        bool preserveOriginal,
+        CancellationToken token,
+        string source)
+    {
+        PendingTextureReference? pending = null;
+        foreach (var gamePath in gamePaths)
+        {
+            if (!AssetPathClassifier.IsTexturePath(gamePath))
+                continue;
+
+            pending = pending?.Add(filePath, gamePath, source)
+                ?? PendingTextureReference.Create(hash, filePath, gamePath, source);
+        }
+
+        if (pending is null)
+            return false;
+
+        var (selectedGamePath, mapKind) = ResolvePendingMapKind(pending.Value, filePath);
+        var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, selectedGamePath, mapKind);
+        if (!decision.ShouldSchedule)
+            return false;
+
+        _downscaleService.ScheduleDownscale(hash, filePath, selectedGamePath, decision.MapKind, preserveOriginal, token);
+        return true;
+    }
+
     private void ScheduleTexture(
         string hash,
         string filePath,

@@ -3769,10 +3769,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 textureOptimization.TrackStoredFile(fileHash, filePath, gamePath, cancellationToken);
             }
 
-            if (!skipDecimation && _modelDecimationService.ShouldScheduleDecimation(fileHash, filePath, gamePath))
-            {
-                _modelDecimationService.ScheduleDecimation(fileHash, filePath, gamePath, cancellationToken);
-            }
+            if (!skipDecimation)
+                _modelDecimationService.TryScheduleDecimation(fileHash, filePath, gamePath, cancellationToken);
         }
         catch (Exception ex)
         {
