@@ -17,7 +17,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         AllowSynchronousContinuations = true,
     });
     private readonly CancellationTokenSource _writeCts = new();
-    private readonly Task _writeTask;
+    private Task? _writerTask;
     private readonly string _configDirectory;
     private readonly ILogger<EventAggregator> _logger;
 
@@ -29,7 +29,9 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
 
     public EventAggregator(string configDirectory, ILogger<EventAggregator> logger, LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
     {
-        _writeTask = Task.Run(() => WriteLoopAsync(_writeCts.Token));
+        _configDirectory = configDirectory;
+        _logger = logger;
+        _currentTime = DateTime.Now - TimeSpan.FromDays(1);
 
         Mediator.Subscribe<EventMessage>(this, (msg) =>
         {
@@ -45,9 +47,6 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         });
 
         EventList = CreateEventLazy();
-        _configDirectory = configDirectory;
-        _logger = logger;
-        _currentTime = DateTime.Now - TimeSpan.FromDays(1);
     }
 
     private void RecreateLazy()
@@ -131,6 +130,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     public Task StartAsync(CancellationToken cancellationToken)
     {
         Logger.LogInformation("Starting EventAggregatorService");
+        _writerTask = WriteLoopAsync(_writeCts.Token);
         Logger.LogInformation("Started EventAggregatorService");
         return Task.CompletedTask;
     }
@@ -139,13 +139,19 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         _writeQueue.Writer.TryComplete();
 
-        try
+        if (_writerTask is not null)
         {
-            await _writeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _writerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await _writeCts.CancelAsync().ConfigureAwait(false);
+                await _writerTask.ConfigureAwait(false);
+            }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            _writeCts.Cancel();
-        }
+
+        _writeCts.Dispose();
     }
 }

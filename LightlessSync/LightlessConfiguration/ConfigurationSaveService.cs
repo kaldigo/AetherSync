@@ -11,7 +11,8 @@ public class ConfigurationSaveService : IHostedService
     private readonly HashSet<object> _configsToSave = [];
     private readonly ILogger<ConfigurationSaveService> _logger;
     private readonly Lock _configSaveLock = new();
-    private readonly CancellationTokenSource _configSaveCheckCts = new();
+    private readonly CancellationTokenSource _saveCts = new();
+    private Task? _saveTask;
     public const string BackupFolder = "config_backup";
     private readonly MethodInfo _saveMethod;
 
@@ -35,20 +36,26 @@ public class ConfigurationSaveService : IHostedService
         }
     }
 
-    private async Task PeriodicSaveCheck(CancellationToken ct)
+    private async Task RunSaveLoopAsync(CancellationToken token)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (true)
             {
-                await SaveConfigs().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error during SaveConfigs");
-            }
+                try
+                {
+                    await SaveConfigs().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error during SaveConfigs");
+                }
 
-            await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
     }
 
@@ -129,15 +136,20 @@ public class ConfigurationSaveService : IHostedService
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _ = Task.Run(() => PeriodicSaveCheck(_configSaveCheckCts.Token));
+        _saveTask = RunSaveLoopAsync(_saveCts.Token);
         return Task.CompletedTask;
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        await _configSaveCheckCts.CancelAsync().ConfigureAwait(false);
-        _configSaveCheckCts.Dispose();
+        await _saveCts.CancelAsync().ConfigureAwait(false);
+
+        if (_saveTask is not null)
+        {
+            await _saveTask.ConfigureAwait(false);
+        }
 
         await SaveConfigs().ConfigureAwait(false);
+        _saveCts.Dispose();
     }
 }

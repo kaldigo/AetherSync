@@ -5,7 +5,8 @@ namespace LightlessSync.LightlessConfiguration;
 
 public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : ILightlessConfiguration
 {
-    private readonly CancellationTokenSource _periodicCheckCts = new();
+    private readonly CancellationTokenSource _watchCts = new();
+    private readonly Task _watchTask;
     private DateTime _configLastWriteTime;
     private Lazy<T> _currentConfigInternal;
     private bool _disposed = false;
@@ -15,10 +16,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     protected ConfigurationServiceBase(string configDirectory)
     {
         ConfigurationDirectory = configDirectory;
-
-        _ = Task.Run(CheckForConfigUpdatesInternal, _periodicCheckCts.Token);
-
         _currentConfigInternal = LazyConfig();
+        _watchTask = WatchForChangesAsync(_watchCts.Token);
     }
 
     public string ConfigurationDirectory { get; init; }
@@ -46,8 +45,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     {
         if (!disposing || _disposed) return;
         _disposed = true;
-        _periodicCheckCts.Cancel();
-        _periodicCheckCts.Dispose();
+        _watchCts.Cancel();
+        _watchTask.GetAwaiter().GetResult();
+        _watchCts.Dispose();
     }
 
     protected T LoadConfig()
@@ -117,17 +117,23 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         return default;
     }
 
-    private async Task CheckForConfigUpdatesInternal()
+    private async Task WatchForChangesAsync(CancellationToken token)
     {
-        while (!_periodicCheckCts.IsCancellationRequested)
+        try
         {
-            await Task.Delay(TimeSpan.FromSeconds(5), _periodicCheckCts.Token).ConfigureAwait(false);
-
-            var lastWriteTime = GetConfigLastWriteTime();
-            if (lastWriteTime != _configLastWriteTime)
+            while (true)
             {
-                _currentConfigInternal = LazyConfig();
+                await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+
+                var lastWriteTime = GetConfigLastWriteTime();
+                if (lastWriteTime != _configLastWriteTime)
+                {
+                    _currentConfigInternal = LazyConfig();
+                }
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
     }
 

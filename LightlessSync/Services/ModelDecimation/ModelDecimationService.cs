@@ -31,6 +31,7 @@ public sealed class ModelDecimationService : IDisposable
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
     private readonly ProcessedAssetPathTracker _decimatedPaths = new(ModelDecimationCache.FolderName);
     private readonly ConcurrentDictionary<string, byte> _failedHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, MdlDecimationSupport> _decimationSupportByHash = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _unsafeOutputCleanupHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -71,7 +72,7 @@ public sealed class ModelDecimationService : IDisposable
         _decimationLimiter.Dispose();
     }
 
-    public void ScheduleDecimation(
+    public bool TryScheduleDecimation(
         string hash,
         string filePath,
         string? gamePath = null,
@@ -83,14 +84,14 @@ public sealed class ModelDecimationService : IDisposable
             preserveOriginal: _performanceConfigService.Current.KeepOriginalModelFiles,
             cancellationToken);
 
-    public void ScheduleDecimationPreserveOriginal(
+    public bool TryScheduleDecimationPreserveOriginal(
         string hash,
         string filePath,
         string? gamePath = null,
         CancellationToken cancellationToken = default)
         => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, cancellationToken);
 
-    private void ScheduleDecimationInternal(
+    private bool ScheduleDecimationInternal(
         string hash,
         string filePath,
         string? gamePath,
@@ -100,29 +101,28 @@ public sealed class ModelDecimationService : IDisposable
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl"))
         {
             _logger.LogDebug("Skipping model decimation for {Hash}, source path is outside cache folder: {Path}", hash, filePath);
-            return;
+            return false;
         }
 
-        if (!ShouldScheduleDecimation(hash, filePath, gamePath))
+        if (_suppressedHashes.ContainsKey(hash) || cancellationToken.IsCancellationRequested)
         {
-            return;
+            return false;
+        }
+
+        if (_decimationDeduplicator.TryGetExisting(hash, out _))
+        {
+            return true;
         }
 
         _decimatedPaths.TryGetLiveTrackedPath(hash, out _);
-
-        if (_suppressedHashes.ContainsKey(hash))
+        if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash))
         {
-            return;
+            return false;
         }
 
-        if (cancellationToken.IsCancellationRequested)
+        if (!ShouldScheduleDecimationCore(hash, filePath, gamePath))
         {
-            return;
-        }
-
-        if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash) || _decimationDeduplicator.TryGetExisting(hash, out _))
-        {
-            return;
+            return false;
         }
 
         _logger.LogDebug("Queued model decimation for {Hash}", hash);
@@ -134,6 +134,7 @@ public sealed class ModelDecimationService : IDisposable
             ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
             cancellationToken,
             $"Decimate {hash}"));
+        return true;
     }
 
     public void ScheduleBatchDecimation(
@@ -237,11 +238,10 @@ public sealed class ModelDecimationService : IDisposable
         }
     }
 
-    public bool ShouldScheduleDecimation(string hash, string filePath, string? gamePath = null)
+    private bool ShouldScheduleDecimationCore(string hash, string filePath, string? gamePath)
     {
         var threshold = Math.Max(0, _performanceConfigService.Current.ModelDecimationTriangleThreshold);
         return IsDecimationEnabled()
-            && ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl")
             && !ModelDecimationCache.IsDerivedPath(filePath)
             && IsDecimationAllowed(gamePath)
             && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
@@ -308,6 +308,9 @@ public sealed class ModelDecimationService : IDisposable
 
         return GetPreferredPath(hash, originalPath);
     }
+
+    internal long GetOutputVersion(string hash)
+        => _outputVersions.TryGetValue(hash, out var version) ? version : 0;
 
     public bool IsDecimationAllowedForPath(string? gamePath)
         => IsDecimationAllowed(gamePath);
@@ -522,6 +525,7 @@ public sealed class ModelDecimationService : IDisposable
     {
         _decimatedPaths.Track(hash, destination);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
+        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
         CaptureOriginalTriangleCount(hash, sourcePath);
 
         if (preserveOriginal)

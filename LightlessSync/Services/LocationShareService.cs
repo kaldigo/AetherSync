@@ -16,9 +16,9 @@ namespace LightlessSync.Services
 
         private readonly DalamudUtilService _dalamudUtilService;
         private readonly ApiController _apiController;
-        private IMemoryCache _locations = new MemoryCache(new MemoryCacheOptions());
-        private IMemoryCache _sharingStatus = new MemoryCache(new MemoryCacheOptions());
-        private CancellationTokenSource _resetToken = new CancellationTokenSource();
+        private readonly IMemoryCache _locations = new MemoryCache(new MemoryCacheOptions());
+        private readonly IMemoryCache _sharingStatus = new MemoryCache(new MemoryCacheOptions());
+        private CancellationTokenSource _resetToken = new();
         private uint? _lastSentInstanceId;
 
         public LocationShareService(ILogger<LocationShareService> logger, LightlessMediator mediator, DalamudUtilService dalamudUtilService, ApiController apiController) : base(logger, mediator)
@@ -30,15 +30,15 @@ namespace LightlessSync.Services
             Mediator.Subscribe<DisconnectedMessage>(this, (msg) =>
             {
                 _lastSentInstanceId = null;
-                _resetToken.Cancel();
-                _resetToken.Dispose();
-                _resetToken = new CancellationTokenSource();
+                var resetToken = Interlocked.Exchange(ref _resetToken, new());
+                resetToken.Cancel();
+                resetToken.Dispose();
                 NotifyStateChanged();
             });
             Mediator.Subscribe<ConnectedMessage>(this, (msg) =>
             {
                 PushLocation();
-                _ = RequestAllLocation();
+                _ = RequestAllLocation(_resetToken.Token);
             } );
             Mediator.Subscribe<LocationSharingMessage>(this, UpdateLocationList);
             Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => PushLocation());
@@ -46,10 +46,20 @@ namespace LightlessSync.Services
         }
 
         private void PushLocation()
+            => _ = PushLocationAsync();
+
+        private async Task PushLocationAsync()
         {
             var mapData = _dalamudUtilService.GetMapData();
             _lastSentInstanceId = mapData.InstanceId;
-            _ = _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), mapData));
+            try
+            {
+                await _apiController.UpdateLocation(new LocationDto(new UserData(_apiController.UID, _apiController.DisplayName), mapData)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Could not update shared location");
+            }
         }
 
         private void CheckInstanceChange()
@@ -79,44 +89,56 @@ namespace LightlessSync.Services
         }
 
         private void AddLocationInfo(string uid, LocationInfo location, DateTimeOffset expireAt)
-        {
-            var options = new MemoryCacheEntryOptions()
-                .SetAbsoluteExpiration(expireAt)
-                .AddExpirationToken(new CancellationChangeToken(_resetToken.Token));
-            _locations.Set(uid, new LocationCacheEntry(location, expireAt), options);
-        }
+            => AddLocationInfo(uid, location, expireAt, _resetToken.Token);
 
-        private async Task RequestAllLocation()
+        private async Task RequestAllLocation(CancellationToken resetToken)
         {
             try
             {
                 var (data, status) = await _apiController.RequestAllLocationInfo().ConfigureAwait(false);
+                if (resetToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 foreach (var dto in data)
                 {
-                    AddLocationInfo(dto.LocationDto.User.UID, dto.LocationDto.Location, dto.ExpireAt);
+                    AddLocationInfo(dto.LocationDto.User.UID, dto.LocationDto.Location, dto.ExpireAt, resetToken);
                 }
 
                 foreach (var dto in status)
                 {
-                    AddStatus(dto.User.UID, dto.ExpireAt);
+                    AddStatus(dto.User.UID, dto.ExpireAt, resetToken);
                 }
 
                 NotifyStateChanged();
             }
+            catch (Exception) when (resetToken.IsCancellationRequested)
+            {
+            }
             catch (Exception e)
             {
-                Logger.LogError(e,"RequestAllLocation error : ");
-                throw;
+                Logger.LogError(e, "Could not load shared locations");
             }
         }
 
-        private void AddStatus(string uid, DateTimeOffset expireAt)
+        private void AddLocationInfo(string uid, LocationInfo location, DateTimeOffset expireAt, CancellationToken resetToken)
         {
-            var options = new MemoryCacheEntryOptions()
-                .SetAbsoluteExpiration(expireAt)
-                .AddExpirationToken(new CancellationChangeToken(_resetToken.Token));
-            _sharingStatus.Set(uid, expireAt, options);
+            _locations.Set(uid, new LocationCacheEntry(location, expireAt), CreateCacheOptions(expireAt, resetToken));
         }
+
+        private void AddStatus(string uid, DateTimeOffset expireAt)
+            => AddStatus(uid, expireAt, _resetToken.Token);
+
+        private void AddStatus(string uid, DateTimeOffset expireAt, CancellationToken resetToken)
+        {
+            _sharingStatus.Set(uid, expireAt, CreateCacheOptions(expireAt, resetToken));
+        }
+
+        private static MemoryCacheEntryOptions CreateCacheOptions(DateTimeOffset expireAt, CancellationToken resetToken)
+            => new MemoryCacheEntryOptions()
+                .SetAbsoluteExpiration(expireAt)
+                .AddExpirationToken(new CancellationChangeToken(resetToken));
 
         internal LocationShareSnapshot GetSnapshot(string uid)
         {
@@ -265,6 +287,15 @@ namespace LightlessSync.Services
 
         private void NotifyStateChanged()
             => Mediator.Publish(new LocationShareStateChangedMessage());
+
+        protected override void Dispose(bool disposing)
+        {
+            _resetToken.Cancel();
+            _resetToken.Dispose();
+            _locations.Dispose();
+            _sharingStatus.Dispose();
+            base.Dispose(disposing);
+        }
         
     }
 

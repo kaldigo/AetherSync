@@ -17,7 +17,8 @@ public sealed class PerformanceCollectorService : IHostedService
     private readonly ILogger<PerformanceCollectorService> _logger;
     private readonly LightlessConfigService _lightlessConfigService;
     public ConcurrentDictionary<string, RollingList<(TimeOnly, long)>> PerformanceCounters { get; } = new(StringComparer.Ordinal);
-    private readonly CancellationTokenSource _periodicLogPruneTaskCts = new();
+    private readonly CancellationTokenSource _pruneCts = new();
+    private Task? _pruneTask;
 
     public PerformanceCollectorService(ILogger<PerformanceCollectorService> logger, LightlessConfigService lightlessConfigService)
     {
@@ -186,16 +187,20 @@ public sealed class PerformanceCollectorService : IHostedService
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting PerformanceCollectorService");
-        _ = Task.Run(PeriodicLogPrune, _periodicLogPruneTaskCts.Token);
+        _pruneTask = RunPruneLoopAsync(_pruneCts.Token);
         _logger.LogInformation("Started PerformanceCollectorService");
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
-        _periodicLogPruneTaskCts.Cancel();
-        _periodicLogPruneTaskCts.Dispose();
-        return Task.CompletedTask;
+        await _pruneCts.CancelAsync().ConfigureAwait(false);
+        if (_pruneTask is not null)
+        {
+            await _pruneTask.ConfigureAwait(false);
+        }
+
+        _pruneCts.Dispose();
     }
 
     internal void PrintPerformanceStats(int limitBySeconds = 0)
@@ -302,31 +307,37 @@ public sealed class PerformanceCollectorService : IHostedService
         sb.AppendLine();
     }
 
-    private async Task PeriodicLogPrune()
+    private async Task RunPruneLoopAsync(CancellationToken token)
     {
-        while (!_periodicLogPruneTaskCts.Token.IsCancellationRequested)
+        try
         {
-            await Task.Delay(TimeSpan.FromMinutes(10), _periodicLogPruneTaskCts.Token).ConfigureAwait(false);
-
-            foreach (var entries in PerformanceCounters.ToList())
+            while (true)
             {
-                try
-                {
-                    if (!entries.Value.TryGetLast(out var last))
-                    {
-                        continue;
-                    }
+                await Task.Delay(TimeSpan.FromMinutes(10), token).ConfigureAwait(false);
 
-                    if (last.Item1.AddMinutes(10) < TimeOnly.FromDateTime(DateTime.Now) && !PerformanceCounters.TryRemove(entries.Key, out _))
-                    {
-                        _logger.LogDebug("Could not remove performance counter {counter}", entries.Key);
-                    }
-                }
-                catch (Exception e)
+                foreach (var entries in PerformanceCounters.ToList())
                 {
-                    _logger.LogWarning(e, "Error removing performance counter {counter}", entries.Key);
+                    try
+                    {
+                        if (!entries.Value.TryGetLast(out var last))
+                        {
+                            continue;
+                        }
+
+                        if (last.Item1.AddMinutes(10) < TimeOnly.FromDateTime(DateTime.Now) && !PerformanceCounters.TryRemove(entries.Key, out _))
+                        {
+                            _logger.LogDebug("Could not remove performance counter {counter}", entries.Key);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogWarning(e, "Error removing performance counter {counter}", entries.Key);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
     }
 }

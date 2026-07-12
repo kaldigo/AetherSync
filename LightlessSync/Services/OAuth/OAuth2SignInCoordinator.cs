@@ -9,12 +9,14 @@ namespace LightlessSync.Services.OAuth;
 // saves, and raises SignedIn.
 public sealed class OAuth2SignInCoordinator
 {
+    private sealed record SignInOperation(Task Task, CancellationTokenSource Cancellation);
+
     private readonly ILogger<OAuth2SignInCoordinator> _logger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly OAuth2CapabilityProbe _capabilityProbe;
+    private readonly Lock _signInLock = new();
 
-    private readonly ConcurrentDictionary<ServerStorage, Task> _signInTasks = new();
-    private readonly ConcurrentDictionary<ServerStorage, CancellationTokenSource> _signInCts = new();
+    private readonly ConcurrentDictionary<ServerStorage, SignInOperation> _signIns = new();
     private readonly ConcurrentDictionary<ServerStorage, OAuth2SignInFailure?> _lastFailures = new();
     private readonly ConcurrentDictionary<ServerStorage, OAuth2UrlHandling> _urlHandling = new();
 
@@ -34,7 +36,7 @@ public sealed class OAuth2SignInCoordinator
     }
 
     public bool IsSigningIn(ServerStorage server)
-        => _signInTasks.TryGetValue(server, out var t) && t is not null && !t.IsCompleted;
+        => _signIns.TryGetValue(server, out var signIn) && !signIn.Task.IsCompleted;
 
     public OAuth2SignInFailure? LastFailure(ServerStorage server)
         => _lastFailures.GetValueOrDefault(server);
@@ -44,33 +46,52 @@ public sealed class OAuth2SignInCoordinator
 
     public Task Start(ServerStorage server, OAuth2Provider provider, OAuth2UrlHandling urlHandling = OAuth2UrlHandling.OpenBrowser)
     {
-        if (_signInTasks.TryGetValue(server, out var existing) && existing is not null && !existing.IsCompleted)
-            return existing;
+        SignInOperation operation;
+        lock (_signInLock)
+        {
+            if (_signIns.TryGetValue(server, out var existing) && !existing.Task.IsCompleted)
+                return existing.Task;
 
-        _lastFailures.TryRemove(server, out _);
-        _urlHandling[server] = urlHandling;
-        var cts = new CancellationTokenSource();
-        _signInCts[server] = cts;
+            _lastFailures.TryRemove(server, out _);
+            _urlHandling[server] = urlHandling;
+            var cancellation = new CancellationTokenSource();
+            operation = new SignInOperation(
+                RunAsync(server, provider, urlHandling, cancellation.Token),
+                cancellation);
+            _signIns[server] = operation;
+        }
 
-        var task = RunAsync(server, provider, urlHandling, cts.Token);
-        _signInTasks[server] = task;
         Changed?.Invoke(server);
 
-        _ = task.ContinueWith(t =>
-        {
-            _signInTasks.TryRemove(server, out _);
-            _signInCts.TryRemove(server, out _);
-            Changed?.Invoke(server);
-        }, TaskScheduler.Default);
+        _ = operation.Task.ContinueWith(
+            _ => Complete(server, operation),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
-        return task;
+        return operation.Task;
+    }
+
+    private void Complete(ServerStorage server, SignInOperation operation)
+    {
+        bool removed;
+        lock (_signInLock)
+        {
+            removed = _signIns.TryRemove(new KeyValuePair<ServerStorage, SignInOperation>(server, operation));
+        }
+
+        operation.Cancellation.Dispose();
+        if (removed)
+        {
+            Changed?.Invoke(server);
+        }
     }
 
     public void Cancel(ServerStorage server)
     {
-        if (_signInCts.TryGetValue(server, out var cts))
+        if (_signIns.TryGetValue(server, out var signIn))
         {
-            try { cts.Cancel(); } catch { /* already disposed */ }
+            try { signIn.Cancellation.Cancel(); } catch { /* already disposed */ }
         }
     }
 
