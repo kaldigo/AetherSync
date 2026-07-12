@@ -162,7 +162,7 @@ public class ServerConfigurationManager
             return null;
         }
 
-        _logger.LogTrace("GetOAuth2 accessed, returning {key} ({keyValue}) for {chara} on {world}", auth.Single().UID, string.Join("", currentServer.OAuthToken.Take(10)), charaName, worldId);
+        _logger.LogTrace("GetOAuth2 accessed for UID {uid}, character {chara} on {world}", auth.Single().UID, charaName, worldId);
         return (currentServer.OAuthToken, auth.Single().UID!);
     }
 

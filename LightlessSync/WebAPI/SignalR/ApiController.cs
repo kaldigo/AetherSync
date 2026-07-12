@@ -19,6 +19,8 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Channels;
 
 namespace LightlessSync.WebAPI;
@@ -720,21 +722,28 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private async Task ClientHealthCheckAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            if (_lightlessHub is null)
+            while (!ct.IsCancellationRequested)
             {
-                break;
+                if (_lightlessHub is null)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                Logger.LogDebug("Checking Client Health State");
+
+                bool requireReconnect = await RefreshTokenAsync(ct).ConfigureAwait(false);
+
+                if (requireReconnect) break;
+
+                _ = await CheckClientHealth().ConfigureAwait(false);
             }
-
-            await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-            Logger.LogDebug("Checking Client Health State");
-
-            bool requireReconnect = await RefreshTokenAsync(ct).ConfigureAwait(false);
-
-            if (requireReconnect) break;
-
-            _ = await CheckClientHealth().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // normal connection shutdown
         }
     }
 
@@ -769,7 +778,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private sealed record AuthSignature(
         int CurrentServerIndex,
         bool UseOAuth2,
-        int OAuthTokenLength,
+        string CredentialFingerprint,
         string Uid,
         OAuthMisconfigReason MisconfigReason);
 
@@ -789,13 +798,21 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         var server = _serverManager.CurrentServer;
         var oauth = _serverManager.GetOAuth2(out _, out var reason);
+        var credential = server.UseOAuth2
+            ? server.OAuthToken
+            : _serverManager.GetSecretKey(out _);
         return new AuthSignature(
             CurrentServerIndex: _serverManager.CurrentServerIndex,
             UseOAuth2: server.UseOAuth2,
-            OAuthTokenLength: server.OAuthToken?.Length ?? 0,
+            CredentialFingerprint: ComputeCredentialFingerprint(credential),
             Uid: oauth?.UID ?? string.Empty,
             MisconfigReason: reason);
     }
+
+    private static string ComputeCredentialFingerprint(string? credential)
+        => string.IsNullOrEmpty(credential)
+            ? string.Empty
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(credential)));
 
     private void InitializeApiHooks()
     {

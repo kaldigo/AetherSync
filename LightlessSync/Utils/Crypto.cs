@@ -11,11 +11,8 @@ public static class Crypto
     //This buffersize seems to be the best sweetpoint for Linux and Windows
     private const int _bufferSize = 65536;
     internal const int Blake3HashSize = 32;
-#pragma warning disable SYSLIB0021 // Type or member is obsolete
-
     private static readonly ConcurrentDictionary<(string, ushort), string> _hashListPlayersSHA256 = new();
     private static readonly ConcurrentDictionary<string, string> _hashListSHA256 = new(StringComparer.Ordinal);
-    private static readonly SHA256CryptoServiceProvider _sha256CryptoProvider = new();
 
     // BLAKE3 hash caches
     private static readonly ConcurrentDictionary<(string, ushort), string> _hashListPlayersBlake3 = new();
@@ -235,11 +232,8 @@ public static class Crypto
 
     public static string GetHash256(this (string, ushort) playerToHash)
     {
-        if (_hashListPlayersSHA256.TryGetValue(playerToHash, out var hash))
-            return hash;
-
-        return _hashListPlayersSHA256[playerToHash] =
-            Convert.ToHexString(_sha256CryptoProvider.ComputeHash(Encoding.UTF8.GetBytes(playerToHash.Item1 + playerToHash.Item2.ToString())));
+        return _hashListPlayersSHA256.GetOrAdd(playerToHash, static value =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value.Item1 + value.Item2.ToString()))));
     }
 
     /// <summary>
@@ -254,13 +248,8 @@ public static class Crypto
 
     private static string ComputeHashSHA256(string stringToCompute)
     {
-        if (_hashListSHA256.TryGetValue(stringToCompute, out var hash))
-            return hash;
-
-        return _hashListSHA256[stringToCompute] =
-            Convert.ToHexString(_sha256CryptoProvider.ComputeHash(Encoding.UTF8.GetBytes(stringToCompute)));
-    } 
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(stringToCompute)));
+    }
 
     #endregion
-#pragma warning restore SYSLIB0021 // Type or member is obsolete
 }
