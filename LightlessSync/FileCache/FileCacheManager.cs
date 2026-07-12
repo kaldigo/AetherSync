@@ -1666,8 +1666,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     public Dictionary<string, string> GetFileHashesByPaths(string[] paths)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var hashesByNormalizedPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
+        var hashesByNormalizedPath = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
 
         foreach (var originalPath in paths)
         {
@@ -2721,14 +2721,18 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private void AddHashedFileInternal(
         FileCacheEntity fileCache,
         bool persistMutation,
-        CacheInventoryNotificationBatch? notificationBatch = null)
+        CacheInventoryNotificationBatch? notificationBatch = null,
+        bool invalidateLookupHints = true)
     {
         fileCache.Hash = NormalizeHash(fileCache.Hash);
         fileCache.ContentHash = string.IsNullOrWhiteSpace(fileCache.ContentHash)
             ? fileCache.Hash
             : NormalizeHash(fileCache.ContentHash);
 
-        InvalidatePreferredEntryHints(fileCache.Hash);
+        if (invalidateLookupHints)
+        {
+            InvalidatePreferredEntryHints(fileCache.Hash);
+        }
 
         var normalizedPath = NormalizePrefixedPathKey(fileCache.PrefixedFilePath);
         var entries = _fileCaches.GetOrAdd(fileCache.Hash, _ => new ConcurrentDictionary<string, FileCacheEntity>(StringComparer.OrdinalIgnoreCase));
@@ -2945,12 +2949,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return (long)Math.Round(bytes, MidpointRounding.AwayFromZero);
     }
 
-    private void CleanupOrphanCompressedCache(CacheInventoryNotificationBatch? notificationBatch = null)
+    private void CleanupOrphanCompressedCache(IEnumerable<string> rootFiles, CacheInventoryNotificationBatch? notificationBatch = null)
     {
-        if (string.IsNullOrWhiteSpace(CacheFolder) || !Directory.Exists(CacheFolder))
-            return;
-
-        foreach (var path in Directory.EnumerateFiles(CacheFolder, "*" + _compressedCacheExtension))
+        foreach (var path in rootFiles.Where(static path => path.EndsWith(_compressedCacheExtension, StringComparison.OrdinalIgnoreCase)))
         {
             var hash = Path.GetFileNameWithoutExtension(path);
             if (!_fileCaches.ContainsKey(hash))
@@ -2974,12 +2975,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
-    private void CleanupStaleDirectDownloadArtifacts(CacheInventoryNotificationBatch? notificationBatch = null)
+    private void CleanupStaleDirectDownloadArtifacts(IEnumerable<string> rootFiles, CacheInventoryNotificationBatch? notificationBatch = null)
     {
-        if (string.IsNullOrWhiteSpace(CacheFolder) || !Directory.Exists(CacheFolder))
-            return;
-
-        foreach (var etagPath in Directory.EnumerateFiles(CacheFolder, "*.etag", SearchOption.TopDirectoryOnly))
+        foreach (var etagPath in rootFiles.Where(static path => path.EndsWith(".etag", StringComparison.OrdinalIgnoreCase)))
         {
             if (!CanMutateCacheFilePath(etagPath))
             {
@@ -3010,7 +3008,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             TryDeleteStaleDownloadArtifact(etagPath, "stale direct download metadata", notificationBatch);
         }
 
-        foreach (var binPath in Directory.EnumerateFiles(CacheFolder, "*.bin", SearchOption.TopDirectoryOnly))
+        foreach (var binPath in rootFiles.Where(static path => path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)))
         {
             if (File.Exists(binPath + ".etag"))
             {
@@ -3026,44 +3024,53 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
-    private void CleanupZeroByteCacheArtifacts(CacheInventoryNotificationBatch? notificationBatch = null)
+    private void CleanupZeroByteCacheArtifacts(IEnumerable<string> rootFiles, CacheInventoryNotificationBatch? notificationBatch = null)
     {
         if (string.IsNullOrWhiteSpace(CacheFolder) || !Directory.Exists(CacheFolder))
             return;
 
-        var directories = new[]
+        CleanupZeroByteArtifacts(rootFiles, notificationBatch);
+
+        var derivedDirectories = new[]
         {
-            CacheFolder,
             Path.Combine(CacheFolder, TextureDerivedCacheService.XuastcFolderName),
             Path.Combine(CacheFolder, "downscaled"),
             Path.Combine(CacheFolder, ModelDecimationCache.FolderName),
         };
 
-        foreach (var directory in directories)
+        foreach (var directory in derivedDirectories)
         {
             if (!Directory.Exists(directory))
                 continue;
 
-            foreach (var path in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
-            {
-                try
-                {
-                    var fileInfo = new FileInfo(path);
-                    if (!fileInfo.Exists || fileInfo.Length != 0)
-                    {
-                        continue;
-                    }
+            CleanupZeroByteArtifacts(Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly), notificationBatch);
+        }
+    }
 
-                    RemoveTrackedCacheEntryForArtifact(fileInfo, notificationBatch);
-                    TryDeleteStaleDownloadArtifact(path, "zero byte cache artifact", notificationBatch);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed while checking zero byte cache artifact {file}", path);
-                }
+    private void CleanupZeroByteArtifacts(IEnumerable<string> paths, CacheInventoryNotificationBatch? notificationBatch)
+    {
+        foreach (var path in paths)
+        {
+            try
+            {
+                var fileInfo = new FileInfo(path);
+                if (!fileInfo.Exists || fileInfo.Length != 0)
+                    continue;
+
+                RemoveTrackedCacheEntryForArtifact(fileInfo, notificationBatch);
+                TryDeleteStaleDownloadArtifact(path, "zero byte cache artifact", notificationBatch);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed while checking zero byte cache artifact {file}", path);
             }
         }
     }
+
+    private string[] GetStartupCacheRootFiles()
+        => string.IsNullOrWhiteSpace(CacheFolder) || !Directory.Exists(CacheFolder)
+            ? []
+            : Directory.EnumerateFiles(CacheFolder, "*", SearchOption.TopDirectoryOnly).ToArray();
 
     private void RemoveTrackedCacheEntryForArtifact(FileInfo fileInfo, CacheInventoryNotificationBatch? notificationBatch = null)
     {
@@ -3192,7 +3199,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                         RemoveHashedFileInternal(existingByPath.Hash, existingByPath.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false, notificationBatch);
                     }
 
-                    AddHashedFileInternal(ReplacePathPrefixes(entity), persistMutation: false, notificationBatch);
+                    AddHashedFileInternal(ReplacePathPrefixes(entity), persistMutation: false, notificationBatch, invalidateLookupHints: false);
                     applied++;
                     notificationBatch.CompleteWithDirty();
                     break;
@@ -3243,6 +3250,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private async Task InitializeCoreAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting FileCacheManager");
+        string[]? rootFiles = null;
 
         lock (_fileWriteLock)
         {
@@ -3350,6 +3358,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
             var totalEntries = Math.Max(0, entries.Length - startIndex);
             HashSet<string> processedFiles = new(StringComparer.OrdinalIgnoreCase);
+            var duplicateEntries = 0;
 
             if (parseEntries && totalEntries > 0)
             {
@@ -3363,7 +3372,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                         continue;
                     }
 
-                    var splittedEntry = entry.Split(CsvSplit, StringSplitOptions.None);
+                    var splittedEntry = entry.Split('|');
                     try
                     {
                         var hash = NormalizeHash(splittedEntry[0]);
@@ -3374,7 +3383,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
                         if (!processedFiles.Add(path))
                         {
-                            _logger.LogWarning("Already processed {file}, ignoring", path);
+                            duplicateEntries++;
                             continue;
                         }
 
@@ -3447,12 +3456,17 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                             }
                         }
 
-                        AddHashedFileInternal(parsedEntity, persistMutation: false, startupNotificationBatch);
+                        AddHashedFileInternal(parsedEntity, persistMutation: false, startupNotificationBatch, invalidateLookupHints: false);
                     }
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "Failed to initialize entry {entry}, ignoring", entry);
                     }
+                }
+
+                if (duplicateEntries > 0)
+                {
+                    _logger.LogWarning("Ignored {count} duplicate file cache entries", duplicateEntries);
                 }
 
                 if (processedFiles.Count != totalEntries)
@@ -3470,7 +3484,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            CleanupOrphanCompressedCache(startupNotificationBatch);
+            rootFiles = GetStartupCacheRootFiles();
+            CleanupOrphanCompressedCache(rootFiles, startupNotificationBatch);
         }
 
         var replayedMutations = ReplayMutationLog(startupNotificationBatch);
@@ -3479,8 +3494,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             await WriteOutFullCsvAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        CleanupStaleDirectDownloadArtifacts(startupNotificationBatch);
-        CleanupZeroByteCacheArtifacts(startupNotificationBatch);
+        rootFiles ??= GetStartupCacheRootFiles();
+        CleanupStaleDirectDownloadArtifacts(rootFiles, startupNotificationBatch);
+        CleanupZeroByteCacheArtifacts(rootFiles, startupNotificationBatch);
 
         _logger.LogInformation("Started FileCacheManager");
 

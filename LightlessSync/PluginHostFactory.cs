@@ -287,7 +287,8 @@ internal static class PluginHostFactory
             sp.GetRequiredService<ILogger<DrawObjectTrackingService>>(),
             framework,
             gameInteropProvider,
-            sp.GetRequiredService<LightlessMediator>()));
+            sp.GetRequiredService<LightlessMediator>(),
+            sp.GetRequiredService<LightlessConfigService>()));
 
         services.AddSingleton(sp => new ActorObjectService(
             sp.GetRequiredService<ILogger<ActorObjectService>>(),
@@ -296,7 +297,8 @@ internal static class PluginHostFactory
             clientState,
             condition,
             sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<DrawObjectTrackingService>()));
+            sp.GetRequiredService<DrawObjectTrackingService>(),
+            sp.GetRequiredService<LightlessConfigService>()));
 
         services.AddSingleton(sp => new ActorDrawReadinessService(
             framework,

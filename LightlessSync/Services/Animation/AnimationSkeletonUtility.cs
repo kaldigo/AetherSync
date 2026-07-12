@@ -12,7 +12,8 @@ public static class AnimationSkeletonUtility
 {
     public static unsafe IReadOnlyList<SkeletonDefinition>? GetActiveSkeletonDefinitions(
         GameObjectHandler handler,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        bool logDetails = false)
     {
         if (handler is null || handler.Address == nint.Zero)
             return null;
@@ -66,10 +67,13 @@ public static class AnimationSkeletonUtility
 
                 definitions[definition.NormalizedName] = definition;
 
-                logger?.LogTrace("Local skeleton raw file='{raw}', key='{key}', boneCount={count}",
-                    rawName,
-                    skeletonKey,
-                    boneCount);
+                if (logDetails)
+                {
+                    logger?.LogTrace("Local skeleton raw file='{raw}', key='{key}', boneCount={count}",
+                        rawName,
+                        skeletonKey,
+                        boneCount);
+                }
             }
         }
         catch (Exception ex)

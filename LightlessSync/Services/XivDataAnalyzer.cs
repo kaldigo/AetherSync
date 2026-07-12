@@ -14,8 +14,8 @@ public sealed partial class XivDataAnalyzer : IDisposable
     private readonly FileCacheManager _fileCacheManager;
     private readonly XivDataStorageService _configService;
 
-    private readonly List<string> _failedCalculatedTris = [];
-    private readonly List<string> _failedCalculatedEffectiveTris = [];
+    private readonly ConcurrentDictionary<string, byte> _failedCalculatedTris = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _failedCalculatedEffectiveTris = new(StringComparer.Ordinal);
     private readonly TaskRegistry<string> _triangleParseDeduplicator = new();
     private readonly TaskRegistry<string> _effectiveTriangleParseDeduplicator = new();
     private const int TransientReadRetryCount = 4;
@@ -40,7 +40,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
         if (_configService.Current.TriangleDictionary.TryGetValue(hash, out var cachedTris) && cachedTris > 0)
             return cachedTris;
 
-        if (_failedCalculatedTris.Contains(hash, StringComparer.Ordinal))
+        if (_failedCalculatedTris.ContainsKey(hash))
             return 0;
 
         var path = _fileCacheManager.GetFileCacheByHash(hash);
@@ -63,7 +63,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
             return 0;
         }
 
-        _failedCalculatedTris.RemoveAll(entry => entry.Equals(hash, StringComparison.Ordinal));
+        _failedCalculatedTris.TryRemove(hash, out _);
         _configService.Current.TriangleDictionary.TryRemove(hash, out _);
         return CalculateTrianglesFromPath(hash, filePath, _configService.Current.TriangleDictionary, _failedCalculatedTris);
     }
@@ -87,7 +87,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
             _configService.Current.EffectiveTriangleDictionary.TryRemove(hash, out _);
         }
 
-        if (_failedCalculatedEffectiveTris.Contains(effectiveKey, StringComparer.Ordinal))
+        if (_failedCalculatedEffectiveTris.ContainsKey(effectiveKey))
             return 0;
 
         return await GetOrCreateTriangleComputationAsync(
@@ -153,15 +153,10 @@ public sealed partial class XivDataAnalyzer : IDisposable
         string hash,
         string filePath,
         ConcurrentDictionary<string, long> cache,
-        List<string> failedList)
+        ConcurrentDictionary<string, byte> failedSet)
     {
         if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-        {
-            _logger.LogTrace("Skipping triangle calculation for missing model file {file}", filePath);
             return 0;
-        }
-
-        _logger.LogDebug("Detected Model File {path}, calculating Tris", filePath);
 
         for (var attempt = 1; attempt <= TransientReadRetryCount; attempt++)
         {
@@ -170,11 +165,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
                 var file = new MdlFile(filePath);
                 if (file.LodCount <= 0)
                 {
-                    if (!failedList.Any(entry => entry.Equals(hash, StringComparison.Ordinal)))
-                    {
-                        failedList.Add(hash);
-                    }
-
+                    failedSet.TryAdd(hash, 0);
                     cache[hash] = 0;
                     _configService.Save();
                     return 0;
@@ -198,7 +189,6 @@ public sealed partial class XivDataAnalyzer : IDisposable
 
                     if (tris > 0)
                     {
-                        _logger.LogDebug("TriAnalysis: {filePath} => {tris} triangles", filePath, tris);
                         cache[hash] = tris;
                         _configService.Save();
                         break;
@@ -222,11 +212,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
             }
             catch (Exception ex)
             {
-                if (!failedList.Any(entry => entry.Equals(hash, StringComparison.Ordinal)))
-                {
-                    failedList.Add(hash);
-                }
-
+                failedSet.TryAdd(hash, 0);
                 cache[hash] = 0;
                 _configService.Save();
                 _logger.LogWarning(ex, "Could not parse file {file}", filePath);

@@ -5,6 +5,7 @@ using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -56,6 +57,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly ICondition _condition;
     private readonly LightlessMediator _mediator;
     private readonly DrawObjectTrackingService _drawObjectTracking;
+    private readonly LightlessConfigService _configService;
     private readonly bool _isWine;
 
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _trackedActors = new();
@@ -86,7 +88,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         IClientState clientState,
         ICondition condition,
         LightlessMediator mediator,
-        DrawObjectTrackingService drawObjectTracking)
+        DrawObjectTrackingService drawObjectTracking,
+        LightlessConfigService configService)
     {
         _logger = logger;
         _framework = framework;
@@ -95,6 +98,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _condition = condition;
         _mediator = mediator;
         _drawObjectTracking = drawObjectTracking;
+        _configService = configService;
         _isWine = Dalamud.Utility.Util.IsWine();
 
         _mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearTrackingState());
@@ -892,7 +896,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace(
                 "Actor tracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind} local={Local} gpose={Gpose}",
@@ -960,7 +964,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         plan.Removed.Add(descriptor);
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace(
                 "Actor untracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind}",

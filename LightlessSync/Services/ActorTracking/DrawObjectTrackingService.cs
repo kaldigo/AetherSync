@@ -5,6 +5,7 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
@@ -18,6 +19,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
     private readonly IFramework _framework;
     private readonly IGameInteropProvider _interop;
     private readonly LightlessMediator _mediator;
+    private readonly LightlessConfigService _configService;
 
     private Hook<GameObject.Delegates.EnableDraw>? _enableDrawHook;
     private Hook<CharacterBase.Delegates.Create>? _createCharacterBaseHook;
@@ -34,12 +36,14 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         ILogger<DrawObjectTrackingService> logger,
         IFramework framework,
         IGameInteropProvider interop,
-        LightlessMediator mediator)
+        LightlessMediator mediator,
+        LightlessConfigService configService)
     {
         _logger = logger;
         _framework = framework;
         _interop = interop;
         _mediator = mediator;
+        _configService = configService;
 
         _mediator.Subscribe<ActorAddressUntrackedMessage>(this, msg => HandleActorUntracked(msg.Address));
         _mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorTracked);
@@ -304,7 +308,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         }
 
         SetDrawObjectLink(gameObject, drawObject, objectIndex);
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }
@@ -320,7 +324,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (_drawObjectToGameObject.TryRemove(drawObject, out var gameObject))
         {
             _gameObjectToDrawObject.TryRemove(gameObject.GameObject, out _);
-            if (_logger.IsEnabled(LogLevel.Trace))
+            if (_configService.Current.VerboseDiagnosticLogging)
             {
                 _logger.LogTrace("[Draw] unlink: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject.GameObject, drawObject);
             }
@@ -389,7 +393,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         if (drawObject == nint.Zero)
             return;
 
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace("[Draw] backfill link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }

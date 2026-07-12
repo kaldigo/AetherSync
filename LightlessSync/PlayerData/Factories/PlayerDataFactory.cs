@@ -30,6 +30,7 @@ internal class PlayerDataFactory
     private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly IPairAnimationPolicy _animationPolicy;
+    private readonly LightlessConfigService _configService;
 
     // Transient resolved entries threshold
     private const int _maxTransientResolvedEntries = 1000;
@@ -66,6 +67,7 @@ internal class PlayerDataFactory
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
         _papAnimationService = papAnimationService;
+        _configService = configService;
         _animationPolicy = new PairAnimationPolicy(
             logger,
             fileReplacementFactory,
@@ -294,6 +296,7 @@ internal class PlayerDataFactory
         CharacterDataFragment fragment = objectKind == ObjectKind.Player ? new CharacterDataFragmentPlayer() : new();
 
         var logDebug = _logger.IsEnabled(LogLevel.Debug);
+        var verboseDiagnostics = _configService.Current.VerboseDiagnosticLogging;
 
         _logger.LogDebug("Building character data for {obj}", playerRelatedObject);
 
@@ -344,7 +347,7 @@ internal class PlayerDataFactory
 
         fragment.FileReplacements = BuildStaticReplacements(resolvedPaths);
 
-        if (logDebug)
+        if (verboseDiagnostics)
         {
             _logger.LogDebug("== Static Replacements ==");
             foreach (var replacement in fragment.FileReplacements
@@ -368,7 +371,7 @@ internal class PlayerDataFactory
         if (clearedForPet != null)
             fragment.FileReplacements.Clear();
 
-        if (logDebug)
+        if (verboseDiagnostics)
         {
             _logger.LogDebug("== Transient Replacements ==");
             foreach (var replacement in resolvedTransientPaths
@@ -381,8 +384,8 @@ internal class PlayerDataFactory
         }
         else
         {
-            foreach (var replacement in resolvedTransientPaths.Select(c => new FileReplacement([.. c.Value], c.Key)))
-                fragment.FileReplacements.Add(replacement);
+            foreach (var replacement in resolvedTransientPaths)
+                fragment.FileReplacements.Add(new FileReplacement([.. replacement.Value], replacement.Key));
         }
 
         _transientResourceManager.CleanUpSemiTransientResources(objectKind, fragment.FileReplacements.ToList());
@@ -457,11 +460,6 @@ internal class PlayerDataFactory
 
             try
             {
-#if DEBUG
-                if (hasPapFiles && activeSkeletons != null)
-                    _papAnimationService.DumpLocalSkeletonIndices(playerRelatedObject);
-#endif
-
                 if (hasPapFiles)
                 {
                     await _animationPolicy.VerifyOutgoingPlayerAnimationBonesAsync(activeSkeletons, (CharacterDataFragmentPlayer)fragment, ct)
