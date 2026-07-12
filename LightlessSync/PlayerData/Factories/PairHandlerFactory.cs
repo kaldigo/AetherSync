@@ -45,6 +45,7 @@ public sealed class PairHandlerFactory
     private readonly LightlessConfigService _configService;
     private readonly BlacklistService _blacklistService;
     private readonly SoundActivityMonitor _soundActivityMonitor;
+    private readonly PairInboundFilterPolicy _inboundFilterPolicy;
     private readonly PairRedrawEventTracker _redrawEventTracker;
     internal PairHandlerFactory(
         ILoggerFactory loggerFactory,
@@ -72,6 +73,7 @@ public sealed class PairHandlerFactory
         LightlessConfigService configService,
         BlacklistService blacklistService,
         SoundActivityMonitor soundActivityMonitor,
+        PairInboundFilterPolicy inboundFilterPolicy,
         PairRedrawEventTracker redrawEventTracker)
     {
         _loggerFactory = loggerFactory;
@@ -99,6 +101,7 @@ public sealed class PairHandlerFactory
         _configService = configService;
         _blacklistService = blacklistService;
         _soundActivityMonitor = soundActivityMonitor;
+        _inboundFilterPolicy = inboundFilterPolicy;
         _redrawEventTracker = redrawEventTracker;
     }
 
@@ -138,6 +141,7 @@ public sealed class PairHandlerFactory
             _configService,
             _blacklistService,
             _soundActivityMonitor,
+            _inboundFilterPolicy,
             _redrawEventTracker);
     }
 }

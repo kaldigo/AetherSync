@@ -327,6 +327,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PairPauseService>();
         services.AddSingleton<PairPerformanceMetricsCache>();
         services.AddSingleton<PairRedrawEventTracker>();
+        services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
         services.AddSingleton<TextureIconService>();
         services.AddSingleton(sp => new PairHandlerFactory(
@@ -355,6 +356,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessConfigService>(),
             sp.GetRequiredService<BlacklistService>(),
             sp.GetRequiredService<SoundActivityMonitor>(),
+            sp.GetRequiredService<PairInboundFilterPolicy>(),
             sp.GetRequiredService<PairRedrawEventTracker>()));
 
         services.AddSingleton(sp => new DtrEntry(

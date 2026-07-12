@@ -3,6 +3,7 @@ using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
+using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -215,7 +216,16 @@ internal sealed partial class PairHandler
         => HandleActorAddressReplaced(msg);
 
     internal void RouteOwnedObjectSlotChanged(OwnedObjectSlotChangedMessage msg)
-        => _ownedObjectSyncCoordinator.HandleOwnedSlotChanged(msg);
+    {
+        _ownedObjectSyncCoordinator.HandleOwnedSlotChanged(msg);
+        if (msg.OwnedKind == ObjectKind.MinionOrMount
+            && msg.CurrentAddress != nint.Zero
+            && PlayerCharacterId == msg.CurrentOwnerEntityId
+            && _inboundFilterPolicy.RequiresMinionOrMountReevaluation)
+        {
+            ApplyLastReceivedData(forced: true);
+        }
+    }
 
     internal void RouteDelayedFrameworkUpdate()
         => HandleDelayedFrameworkUpdate();

@@ -332,6 +332,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => QueueReapplyPairData());
+        Mediator.Subscribe<GlobalModFilterChangedMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
         Mediator.Subscribe<ActorAddressUntrackedMessage>(this, HandleActorAddressUntracked);
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);

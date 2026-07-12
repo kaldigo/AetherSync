@@ -142,6 +142,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairApplyReplayScheduler         _applyReplayScheduler;
     private readonly PairVisibleReplayCoordinator     _visibleReplayCoordinator;
     private readonly PairOwnedObjectSyncCoordinator   _ownedObjectSyncCoordinator;
+    private readonly PairInboundFilterPolicy          _inboundFilterPolicy;
     private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
     private readonly PairFrameworkCustomizationApplicator                    _frameworkCustomizationApplicator;
 
@@ -338,6 +339,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         LightlessConfigService configService,
         BlacklistService blacklist,
         SoundActivityMonitor soundActivityMonitor,
+        PairInboundFilterPolicy inboundFilterPolicy,
         PairRedrawEventTracker redrawEventTracker) : base(logger, mediator)
     {
         // core services
@@ -366,6 +368,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _papAnimationService              = papAnimationService;
         _blacklist                        = blacklist;
         _soundActivityMonitor             = soundActivityMonitor;
+        _inboundFilterPolicy              = inboundFilterPolicy;
 
         // pair runtime
         _playerDesiredState       = new PairPlayerDesiredState();
@@ -1290,11 +1293,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return null;
         }
 
-        var sanitized = RemoveNotSyncedFiles(CloneCharacterData(LastReceivedCharacterData));
-        if (sanitized is null)
-        {
-            return null;
-        }
+        var sanitized = CloneCharacterData(LastReceivedCharacterData);
+        _inboundFilterPolicy.Apply(sanitized, GetCombinedPermissions(), PlayerCharacterId);
 
         dataHash = GetDataHashSafe(sanitized);
         return sanitized;
@@ -1429,139 +1429,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var clone = new PairLiveState();
         clone.ReplaceWith(data);
         return clone.CreateCharacterDataSnapshot();
-    }
-
-    private CharacterData? RemoveNotSyncedFiles(CharacterData? data)
-    {
-        if (data is null)
-        {
-            return null;
-        }
-
-        var permissions = GetCombinedPermissions();
-        bool disableAnimations = permissions.IsDisableAnimations();
-        bool disableVfx = permissions.IsDisableVFX();
-        bool disableSounds = permissions.IsDisableSounds();
-
-        if (!(disableAnimations || disableVfx || disableSounds))
-        {
-            return data;
-        }
-
-        List<KeyValuePair<ObjectKind, List<FileReplacementData>>>? filteredReplacements = null;
-        foreach (var (objectKind, replacements) in data.FileReplacements)
-        {
-            var filtered = FilterFileReplacementsIfNeeded(replacements, disableAnimations, disableVfx, disableSounds);
-            if (filtered is null)
-            {
-                continue;
-            }
-
-            filteredReplacements ??= [];
-            filteredReplacements.Add(new KeyValuePair<ObjectKind, List<FileReplacementData>>(objectKind, filtered));
-        }
-
-        if (filteredReplacements is null)
-        {
-            return data;
-        }
-
-        foreach (var (objectKind, filtered) in filteredReplacements)
-        {
-            data.FileReplacements[objectKind] = filtered;
-        }
-
-        return data;
-    }
-
-    private void SanitizeDeltaState(PairInboundDeltaState deltaState)
-    {
-        var permissions = GetCombinedPermissions();
-        bool disableAnimations = permissions.IsDisableAnimations();
-        bool disableVfx = permissions.IsDisableVFX();
-        bool disableSounds = permissions.IsDisableSounds();
-
-        if (!(disableAnimations || disableVfx || disableSounds))
-        {
-            return;
-        }
-
-        List<KeyValuePair<ObjectKind, List<FileReplacementData>>>? filteredReplacements = null;
-        foreach (var (objectKind, replacements) in deltaState.FileReplacements)
-        {
-            var filtered = FilterFileReplacementsIfNeeded(replacements, disableAnimations, disableVfx, disableSounds);
-            if (filtered is null)
-            {
-                continue;
-            }
-
-            filteredReplacements ??= [];
-            filteredReplacements.Add(new KeyValuePair<ObjectKind, List<FileReplacementData>>(objectKind, filtered));
-        }
-
-        if (filteredReplacements is null)
-        {
-            return;
-        }
-
-        foreach (var (objectKind, filtered) in filteredReplacements)
-        {
-            deltaState.FileReplacements[objectKind] = filtered;
-        }
-    }
-
-    private static bool ShouldFilterPath(string path, bool disableAnimations, bool disableVfx, bool disableSounds)
-    {
-        if (disableSounds && path.EndsWith("scd", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (disableAnimations && (path.EndsWith("tmb", StringComparison.OrdinalIgnoreCase) || path.EndsWith("pap", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        if (disableVfx && (path.EndsWith("atex", StringComparison.OrdinalIgnoreCase) || path.EndsWith("avfx", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        return false;
-    }
-
-    private static List<FileReplacementData>? FilterFileReplacementsIfNeeded(
-        IReadOnlyList<FileReplacementData> replacements,
-        bool disableAnimations,
-        bool disableVfx,
-        bool disableSounds)
-    {
-        List<FileReplacementData>? filtered = null;
-        for (var i = 0; i < replacements.Count; i++)
-        {
-            var replacement = replacements[i];
-            var shouldFilter = false;
-            foreach (var path in replacement.GamePaths)
-            {
-                if (!ShouldFilterPath(path, disableAnimations, disableVfx, disableSounds))
-                {
-                    continue;
-                }
-
-                shouldFilter = true;
-                break;
-            }
-
-            if (!shouldFilter)
-            {
-                filtered?.Add(replacement);
-                continue;
-            }
-
-            if (filtered is not null)
-            {
-                continue;
-            }
-
-            filtered = new List<FileReplacementData>(replacements.Count - 1);
-            for (var existingIndex = 0; existingIndex < i; existingIndex++)
-            {
-                filtered.Add(replacements[existingIndex]);
-            }
-        }
-
-        return filtered;
     }
 
     private CharacterData GetCharacterDataForDiff(CharacterData data, bool clone = true)
@@ -2836,7 +2703,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (deltaHints is { Count: > 0 })
         {
             var deltaState = _pair.CreateReceivedDeltaSnapshot(deltaHints);
-            SanitizeDeltaState(deltaState);
+            _inboundFilterPolicy.Apply(deltaState, GetCombinedPermissions(), PlayerCharacterId);
             if (!deltaState.IsEmpty)
             {
                 return new PairInboundUpdate(inboundType, null, deltaState, intent);

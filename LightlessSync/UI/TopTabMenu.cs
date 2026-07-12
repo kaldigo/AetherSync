@@ -12,6 +12,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Style;
 using LightlessSync.WebAPI;
@@ -21,21 +22,21 @@ namespace LightlessSync.UI;
 
 public sealed class TopTabMenu : IDisposable
 {
-    private readonly ApiController _apiController;
-
-    private readonly LightlessMediator _lightlessMediator;
-
-    private readonly PairRequestService _pairRequestService;
-    private readonly BlacklistService _blacklistService;
-    private readonly LightFinderService _lightFinderService;
-    private readonly LightFinderScannerService _lightFinderScannerService;
-    private readonly ITextureProvider _textureProvider;
-    private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
-    private readonly UiSharedService _uiSharedService;
-    private readonly ChatConfigService _chatConfigService;
-    private readonly Action _toggleCompactChat;
-    private readonly Func<bool> _isCompactChatOpen;
+    private readonly ApiController                  _apiController;
+    private readonly LightlessMediator              _lightlessMediator;
+    private readonly PairRequestService             _pairRequestService;
+    private readonly BlacklistService               _blacklistService;
+    private readonly LightFinderService             _lightFinderService;
+    private readonly LightFinderScannerService      _lightFinderScannerService;
+    private readonly ITextureProvider               _textureProvider;
+    private readonly UiSharedService                _uiSharedService;
+    private readonly ChatConfigService              _chatConfigService;
+    private readonly GlobalModFilterUi              _globalModFilterUi;
+    private readonly Action                         _toggleCompactChat;
+    private readonly Func<bool>                     _isCompactChatOpen;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
+
+    private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _nearbySyncshellBuffer = new(StringComparer.Ordinal);
     private readonly DotBackdropRenderer _filterInputDotRenderer = new();
     private readonly DotBackdropRenderer _filterButtonDotRenderer = new();
@@ -50,20 +51,34 @@ public sealed class TopTabMenu : IDisposable
     private const string CompactSidebarPopupId = "##compact_sidebar_popup";
     private const string SidebarButtonTooltipId = "##sidebar_button_tooltip";
 
-    public TopTabMenu(LightlessMediator lightlessMediator, ApiController apiController, UiSharedService uiSharedService, PairRequestService pairRequestService, LightFinderService lightFinderService, LightFinderScannerService lightFinderScannerService, BlacklistService blacklistService, ChatConfigService chatConfigService, ITextureProvider textureProvider, Action toggleCompactChat, Func<bool> isCompactChatOpen, Func<CompactUiSidebarPosition> getCompactSidebarPosition)
+    public TopTabMenu(
+        LightlessMediator lightlessMediator,
+        ApiController apiController,
+        UiSharedService uiSharedService,
+        PairRequestService pairRequestService,
+        LightFinderService lightFinderService,
+        LightFinderScannerService lightFinderScannerService,
+        BlacklistService blacklistService,
+        ChatConfigService chatConfigService,
+        LightlessConfigService configService,
+        ITextureProvider textureProvider,
+        Action toggleCompactChat,
+        Func<bool> isCompactChatOpen,
+        Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
-        _lightlessMediator = lightlessMediator;
-        _apiController = apiController;
-        _pairRequestService = pairRequestService;
-        _uiSharedService = uiSharedService;
-        _lightFinderService = lightFinderService;
-        _lightFinderScannerService = lightFinderScannerService;
-        _blacklistService = blacklistService;
-        _chatConfigService = chatConfigService;
-        _textureProvider = textureProvider;
-        _toggleCompactChat = toggleCompactChat;
-        _isCompactChatOpen = isCompactChatOpen;
-        _getCompactSidebarPosition = getCompactSidebarPosition;
+        _lightlessMediator          = lightlessMediator;
+        _apiController              = apiController;
+        _pairRequestService         = pairRequestService;
+        _uiSharedService            = uiSharedService;
+        _lightFinderService         = lightFinderService;
+        _lightFinderScannerService  = lightFinderScannerService;
+        _blacklistService           = blacklistService;
+        _chatConfigService          = chatConfigService;
+        _globalModFilterUi          = new GlobalModFilterUi(uiSharedService, configService, lightlessMediator);
+        _textureProvider            = textureProvider;
+        _toggleCompactChat          = toggleCompactChat;
+        _isCompactChatOpen          = isCompactChatOpen;
+        _getCompactSidebarPosition  = getCompactSidebarPosition;
     }
 
     public void Dispose()
@@ -78,6 +93,7 @@ public sealed class TopTabMenu : IDisposable
         Individual,
         Syncshell,
         Lightfinder,
+        GlobalModFilter,
         UserConfig,
         Settings
     }
@@ -366,6 +382,14 @@ public sealed class TopTabMenu : IDisposable
             "Syncshell Menu");
         DrawSidebarSeparator();
 
+        DrawSidebarPopupButton(
+            "global_mod_filter",
+            SelectedTab.GlobalModFilter,
+            FontAwesomeIcon.Filter,
+            "Global Mod Filter",
+            persistentlyActive: _globalModFilterUi.IsActive);
+        DrawSidebarSeparator();
+
         if (DrawSidebarButton(
             "chat",
             FontAwesomeIcon.Comments,
@@ -470,6 +494,10 @@ public sealed class TopTabMenu : IDisposable
                     DrawSidebarPopupHeader(FontAwesomeIcon.UserCog, "Your User Menu");
                     DrawUserConfig(availableWidth, spacingX);
                     break;
+
+                case SelectedTab.GlobalModFilter:
+                    _globalModFilterUi.Draw();
+                    break;
             }
 
             ImGui.EndPopup();
@@ -480,6 +508,9 @@ public sealed class TopTabMenu : IDisposable
     {
         var scale = ImGuiHelpers.GlobalScale;
         var popupPaddingX = 10f * scale;
+        if (tab == SelectedTab.GlobalModFilter)
+            return _globalModFilterUi.GetPopupWindowWidth(popupPaddingX);
+
         var minWindowWidth = 270f * scale;
         var maxWindowWidth = 520f * scale;
         var contentWidth = MathF.Max(
@@ -541,9 +572,15 @@ public sealed class TopTabMenu : IDisposable
         ImGui.Separator();
     }
 
-    private void DrawSidebarPopupButton(string id, SelectedTab tab, FontAwesomeIcon icon, string tooltip, int badgeCount = 0)
+    private void DrawSidebarPopupButton(
+        string id,
+        SelectedTab tab,
+        FontAwesomeIcon icon,
+        string tooltip,
+        int badgeCount = 0,
+        bool persistentlyActive = false)
     {
-        var isActive = TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
+        var isActive = persistentlyActive || TabSelection == tab && ImGui.IsPopupOpen(CompactSidebarPopupId);
         if (!DrawSidebarButton(id, icon, tooltip, isActive, badgeCount))
         {
             return;

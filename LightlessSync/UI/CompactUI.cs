@@ -204,6 +204,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             lightFinderScannerService,
             blacklistService,
             chatConfigService,
+            configService,
             textureProvider,
             ToggleCompactChat,
             IsCompactChatOpen,

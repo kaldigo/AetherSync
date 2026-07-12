@@ -78,6 +78,7 @@ public record GposeStartMessage : SameThreadMessage;
 public record GposeEndMessage : MessageBase;
 public record CutsceneEndMessage : SameThreadMessage;
 public record CutsceneFrameworkUpdateMessage : SameThreadMessage;
+public record GlobalModFilterChangedMessage : MessageBase;
 public record ConnectedMessage(ConnectionDto Connection) : MessageBase;
 public record DisconnectedMessage : SameThreadMessage;
 public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
