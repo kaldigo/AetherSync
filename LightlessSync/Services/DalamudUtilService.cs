@@ -347,19 +347,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         set => TargetSystem.Instance()->GPoseTarget = value;
     }
 
-    public async Task<IGameObject?> GetGposeTargetGameObjectAsync()
-    {
-        return await _framework.RunOnFrameworkThread(GetGposeTargetGameObject).ConfigureAwait(false);
-    }
-
-    private unsafe IGameObject? GetGposeTargetGameObject()
-    {
-        var target = GposeTarget;
-        if (target == null)
-            return null;
-
-        return _objectTable.CreateObjectReference((nint)target);
-    }
     public bool IsInCutscene { get; private set; } = false;
     public bool IsInGpose { get; private set; } = false;
     public bool IsGameUiHidden => _gameGui.GameUiHidden;
@@ -424,6 +411,34 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => CreateGameObject(reference)).ConfigureAwait(false);
     }
 
+    public unsafe IGameObject? CreateGposeGameObject(IntPtr reference)
+    {
+        EnsureIsOnFramework();
+        if (!IsInGpose || reference == IntPtr.Zero)
+            return null;
+
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return null;
+
+        var objects = manager->Objects.IndexSorted;
+        for (var i = GposeIndexUtils.GposeCameraIndex;
+             i < Math.Min(GposeIndexUtils.ClientObjectIndexEndExclusive, objects.Length);
+             i++)
+        {
+            var gameObject = objects[i].Value;
+            if ((nint)gameObject != reference
+                || gameObject->ObjectKind != FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc)
+            {
+                continue;
+            }
+
+            return _objectTable.CreateObjectReference(reference);
+        }
+
+        return null;
+    }
+
     public void EnsureIsOnFramework()
     {
         if (!_framework.IsInFrameworkUpdateThread) throw new InvalidOperationException("Can only be run on Framework");
@@ -479,79 +494,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public async Task<IntPtr> GetCompanionAsync(IntPtr? playerPointer = null)
     {
         return await RunOnFrameworkThread(() => GetCompanionPtr(playerPointer)).ConfigureAwait(false);
-    }
-
-    public async Task<ICharacter?> GetGposeCharacterFromObjectTableByNameAsync(string name, bool onlyGposeCharacters = false)
-    {
-        return await RunOnFrameworkThread(() => GetGposeCharacterFromObjectTableByName(name, onlyGposeCharacters)).ConfigureAwait(false);
-    }
-
-    public unsafe ICharacter? GetGposeCharacterFromObjectTableByName(string name, bool onlyGposeCharacters = false)
-    {
-        EnsureIsOnFramework();
-        return TryGetGposeCharacterAddressByName(name, onlyGposeCharacters, out var address)
-            ? _objectTable.CreateObjectReference(address) as ICharacter
-            : null;
-    }
-
-    public unsafe bool TryGetGposeCharacterAddressByName(string name, bool onlyGposeCharacters, out nint address)
-    {
-        EnsureIsOnFramework();
-        address = nint.Zero;
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return false;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var gameObject = objects[i].Value;
-            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
-                continue;
-
-            if ((DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-                continue;
-
-            if (onlyGposeCharacters && !GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex))
-                continue;
-
-            if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
-                continue;
-
-            address = (nint)gameObject;
-            return true;
-        }
-
-        return false;
-    }
-
-    public unsafe IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
-    {
-        EnsureIsOnFramework();
-        var characters = new List<ICharacter?>();
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return characters;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var gameObject = objects[i].Value;
-            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
-                continue;
-
-            if (!GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex)
-                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-            {
-                continue;
-            }
-
-            var character = _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
-            if (character != null)
-                characters.Add(character);
-        }
-
-        return characters;
     }
 
     public unsafe bool GetIsPlayerPresent()

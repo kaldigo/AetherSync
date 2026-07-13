@@ -218,6 +218,12 @@ internal static class PluginHostFactory
             sp.GetRequiredService<IFramework>()));
 
         // Lightless Chara data
+        services.AddSingleton<GposeActorService>();
+        services.AddSingleton<GposeActorUpdateService>();
+        services.AddSingleton<GposeAppearanceService>();
+        services.AddSingleton<GposeLobbyMarkerService>();
+        services.AddSingleton<GposeLobbyPublisher>();
+        services.AddSingleton<GposeLobbyTransport>();
         services.AddSingleton(sp => new CharaDataManager(
             sp.GetRequiredService<ILogger<CharaDataManager>>(),
             sp.GetRequiredService<ApiController>(),
@@ -225,6 +231,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<IpcManager>(),
             sp.GetRequiredService<DalamudUtilService>(),
+            sp.GetRequiredService<GposeActorService>(),
             sp.GetRequiredService<ActorDrawReadinessService>(),
             sp.GetRequiredService<CharaDataConfigService>(),
             sp.GetRequiredService<CharaDataNearbyManager>(),
@@ -236,20 +243,13 @@ internal static class PluginHostFactory
             sp.GetRequiredService<FileUploadManager>(),
             sp.GetRequiredService<FileCacheManager>(),
             sp.GetRequiredService<DalamudUtilService>(),
+            sp.GetRequiredService<GposeActorService>(),
             sp.GetRequiredService<GameObjectHandlerFactory>(),
             sp.GetRequiredService<PlayerDataFactory>(),
             sp.GetRequiredService<NotificationService>()));
         services.AddSingleton<CharaDataCharacterHandler>();
         services.AddSingleton<CharaDataNearbyManager>();
-        services.AddSingleton(sp => new CharaDataGposeTogetherManager(
-            sp.GetRequiredService<ILogger<CharaDataGposeTogetherManager>>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<ApiController>(),
-            sp.GetRequiredService<IpcCallerBrio>(),
-            sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<VfxSpawnManager>(),
-            sp.GetRequiredService<CharaDataFileHandler>(),
-            sp.GetRequiredService<CharaDataManager>()));
+        services.AddSingleton<CharaDataGposeTogetherManager>();
 
         // Game / VFX / IPC
         services.AddSingleton(sp => new VfxSpawnManager(

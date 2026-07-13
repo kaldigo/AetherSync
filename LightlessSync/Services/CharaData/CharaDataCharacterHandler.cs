@@ -1,41 +1,40 @@
-﻿using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
 
-public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
+internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
 {
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
-    private readonly DalamudUtilService _dalamudUtilService;
+    private readonly GposeActorService _gposeActors;
     private readonly IpcManager _ipcManager;
+    private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
     private readonly Lock _handledCharaLock = new();
-    private readonly HashSet<HandledCharaDataEntry> _handledCharaData = [];
-    private int _cutsceneUpdateRunning;
+    private readonly Dictionary<int, HandledCharaDataEntry> _handledCharaData = [];
 
-    public IEnumerable<HandledCharaDataEntry> HandledCharaData
+    internal IReadOnlyList<HandledCharaDataEntry> GetHandledCharaData()
     {
-        get
+        lock (_handledCharaLock)
         {
-            lock (_handledCharaLock)
-            {
-                return _handledCharaData.ToList();
-            }
+            return _handledCharaData.Values.ToList();
         }
     }
 
     public CharaDataCharacterHandler(ILogger<CharaDataCharacterHandler> logger, LightlessMediator mediator,
-        GameObjectHandlerFactory gameObjectHandlerFactory, DalamudUtilService dalamudUtilService,
-        IpcManager ipcManager)
+        GameObjectHandlerFactory gameObjectHandlerFactory, GposeActorService gposeActors, IpcManager ipcManager,
+        PenumbraTempCollectionJanitor tempCollectionJanitor)
         : base(logger, mediator)
     {
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
-        _dalamudUtilService = dalamudUtilService;
+        _gposeActors = gposeActors;
         _ipcManager = ipcManager;
+        _tempCollectionJanitor = tempCollectionJanitor;
         mediator.Subscribe<GposeEndMessage>(this, (_) =>
         {
             foreach (var chara in GetHandledCharaSnapshot())
@@ -44,53 +43,6 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
             }
         });
 
-        mediator.Subscribe<CutsceneFrameworkUpdateMessage>(this, (_) => ScheduleCutsceneFrameworkUpdate());
-    }
-
-    private void ScheduleCutsceneFrameworkUpdate()
-    {
-        if (Interlocked.Exchange(ref _cutsceneUpdateRunning, 1) != 0)
-        {
-            return;
-        }
-
-        _ = HandleCutsceneFrameworkUpdateAsync();
-    }
-
-    private async Task HandleCutsceneFrameworkUpdateAsync()
-    {
-        try
-        {
-            if (!_dalamudUtilService.IsInGpose)
-            {
-                return;
-            }
-
-            foreach (var entry in GetHandledCharaSnapshot())
-            {
-                var chara = await _dalamudUtilService
-                    .GetGposeCharacterFromObjectTableByNameAsync(entry.Name, onlyGposeCharacters: true)
-                    .ConfigureAwait(false);
-                if (chara is not null)
-                {
-                    continue;
-                }
-
-                await RevertChara(entry.Name, entry.CustomizePlus).ConfigureAwait(false);
-                lock (_handledCharaLock)
-                {
-                    _handledCharaData.Remove(entry);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Failed to process cutscene character update");
-        }
-        finally
-        {
-            Volatile.Write(ref _cutsceneUpdateRunning, 0);
-        }
     }
 
     protected override void Dispose(bool disposing)
@@ -102,54 +54,49 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
         }
     }
 
-    public async Task RevertChara(string name, Guid? cPlusId)
+    public async Task RevertChara(ActorIdentity actor, Guid? cPlusId, Guid penumbraCollection, bool revertGlamourer = true)
     {
         Guid applicationId = Guid.NewGuid();
-        await _ipcManager.Glamourer.RevertByNameAsync(Logger, name, applicationId).ConfigureAwait(false);
+        using var handler = await TryCreateGameObjectHandler(actor).ConfigureAwait(false);
+        if (handler != null && revertGlamourer)
+        {
+            await _ipcManager.Glamourer.RevertByObjectIndexAsync(
+                Logger, handler.ObjectIndex, applicationId, CancellationToken.None).ConfigureAwait(false);
+        }
         if (cPlusId != null)
         {
             await _ipcManager.CustomizePlus.RevertByIdAsync(cPlusId).ConfigureAwait(false);
         }
-        using var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.TryGetGposeCharacterAddressByName(name, _dalamudUtilService.IsInGpose, out var address) ? address : IntPtr.Zero, false)
-            .ConfigureAwait(false);
-        if (handler.Address != nint.Zero)
+        _tempCollectionJanitor.Unregister(penumbraCollection);
+        await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(
+            Logger, applicationId, penumbraCollection).ConfigureAwait(false);
+        if (handler != null)
+        {
             await _ipcManager.Penumbra.RedrawAsync(Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
-    public async Task<bool> RevertHandledChara(string name)
+    public async Task<bool> RevertHandledChara(ActorIdentity actor)
     {
-        HandledCharaDataEntry? handled;
-        lock (_handledCharaLock)
-        {
-            handled = _handledCharaData.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal));
-            if (handled != null)
-            {
-                _handledCharaData.Remove(handled);
-            }
-        }
-
+        var handled = TakeHandledChara(actor);
         if (handled == null) return false;
-        await _dalamudUtilService.RunOnFrameworkThread(() => RevertChara(handled.Name, handled.CustomizePlus)).ConfigureAwait(false);
+        await RevertChara(handled.Actor, handled.CustomizePlus, handled.PenumbraCollection).ConfigureAwait(false);
         return true;
     }
 
-    public Task RevertHandledChara(HandledCharaDataEntry? handled)
+    public async Task<bool> RevertHandledChara(HandledCharaDataEntry? handled)
     {
-        if (handled == null) return Task.CompletedTask;
-        lock (_handledCharaLock)
-        {
-            _handledCharaData.Remove(handled);
-        }
-
-        return _dalamudUtilService.RunOnFrameworkThread(() => RevertChara(handled.Name, handled.CustomizePlus));
+        if (handled == null || !TakeHandledChara(handled)) return false;
+        await RevertChara(handled.Actor, handled.CustomizePlus, handled.PenumbraCollection).ConfigureAwait(false);
+        return true;
     }
 
     internal void AddHandledChara(HandledCharaDataEntry handledCharaDataEntry)
     {
+        _tempCollectionJanitor.Register(handledCharaDataEntry.PenumbraCollection);
         lock (_handledCharaLock)
         {
-            _handledCharaData.Add(handledCharaDataEntry);
+            _handledCharaData[handledCharaDataEntry.Actor.TableIndex] = handledCharaDataEntry;
         }
     }
 
@@ -157,7 +104,7 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     {
         lock (_handledCharaLock)
         {
-            foreach (var handledData in _handledCharaData)
+            foreach (var handledData in _handledCharaData.Values)
             {
                 if (newData.TryGetValue(handledData.MetaInfo.FullId, out var metaInfo) && metaInfo != null)
                 {
@@ -167,29 +114,56 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
         }
     }
 
-    public async Task<GameObjectHandler?> TryCreateGameObjectHandler(string name, bool gPoseOnly = false)
+    internal async Task<GameObjectHandler?> TryCreateGameObjectHandler(ActorIdentity target)
     {
         var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.TryGetGposeCharacterAddressByName(name, gPoseOnly && _dalamudUtilService.IsInGpose, out var address) ? address : IntPtr.Zero, false)
-            .ConfigureAwait(false);
+            () => _gposeActors.ResolveAddress(target), false).ConfigureAwait(false);
         if (handler.Address == nint.Zero) return null;
         return handler;
     }
 
-    public async Task<GameObjectHandler?> TryCreateGameObjectHandler(int index)
+    internal HandledCharaDataEntry? GetHandledChara(ActorIdentity actor)
     {
-        var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.TryGetCharacterAddressByObjectIndex(index, out var address) ? address : IntPtr.Zero, false)
-            .ConfigureAwait(false);
-        if (handler.Address == nint.Zero) return null;
-        return handler;
+        lock (_handledCharaLock)
+        {
+            var handled = _handledCharaData.GetValueOrDefault(actor.TableIndex);
+            return handled?.Actor.Address == actor.Address ? handled : null;
+        }
     }
 
     private List<HandledCharaDataEntry> GetHandledCharaSnapshot()
     {
         lock (_handledCharaLock)
         {
-            return _handledCharaData.ToList();
+            return _handledCharaData.Values.ToList();
+        }
+    }
+
+    private HandledCharaDataEntry? TakeHandledChara(ActorIdentity actor)
+    {
+        lock (_handledCharaLock)
+        {
+            var handled = _handledCharaData.GetValueOrDefault(actor.TableIndex);
+            if (handled?.Actor.Address != actor.Address)
+                return null;
+
+            _handledCharaData.Remove(actor.TableIndex);
+            return handled;
+        }
+    }
+
+    private bool TakeHandledChara(HandledCharaDataEntry expected)
+    {
+        lock (_handledCharaLock)
+        {
+            if (!_handledCharaData.TryGetValue(expected.Actor.TableIndex, out var handled)
+                || !ReferenceEquals(handled, expected))
+            {
+                return false;
+            }
+
+            _handledCharaData.Remove(expected.Actor.TableIndex);
+            return true;
         }
     }
 

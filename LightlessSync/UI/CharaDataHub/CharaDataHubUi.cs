@@ -31,6 +31,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     private readonly CharaDataNearbyManager _charaDataNearbyManager;
     private readonly CharaDataConfigService _configService;
     private readonly DalamudUtilService _dalamudUtilService;
+    private readonly GposeActorService _gposeActors;
     private readonly FileDialogManager _fileDialogManager;
     private readonly PairUiService _pairUiService;
     private readonly CharaDataGposeTogetherManager _charaDataGposeTogetherManager;
@@ -48,8 +49,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     private bool _filterWorldOnly = false;
     private string _gposeTarget = string.Empty;
     private bool _hasValidGposeTarget;
-    private nint _gposeTargetAddress = nint.Zero;
-    private bool _gposeCheckRunning = false;
+    private ActorIdentity? _gposeTargetIdentity;
     private string _importCode = string.Empty;
     private bool _isHandlingSelf = false;
     private DateTime _lastFavoriteUpdateTime = DateTime.UtcNow;
@@ -140,8 +140,9 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
     public CharaDataHubUi(ILogger<CharaDataHubUi> logger, LightlessMediator mediator, PerformanceCollectorService performanceCollectorService,
                          CharaDataManager charaDataManager, CharaDataNearbyManager charaDataNearbyManager, CharaDataConfigService configService,
-                         UiSharedService uiSharedService, ServerConfigurationManager serverConfigurationManager,
-                         DalamudUtilService dalamudUtilService, FileDialogManager fileDialogManager, PairUiService pairUiService,
+                          UiSharedService uiSharedService, ServerConfigurationManager serverConfigurationManager,
+                          DalamudUtilService dalamudUtilService, GposeActorService gposeActors,
+                          FileDialogManager fileDialogManager, PairUiService pairUiService,
                          CharaDataGposeTogetherManager charaDataGposeTogetherManager, LightlessConfigService lightlessConfigService)
         : base(logger, mediator, "Lightless Sync Character Data Hub###LightlessSyncCharaDataUI", performanceCollectorService)
     {
@@ -153,6 +154,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _uiSharedService = uiSharedService;
         _serverConfigurationManager = serverConfigurationManager;
         _dalamudUtilService = dalamudUtilService;
+        _gposeActors = gposeActors;
         _fileDialogManager = fileDialogManager;
         _pairUiService = pairUiService;
         _charaDataGposeTogetherManager = charaDataGposeTogetherManager;
@@ -171,7 +173,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<FrameworkUpdateMessage>(this, (_msg) =>
         {
             if (!IsOpen) return;
-            _ = UpdateGposeTargetAsync();
+            UpdateGposeTarget();
         });
     }
 
@@ -213,7 +215,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _charaDataNearbyManager.ComputeNearbyData = false;
         _openComboHybridId = null;
         _openComboHybridEntries = null;
-        _gposeTargetAddress = nint.Zero;
+        _gposeTargetIdentity = null;
         _gposeTarget = string.Empty;
         _hasValidGposeTarget = false;
     }
@@ -224,33 +226,24 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         _closalCts = _closalCts.CancelRecreate();
-        _ = UpdateGposeTargetAsync();
+        UpdateGposeTarget();
     }
 
     /// <summary>
-    /// Updates the current GPose target by checking the game state and the object table asynchronously.
+    /// Updates the current GPose target from the native target state.
     /// </summary>
-    /// <returns>The task representing the asynchronous operation.</returns>
-    private async Task UpdateGposeTargetAsync()
+    private void UpdateGposeTarget()
     {
-        if (_gposeCheckRunning) return;
-        _gposeCheckRunning = true;
         try
         {
-            var (canApply, targetName) = await _charaDataManager.CanApplyInGpose().ConfigureAwait(false);
-            _hasValidGposeTarget = canApply;
-            _gposeTarget = targetName;
-
-            var targetObj = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
-            _gposeTargetAddress = targetObj?.Address ?? nint.Zero;
+            var target = _gposeActors.GetTarget();
+            _hasValidGposeTarget = target != null;
+            _gposeTarget = target?.Name ?? "Invalid Target";
+            _gposeTargetIdentity = target;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error updating GPose target");
-        }
-        finally
-        {
-            _gposeCheckRunning = false;
         }
     }
 
@@ -506,32 +499,28 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(5);
         using var indent = ImRaii.PushIndent(10f);
 
-        foreach (var actor in _dalamudUtilService.GetGposeCharactersFromObjectTable())
+        foreach (var actor in _gposeActors.GetActors())
         {
-            if (actor == null) continue;
-            using var actorId = ImRaii.PushId(actor.Name.TextValue);
+            using var actorId = ImRaii.PushId(actor.TableIndex);
             UiSharedService.DrawGrouped(() =>
             {
                 if (_uiSharedService.IconButton(FontAwesomeIcon.Crosshairs))
                 {
-                    unsafe
-                    {
-                        DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)actor.Address;
-                    }
-
-                    // small delay to ensure the target is set before we check for it again.
-                    _ = UpdateGposeTargetAsync();
+                    if (_gposeActors.SetTarget(actor))
+                        UpdateGposeTarget();
                 }
                 ImGui.SameLine();
-                UiSharedService.AttachToolTip($"Target the GPose Character {CharaName(actor.Name.TextValue)}");
+                UiSharedService.AttachToolTip($"Target the GPose Character {CharaName(actor.Name)}");
                 ImGui.AlignTextToFramePadding();
                 var pos = ImGui.GetCursorPosX();
-                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue"), actor.Address == _gposeTargetAddress))
+                using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessBlue"),
+                           actor.Address == _gposeTargetIdentity?.Address))
                 {
-                    ImGui.TextUnformatted(CharaName(actor.Name.TextValue));
+                    ImGui.TextUnformatted(CharaName(actor.Name));
                 }
                 ImGui.SameLine(250);
-                var handled = _charaDataManager.HandledCharaData.FirstOrDefault(c => string.Equals(c.Name, actor.Name.TextValue, StringComparison.Ordinal));
+                var handled = _charaDataManager.HandledCharaData.FirstOrDefault(c =>
+                    c.Actor.TableIndex == actor.TableIndex && c.Actor.Address == actor.Address);
                 using (ImRaii.Disabled(handled == null))
                 {
                     _uiSharedService.IconText(FontAwesomeIcon.InfoCircle);
@@ -539,23 +528,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                     UiSharedService.AttachToolTip($"Applied Data: {id ?? "No data applied"}");
 
                     ImGui.SameLine();
-                    // maybe do this better, check with brio for handled charas or sth
-                    using (ImRaii.Disabled(!actor.Name.TextValue.StartsWith("Brio ", StringComparison.Ordinal)))
+                    using (ImRaii.Disabled(handled is not { SpawnedByLightless: true }))
                     {
                         if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
                         {
-                            _charaDataManager.RemoveChara(actor.Name.TextValue);
+                            _charaDataManager.RemoveChara(handled!);
                         }
-                        UiSharedService.AttachToolTip($"Remove character {CharaName(actor.Name.TextValue)}");
+                        UiSharedService.AttachToolTip($"Remove character {CharaName(actor.Name)}");
                     }
                     ImGui.SameLine();
                     if (_uiSharedService.IconButton(FontAwesomeIcon.Undo))
                     {
                         _charaDataManager.RevertChara(handled);
                     }
-                    UiSharedService.AttachToolTip($"Revert applied data from {CharaName(actor.Name.TextValue)}");
+                    UiSharedService.AttachToolTip($"Revert applied data from {CharaName(actor.Name)}");
                     ImGui.SetCursorPosX(pos);
-                    DrawPoseData(handled?.MetaInfo, actor.Name.TextValue, true);
+                    DrawPoseData(handled?.MetaInfo, actor, true);
                 }
             });
 
@@ -718,7 +706,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                                     _configService.Save();
                                 }
 
-                                DrawPoseData(favorite.Value.MetaInfo, _gposeTarget, _hasValidGposeTarget);
+                                DrawPoseData(favorite.Value.MetaInfo, _gposeTargetIdentity, _hasValidGposeTarget);
                             });
 
                             ImGuiHelpers.ScaledDummy(5);
@@ -798,7 +786,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         ImGui.TextUnformatted("Poses");
                         ImGui.SameLine(150);
                         if (metaInfo?.HasPoses ?? false)
-                            DrawPoseData(metaInfo, _gposeTarget, _hasValidGposeTarget);
+                            DrawPoseData(metaInfo, _gposeTargetIdentity, _hasValidGposeTarget);
                         else
                             _uiSharedService.BooleanToColoredIcon(false, false);
                     }
@@ -1094,7 +1082,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                 else
                     UiSharedService.TextWrapped(data.Description, colWidth);
 
-                DrawPoseData(data, selectedGposeActor, hasValidGposeTarget);
+                DrawPoseData(data, _gposeTargetIdentity, hasValidGposeTarget);
 
                 
                 ImGui.TableNextColumn();
@@ -1148,7 +1136,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
     /// <param name="metaInfo">The character data meta info.</param>
     /// <param name="actor">The GPose actor.</param>
     /// <param name="hasValidGposeTarget">Indicates if there is a valid GPose target.</param>
-    private void DrawPoseData(CharaDataMetaInfoExtendedDto? metaInfo, string actor, bool hasValidGposeTarget)
+    private void DrawPoseData(CharaDataMetaInfoExtendedDto? metaInfo, ActorIdentity? actor, bool hasValidGposeTarget)
     {
         // If there is no pose data, return early to not draw anything.
         if (metaInfo == null || !metaInfo.HasPoses) return;
@@ -1193,19 +1181,22 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
             }
             else
             {
-                tooltip += UiSharedService.TooltipSeparator + $"Left Click: Apply this pose to {CharaName(actor)}";
-                if (item.HasWorldData) tooltip += Environment.NewLine + $"CTRL+Right Click: Apply world position to {CharaName(actor)}."
+                var actorName = actor?.Name ?? "Invalid Target";
+                tooltip += UiSharedService.TooltipSeparator + $"Left Click: Apply this pose to {CharaName(actorName)}";
+                if (item.HasWorldData) tooltip += Environment.NewLine + $"CTRL+Right Click: Apply world position to {CharaName(actorName)}."
                         + UiSharedService.TooltipSeparator + "!!! CAUTION: Applying world position will likely yeet this actor into nirvana. Use at your own risk !!!";
                 GposePoseAction(() =>
                 {
                     start = DrawIcon(start);
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
                     {
-                        _ = _charaDataManager.ApplyPoseData(item, actor);
+                        if (actor is { } target)
+                            _ = _charaDataManager.ApplyPoseData(item, target);
                     }
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Right) && UiSharedService.CtrlPressed())
                     {
-                        _ = _charaDataManager.ApplyWorldDataToTarget(item, actor);
+                        if (actor is { } target)
+                            _ = _charaDataManager.ApplyWorldDataToTarget(item, target);
                     }
                 }, tooltip, hasValidGposeTarget);
                 ImGui.SameLine();

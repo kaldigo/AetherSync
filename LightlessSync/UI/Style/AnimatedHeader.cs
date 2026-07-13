@@ -91,28 +91,38 @@ public class AnimatedHeader : IDisposable
     private void DrawCore(float width, ITextureProvider? textureProvider, Action<Vector2, Vector2> drawContent)
     {
         var windowPos = ImGui.GetWindowPos();
+        var windowSize = ImGui.GetWindowSize();
         var windowPadding = ImGui.GetStyle().WindowPadding;
 
         var headerStart = windowPos + new Vector2(windowPadding.X, windowPadding.Y);
         var headerEnd = headerStart + new Vector2(width, Height);
-        var extendedParticleSize = new Vector2(width, Height + _extendedParticleHeight);
+        var visualStart = new Vector2(windowPos.X, headerStart.Y);
+        var visualEnd = new Vector2(windowPos.X + windowSize.X, headerEnd.Y);
+        var visualWidth = visualEnd.X - visualStart.X;
+        var extendedParticleSize = new Vector2(visualWidth, Height + _extendedParticleHeight);
+        var drawList = ImGui.GetWindowDrawList();
+        var clipStart = new Vector2(
+            windowPos.X,
+            windowPos.Y + MathF.Max(0f, ImGui.GetWindowContentRegionMin().Y - windowPadding.Y));
 
-        if (textureProvider is null || !DrawCachedStaticBackground(headerStart, headerEnd, textureProvider))
+        drawList.PushClipRect(clipStart, windowPos + windowSize, false);
+        try
         {
-            DrawGradientBackground(headerStart, headerEnd);
+            if (textureProvider is null || !DrawCachedStaticBackground(visualStart, visualEnd, textureProvider))
+                DrawGradientBackground(visualStart, visualEnd);
+
+            if (EnableParticles)
+                DrawParticleEffects(visualStart, extendedParticleSize);
+
+            if (EnableBottomGradient)
+                DrawBottomGradient(visualStart, visualEnd, visualWidth);
         }
-        
-        if (EnableParticles)
+        finally
         {
-            DrawParticleEffects(headerStart, extendedParticleSize);
+            drawList.PopClipRect();
         }
-        
+
         drawContent(headerStart, headerEnd);
-        
-        if (EnableBottomGradient)
-        {
-            DrawBottomGradient(headerStart, headerEnd, width);
-        }
     }
 
     private bool DrawCachedStaticBackground(Vector2 headerStart, Vector2 headerEnd, ITextureProvider textureProvider)

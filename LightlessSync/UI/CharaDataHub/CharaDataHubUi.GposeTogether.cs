@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
@@ -109,23 +109,25 @@ internal sealed partial class CharaDataHubUi
             }
             UiSharedService.DistanceSeparator();
             ImGui.TextUnformatted("Users In Lobby");
-            var gposeCharas = _dalamudUtilService.GetGposeCharactersFromObjectTable();
+            var gposeCharas = _gposeActors.GetActors();
             var self = _dalamudUtilService.GetPlayerCharacter();
-            gposeCharas = self != null
-                ? gposeCharas.Where(c => c != null && !string.Equals(c.Name.TextValue, self.Name.TextValue, StringComparison.Ordinal)).ToList()
-                : gposeCharas.Where(c => c != null).ToList();
+            var selfActor = self == null ? null : _gposeActors.FindGposeMirror(self.Name.TextValue);
+            gposeCharas = selfActor is { } actor
+                ? gposeCharas.Where(c => c.Address != actor.Address).ToList()
+                : gposeCharas;
 
             using (ImRaii.Child("charaChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize))
             {
                 ImGuiHelpers.ScaledDummy(3);
+                var lobbyUsers = _charaDataGposeTogetherManager.UsersInLobby;
 
-                if (!_charaDataGposeTogetherManager.UsersInLobby.Any() && !string.IsNullOrEmpty(_charaDataGposeTogetherManager.CurrentGPoseLobbyId))
+                if (lobbyUsers.Count == 0 && !string.IsNullOrEmpty(_charaDataGposeTogetherManager.CurrentGPoseLobbyId))
                 {
                     UiSharedService.DrawGroupedCenteredColorText("No other users in current GPose lobby", UIColors.Get("LightlessYellow"));
                 }
                 else
                 {
-                    foreach (var user in _charaDataGposeTogetherManager.UsersInLobby)
+                    foreach (var user in lobbyUsers)
                     {
                         DrawLobbyUser(user, gposeCharas);
                     }
@@ -140,7 +142,7 @@ internal sealed partial class CharaDataHubUi
     /// <param name="user">The lobby user data.</param>
     /// <param name="gposeCharas">The list of GPose characters.</param>
     private void DrawLobbyUser(GposeLobbyUserData user,
-        IEnumerable<Dalamud.Game.ClientState.Objects.Types.ICharacter?> gposeCharas)
+        IReadOnlyList<ActorIdentity> gposeCharas)
     {
         using var id = ImRaii.PushId(user.UserData.UID);
         using var indent = ImRaii.PushIndent(5f);
@@ -163,7 +165,7 @@ internal sealed partial class CharaDataHubUi
             ImGui.SameLine();
 
             ImGui.SetCursorPosX(availWidth - (buttonsize + buttonsize2 + ImGui.GetStyle().ItemSpacing.X));
-            using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || user.Address == nint.Zero))
+            using (ImRaii.Disabled(!_uiSharedService.IsInGpose || user.CharaData == null || user.AssignedActor == null))
             {
                 if (_uiSharedService.IconButton(FontAwesomeIcon.ArrowRight))
                 {
@@ -194,9 +196,10 @@ internal sealed partial class CharaDataHubUi
 
             ImGui.SameLine();
             _uiSharedService.IconText(FontAwesomeIcon.Map, SameMap ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && user.WorldData != null)
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Left)
+                && user.TryGetMapMarker(out var markerPosition, out var markerMap))
             {
-                _dalamudUtilService.SetMarkerAndOpenMap(new(user.WorldData.Value.PositionX, user.WorldData.Value.PositionY, user.WorldData.Value.PositionZ), user.Map);
+                _dalamudUtilService.SetMarkerAndOpenMap(markerPosition, markerMap);
             }
             UiSharedService.AttachToolTip((SameMap ? "You are on the same map." : "You are not on the same map.") + UiSharedService.TooltipSeparator
                 + "Note: Click to open the users location on your map." + Environment.NewLine
@@ -204,7 +207,7 @@ internal sealed partial class CharaDataHubUi
 
             ImGui.SameLine();
             _uiSharedService.IconText(FontAwesomeIcon.Globe, SameServer ? UIColors.Get("LightlessBlue") : ImGuiColors.DalamudRed);
-            UiSharedService.AttachToolTip((SameMap ? "You are on the same server." : "You are not on the same server.") + UiSharedService.TooltipSeparator
+            UiSharedService.AttachToolTip((SameServer ? "You are on the same server." : "You are not on the same server.") + UiSharedService.TooltipSeparator
                 + "Note: GPose synchronization is not dependent on the current server, but you will have to spawn a character for the other lobby users.");
 
             ImGui.SameLine();
@@ -217,34 +220,31 @@ internal sealed partial class CharaDataHubUi
             using (ImRaii.Disabled(!_uiSharedService.IsInGpose))
             {
                 UiSharedService.ScaledNextItemWidth(200);
-                using (var combo = ImRaii.Combo("##character", string.IsNullOrEmpty(user.AssociatedCharaName) ? "No character assigned" : CharaName(user.AssociatedCharaName)))
+                using (var combo = ImRaii.Combo("##character",
+                           user.AssignedActor is { } assigned ? CharaName(assigned.Name) : "No character assigned"))
                 {
                     if (combo)
                     {
                         foreach (var chara in gposeCharas)
                         {
-                            if (chara == null) continue;
-
-                            if (ImGui.Selectable(CharaName(chara.Name.TextValue), chara.Address == user.Address))
+                            if (ImGui.Selectable(CharaName(chara.Name), chara.Address == user.AssignedActor?.Address))
                             {
-                                user.AssociatedCharaName = chara.Name.TextValue;
-                                user.Address = chara.Address;
+                                _charaDataGposeTogetherManager.AssignActor(user, chara);
                             }
                         }
                     }
                 }
 
                 ImGui.SameLine();
-                using (ImRaii.Disabled(user.Address == nint.Zero))
+                using (ImRaii.Disabled(user.AssignedActor == null))
                 {
                     if (_uiSharedService.IconButton(FontAwesomeIcon.Trash))
                     {
-                        user.AssociatedCharaName = string.Empty;
-                        user.Address = nint.Zero;
+                        _charaDataGposeTogetherManager.AssignActor(user, null);
                     }
                 }
                 UiSharedService.AttachToolTip("Unassign Actor for this user");
-                if (_uiSharedService.IsInGpose && user.Address == nint.Zero)
+                if (_uiSharedService.IsInGpose && user.AssignedActor == null)
                 {
                     ImGui.SameLine();
                     _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, ImGuiColors.DalamudRed);

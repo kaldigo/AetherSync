@@ -182,47 +182,62 @@ public partial class ApiController
         }
     }
 
-    public async Task GposeLobbyPushCharacterData(CharaDataDownloadDto charaDownloadDto)
+    public Task GposeLobbyPushCharacterData(CharaDataDownloadDto charaDownloadDto)
+        => TryGposeLobbyPushCharacterData(charaDownloadDto);
+
+    internal async Task<bool> TryGposeLobbyPushCharacterData(CharaDataDownloadDto charaDownloadDto)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
             Logger.LogDebug("Sending Chara Data to GPose Lobby");
             await _lightlessHub!.InvokeAsync(nameof(GposeLobbyPushCharacterData), charaDownloadDto).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to send Chara Data to GPose lobby");
+            return false;
         }
     }
 
-    public async Task GposeLobbyPushPoseData(PoseData poseData)
+    public Task GposeLobbyPushPoseData(PoseData poseData)
+        => TryGposeLobbyPushPoseData(poseData);
+
+    internal async Task<bool> TryGposeLobbyPushPoseData(PoseData poseData)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
             Logger.LogDebug("Sending Pose Data to GPose Lobby");
             await _lightlessHub!.InvokeAsync(nameof(GposeLobbyPushPoseData), poseData).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to send Pose Data to GPose lobby");
+            return false;
         }
     }
 
-    public async Task GposeLobbyPushWorldData(WorldData worldData)
+    public Task GposeLobbyPushWorldData(WorldData worldData)
+        => TryGposeLobbyPushWorldData(worldData);
+
+    internal async Task<bool> TryGposeLobbyPushWorldData(WorldData worldData)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
             await _lightlessHub!.InvokeAsync(nameof(GposeLobbyPushWorldData), worldData).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to send World Data to GPose lobby");
+            return false;
         }
     }
 }

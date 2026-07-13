@@ -1,4 +1,5 @@
 using Dalamud.Interface.Windowing;
+using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.Mediator;
@@ -19,6 +20,7 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
         _drawAction = DrawInternal;
         _drawPerformanceCounterName = PerformanceCollectorService.BuildCounterName(this, "Draw");
         _logger.LogTrace("Creating {type}", GetType());
+        AllowBackgroundBlur = false;
 
         if (subscribeToUiToggle)
         {
@@ -42,6 +44,11 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
     public override void Draw()
     {
+        var useLightlessBackdrop = MainStyle.ShouldUseTheme;
+        AllowBackgroundBlur = !useLightlessBackdrop;
+        if (useLightlessBackdrop)
+            WindowBackdropRenderer.Draw(Flags, BgAlpha);
+
         _performanceCollectorService.LogPerformance(_drawPerformanceCounterName, _drawAction);
     }
 

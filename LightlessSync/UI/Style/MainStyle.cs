@@ -51,7 +51,7 @@ internal static class MainStyle
     [
         new("color.text", "Text", () => Rgba(255, 255, 255, 255), ImGuiCol.Text),
         new("color.textDisabled", "Text (Disabled)", () => Rgba(128, 128, 128, 255), ImGuiCol.TextDisabled),
-        new("color.windowBg", "Window Background", () => Rgba(23, 23, 23, 248), ImGuiCol.WindowBg),
+        new("color.windowBg", "Window Background", () => Rgba(23, 23, 23, 185), ImGuiCol.WindowBg),
         new("color.childBg", "Child Background", () => Rgba(23, 23, 23, 66), ImGuiCol.ChildBg),
         new("color.popupBg", "Popup Background", () => Rgba(23, 23, 23, 248), ImGuiCol.PopupBg),
         new("color.border", "Border", () => Rgba(65, 65, 65, 255), ImGuiCol.Border),

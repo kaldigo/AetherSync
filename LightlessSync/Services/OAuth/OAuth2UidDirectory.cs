@@ -65,20 +65,10 @@ public sealed class OAuth2UidDirectory : IDisposable
     {
         if (_states.GetValueOrDefault(server) is not UidFetchState.Loaded loaded) return Task.CompletedTask;
         if (loaded.Uids.Count != 1) return Task.CompletedTask;
-        if (GetCurrentCharacterAuth(server) is not null) return Task.CompletedTask;
+        var auth = GetOrCreateCurrentCharacterAuth(server);
+        if (auth is null || !string.IsNullOrEmpty(auth.UID)) return Task.CompletedTask;
 
-        var charaName = _dalamudUtil.GetPlayerName();
-        var worldId = _dalamudUtil.GetHomeWorldId();
-        if (string.IsNullOrWhiteSpace(charaName) || worldId == 0) return Task.CompletedTask;
-
-        server.Authentications.Add(new Authentication
-        {
-            CharacterName = charaName,
-            WorldId = worldId,
-            UID = loaded.Uids[0],
-            SecretKeyIdx = -1,
-            LastSeenCID = _dalamudUtil.GetCID(),
-        });
+        auth.UID = loaded.Uids[0];
         _serverConfigurationManager.Save();
         Changed?.Invoke(server);
         return Task.CompletedTask;
@@ -107,7 +97,9 @@ public sealed class OAuth2UidDirectory : IDisposable
 
     public void SetForCurrentCharacter(ServerStorage server, string uid)
     {
-        var auth = GetCurrentCharacterAuth(server);
+        if (string.IsNullOrEmpty(uid)) return;
+
+        var auth = GetOrCreateCurrentCharacterAuth(server);
         if (auth is null) return;
         if (string.Equals(auth.UID, uid, StringComparison.Ordinal)) return;
         auth.UID = uid;
@@ -170,5 +162,27 @@ public sealed class OAuth2UidDirectory : IDisposable
         {
             Changed?.Invoke(server);
         }
+    }
+
+    private Authentication? GetOrCreateCurrentCharacterAuth(ServerStorage server)
+    {
+        var auth = GetCurrentCharacterAuth(server);
+        if (auth != null)
+            return auth;
+
+        var characterName = _dalamudUtil.GetPlayerName();
+        var worldId = _dalamudUtil.GetHomeWorldId();
+        if (string.IsNullOrWhiteSpace(characterName) || worldId == 0)
+            return null;
+
+        auth = new Authentication
+        {
+            CharacterName = characterName,
+            WorldId = worldId,
+            SecretKeyIdx = -1,
+            LastSeenCID = _dalamudUtil.GetCID(),
+        };
+        server.Authentications.Add(auth);
+        return auth;
     }
 }

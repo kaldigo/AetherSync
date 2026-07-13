@@ -78,7 +78,7 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     {
         _charaDataManager.LoadMcdf(path);
         await (_charaDataManager.LoadedMcdfHeader ?? Task.CompletedTask).ConfigureAwait(false);
-        _charaDataManager.McdfApplyToTarget(target.Name.TextValue);
+        await _charaDataManager.McdfApplyToTargetAsync(target.Address).ConfigureAwait(false);
     }
 
     private List<nint> GetHandledAddresses()

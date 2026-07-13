@@ -7,6 +7,7 @@ using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
@@ -24,6 +25,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     private readonly CharaDataConfigService _configService;
     private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly DalamudUtilService _dalamudUtilService;
+    private readonly GposeActorService _gposeActors;
     private readonly CharaDataFileHandler _fileHandler;
     private readonly IpcManager _ipcManager;
     private readonly ConcurrentDictionary<string, CharaDataMetaInfoExtendedDto?> _metaInfoCache = [];
@@ -45,6 +47,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     internal CharaDataManager(ILogger<CharaDataManager> logger, ApiController apiController,
         CharaDataFileHandler charaDataFileHandler,
         LightlessMediator lightlessMediator, IpcManager ipcManager, DalamudUtilService dalamudUtilService,
+        GposeActorService gposeActors,
         ActorDrawReadinessService actorDrawReadiness,
         CharaDataConfigService charaDataConfigService, CharaDataNearbyManager charaDataNearbyManager,
         CharaDataCharacterHandler charaDataCharacterHandler, PairUiService pairUiService) : base(logger, lightlessMediator)
@@ -53,6 +56,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         _fileHandler = charaDataFileHandler;
         _ipcManager = ipcManager;
         _dalamudUtilService = dalamudUtilService;
+        _gposeActors = gposeActors;
         _actorDrawReadiness = actorDrawReadiness;
         _configService = charaDataConfigService;
         _nearbyManager = charaDataNearbyManager;
@@ -98,7 +102,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     public Task<List<CharaDataFullExtendedDto>>? GetAllDataTask { get; private set; }
     public Task<List<CharaDataMetaInfoDto>>? GetSharedWithYouTask { get; private set; }
     public Task? GetSharedWithYouTimeoutTask { get; private set; }
-    public IEnumerable<HandledCharaDataEntry> HandledCharaData => _characterHandler.HandledCharaData;
+    public IEnumerable<HandledCharaDataEntry> HandledCharaData => _characterHandler.GetHandledCharaData();
     public bool Initialized { get; private set; }
     public CharaDataMetaInfoExtendedDto? LastDownloadedMetaInfo { get; private set; }
     public Task<(LightlessCharaFileHeader LoadedFile, long ExpectedLength)>? LoadedMcdfHeader { get; private set; }
@@ -112,12 +116,11 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     public Task<(string Output, bool Success)>? UploadTask { get; set; }
     public bool BrioAvailable => _ipcManager.Brio.APIAvailable;
 
-    public Task ApplyCharaData(CharaDataDownloadDto dataDownloadDto, string charaName)
+    public Task ApplyCharaData(CharaDataDownloadDto dataDownloadDto, ActorIdentity actor,
+        bool spawnedByLightless = false)
     {
         return UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
         {
-            if (string.IsNullOrEmpty(charaName)) return;
-
             CharaDataMetaInfoDto metaInfo = new(dataDownloadDto.Id, dataDownloadDto.Uploader)
             {
                 CanBeDownloaded = true,
@@ -125,15 +128,32 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 UpdatedDate = dataDownloadDto.UpdatedDate,
             };
 
-            await DownloadAndAplyDataAsync(charaName, dataDownloadDto, metaInfo, false).ConfigureAwait(false);
+            await DownloadAndApplyDataAsync(actor, dataDownloadDto, metaInfo, false, spawnedByLightless).ConfigureAwait(false);
         });
     }
 
-    public Task ApplyCharaData(CharaDataMetaInfoDto dataMetaInfoDto, string charaName)
+    public Task ApplyCharaData(CharaDataMetaInfoDto dataMetaInfoDto, ActorIdentity actor,
+        bool spawnedByLightless = false)
     {
         return UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
         {
-            if (string.IsNullOrEmpty(charaName)) return;
+            var download = await _apiController.CharaDataDownload(dataMetaInfoDto.Uploader.UID + ":" + dataMetaInfoDto.Id).ConfigureAwait(false);
+            if (download == null)
+            {
+                DataApplicationTask = null;
+                return;
+            }
+
+            await DownloadAndApplyDataAsync(actor, download, dataMetaInfoDto, false, spawnedByLightless).ConfigureAwait(false);
+        });
+    }
+
+    public Task ApplyCharaDataToGposeTarget(CharaDataMetaInfoDto dataMetaInfoDto)
+    {
+        return UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
+        {
+            var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+            if (target == null) return;
 
             var download = await _apiController.CharaDataDownload(dataMetaInfoDto.Uploader.UID + ":" + dataMetaInfoDto.Id).ConfigureAwait(false);
             if (download == null)
@@ -142,26 +162,14 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 return;
             }
 
-            await DownloadAndAplyDataAsync(charaName, download, dataMetaInfoDto, false).ConfigureAwait(false);
-        });
-    }
-
-    public Task ApplyCharaDataToGposeTarget(CharaDataMetaInfoDto dataMetaInfoDto)
-    {
-        return UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
-        {
-            var obj = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
-            var charaName = obj?.Name.TextValue ?? string.Empty;
-            if (string.IsNullOrEmpty(charaName)) return;
-
-            await ApplyCharaData(dataMetaInfoDto, charaName).ConfigureAwait(false);
+            await DownloadAndApplyDataAsync(target.Value, download, dataMetaInfoDto, false).ConfigureAwait(false);
         });
     }
 
     public async Task ApplyOwnDataToGposeTarget(CharaDataFullExtendedDto dataDto)
     {
-        var chara = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
-        var charaName = chara?.Name.TextValue ?? string.Empty;
+        var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+        if (target == null) return;
         CharaDataDownloadDto downloadDto = new(dataDto.Id, dataDto.Uploader)
         {
             CustomizeData = dataDto.CustomizeData,
@@ -181,21 +189,20 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             UpdatedDate = dataDto.UpdatedDate,
         };
 
-        UiBlockingComputation = DataApplicationTask = DownloadAndAplyDataAsync(charaName, downloadDto, metaInfoDto, false);
+        UiBlockingComputation = DataApplicationTask = DownloadAndApplyDataAsync(target.Value, downloadDto, metaInfoDto, false);
     }
 
-    public Task ApplyPoseData(PoseEntry pose, string targetName)
+    internal Task ApplyPoseData(PoseEntry pose, ActorIdentity target)
     {
         return UiBlockingComputation = Task.Run(async () =>
         {
-            if (string.IsNullOrEmpty(pose.PoseData) || !(await CanApplyInGpose().ConfigureAwait(false)).CanApply) return;
-            var gposeChara = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(targetName, true).ConfigureAwait(false);
-            if (gposeChara == null) return;
+            if (string.IsNullOrEmpty(pose.PoseData)) return;
+            var address = await _gposeActors.ResolveAddressAsync(target).ConfigureAwait(false);
+            if (address == nint.Zero) return;
 
             var poseJson = Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(pose.PoseData)));
-            if (string.IsNullOrEmpty(poseJson)) return;
-
-            await _ipcManager.Brio.SetPoseAsync(gposeChara.Address, poseJson).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(poseJson))
+                await _ipcManager.Brio.SetPoseAsync(address, poseJson).ConfigureAwait(false);
         });
     }
 
@@ -203,29 +210,20 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         return UiBlockingComputation = Task.Run(async () =>
         {
-            var apply = await CanApplyInGpose().ConfigureAwait(false);
-
-            if (apply.CanApply)
-            {
-                await ApplyPoseData(pose, apply.TargetName).ConfigureAwait(false);
-            }
+            var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+            if (target is { } actor)
+                await ApplyPoseData(pose, actor).ConfigureAwait(false);
         });
     }
 
-    public Task ApplyWorldDataToTarget(PoseEntry pose, string targetName)
+    internal Task ApplyWorldDataToTarget(PoseEntry pose, ActorIdentity target)
     {
         return UiBlockingComputation = Task.Run(async () =>
         {
-            var apply = await CanApplyInGpose().ConfigureAwait(false);
-            if (pose.WorldData == default || !apply.CanApply) return;
-            var gposeChara = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(targetName, true).ConfigureAwait(false);
-            if (gposeChara == null) return;
-
-            if (pose.WorldData == null || pose.WorldData == default) return;
-
-            Logger.LogDebug("Applying World data {data}", pose.WorldData);
-
-            await _ipcManager.Brio.ApplyTransformAsync(gposeChara.Address, pose.WorldData.Value).ConfigureAwait(false);
+            if (pose.WorldData is not { } worldData) return;
+            var address = await _gposeActors.ResolveAddressAsync(target).ConfigureAwait(false);
+            if (address != nint.Zero)
+                await _ipcManager.Brio.ApplyTransformAsync(address, worldData).ConfigureAwait(false);
         });
     }
 
@@ -233,11 +231,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         return UiBlockingComputation = Task.Run(async () =>
         {
-            var apply = await CanApplyInGpose().ConfigureAwait(false);
-            if (apply.CanApply)
-            {
-                await ApplyPoseData(pose, apply.TargetName).ConfigureAwait(false);
-            }
+            var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+            if (target is { } actor)
+                await ApplyWorldDataToTarget(pose, actor).ConfigureAwait(false);
         });
     }
 
@@ -247,12 +243,15 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         {
             ICharacter? playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
             if (playerChar == null) return;
+            var address = playerChar.Address;
             if (_dalamudUtilService.IsInGpose)
             {
-                playerChar = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(playerChar.Name.TextValue, true).ConfigureAwait(false);
+                var mirror = await _gposeActors.FindGposeMirrorAsync(playerChar.Name.TextValue).ConfigureAwait(false);
+                if (mirror is not { } actor) return;
+                address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
             }
-            if (playerChar == null) return;
-            var worldData = await _ipcManager.Brio.GetTransformAsync(playerChar.Address).ConfigureAwait(false);
+            if (address == nint.Zero) return;
+            var worldData = await _ipcManager.Brio.GetTransformAsync(address).ConfigureAwait(false);
             if (worldData == default) return;
 
             Logger.LogTrace("Attaching World data {data}", worldData);
@@ -265,23 +264,6 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
             updateDto.UpdatePoseList();
         });
-    }
-
-    public async Task<(bool CanApply, string TargetName)> CanApplyInGpose()
-    {
-        var obj = await _dalamudUtilService.GetGposeTargetGameObjectAsync().ConfigureAwait(false);
-        string targetName = string.Empty;
-        bool canApply = _dalamudUtilService.IsInGpose && obj != null
-            && obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc;
-        if (canApply)
-        {
-            targetName = obj!.Name.TextValue;
-        }
-        else
-        {
-            targetName = "Invalid Target";
-        }
-        return (canApply, targetName);
     }
 
     public void CancelDataApplication()
@@ -463,7 +445,14 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         LoadedMcdfHeader = _fileHandler.LoadCharaFileHeader(filePath);
     }
 
-    public void McdfApplyToTarget(string charaName)
+    public async Task McdfApplyToTargetAsync(nint address)
+    {
+        var target = await _gposeActors.FindActorAsync(address).ConfigureAwait(false);
+        if (target is { } actor)
+            McdfApplyToTarget(actor);
+    }
+
+    private void McdfApplyToTarget(ActorIdentity target, bool spawnedByLightless = false)
     {
         if (LoadedMcdfHeader == null || !LoadedMcdfHeader.IsCompletedSuccessfully) return;
 
@@ -474,10 +463,13 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             Guid applicationId = Guid.NewGuid();
             try
             {
-                using GameObjectHandler? tempHandler = await _characterHandler.TryCreateGameObjectHandler(charaName, true).ConfigureAwait(false);
+                using GameObjectHandler? tempHandler = await _characterHandler.TryCreateGameObjectHandler(target).ConfigureAwait(false);
                 if (tempHandler == null) return;
-                var playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-                bool isSelf = playerChar != null && string.Equals(playerChar.Name.TextValue, tempHandler.Name, StringComparison.Ordinal);
+                if (spawnedByLightless)
+                {
+                    await WaitForSpawnedActorAsync(tempHandler, applicationId, CancellationToken.None).ConfigureAwait(false);
+                }
+                bool isSelf = await IsLocalPlayerActor(target).ConfigureAwait(false);
 
                 long expectedExtractedSize = LoadedMcdfHeader.Result.ExpectedLength;
                 var charaFile = LoadedMcdfHeader.Result.LoadedFile;
@@ -494,7 +486,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
                 var extended = await CharaDataMetaInfoExtendedDto.Create(new(charaFile.FilePath, new UserData(string.Empty)), _dalamudUtilService)
                     .ConfigureAwait(false);
-                await ApplyDataAsync(applicationId, tempHandler, isSelf, autoRevert: false, extended,
+                await ApplyDataAsync(applicationId, target, tempHandler, isSelf, false,
+                    spawnedByLightless, extended,
                     extractedFiles, charaFile.CharaFileData.ManipulationData, charaFile.CharaFileData.GlamourerData,
                     charaFile.CharaFileData.CustomizePlusData, CancellationToken.None).ConfigureAwait(false);
             }
@@ -516,11 +509,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     public async Task McdfApplyToGposeTarget()
     {
-        var apply = await CanApplyInGpose().ConfigureAwait(false);
-        if (apply.CanApply)
-        {
-            McdfApplyToTarget(apply.TargetName);
-        }
+        var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+        if (target is { } actor)
+            McdfApplyToTarget(actor);
     }
 
     public void SaveLightlessCharaFile(string description, string filePath)
@@ -543,32 +534,33 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     }
 
     public Task<HandledCharaDataEntry?> SpawnAndApplyData(CharaDataDownloadDto charaDataDownloadDto)
-    {
-        var task = Task.Run(async () =>
-        {
-            var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
-            if (newActor == null) return null;
-            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-
-            await ApplyCharaData(charaDataDownloadDto, newActor.Name.TextValue).ConfigureAwait(false);
-
-            return _characterHandler.HandledCharaData.FirstOrDefault(f => string.Equals(f.Name, newActor.Name.TextValue, StringComparison.Ordinal));
-        });
-        UiBlockingComputation = task;
-        return task;
-    }
+        => SpawnAndApplyData(actor => ApplyCharaData(charaDataDownloadDto, actor, spawnedByLightless: true));
 
     public Task<HandledCharaDataEntry?> SpawnAndApplyData(CharaDataMetaInfoDto charaDataMetaInfoDto)
+        => SpawnAndApplyData(actor => ApplyCharaData(charaDataMetaInfoDto, actor, spawnedByLightless: true));
+
+    private Task<HandledCharaDataEntry?> SpawnAndApplyData(Func<ActorIdentity, Task> apply)
     {
         var task = Task.Run(async () =>
         {
             var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
-            if (newActor == null) return null;
-            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            if (newActor == nint.Zero) return null;
 
-            await ApplyCharaData(charaDataMetaInfoDto, newActor.Name.TextValue).ConfigureAwait(false);
+            HandledCharaDataEntry? handled = null;
+            try
+            {
+                var actor = await _gposeActors.FindGposeActorAsync(newActor).ConfigureAwait(false);
+                if (actor == null) return null;
 
-            return _characterHandler.HandledCharaData.FirstOrDefault(f => string.Equals(f.Name, newActor.Name.TextValue, StringComparison.Ordinal));
+                await apply(actor.Value).ConfigureAwait(false);
+                handled = _characterHandler.GetHandledChara(actor.Value);
+                return handled;
+            }
+            finally
+            {
+                if (handled == null)
+                    await _ipcManager.Brio.DespawnActorAsync(newActor).ConfigureAwait(false);
+            }
         });
         UiBlockingComputation = task;
         return task;
@@ -687,7 +679,6 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     internal void ApplyDataToSelf(CharaDataFullExtendedDto dataDto)
     {
-        var chara = _dalamudUtilService.GetPlayerName();
         CharaDataDownloadDto downloadDto = new(dataDto.Id, dataDto.Uploader)
         {
             CustomizeData = dataDto.CustomizeData,
@@ -707,7 +698,17 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             UpdatedDate = dataDto.UpdatedDate,
         };
 
-        UiBlockingComputation = DataApplicationTask = DownloadAndAplyDataAsync(chara, downloadDto, metaInfoDto);
+        UiBlockingComputation = DataApplicationTask = Task.Run(async () =>
+        {
+            var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
+            if (player == null) return;
+
+            var actor = _dalamudUtilService.IsInGpose
+                ? await _gposeActors.FindGposeMirrorAsync(player.Name.TextValue).ConfigureAwait(false)
+                : await _gposeActors.FindActorAsync(player.Address).ConfigureAwait(false);
+            if (actor is { } target)
+                await DownloadAndApplyDataAsync(target, downloadDto, metaInfoDto).ConfigureAwait(false);
+        });
     }
 
     internal void AttachPoseData(PoseEntry pose, CharaDataExtendedUpdateDto updateDto)
@@ -716,12 +717,15 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         {
             ICharacter? playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
             if (playerChar == null) return;
+            var address = playerChar.Address;
             if (_dalamudUtilService.IsInGpose)
             {
-                playerChar = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(playerChar.Name.TextValue, true).ConfigureAwait(false);
+                var mirror = await _gposeActors.FindGposeMirrorAsync(playerChar.Name.TextValue).ConfigureAwait(false);
+                if (mirror is not { } actor) return;
+                address = await _gposeActors.ResolveAddressAsync(actor).ConfigureAwait(false);
             }
-            if (playerChar == null) return;
-            var poseData = await _ipcManager.Brio.GetPoseAsync(playerChar.Address).ConfigureAwait(false);
+            if (address == nint.Zero) return;
+            var poseData = await _ipcManager.Brio.GetPoseAsync(address).ConfigureAwait(false);
             if (poseData == null) return;
 
             var compressedByteData = LZ4Wrapper.WrapHC(Encoding.UTF8.GetBytes(poseData));
@@ -735,27 +739,21 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         UiBlockingComputation = Task.Run(async () =>
         {
             var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
-            if (newActor == null) return;
-            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-            var newActorAddress = newActor.Address;
-            await _dalamudUtilService.RunOnFrameworkThread(() =>
-            {
-                unsafe
-                {
-                    DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)newActorAddress;
-                }
-            }).ConfigureAwait(false);
+            if (newActor == nint.Zero) return;
+            var actor = await _gposeActors.FindGposeActorAsync(newActor).ConfigureAwait(false);
+            if (actor is not { } target) return;
+            await _dalamudUtilService.RunOnFrameworkThread(() => _gposeActors.SetTarget(target)).ConfigureAwait(false);
 
-            await McdfApplyToGposeTarget().ConfigureAwait(false);
+            McdfApplyToTarget(target, spawnedByLightless: true);
         });
     }
 
-    internal void ApplyFullPoseDataToTarget(PoseEntry value, string targetName)
+    internal void ApplyFullPoseDataToTarget(PoseEntry value, ActorIdentity actor)
     {
         UiBlockingComputation = Task.Run(async () =>
         {
-            await ApplyPoseData(value, targetName).ConfigureAwait(false);
-            await ApplyWorldDataToTarget(value, targetName).ConfigureAwait(false);
+            await ApplyPoseData(value, actor).ConfigureAwait(false);
+            await ApplyWorldDataToTarget(value, actor).ConfigureAwait(false);
         });
     }
 
@@ -763,11 +761,11 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         UiBlockingComputation = Task.Run(async () =>
         {
-            var apply = await CanApplyInGpose().ConfigureAwait(false);
-            if (apply.CanApply)
+            var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
+            if (target is { } actor)
             {
-                await ApplyPoseData(value, apply.TargetName).ConfigureAwait(false);
-                await ApplyWorldDataToTarget(value, apply.TargetName).ConfigureAwait(false);
+                await ApplyPoseData(value, actor).ConfigureAwait(false);
+                await ApplyWorldDataToTarget(value, actor).ConfigureAwait(false);
             }
         });
     }
@@ -778,18 +776,13 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         {
             var actor = await SpawnAndApplyData(metaInfo).ConfigureAwait(false);
             if (actor == null) return;
-            await ApplyPoseData(value, actor.Name).ConfigureAwait(false);
-            await ApplyWorldDataToTarget(value, actor.Name).ConfigureAwait(false);
+            await ApplyPoseData(value, actor.Actor).ConfigureAwait(false);
+            await ApplyWorldDataToTarget(value, actor.Actor).ConfigureAwait(false);
         });
     }
 
-    internal unsafe void TargetGposeActor(HandledCharaDataEntry actor)
-    {
-        if (_dalamudUtilService.TryGetGposeCharacterAddressByName(actor.Name, true, out var gposeActorAddress))
-        {
-            DalamudUtilService.GposeTarget = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gposeActorAddress;
-        }
-    }
+    internal void TargetGposeActor(HandledCharaDataEntry actor)
+        => _gposeActors.SetTarget(actor.Actor);
 
     protected override void Dispose(bool disposing)
     {
@@ -821,39 +814,48 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         await CacheData(_ownCharaData[dto.Id]).ConfigureAwait(false);
     }
 
-    private async Task ApplyDataAsync(Guid applicationId, GameObjectHandler tempHandler, bool isSelf, bool autoRevert,
+    private async Task ApplyDataAsync(Guid applicationId, ActorIdentity actor, GameObjectHandler tempHandler,
+        bool isSelf, bool autoRevert, bool spawnedByLightless,
         CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData, CancellationToken token)
     {
         Guid? cPlusId = null;
-        Guid penumbraCollection;
+        Guid penumbraCollection = Guid.Empty;
+        bool collectionRetained = false;
+        bool glamourerApplied = false;
         try
         {
             DataApplicationProgress = "Reverting previous Application";
 
             Logger.LogTrace("[{appId}] Reverting chara {chara}", applicationId, tempHandler.Name);
-            bool reverted = await _characterHandler.RevertHandledChara(tempHandler.Name).ConfigureAwait(false);
-            if (reverted)
-                await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await _characterHandler.RevertHandledChara(actor).ConfigureAwait(false);
 
             Logger.LogTrace("[{appId}] Applying data in Penumbra", applicationId);
 
             DataApplicationProgress = "Applying Penumbra information";
             penumbraCollection = await _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, metaInfo.Uploader.UID + metaInfo.Id).ConfigureAwait(false);
-            var objectIndex = await _dalamudUtilService.RunOnFrameworkThread(() => tempHandler.GetGameObject()?.ObjectIndex).ConfigureAwait(false) ?? 0;
-            await _ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
+            var objectIndex = await _dalamudUtilService
+                .RunOnFrameworkThread(() => tempHandler.GetGameObject()?.ObjectIndex)
+                .ConfigureAwait(false);
+            if (objectIndex == null)
+                throw new InvalidOperationException("GPose target became unavailable before Penumbra application");
+
+            var penumbraApplied = await _ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
                 Logger,
                 applicationId,
                 new PenumbraTemporaryCollectionState(
                     penumbraCollection,
-                    objectIndex,
+                    objectIndex.Value,
                     AssignCollection: true,
                     ModPaths: modPaths,
                     UpdateModPaths: true,
                     ManipulationData: manipData ?? string.Empty,
                     UpdateManipulationData: true)).ConfigureAwait(false);
+            if (!penumbraApplied)
+                throw new InvalidOperationException("Penumbra temporary collection could not be applied");
 
             Logger.LogTrace("[{appId}] Applying Glamourer data and Redrawing", applicationId);
             DataApplicationProgress = "Applying Glamourer and redrawing Character";
+            glamourerApplied = true;
             await _ipcManager.Glamourer.ApplyAllAsync(Logger, tempHandler, glamourerData, applicationId, token).ConfigureAwait(false);
             await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, token).ConfigureAwait(false);
             await _actorDrawReadiness
@@ -864,9 +866,6 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                     ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
                     token)
                 .ConfigureAwait(false);
-            Logger.LogTrace("[{appId}] Removing collection", applicationId);
-            await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection).ConfigureAwait(false);
-
             DataApplicationProgress = "Applying Customize+ data";
             Logger.LogTrace("[{appId}] Appplying C+ data", applicationId);
 
@@ -895,7 +894,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             {
                 Logger.LogTrace("[{appId}] Adding {name} to handled objects", applicationId, tempHandler.Name);
 
-                _characterHandler.AddHandledChara(new HandledCharaDataEntry(tempHandler.Name, isSelf, cPlusId, metaInfo));
+                _characterHandler.AddHandledChara(new HandledCharaDataEntry(
+                    actor, isSelf, cPlusId, penumbraCollection, metaInfo, spawnedByLightless));
+                collectionRetained = true;
             }
         }
         finally
@@ -904,9 +905,10 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 DataApplicationProgress = "Application aborted. Reverting Character...";
             else if (autoRevert)
                 DataApplicationProgress = "Application finished. Reverting Character...";
-            if (autoRevert)
+            if (autoRevert || !collectionRetained)
             {
-                await _characterHandler.RevertChara(tempHandler.Name, cPlusId).ConfigureAwait(false);
+                await _characterHandler.RevertChara(
+                    actor, cPlusId, penumbraCollection, glamourerApplied).ConfigureAwait(false);
             }
 
             if (!_dalamudUtilService.IsInGpose)
@@ -945,19 +947,17 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         await AddOrUpdateDto(res).ConfigureAwait(false);
     }
 
-    private async Task DownloadAndAplyDataAsync(string charaName, CharaDataDownloadDto charaDataDownloadDto, CharaDataMetaInfoDto metaInfo, bool autoRevert = true)
+    private async Task DownloadAndApplyDataAsync(ActorIdentity target, CharaDataDownloadDto charaDataDownloadDto,
+        CharaDataMetaInfoDto metaInfo, bool autoRevert = true, bool spawnedByLightless = false)
     {
         _applicationCts = _applicationCts.CancelRecreate();
         var token = _applicationCts.Token;
-        ICharacter? chara = (await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(charaName, _dalamudUtilService.IsInGpose).ConfigureAwait(false));
-
-        if (chara == null)
-            return;
+        using GameObjectHandler? tempHandler = await _characterHandler.TryCreateGameObjectHandler(target).ConfigureAwait(false);
+        if (tempHandler == null) return;
 
         var applicationId = Guid.NewGuid();
 
-        var playerChar = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
-        bool isSelf = playerChar != null && string.Equals(playerChar.Name.TextValue, chara.Name.TextValue, StringComparison.Ordinal);
+        bool isSelf = await IsLocalPlayerActor(target).ConfigureAwait(false);
 
         DataApplicationProgress = "Checking local files";
 
@@ -966,9 +966,6 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         _fileHandler.ComputeMissingFiles(charaDataDownloadDto, out Dictionary<string, string> modPaths, out List<FileReplacementData> missingFiles);
 
         Logger.LogTrace("[{appId}] Computing local missing files", applicationId);
-
-        using GameObjectHandler? tempHandler = await _characterHandler.TryCreateGameObjectHandler(chara.ObjectIndex).ConfigureAwait(false);
-        if (tempHandler == null) return;
 
         if (missingFiles.Any())
         {
@@ -994,10 +991,37 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         if (!_dalamudUtilService.IsInGpose)
             Mediator.Publish(new HaltCharaDataCreation());
 
+        if (spawnedByLightless)
+        {
+            await WaitForSpawnedActorAsync(tempHandler, applicationId, token).ConfigureAwait(false);
+        }
+
         var extendedMetaInfo = await CacheData(metaInfo).ConfigureAwait(false);
 
-        await ApplyDataAsync(applicationId, tempHandler, isSelf, autoRevert, extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
+        await ApplyDataAsync(applicationId, target, tempHandler, isSelf, autoRevert, spawnedByLightless,
+            extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
             charaDataDownloadDto.CustomizeData, token).ConfigureAwait(false);
+    }
+
+    private Task<bool> WaitForSpawnedActorAsync(GameObjectHandler handler, Guid applicationId, CancellationToken token)
+        => _actorDrawReadiness.WaitUntilNotDrawingAsync(
+            Logger,
+            handler,
+            applicationId,
+            ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
+            token);
+
+    private async Task<bool> IsLocalPlayerActor(ActorIdentity target)
+    {
+        var player = await _dalamudUtilService.GetPlayerCharacterAsync().ConfigureAwait(false);
+        if (player == null) return false;
+
+        var localActor = _dalamudUtilService.IsInGpose
+            ? await _gposeActors.FindGposeMirrorAsync(player.Name.TextValue).ConfigureAwait(false)
+            : await _gposeActors.FindActorAsync(player.Address).ConfigureAwait(false);
+        return localActor is { } actor
+            && actor.TableIndex == target.TableIndex
+            && actor.Address == target.Address;
     }
 
     public async Task<(string Result, bool Success)> UploadFiles(List<GamePathEntry> missingFileList, Func<Task>? postUpload = null)
@@ -1042,15 +1066,22 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         UiBlockingComputation = _characterHandler.RevertHandledChara(handled);
     }
 
-    internal void RemoveChara(string handledActor)
+    internal HandledCharaDataEntry? GetHandledChara(ActorIdentity actor)
+        => _characterHandler.GetHandledChara(actor);
+
+    internal async Task ReleaseCharaAsync(HandledCharaDataEntry handled)
     {
-        if (string.IsNullOrEmpty(handledActor)) return;
-        UiBlockingComputation = Task.Run(async () =>
-        {
-            await _characterHandler.RevertHandledChara(handledActor).ConfigureAwait(false);
-            var gposeChara = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(handledActor, true).ConfigureAwait(false);
-            if (gposeChara != null)
-                await _ipcManager.Brio.DespawnActorAsync(gposeChara.Address).ConfigureAwait(false);
-        });
+        var released = await _characterHandler.RevertHandledChara(handled).ConfigureAwait(false);
+        if (!released || !handled.SpawnedByLightless)
+            return;
+
+        var address = await _gposeActors.ResolveAddressAsync(handled.Actor).ConfigureAwait(false);
+        if (address != nint.Zero)
+            await _ipcManager.Brio.DespawnActorAsync(address).ConfigureAwait(false);
+    }
+
+    internal void RemoveChara(HandledCharaDataEntry handled)
+    {
+        UiBlockingComputation = Task.Run(() => ReleaseCharaAsync(handled));
     }
 }
