@@ -172,6 +172,7 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Colors", "UI Theme Colors", "theme primary secondary color"),
                 SettingsSearchTarget.ForSection("Colors", "Reset All Theme Colors", "reset theme colors defaults"),
                 SettingsSearchTarget.Create("Use the redesign of the UI for Lightless client", "redesign theme ui colors"),
+                SettingsSearchTarget.ForSection("Colors", "Main window header gradient opacity", "main window header gradient opacity transparency"),
                 SettingsSearchTarget.Create("Toggle the colored UID's in pair list", "colored uid vanity pair list colors"),
                 SettingsSearchTarget.ForSection("Colors", "Lightless Theme Overrides", "theme overrides spacing padding radius colors"),
             ],
@@ -1766,6 +1767,8 @@ public sealed class GeneralSettingsTab
                     _ctx.ConfigService.Save();
                 });
 
+            DrawMainWindowHeaderGradientOpacityCard();
+
             var usePairColoredUIDs = _ctx.ConfigService.Current.useColoredUIDs;
 
             DrawColoredUidToggleCard(ref usePairColoredUIDs);
@@ -1774,6 +1777,32 @@ public sealed class GeneralSettingsTab
 
             colorsSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }
+    }
+
+    private void DrawMainWindowHeaderGradientOpacityCard()
+    {
+        const string title = "Main window header gradient opacity";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var opacity = Math.Clamp(_ctx.ConfigService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
+
+        ImGui.SetNextItemWidth(MathF.Min(layout.ContentWidth, 260f * layout.Scale));
+        if (UiSharedService.SliderFloat("##main-window-header-gradient-opacity", ref opacity, 0f, 1f, "%.2f"))
+        {
+            _ctx.ConfigService.Current.MainWindowHeaderGradientOpacity = opacity;
+            _ctx.ConfigService.Save();
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            _ctx.ConfigService.Current.MainWindowHeaderGradientOpacity = _defaultConfig.MainWindowHeaderGradientOpacity;
+            _ctx.ConfigService.Save();
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
+
+        EndSettingsCard(title, accent, layout);
     }
 
     private void DrawColoredUidToggleCard(ref bool usePairColoredUIDs)

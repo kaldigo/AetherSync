@@ -149,7 +149,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             Logger.LogDebug("Disconnected from server, clearing in-flight downloads");
             ClearDownload();
             _downloadDeduplicator.CompleteAll(false);
-            foreach (var entry in _downloadMetadataInFlight.ToArray())
+            foreach (var entry in _downloadMetadataInFlight.Snapshot())
             {
                 CompleteDownloadMetadata(entry.Key, null);
             }
@@ -460,13 +460,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     public void ClearDownload()
     {
         var clearedAnything = false;
-        foreach (var session in _activeSessions.Values.ToList())
+        foreach (var session in _activeSessions.SnapshotValues())
         {
             ClearDownload(session);
             clearedAnything = true;
         }
 
-        foreach (var (sessionKey, queue) in _downloadQueues.ToArray())
+        foreach (var (sessionKey, queue) in _downloadQueues.Snapshot())
         {
             while (queue.TryDequeue(out var request))
             {
@@ -494,7 +494,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         HashSet<GameObjectHandler> clearedHandlers = [];
         var clearedAnything = false;
 
-        foreach (var session in _activeSessions.Values.ToList())
+        foreach (var session in _activeSessions.SnapshotValues())
         {
             if (!MatchesOwnerKey(session.OwnerUid, ownerKey))
                 continue;
@@ -506,7 +506,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             clearedAnything = true;
         }
 
-        foreach (var (sessionKey, queue) in _downloadQueues.ToArray())
+        foreach (var (sessionKey, queue) in _downloadQueues.Snapshot())
         {
             var keptRequests = new Queue<DownloadRequest>();
 
@@ -777,7 +777,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         _configService.ConfigSave -= HandleConfigSave;
         ClearDownload();
 
-        foreach (var stream in _activeDownloadStreams.Keys.ToList())
+        foreach (var stream in _activeDownloadStreams.SnapshotKeys())
         {
             try { stream.Dispose(); }
             catch

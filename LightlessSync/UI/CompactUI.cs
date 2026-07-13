@@ -316,6 +316,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
             _animatedHeader.EnableBottomGradient = true;
+            _animatedHeader.GradientOpacity = Math.Clamp(_configService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
             _animatedHeader.GradientHeight = 250f;
 
             var startCursorY = ImGui.GetCursorPosY();

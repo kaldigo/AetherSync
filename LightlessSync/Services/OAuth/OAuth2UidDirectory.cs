@@ -15,8 +15,11 @@ public sealed class OAuth2UidDirectory : IDisposable
     private readonly OAuth2SignInCoordinator _signInCoordinator;
 
     private readonly ConcurrentDictionary<ServerStorage, UidFetchState> _states = new();
-    private readonly ConcurrentDictionary<ServerStorage, Task> _inFlight = new();
     private readonly ConcurrentDictionary<ServerStorage, DateTime> _lastVisibleRefresh = new();
+    private readonly Lock _refreshStateLock = new();
+    private readonly Dictionary<ServerStorage, Task> _inFlight = [];
+    private readonly Dictionary<ServerStorage, long> _refreshGenerations = [];
+    private int _disposeState;
 
     public event Action<ServerStorage>? Changed;
 
@@ -35,6 +38,15 @@ public sealed class OAuth2UidDirectory : IDisposable
 
     public void Dispose()
     {
+        lock (_refreshStateLock)
+        {
+            if (_disposeState != 0)
+                return;
+
+            _disposeState = 1;
+            _inFlight.Clear();
+        }
+
         _signInCoordinator.SignedIn -= OnSignedIn;
     }
 
@@ -47,16 +59,49 @@ public sealed class OAuth2UidDirectory : IDisposable
     // Used for the "steady state" refresh that happens on API connect
     public Task RefreshAsync(ServerStorage server)
     {
-        if (string.IsNullOrEmpty(server.OAuthToken)) return Task.CompletedTask;
-        if (_inFlight.TryGetValue(server, out var existing)) return existing;
+        if (Volatile.Read(ref _disposeState) != 0 || string.IsNullOrEmpty(server.OAuthToken))
+            return Task.CompletedTask;
 
-        var task = DoRefreshAsync(server);
-        if (!_inFlight.TryAdd(server, task))
+        Task operation;
+        lock (_refreshStateLock)
         {
-            return _inFlight.TryGetValue(server, out var winner) ? winner : task;
+            if (_disposeState != 0)
+                return Task.CompletedTask;
+
+            if (_inFlight.TryGetValue(server, out var existing))
+            {
+                return existing;
+            }
+
+            var generation = _refreshGenerations.GetValueOrDefault(server);
+            operation = Task.Run(() => DoRefreshAsync(server, generation));
+            _inFlight.Add(server, operation);
         }
-        _ = task.ContinueWith(t => _inFlight.TryRemove(server, out _), TaskScheduler.Default);
-        return task;
+
+        _ = RemoveRefreshWhenCompleteAsync(server, operation);
+        return operation;
+    }
+
+    private async Task RemoveRefreshWhenCompleteAsync(ServerStorage server, Task operation)
+    {
+        try
+        {
+            await operation.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "OAuth2 UID refresh completion failed for {server}", server.ServerName);
+        }
+        finally
+        {
+            lock (_refreshStateLock)
+            {
+                if (_inFlight.TryGetValue(server, out var current) && ReferenceEquals(current, operation))
+                {
+                    _inFlight.Remove(server);
+                }
+            }
+        }
     }
 
     // Used for the sign-in flow explicitly, where we'll auto-register characters
@@ -118,8 +163,13 @@ public sealed class OAuth2UidDirectory : IDisposable
 
     public void OnUnlink(ServerStorage server)
     {
-        _states.TryRemove(server, out _);
-        _lastVisibleRefresh.TryRemove(server, out _);
+        lock (_refreshStateLock)
+        {
+            _refreshGenerations[server] = _refreshGenerations.GetValueOrDefault(server) + 1;
+            _inFlight.Remove(server);
+            _states.TryRemove(server, out _);
+            _lastVisibleRefresh.TryRemove(server, out _);
+        }
     }
 
     private async Task OnSignedIn(ServerStorage server, OAuth2Provider _)
@@ -128,22 +178,28 @@ public sealed class OAuth2UidDirectory : IDisposable
         await RegisterCurrentCharacterIfMissingAsync(server).ConfigureAwait(false);
     }
 
-    private async Task DoRefreshAsync(ServerStorage server)
+    private async Task DoRefreshAsync(ServerStorage server, long generation)
     {
-        _states[server] = new UidFetchState.InFlight();
+        if (!TrySetRefreshState(server, generation, new UidFetchState.InFlight()))
+            return;
+
         Changed?.Invoke(server);
 
         try
         {
             var uids = await _serverConfigurationManager.GetOAuthUidsAsync(server).ConfigureAwait(false);
+            if (!IsCurrentRefresh(server, generation))
+                return;
+
             if (uids is null)
             {
-                _states[server] = new UidFetchState.Failed(DateTime.UtcNow);
+                TrySetRefreshState(server, generation, new UidFetchState.Failed(DateTime.UtcNow));
                 return;
             }
 
             var list = uids.Keys.ToList();
-            _states[server] = new UidFetchState.Loaded(list);
+            if (!TrySetRefreshState(server, generation, new UidFetchState.Loaded(list)))
+                return;
 
             var auth = GetCurrentCharacterAuth(server);
 
@@ -156,11 +212,37 @@ public sealed class OAuth2UidDirectory : IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "OAuth2 UID refresh failed for {server}", server.ServerName);
-            _states[server] = new UidFetchState.Failed(DateTime.UtcNow);
+            TrySetRefreshState(server, generation, new UidFetchState.Failed(DateTime.UtcNow));
         }
         finally
         {
-            Changed?.Invoke(server);
+            if (IsCurrentRefresh(server, generation))
+            {
+                Changed?.Invoke(server);
+            }
+        }
+    }
+
+    private bool IsCurrentRefresh(ServerStorage server, long generation)
+    {
+        lock (_refreshStateLock)
+        {
+            return IsCurrentRefreshUnsafe(server, generation);
+        }
+    }
+
+    private bool IsCurrentRefreshUnsafe(ServerStorage server, long generation)
+        => _disposeState == 0 && _refreshGenerations.GetValueOrDefault(server) == generation;
+
+    private bool TrySetRefreshState(ServerStorage server, long generation, UidFetchState state)
+    {
+        lock (_refreshStateLock)
+        {
+            if (!IsCurrentRefreshUnsafe(server, generation))
+                return false;
+
+            _states[server] = state;
+            return true;
         }
     }
 

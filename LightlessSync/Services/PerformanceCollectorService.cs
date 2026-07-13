@@ -226,7 +226,7 @@ public sealed class PerformanceCollectorService : IHostedService
             sb.AppendLine("Performance metrics over total lifetime of each counter");
         }
 
-        var data = PerformanceCounters.ToList();
+        var data = PerformanceCounters.Snapshot();
         if (data.Count == 0)
         {
             sb.AppendLine("No performance counters recorded.");
@@ -315,7 +315,7 @@ public sealed class PerformanceCollectorService : IHostedService
             {
                 await Task.Delay(TimeSpan.FromMinutes(10), token).ConfigureAwait(false);
 
-                foreach (var entries in PerformanceCounters.ToList())
+                foreach (var entries in PerformanceCounters.Snapshot())
                 {
                     try
                     {

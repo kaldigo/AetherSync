@@ -281,6 +281,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly Lock _registryStateLock = new();
     private readonly Lock _pendingOnlineLock = new();
     private readonly Lock _lastAddedUserLock = new();
+    private readonly Lock _snapshotRefreshTaskLock = new();
     private readonly CancellationTokenSource _snapshotRefreshCts = new();
     private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
     private readonly ConcurrentDictionary<string, byte> _pendingFrameworkRuntimeActivationSet = new(StringComparer.Ordinal);
@@ -290,6 +291,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private Pair? _lastAddedUser;
     private long _lastAddedUserSequence;
     private long _snapshotRefreshVersion;
+    private Task? _snapshotRefreshTask;
     private int _snapshotRefreshScheduled;
     private int _pendingGroupCollectionChanged;
 
@@ -1271,7 +1273,22 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         base.Dispose(disposing);
 
-        _snapshotRefreshCts.CancelDispose();
+        _snapshotRefreshCts.Cancel();
+        Task? snapshotRefreshTask;
+        lock (_snapshotRefreshTaskLock)
+        {
+            snapshotRefreshTask = _snapshotRefreshTask;
+        }
+
+        try
+        {
+            snapshotRefreshTask?.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_snapshotRefreshCts.IsCancellationRequested)
+        {
+        }
+
+        _snapshotRefreshCts.Dispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;
         DisposePairs();
     }
@@ -2054,7 +2071,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        _ = Task.Run(() => ProcessSnapshotRefreshAsync(_snapshotRefreshCts.Token), _snapshotRefreshCts.Token);
+        StartSnapshotRefreshWorker();
     }
 
     private async Task ProcessSnapshotRefreshAsync(CancellationToken token)
@@ -2090,8 +2107,24 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 && lastProcessedVersion != Volatile.Read(ref _snapshotRefreshVersion)
                 && Interlocked.CompareExchange(ref _snapshotRefreshScheduled, 1, 0) == 0)
             {
-                _ = Task.Run(() => ProcessSnapshotRefreshAsync(_snapshotRefreshCts.Token), _snapshotRefreshCts.Token);
+                StartSnapshotRefreshWorker();
             }
+        }
+    }
+
+    private void StartSnapshotRefreshWorker()
+    {
+        lock (_snapshotRefreshTaskLock)
+        {
+            if (_snapshotRefreshCts.IsCancellationRequested)
+            {
+                Interlocked.Exchange(ref _snapshotRefreshScheduled, 0);
+                return;
+            }
+
+            _snapshotRefreshTask = Task.Run(
+                () => ProcessSnapshotRefreshAsync(_snapshotRefreshCts.Token),
+                _snapshotRefreshCts.Token);
         }
     }
 

@@ -84,12 +84,14 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     });
     private readonly InboundShard[] _pairInboundShards = [.. Enumerable.Range(0, PairInboundShardCount).Select(static _ => new InboundShard())];
     private readonly InboundShard[] _groupInboundShards = [.. Enumerable.Range(0, GroupInboundShardCount).Select(static _ => new InboundShard())];
+    private readonly InboundShard[] _inboundShards;
     private readonly ConcurrentDictionary<string, long> _groupDeleteSequenceByGid = new(StringComparer.Ordinal);
     private readonly Lock _inboundDispatchLock = new();
     private readonly ReaderWriterLockSlim _inboundExecutionLock = new(LockRecursionPolicy.NoRecursion);
     private readonly Lock _pendingShardedInboundWorkLock = new();
     private readonly SortedDictionary<long, InboundDispatchItem> _pendingDispatchItems = new();
     private readonly CancellationTokenSource _inboundWorkCts = new();
+    private readonly Task[] _inboundWorkerTasks;
     private readonly ManualResetEventSlim _pendingShardedInboundWorkIdle = new(initialState: true);
     private CancellationTokenSource _connectionCancellationTokenSource;
     private ConnectionDto? _connectionDto;
@@ -123,6 +125,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _lightlessConfigService = lightlessConfigService;
         _httpClient = httpClient;
         _connectionCancellationTokenSource = new CancellationTokenSource();
+        _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
 
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) => DalamudUtilOnLogIn());
         Mediator.Subscribe<DalamudLogoutMessage>(this, (_) => DalamudUtilOnLogOut());
@@ -137,16 +140,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<LightlessConfigurationSavedMessage>(this, (_) => OnLightlessConfigurationSaved());
 
         ServerState = ServerState.Offline;
-        _ = Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token);
-        foreach (var shard in _pairInboundShards)
+        List<Task> inboundWorkerTasks = new(_inboundShards.Length + 1)
         {
-            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
-        }
-
-        foreach (var shard in _groupInboundShards)
+            Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token)
+        };
+        foreach (var shard in _inboundShards)
         {
-            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
+            inboundWorkerTasks.Add(Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token));
         }
+        _inboundWorkerTasks = [.. inboundWorkerTasks];
 
         if (_dalamudUtil.IsLoggedIn)
         {
@@ -701,7 +703,26 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         ResetInboundWork();
         _inboundDispatchChannel.Writer.TryComplete();
-        _inboundWorkCts.CancelDispose();
+        foreach (var shard in _inboundShards)
+        {
+            shard.Channel.Writer.TryComplete();
+        }
+
+        _inboundWorkCts.Cancel();
+        try
+        {
+            Task.WhenAll(_inboundWorkerTasks).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping inbound workers
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Inbound worker failed during ApiController dispose");
+        }
+
+        _inboundWorkCts.Dispose();
         _pendingShardedInboundWorkIdle.Dispose();
         _inboundExecutionLock.Dispose();
         _healthCheckTokenSource?.Cancel();

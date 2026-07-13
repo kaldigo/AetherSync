@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using LightlessSync.Utils;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -37,7 +38,7 @@ public sealed class FileDownloadDeduplicator
 
     public void CompleteAll(bool success)
     {
-        foreach (var entry in _inFlight.ToArray())
+        foreach (var entry in _inFlight.Snapshot())
         {
             if (_inFlight.TryRemove(entry.Key, out var tcs))
             {

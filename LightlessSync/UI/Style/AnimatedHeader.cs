@@ -74,7 +74,9 @@ public class AnimatedHeader : IDisposable
     public bool EnableParticles { get; set; } = true;
 
     public bool EnableBottomGradient { get; set; } = true;
-    
+
+    public float GradientOpacity { get; set; } = 1f;
+
     public float GradientHeight { get; set; } = 60f;
 
     /// <summary>
@@ -133,8 +135,8 @@ public class AnimatedHeader : IDisposable
             return false;
         }
 
-        var top = ResolveColor(TopColorKey, TopColor);
-        var bottom = ResolveColor(BottomColorKey, BottomColor);
+        var top = ResolveGradientColor(TopColorKey, TopColor);
+        var bottom = ResolveGradientColor(BottomColorKey, BottomColor);
         var starBase = ResolveColor(StaticStarColorKey, StaticStarColor);
         var key = new StaticBackgroundCacheKey(
             (int)MathF.Ceiling(size.X),
@@ -367,8 +369,8 @@ public class AnimatedHeader : IDisposable
     {
         var drawList = ImGui.GetWindowDrawList();
 
-        var top = ResolveColor(TopColorKey, TopColor);
-        var bottom = ResolveColor(BottomColorKey, BottomColor);
+        var top = ResolveGradientColor(TopColorKey, TopColor);
+        var bottom = ResolveGradientColor(BottomColorKey, BottomColor);
 
         drawList.AddRectFilledMultiColor(
             headerStart,
@@ -398,7 +400,7 @@ public class AnimatedHeader : IDisposable
     {
         var drawList = ImGui.GetWindowDrawList();
         var gradientHeight = GradientHeight;
-        var bottom = ResolveColor(BottomColorKey, BottomColor);
+        var bottom = ResolveGradientColor(BottomColorKey, BottomColor);
         if (gradientHeight <= 0f)
         {
             return;
@@ -417,12 +419,12 @@ public class AnimatedHeader : IDisposable
                 bottom.X * (1f - s0),
                 bottom.Y * (1f - s0),
                 bottom.Z * (1f - s0),
-                1f - s0);
+                bottom.W * (1f - s0));
             var color1 = new Vector4(
                 bottom.X * (1f - s1),
                 bottom.Y * (1f - s1),
                 bottom.Z * (1f - s1),
-                1f - s1);
+                bottom.W * (1f - s1));
 
             drawList.AddRectFilledMultiColor(
                 new Vector2(headerStart.X, headerEnd.Y + t0 * gradientHeight),
@@ -432,6 +434,12 @@ public class AnimatedHeader : IDisposable
                 ImGui.GetColorU32(color1),
                 ImGui.GetColorU32(color1));
         }
+    }
+
+    private Vector4 ResolveGradientColor(string? key, Vector4 fallback)
+    {
+        var color = ResolveColor(key, fallback);
+        return color with { W = color.W * Math.Clamp(GradientOpacity, 0f, 1f) };
     }
 
     private void EnsureStaticStars(Vector2 headerSize)

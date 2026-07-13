@@ -86,6 +86,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowUploading { get; set; } = true;
     public bool ShowUploadingBigText { get; set; } = true;
     public bool ShowVisibleUsersSeparately { get; set; } = true;
+    public float MainWindowHeaderGradientOpacity { get; set; } = 0.80f;
     public CompactUiSidebarPosition CompactUiSidebarPosition { get; set; } = CompactUiSidebarPosition.Left;
     public bool UseDirectDownloads { get; set; } = true;
     public int TimeSpanBetweenScansInSeconds { get; set; } = 30;

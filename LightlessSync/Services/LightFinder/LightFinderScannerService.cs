@@ -18,6 +18,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
     private readonly LightFinderNativePlateHandler _lightFinderNativePlateHandler;
 
     private readonly ConcurrentDictionary<string, BroadcastEntry> _broadcastCache = new(StringComparer.Ordinal);
+    private readonly Lock _lookupLock = new();
     private readonly Queue<string> _lookupQueue = new();
     private readonly HashSet<string> _lookupQueuedCids = [];
     private readonly Lock _syncshellSyncRoot = new();
@@ -30,14 +31,15 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
     private static readonly TimeSpan _retryDelay = TimeSpan.FromMinutes(1);
 
     private readonly CancellationTokenSource _cleanupCts = new();
-    private readonly Task? _cleanupTask;
+    private readonly Task _cleanupTask;
+    private Task? _batchTask;
 
     private readonly int _checkEveryFrames = 20;
     private int _frameCounter = 0;
     private const int _maxLookupsPerFrame = 30;
     private const int _maxQueueSize = 100;
 
-    private volatile bool _batchRunning = false;
+    private int _batchRunning;
     private volatile bool _disposed = false;
 
     public IReadOnlyDictionary<string, BroadcastEntry> BroadcastCache => _broadcastCache;
@@ -51,8 +53,6 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
         LightFinderNativePlateHandler lightFinderNativePlateHandler,
         ActorObjectService actorTracker) : base(logger, mediator)
     {
-        _logger = logger;
-        _actorTracker = actorTracker;
         _broadcastService = broadcastService;
         _lightFinderPlateHandler = lightFinderPlateHandler;
         _lightFinderNativePlateHandler = lightFinderNativePlateHandler;
@@ -63,7 +63,6 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
         Mediator.Subscribe<BroadcastStatusChangedMessage>(this, OnBroadcastStatusChanged);
         _cleanupTask = Task.Run(ExpiredBroadcastCleanupLoop, _cleanupCts.Token);
-
         _actorTracker = actorTracker;
     }
 
@@ -71,79 +70,95 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
     public void Update()
     {
-        if (_disposed)
+        if (_disposed || !_broadcastService.IsBroadcasting)
             return;
 
         _frameCounter++;
-        var lookupsThisFrame = 0;
-
-        if (!_broadcastService.IsBroadcasting)
-            return;
-
         TryPrimeLocalBroadcastCache();
 
         var now = DateTime.UtcNow;
 
-        foreach (var descriptor in _actorTracker.PlayerDescriptors)
+        List<string> cidsToLookup;
+        lock (_lookupLock)
         {
-            if (string.IsNullOrEmpty(descriptor.HashedContentId))
-                continue;
+            foreach (var descriptor in _actorTracker.PlayerDescriptors)
+            {
+                if (string.IsNullOrEmpty(descriptor.HashedContentId))
+                    continue;
 
-            var cid = descriptor.HashedContentId;
-            var isStale = !_broadcastCache.TryGetValue(cid, out var entry) || entry.ExpiryTime <= now;
+                var cid = descriptor.HashedContentId;
+                var isStale = !_broadcastCache.TryGetValue(cid, out var entry) || entry.ExpiryTime <= now;
 
-            if (isStale && _lookupQueuedCids.Add(cid) && _lookupQueue.Count < _maxQueueSize)
-                _lookupQueue.Enqueue(cid);
-        }
+                if (isStale && _lookupQueue.Count < _maxQueueSize && _lookupQueuedCids.Add(cid))
+                    _lookupQueue.Enqueue(cid);
+            }
 
-        if (_frameCounter % _checkEveryFrames == 0 && _lookupQueue.Count > 0)
-        {
-            var cidsToLookup = new List<string>();
-            while (_lookupQueue.Count > 0 && lookupsThisFrame < _maxLookupsPerFrame)
+            if (_frameCounter % _checkEveryFrames != 0
+                || _lookupQueue.Count == 0
+                || Interlocked.CompareExchange(ref _batchRunning, 1, 0) != 0)
+            {
+                return;
+            }
+
+            cidsToLookup = new List<string>(Math.Min(_lookupQueue.Count, _maxLookupsPerFrame));
+            while (_lookupQueue.Count > 0 && cidsToLookup.Count < _maxLookupsPerFrame)
             {
                 var cid = _lookupQueue.Dequeue();
                 _lookupQueuedCids.Remove(cid);
                 cidsToLookup.Add(cid);
-                lookupsThisFrame++;
             }
 
-            if (cidsToLookup.Count > 0 && !_batchRunning)
-            {
-                _batchRunning = true;
-                _ = BatchUpdateBroadcastCacheAsync(cidsToLookup).ContinueWith(_ => _batchRunning = false);
-            }
+            _batchTask = RunBatchUpdateAsync(cidsToLookup);
+        }
+    }
+
+    private async Task RunBatchUpdateAsync(List<string> cids)
+    {
+        try
+        {
+            await BatchUpdateBroadcastCacheAsync(cids).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to update Lightfinder broadcast cache");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _batchRunning, 0);
         }
     }
 
     private async Task BatchUpdateBroadcastCacheAsync(List<string> cids)
     {
-        if (_disposed)
+        if (_disposed || !_broadcastService.IsBroadcasting)
             return;
 
         var results = await _broadcastService.AreUsersBroadcastingAsync(cids).ConfigureAwait(false);
-        
-        if (_disposed)
-            return;
 
         var now = DateTime.UtcNow;
-
-        foreach (var (cid, info) in results)
+        lock (_lookupLock)
         {
-            if (string.IsNullOrWhiteSpace(cid) || info == null)
-                continue;
+            if (_disposed || !_broadcastService.IsBroadcasting)
+                return;
 
-            var ttl = info.IsBroadcasting && info.TTL.HasValue
-                ? TimeSpan.FromTicks(Math.Min(info.TTL.Value.Ticks, _maxAllowedTtl.Ticks))
-                : _retryDelay;
+            foreach (var (cid, info) in results)
+            {
+                if (string.IsNullOrWhiteSpace(cid) || info == null)
+                    continue;
 
-            var expiry = now + ttl;
+                var ttl = info.IsBroadcasting && info.TTL.HasValue
+                    ? TimeSpan.FromTicks(Math.Min(info.TTL.Value.Ticks, _maxAllowedTtl.Ticks))
+                    : _retryDelay;
 
-            _broadcastCache.AddOrUpdate(cid,
-                new BroadcastEntry(info.IsBroadcasting, expiry, info.GID),
-                (_, old) => new BroadcastEntry(info.IsBroadcasting, expiry, info.GID));
+                var expiry = now + ttl;
+
+                _broadcastCache.AddOrUpdate(cid,
+                    new BroadcastEntry(info.IsBroadcasting, expiry, info.GID),
+                    (_, old) => new BroadcastEntry(info.IsBroadcasting, expiry, info.GID));
+            }
         }
 
-        if (_disposed)
+        if (_disposed || !_broadcastService.IsBroadcasting)
             return;
 
         var activeCids = _broadcastCache
@@ -163,45 +178,54 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
         if (!msg.Enabled)
         {
-            _broadcastCache.Clear();
-            _lookupQueue.Clear();
-            _lookupQueuedCids.Clear();
+            lock (_lookupLock)
+            {
+                _broadcastCache.Clear();
+                _lookupQueue.Clear();
+                _lookupQueuedCids.Clear();
+                _pendingLocalBroadcast = false;
+                _pendingLocalTtl = null;
+                _pendingLocalGid = null;
+            }
             lock (_syncshellSyncRoot)
             {
                 _syncshellCids.Clear();
             }
-            _pendingLocalBroadcast = false;
-            _pendingLocalTtl = null;
-
             _lightFinderPlateHandler.UpdateBroadcastingCids([]);
             _lightFinderNativePlateHandler.UpdateBroadcastingCids([]);
             return;
         }
 
-        _pendingLocalBroadcast = true;
-        _pendingLocalTtl = msg.Ttl;
-        _pendingLocalGid = msg.Gid;
+        lock (_lookupLock)
+        {
+            _pendingLocalBroadcast = true;
+            _pendingLocalTtl = msg.Ttl;
+            _pendingLocalGid = msg.Gid;
+        }
         TryPrimeLocalBroadcastCache();
     }
 
     private void TryPrimeLocalBroadcastCache()
     {
-        if (!_pendingLocalBroadcast)
-            return;
+        lock (_lookupLock)
+        {
+            if (!_pendingLocalBroadcast)
+                return;
 
-        if (!TryGetLocalHashedCid(out var localCid))
-            return;
+            if (!TryGetLocalHashedCid(out var localCid))
+                return;
 
-        var ttl = _pendingLocalTtl ?? _maxAllowedTtl;
-        var expiry = DateTime.UtcNow + ttl;
+            var ttl = _pendingLocalTtl ?? _maxAllowedTtl;
+            var expiry = DateTime.UtcNow + ttl;
 
-        _broadcastCache.AddOrUpdate(localCid,
-            new BroadcastEntry(true, expiry, _pendingLocalGid),
-            (_, old) => new BroadcastEntry(true, expiry, _pendingLocalGid ?? old.GID));
+            _broadcastCache.AddOrUpdate(localCid,
+                new BroadcastEntry(true, expiry, _pendingLocalGid),
+                (_, old) => new BroadcastEntry(true, expiry, _pendingLocalGid ?? old.GID));
 
-        _pendingLocalBroadcast = false;
-        _pendingLocalTtl = null;
-        _pendingLocalGid = null;
+            _pendingLocalBroadcast = false;
+            _pendingLocalTtl = null;
+            _pendingLocalGid = null;
+        }
 
         var now = DateTime.UtcNow;
         var activeCids = _broadcastCache
@@ -350,7 +374,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 await Task.Delay(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
 
                 var now = DateTime.UtcNow;
-                foreach (var (cid, entry) in _broadcastCache.ToArray())
+                foreach (var (cid, entry) in _broadcastCache)
                 {
                     if (entry.ExpiryTime <= now)
                         _broadcastCache.TryRemove(cid, out _);
@@ -391,35 +415,24 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
+        if (!disposing || _disposed)
+        {
+            base.Dispose(disposing);
+            return;
+        }
+
         _disposed = true;
         base.Dispose(disposing);
         _framework.Update -= OnFrameworkUpdate;
-        
-        try
+
+        _cleanupCts.Cancel();
+        Task? batchTask;
+        lock (_lookupLock)
         {
-            _cleanupCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Already disposed, can be ignored :)
+            batchTask = _batchTask;
         }
 
-        try
-        {
-            _cleanupTask?.Wait(100);
-        }
-        catch (Exception)
-        {
-            // Task may have already completed or been cancelled?
-        }
-
-        try
-        {
-            _cleanupCts.Dispose();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Already disposed, ignore
-        }
+        Task.WhenAll(_cleanupTask, batchTask ?? Task.CompletedTask).GetAwaiter().GetResult();
+        _cleanupCts.Dispose();
     }
 }

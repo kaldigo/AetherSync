@@ -43,7 +43,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private sealed record DowntimeData(Guid ApplicationId, PairInboundUpdate InboundUpdate, IReadOnlyList<PairInboundDeltaHint> DeltaHints);
-    private readonly record struct RevertActorSnapshot(ushort ObjectIndex, string Name);
+    private readonly record struct RevertActorSnapshot(nint Address, ushort ObjectIndex, string Name);
 
     /// <summary> tracks the active player customize id for cleanup and revert </summary>
     private sealed class PlayerCustomizeIdState
@@ -1925,14 +1925,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private async Task<bool> RevertCustomizationDataAsync(ObjectKind objectKind, string? name, Guid applicationId, CancellationToken cancelToken)
+    private async Task<bool> RevertCustomizationDataAsync(
+        ObjectKind objectKind,
+        RevertActorSnapshot? actor,
+        Guid applicationId,
+        CancellationToken cancelToken)
     {
         switch (objectKind)
         {
             case ObjectKind.Player:
                 _ = _playerCustomizeId.TryGet(out var customizeId);
-                return !string.IsNullOrEmpty(name)
-                    ? await RevertPlayerCustomizationAsync(name, customizeId, applicationId, cancelToken).ConfigureAwait(false)
+                return actor.HasValue
+                    ? await RevertPlayerCustomizationAsync(actor.Value, customizeId, applicationId, cancelToken).ConfigureAwait(false)
                     : await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             case ObjectKind.MinionOrMount:
             case ObjectKind.Pet:
@@ -1946,48 +1950,41 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private async Task<bool> RevertPlayerCustomizationAsync(
-        string name,
+        RevertActorSnapshot actor,
         Guid? customizeId,
         Guid applicationId,
         CancellationToken cancelToken)
     {
         var reverted = false;
-        var address = GetValidatedActorAddress();
-        if (address == nint.Zero)
-        {
-            Logger.LogTrace("[{applicationId}] skipping player revert for {handler} because the actor is no longer alive", applicationId, GetLogIdentifier());
-            return await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-        }
-
-        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => address, isPlayerRelated: false).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "before Glamourer revert"))
+        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => actor.Address, isPlayerRelated: false).ConfigureAwait(false);
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "before Glamourer revert"))
             return await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
 
         await PairVisualApplyHelper
             .ApplyGlamourerOrRevertAsync(Logger, _ipcManager, tempHandler, null, applicationId, cancelToken)
             .ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after Glamourer revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Glamourer revert"))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
-        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(address).ConfigureAwait(false);
+        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address).ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after Heels revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Heels revert"))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
         reverted |= await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after C+ revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after C+ revert"))
             return reverted;
 
-        await _ipcManager.Honorific.ClearTitleAsync(address).ConfigureAwait(false);
-        await RevertMoodlesAsync(address).ConfigureAwait(false);
-        await _ipcManager.PetNames.ClearPlayerData(address).ConfigureAwait(false);
+        await _ipcManager.Honorific.ClearTitleAsync(actor.Address).ConfigureAwait(false);
+        await RevertMoodlesAsync(actor.Address).ConfigureAwait(false);
+        await _ipcManager.PetNames.ClearPlayerData(actor.Address).ConfigureAwait(false);
         return true;
     }
 
@@ -3958,7 +3955,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
                 return string.IsNullOrEmpty(characterName)
                     ? null
-                    : new RevertActorSnapshot(character.ObjectIndex, characterName);
+                    : new RevertActorSnapshot(character.Address, character.ObjectIndex, characterName);
             }).ConfigureAwait(false);
             if (!actorSnapshot.HasValue)
             {
@@ -4002,7 +3999,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             foreach (var kind in kinds)
             {
                 cancelToken.ThrowIfCancellationRequested();
-                reverted |= await RevertCustomizationDataAsync(kind, actorSnapshot.Value.Name, applicationId, cancelToken).ConfigureAwait(false);
+                reverted |= await RevertCustomizationDataAsync(kind, actorSnapshot, applicationId, cancelToken).ConfigureAwait(false);
             }
 
             if (clearedOwnedPenumbraState)

@@ -350,7 +350,7 @@ public class LightFinderUI : WindowMediatorSubscriberBase
                             {
                                 string buttonText = isBroadcasting ? "Disable" : "Enable";
                                 if (ImGui.Button(buttonText, new Vector2(buttonWidth, 0)))
-                                    _broadcastService.ToggleBroadcast();
+                                    _ = _broadcastService.ToggleBroadcastAsync();
                             }
                         }
 

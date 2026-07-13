@@ -27,8 +27,12 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private readonly ConcurrentDictionary<string, byte> _activeCacheMaintenanceDownloads = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _periodicCalculationTokenSource = new();
     private readonly SemaphoreSlim _cacheSizeAuditSemaphore = new(1, 1);
+    private readonly Lock _periodicTaskLock = new();
     private readonly Lock _cacheSizeAuditQueueLock = new();
     private readonly Lock _cacheSizeDirtyAuditLock = new();
+    private Task? _periodicCalculationTask;
+    private Task? _cacheSizeAuditTask;
+    private Task? _cacheSizeDirtyAuditTask;
     private long _trackedCacheSizeBytes;
     private long _trackedBytesChangedSinceAudit;
     private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
@@ -95,43 +99,47 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        if (_periodicCalculationStarted)
+        lock (_periodicTaskLock)
         {
-            return Task.CompletedTask;
-        }
-
-        _periodicCalculationStarted = true;
-        if (_fileDbManager.IsInitialized)
-        {
-            MarkReadyAndQueueAudit();
-        }
-
-        var token = _periodicCalculationTokenSource.Token;
-        _ = Task.Run(async () =>
-        {
-            Logger.LogInformation("Starting Periodic Storage Directory Calculation Task");
-            while (!token.IsCancellationRequested)
+            if (_periodicCalculationStarted)
             {
-                try
-                {
-                    await RunCacheSizeCalculationAsync(token).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // ignore
-                }
-
-                await Task.Delay(TimeSpan.FromMinutes(1), token).ConfigureAwait(false);
+                return Task.CompletedTask;
             }
-        }, token);
+
+            _periodicCalculationStarted = true;
+            if (_fileDbManager.IsInitialized)
+            {
+                MarkReadyAndQueueAudit();
+            }
+
+            var token = _periodicCalculationTokenSource.Token;
+            _periodicCalculationTask = Task.Run(async () =>
+            {
+                Logger.LogInformation("Starting Periodic Storage Directory Calculation Task");
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await RunCacheSizeCalculationAsync(token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    await Task.Delay(TimeSpan.FromMinutes(1), token).ConfigureAwait(false);
+                }
+            }, token);
+        }
 
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _ = cancellationToken;
         _periodicCalculationTokenSource.Cancel();
-        return Task.CompletedTask;
+        await WaitForWorkersAsync().ConfigureAwait(false);
     }
 
     public void RecalculateFileCacheSize(CancellationToken token)
@@ -320,6 +328,11 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
         lock (_cacheSizeDirtyAuditLock)
         {
+            if (_periodicCalculationTokenSource.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (_cacheSizeDirtyAuditWorkerRunning)
             {
                 _cacheSizeDirtyAuditRerunPending = true;
@@ -328,9 +341,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
             _cacheSizeDirtyAuditWorkerRunning = true;
             _cacheSizeDirtyAuditRerunPending = false;
+            _cacheSizeDirtyAuditTask = Task.Run(RunDebouncedCacheSizeAuditsAsync);
         }
-
-        _ = Task.Run(RunDebouncedCacheSizeAuditsAsync);
     }
 
     private async Task RunDebouncedCacheSizeAuditsAsync()
@@ -399,6 +411,11 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
         lock (_cacheSizeAuditQueueLock)
         {
+            if (_periodicCalculationTokenSource.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (_cacheSizeAuditWorkerRunning)
             {
                 _cacheSizeAuditRerunPending = true;
@@ -409,9 +426,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             _cacheSizeAuditWorkerRunning = true;
             _cacheSizeAuditRerunPending = false;
             _cacheSizeAuditForceFullPending = forceFullAudit;
+            _cacheSizeAuditTask = Task.Run(RunQueuedCacheSizeAuditsAsync);
         }
-
-        _ = Task.Run(RunQueuedCacheSizeAuditsAsync);
     }
 
     private async Task RunQueuedCacheSizeAuditsAsync()
@@ -479,6 +495,42 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         finally
         {
             _cacheSizeAuditSemaphore.Release();
+        }
+    }
+
+    private async Task WaitForWorkersAsync()
+    {
+        List<Task> tasks = [];
+        lock (_periodicTaskLock)
+        {
+            if (_periodicCalculationTask is not null)
+            {
+                tasks.Add(_periodicCalculationTask);
+            }
+        }
+
+        lock (_cacheSizeDirtyAuditLock)
+        {
+            if (_cacheSizeDirtyAuditTask is not null)
+            {
+                tasks.Add(_cacheSizeDirtyAuditTask);
+            }
+        }
+
+        lock (_cacheSizeAuditQueueLock)
+        {
+            if (_cacheSizeAuditTask is not null)
+            {
+                tasks.Add(_cacheSizeAuditTask);
+            }
+        }
+
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_periodicCalculationTokenSource.IsCancellationRequested)
+        {
         }
     }
 
@@ -984,6 +1036,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         _fileDbManager.CacheInventoryDirty -= MarkTrackedCacheDirty;
         _fileCompactor.FileSizeOnDiskChanged -= OnTrackedFileSizeChanged;
         _periodicCalculationTokenSource.Cancel();
+        WaitForWorkersAsync().GetAwaiter().GetResult();
         _periodicCalculationTokenSource.Dispose();
         _cacheSizeAuditSemaphore.Dispose();
         base.Dispose(disposing);

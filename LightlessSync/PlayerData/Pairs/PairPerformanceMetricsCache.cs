@@ -1,6 +1,7 @@
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -32,16 +33,19 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     private readonly ILogger<PairPerformanceMetricsCache> _logger;
     private readonly string _metricsCsvPath;
     private readonly Lock _fileWriteLock = new();
+    private readonly Lock _reconcileTaskLock = new();
     private readonly Timer _flushTimer;
     private readonly FileCacheManager _fileCacheManager;
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Task _loadTask;
     public LightlessMediator Mediator { get; }
 
     private int _dirty;
     private int _reconcileRequested;
     private int _reconcileWorkerRunning;
     private long _generation;
-    private bool _disposed;
+    private Task? _reconcileTask;
+    private int _disposeState;
 
     public PairPerformanceMetricsCache(
         ILogger<PairPerformanceMetricsCache> logger,
@@ -58,7 +62,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         _fileCacheManager.HashRemoved += OnFileCacheHashRemoved;
         Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => QueueReconcileWithFileCache());
         _flushTimer.Change(FlushIntervalMs, FlushIntervalMs);
-        _ = Task.Run(LoadFromDiskAndReconcileAsync);
+        _loadTask = Task.Run(LoadFromDiskAndReconcileAsync);
     }
 
     public bool TryGetMetrics(string ident, string dataHash, out PairPerformanceMetrics metrics)
@@ -357,18 +361,21 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
 
     private void QueueReconcileWithFileCache()
     {
-        if (_disposed || _disposeCts.IsCancellationRequested)
+        lock (_reconcileTaskLock)
         {
-            return;
-        }
+            if (_disposeState != 0 || _disposeCts.IsCancellationRequested)
+            {
+                return;
+            }
 
-        Volatile.Write(ref _reconcileRequested, 1);
-        if (Interlocked.Exchange(ref _reconcileWorkerRunning, 1) != 0)
-        {
-            return;
-        }
+            Volatile.Write(ref _reconcileRequested, 1);
+            if (Interlocked.Exchange(ref _reconcileWorkerRunning, 1) != 0)
+            {
+                return;
+            }
 
-        _ = Task.Run(RunQueuedReconcileAsync);
+            _reconcileTask = Task.Run(RunQueuedReconcileAsync);
+        }
     }
 
     private async Task RunQueuedReconcileAsync()
@@ -411,7 +418,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
 
     private void FlushPendingChanges(bool force)
     {
-        if ((!force && _disposed) || Volatile.Read(ref _dirty) == 0)
+        if ((!force && Volatile.Read(ref _disposeState) != 0) || Volatile.Read(ref _dirty) == 0)
         {
             return;
         }
@@ -420,14 +427,14 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         {
             lock (_fileWriteLock)
             {
-                if ((!force && _disposed) || Volatile.Read(ref _dirty) == 0)
+                if ((!force && Volatile.Read(ref _disposeState) != 0) || Volatile.Read(ref _dirty) == 0)
                 {
                     return;
                 }
 
                 var generation = Volatile.Read(ref _generation);
-                var textureEntries = _textureCache.ToArray();
-                var modelEntries = _modelCache.ToArray();
+                var textureEntries = _textureCache.Snapshot();
+                var modelEntries = _modelCache.Snapshot();
                 Directory.CreateDirectory(Path.GetDirectoryName(_metricsCsvPath)!);
 
                 var sb = new StringBuilder();
@@ -592,16 +599,37 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-        _disposeCts.Cancel();
         _fileCacheManager.HashRemoved -= OnFileCacheHashRemoved;
         Mediator.Unsubscribe<FileCacheInitializedMessage>(this);
         _flushTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        _disposeCts.Cancel();
+
+        Task? reconcileTask;
+        lock (_reconcileTaskLock)
+        {
+            reconcileTask = _reconcileTask;
+        }
+
+        try
+        {
+            if (reconcileTask is null)
+            {
+                _loadTask.GetAwaiter().GetResult();
+            }
+            else
+            {
+                Task.WhenAll(_loadTask, reconcileTask).GetAwaiter().GetResult();
+            }
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+        }
+
         FlushPendingChanges(force: true);
         _flushTimer.Dispose();
         _disposeCts.Dispose();

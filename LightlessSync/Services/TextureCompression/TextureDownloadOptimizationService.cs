@@ -279,7 +279,7 @@ public sealed class TextureDownloadOptimizationSession
         if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing || _pendingTextures.Count == 0)
             return;
 
-        foreach (var hash in _pendingTextures.Keys.ToArray())
+        foreach (var hash in _pendingTextures.SnapshotKeys())
         {
             if (token.IsCancellationRequested)
                 return;

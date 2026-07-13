@@ -30,7 +30,9 @@ public sealed class OptimizationQueueThresholdService : IDisposable
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly Lock _stateLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Task _watchTask;
     private OptimizationQueueThresholds _thresholds;
+    private int _disposeState;
 
     public event Action<OptimizationQueueThresholds>? ThresholdsChanged;
 
@@ -39,7 +41,7 @@ public sealed class OptimizationQueueThresholdService : IDisposable
         _performanceConfigService = performanceConfigService;
         _thresholds = ReadCurrentThresholds();
         _performanceConfigService.ConfigSave += HandleConfigSave;
-        _ = Task.Run(WatchThresholdChangesAsync, _disposeCts.Token);
+        _watchTask = Task.Run(WatchThresholdChangesAsync, _disposeCts.Token);
     }
 
     public OptimizationQueueThresholds Current
@@ -56,8 +58,22 @@ public sealed class OptimizationQueueThresholdService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
         _performanceConfigService.ConfigSave -= HandleConfigSave;
         _disposeCts.Cancel();
+
+        try
+        {
+            _watchTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+        }
+
         _disposeCts.Dispose();
     }
 

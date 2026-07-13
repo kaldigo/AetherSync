@@ -11,7 +11,7 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _semaphore;
     private int _currentLimit;
-    private int _inFlight;
+    private int _pendingReductions;
     private int _disposeState;
 
     public AdjustableConcurrencyLimiter(ILogger logger, string name, int initialLimit, int hardLimit = 64)
@@ -58,7 +58,6 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
             return NoopReleaser.Instance;
         }
 
-        Interlocked.Increment(ref _inFlight);
         return new Releaser(this);
     }
 
@@ -73,15 +72,42 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
 
             var sanitizedLimit = Math.Clamp(desiredLimit, 1, _hardLimit);
             var previousLimit = _currentLimit;
-            _currentLimit = sanitizedLimit;
-            AlignAvailableSlotsToLimitUnsafe();
+            if (previousLimit == sanitizedLimit)
+            {
+                return;
+            }
 
-            if (previousLimit != sanitizedLimit && _logger.IsEnabled(LogLevel.Debug))
+            if (sanitizedLimit > previousLimit)
+            {
+                var increase = sanitizedLimit - previousLimit;
+                var canceledReductions = Math.Min(increase, _pendingReductions);
+                _pendingReductions -= canceledReductions;
+                increase -= canceledReductions;
+                if (increase > 0)
+                {
+                    TryReleaseSemaphore(increase);
+                }
+            }
+            else
+            {
+                var reduction = previousLimit - sanitizedLimit;
+                while (reduction > 0 && _semaphore.Wait(0))
+                {
+                    reduction--;
+                }
+
+                _pendingReductions += reduction;
+            }
+
+            _currentLimit = sanitizedLimit;
+
+            if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug(
-                    "{Limiter} concurrency updated to {Limit}",
+                    "{Limiter} concurrency updated to {Limit} (pending reductions: {PendingReductions})",
                     _name,
-                    sanitizedLimit);
+                    sanitizedLimit,
+                    _pendingReductions);
             }
         }
     }
@@ -103,7 +129,6 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
 
     private void Release()
     {
-        Interlocked.Decrement(ref _inFlight);
         lock (_limitLock)
         {
             if (IsDisposed)
@@ -111,39 +136,27 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
                 return;
             }
 
-            AlignAvailableSlotsToLimitUnsafe();
+            if (_pendingReductions > 0)
+            {
+                _pendingReductions--;
+                return;
+            }
+
+            TryReleaseSemaphore();
         }
     }
 
-    private void AlignAvailableSlotsToLimitUnsafe()
-    {
-        var inFlight = Math.Max(0, Volatile.Read(ref _inFlight));
-        var targetAvailable = Math.Max(0, _currentLimit - inFlight);
-        while (_semaphore.CurrentCount > targetAvailable && _semaphore.Wait(0))
-        {
-        }
-
-        var missingSlots = targetAvailable - _semaphore.CurrentCount;
-        if (missingSlots > 0)
-        {
-            TryReleaseSemaphore(missingSlots);
-        }
-    }
-
-    private bool TryReleaseSemaphore(int count = 1)
+    private void TryReleaseSemaphore(int count = 1)
     {
         try
         {
             _semaphore.Release(count);
-            return true;
         }
         catch (ObjectDisposedException)
         {
-            return false;
         }
         catch (SemaphoreFullException)
         {
-            return false;
         }
     }
 

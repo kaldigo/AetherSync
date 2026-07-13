@@ -1,5 +1,6 @@
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Utils;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 
@@ -45,7 +46,7 @@ public sealed class OAuth2TokenInspector
 
     public void OnUnlink(ServerStorage server)
     {
-        foreach (var key in _parsedJwtCache.Keys.ToList())
+        foreach (var key in _parsedJwtCache.SnapshotKeys())
         {
             if (key.server == server) _parsedJwtCache.TryRemove(key, out _);
         }

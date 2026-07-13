@@ -1289,7 +1289,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private void PublishSnapshots()
     {
-        var descriptors = _trackedActors.Values.ToArray();
+        var descriptors = _trackedActors.SnapshotValues();
 
         var playerCount = 0;
         var ownedCount = 0;
@@ -1343,7 +1343,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var renderedPlayers = new nint[renderedPlayerCount];
         var renderedCompanions = new nint[renderedCompanionCount];
 
-        var descriptorsByAddress = new Dictionary<nint, ActorDescriptor>(descriptors.Length);
+        var descriptorsByAddress = new Dictionary<nint, ActorDescriptor>(descriptors.Count);
         var playersByHash = new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase);
         var descriptorsByOwnerEntity = new Dictionary<uint, List<ActorDescriptor>>();
 
@@ -1823,7 +1823,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private void ClearGposeTrackingInternal()
     {
-        var staleDescriptors = _trackedActors.Values
+        var staleDescriptors = _trackedActors
+            .SnapshotValues()
             .Where(descriptor => descriptor.IsInGpose || descriptor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
             .ToArray();
 
