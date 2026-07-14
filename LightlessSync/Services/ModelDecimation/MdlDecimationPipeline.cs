@@ -68,14 +68,16 @@ public sealed class MdlDecimationPipeline(ILogger<MdlDecimationPipeline> logger)
                     && ModelDecimationFilters.IsBodyMaterial(mdl.Materials[materialIndex]);
             }
 
-            BodySurface? bodySurface = null;
-            if (settings.AvoidBodyIntersection
-                && BodySurface.TryCreate(
-                    sources.Where((source, index) => source != null && bodyMeshes[index]).Select(static source => source!),
-                    out var createdBodySurface))
-            {
-                bodySurface = createdBodySurface;
-            }
+            var bodySurface = settings.AvoidBodyIntersection
+                && BodySurface.TryCreate(sources, bodyMeshes, out var createdBodySurface)
+                    ? createdBodySurface
+                    : null;
+            var layeredSurfaceConstraints = LayeredSurfaceConstraints.TryCreate(
+                sources,
+                bodyMeshes,
+                out var createdLayeredSurfaceConstraints)
+                    ? createdLayeredSurfaceConstraints
+                    : null;
             var preserveBodyReference = false;
             if (bodySurface != null)
             {
@@ -118,9 +120,12 @@ public sealed class MdlDecimationPipeline(ILogger<MdlDecimationPipeline> logger)
                     continue;
                 }
 
-                var input = bodySurface != null && !bodyMeshes[meshIndex]
-                    ? bodySurface.Protect(source.DecimationInput)
-                    : source.DecimationInput;
+                var input = layeredSurfaceConstraints?.Apply(meshIndex, source.DecimationInput)
+                    ?? source.DecimationInput;
+                if (bodySurface != null && !bodyMeshes[meshIndex])
+                {
+                    input = bodySurface.Protect(input);
+                }
                 string? encodeReason = null;
                 if (!MeshDecimationEngine.TryDecimate(
                         input,
@@ -154,7 +159,6 @@ public sealed class MdlDecimationPipeline(ILogger<MdlDecimationPipeline> logger)
             }
 
             await WriteAtomicAsync(destinationPath, outputData, cancellationToken).ConfigureAwait(false);
-            stopwatch.Stop();
             logger.LogDebug(
                 "Model decimation completed: meshes {MeshCount}, triangles {SourceTriangles}->{OutputTriangles}, bytes {SourceBytes}->{OutputBytes}, elapsed {ElapsedMs:0.###}ms",
                 decimatedMeshes,

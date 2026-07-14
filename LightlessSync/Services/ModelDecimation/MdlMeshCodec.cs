@@ -174,11 +174,12 @@ internal static class MdlMeshCodec
         }
 
         var outputSubMeshes = new MdlStructs.SubmeshStruct[source.SubMeshes.Length];
-        var flattenedIndices = new List<int>(optimizedIndices.Sum(static indices => indices.Length));
+        var flattenedIndices = new int[optimizedIndices.Sum(static indices => indices.Length)];
+        var indexOffset = 0;
         for (var subMesh = 0; subMesh < optimizedIndices.Length; subMesh++)
         {
             var indices = optimizedIndices[subMesh];
-            var indexOffset = flattenedIndices.Count;
+            var subMeshOffset = indexOffset;
             foreach (var oldVertex in indices)
             {
                 var newVertex = vertexRemap[oldVertex];
@@ -188,20 +189,20 @@ internal static class MdlMeshCodec
                     return false;
                 }
 
-                flattenedIndices.Add(newVertex);
+                flattenedIndices[indexOffset++] = newVertex;
             }
 
             outputSubMeshes[subMesh] = source.SubMeshes[subMesh] with
             {
-                IndexOffset = (uint)indexOffset,
+                IndexOffset = (uint)subMeshOffset,
                 IndexCount = (uint)indices.Length,
             };
         }
 
         var mesh = source.Mesh;
         mesh.VertexCount = (ushort)outputVertexCount;
-        mesh.IndexCount = (uint)flattenedIndices.Count;
-        output = new MdlMeshOutput(mesh, outputSubMeshes, outputStreams, flattenedIndices.ToArray(), decimated.Stats);
+        mesh.IndexCount = (uint)flattenedIndices.Length;
+        output = new MdlMeshOutput(mesh, outputSubMeshes, outputStreams, flattenedIndices, decimated.Stats);
         return true;
     }
 

@@ -1,4 +1,5 @@
 using System.Numerics;
+using LightlessSync.Services.ModelDecimation;
 
 namespace LightlessSync.Services.ModelDecimation.Engine;
 
@@ -8,7 +9,8 @@ internal sealed class MeshDecimationInput(
     Vector2[]? textureCoordinates,
     SkinningData[]? skinning,
     int[][] subMeshIndices,
-    bool[]? protectedVertices = null)
+    bool[]? protectedVertices = null,
+    TriangleClearanceConstraint? clearanceConstraint = null)
 {
     public Vector3[] Positions { get; } = positions;
     public Vector3[]? Normals { get; } = normals;
@@ -16,6 +18,13 @@ internal sealed class MeshDecimationInput(
     public SkinningData[]? Skinning { get; } = skinning;
     public int[][] SubMeshIndices { get; } = subMeshIndices;
     public bool[]? ProtectedVertices { get; } = protectedVertices;
+    public TriangleClearanceConstraint? ClearanceConstraint { get; } = clearanceConstraint;
+
+    public MeshDecimationInput WithProtectedVertices(bool[] vertices)
+        => new(Positions, Normals, TextureCoordinates, Skinning, SubMeshIndices, vertices, ClearanceConstraint);
+
+    public MeshDecimationInput WithClearanceConstraint(TriangleClearanceConstraint constraint)
+        => new(Positions, Normals, TextureCoordinates, Skinning, SubMeshIndices, ProtectedVertices, constraint);
 }
 
 internal sealed class MeshDecimationOutput(int[][] subMeshIndices, MeshDecimationStats stats)
@@ -30,6 +39,8 @@ internal readonly record struct MeshDecimationStats(
     int SourceVertices,
     int OutputVertices,
     int CollapsedEdges,
+    int EstimatedEdges,
+    int RefinedEdges,
     int EvaluatedEdges,
     int RejectedTopology,
     int RejectedGeometry,
@@ -196,8 +207,6 @@ internal readonly struct SkinningData
 
 internal static class MeshDecimationPolicy
 {
-    public const int MaxWedgesPerPosition = 2;
-    public const int MaxEdgeTriangles = MaxWedgesPerPosition * 2;
     public const int MinComponentTriangles = 4;
     public const int MaxValence = 64;
 
@@ -207,6 +216,8 @@ internal static class MeshDecimationPolicy
     public const double PointRegularizationWeight = 0.0025d;
 
     public const float MinNormalSimilarity = 0.5f;
+    // cosine of 30 degrees
+    public const float MinLayerNormalSimilarity = 0.8660254f;
     public const float MinSkinningSimilarity = 0.7f;
     public const float DenseProtectionRatio = 0.9f;
     // cosine of 20 degrees
@@ -224,4 +235,5 @@ internal static class MeshDecimationPolicy
     public const double NormalPenalty = 0.5d;
     public const double SkinningPenalty = 8d;
     public const double UvPenalty = 0.25d;
+    public const double LayerClearancePenalty = 8d;
 }

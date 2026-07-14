@@ -24,22 +24,22 @@ internal static class MeshDecimationEngine
             return false;
         }
 
-        var decimator = new Decimator(topology, cancellationToken);
+        var validationSource = MeshDecimationOutputValidator.CaptureSource(topology);
+        var decimator = new Decimator(topology, validationSource, cancellationToken);
         decimator.Run(targetTriangles);
-        var indices = topology.BuildOutputIndices();
-        var outputTriangles = indices.Sum(static subMesh => subMesh.Length / 3);
+        var indices = topology.BuildOutputIndices(out var outputTriangles, out var outputVertices);
         if (outputTriangles <= 0 || outputTriangles >= activeSourceTriangles)
         {
             reason = "No safe triangle reduction was found.";
             return false;
         }
 
-        if (!MeshDecimationOutputValidator.TryValidate(input, indices, out reason))
+        if (!MeshDecimationOutputValidator.TryValidate(input, indices, validationSource, out reason))
         {
             return false;
         }
 
-        var stats = decimator.BuildStats(outputTriangles, topology.CountOutputVertices());
+        var stats = decimator.BuildStats(outputTriangles, outputVertices);
         output = new MeshDecimationOutput(indices, stats);
         reason = null;
         return true;
@@ -48,26 +48,48 @@ internal static class MeshDecimationEngine
     private sealed class Decimator
     {
         private readonly MeshTopology _topology;
+        private readonly MeshDecimationOutputValidator.SourceSnapshot _validationSource;
+        private readonly WedgeAssignmentSolver _wedgeAssignments;
         private readonly CancellationToken _cancellationToken;
-        private readonly PriorityQueue<QueuedCollapse, CollapsePriority> _queue = new();
+        private readonly CollapseQueue _queue = new();
+        private readonly HashSet<int> _affectedNodes = [];
+
+        private int[] _affectedNodeBuffer = [];
+        private int[] _edgeTriangleBuffer = [];
+        private int[] _edgeTargetBuffer = [];
+        private int[] _oppositeNodeBuffer = [];
+        private int[] _triangleBuffer = [];
 
         private int _collapsedEdges;
         private int _dequeuedCandidates;
+        private int _estimatedEdges;
+        private int _refinedEdges;
         private int _evaluatedEdges;
         private int _rejectedTopology;
         private int _rejectedGeometry;
         private int _rejectedAttributes;
         private int _rejectedSkinning;
 
-        public Decimator(MeshTopology topology, CancellationToken cancellationToken)
+        public Decimator(
+            MeshTopology topology,
+            MeshDecimationOutputValidator.SourceSnapshot validationSource,
+            CancellationToken cancellationToken)
         {
             _topology = topology;
+            _validationSource = validationSource;
+            _wedgeAssignments = new WedgeAssignmentSolver(topology);
             _cancellationToken = cancellationToken;
         }
 
         public void Run(int targetTriangles)
         {
-            var componentTriangles = _topology.Components.Select(static component => component.SourceTriangles).ToArray();
+            var components = _topology.Components;
+            var componentTriangles = new int[components.Length];
+            for (var component = 0; component < components.Length; component++)
+            {
+                componentTriangles[component] = components[component].SourceTriangles;
+            }
+
             var componentTargets = BuildComponentTargets(targetTriangles);
             for (var node = 0; node < _topology.Nodes.Length; node++)
             {
@@ -76,10 +98,10 @@ internal static class MeshDecimationEngine
                     _cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                EnqueueNode(node);
+                EnqueueNode(node, componentTriangles, componentTargets);
             }
 
-            while (_topology.ActiveTriangleCount > targetTriangles && _queue.TryDequeue(out var collapse, out _))
+            while (_topology.ActiveTriangleCount > targetTriangles && _queue.TryDequeue(out var collapse))
             {
                 if ((_dequeuedCandidates++ & 0x3ff) == 0)
                 {
@@ -104,12 +126,49 @@ internal static class MeshDecimationEngine
                     continue;
                 }
 
-                var affected = PerformCollapse(collapse.Source, collapse.Target, collapse.WedgeMap);
+                if (collapse.NeedsRefinement)
+                {
+                    _refinedEdges++;
+                    if (!TryRefineCollapse(
+                            collapse.Source,
+                            collapse.Target,
+                            out var cost,
+                            out var rejection))
+                    {
+                        CountRejection(rejection);
+                        continue;
+                    }
+
+                    _queue.Enqueue(collapse.Refine(cost));
+                    continue;
+                }
+
+                if (!TryRestoreWedgeMap(source, target, out var wedgeMap))
+                {
+                    CountRejection(CandidateRejection.Topology);
+                    continue;
+                }
+
+                if (!collapse.HasExactCost)
+                {
+                    _evaluatedEdges++;
+                    if (!TryEvaluateCollapse(collapse, wedgeMap, out var cost, out var rejection))
+                    {
+                        CountRejection(rejection);
+                        continue;
+                    }
+
+                    // requeue exact costs so lower bounds cannot hide a cheaper collapse
+                    _queue.Enqueue(collapse.Complete(cost));
+                    continue;
+                }
+
+                PerformCollapse(collapse.Source, collapse.Target, wedgeMap);
                 componentTriangles[component] -= removedTriangles;
                 _collapsedEdges++;
-                foreach (var node in affected.Order())
+                foreach (var node in CopySorted(_affectedNodes, ref _affectedNodeBuffer))
                 {
-                    EnqueueNode(node);
+                    EnqueueNode(node, componentTriangles, componentTargets);
                 }
             }
         }
@@ -136,11 +195,16 @@ internal static class MeshDecimationEngine
             var ratio = reducibleTriangles == 0
                 ? 1d
                 : Math.Min(1d, reducibleTarget / (double)reducibleTriangles);
-            return _topology.Components
-                .Select(component => component.Locked
+            var targets = new int[_topology.Components.Length];
+            for (var index = 0; index < targets.Length; index++)
+            {
+                var component = _topology.Components[index];
+                targets[index] = component.Locked
                     ? component.SourceTriangles
-                    : Math.Max(1, (int)Math.Floor(component.SourceTriangles * ratio)))
-                .ToArray();
+                    : Math.Max(1, (int)Math.Floor(component.SourceTriangles * ratio));
+            }
+
+            return targets;
         }
 
         public MeshDecimationStats BuildStats(int outputTriangles, int outputVertices)
@@ -150,6 +214,8 @@ internal static class MeshDecimationEngine
                 _topology.Input.Positions.Length,
                 outputVertices,
                 _collapsedEdges,
+                _estimatedEdges,
+                _refinedEdges,
                 _evaluatedEdges,
                 _rejectedTopology,
                 _rejectedGeometry,
@@ -158,7 +224,10 @@ internal static class MeshDecimationEngine
                 _topology.LockedComponents,
                 _topology.NonManifoldEdges);
 
-        private void EnqueueNode(int sourceId)
+        private void EnqueueNode(
+            int sourceId,
+            int[] componentTriangles,
+            int[] componentTargets)
         {
             var source = _topology.Nodes[sourceId];
             if (!source.Active || source.SourceLocked)
@@ -166,42 +235,55 @@ internal static class MeshDecimationEngine
                 return;
             }
 
-            foreach (var targetId in source.Edges.Keys.Order())
+            var component = source.ComponentId;
+            if ((uint)component >= (uint)componentTriangles.Length
+                || componentTriangles[component] <= componentTargets[component])
             {
-                _evaluatedEdges++;
-                if ((_evaluatedEdges & 0x3ff) == 0)
+                return;
+            }
+
+            foreach (var targetId in CopySorted(source.Edges, ref _edgeTargetBuffer))
+            {
+                var edge = source.Edges.GetValueOrDefault(targetId);
+                var removedTriangles = edge.TriangleCount;
+                if (removedTriangles <= 0
+                    || componentTriangles[component] - removedTriangles < componentTargets[component])
+                {
+                    continue;
+                }
+
+                _estimatedEdges++;
+                if ((_estimatedEdges & 0x3ff) == 0)
                 {
                     _cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                if (!TryEvaluateCollapse(sourceId, targetId, out var wedgeMap, out var cost, out var rejection))
+                if (!TryAnalyzeCollapse(sourceId, targetId, edge, out var candidate, out var rejection))
                 {
                     CountRejection(rejection);
                     continue;
                 }
 
                 var target = _topology.Nodes[targetId];
-                var collapse = new QueuedCollapse(
+                var collapse = QueuedCollapse.CreateEstimate(
+                    candidate.Cost,
                     sourceId,
                     targetId,
                     source.Revision,
-                    target.Revision,
-                    wedgeMap);
-                _queue.Enqueue(collapse, new CollapsePriority(cost, sourceId, targetId));
+                    target.Revision);
+                _queue.Enqueue(collapse);
             }
         }
 
-        private bool TryEvaluateCollapse(
+        private bool TryAnalyzeCollapse(
             int sourceId,
             int targetId,
-            out WedgeMap wedgeMap,
-            out double cost,
+            TopologyEdge edge,
+            out AnalyticalCandidate candidate,
             out CandidateRejection rejection)
         {
-            wedgeMap = default;
-            cost = 0d;
+            candidate = default;
             rejection = CandidateRejection.Topology;
-
             var source = _topology.Nodes[sourceId];
             var target = _topology.Nodes[targetId];
             if (!source.Active || !target.Active || source.SourceLocked || target.TargetLocked
@@ -210,35 +292,15 @@ internal static class MeshDecimationEngine
                 return false;
             }
 
-            var edge = source.Edges.GetValueOrDefault(targetId);
-            var edgeTriangleCount = edge.TriangleCount;
-            if (edgeTriangleCount < 1 || edgeTriangleCount > MeshDecimationPolicy.MaxEdgeTriangles || edge.IsNonManifold)
-            {
-                return false;
-            }
-
-            Span<int> edgeTriangleBuffer = stackalloc int[MeshDecimationPolicy.MaxEdgeTriangles];
-            var foundEdgeTriangles = GetEdgeTriangles(sourceId, targetId, edgeTriangleBuffer);
-            if (foundEdgeTriangles != edgeTriangleCount)
-            {
-                return false;
-            }
-
-            var edgeTriangles = edgeTriangleBuffer[..foundEdgeTriangles];
-            if (!PreservesProtectedVertices(edgeTriangles)
-                || !TryBuildWedgeMap(source, target, edgeTriangles, out wedgeMap)
-                || !SatisfiesLinkCondition(source, target, edgeTriangles, out var commonNeighbors)
+            var sourceWedgeCount = source.ActiveWedges.Count;
+            if (sourceWedgeCount < 1
+                || sourceWedgeCount > target.ActiveWedges.Count
+                || edge.TriangleCount < 1
+                || edge.TriangleCount > sourceWedgeCount * 2L
+                || edge.IsNonManifold
+                || source.Triangles.Count <= edge.TriangleCount
                 || !PreservesBoundaries(source, target, edge.HasBoundary)
-                || !PreservesSubMeshBoundaries(source, target)
-                || !PreservesValence(source, target, commonNeighbors)
-                || ((edgeTriangleCount > 2 || edge.HasCoincidentLayers)
-                    && !_topology.PreservesMergedEdgeIncidence(sourceId, targetId, wedgeMap)))
-            {
-                return false;
-            }
-
-            var survivingSourceFaces = source.Triangles.Count - edgeTriangles.Length;
-            if (survivingSourceFaces < 1)
+                || !PreservesSubMeshBoundaries(source, target))
             {
                 return false;
             }
@@ -246,11 +308,104 @@ internal static class MeshDecimationEngine
             var localScale = MathF.Max(
                 MathF.Min(source.ReferenceEdgeLength, target.ReferenceEdgeLength),
                 _topology.Scale * 1e-6f);
+            var edgeLengthSquared = Vector3.DistanceSquared(source.Position, target.Position);
+            var maximumEdgeLength = localScale * MeshDecimationPolicy.MaxCollapseEdgeLengthFactor;
+            if (edgeLengthSquared > maximumEdgeLength * maximumEdgeLength)
+            {
+                rejection = CandidateRejection.Geometry;
+                return false;
+            }
+
+            candidate = new AnalyticalCandidate(
+                source,
+                target,
+                edge,
+                localScale,
+                CalculateAnalyticalCost(source, target, edgeLengthSquared));
+            return true;
+        }
+
+        private bool TryRefineCollapse(
+            int sourceId,
+            int targetId,
+            out double cost,
+            out CandidateRejection rejection)
+        {
+            cost = 0d;
+            rejection = CandidateRejection.Topology;
+            var currentEdge = _topology.Nodes[sourceId].Edges.GetValueOrDefault(targetId);
+            if (!TryAnalyzeCollapse(sourceId, targetId, currentEdge, out var candidate, out rejection))
+            {
+                return false;
+            }
+
+            var source = candidate.Source;
+            var target = candidate.Target;
+            var edge = candidate.Edge;
+            var edgeTriangleCount = edge.TriangleCount;
+            var edgeTriangleBuffer = GetBuffer(edgeTriangleCount, ref _edgeTriangleBuffer);
+            var foundEdgeTriangles = GetEdgeTriangles(sourceId, targetId, edgeTriangleBuffer);
+            if (foundEdgeTriangles != edgeTriangleCount)
+            {
+                return false;
+            }
+
+            var edgeTriangles = edgeTriangleBuffer[..foundEdgeTriangles];
+            if (!PreservesRequiredVertices(edgeTriangles)
+                || !SatisfiesLinkCondition(source, target, edgeTriangles, out var commonNeighbors)
+                || !PreservesValence(source, target, commonNeighbors)
+                || !_wedgeAssignments.TryBuild(source, target, edgeTriangles, out var wedgeMap)
+                || ((source.ActiveWedges.Count > 2
+                        || target.ActiveWedges.Count > 2
+                        || edgeTriangleCount > 2
+                        || edge.HasCoincidentLayers)
+                    && !_topology.PreservesMergedTopology(sourceId, targetId, wedgeMap, _validationSource)))
+            {
+                return false;
+            }
+
+            if (!TryEvaluateAttributes(wedgeMap, out var normalPenalty, out var skinningPenalty, out rejection))
+            {
+                return false;
+            }
+
+            var area = Math.Max(source.SurfaceArea, 1e-12d);
+            var localScaleSquared = candidate.LocalScale * candidate.LocalScale;
+            var attributeScale = localScaleSquared * area;
+            cost = candidate.Cost
+                 + (normalPenalty * attributeScale * MeshDecimationPolicy.NormalPenalty)
+                 + (skinningPenalty * attributeScale * MeshDecimationPolicy.SkinningPenalty);
+
+            if (!double.IsFinite(cost))
+            {
+                rejection = CandidateRejection.Geometry;
+                return false;
+            }
+
+            rejection = CandidateRejection.None;
+            return true;
+        }
+
+        private bool TryEvaluateCollapse(
+            in QueuedCollapse collapse,
+            in WedgeMap wedgeMap,
+            out double cost,
+            out CandidateRejection rejection)
+        {
+            cost = 0d;
+            rejection = CandidateRejection.Geometry;
+            var sourceId = collapse.Source;
+            var targetId = collapse.Target;
+            var source = _topology.Nodes[sourceId];
+            var target = _topology.Nodes[targetId];
+            var localScale = MathF.Max(
+                MathF.Min(source.ReferenceEdgeLength, target.ReferenceEdgeLength),
+                _topology.Scale * 1e-6f);
             var geometryPenalty = 0d;
             var uvPenalty = 0d;
-            foreach (var triangleId in source.Triangles.Order())
+            foreach (var triangleId in CopySorted(source.Triangles, ref _triangleBuffer))
             {
-                var triangle = _topology.Triangles[triangleId];
+                ref readonly var triangle = ref _topology.Triangles[triangleId];
                 if (!triangle.Active || triangle.ContainsNode(targetId))
                 {
                     continue;
@@ -265,7 +420,6 @@ internal static class MeshDecimationEngine
                         out var triangleUvPenalty,
                         out var triangleGeometryPenalty))
                 {
-                    rejection = CandidateRejection.Geometry;
                     return false;
                 }
 
@@ -273,34 +427,13 @@ internal static class MeshDecimationEngine
                 geometryPenalty += triangleGeometryPenalty;
             }
 
-            if (!TryEvaluateAttributes(wedgeMap, out var normalPenalty, out var skinningPenalty, out rejection))
-            {
-                return false;
-            }
-
-            var combinedQuadric = source.Quadric + target.Quadric;
-            var quadricError = Math.Max(0d, combinedQuadric.Evaluate(target.Position));
-            var edgeLengthSquared = Vector3.DistanceSquared(source.Position, target.Position);
-            var maximumEdgeLength = localScale * MeshDecimationPolicy.MaxCollapseEdgeLengthFactor;
-            if (edgeLengthSquared > maximumEdgeLength * maximumEdgeLength)
-            {
-                rejection = CandidateRejection.Geometry;
-                return false;
-            }
-
-            var area = Math.Max(source.SurfaceArea, 1e-12d);
             var localScaleSquared = localScale * localScale;
-            var attributeScale = localScaleSquared * area;
-            cost = quadricError
-                 + (edgeLengthSquared * area * MeshDecimationPolicy.EdgeLengthPenalty)
+            cost = collapse.Cost
                  + geometryPenalty
-                 + (normalPenalty * attributeScale * MeshDecimationPolicy.NormalPenalty)
-                 + (skinningPenalty * attributeScale * MeshDecimationPolicy.SkinningPenalty)
                  + (uvPenalty * localScaleSquared * MeshDecimationPolicy.UvPenalty);
 
             if (!double.IsFinite(cost))
             {
-                rejection = CandidateRejection.Geometry;
                 return false;
             }
 
@@ -308,20 +441,49 @@ internal static class MeshDecimationEngine
             return true;
         }
 
-        private bool PreservesProtectedVertices(ReadOnlySpan<int> removedTriangles)
+        private bool TryRestoreWedgeMap(
+            TopologyNode source,
+            TopologyNode target,
+            out WedgeMap wedgeMap)
         {
-            var protectedVertices = _topology.Input.ProtectedVertices;
-            if (protectedVertices == null)
+            wedgeMap = default;
+            var edge = source.Edges.GetValueOrDefault(target.Id);
+            if (edge.TriangleCount < 1)
+            {
+                return false;
+            }
+
+            var edgeTriangles = GetBuffer(edge.TriangleCount, ref _edgeTriangleBuffer);
+            var foundEdgeTriangles = GetEdgeTriangles(source.Id, target.Id, edgeTriangles);
+            return foundEdgeTriangles == edge.TriangleCount
+                && _wedgeAssignments.TryBuild(source, target, edgeTriangles[..foundEdgeTriangles], out wedgeMap);
+        }
+
+        private static double CalculateAnalyticalCost(
+            TopologyNode source,
+            TopologyNode target,
+            float edgeLengthSquared)
+        {
+            var combinedQuadric = source.Quadric + target.Quadric;
+            var quadricError = Math.Max(0d, combinedQuadric.Evaluate(target.Position));
+            var area = Math.Max(source.SurfaceArea, 1e-12d);
+            return quadricError + (edgeLengthSquared * area * MeshDecimationPolicy.EdgeLengthPenalty);
+        }
+
+        private bool PreservesRequiredVertices(ReadOnlySpan<int> removedTriangles)
+        {
+            var requiredVertices = _topology.RequiredVertices;
+            if (requiredVertices == null)
             {
                 return true;
             }
 
             foreach (var triangleId in removedTriangles)
             {
-                var triangle = _topology.Triangles[triangleId];
-                if (!RemainsReferenced(triangle.Render0, protectedVertices, removedTriangles)
-                    || !RemainsReferenced(triangle.Render1, protectedVertices, removedTriangles)
-                    || !RemainsReferenced(triangle.Render2, protectedVertices, removedTriangles))
+                ref readonly var triangle = ref _topology.Triangles[triangleId];
+                if (!RemainsReferenced(triangle.Render0, requiredVertices, removedTriangles)
+                    || !RemainsReferenced(triangle.Render1, requiredVertices, removedTriangles)
+                    || !RemainsReferenced(triangle.Render2, requiredVertices, removedTriangles))
                 {
                     return false;
                 }
@@ -332,10 +494,10 @@ internal static class MeshDecimationEngine
 
         private bool RemainsReferenced(
             int render,
-            IReadOnlyList<bool> protectedVertices,
+            IReadOnlyList<bool> requiredVertices,
             ReadOnlySpan<int> removedTriangles)
         {
-            if (!protectedVertices[render])
+            if (!requiredVertices[render])
             {
                 return true;
             }
@@ -343,7 +505,7 @@ internal static class MeshDecimationEngine
             var node = _topology.Nodes[_topology.VertexNodes[render]];
             foreach (var triangleId in node.Triangles)
             {
-                var triangle = _topology.Triangles[triangleId];
+                ref readonly var triangle = ref _topology.Triangles[triangleId];
                 if (triangle.Active
                     && !removedTriangles.Contains(triangleId)
                     && triangle.ContainsRender(render))
@@ -355,77 +517,6 @@ internal static class MeshDecimationEngine
             return false;
         }
 
-        private bool TryBuildWedgeMap(
-            TopologyNode source,
-            TopologyNode target,
-            ReadOnlySpan<int> edgeTriangles,
-            out WedgeMap map)
-        {
-            map = default;
-            if (source.ActiveWedges.Count == 0
-                || source.ActiveWedges.Count > target.ActiveWedges.Count
-                || source.ActiveWedges.Count > MeshDecimationPolicy.MaxWedgesPerPosition)
-            {
-                return false;
-            }
-
-            Span<int> sources = stackalloc int[MeshDecimationPolicy.MaxWedgesPerPosition];
-            Span<int> targets = stackalloc int[MeshDecimationPolicy.MaxWedgesPerPosition];
-            var count = 0;
-            foreach (var sourceWedge in source.ActiveWedges)
-            {
-                sources[count++] = sourceWedge;
-            }
-
-            if (count == 2 && sources[1] < sources[0])
-            {
-                (sources[0], sources[1]) = (sources[1], sources[0]);
-            }
-
-            for (var sourceIndex = 0; sourceIndex < count; sourceIndex++)
-            {
-                var sourceWedge = sources[sourceIndex];
-                var targetWedge = -1;
-                for (var edgeIndex = 0; edgeIndex < edgeTriangles.Length; edgeIndex++)
-                {
-                    var triangleId = edgeTriangles[edgeIndex];
-                    var triangle = _topology.Triangles[triangleId];
-                    if (!triangle.ContainsRender(sourceWedge))
-                    {
-                        continue;
-                    }
-
-                    var candidate = triangle.GetRenderForNode(target.Id);
-                    if (candidate < 0 || targetWedge >= 0 && targetWedge != candidate)
-                    {
-                        return false;
-                    }
-
-                    targetWedge = candidate;
-                }
-
-                if (targetWedge < 0 || !target.ActiveWedges.Contains(targetWedge))
-                {
-                    return false;
-                }
-
-                for (var i = 0; i < sourceIndex; i++)
-                {
-                    if (targets[i] == targetWedge)
-                    {
-                        return false;
-                    }
-                }
-
-                targets[sourceIndex] = targetWedge;
-            }
-
-            map = count == 1
-                ? new WedgeMap(sources[0], targets[0])
-                : new WedgeMap(sources[0], targets[0], sources[1], targets[1]);
-            return true;
-        }
-
         private int GetEdgeTriangles(int source, int target, Span<int> output)
         {
             var node = _topology.Nodes[source].Triangles.Count <= _topology.Nodes[target].Triangles.Count
@@ -434,7 +525,7 @@ internal static class MeshDecimationEngine
             var count = 0;
             foreach (var triangleId in node.Triangles)
             {
-                var triangle = _topology.Triangles[triangleId];
+                ref readonly var triangle = ref _topology.Triangles[triangleId];
                 if (triangle.Active && triangle.ContainsNode(source) && triangle.ContainsNode(target))
                 {
                     if (count < output.Length)
@@ -457,55 +548,64 @@ internal static class MeshDecimationEngine
             ReadOnlySpan<int> edgeTriangles,
             out int oppositeCount)
         {
-            Span<int> opposites = stackalloc int[MeshDecimationPolicy.MaxEdgeTriangles];
-            oppositeCount = 0;
+            var opposites = GetBuffer(edgeTriangles.Length, ref _oppositeNodeBuffer);
             for (var index = 0; index < edgeTriangles.Length; index++)
             {
                 var triangleId = edgeTriangles[index];
-                var triangle = _topology.Triangles[triangleId];
-                var opposite = triangle.Node0 != source.Id && triangle.Node0 != target.Id
+                ref readonly var triangle = ref _topology.Triangles[triangleId];
+                opposites[index] = triangle.Node0 != source.Id && triangle.Node0 != target.Id
                     ? triangle.Node0
                     : triangle.Node1 != source.Id && triangle.Node1 != target.Id
                         ? triangle.Node1
                         : triangle.Node2;
-                var duplicate = false;
-                for (var i = 0; i < oppositeCount; i++)
-                {
-                    if (opposites[i] == opposite)
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                }
-
-                if (!duplicate)
-                {
-                    opposites[oppositeCount++] = opposite;
-                }
             }
 
-            var sourceEdges = source.Edges;
-            var targetEdges = target.Edges;
-            var edges = sourceEdges.Count <= targetEdges.Count ? sourceEdges : targetEdges;
-            var otherEdges = ReferenceEquals(edges, sourceEdges) ? targetEdges : sourceEdges;
-            var excludedNode = ReferenceEquals(edges, sourceEdges) ? target.Id : source.Id;
+            opposites.Sort();
+            oppositeCount = opposites.Length == 0 ? 0 : 1;
+            for (var index = 1; index < opposites.Length; index++)
+            {
+                oppositeCount += opposites[index] != opposites[index - 1] ? 1 : 0;
+            }
+
+            if (source.Edges.Count <= target.Edges.Count)
+            {
+                return HasExpectedCommonNeighbors(
+                    source.Edges,
+                    target.Edges,
+                    target.Id,
+                    oppositeCount);
+            }
+
+            return HasExpectedCommonNeighbors(
+                target.Edges,
+                source.Edges,
+                source.Id,
+                oppositeCount);
+        }
+
+        private static bool HasExpectedCommonNeighbors(
+            in TopologyEdgeMap edges,
+            in TopologyEdgeMap otherEdges,
+            int excludedNode,
+            int expectedCount)
+        {
             var commonNeighbors = 0;
             foreach (var neighbor in edges.Keys)
             {
                 if (neighbor != excludedNode && otherEdges.ContainsKey(neighbor))
                 {
                     commonNeighbors++;
-                    if (commonNeighbors > oppositeCount)
+                    if (commonNeighbors > expectedCount)
                     {
                         return false;
                     }
                 }
             }
 
-            return commonNeighbors == oppositeCount;
+            return commonNeighbors == expectedCount;
         }
 
-        private bool PreservesBoundaries(TopologyNode source, TopologyNode target, bool boundaryEdge)
+        private static bool PreservesBoundaries(TopologyNode source, TopologyNode target, bool boundaryEdge)
             => !source.IsBoundary || target.IsBoundary && boundaryEdge;
 
         private static bool PreservesSubMeshBoundaries(TopologyNode source, TopologyNode target)
@@ -519,7 +619,7 @@ internal static class MeshDecimationEngine
         }
 
         private bool TryEvaluateTriangleChange(
-            TopologyTriangle triangle,
+            in TopologyTriangle triangle,
             int source,
             int target,
             in WedgeMap wedgeMap,
@@ -568,6 +668,21 @@ internal static class MeshDecimationEngine
                 * localScale
                 * triangle.CurrentArea
                 * 0.001d;
+            if (_topology.Input.ClearanceConstraint is { } clearanceConstraint)
+            {
+                if (!clearanceConstraint.TryEvaluate(
+                        triangle.Id,
+                        p0,
+                        p1,
+                        p2,
+                        triangle.CurrentArea,
+                        out var clearancePenalty))
+                {
+                    return false;
+                }
+
+                geometryPenalty += clearancePenalty;
+            }
 
             var textureCoordinates = _topology.Input.TextureCoordinates;
             if (textureCoordinates == null)
@@ -575,9 +690,10 @@ internal static class MeshDecimationEngine
                 return true;
             }
 
-            var render0 = triangle.Node0 == source ? wedgeMap.Map(triangle.Render0) : triangle.Render0;
-            var render1 = triangle.Node1 == source ? wedgeMap.Map(triangle.Render1) : triangle.Render1;
-            var render2 = triangle.Node2 == source ? wedgeMap.Map(triangle.Render2) : triangle.Render2;
+            var sourceCorner = triangle.Node0 == source ? 0 : triangle.Node1 == source ? 1 : 2;
+            var render0 = sourceCorner == 0 ? wedgeMap.Map(triangle.Render0) : triangle.Render0;
+            var render1 = sourceCorner == 1 ? wedgeMap.Map(triangle.Render1) : triangle.Render1;
+            var render2 = sourceCorner == 2 ? wedgeMap.Map(triangle.Render2) : triangle.Render2;
             var newUvArea = MeshTopology.SignedUvArea(
                 textureCoordinates[render0],
                 textureCoordinates[render1],
@@ -600,9 +716,8 @@ internal static class MeshDecimationEngine
             }
 
             if (!PreservesUvEdges(
-                    textureCoordinates[triangle.Render0],
-                    textureCoordinates[triangle.Render1],
-                    textureCoordinates[triangle.Render2],
+                    sourceCorner,
+                    _topology.CurrentUvEdgeLengths![triangle.Id],
                     textureCoordinates[render0],
                     textureCoordinates[render1],
                     textureCoordinates[render2]))
@@ -615,26 +730,30 @@ internal static class MeshDecimationEngine
         }
 
         private static bool PreservesUvEdges(
-            Vector2 old0,
-            Vector2 old1,
-            Vector2 old2,
+            int sourceCorner,
+            Vector3 currentLengths,
             Vector2 next0,
             Vector2 next1,
             Vector2 next2)
-            => PreservesUvEdge(old0, old1, next0, next1)
-            && PreservesUvEdge(old1, old2, next1, next2)
-            && PreservesUvEdge(old2, old0, next2, next0);
+            => sourceCorner switch
+            {
+                0 => PreservesUvEdge(currentLengths.X, next0, next1)
+                    && PreservesUvEdge(currentLengths.Z, next2, next0),
+                1 => PreservesUvEdge(currentLengths.X, next0, next1)
+                    && PreservesUvEdge(currentLengths.Y, next1, next2),
+                _ => PreservesUvEdge(currentLengths.Y, next1, next2)
+                    && PreservesUvEdge(currentLengths.Z, next2, next0),
+            };
 
-        private static bool PreservesUvEdge(Vector2 old0, Vector2 old1, Vector2 next0, Vector2 next1)
+        private static bool PreservesUvEdge(float currentLength, Vector2 next0, Vector2 next1)
         {
-            var oldLength = Vector2.Distance(old0, old1);
-            if (!float.IsFinite(oldLength) || oldLength <= 1e-8f)
+            if (!float.IsFinite(currentLength) || currentLength <= 1e-8f)
             {
                 return true;
             }
 
             var nextLength = Vector2.Distance(next0, next1);
-            var ratio = nextLength / oldLength;
+            var ratio = nextLength / currentLength;
             return float.IsFinite(ratio)
                 && ratio >= MeshDecimationPolicy.MinUvEdgeRatio
                 && ratio <= MeshDecimationPolicy.MaxUvEdgeRatio;
@@ -651,8 +770,8 @@ internal static class MeshDecimationEngine
             rejection = CandidateRejection.None;
             for (var pair = 0; pair < wedgeMap.Count; pair++)
             {
-                var source = pair == 0 ? wedgeMap.Source0 : wedgeMap.Source1;
-                var target = pair == 0 ? wedgeMap.Target0 : wedgeMap.Target1;
+                var source = wedgeMap.SourceAt(pair);
+                var target = wedgeMap.TargetAt(pair);
                 if (_topology.Input.Normals != null)
                 {
                     var sourceNormal = _topology.Input.Normals[source];
@@ -688,18 +807,26 @@ internal static class MeshDecimationEngine
             return true;
         }
 
-        private HashSet<int> PerformCollapse(int sourceId, int targetId, in WedgeMap wedgeMap)
+        private void PerformCollapse(int sourceId, int targetId, in WedgeMap wedgeMap)
         {
             var source = _topology.Nodes[sourceId];
             var target = _topology.Nodes[targetId];
-            var affected = new HashSet<int>(source.Edges.Keys);
-            affected.UnionWith(target.Edges.Keys);
+            var affected = _affectedNodes;
+            affected.Clear();
+            foreach (var neighbor in source.Edges.Keys)
+            {
+                affected.Add(neighbor);
+            }
+            foreach (var neighbor in target.Edges.Keys)
+            {
+                affected.Add(neighbor);
+            }
             affected.Add(sourceId);
             affected.Add(targetId);
 
-            foreach (var triangleId in source.Triangles.Order().ToArray())
+            foreach (var triangleId in CopySorted(source.Triangles, ref _triangleBuffer))
             {
-                var triangle = _topology.Triangles[triangleId];
+                ref var triangle = ref _topology.Triangles[triangleId];
                 if (!triangle.Active)
                 {
                     continue;
@@ -710,14 +837,11 @@ internal static class MeshDecimationEngine
                 _topology.Nodes[triangle.Node2].Triangles.Remove(triangleId);
 
                 triangle.ReplaceNode(sourceId, targetId, wedgeMap);
+                var p0 = _topology.Nodes[triangle.Node0].Position;
+                var p1 = _topology.Nodes[triangle.Node1].Position;
+                var p2 = _topology.Nodes[triangle.Node2].Position;
                 if (triangle.Node0 == triangle.Node1 || triangle.Node1 == triangle.Node2 || triangle.Node2 == triangle.Node0
-                    || !MeshTopology.TryCalculateFace(
-                        _topology.Nodes[triangle.Node0].Position,
-                        _topology.Nodes[triangle.Node1].Position,
-                        _topology.Nodes[triangle.Node2].Position,
-                        _topology.AreaEpsilon,
-                        out var normal,
-                        out var area))
+                    || !MeshTopology.TryCalculateFace(p0, p1, p2, _topology.AreaEpsilon, out var normal, out var area))
                 {
                     triangle.Active = false;
                     _topology.ActiveTriangleCount--;
@@ -726,12 +850,13 @@ internal static class MeshDecimationEngine
 
                 triangle.CurrentNormal = normal;
                 triangle.CurrentArea = area;
-                if (_topology.Input.TextureCoordinates != null)
+                if (_topology.Input.TextureCoordinates is { } textureCoordinates)
                 {
-                    triangle.CurrentUvArea = MeshTopology.SignedUvArea(
-                        _topology.Input.TextureCoordinates[triangle.Render0],
-                        _topology.Input.TextureCoordinates[triangle.Render1],
-                        _topology.Input.TextureCoordinates[triangle.Render2]);
+                    var uv0 = textureCoordinates[triangle.Render0];
+                    var uv1 = textureCoordinates[triangle.Render1];
+                    var uv2 = textureCoordinates[triangle.Render2];
+                    triangle.CurrentUvArea = MeshTopology.SignedUvArea(uv0, uv1, uv2);
+                    _topology.CurrentUvEdgeLengths![triangleId] = MeshTopology.CalculateUvEdgeLengths(uv0, uv1, uv2);
                 }
 
                 _topology.Nodes[triangle.Node0].Triangles.Add(triangleId);
@@ -757,7 +882,38 @@ internal static class MeshDecimationEngine
                 _topology.Nodes[nodeId].Revision++;
             }
 
-            return affected;
+        }
+
+        private static ReadOnlySpan<int> CopySorted(ICollection<int> values, ref int[] buffer)
+        {
+            var sorted = GetBuffer(values.Count, ref buffer);
+            values.CopyTo(buffer, 0);
+            sorted.Sort();
+            return sorted;
+        }
+
+        private static ReadOnlySpan<int> CopySorted(in TopologyTriangleSet values, ref int[] buffer)
+        {
+            var sorted = GetBuffer(values.Count, ref buffer);
+            values.CopySortedTo(sorted);
+            return sorted;
+        }
+
+        private static ReadOnlySpan<int> CopySorted(in TopologyEdgeMap values, ref int[] buffer)
+        {
+            var sorted = GetBuffer(values.Count, ref buffer);
+            values.CopySortedKeysTo(sorted);
+            return sorted;
+        }
+
+        private static Span<int> GetBuffer(int count, ref int[] buffer)
+        {
+            if (buffer.Length < count)
+            {
+                Array.Resize(ref buffer, Math.Max(count, buffer.Length * 2));
+            }
+
+            return buffer.AsSpan(0, count);
         }
 
         private void CountRejection(CandidateRejection rejection)
@@ -789,37 +945,10 @@ internal static class MeshDecimationEngine
         Skinning,
     }
 
-    private readonly record struct QueuedCollapse(
-        int Source,
-        int Target,
-        int SourceRevision,
-        int TargetRevision,
-        WedgeMap WedgeMap);
-
-    private readonly record struct CollapsePriority(double Cost, int Source, int Target) : IComparable<CollapsePriority>
-    {
-        public static bool operator <(CollapsePriority left, CollapsePriority right)
-            => left.CompareTo(right) < 0;
-
-        public static bool operator <=(CollapsePriority left, CollapsePriority right)
-            => left.CompareTo(right) <= 0;
-
-        public static bool operator >(CollapsePriority left, CollapsePriority right)
-            => left.CompareTo(right) > 0;
-
-        public static bool operator >=(CollapsePriority left, CollapsePriority right)
-            => left.CompareTo(right) >= 0;
-
-        public int CompareTo(CollapsePriority other)
-        {
-            var comparison = Cost.CompareTo(other.Cost);
-            if (comparison != 0)
-            {
-                return comparison;
-            }
-
-            comparison = Source.CompareTo(other.Source);
-            return comparison != 0 ? comparison : Target.CompareTo(other.Target);
-        }
-    }
+    private readonly record struct AnalyticalCandidate(
+        TopologyNode Source,
+        TopologyNode Target,
+        TopologyEdge Edge,
+        float LocalScale,
+        double Cost);
 }

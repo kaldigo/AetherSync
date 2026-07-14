@@ -56,8 +56,6 @@ public class PlayerPerformanceConfig : ILightlessConfiguration
     public bool ShowBatchModelDecimationWarning { get; set; } = ModelDecimationDefaults.ShowBatchDecimationWarning;
     public bool KeepOriginalModelFiles { get; set; } = ModelDecimationDefaults.KeepOriginalModelFiles;
     public bool SkipModelDecimationForPreferredPairs { get; set; } = ModelDecimationDefaults.SkipPreferredPairs;
-    public int ModelQueueWorkerCount { get; set; } = OptimizationQueueThresholds.Defaults.ModelQueueWorkerCount;
-    public int ModelDecimationConcurrency { get; set; } = OptimizationQueueThresholds.Defaults.ModelDecimationConcurrency;
     public bool ModelDecimationAllowBody { get; set; } = ModelDecimationDefaults.AllowBody;
     public bool ModelDecimationAllowFaceHead { get; set; } = ModelDecimationDefaults.AllowFaceHead;
     public bool ModelDecimationAllowTail { get; set; } = ModelDecimationDefaults.AllowTail;

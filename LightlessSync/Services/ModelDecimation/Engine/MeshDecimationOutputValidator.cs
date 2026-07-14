@@ -4,6 +4,10 @@ namespace LightlessSync.Services.ModelDecimation.Engine;
 
 internal static class MeshDecimationOutputValidator
 {
+    private static readonly IComparer<EdgeKey> EdgeOrder = Comparer<EdgeKey>.Create(static (left, right) => left.Compare(right));
+    private static readonly IComparer<TopologyTriangleKey> TriangleOrder = Comparer<TopologyTriangleKey>.Create(static (left, right) => left.Compare(right));
+    private static readonly IComparer<LayerTriangle> LayerOrder = Comparer<LayerTriangle>.Create(static (left, right) => left.Compare(right));
+
     public static bool TryValidate(MeshDecimationInput input, IReadOnlyList<int[]> output, out string? reason)
     {
         if (!MeshTopology.TryCreate(input, out var sourceTopology, out reason))
@@ -11,13 +15,43 @@ internal static class MeshDecimationOutputValidator
             return false;
         }
 
-        return TryValidate(input, output, sourceTopology, out reason);
+        return TryValidate(input, output, CaptureSource(sourceTopology), out reason);
     }
 
-    private static bool TryValidate(
+    public static SourceSnapshot CaptureSource(MeshTopology sourceTopology)
+    {
+        var nodeComponents = new int[sourceTopology.Nodes.Length];
+        for (var node = 0; node < nodeComponents.Length; node++)
+        {
+            nodeComponents[node] = sourceTopology.Nodes[node].ComponentId;
+        }
+
+        var (subMeshLayerLimits, componentLayerLimits) = BuildLayerLimits(
+            sourceTopology.Triangles,
+            nodeComponents,
+            sourceTopology.ActiveTriangleCount);
+        var edgeFallbackLimits = new int[nodeComponents.Length];
+        for (var node = 0; node < edgeFallbackLimits.Length; node++)
+        {
+            edgeFallbackLimits[node] = componentLayerLimits.GetValueOrDefault(nodeComponents[node], 1) * 2;
+        }
+
+        var edgeLimits = CaptureExceptionalEdgeCounts(sourceTopology.Nodes, edgeFallbackLimits);
+
+        return new SourceSnapshot(
+            sourceTopology.VertexNodes,
+            edgeLimits,
+            edgeFallbackLimits,
+            nodeComponents,
+            subMeshLayerLimits,
+            sourceTopology.RequiredVertices,
+            sourceTopology.AreaEpsilon);
+    }
+
+    public static bool TryValidate(
         MeshDecimationInput input,
         IReadOnlyList<int[]> output,
-        MeshTopology sourceTopology,
+        SourceSnapshot source,
         out string? reason)
     {
         if (output.Count != input.SubMeshIndices.Length)
@@ -26,18 +60,27 @@ internal static class MeshDecimationOutputValidator
             return false;
         }
 
-        var vertexNodes = sourceTopology.VertexNodes;
-        var sourceEdges = CountEdges(sourceTopology.Triangles);
-        var nodeComponents = BuildNodeComponents(sourceTopology.Nodes.Length, sourceEdges.Keys);
-        var (subMeshLayerLimits, componentLayerLimits) = BuildLayerLimits(sourceTopology.Triangles, nodeComponents);
-        var outputEdges = new Dictionary<EdgeKey, int>();
-        var outputTriangles = new Dictionary<SubMeshTriangleKey, int>();
-        var requiredProtectedVertices = sourceTopology.RequiredProtectedVertices;
-        var referencedVertices = requiredProtectedVertices != null ? new HashSet<int>() : null;
+        var outputTriangleCount = 0;
+        var maximumSubMeshTriangles = 0;
+        foreach (var indices in output)
+        {
+            var triangleCount = indices.Length / 3;
+            outputTriangleCount += triangleCount;
+            maximumSubMeshTriangles = Math.Max(maximumSubMeshTriangles, triangleCount);
+        }
+
+        var outputEdges = new EdgeKey[outputTriangleCount * 3];
+        var outputTriangles = new TopologyTriangleKey[maximumSubMeshTriangles];
+        var edgeCount = 0;
+        var requiredVertices = source.RequiredVertices;
+        var referencedVertices = requiredVertices != null
+            ? new bool[input.Positions.Length]
+            : null;
 
         for (var subMesh = 0; subMesh < output.Count; subMesh++)
         {
             var indices = output[subMesh];
+            var triangleCount = 0;
             if (indices.Length % 3 != 0)
             {
                 reason = $"Output submesh {subMesh} is not triangulated.";
@@ -57,15 +100,15 @@ internal static class MeshDecimationOutputValidator
                     return false;
                 }
 
-                var node0 = vertexNodes[render0];
-                var node1 = vertexNodes[render1];
-                var node2 = vertexNodes[render2];
+                var node0 = source.VertexNodes[render0];
+                var node1 = source.VertexNodes[render1];
+                var node2 = source.VertexNodes[render2];
                 if (node0 == node1 || node1 == node2 || node2 == node0
                     || !MeshTopology.TryCalculateFace(
                         input.Positions[render0],
                         input.Positions[render1],
                         input.Positions[render2],
-                        sourceTopology.AreaEpsilon,
+                        source.AreaEpsilon,
                         out _,
                         out _))
                 {
@@ -73,43 +116,65 @@ internal static class MeshDecimationOutputValidator
                     return false;
                 }
 
-                var triangle = new SubMeshTriangleKey(subMesh, node0, node1, node2);
-                var component = nodeComponents[triangle.Low];
-                var layerLimit = subMeshLayerLimits.GetValueOrDefault((subMesh, component), 1);
-                if (!IncrementWithinLimit(outputTriangles, triangle, layerLimit))
+                outputTriangles[triangleCount++] = new TopologyTriangleKey(node0, node1, node2);
+                outputEdges[edgeCount++] = new EdgeKey(node0, node1);
+                outputEdges[edgeCount++] = new EdgeKey(node1, node2);
+                outputEdges[edgeCount++] = new EdgeKey(node2, node0);
+                if (referencedVertices != null)
+                {
+                    referencedVertices[render0] = true;
+                    referencedVertices[render1] = true;
+                    referencedVertices[render2] = true;
+                }
+            }
+
+            Array.Sort(outputTriangles, 0, triangleCount, TriangleOrder);
+            for (var index = 0; index < triangleCount;)
+            {
+                var triangle = outputTriangles[index];
+                var count = 0;
+                do
+                {
+                    count++;
+                    index++;
+                } while (index < triangleCount && outputTriangles[index] == triangle);
+
+                var component = source.NodeComponents[triangle.Low];
+                var layerLimit = source.SubMeshLayerLimits.GetValueOrDefault((subMesh, component), 1);
+                if (count > layerLimit)
                 {
                     reason = $"Output submesh {subMesh} introduced duplicate geometry.";
                     return false;
                 }
-
-                AddEdge(outputEdges, node0, node1);
-                AddEdge(outputEdges, node1, node2);
-                AddEdge(outputEdges, node2, node0);
-                referencedVertices?.Add(render0);
-                referencedVertices?.Add(render1);
-                referencedVertices?.Add(render2);
             }
         }
 
-        foreach (var (edge, count) in outputEdges)
+        Array.Sort(outputEdges, 0, edgeCount, EdgeOrder);
+        for (var index = 0; index < edgeCount;)
         {
-            sourceEdges.TryGetValue(edge, out var sourceCount);
-            var layerLimit = componentLayerLimits.GetValueOrDefault(nodeComponents[edge.Low], 1);
-            if (count > Math.Max(sourceCount, layerLimit * 2))
+            var edge = outputEdges[index];
+            var count = 0;
+            do
+            {
+                count++;
+                index++;
+            } while (index < edgeCount && outputEdges[index] == edge);
+
+            if (count > source.EdgeLimits.GetValueOrDefault(edge, source.EdgeFallbackLimits[edge.Low]))
             {
                 reason = "Decimation introduced a nonmanifold edge.";
                 return false;
             }
         }
 
-        if (requiredProtectedVertices != null)
+        if (requiredVertices != null)
         {
-            for (var vertex = 0; vertex < requiredProtectedVertices.Length; vertex++)
+            for (var vertex = 0; vertex < requiredVertices.Length; vertex++)
             {
-                if (requiredProtectedVertices[vertex]
-                    && !referencedVertices!.Contains(vertex))
+                if (requiredVertices[vertex]
+                    && !referencedVertices![vertex])
                 {
-                    reason = "Decimation removed a protected vertex.";
+                    reason = "Decimation removed a required vertex.";
                     return false;
                 }
             }
@@ -119,114 +184,100 @@ internal static class MeshDecimationOutputValidator
         return true;
     }
 
-    private static Dictionary<EdgeKey, int> CountEdges(IEnumerable<TopologyTriangle> triangles)
+    internal sealed class SourceSnapshot(
+        int[] vertexNodes,
+        Dictionary<EdgeKey, int> edgeLimits,
+        int[] edgeFallbackLimits,
+        int[] nodeComponents,
+        Dictionary<(int SubMesh, int Component), int> subMeshLayerLimits,
+        bool[]? requiredVertices,
+        float areaEpsilon)
+    {
+        public int[] VertexNodes { get; } = vertexNodes;
+        public Dictionary<EdgeKey, int> EdgeLimits { get; } = edgeLimits;
+        public int[] EdgeFallbackLimits { get; } = edgeFallbackLimits;
+        public int[] NodeComponents { get; } = nodeComponents;
+        public Dictionary<(int SubMesh, int Component), int> SubMeshLayerLimits { get; } = subMeshLayerLimits;
+        public bool[]? RequiredVertices { get; } = requiredVertices;
+        public float AreaEpsilon { get; } = areaEpsilon;
+    }
+
+    private static Dictionary<EdgeKey, int> CaptureExceptionalEdgeCounts(
+        IReadOnlyList<TopologyNode> nodes,
+        IReadOnlyList<int> fallbackLimits)
     {
         var counts = new Dictionary<EdgeKey, int>();
-        foreach (var triangle in triangles)
+        for (var low = 0; low < nodes.Count; low++)
         {
-            if (!triangle.Active)
+            foreach (var (high, incidence) in nodes[low].Edges)
             {
-                continue;
+                if (low < high && incidence.TriangleCount > fallbackLimits[low])
+                {
+                    counts.Add(new EdgeKey(low, high), incidence.TriangleCount);
+                }
             }
-
-            AddEdge(counts, triangle.Node0, triangle.Node1);
-            AddEdge(counts, triangle.Node1, triangle.Node2);
-            AddEdge(counts, triangle.Node2, triangle.Node0);
         }
 
         return counts;
     }
 
-    private static int[] BuildNodeComponents(int nodeCount, IEnumerable<EdgeKey> edges)
-    {
-        var parents = Enumerable.Range(0, nodeCount).ToArray();
-        foreach (var edge in edges)
-        {
-            var left = Find(edge.Low);
-            var right = Find(edge.High);
-            if (left != right)
-            {
-                parents[right] = left;
-            }
-        }
-
-        for (var node = 0; node < parents.Length; node++)
-        {
-            parents[node] = Find(node);
-        }
-
-        return parents;
-
-        int Find(int node)
-        {
-            var root = node;
-            while (parents[root] != root)
-            {
-                root = parents[root];
-            }
-
-            while (parents[node] != node)
-            {
-                var next = parents[node];
-                parents[node] = root;
-                node = next;
-            }
-
-            return root;
-        }
-    }
-
     private static (
         Dictionary<(int SubMesh, int Component), int> SubMeshes,
-        Dictionary<int, int> Components) BuildLayerLimits(IEnumerable<TopologyTriangle> triangles, IReadOnlyList<int> nodeComponents)
+        Dictionary<int, int> Components) BuildLayerLimits(
+        TopologyTriangle[] triangles,
+        IReadOnlyList<int> nodeComponents,
+        int triangleCount)
     {
         var subMeshes = new Dictionary<(int, int), int>();
         var components = new Dictionary<int, int>();
-        var subMeshTriangles = new Dictionary<SubMeshTriangleKey, int>();
-        var componentTriangles = new Dictionary<(int Component, int Low, int Middle, int High), int>();
-        foreach (var triangle in triangles)
+        var layerTriangles = new LayerTriangle[triangleCount];
+        var count = 0;
+        foreach (ref readonly var triangle in triangles.AsSpan())
         {
             if (!triangle.Active)
             {
                 continue;
             }
 
-            var triangleKey = new SubMeshTriangleKey(triangle.SubMesh, triangle.Node0, triangle.Node1, triangle.Node2);
-            var subMeshTriangleCount = subMeshTriangles.GetValueOrDefault(triangleKey) + 1;
-            subMeshTriangles[triangleKey] = subMeshTriangleCount;
+            layerTriangles[count++] = new LayerTriangle(
+                nodeComponents[triangle.Node0],
+                triangle.SubMesh,
+                triangle.Node0,
+                triangle.Node1,
+                triangle.Node2);
+        }
 
-            var component = nodeComponents[triangleKey.Low];
-            var key = (triangle.SubMesh, component);
-            subMeshes[key] = Math.Max(subMeshes.GetValueOrDefault(key, 1), subMeshTriangleCount);
+        Array.Sort(layerTriangles, 0, count, LayerOrder);
+        for (var index = 0; index < count;)
+        {
+            var geometry = layerTriangles[index];
+            var componentCount = 0;
+            while (index < count && layerTriangles[index].HasSameGeometry(geometry))
+            {
+                var subMesh = layerTriangles[index].SubMesh;
+                var subMeshCount = 0;
+                while (index < count
+                    && layerTriangles[index].HasSameGeometry(geometry)
+                    && layerTriangles[index].SubMesh == subMesh)
+                {
+                    subMeshCount++;
+                    index++;
+                }
 
-            var componentTriangle = (component, triangleKey.Low, triangleKey.Middle, triangleKey.High);
-            var componentCount = componentTriangles.GetValueOrDefault(componentTriangle) + 1;
-            componentTriangles[componentTriangle] = componentCount;
-            components[component] = Math.Max(components.GetValueOrDefault(component, 1), componentCount);
+                componentCount += subMeshCount;
+                var key = (subMesh, geometry.Component);
+                subMeshes[key] = Math.Max(subMeshes.GetValueOrDefault(key, 1), subMeshCount);
+            }
+
+            components[geometry.Component] = Math.Max(
+                components.GetValueOrDefault(geometry.Component, 1),
+                componentCount);
         }
 
         return (subMeshes, components);
     }
 
-    private static void AddEdge(Dictionary<EdgeKey, int> counts, int left, int right)
-    {
-        var edge = new EdgeKey(left, right);
-        counts.TryGetValue(edge, out var count);
-        counts[edge] = count + 1;
-    }
-
-    private static bool IncrementWithinLimit<TKey>(
-        Dictionary<TKey, int> output,
-        TKey key,
-        int limit)
-        where TKey : notnull
-    {
-        output.TryGetValue(key, out var outputCount);
-        output[key] = ++outputCount;
-        return outputCount <= limit;
-    }
-
-    private readonly record struct EdgeKey
+    internal readonly record struct EdgeKey
     {
         public EdgeKey(int left, int right)
         {
@@ -236,23 +287,41 @@ internal static class MeshDecimationOutputValidator
 
         public int Low { get; }
         public int High { get; }
+
+        public int Compare(EdgeKey other)
+        {
+            var comparison = Low.CompareTo(other.Low);
+            return comparison != 0 ? comparison : High.CompareTo(other.High);
+        }
     }
 
-    private readonly record struct SubMeshTriangleKey
+    private readonly record struct LayerTriangle
     {
-        public SubMeshTriangleKey(int subMesh, int first, int second, int third)
+        public LayerTriangle(int component, int subMesh, int first, int second, int third)
         {
-            Span<int> nodes = stackalloc[] { first, second, third };
-            nodes.Sort();
+            Component = component;
             SubMesh = subMesh;
-            Low = nodes[0];
-            Middle = nodes[1];
-            High = nodes[2];
+            Geometry = new TopologyTriangleKey(first, second, third);
         }
 
+        public int Component { get; }
         public int SubMesh { get; }
-        public int Low { get; }
-        public int Middle { get; }
-        public int High { get; }
+        public TopologyTriangleKey Geometry { get; }
+
+        public bool HasSameGeometry(LayerTriangle other)
+            => Component == other.Component
+            && Geometry == other.Geometry;
+
+        public int Compare(LayerTriangle other)
+        {
+            var comparison = Component.CompareTo(other.Component);
+            if (comparison != 0)
+            {
+                return comparison;
+            }
+
+            comparison = Geometry.Compare(other.Geometry);
+            return comparison != 0 ? comparison : SubMesh.CompareTo(other.SubMesh);
+        }
     }
 }

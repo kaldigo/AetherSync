@@ -4,25 +4,19 @@ namespace LightlessSync.Services;
 
 public readonly record struct OptimizationQueueThresholds(
     int TextureQueueWorkerCount,
-    int ModelQueueWorkerCount,
     int TextureDownscaleConcurrency,
-    int TextureCompressionConcurrency,
-    int ModelDecimationConcurrency)
+    int TextureCompressionConcurrency)
 {
     public static OptimizationQueueThresholds Defaults { get; } = new(
         TextureQueueWorkerCount: 3,
-        ModelQueueWorkerCount: 2,
         TextureDownscaleConcurrency: 4,
-        TextureCompressionConcurrency: 2,
-        ModelDecimationConcurrency: 2);
+        TextureCompressionConcurrency: 2);
 
     public OptimizationQueueThresholds Sanitize()
         => new(
             TextureQueueWorkerCount: Math.Max(1, TextureQueueWorkerCount),
-            ModelQueueWorkerCount: Math.Max(1, ModelQueueWorkerCount),
             TextureDownscaleConcurrency: Math.Max(1, TextureDownscaleConcurrency),
-            TextureCompressionConcurrency: Math.Max(1, TextureCompressionConcurrency),
-            ModelDecimationConcurrency: Math.Max(1, ModelDecimationConcurrency));
+            TextureCompressionConcurrency: Math.Max(1, TextureCompressionConcurrency));
 }
 
 public sealed class OptimizationQueueThresholdService : IDisposable
@@ -122,9 +116,7 @@ public sealed class OptimizationQueueThresholdService : IDisposable
         var config = _performanceConfigService.Current;
         return new OptimizationQueueThresholds(
             TextureQueueWorkerCount: config.TextureQueueWorkerCount,
-            ModelQueueWorkerCount: config.ModelQueueWorkerCount,
             TextureDownscaleConcurrency: config.TextureDownscaleConcurrency,
-            TextureCompressionConcurrency: config.TextureCompressionConcurrency,
-            ModelDecimationConcurrency: config.ModelDecimationConcurrency).Sanitize();
+            TextureCompressionConcurrency: config.TextureCompressionConcurrency).Sanitize();
     }
 }

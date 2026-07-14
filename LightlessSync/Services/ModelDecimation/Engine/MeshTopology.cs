@@ -5,46 +5,48 @@ namespace LightlessSync.Services.ModelDecimation.Engine;
 
 internal sealed class MeshTopology
 {
-    private readonly MeshDecimationInput _input;
+    private readonly Dictionary<int, EdgeIncidence> _edgeIncidences = [];
+    private readonly Dictionary<int, EdgeIncidence> _mergedEdges = [];
+    private readonly Dictionary<(int SubMesh, TopologyTriangleKey Geometry), int> _mergedTriangles = [];
 
     private MeshTopology(
         MeshDecimationInput input,
         TopologyNode[] nodes,
         TopologyTriangle[] triangles,
+        Vector3[]? currentUvEdgeLengths,
         int[] vertexNodes,
         int sourceTriangleCount,
         int activeTriangleCount,
-        float averageEdgeLength,
         float scale,
         int nonManifoldEdges,
-        bool[]? requiredProtectedVertices)
+        bool[]? requiredVertices)
     {
-        _input = input;
+        Input = input;
         Nodes = nodes;
         Triangles = triangles;
+        CurrentUvEdgeLengths = currentUvEdgeLengths;
         VertexNodes = vertexNodes;
         SourceTriangleCount = sourceTriangleCount;
         ActiveTriangleCount = activeTriangleCount;
-        AverageEdgeLength = averageEdgeLength;
         Scale = scale;
         AreaEpsilon = MathF.Max(scale * scale * 1e-12f, 1e-16f);
         NonManifoldEdges = nonManifoldEdges;
-        RequiredProtectedVertices = requiredProtectedVertices;
+        RequiredVertices = requiredVertices;
     }
 
     public TopologyNode[] Nodes { get; }
     public TopologyTriangle[] Triangles { get; }
+    public Vector3[]? CurrentUvEdgeLengths { get; }
     public int[] VertexNodes { get; }
     public int SourceTriangleCount { get; }
     public int ActiveTriangleCount { get; set; }
-    public float AverageEdgeLength { get; }
     public float Scale { get; }
     public float AreaEpsilon { get; }
     public int LockedComponents { get; private set; }
     public int NonManifoldEdges { get; }
-    public bool[]? RequiredProtectedVertices { get; }
+    public bool[]? RequiredVertices { get; }
     public TopologyComponent[] Components { get; private set; } = [];
-    public MeshDecimationInput Input => _input;
+    public MeshDecimationInput Input { get; }
 
     public static bool TryCreate(MeshDecimationInput input, out MeshTopology topology, out string? reason)
     {
@@ -57,10 +59,14 @@ internal sealed class MeshTopology
         }
 
         var positions = input.Positions;
+        var protectedVertices = input.ProtectedVertices;
         var nodeLookup = new Dictionary<PositionKey, int>(positions.Length);
-        var nodeWedges = new List<List<int>>();
-        var nodePositions = new List<Vector3>();
+        var nodeFirstWedges = new int[positions.Length];
+        var nodeWedgeCounts = new int[positions.Length];
+        var nextWedges = new int[positions.Length];
+        var nodePositions = new Vector3[positions.Length];
         var vertexNodes = new int[positions.Length];
+        var nodeCount = 0;
         var min = new Vector3(float.MaxValue);
         var max = new Vector3(float.MinValue);
 
@@ -76,35 +82,36 @@ internal sealed class MeshTopology
             min = Vector3.Min(min, position);
             max = Vector3.Max(max, position);
             var key = new PositionKey(position.X, position.Y, position.Z);
-            if (!nodeLookup.TryGetValue(key, out var node))
+            ref var node = ref CollectionsMarshal.GetValueRefOrAddDefault(nodeLookup, key, out var exists);
+            if (!exists)
             {
-                node = nodeWedges.Count;
-                nodeLookup.Add(key, node);
-                nodeWedges.Add([]);
-                nodePositions.Add(position);
+                node = nodeCount++;
+                nodeFirstWedges[node] = -1;
+                nodePositions[node] = position;
             }
 
-            nodeWedges[node].Add(vertex);
+            nextWedges[vertex] = nodeFirstWedges[node];
+            nodeFirstWedges[node] = vertex;
+            nodeWedgeCounts[node]++;
             vertexNodes[vertex] = node;
         }
 
-        var nodes = new TopologyNode[nodeWedges.Count];
+        var nodes = new TopologyNode[nodeCount];
         for (var node = 0; node < nodes.Length; node++)
         {
             var protectedNode = false;
-            if (input.ProtectedVertices != null)
+            if (protectedVertices != null)
             {
-                foreach (var wedge in nodeWedges[node])
+                for (var render = nodeFirstWedges[node]; render >= 0; render = nextWedges[render])
                 {
-                    protectedNode |= input.ProtectedVertices[wedge];
+                    protectedNode |= protectedVertices[render];
                 }
             }
 
-            var topologyLocked = nodeWedges[node].Count > MeshDecimationPolicy.MaxWedgesPerPosition;
-            nodes[node] = new TopologyNode(node, nodePositions[node], nodeWedges[node].ToArray())
+            nodes[node] = new TopologyNode(node, nodePositions[node])
             {
                 Protected = protectedNode,
-                SourceLocked = protectedNode || topologyLocked,
+                SourceLocked = protectedNode,
             };
         }
 
@@ -115,12 +122,18 @@ internal sealed class MeshTopology
         }
 
         var areaEpsilon = MathF.Max(scale * scale * 1e-12f, 1e-16f);
-        var triangles = new List<TopologyTriangle>(input.SubMeshIndices.Sum(static indices => indices.Length / 3));
         var sourceTriangleCount = 0;
+        foreach (var indices in input.SubMeshIndices)
+        {
+            sourceTriangleCount += indices.Length / 3;
+        }
+        var triangleArray = new TopologyTriangle[sourceTriangleCount];
+        var currentUvEdgeLengths = input.TextureCoordinates == null ? null : new Vector3[sourceTriangleCount];
+        var nodeTriangleCounts = new int[nodes.Length];
+        var triangleId = 0;
         for (var subMesh = 0; subMesh < input.SubMeshIndices.Length; subMesh++)
         {
             var indices = input.SubMeshIndices[subMesh];
-            sourceTriangleCount += indices.Length / 3;
             for (var offset = 0; offset < indices.Length; offset += 3)
             {
                 var render0 = indices[offset];
@@ -130,7 +143,7 @@ internal sealed class MeshTopology
                 var node1 = vertexNodes[render1];
                 var node2 = vertexNodes[render2];
                 var triangle = new TopologyTriangle(
-                    triangles.Count,
+                    triangleId,
                     subMesh,
                     render0,
                     render1,
@@ -149,25 +162,33 @@ internal sealed class MeshTopology
                     triangle.ReferenceNormal = normal;
                     triangle.CurrentNormal = normal;
                     triangle.CurrentArea = area;
+                    nodeTriangleCounts[node0]++;
+                    nodeTriangleCounts[node1]++;
+                    nodeTriangleCounts[node2]++;
                     if (input.TextureCoordinates != null)
                     {
-                        var uvArea = SignedUvArea(
-                            input.TextureCoordinates[render0],
-                            input.TextureCoordinates[render1],
-                            input.TextureCoordinates[render2]);
+                        var uv0 = input.TextureCoordinates[render0];
+                        var uv1 = input.TextureCoordinates[render1];
+                        var uv2 = input.TextureCoordinates[render2];
+                        var uvArea = SignedUvArea(uv0, uv1, uv2);
                         triangle.ReferenceUvArea = uvArea;
                         triangle.CurrentUvArea = uvArea;
+                        currentUvEdgeLengths![triangleId] = CalculateUvEdgeLengths(uv0, uv1, uv2);
                     }
                 }
 
-                triangles.Add(triangle);
+                triangleArray[triangleId++] = triangle;
             }
         }
 
-        var triangleArray = triangles.ToArray();
         var activeTriangles = 0;
-        var requiredProtectedVertices = input.ProtectedVertices == null ? null : new bool[positions.Length];
-        foreach (var triangle in triangleArray)
+        var requiredVertices = protectedVertices == null ? null : new bool[positions.Length];
+        for (var node = 0; node < nodes.Length; node++)
+        {
+            nodes[node].Triangles.EnsureCapacity(nodeTriangleCounts[node]);
+        }
+
+        foreach (ref readonly var triangle in triangleArray.AsSpan())
         {
             if (!triangle.Active)
             {
@@ -178,11 +199,11 @@ internal sealed class MeshTopology
             nodes[triangle.Node0].Triangles.Add(triangle.Id);
             nodes[triangle.Node1].Triangles.Add(triangle.Id);
             nodes[triangle.Node2].Triangles.Add(triangle.Id);
-            if (requiredProtectedVertices != null)
+            if (requiredVertices != null)
             {
-                requiredProtectedVertices[triangle.Render0] = input.ProtectedVertices![triangle.Render0];
-                requiredProtectedVertices[triangle.Render1] = input.ProtectedVertices[triangle.Render1];
-                requiredProtectedVertices[triangle.Render2] = input.ProtectedVertices[triangle.Render2];
+                requiredVertices[triangle.Render0] = protectedVertices![triangle.Render0];
+                requiredVertices[triangle.Render1] = protectedVertices[triangle.Render1];
+                requiredVertices[triangle.Render2] = protectedVertices[triangle.Render2];
             }
 
             var p0 = nodes[triangle.Node0].Position;
@@ -195,183 +216,173 @@ internal sealed class MeshTopology
             AddQuadric(nodes[triangle.Node2], plane, triangle.CurrentArea / 3f);
         }
 
-        if (input.ProtectedVertices is { } protectedVertices && HasDenseProtection(protectedVertices))
+        if (protectedVertices != null && HasDenseProtection(protectedVertices))
         {
-            ReserveSharpFeatureSources(nodes, triangleArray);
+            ReserveSharpFeatureSources(nodes, triangleArray, nodeFirstWedges, nextWedges);
         }
 
-        var edges = BuildEdges(triangleArray);
-        var totalEdgeLength = 0d;
-        var measuredEdges = 0;
-        var nonManifoldEdges = 0;
-        var nodeEdgeLengths = new double[nodes.Length];
-        var nodeEdgeCounts = new int[nodes.Length];
-        foreach (var (edge, info) in edges)
-        {
-            var left = nodes[edge.Low];
-            var right = nodes[edge.High];
-            var edgeVector = right.Position - left.Position;
-            var edgeLength = edgeVector.Length();
-            if (!float.IsFinite(edgeLength) || edgeLength <= float.Epsilon)
-            {
-                left.LockCollapses();
-                right.LockCollapses();
-                continue;
-            }
-
-            totalEdgeLength += edgeLength;
-            measuredEdges++;
-            nodeEdgeLengths[edge.Low] += edgeLength;
-            nodeEdgeLengths[edge.High] += edgeLength;
-            nodeEdgeCounts[edge.Low]++;
-            nodeEdgeCounts[edge.High]++;
-            if (info.Incidence.IsNonManifold)
-            {
-                nonManifoldEdges++;
-                left.SourceLocked = true;
-                right.SourceLocked = true;
-                continue;
-            }
-
-            var weight = info.Incidence.HasBoundary
-                ? MeshDecimationPolicy.BoundaryQuadricWeight
-                : info.MaterialBoundary
-                    ? MeshDecimationPolicy.MaterialBoundaryQuadricWeight
-                    : info.AttributeSeam && !info.Incidence.HasCoincidentLayers
-                        ? MeshDecimationPolicy.AttributeSeamQuadricWeight
-                        : 0d;
-            if (weight <= 0d)
-            {
-                continue;
-            }
-
-            var edgeDirection = edgeVector / edgeLength;
-            var boundaryNormal = Vector3.Cross(edgeDirection, info.ReferenceNormal);
-            if (boundaryNormal.LengthSquared() <= float.Epsilon)
-            {
-                continue;
-            }
-
-            boundaryNormal = Vector3.Normalize(boundaryNormal);
-            var edgeQuadric = SymmetricQuadric.FromPlane(
-                boundaryNormal,
-                -Vector3.Dot(boundaryNormal, left.Position),
-                edgeLength * weight);
-            left.Quadric += edgeQuadric;
-            right.Quadric += edgeQuadric;
-        }
-
-        for (var node = 0; node < nodes.Length; node++)
-        {
-            var pointWeight = nodes[node].SurfaceArea * MeshDecimationPolicy.PointRegularizationWeight;
-            if (pointWeight > 0d)
-            {
-                nodes[node].Quadric += SymmetricQuadric.FromPoint(nodes[node].Position, pointWeight);
-            }
-        }
-
-        var averageEdgeLength = measuredEdges == 0 ? scale : (float)(totalEdgeLength / measuredEdges);
-        averageEdgeLength = MathF.Max(averageEdgeLength, scale * 1e-6f);
-        for (var node = 0; node < nodes.Length; node++)
-        {
-            nodes[node].ReferenceEdgeLength = nodeEdgeCounts[node] == 0
-                ? averageEdgeLength
-                : (float)(nodeEdgeLengths[node] / nodeEdgeCounts[node]);
-        }
+        BuildInitialMetadata(
+            nodes,
+            triangleArray,
+            nodeTriangleCounts,
+            nodeWedgeCounts,
+            input.SubMeshIndices.Length,
+            scale,
+            out var nonManifoldEdges);
 
         topology = new MeshTopology(
             input,
             nodes,
             triangleArray,
+            currentUvEdgeLengths,
             vertexNodes,
             sourceTriangleCount,
             activeTriangles,
-            averageEdgeLength,
             scale,
             nonManifoldEdges,
-            requiredProtectedVertices);
+            requiredVertices);
 
-        topology.RebuildMetadata(Enumerable.Range(0, nodes.Length));
         topology.Components = topology.BuildComponents(out var lockedComponents);
         topology.LockedComponents = lockedComponents;
         return true;
     }
 
-    public int[][] BuildOutputIndices()
+    public int[][] BuildOutputIndices(out int triangleCount, out int vertexCount)
     {
-        var output = new List<int>[_input.SubMeshIndices.Length];
-        for (var subMesh = 0; subMesh < output.Length; subMesh++)
-        {
-            output[subMesh] = new List<int>();
-        }
+        var indexCounts = new int[Input.SubMeshIndices.Length];
+        var referencedVertices = new bool[Input.Positions.Length];
+        triangleCount = 0;
+        var referencedVertexCount = 0;
 
-        foreach (var triangle in Triangles)
+        foreach (ref readonly var triangle in Triangles.AsSpan())
         {
             if (!triangle.Active)
             {
                 continue;
             }
 
-            output[triangle.SubMesh].Add(triangle.Render0);
-            output[triangle.SubMesh].Add(triangle.Render1);
-            output[triangle.SubMesh].Add(triangle.Render2);
+            indexCounts[triangle.SubMesh] += 3;
+            triangleCount++;
+            CountVertex(triangle.Render0);
+            CountVertex(triangle.Render1);
+            CountVertex(triangle.Render2);
         }
 
-        return Array.ConvertAll(output, static indices => indices.ToArray());
-    }
-
-    public int CountOutputVertices()
-    {
-        var vertices = new HashSet<int>();
-        foreach (var triangle in Triangles)
+        var output = Array.ConvertAll(indexCounts, static count => new int[count]);
+        Array.Clear(indexCounts);
+        foreach (ref readonly var triangle in Triangles.AsSpan())
         {
             if (!triangle.Active)
             {
                 continue;
             }
 
-            vertices.Add(triangle.Render0);
-            vertices.Add(triangle.Render1);
-            vertices.Add(triangle.Render2);
+            var offset = indexCounts[triangle.SubMesh];
+            output[triangle.SubMesh][offset] = triangle.Render0;
+            output[triangle.SubMesh][offset + 1] = triangle.Render1;
+            output[triangle.SubMesh][offset + 2] = triangle.Render2;
+            indexCounts[triangle.SubMesh] += 3;
         }
 
-        return vertices.Count;
+        vertexCount = referencedVertexCount;
+        return output;
+
+        void CountVertex(int render)
+        {
+            if (referencedVertices[render])
+            {
+                return;
+            }
+
+            referencedVertices[render] = true;
+            referencedVertexCount++;
+        }
     }
 
     public int CountEdgeTriangles(int left, int right)
         => Nodes[left].Edges.GetValueOrDefault(right).TriangleCount;
 
-    public bool PreservesMergedEdgeIncidence(int sourceId, int targetId, in WedgeMap wedgeMap)
+    public bool PreservesMergedTopology(
+        int sourceId,
+        int targetId,
+        in WedgeMap wedgeMap,
+        MeshDecimationOutputValidator.SourceSnapshot sourceSnapshot)
     {
         var source = Nodes[sourceId];
         var target = Nodes[targetId];
-        var mergedEdges = new Dictionary<int, EdgeIncidence>();
+        var mergedEdges = _mergedEdges;
+        var mergedTriangles = _mergedTriangles;
+        mergedEdges.Clear();
+        mergedTriangles.Clear();
         foreach (var triangleId in target.Triangles)
         {
-            var triangle = Triangles[triangleId];
+            ref readonly var triangle = ref Triangles[triangleId];
             if (triangle.Active && !triangle.ContainsNode(sourceId))
             {
                 triangle.AddOtherEdges(targetId, mergedEdges);
+                AddMergedTriangle(triangle.SubMesh, triangle.Node0, triangle.Node1, triangle.Node2, mergedTriangles);
             }
         }
 
         foreach (var triangleId in source.Triangles)
         {
-            var triangle = Triangles[triangleId];
+            ref readonly var triangle = ref Triangles[triangleId];
             if (triangle.Active && !triangle.ContainsNode(targetId))
             {
                 triangle.AddOtherEdges(sourceId, wedgeMap, mergedEdges);
+                AddMergedTriangle(
+                    triangle.SubMesh,
+                    triangle.Node0 == sourceId ? targetId : triangle.Node0,
+                    triangle.Node1 == sourceId ? targetId : triangle.Node1,
+                    triangle.Node2 == sourceId ? targetId : triangle.Node2,
+                    mergedTriangles);
             }
         }
 
-        return mergedEdges.Values.All(static edge => !edge.IsNonManifold);
+        foreach (var (neighborId, edge) in mergedEdges)
+        {
+            var edgeKey = new MeshDecimationOutputValidator.EdgeKey(targetId, neighborId);
+            var edgeLimit = sourceSnapshot.EdgeLimits.GetValueOrDefault(
+                edgeKey,
+                sourceSnapshot.EdgeFallbackLimits[edgeKey.Low]);
+            if (edge.IsNonManifold || edge.TriangleCount > edgeLimit)
+            {
+                return false;
+            }
+        }
+
+        foreach (var ((subMesh, geometry), count) in mergedTriangles)
+        {
+            var component = sourceSnapshot.NodeComponents[geometry.Low];
+            var layerLimit = sourceSnapshot.SubMeshLayerLimits.GetValueOrDefault((subMesh, component), 1);
+            if (count > layerLimit)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void AddMergedTriangle(
+        int subMesh,
+        int node0,
+        int node1,
+        int node2,
+        Dictionary<(int SubMesh, TopologyTriangleKey Geometry), int> output)
+    {
+        var key = (subMesh, new TopologyTriangleKey(node0, node1, node2));
+        ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(output, key, out _);
+        count++;
     }
 
     public void RebuildMetadata(IEnumerable<int> nodeIds)
     {
+        var edgeIncidences = _edgeIncidences;
         foreach (var nodeId in nodeIds)
         {
             var node = Nodes[nodeId];
+            edgeIncidences.Clear();
             node.Edges.Clear();
             node.SubMeshes.Clear();
             node.ActiveWedges.Clear();
@@ -383,23 +394,24 @@ internal sealed class MeshTopology
 
             foreach (var triangleId in node.Triangles)
             {
-                var triangle = Triangles[triangleId];
+                ref readonly var triangle = ref Triangles[triangleId];
                 if (!triangle.Active || !triangle.ContainsNode(nodeId))
                 {
                     continue;
                 }
 
                 node.SubMeshes.Add(triangle.SubMesh);
-                triangle.AddOtherEdges(nodeId, node.Edges);
-                triangle.AddRendersForNode(nodeId, node.ActiveWedges);
+                triangle.AddOtherEdges(nodeId, edgeIncidences);
+                triangle.AddRendersForNode(nodeId, ref node.ActiveWedges);
             }
 
-            foreach (var edge in node.Edges.Values)
+            foreach (var (neighbor, incidence) in edgeIncidences)
             {
+                var edge = new TopologyEdge(incidence);
+                node.Edges.Add(neighbor, edge);
                 if (edge.HasBoundary)
                 {
                     node.IsBoundary = true;
-                    break;
                 }
             }
         }
@@ -436,6 +448,9 @@ internal sealed class MeshTopology
 
     public static float SignedUvArea(Vector2 p0, Vector2 p1, Vector2 p2)
         => ((p1.X - p0.X) * (p2.Y - p0.Y) - (p1.Y - p0.Y) * (p2.X - p0.X)) * 0.5f;
+
+    public static Vector3 CalculateUvEdgeLengths(Vector2 p0, Vector2 p1, Vector2 p2)
+        => new(Vector2.Distance(p0, p1), Vector2.Distance(p1, p2), Vector2.Distance(p2, p0));
 
     private static bool TryValidateInput(MeshDecimationInput input, out string? reason)
     {
@@ -484,43 +499,205 @@ internal sealed class MeshTopology
         return true;
     }
 
-    private static Dictionary<EdgeKey, EdgeInfo> BuildEdges(IEnumerable<TopologyTriangle> triangles)
+    private static void BuildInitialMetadata(
+        TopologyNode[] nodes,
+        TopologyTriangle[] triangles,
+        int[] nodeTriangleCounts,
+        int[] nodeWedgeCounts,
+        int subMeshCount,
+        float scale,
+        out int nonManifoldEdges)
     {
-        var edges = new Dictionary<EdgeKey, EdgeInfo>();
-        foreach (var triangle in triangles)
+        var edgeInfos = new Dictionary<int, EdgeInfo>();
+        var edgeQuadrics = new List<EdgeQuadricSource>(nodes.Length);
+        var nodeEdgeLengths = new double[nodes.Length];
+        var nodeEdgeCounts = new int[nodes.Length];
+        var totalEdgeLength = 0d;
+        var measuredEdges = 0;
+        nonManifoldEdges = 0;
+
+        for (var nodeId = 0; nodeId < nodes.Length; nodeId++)
         {
-            if (!triangle.Active)
+            var node = nodes[nodeId];
+            edgeInfos.Clear();
+            node.SubMeshes.EnsureCapacity(Math.Min(nodeTriangleCounts[nodeId], subMeshCount));
+            node.ActiveWedges.EnsureCapacity(nodeWedgeCounts[nodeId]);
+            foreach (var triangleId in node.Triangles)
+            {
+                ref readonly var triangle = ref triangles[triangleId];
+                if (!triangle.Active)
+                {
+                    continue;
+                }
+
+                node.SubMeshes.Add(triangle.SubMesh);
+                AddInitialEdges(nodeId, triangle, edgeInfos);
+                triangle.AddRendersForNode(nodeId, ref node.ActiveWedges);
+            }
+
+            node.Edges.EnsureCapacity(node.Edges.Count + edgeInfos.Count);
+            foreach (var (neighborId, info) in edgeInfos)
+            {
+                var edge = new TopologyEdge(info.Incidence);
+                node.Edges.Add(neighborId, edge);
+                var neighbor = nodes[neighborId];
+                neighbor.Edges.Add(nodeId, edge);
+                node.IsBoundary |= edge.HasBoundary;
+                neighbor.IsBoundary |= edge.HasBoundary;
+                var edgeVector = neighbor.Position - node.Position;
+                var edgeLength = edgeVector.Length();
+                if (!float.IsFinite(edgeLength) || edgeLength <= float.Epsilon)
+                {
+                    node.LockCollapses();
+                    neighbor.LockCollapses();
+                    continue;
+                }
+
+                totalEdgeLength += edgeLength;
+                measuredEdges++;
+                nodeEdgeLengths[nodeId] += edgeLength;
+                nodeEdgeLengths[neighborId] += edgeLength;
+                nodeEdgeCounts[nodeId]++;
+                nodeEdgeCounts[neighborId]++;
+                if (edge.IsNonManifold)
+                {
+                    nonManifoldEdges++;
+                    node.SourceLocked = true;
+                    neighbor.SourceLocked = true;
+                    continue;
+                }
+
+                var weight = edge.HasBoundary
+                    ? MeshDecimationPolicy.BoundaryQuadricWeight
+                    : info.MaterialBoundary
+                        ? MeshDecimationPolicy.MaterialBoundaryQuadricWeight
+                        : info.AttributeSeam && !edge.HasCoincidentLayers
+                            ? MeshDecimationPolicy.AttributeSeamQuadricWeight
+                            : 0d;
+                if (weight <= 0d)
+                {
+                    continue;
+                }
+
+                edgeQuadrics.Add(new EdgeQuadricSource(
+                    info.FirstOrdinal,
+                    nodeId,
+                    neighborId,
+                    info.ReferenceNormal,
+                    weight));
+            }
+        }
+
+        edgeQuadrics.Sort(static (left, right) => left.Ordinal.CompareTo(right.Ordinal));
+        foreach (var source in edgeQuadrics)
+        {
+            var left = nodes[source.Left];
+            var right = nodes[source.Right];
+            var edgeVector = right.Position - left.Position;
+            var edgeLength = edgeVector.Length();
+            var boundaryNormal = Vector3.Cross(edgeVector / edgeLength, source.ReferenceNormal);
+            if (boundaryNormal.LengthSquared() <= float.Epsilon)
             {
                 continue;
             }
 
-            AddEdge(triangle.Node0, triangle.Node1, triangle.Render0, triangle.Render1, triangle.Node2, triangle);
-            AddEdge(triangle.Node1, triangle.Node2, triangle.Render1, triangle.Render2, triangle.Node0, triangle);
-            AddEdge(triangle.Node2, triangle.Node0, triangle.Render2, triangle.Render0, triangle.Node1, triangle);
+            boundaryNormal = Vector3.Normalize(boundaryNormal);
+            var edgeQuadric = SymmetricQuadric.FromPlane(
+                boundaryNormal,
+                -Vector3.Dot(boundaryNormal, left.Position),
+                edgeLength * source.Weight);
+            left.Quadric += edgeQuadric;
+            right.Quadric += edgeQuadric;
         }
 
-        return edges;
-
-        void AddEdge(int node0, int node1, int render0, int render1, int oppositeNode, TopologyTriangle triangle)
+        var averageEdgeLength = measuredEdges == 0 ? scale : (float)(totalEdgeLength / measuredEdges);
+        averageEdgeLength = MathF.Max(averageEdgeLength, scale * 1e-6f);
+        for (var node = 0; node < nodes.Length; node++)
         {
-            var key = new EdgeKey(node0, node1);
-            var lowRender = node0 <= node1 ? render0 : render1;
-            var highRender = node0 <= node1 ? render1 : render0;
-            if (!edges.TryGetValue(key, out var info))
+            nodes[node].ReferenceEdgeLength = nodeEdgeCounts[node] == 0
+                ? averageEdgeLength
+                : (float)(nodeEdgeLengths[node] / nodeEdgeCounts[node]);
+            var pointWeight = nodes[node].SurfaceArea * MeshDecimationPolicy.PointRegularizationWeight;
+            if (pointWeight > 0d)
             {
-                edges.Add(key, new EdgeInfo(lowRender, highRender, oppositeNode, triangle.SubMesh, triangle.CurrentNormal));
-                return;
+                nodes[node].Quadric += SymmetricQuadric.FromPoint(nodes[node].Position, pointWeight);
             }
-
-            info.Add(lowRender, highRender, oppositeNode, triangle.SubMesh);
         }
     }
 
-    private static void ReserveSharpFeatureSources(TopologyNode[] nodes, IReadOnlyList<TopologyTriangle> triangles)
+    private static void AddInitialEdges(
+        int node,
+        in TopologyTriangle triangle,
+        Dictionary<int, EdgeInfo> output)
+    {
+        if (triangle.Node0 == node)
+        {
+            AddInitialEdge(node, triangle.Node1, triangle.Render0, triangle.Render1, triangle.Node2, 0, triangle, output);
+            AddInitialEdge(node, triangle.Node2, triangle.Render0, triangle.Render2, triangle.Node1, 2, triangle, output);
+            return;
+        }
+        if (triangle.Node1 == node)
+        {
+            AddInitialEdge(node, triangle.Node0, triangle.Render1, triangle.Render0, triangle.Node2, 0, triangle, output);
+            AddInitialEdge(node, triangle.Node2, triangle.Render1, triangle.Render2, triangle.Node0, 1, triangle, output);
+            return;
+        }
+
+        AddInitialEdge(node, triangle.Node0, triangle.Render2, triangle.Render0, triangle.Node1, 2, triangle, output);
+        AddInitialEdge(node, triangle.Node1, triangle.Render2, triangle.Render1, triangle.Node0, 1, triangle, output);
+    }
+
+    private static void AddInitialEdge(
+        int node,
+        int neighbor,
+        int render,
+        int neighborRender,
+        int oppositeNode,
+        int edgeOrdinal,
+        in TopologyTriangle triangle,
+        Dictionary<int, EdgeInfo> output)
+    {
+        if (neighbor <= node)
+        {
+            return;
+        }
+
+        var ordinal = triangle.Id * 3 + edgeOrdinal;
+        ref var info = ref CollectionsMarshal.GetValueRefOrAddDefault(output, neighbor, out var exists);
+        if (!exists)
+        {
+            info = new EdgeInfo(
+                render,
+                neighborRender,
+                oppositeNode,
+                triangle.SubMesh,
+                triangle.CurrentNormal,
+                ordinal);
+            return;
+        }
+
+        info.Add(
+            render,
+            neighborRender,
+            oppositeNode,
+            triangle.SubMesh,
+            triangle.CurrentNormal,
+            ordinal);
+    }
+
+    private static void ReserveSharpFeatureSources(
+        TopologyNode[] nodes,
+        TopologyTriangle[] triangles,
+        int[] nodeFirstWedges,
+        int[] nextWedges)
     {
         foreach (var node in nodes)
         {
-            node.ReferenceNormalSimilarity = MeasureMinimumReferenceNormalSimilarity(node, triangles);
+            node.ReferenceNormalSimilarity = MeasureMinimumReferenceNormalSimilarity(
+                node,
+                triangles,
+                nodeFirstWedges[node.Id],
+                nextWedges);
             if (node.ReferenceNormalSimilarity < MeshDecimationPolicy.SharpReferenceNormalSimilarity)
             {
                 node.SourceLocked = true;
@@ -528,14 +705,18 @@ internal sealed class MeshTopology
         }
     }
 
-    private static float MeasureMinimumReferenceNormalSimilarity(TopologyNode node, IReadOnlyList<TopologyTriangle> triangles)
+    private static float MeasureMinimumReferenceNormalSimilarity(
+        TopologyNode node,
+        TopologyTriangle[] triangles,
+        int firstWedge,
+        int[] nextWedges)
     {
         var minimumSimilarity = 1f;
-        foreach (var wedge in node.Wedges)
+        for (var wedge = firstWedge; wedge >= 0; wedge = nextWedges[wedge])
         {
             foreach (var leftId in node.Triangles)
             {
-                var left = triangles[leftId];
+                ref readonly var left = ref triangles[leftId];
                 if (left.GetRenderForNode(node.Id) != wedge)
                 {
                     continue;
@@ -548,7 +729,7 @@ internal sealed class MeshTopology
                         continue;
                     }
 
-                    var right = triangles[rightId];
+                    ref readonly var right = ref triangles[rightId];
                     if (right.GetRenderForNode(node.Id) != wedge)
                     {
                         continue;
@@ -589,7 +770,6 @@ internal sealed class MeshTopology
         var visited = new bool[Nodes.Length];
         var queue = new Queue<int>();
         var componentNodes = new List<int>();
-        var componentTriangles = new HashSet<int>();
         var components = new List<TopologyComponent>();
         lockedCount = 0;
 
@@ -603,14 +783,18 @@ internal sealed class MeshTopology
             queue.Enqueue(start);
             visited[start] = true;
             componentNodes.Clear();
-            componentTriangles.Clear();
             var componentId = components.Count;
+            var componentTriangleCount = 0;
             while (queue.TryDequeue(out var nodeId))
             {
                 var node = Nodes[nodeId];
                 node.ComponentId = componentId;
                 componentNodes.Add(nodeId);
-                componentTriangles.UnionWith(node.Triangles);
+                // every triangle is registered on all three nodes; count it at node0
+                foreach (var triangleId in node.Triangles)
+                {
+                    componentTriangleCount += Triangles[triangleId].Node0 == nodeId ? 1 : 0;
+                }
                 foreach (var neighbor in node.Edges.Keys)
                 {
                     if (!visited[neighbor] && Nodes[neighbor].Active)
@@ -621,8 +805,8 @@ internal sealed class MeshTopology
                 }
             }
 
-            var locked = componentTriangles.Count <= MeshDecimationPolicy.MinComponentTriangles;
-            components.Add(new TopologyComponent(componentTriangles.Count, locked));
+            var locked = componentTriangleCount <= MeshDecimationPolicy.MinComponentTriangles;
+            components.Add(new TopologyComponent(componentTriangleCount, locked));
             if (!locked)
             {
                 continue;
@@ -643,280 +827,63 @@ internal sealed class MeshTopology
 
     private readonly record struct PositionKey(float X, float Y, float Z);
 
-    private readonly record struct EdgeKey
+    private struct EdgeInfo
     {
-        public EdgeKey(int left, int right)
+        private int _lowRender;
+        private int _highRender;
+        private int _subMesh;
+        private EdgeIncidence _incidence;
+
+        public EdgeInfo(
+            int lowRender,
+            int highRender,
+            int oppositeNode,
+            int subMesh,
+            Vector3 referenceNormal,
+            int ordinal)
         {
-            Low = Math.Min(left, right);
-            High = Math.Max(left, right);
+            _lowRender = lowRender;
+            _highRender = highRender;
+            _subMesh = subMesh;
+            _incidence = EdgeIncidence.Create(lowRender, highRender, oppositeNode);
+            ReferenceNormal = referenceNormal;
+            FirstOrdinal = ordinal;
         }
-
-        public int Low { get; }
-        public int High { get; }
-    }
-
-    private sealed class EdgeInfo(
-        int lowRender,
-        int highRender,
-        int oppositeNode,
-        int subMesh,
-        Vector3 referenceNormal)
-    {
-        private readonly int _lowRender = lowRender;
-        private readonly int _highRender = highRender;
-        private readonly int _subMesh = subMesh;
-        private EdgeIncidence _incidence = EdgeIncidence.Create(lowRender, highRender, oppositeNode);
 
         public EdgeIncidence Incidence => _incidence;
         public bool AttributeSeam { get; private set; }
         public bool MaterialBoundary { get; private set; }
-        public Vector3 ReferenceNormal { get; } = referenceNormal;
+        public Vector3 ReferenceNormal { get; private set; }
+        public int FirstOrdinal { get; private set; }
 
-        public void Add(int nextLowRender, int nextHighRender, int oppositeNode, int nextSubMesh)
+        public void Add(
+            int nextLowRender,
+            int nextHighRender,
+            int oppositeNode,
+            int nextSubMesh,
+            Vector3 referenceNormal,
+            int ordinal)
         {
             _incidence.Add(nextLowRender, nextHighRender, oppositeNode);
             AttributeSeam |= nextLowRender != _lowRender || nextHighRender != _highRender;
             MaterialBoundary |= nextSubMesh != _subMesh;
-        }
-    }
-}
+            if (ordinal >= FirstOrdinal)
+            {
+                return;
+            }
 
-internal struct EdgeIncidence
-{
-    private ulong _pair0;
-    private ulong _pair1;
-    private int _opposite0;
-    private int _opposite1;
-    private int _pair0Count;
-    private int _pair1Count;
-    private int _pairCount;
-    private int _oppositeCount;
-
-    public int TriangleCount { get; private set; }
-    public bool IsNonManifold { get; private set; }
-    public bool HasBoundary => !IsNonManifold && _oppositeCount == 1;
-    public bool HasCoincidentLayers => TriangleCount > _oppositeCount;
-
-    public static EdgeIncidence Create(int render, int otherRender, int oppositeNode)
-    {
-        var edge = new EdgeIncidence();
-        edge.Add(render, otherRender, oppositeNode);
-        return edge;
-    }
-
-    public void Add(int render, int otherRender, int oppositeNode)
-    {
-        TriangleCount++;
-        var pair = ((ulong)(uint)render << 32) | (uint)otherRender;
-        if (_pairCount == 0)
-        {
-            _pair0 = pair;
-            _pair0Count = 1;
-            _pairCount = 1;
-        }
-        else if (_pair0 == pair)
-        {
-            IsNonManifold |= ++_pair0Count > 2;
-        }
-        else if (_pairCount == 1)
-        {
-            _pair1 = pair;
-            _pair1Count = 1;
-            _pairCount = 2;
-        }
-        else if (_pair1 == pair)
-        {
-            IsNonManifold |= ++_pair1Count > 2;
-        }
-        else
-        {
-            IsNonManifold = true;
-        }
-
-        if (_oppositeCount == 0)
-        {
-            _opposite0 = oppositeNode;
-            _oppositeCount = 1;
-        }
-        else if (_opposite0 == oppositeNode || (_oppositeCount == 2 && _opposite1 == oppositeNode))
-        {
-            return;
-        }
-        else if (_oppositeCount == 1)
-        {
-            _opposite1 = oppositeNode;
-            _oppositeCount = 2;
-        }
-        else
-        {
-            IsNonManifold = true;
-        }
-    }
-}
-
-internal sealed class TopologyNode(int id, Vector3 position, int[] wedges)
-{
-    public int Id { get; } = id;
-    public Vector3 Position { get; } = position;
-    public int[] Wedges { get; } = wedges;
-    public HashSet<int> Triangles { get; } = [];
-    public Dictionary<int, EdgeIncidence> Edges { get; } = [];
-    public HashSet<int> SubMeshes { get; } = [];
-    public HashSet<int> ActiveWedges { get; } = [];
-    public SymmetricQuadric Quadric;
-    public double SurfaceArea;
-    public float ReferenceEdgeLength { get; set; }
-    public int ComponentId { get; set; } = -1;
-    public bool Active { get; set; } = true;
-    public bool IsBoundary { get; set; }
-    public float ReferenceNormalSimilarity { get; set; } = 1f;
-    public bool Protected { get; init; }
-    public bool SourceLocked { get; set; }
-    public bool TargetLocked { get; set; }
-    public int Revision { get; set; }
-
-    public void LockCollapses()
-    {
-        SourceLocked = true;
-        TargetLocked = true;
-    }
-}
-
-internal readonly record struct TopologyComponent(int SourceTriangles, bool Locked);
-
-internal sealed class TopologyTriangle(
-    int id,
-    int subMesh,
-    int render0,
-    int render1,
-    int render2,
-    int node0,
-    int node1,
-    int node2)
-{
-    public int Id { get; } = id;
-    public int SubMesh { get; } = subMesh;
-    public int Render0 { get; set; } = render0;
-    public int Render1 { get; set; } = render1;
-    public int Render2 { get; set; } = render2;
-    public int Node0 { get; set; } = node0;
-    public int Node1 { get; set; } = node1;
-    public int Node2 { get; set; } = node2;
-    public bool Active { get; set; } = true;
-    public Vector3 ReferenceNormal { get; set; }
-    public Vector3 CurrentNormal { get; set; }
-    public float CurrentArea { get; set; }
-    public float ReferenceUvArea { get; set; }
-    public float CurrentUvArea { get; set; }
-
-    public bool ContainsNode(int node)
-        => Node0 == node || Node1 == node || Node2 == node;
-
-    public bool ContainsRender(int render)
-        => Render0 == render || Render1 == render || Render2 == render;
-
-    public int GetRenderForNode(int node)
-        => Node0 == node ? Render0 : Node1 == node ? Render1 : Node2 == node ? Render2 : -1;
-
-    public void AddOtherEdges(int node, Dictionary<int, EdgeIncidence> output)
-        => AddOtherEdges(node, false, default, output);
-
-    public void AddOtherEdges(int node, in WedgeMap wedgeMap, Dictionary<int, EdgeIncidence> output)
-        => AddOtherEdges(node, true, wedgeMap, output);
-
-    private void AddOtherEdges(
-        int node,
-        bool mapRender,
-        in WedgeMap wedgeMap,
-        Dictionary<int, EdgeIncidence> output)
-    {
-        if (Node0 == node)
-        {
-            var render = mapRender ? wedgeMap.Map(Render0) : Render0;
-            AddEdge(Node1, render, Render1, Node2, output);
-            AddEdge(Node2, render, Render2, Node1, output);
-            return;
-        }
-        if (Node1 == node)
-        {
-            var render = mapRender ? wedgeMap.Map(Render1) : Render1;
-            AddEdge(Node0, render, Render0, Node2, output);
-            AddEdge(Node2, render, Render2, Node0, output);
-            return;
-        }
-
-        if (Node2 == node)
-        {
-            var render = mapRender ? wedgeMap.Map(Render2) : Render2;
-            AddEdge(Node0, render, Render0, Node1, output);
-            AddEdge(Node1, render, Render1, Node0, output);
+            _lowRender = nextLowRender;
+            _highRender = nextHighRender;
+            _subMesh = nextSubMesh;
+            ReferenceNormal = referenceNormal;
+            FirstOrdinal = ordinal;
         }
     }
 
-    private static void AddEdge(
-        int node,
-        int render,
-        int otherRender,
-        int oppositeNode,
-        Dictionary<int, EdgeIncidence> output)
-    {
-        ref var edge = ref CollectionsMarshal.GetValueRefOrAddDefault(output, node, out var exists);
-        if (!exists)
-        {
-            edge = EdgeIncidence.Create(render, otherRender, oppositeNode);
-            return;
-        }
-
-        edge.Add(render, otherRender, oppositeNode);
-    }
-
-    public void AddRendersForNode(int node, HashSet<int> output)
-    {
-        if (Node0 == node)
-        {
-            output.Add(Render0);
-        }
-        if (Node1 == node)
-        {
-            output.Add(Render1);
-        }
-        if (Node2 == node)
-        {
-            output.Add(Render2);
-        }
-    }
-
-    public void ReplaceNode(int source, int target, in WedgeMap wedgeMap)
-    {
-        if (Node0 == source)
-        {
-            Node0 = target;
-            Render0 = wedgeMap.Map(Render0);
-        }
-        if (Node1 == source)
-        {
-            Node1 = target;
-            Render1 = wedgeMap.Map(Render1);
-        }
-        if (Node2 == source)
-        {
-            Node2 = target;
-            Render2 = wedgeMap.Map(Render2);
-        }
-    }
-}
-
-internal readonly record struct WedgeMap(int Source0, int Target0, int Source1 = -1, int Target1 = -1)
-{
-    public int Count => Source1 < 0 ? 1 : 2;
-
-    public int Map(int source)
-        => source == Source0
-            ? Target0
-            : source == Source1
-                ? Target1
-                : throw new InvalidOperationException($"Render vertex {source} is not part of the collapse wedge map.");
-
-    public int TargetFor(int source)
-        => source == Source0 ? Target0 : source == Source1 ? Target1 : -1;
+    private readonly record struct EdgeQuadricSource(
+        int Ordinal,
+        int Left,
+        int Right,
+        Vector3 ReferenceNormal,
+        double Weight);
 }

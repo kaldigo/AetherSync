@@ -6,11 +6,10 @@ using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Diagnostics;
 
 namespace LightlessSync.Services.ModelDecimation;
 
-public sealed class ModelDecimationService : IDisposable
+public sealed class ModelDecimationService
 {
     private const double MinTargetRatio = 0.01;
     private const double MaxTargetRatio = 0.99;
@@ -25,8 +24,6 @@ public sealed class ModelDecimationService : IDisposable
     private readonly MdlDecimationPipeline             _pipeline;
     private readonly ModelProcessingQueue              _processingQueue;
     private readonly AssetReadinessService             _assetReadinessService;
-    private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
-    private readonly AdjustableConcurrencyLimiter      _decimationLimiter;
 
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
     private readonly ProcessedAssetPathTracker _decimatedPaths = new(ModelDecimationCache.FolderName);
@@ -46,8 +43,7 @@ public sealed class ModelDecimationService : IDisposable
         LightlessMediator mediator,
         MdlDecimationPipeline pipeline,
         ModelProcessingQueue processingQueue,
-        AssetReadinessService assetReadinessService,
-        OptimizationQueueThresholdService optimizationQueueThresholdService)
+        AssetReadinessService assetReadinessService)
     {
         _logger                            = logger;
         _configService                     = configService;
@@ -59,17 +55,6 @@ public sealed class ModelDecimationService : IDisposable
         _pipeline                          = pipeline;
         _processingQueue                   = processingQueue;
         _assetReadinessService             = assetReadinessService;
-        _optimizationQueueThresholdService = optimizationQueueThresholdService;
-
-        var thresholds = optimizationQueueThresholdService.Current;
-        _decimationLimiter = new AdjustableConcurrencyLimiter(_logger, "ModelDecimation", thresholds.ModelDecimationConcurrency);
-        _optimizationQueueThresholdService.ThresholdsChanged += HandleThresholdsChanged;
-    }
-
-    public void Dispose()
-    {
-        _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
-        _decimationLimiter.Dispose();
     }
 
     public bool TryScheduleDecimation(
@@ -130,7 +115,6 @@ public sealed class ModelDecimationService : IDisposable
         _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
             hash,
             "Model decimation",
-            "Model decimation failed for {Hash}",
             ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
             cancellationToken,
             $"Decimate {hash}"));
@@ -154,20 +138,19 @@ public sealed class ModelDecimationService : IDisposable
             return;
         }
 
-        _failedHashes.TryRemove(hash, out _);
-        _decimatedPaths.Remove(hash);
-
         if (cancellationToken.IsCancellationRequested)
         {
             return;
         }
+
+        _failedHashes.TryRemove(hash, out _);
+        _decimatedPaths.Remove(hash);
 
         _logger.LogInformation("Queued batch model decimation for {Hash}", hash);
 
         _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
             hash,
             "Batch model decimation",
-            "Batch model decimation failed for {Hash}",
             ct => DecimateInternalAsync(
                 hash,
                 filePath,
@@ -184,8 +167,7 @@ public sealed class ModelDecimationService : IDisposable
 
     private async Task StartScheduledDecimationAsync(
         string hash,
-        string waitLabel,
-        string failureMessage,
+        string operation,
         Func<CancellationToken, Task> work,
         CancellationToken token,
         string queueLabel)
@@ -194,31 +176,21 @@ public sealed class ModelDecimationService : IDisposable
         var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "mdl", token).ConfigureAwait(false);
         if (!readinessResult)
         {
-            _logger.LogDebug("{WaitLabel} readiness completed with failed ownership for {Hash}; continuing with current file state.", waitLabel, hash);
+            _logger.LogDebug("{Operation} readiness completed with failed ownership for {Hash}; continuing with current file state.", operation, hash);
         }
 
         await _processingQueue.Enqueue(
-            queuedToken => ExecuteScheduledDecimationAsync(hash, waitLabel, failureMessage, work, queuedToken),
+            queuedToken => ExecuteScheduledDecimationAsync(hash, operation, work, queuedToken),
             token,
             queueLabel).ConfigureAwait(false);
     }
 
     private async Task ExecuteScheduledDecimationAsync(
         string hash,
-        string waitLabel,
-        string failureMessage,
+        string operation,
         Func<CancellationToken, Task> work,
         CancellationToken token)
     {
-        _logger.LogDebug("{WaitLabel} semaphore wait START for {Hash}", waitLabel, hash);
-        var waitStopwatch = Stopwatch.StartNew();
-        await using var decimationLease = await _decimationLimiter.AcquireAsync(token).ConfigureAwait(false);
-        waitStopwatch.Stop();
-        _logger.LogDebug(
-            "{WaitLabel} semaphore wait END for {Hash} after {WaitMs:0.###}ms",
-            waitLabel,
-            hash,
-            waitStopwatch.Elapsed.TotalMilliseconds);
         try
         {
             token.ThrowIfCancellationRequested();
@@ -234,7 +206,7 @@ public sealed class ModelDecimationService : IDisposable
         catch (Exception ex)
         {
             _failedHashes[hash] = 1;
-            _logger.LogWarning(ex, failureMessage, hash);
+            _logger.LogWarning(ex, "{Operation} failed for {Hash}", operation, hash);
         }
     }
 
@@ -250,11 +222,6 @@ public sealed class ModelDecimationService : IDisposable
 
     public void SetDecimationSuppressed(IEnumerable<string> hashes, bool suppressed)
     {
-        if (hashes is null)
-        {
-            return;
-        }
-
         foreach (var hash in hashes)
         {
             if (string.IsNullOrWhiteSpace(hash))
@@ -396,9 +363,6 @@ public sealed class ModelDecimationService : IDisposable
         TryClearDecimatedModel(hash);
     }
 
-    private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
-        => _decimationLimiter.UpdateLimit(thresholds.ModelDecimationConcurrency);
-
     private async Task DecimateInternalAsync(
         string hash,
         string sourcePath,
@@ -518,7 +482,6 @@ public sealed class ModelDecimationService : IDisposable
         }
         _logger.LogDebug("Decimated model {Hash} -> {Path}", hash, destination);
         _mediator.Publish(new ModelDecimationCompletedMessage(hash, sourcePath));
-        return;
     }
 
     private void RegisterDecimatedModel(string hash, string sourcePath, string destination, bool preserveOriginal)
@@ -559,7 +522,7 @@ public sealed class ModelDecimationService : IDisposable
             var cacheEntry = _fileCacheManager.GetFileCacheByHash(hash);
             if (cacheEntry is null || !cacheEntry.IsCacheEntry)
             {
-                return File.Exists(sourcePath) ? false : true;
+                return !File.Exists(sourcePath);
             }
 
             var cacheFolder = _configService.Current.CacheFolder;
@@ -659,8 +622,7 @@ public sealed class ModelDecimationService : IDisposable
             return false;
         }
 
-        var threshold = Math.Max(0, triangleThreshold);
-        return threshold > 0 && cachedTris < threshold;
+        return triangleThreshold > 0 && cachedTris < triangleThreshold;
     }
 
     private bool IsDecimationAllowed(string? gamePath)
@@ -706,14 +668,10 @@ public sealed class ModelDecimationService : IDisposable
 
     private bool TryGetDecimationSettings(out ModelDecimationSettings settings)
     {
-        settings = new ModelDecimationSettings(
-            ModelDecimationDefaults.TriangleThreshold,
-            ModelDecimationDefaults.TargetRatio,
-            ModelDecimationDefaults.AvoidBodyIntersection);
-
         var config = _performanceConfigService.Current;
         if (!config.EnableModelDecimation)
         {
+            settings = default;
             return false;
         }
 
@@ -728,7 +686,7 @@ public sealed class ModelDecimationService : IDisposable
     private static bool TryNormalizeSettings(ModelDecimationSettings settings, out ModelDecimationSettings normalized)
     {
         var ratio = settings.TargetRatio;
-        if (double.IsNaN(ratio) || double.IsInfinity(ratio))
+        if (!double.IsFinite(ratio))
         {
             normalized = default;
             return false;

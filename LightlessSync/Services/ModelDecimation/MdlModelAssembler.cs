@@ -24,10 +24,9 @@ internal static class MdlModelAssembler
         }
 
         var meshes = new Penumbra.GameData.Files.ModelStructs.MeshStruct[outputs.Count];
-        var subMeshes = new List<MdlStructs.SubmeshStruct>(mdl.SubMeshes.Length);
-        var vertexBuffer = new List<byte>();
-        var indexBuffer = new List<ushort>();
-
+        var subMeshCount = 0;
+        var vertexBufferSize = 0;
+        var indexBufferSize = 0;
         for (var meshIndex = 0; meshIndex < outputs.Count; meshIndex++)
         {
             var output = outputs[meshIndex];
@@ -36,8 +35,25 @@ internal static class MdlModelAssembler
                 return false;
             }
 
+            subMeshCount = checked(subMeshCount + output.SubMeshes.Length);
+            foreach (var stream in output.VertexStreams)
+            {
+                vertexBufferSize = checked(vertexBufferSize + stream.Length);
+            }
+
+            indexBufferSize = AlignIndexBuffer(checked(indexBufferSize + output.Indices.Length * sizeof(ushort)));
+        }
+
+        var subMeshes = new MdlStructs.SubmeshStruct[subMeshCount];
+        var remainingData = new byte[checked(vertexBufferSize + indexBufferSize)];
+        var subMeshOffset = 0;
+        var vertexOffset = 0;
+        var indexOffset = 0;
+        for (var meshIndex = 0; meshIndex < outputs.Count; meshIndex++)
+        {
+            var output = outputs[meshIndex];
             var mesh = output.Mesh;
-            var vertexBufferBase = vertexBuffer.Count;
+            var vertexBufferBase = vertexOffset;
             var stream0Size = checked(mesh.VertexBufferStride(0) * mesh.VertexCount);
             var stream1Size = checked(mesh.VertexBufferStride(1) * mesh.VertexCount);
             mesh.VertexBufferOffset1 = (uint)vertexBufferBase;
@@ -45,52 +61,47 @@ internal static class MdlModelAssembler
             mesh.VertexBufferOffset3 = (uint)(vertexBufferBase + stream0Size + stream1Size);
             for (var stream = 0; stream < MaxStreams; stream++)
             {
-                vertexBuffer.AddRange(output.VertexStreams[stream]);
+                output.VertexStreams[stream].CopyTo(remainingData, vertexOffset);
+                vertexOffset += output.VertexStreams[stream].Length;
             }
 
-            var meshIndexBase = indexBuffer.Count;
+            var meshIndexBase = indexOffset / sizeof(ushort);
             mesh.StartIndex = (uint)meshIndexBase;
             mesh.IndexCount = (uint)output.Indices.Length;
-            mesh.SubMeshIndex = checked((ushort)subMeshes.Count);
+            mesh.SubMeshIndex = checked((ushort)subMeshOffset);
             mesh.SubMeshCount = checked((ushort)output.SubMeshes.Length);
             foreach (var subMesh in output.SubMeshes)
             {
-                subMeshes.Add(subMesh with { IndexOffset = checked((uint)meshIndexBase + subMesh.IndexOffset) });
+                subMeshes[subMeshOffset++] = subMesh with
+                {
+                    IndexOffset = checked((uint)meshIndexBase + subMesh.IndexOffset),
+                };
             }
 
             foreach (var index in output.Indices)
             {
-                indexBuffer.Add(checked((ushort)index));
+                BinaryPrimitives.WriteUInt16LittleEndian(
+                    remainingData.AsSpan(vertexBufferSize + indexOffset, sizeof(ushort)),
+                    checked((ushort)index));
+                indexOffset += sizeof(ushort);
             }
 
-            var indexByteCount = indexBuffer.Count * sizeof(ushort);
-            var paddingBytes = (MeshIndexAlignmentBytes - (indexByteCount % MeshIndexAlignmentBytes)) % MeshIndexAlignmentBytes;
-            for (var padding = 0; padding < paddingBytes / sizeof(ushort); padding++)
-            {
-                indexBuffer.Add(0);
-            }
-
+            indexOffset = AlignIndexBuffer(indexOffset);
             meshes[meshIndex] = mesh;
         }
 
-        var indexBytes = new byte[indexBuffer.Count * sizeof(ushort)];
-        for (var i = 0; i < indexBuffer.Count; i++)
-        {
-            BinaryPrimitives.WriteUInt16LittleEndian(indexBytes.AsSpan(i * sizeof(ushort), sizeof(ushort)), indexBuffer[i]);
-        }
-
         mdl.Meshes = meshes;
-        mdl.SubMeshes = subMeshes.ToArray();
+        mdl.SubMeshes = subMeshes;
         mdl.VertexOffset[0] = 0;
-        mdl.IndexOffset[0] = (uint)vertexBuffer.Count;
-        mdl.VertexBufferSize[0] = (uint)vertexBuffer.Count;
-        mdl.IndexBufferSize[0] = (uint)indexBytes.Length;
+        mdl.IndexOffset[0] = (uint)vertexBufferSize;
+        mdl.VertexBufferSize[0] = (uint)vertexBufferSize;
+        mdl.IndexBufferSize[0] = (uint)indexBufferSize;
         mdl.Lods[0] = mdl.Lods[0] with
         {
             VertexDataOffset = 0,
-            VertexBufferSize = (uint)vertexBuffer.Count,
-            IndexDataOffset = (uint)vertexBuffer.Count,
-            IndexBufferSize = (uint)indexBytes.Length,
+            VertexBufferSize = (uint)vertexBufferSize,
+            IndexDataOffset = (uint)vertexBufferSize,
+            IndexBufferSize = (uint)indexBufferSize,
         };
         for (var lod = 1; lod < mdl.VertexOffset.Length; lod++)
         {
@@ -110,10 +121,13 @@ internal static class MdlModelAssembler
             }
         }
 
-        mdl.RemainingData = [.. vertexBuffer, .. indexBytes];
+        mdl.RemainingData = remainingData;
         data = mdl.Write();
         return TryValidateRoundTrip(data, outputs, out reason);
     }
+
+    private static int AlignIndexBuffer(int size)
+        => checked((size + MeshIndexAlignmentBytes - 1) / MeshIndexAlignmentBytes * MeshIndexAlignmentBytes);
 
     private static bool TryValidateMeshOutput(MdlMeshOutput output, int meshIndex, out string? reason)
     {
