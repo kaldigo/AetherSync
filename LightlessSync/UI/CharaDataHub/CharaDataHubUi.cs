@@ -218,6 +218,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         _gposeTargetIdentity = null;
         _gposeTarget = string.Empty;
         _hasValidGposeTarget = false;
+        _editEntryWindowOpen = false;
     }
 
     /// <summary>
@@ -434,6 +435,8 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         if (_selectedTopLevelTab != TopLevelTab.DataApplication)
             _charaDataNearbyManager.ComputeNearbyData = false;
+
+        DrawEditEntryWindow();
 
         SetWindowSizeConstraints(smallUi);
         selune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
@@ -1066,7 +1069,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                     {
                         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Edit, "Open in MCD Online Editor"))
                         {
-                            SelectedDtoId = data.Id;
+                            OpenEditEntry(data.Id);
                             _openMcdOnlineOnNextRun = true;
                         }
                     }

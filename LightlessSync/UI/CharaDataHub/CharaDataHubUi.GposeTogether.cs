@@ -62,11 +62,15 @@ internal sealed partial class CharaDataHubUi
             ImGuiHelpers.ScaledDummy(5);
             UiSharedService.ScaledNextItemWidth(250);
             ImGui.InputTextWithHint("##lobbyId", "GPose Lobby Id", ref _joinLobbyId, 30);
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Join GPose Together Lobby"))
+            using (SettingsActionButtonScope.PushAccent(UIColors.Get("LightlessGreen")))
             {
-                _charaDataGposeTogetherManager.JoinGPoseLobby(_joinLobbyId);
-                _joinLobbyId = string.Empty;
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Join GPose Together Lobby"))
+                {
+                    _charaDataGposeTogetherManager.JoinGPoseLobby(_joinLobbyId);
+                    _joinLobbyId = string.Empty;
+                }
             }
+
             if (!string.IsNullOrEmpty(_charaDataGposeTogetherManager.LastGPoseLobbyId)
                 && _uiSharedService.IconTextButton(FontAwesomeIcon.LongArrowAltRight, $"Rejoin Last Lobby {_charaDataGposeTogetherManager.LastGPoseLobbyId}"))
             {
