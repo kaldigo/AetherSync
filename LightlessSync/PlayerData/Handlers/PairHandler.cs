@@ -2009,7 +2009,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         if (!string.Equals(handler.Name, expectedName, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Player name not equal to requested name");
+            Logger.LogTrace("[{applicationId}] Stopping player revert for {handler} at {step} because the actor changed", applicationId, GetLogIdentifier(), step);
+            return false;
         }
 
         return true;
