@@ -2356,7 +2356,8 @@ private static void SetOptionalContentStart(float? contentStartX)
 
         if (SettingsActionButtonScope.IsEnabled && !defaultColor.HasValue)
         {
-            var accentColor = SettingsPageChromeScope.ResolveAccent(UIColors.Get("LightlessPurpleActive"));
+            var accentColor = SettingsActionButtonScope.AccentOverride
+                ?? SettingsPageChromeScope.ResolveAccent(UIColors.Get("LightlessPurpleActive"));
             return ActionButton.Draw($"##action-button-{idText}", icon, displayText, accentColor, width, center == true);
         }
 
