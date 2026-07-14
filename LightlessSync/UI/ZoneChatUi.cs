@@ -2186,7 +2186,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             && (ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter));
         bool mentionHandled = false;
         bool showMentionPopup = false;
-        bool popupAlreadyOpen = ImGui.IsPopupOpen(MentionPopupId, ImGuiPopupFlags.AnyPopupLevel);
+        bool popupAlreadyOpen = ImGui.IsPopupOpen(MentionPopupId);
         bool mentionContextActive = (inputActive || popupAlreadyOpen) && channel.Type == ChatChannelType.Group;
         if (mentionContextActive)
         {
@@ -2562,7 +2562,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
             ImGui.OpenPopup(ReportPopupId);
             _reportPopupRequested = false;
         }
-        else if (!ImGui.IsPopupOpen(ReportPopupId, ImGuiPopupFlags.AnyPopupLevel))
+        else if (!ImGui.IsPopupOpen(ReportPopupId))
         {
             ImGui.OpenPopup(ReportPopupId);
         }
