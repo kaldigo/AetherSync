@@ -91,15 +91,12 @@ public sealed class PairRuntimeDisposalService : IDisposable
                     var waitForMoreItems = _retirementChannel.Reader.WaitToReadAsync(token).AsTask();
                     var waitForDelay = Task.Delay(delay, token);
                     var completed = await Task.WhenAny(waitForMoreItems, waitForDelay).ConfigureAwait(false);
-                    if (completed == waitForMoreItems)
+                    if (completed == waitForMoreItems && await waitForMoreItems.ConfigureAwait(false))
                     {
-                        if (!await waitForMoreItems.ConfigureAwait(false) && pending.Count == 0)
-                        {
-                            break;
-                        }
-
                         continue;
                     }
+
+                    await waitForDelay.ConfigureAwait(false);
                 }
 
                 DrainReadyItems(pending, force: false);

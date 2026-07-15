@@ -8,6 +8,8 @@ namespace LightlessSync.Services.Events;
 
 public class EventAggregator : MediatorSubscriberBase, IHostedService
 {
+    private const int RetainedLogCount = 10;
+
     private readonly RollingList<Event> _events = new(500);
     private readonly Lock _eventsLock = new();
     private readonly Channel<Event> _writeQueue = Channel.CreateUnbounded<Event>(new UnboundedChannelOptions
@@ -24,7 +26,6 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     public Lazy<List<Event>> EventList { get; private set; }
     public bool NewEventsAvailable => !EventList.IsValueCreated;
     public string EventLogFolder => Path.Combine(_configDirectory, "eventlog");
-    private string CurrentLogName => $"{DateTime.Now:yyyy-MM-dd}-events.log";
     private DateTime _currentTime;
 
     public EventAggregator(string configDirectory, ILogger<EventAggregator> logger, LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
@@ -98,32 +99,33 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
 
     private void WriteToFile(Event receivedEvent)
     {
-        if (DateTime.Now.Day != _currentTime.Day)
-        {
-            try
-            {
-                _currentTime = DateTime.Now;
-                var filesInDirectory = Directory.EnumerateFiles(EventLogFolder, "*.log");
-                if (filesInDirectory.Skip(10).Any())
-                {
-                    File.Delete(filesInDirectory.OrderBy(f => new FileInfo(f).LastWriteTimeUtc).First());
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not delete last events");
-            }
-        }
+        var now = DateTime.Now;
+        var pruneLogs = now.Date != _currentTime.Date;
+        _currentTime = now;
 
-        var eventLogFile = Path.Combine(EventLogFolder, CurrentLogName);
+        Directory.CreateDirectory(EventLogFolder);
+        File.AppendAllLines(Path.Combine(EventLogFolder, $"{now:yyyy-MM-dd}-events.log"), [receivedEvent.ToString()]);
+
+        if (pruneLogs)
+        {
+            PruneEventLogs();
+        }
+    }
+
+    private void PruneEventLogs()
+    {
         try
         {
-            if (!Directory.Exists(EventLogFolder)) Directory.CreateDirectory(EventLogFolder);
-            File.AppendAllLines(eventLogFile, [receivedEvent.ToString()]);
+            foreach (var file in Directory.EnumerateFiles(EventLogFolder, "*.log")
+                         .OrderByDescending(File.GetLastWriteTimeUtc)
+                         .Skip(RetainedLogCount))
+            {
+                File.Delete(file);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, $"Could not write to event file {eventLogFile}");
+            _logger.LogWarning(ex, "Could not prune event logs");
         }
     }
 

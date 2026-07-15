@@ -10,6 +10,7 @@ public sealed class OAuth2CapabilityProbe
 {
     private readonly ILogger<OAuth2CapabilityProbe> _logger;
     private readonly ServerConfigurationManager _serverConfigurationManager;
+    private readonly Lock _probeLock = new();
 
     private sealed record CachedProbe(OAuth2CapabilityInfo Info, DateTime CachedAt);
 
@@ -47,12 +48,7 @@ public sealed class OAuth2CapabilityProbe
             if (!staleUnknown) return; // continue waiting
         }
 
-        var task = FetchAsync(server);
-        if (!_inFlight.TryAdd(server, task))
-        {
-            return; // lost race
-        }
-        _ = task.ContinueWith(completed => OnProbeCompleted(server, task, completed), TaskScheduler.Default);
+        _ = GetOrStartProbe(server);
     }
 
     // Same as Ensure, but forces it to check now, instead of waiting the unknown-reprobe-window
@@ -68,39 +64,65 @@ public sealed class OAuth2CapabilityProbe
             return cached.Info;
         }
 
-        var task = FetchAsync(server);
-        _inFlight.TryAdd(server, task);
-        _ = task.ContinueWith(completed => OnProbeCompleted(server, task, completed), TaskScheduler.Default);
+        var task = GetOrStartProbe(server);
         return await task.WaitAsync(ct).ConfigureAwait(false);
     }
 
     public void Invalidate(ServerStorage server)
     {
-        _cache.TryRemove(server, out _);
-        _inFlight.TryRemove(server, out _);
+        lock (_probeLock)
+        {
+            _cache.TryRemove(server, out _);
+            _inFlight.TryRemove(server, out _);
+        }
+
         Ensure(server);
     }
 
     public void OnUnlink(ServerStorage server)
     {
-        _cache.TryRemove(server, out _);
+        lock (_probeLock)
+        {
+            _cache.TryRemove(server, out _);
+            _inFlight.TryRemove(server, out _);
+        }
+    }
+
+    private Task<OAuth2CapabilityInfo> GetOrStartProbe(ServerStorage server)
+    {
+        lock (_probeLock)
+        {
+            if (_inFlight.TryGetValue(server, out var existing))
+            {
+                return existing;
+            }
+
+            var task = FetchAsync(server);
+            _inFlight[server] = task;
+            _ = task.ContinueWith(completed => OnProbeCompleted(server, task, completed), TaskScheduler.Default);
+            return task;
+        }
     }
 
     private void OnProbeCompleted(ServerStorage server, Task<OAuth2CapabilityInfo> thisTask, Task<OAuth2CapabilityInfo> completed)
     {
-        if (!_inFlight.TryGetValue(server, out var current) || !ReferenceEquals(current, thisTask))
+        lock (_probeLock)
         {
-            return; // lost race
+            if (!_inFlight.TryGetValue(server, out var current) || !ReferenceEquals(current, thisTask))
+            {
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var info = completed.IsCompletedSuccessfully
+                ? completed.Result
+                : new OAuth2CapabilityInfo(
+                    ProviderCapability.OfUnknown(now),
+                    ProviderCapability.OfUnknown(now));
+            _cache[server] = new CachedProbe(info, now);
+            _inFlight.TryRemove(server, out _);
         }
 
-        var now = DateTime.UtcNow;
-        var info = completed.IsCompletedSuccessfully
-            ? completed.Result
-            : new OAuth2CapabilityInfo(
-                ProviderCapability.OfUnknown(now),
-                ProviderCapability.OfUnknown(now));
-        _cache[server] = new CachedProbe(info, now);
-        _inFlight.TryRemove(server, out _);
         Changed?.Invoke(server);
     }
 
