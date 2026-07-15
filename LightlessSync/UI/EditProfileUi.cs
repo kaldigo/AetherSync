@@ -133,6 +133,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     }
 
     private ProfileEditorMode _mode = ProfileEditorMode.User;
+    private int _profileOpenVersion;
     private EditorTopSection _selectedTopSection = EditorTopSection.Profile;
     private EditorTopSection _selectedGroupTopSection = EditorTopSection.Profile;
     private ProfileSection _selectedProfileSection = ProfileSection.Preview;
@@ -335,7 +336,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _savedVanity = new VanityState(_textEnabled, _glowEnabled, _textColor, _glowColor);
     }
 
-    public override async void OnOpen()
+    public override void OnOpen()
     {
         if (_mode == ProfileEditorMode.Group)
         {
@@ -356,19 +357,42 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _profileWorldInitialized = false;
         _profileTimeInitialized = false;
 
-        var user = await EnsureSelfProfileUserDataAsync().ConfigureAwait(false);
-        if (user is not null)
+        _ = OpenSelfProfileAsync(++_profileOpenVersion);
+    }
+
+    private async Task OpenSelfProfileAsync(int openVersion)
+    {
+        try
         {
-            ProfileEditorLayoutCoordinator.Enable(user.UID);
-            var scale = ImGuiHelpers.GlobalScale;
-            var viewport = ImGui.GetMainViewport();
-            ProfileEditorLayoutCoordinator.EnsureAnchor(viewport.WorkPos, scale);
-            Mediator.Publish(new OpenSelfProfilePreviewMessage(user));
+            var loadedUser = await GetSelfProfileUserDataAsync().ConfigureAwait(false);
+            if (loadedUser is null)
+            {
+                return;
+            }
+
+            await _dalamudUtilService.RunOnFrameworkThread(() =>
+            {
+                if (openVersion != _profileOpenVersion || !IsOpen || _mode != ProfileEditorMode.User)
+                {
+                    return;
+                }
+
+                var user = _selfProfileUserData ?? loadedUser;
+                _selfProfileUserData = user;
+                ProfileEditorLayoutCoordinator.Enable(user.UID);
+                ProfileEditorLayoutCoordinator.EnsureAnchor(ImGui.GetMainViewport().WorkPos, ImGuiHelpers.GlobalScale);
+                Mediator.Publish(new OpenSelfProfilePreviewMessage(user));
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to open the profile preview.");
         }
     }
 
     public override void OnClose()
     {
+        _profileOpenVersion++;
         _descriptionEditorOpen = false;
         if (_mode == ProfileEditorMode.Group)
         {
@@ -390,7 +414,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         }
     }
 
-    private async Task<UserData?> EnsureSelfProfileUserDataAsync()
+    private async Task<UserData?> GetSelfProfileUserDataAsync()
     {
         if (_selfProfileUserData is not null)
             return _selfProfileUserData;
@@ -398,7 +422,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         try
         {
             var connection = await _apiController.GetConnectionDtoAsync(publishConnected: false).ConfigureAwait(false);
-            _selfProfileUserData = connection.User with
+            return connection.User with
             {
                 IsAdmin = connection.IsAdmin,
                 IsModerator = connection.IsModerator,
@@ -412,7 +436,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             _logger.LogWarning(ex, "Failed to acquire connection information for profile preview.");
         }
 
-        return _selfProfileUserData;
+        return null;
     }
 
     protected override void DrawInternal()
@@ -2459,9 +2483,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (ImGui.Button("Load your personal Estate"))
         {
             var houseId = _dalamudUtilService.GetOwnedHouse(EstateType.PersonalEstate);
-            if (houseId.TerritoryTypeId != 0xFFFF)
+            if (houseId.TerritoryTypeId != 0xFFFF
+                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out district))
             {
-                district = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
                 ward = houseId.WardIndex + 1;
                 plot = houseId.PlotIndex + 1;
                 liveChanged = true;
@@ -2477,9 +2501,9 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         if (ImGui.Button("Load your freecompany Estate"))
         {
             var houseId = _dalamudUtilService.GetOwnedHouse(EstateType.FreeCompanyEstate);
-            if (houseId.TerritoryTypeId != 0xFFFF)
+            if (houseId.TerritoryTypeId != 0xFFFF
+                && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out district))
             {
-                district = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
                 ward = houseId.WardIndex + 1;
                 plot = houseId.PlotIndex + 1;
                 liveChanged = true;

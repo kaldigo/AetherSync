@@ -8,9 +8,11 @@
     {
         public static long Infinite => long.MaxValue;
         private readonly Stream _baseStream;
+        private readonly Bandwidth _bandwidth = new();
+        private readonly Lock _bandwidthChangeLock = new();
         private long _bandwidthLimit;
-        private Bandwidth _bandwidth;
-        private CancellationTokenSource _bandwidthChangeTokenSource = new CancellationTokenSource();
+        private CancellationTokenSource _bandwidthChangeTokenSource = new();
+        private bool _disposed;
 
         /// <summary>
         ///     Initializes a new instance of the <see cref="T:ThrottledStream" /> class.
@@ -37,16 +39,26 @@
         /// <value>The maximum bytes per second.</value>
         public long BandwidthLimit
         {
-            get => _bandwidthLimit;
+            get => Volatile.Read(ref _bandwidthLimit);
             set
             {
-                if (_bandwidthLimit == value) return;
-                _bandwidthLimit = value <= 0 ? Infinite : value;
-                _bandwidth ??= new Bandwidth();
-                _bandwidth.BandwidthLimit = _bandwidthLimit;
-                _bandwidthChangeTokenSource.Cancel();
-                _bandwidthChangeTokenSource.Dispose();
-                _bandwidthChangeTokenSource = new();
+                var normalizedLimit = value <= 0 ? Infinite : value;
+                CancellationTokenSource previousTokenSource;
+                lock (_bandwidthChangeLock)
+                {
+                    if (_disposed || _bandwidthLimit == normalizedLimit)
+                    {
+                        return;
+                    }
+
+                    _bandwidthLimit = normalizedLimit;
+                    _bandwidth.BandwidthLimit = normalizedLimit;
+                    previousTokenSource = _bandwidthChangeTokenSource;
+                    _bandwidthChangeTokenSource = new();
+                }
+
+                previousTokenSource.Cancel();
+                previousTokenSource.Dispose();
             }
         }
 
@@ -115,10 +127,29 @@
             await _baseStream.WriteAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
         }
 
-        public override void Close()
+        protected override void Dispose(bool disposing)
         {
-            _baseStream.Close();
-            base.Close();
+            if (disposing)
+            {
+                CancellationTokenSource? tokenSource = null;
+                lock (_bandwidthChangeLock)
+                {
+                    if (!_disposed)
+                    {
+                        _disposed = true;
+                        tokenSource = _bandwidthChangeTokenSource;
+                    }
+                }
+
+                if (tokenSource != null)
+                {
+                    tokenSource.Cancel();
+                    tokenSource.Dispose();
+                    _baseStream.Dispose();
+                }
+            }
+
+            base.Dispose(disposing);
         }
 
         private async Task Throttle(int transmissionVolume, CancellationToken token = default)
@@ -134,18 +165,28 @@
 
         private async Task Sleep(int time, CancellationToken token = default)
         {
-            try
+            if (time <= 0)
             {
-                if (time > 0)
-                {
-                    var bandWidthtoken = _bandwidthChangeTokenSource.Token;
-                    var linked = CancellationTokenSource.CreateLinkedTokenSource(token, bandWidthtoken).Token;
-                    await Task.Delay(time, linked).ConfigureAwait(false);
-                }
+                return;
             }
-            catch (TaskCanceledException)
+
+            CancellationTokenSource linkedTokenSource;
+            lock (_bandwidthChangeLock)
             {
-                // ignore
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token, _bandwidthChangeTokenSource.Token);
+            }
+
+            using (linkedTokenSource)
+            {
+                try
+                {
+                    await Task.Delay(time, linkedTokenSource.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    // apply the new bandwidth limit immediately
+                }
             }
         }
 
@@ -163,7 +204,12 @@
             private int _speedRetrieveTime;
             public double Speed { get; private set; }
             public double AverageSpeed { get; private set; }
-            public long BandwidthLimit { get; set; }
+            private long _bandwidthLimit;
+            public long BandwidthLimit
+            {
+                get => Volatile.Read(ref _bandwidthLimit);
+                set => Volatile.Write(ref _bandwidthLimit, value);
+            }
 
             public Bandwidth()
             {

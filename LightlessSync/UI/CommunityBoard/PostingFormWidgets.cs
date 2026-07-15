@@ -386,9 +386,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Personal Estate"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.PersonalEstate);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.HouseKind = PostingHouseKind.Plot;
@@ -400,9 +401,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Freecompany Estate"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.FreeCompanyEstate);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.HouseKind = PostingHouseKind.Plot;
@@ -414,9 +416,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Apartment"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.ApartmentRoom);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.ApartmentSubdivision = houseId.ApartmentDivision != 0;

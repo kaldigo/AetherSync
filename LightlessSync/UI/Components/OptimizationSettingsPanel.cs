@@ -20,12 +20,13 @@ public enum OptimizationPanelSection
     Model,
 }
 
-public sealed class OptimizationSettingsPanel
+public sealed class OptimizationSettingsPanel : IDisposable
 {
     private readonly UiSharedService _uiSharedService;
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly PairUiService _pairUiService;
 
+    private ImDrawListSplitter _drawListSplitter;
     private SettingsContext? _settingsContext;
 
     private const ImGuiTableFlags SettingsTableFlags = ImGuiTableFlags.SizingStretchProp
@@ -979,53 +980,59 @@ public sealed class OptimizationSettingsPanel
         var controlY = contentTop + (contentHeight - controlHeight) * 0.5f;
         var descY = contentTop + (contentHeight - descriptionHeight) * 0.5f - descOffset;
 
-        drawList.ChannelsSplit(2);
-        drawList.ChannelsSetCurrent(1);
-
-        ImGui.TableSetColumnIndex(0);
-        ImGui.SetCursorScreenPos(new Vector2(col0Start.X, labelY));
-        using (ImRaii.PushColor(ImGuiCol.Text, labelColor ?? Vector4.Zero, labelColor.HasValue))
+        _drawListSplitter.Split(drawList, 2);
+        try
         {
-            ImGui.TextUnformatted(label);
-            if (drawLabelSuffix != null)
+            _drawListSplitter.SetCurrentChannel(drawList, 1);
+
+            ImGui.TableSetColumnIndex(0);
+            ImGui.SetCursorScreenPos(new Vector2(col0Start.X, labelY));
+            using (ImRaii.PushColor(ImGuiCol.Text, labelColor ?? Vector4.Zero, labelColor.HasValue))
             {
-                ImGui.SameLine(0f, 4f * scale);
-                drawLabelSuffix();
+                ImGui.TextUnformatted(label);
+                if (drawLabelSuffix != null)
+                {
+                    ImGui.SameLine(0f, 4f * scale);
+                    drawLabelSuffix();
+                }
             }
+
+            ImGui.TableSetColumnIndex(1);
+            ImGui.SetCursorScreenPos(new Vector2(col1Start.X, controlY));
+            drawControl();
+
+            ImGui.TableSetColumnIndex(2);
+            ImGui.SetCursorScreenPos(new Vector2(col2Start.X, descY));
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey")))
+            {
+                ImGui.PushTextWrapPos(ImGui.GetCursorPos().X + col2Width);
+                ImGui.TextUnformatted(description);
+                ImGui.PopTextWrapPos();
+            }
+
+            var rectMin = new Vector2(col0Start.X - padX, cardTop);
+            var rectMax = new Vector2(col2Start.X + col2Width + padX, cardTop + cardHeight);
+            _settingsContext?.RegisterSearchHighlight(label, searchAccent ?? accent, rectMin, rectMax);
+
+            var fill = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
+            var border = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
+            var rounding = MathF.Max(5f, ImGui.GetStyle().FrameRounding) * scale;
+            var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+            var clipMin = drawList.GetClipRectMin();
+            var clipMax = drawList.GetClipRectMax();
+            clipMin.X = MathF.Min(clipMin.X, rectMin.X);
+            clipMax.X = MathF.Max(clipMax.X, rectMax.X);
+
+            _drawListSplitter.SetCurrentChannel(drawList, 0);
+            drawList.PushClipRect(clipMin, clipMax, false);
+            drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(fill), rounding);
+            drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
+            drawList.PopClipRect();
         }
-
-        ImGui.TableSetColumnIndex(1);
-        ImGui.SetCursorScreenPos(new Vector2(col1Start.X, controlY));
-        drawControl();
-
-        ImGui.TableSetColumnIndex(2);
-        ImGui.SetCursorScreenPos(new Vector2(col2Start.X, descY));
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey")))
+        finally
         {
-            ImGui.PushTextWrapPos(ImGui.GetCursorPos().X + col2Width);
-            ImGui.TextUnformatted(description);
-            ImGui.PopTextWrapPos();
+            _drawListSplitter.Merge(drawList);
         }
-
-        var rectMin = new Vector2(col0Start.X - padX, cardTop);
-        var rectMax = new Vector2(col2Start.X + col2Width + padX, cardTop + cardHeight);
-        _settingsContext?.RegisterSearchHighlight(label, searchAccent ?? accent, rectMin, rectMax);
-
-        var fill = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
-        var border = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
-        var rounding = MathF.Max(5f, ImGui.GetStyle().FrameRounding) * scale;
-        var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
-        var clipMin = drawList.GetClipRectMin();
-        var clipMax = drawList.GetClipRectMax();
-        clipMin.X = MathF.Min(clipMin.X, rectMin.X);
-        clipMax.X = MathF.Max(clipMax.X, rectMax.X);
-
-        drawList.ChannelsSetCurrent(0);
-        drawList.PushClipRect(clipMin, clipMax, false);
-        drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(fill), rounding);
-        drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
-        drawList.PopClipRect();
-        drawList.ChannelsMerge();
 
         ImGui.TableSetColumnIndex(2);
         ImGui.SetCursorScreenPos(new Vector2(col2Start.X, cardTop + cardHeight));
@@ -1053,32 +1060,40 @@ public sealed class OptimizationSettingsPanel
             var availableWidth = ImGui.GetContentRegionAvail().X;
             var drawList = ImGui.GetWindowDrawList();
 
-            drawList.ChannelsSplit(2);
-            drawList.ChannelsSetCurrent(1);
-
-            using (ImRaii.Group())
+            _drawListSplitter.Split(drawList, 2);
+            try
             {
-                ImGui.Dummy(new Vector2(0f, padding.Y));
-                ImGui.Indent(padding.X);
-                content();
-                ImGui.Unindent(padding.X);
-                ImGui.Dummy(new Vector2(0f, padding.Y));
-            }
+                _drawListSplitter.SetCurrentChannel(drawList, 1);
 
-            var rectMin = startPos;
-            var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
-            var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
-            if (!string.IsNullOrEmpty(searchTargetKey) && searchAccent.HasValue)
+                using (ImRaii.Group())
+                {
+                    ImGui.Dummy(new Vector2(0f, padding.Y));
+                    ImGui.Indent(padding.X);
+                    content();
+                    ImGui.Unindent(padding.X);
+                    ImGui.Dummy(new Vector2(0f, padding.Y));
+                }
+
+                var rectMin = startPos;
+                var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
+                var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+                if (!string.IsNullOrEmpty(searchTargetKey) && searchAccent.HasValue)
+                {
+                    _settingsContext?.RegisterSearchHighlight(searchTargetKey, searchAccent.Value, rectMin, rectMax);
+                }
+
+                _drawListSplitter.SetCurrentChannel(drawList, 0);
+                drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);
+                drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
+            }
+            finally
             {
-                _settingsContext?.RegisterSearchHighlight(searchTargetKey, searchAccent.Value, rectMin, rectMax);
+                _drawListSplitter.Merge(drawList);
             }
-
-            drawList.ChannelsSetCurrent(0);
-            drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);
-            drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
-            drawList.ChannelsMerge();
         }
     }
+
+    public void Dispose() => _drawListSplitter.ClearFreeMemory();
 
     private void DrawTextureDownscaleCounters()
     {

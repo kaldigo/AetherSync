@@ -20,6 +20,7 @@ public partial class EditProfileUi
 {
     private void OpenGroupEditor(GroupFullInfoDto groupInfo)
     {
+        _profileOpenVersion++;
         _mode = ProfileEditorMode.Group;
         _groupInfo = groupInfo;
         _descriptionEditorOpen = false;

@@ -18,7 +18,7 @@ using System.Runtime.InteropServices;
 
 namespace LightlessSync.UI.Components;
 
-public sealed class OptimizationSummaryCard
+public sealed class OptimizationSummaryCard : IDisposable
 {
     private readonly UiSharedService _uiSharedService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
@@ -56,6 +56,8 @@ public sealed class OptimizationSummaryCard
 
     public bool Draw(PairCollectionView snapshot)
         => Draw(snapshot, default);
+
+    public void Dispose() => _optimizationSettingsPanel.Dispose();
 
     public bool Draw(PairCollectionView snapshot, DownloadSummary downloadSummary)
     {

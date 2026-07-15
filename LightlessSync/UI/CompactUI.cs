@@ -1593,6 +1593,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _animatedHeader.Dispose();
             _tabMenu.Dispose();
             _sidebarDotRenderer.Dispose();
+            _optimizationSummaryCard.Dispose();
         }
 
         base.Dispose(disposing);
