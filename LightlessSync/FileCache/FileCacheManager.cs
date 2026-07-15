@@ -1775,9 +1775,13 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var effectivePath = prefixedFilePath;
         var removedHash = false;
         var removedEntry = false;
+        FileCacheEntity? removedEntity = null;
         string? removedResolvedPath = null;
 
-        if (_fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var existingByPath))
+        var requestedEntryExists = _fileCaches.TryGetValue(effectiveHash, out var requestedCaches)
+            && requestedCaches.ContainsKey(normalizedPath);
+        if (!requestedEntryExists
+            && _fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var existingByPath))
         {
             effectiveHash = NormalizeHash(existingByPath.Hash);
             effectivePath = existingByPath.PrefixedFilePath;
@@ -1787,7 +1791,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         if (_fileCaches.TryGetValue(effectiveHash, out var caches))
         {
-            removedEntry = caches.TryRemove(normalizedPath, out var removedEntity);
+            removedEntry = caches.TryRemove(normalizedPath, out removedEntity);
             if (removedEntity is { IsCacheEntry: true } && !string.IsNullOrWhiteSpace(removedEntity.ResolvedFilepath))
             {
                 removedResolvedPath = removedEntity.ResolvedFilepath;
@@ -1804,7 +1808,12 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             }
         }
 
-        _fileCachesByPrefixedPath.TryRemove(normalizedPath, out _);
+        if (_fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var indexedEntry)
+            && (ReferenceEquals(indexedEntry, removedEntity)
+                || string.Equals(indexedEntry.Hash, effectiveHash, StringComparison.OrdinalIgnoreCase)))
+        {
+            _fileCachesByPrefixedPath.TryRemove(normalizedPath, out _);
+        }
 
         if (removedEntry && !string.IsNullOrWhiteSpace(removedResolvedPath))
         {
@@ -2735,6 +2744,17 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         var normalizedPath = NormalizePrefixedPathKey(fileCache.PrefixedFilePath);
+        if (_fileCachesByPrefixedPath.TryGetValue(normalizedPath, out var existingByPath)
+            && !string.Equals(existingByPath.Hash, fileCache.Hash, StringComparison.OrdinalIgnoreCase))
+        {
+            RemoveHashedFileInternal(
+                existingByPath.Hash,
+                existingByPath.PrefixedFilePath,
+                removeDerivedFiles: true,
+                persistMutation: false,
+                notificationBatch);
+        }
+
         var entries = _fileCaches.GetOrAdd(fileCache.Hash, _ => new ConcurrentDictionary<string, FileCacheEntity>(StringComparer.OrdinalIgnoreCase));
 
         entries[normalizedPath] = fileCache;

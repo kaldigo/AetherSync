@@ -341,12 +341,24 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public async Task CreateConnectionsAsync()
     {
+        if (_inboundWorkCts.IsCancellationRequested)
+        {
+            return;
+        }
+
         if (!_serverManager.ShownCensusPopup)
         {
             Mediator.Publish(new OpenCensusPopupMessage());
-            while (!_serverManager.ShownCensusPopup)
+            try
             {
-                await Task.Delay(500).ConfigureAwait(false);
+                while (!_serverManager.ShownCensusPopup)
+                {
+                    await Task.Delay(500, _inboundWorkCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_inboundWorkCts.IsCancellationRequested)
+            {
+                return;
             }
         }
 

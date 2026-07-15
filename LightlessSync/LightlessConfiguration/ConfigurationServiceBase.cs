@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace LightlessSync.LightlessConfiguration;
 
-public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : ILightlessConfiguration
+public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : class, ILightlessConfiguration, new()
 {
     private readonly CancellationTokenSource _watchCts = new();
     private readonly Task _watchTask;
@@ -52,17 +52,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
 
     protected T LoadConfig()
     {
-        T? config;
-        if (!File.Exists(ConfigurationPath))
-        {
-            config = AttemptToLoadBackup();
-            if (Equals(config, default(T)))
-            {
-                config = (T)Activator.CreateInstance(typeof(T))!;
-                Save();
-            }
-        }
-        else
+        T? config = null;
+        if (File.Exists(ConfigurationPath))
         {
             try
             {
@@ -70,15 +61,14 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
             }
             catch
             {
-                // config failed to load for some reason
-                config = AttemptToLoadBackup();
             }
+        }
 
-            if (config == null || Equals(config, default(T)))
-            {
-                config = (T)Activator.CreateInstance(typeof(T))!;
-                Save();
-            }
+        config ??= AttemptToLoadBackup();
+        if (config is null)
+        {
+            config = new T();
+            Save();
         }
 
         _configLastWriteTime = GetConfigLastWriteTime();
@@ -88,33 +78,53 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     private T? AttemptToLoadBackup()
     {
         var configBackupFolder = Path.Join(ConfigurationDirectory, ConfigurationSaveService.BackupFolder);
-        var configNameSplit = ConfigurationName.Split(".");
         if (!Directory.Exists(configBackupFolder))
-            return default;
+            return null;
 
-        var existingBackups = Directory.EnumerateFiles(configBackupFolder, configNameSplit[0] + "*").OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc);
+        List<string> existingBackups;
+        try
+        {
+            var configName = Path.GetFileNameWithoutExtension(ConfigurationName);
+            existingBackups = Directory.EnumerateFiles(configBackupFolder, configName + "*")
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .ToList();
+        }
+        catch
+        {
+            return null;
+        }
+
         foreach (var file in existingBackups)
         {
+            T? config;
             try
             {
-                var config = JsonSerializer.Deserialize<T>(File.ReadAllText(file));
-                if (Equals(config, default(T)))
-                {
-                    File.Delete(file);
-                }
-
-                File.Copy(file, ConfigurationPath, true);
-                return config;
+                config = JsonSerializer.Deserialize<T>(File.ReadAllText(file));
             }
             catch
             {
-                // couldn't load backup, might as well delete it
-                File.Delete(file);
+                TryDelete(file);
+                continue;
             }
 
+            if (config is null)
+            {
+                TryDelete(file);
+                continue;
+            }
+
+            try { File.Copy(file, ConfigurationPath, true); }
+            catch { }
+            return config;
         }
 
-        return default;
+        return null;
+    }
+
+    private static void TryDelete(string file)
+    {
+        try { File.Delete(file); }
+        catch { }
     }
 
     private async Task WatchForChangesAsync(CancellationToken token)
