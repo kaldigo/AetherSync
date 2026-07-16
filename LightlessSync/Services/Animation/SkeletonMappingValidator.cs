@@ -1,5 +1,6 @@
 using FFXIVClientStructs.Havok.Animation.Animation;
 using FFXIVClientStructs.Havok.Animation.Mapper;
+using FFXIVClientStructs.Havok.Animation.Playback;
 using FFXIVClientStructs.Havok.Animation.Playback.Control;
 using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
 using FFXIVClientStructs.Havok.Animation.Rig;
@@ -36,7 +37,6 @@ internal static unsafe class SkeletonMappingValidator
     public static bool TryValidate(
         hkaDefaultAnimationControl* control,
         hkaSkeletonMapper* mapper,
-        bool allowExtendedBoneIndices,
         out SkeletonMappingOutputShape outputShape,
         out SkeletonMappingValidationFailure failure)
     {
@@ -49,13 +49,50 @@ internal static unsafe class SkeletonMappingValidator
         if (binding == null)
             return Fail("missing animation binding", out failure);
 
-        return TryValidate(binding, mapper, allowExtendedBoneIndices, out outputShape, out failure);
+        return TryValidate(binding, mapper, out outputShape, out failure);
+    }
+
+    public static bool TryValidate(
+        hkaAnimatedSkeleton* animatedSkeleton,
+        hkaDefaultAnimationControl* control,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (animatedSkeleton == null)
+            return Fail("missing animated skeleton", out failure);
+        if (control == null)
+            return Fail("missing animation control", out failure);
+
+        var skeleton = animatedSkeleton->Skeleton;
+        if (skeleton == null)
+            return Fail("missing animation skeleton", out failure);
+
+        var binding = control->Binding.ptr;
+        if (binding == null)
+            return true;
+
+        var animation = binding->Animation.ptr;
+        if (animation == null)
+            return true;
+
+        // mapped bindings address SkeletonA, direct bindings address the animated skeleton
+        var mapperData = control->Mapper;
+        if (mapperData != null && mapperData->Mapper != null)
+            return TryValidate(binding, mapperData->Mapper, out _, out failure);
+
+        var bones = skeleton->Bones;
+        if (!HasValidArrayShape(bones)
+         || bones.Length is <= 0 or > MaxNativeShortCount)
+        {
+            return Fail("invalid animation skeleton bones", -1, bones.Length, MaxNativeShortCount, out failure);
+        }
+
+        return TryValidateBinding(binding, animation, bones.Length, out _, out failure);
     }
 
     internal static bool TryValidate(
         hkaAnimationBinding* binding,
         hkaSkeletonMapper* mapper,
-        bool allowExtendedBoneIndices,
         out SkeletonMappingOutputShape outputShape,
         out SkeletonMappingValidationFailure failure)
     {
@@ -80,7 +117,7 @@ internal static unsafe class SkeletonMappingValidator
 
         if (!TryValidateSkeleton(skeletonA, "source", requireReferencePose: false, out var parentsA, out failure)
          || !TryValidateSkeleton(skeletonB, "destination", requireReferencePose: true, out var parentsB, out failure)
-         || !TryValidateBinding(binding, animation, parentsA.Length, allowExtendedBoneIndices, out var transformTracks, out failure)
+         || !TryValidateBinding(binding, animation, parentsA.Length, out var transformTracks, out failure)
          || !TryGetAlignedSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(mapping->SimpleMappings, out var simpleMappings)
          || !TryGetAlignedSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(mapping->ChainMappings, out var chainMappings))
         {
@@ -121,7 +158,6 @@ internal static unsafe class SkeletonMappingValidator
         hkaAnimationBinding* binding,
         hkaAnimation* animation,
         int sourceBoneCount,
-        bool allowExtendedBoneIndices,
         out ReadOnlySpan<short> transformTracks,
         out SkeletonMappingValidationFailure failure)
     {
@@ -141,16 +177,12 @@ internal static unsafe class SkeletonMappingValidator
                 out failure);
         }
 
-        if (!SkeletonMappingValidationUtility.TryGetRequiredBoneIndexCapacity(transformTracks, out _, out var invalidIndex))
-            return Fail("negative transform track bone", invalidIndex, transformTracks[invalidIndex], 0, out failure);
-
-        if (!allowExtendedBoneIndices)
+        for (var i = 0; i < transformTracks.Length; i++)
         {
-            for (var i = 0; i < transformTracks.Length; i++)
-            {
-                if (transformTracks[i] >= sourceBoneCount)
-                    return Fail("extended transform track bone", i, transformTracks[i], sourceBoneCount, out failure);
-            }
+            if (transformTracks[i] < 0)
+                return Fail("negative transform track bone", i, transformTracks[i], 0, out failure);
+            if (transformTracks[i] >= sourceBoneCount)
+                return Fail("transform track bone", i, transformTracks[i], sourceBoneCount, out failure);
         }
 
         return true;

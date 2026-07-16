@@ -9,29 +9,6 @@ internal static class SkeletonMappingValidationUtility
     public static bool IsValidBoneIndex(int boneIndex, int boneCount)
         => (uint)boneIndex < (uint)boneCount;
 
-    public static bool TryGetRequiredBoneIndexCapacity(
-        ReadOnlySpan<short> boneIndices,
-        out int requiredCapacity,
-        out int invalidIndex)
-    {
-        requiredCapacity = 0;
-        invalidIndex = -1;
-
-        for (var i = 0; i < boneIndices.Length; i++)
-        {
-            var boneIndex = boneIndices[i];
-            if (boneIndex < 0)
-            {
-                invalidIndex = i;
-                return false;
-            }
-
-            requiredCapacity = Math.Max(requiredCapacity, boneIndex + 1);
-        }
-
-        return true;
-    }
-
     public static bool TryValidateHierarchy(ReadOnlySpan<short> parents, out int invalidIndex, out int invalidValue)
     {
         invalidIndex = -1;
