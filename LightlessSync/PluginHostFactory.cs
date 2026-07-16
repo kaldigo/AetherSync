@@ -23,7 +23,6 @@ using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.PairProcessing;
-using LightlessSync.Services.Rendering;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
@@ -586,6 +585,8 @@ internal static class PluginHostFactory
         services.AddScoped<TransferUiSnapshotBuilder>();
         services.AddSingleton<AnimationCacheMutationService>();
         services.AddSingleton<AnimationRuntimeCacheManager>();
+        services.AddSingleton<AnimationCacheSafetyService>();
+        services.AddSingleton<SkeletonMappingGuardService>();
         services.AddSingleton<PapHavokRuntimeService>();
         services.AddSingleton<PapAnimationService>();
         services.AddScoped<WindowMediatorSubscriberBase, SettingsUi>();
@@ -742,6 +743,8 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<EventAggregator>());
         services.AddHostedService(sp => sp.GetRequiredService<IpcProvider>());
         services.AddHostedService(sp => sp.GetRequiredService<PapRebuildTempCleanupService>());
+        services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());
+        services.AddHostedService(sp => sp.GetRequiredService<SkeletonMappingGuardService>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationRuntimeCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessPlugin>());
         services.AddHostedService(sp => sp.GetRequiredService<ContextMenuService>());
