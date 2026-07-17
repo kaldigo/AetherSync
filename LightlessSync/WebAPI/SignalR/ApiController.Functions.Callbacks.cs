@@ -187,7 +187,7 @@ public partial class ApiController
     public Task Client_UserReceiveCharacterData(OnlineUserCharaDataDto dataDto)
     {
         Logger.LogTrace("Client_UserReceiveCharacterData: {user}", dataDto.User);
-        DispatchPairInboundWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
         return Task.CompletedTask;
     }
 
@@ -196,21 +196,21 @@ public partial class ApiController
         Logger.LogTrace("Client_PairReceiveVisualSingle: {user}, types={types}",
             dataDto.User,
             dataDto.Payload.Types);
-        DispatchPairInboundWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveVisualDelta(PairInboundDto<PairVisualDeltaDto> dataDto)
     {
         Logger.LogTrace("Client_PairReceiveVisualDelta: {user}, types={types}", dataDto.User, dataDto.Payload.Types);
-        DispatchPairInboundWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveModDelta(OnlineUserModDataDto dataDto)
     {
         Logger.LogTrace("Client_PairReceiveModDelta: {user}", dataDto.User);
-        DispatchPairInboundWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
         return Task.CompletedTask;
     }
 

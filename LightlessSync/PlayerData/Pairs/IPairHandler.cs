@@ -52,6 +52,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     void LoadCachedCharacterData(CharacterData data);
     void SetUploading(bool uploading);
     Task SetPaused(bool paused);
+    Task ClearRetainedCharacterDataAsync(string reason);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

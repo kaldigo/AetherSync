@@ -1,7 +1,5 @@
 using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.Plugin.Services;
-using System.Collections.Concurrent;
-using System.Collections.ObjectModel;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
@@ -15,9 +13,12 @@ using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -275,6 +276,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly ActorObjectService _actorObjectService;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly IContextMenu _contextMenu;
     private readonly BlacklistService? _blacklist;
     private readonly PairRuntimeRegistry _runtimeRegistry = new();
@@ -313,13 +315,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ActorObjectService actorObjectService,
         IContextMenu contextMenu,
         LightlessMediator mediator,
-            BlacklistService? blacklist = null) : base(logger, mediator)
+        RuntimeCompatibilityService runtimeCompatibility,
+        BlacklistService? blacklist = null) : base(logger, mediator)
     {
         _pairFactory = pairFactory;
         _pendingInboundUpdates = new PendingInboundUpdateBuffer(logger);
         _configService = configService;
         _serverConfigurationManager = serverConfigurationManager;
         _actorObjectService = actorObjectService;
+        _runtimeCompatibility = runtimeCompatibility;
         _contextMenu = contextMenu;
         _blacklist = blacklist;
 
@@ -380,19 +384,43 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     internal PairCollectionView GetCollectionView()
         => CreateCollectionView(Volatile.Read(ref _registryState));
 
-    public Pair? GetPairByUID(string uid)
+    internal bool TryGetOnlinePairByIdent(string ident, out Pair pair)
+        => _runtimeRegistry.TryGetOnlinePairByIdent(ident, out pair);
+
+    internal void ClearPendingSyncWork()
+    {
+        ClearQueuedRuntimeActivations();
+        _pendingInboundUpdates.Clear();
+    }
+
+    internal void DeactivatePairRuntime(Pair pair)
+    {
+        var uid = pair.UserData.UID;
+        _pendingInboundUpdates.Remove(uid);
+        _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
+        _runtimeRegistry.ClearRuntime(pair);
+    }
+
+    internal void PublishRuntimeStateChanged()
+    {
+        Mediator.Publish(new VisibilityChange());
+        Mediator.Publish(new RefreshUiMessage());
+        ScheduleCollectionRefreshNotifications();
+    }
+
+    internal Pair? GetPairByUID(string uid)
     {
         var snapshot = Volatile.Read(ref _registryState);
         return snapshot.PairsByUid.TryGetValue(uid, out var existingPair) ? existingPair : null;
     }
     
-    public Pair? GetPairByHashedCID(string hashedCID)
+    internal Pair? GetPairByHashedCID(string hashedCID)
     {
         var snapshot = Volatile.Read(ref _registryState);
         return snapshot.AllPairs.FirstOrDefault(p => p.MatchesKnownIdent(hashedCID));
     }
 
-    public GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
+    internal GameObjectHandler? GetActiveGameObjectHandler(string? uidOrIdent)
     {
         if (string.IsNullOrWhiteSpace(uidOrIdent))
             return null;
@@ -414,7 +442,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         return null;
     }
 
-    public IEnumerable<Pair> EnumeratePairs()
+    internal IEnumerable<Pair> EnumeratePairs()
         => Volatile.Read(ref _registryState).AllPairs;
 
     private bool ContainsPair(UserData user)
@@ -825,7 +853,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
-    public List<UserData> GetVisibleUsers()
+    internal List<UserData> GetVisibleUsers()
     {
         var snapshot = Volatile.Read(ref _registryState);
         var visibleUsers = new List<UserData>(snapshot.AllPairs.Count);
@@ -843,7 +871,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     }
 
     internal bool IsVisibleOutboundSyncTarget(Pair pair)
-        => pair.IsOnline && pair.IsPaired && !pair.IsEffectivelyPaused && ShouldActivatePairRuntime(pair);
+        => pair.IsOnline
+            && pair.IsPaired
+            && !pair.IsEffectivelyPaused
+            && ShouldActivatePairRuntime(pair);
 
     private void RequestOutboundFullResendIfVisible(Pair pair, string reason)
     {
@@ -855,7 +886,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Publish(new PairOutboundFullResendRequestedMessage(pair.UniqueIdent, reason));
     }
 
-    public Pair? GetLastAddedUser()
+    internal Pair? GetLastAddedUser()
     {
         lock (_lastAddedUserLock)
         {
@@ -927,6 +958,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     internal void ReceiveInboundUpdate(PairReceivedUpdate update)
     {
+        if (!_runtimeCompatibility.CanSync(update.User.UID))
+        {
+            _pendingInboundUpdates.Remove(update.User.UID);
+            return;
+        }
+
         if (!TryGetPair(update.User, out var pair))
         {
             _pendingInboundUpdates.Buffer(update.User, update, GetInboundUpdateBufferReason(update.UpdateType));
@@ -1039,10 +1076,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void ApplyOnlineState(Pair pair, OnlineUserIdentDto dto, bool sendNotification)
     {
+        var wasOnline = pair.IsOnline;
         Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
         RegisterOnlinePair(pair, dto);
 
-        if (sendNotification
+        if (!wasOnline
+            && sendNotification
             && _configService.Current.ShowOnlineNotifications
             && (_configService.Current.ShowOnlineNotificationsOnlyForIndividualPairs && pair.IsDirectlyPaired && !pair.IsOneSidedPair
                 || !_configService.Current.ShowOnlineNotificationsOnlyForIndividualPairs)
@@ -1328,8 +1367,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void ReapplyPairData()
     {
+        if (_runtimeCompatibility.IsSyncSuspended)
+        {
+            Logger.LogDebug("Skipping pair reapply while runtime compatibility is suspended");
+            return;
+        }
+
         var activePairs = _runtimeRegistry.ActivePairsSnapshot
-            .Where(static pair => pair.HasReceivedState)
+            .Where(pair => pair.HasReceivedState && pair.CanSync)
             .ToArray();
 
         if (activePairs.Length == 0)
@@ -1366,6 +1411,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void FlushPendingInboundUpdates(Pair pair)
     {
+        if (!pair.CanSync)
+        {
+            _pendingInboundUpdates.Remove(pair.UserData.UID);
+            return;
+        }
+
         if (!_pendingInboundUpdates.TryDrain(pair.UserData.UID, out var updates) || updates.Count == 0)
         {
             return;
@@ -2248,6 +2299,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void TryActivatePairRuntimeByHash(string? hashedContentId, nint address)
     {
+        if (_runtimeCompatibility.IsSyncSuspended)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(hashedContentId))
         {
             return;
@@ -2499,6 +2555,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private bool ShouldActivatePairRuntime(Pair pair)
     {
+        if (!pair.CanSync)
+        {
+            return false;
+        }
+
         if (_actorObjectService.DrawHooksActive)
         {
             return _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out var descriptor)
@@ -2510,11 +2571,16 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                || _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
     }
 
-    private void TryActivatePairRuntime(Pair pair)
+    private bool TryActivatePairRuntime(Pair pair)
     {
+        if (!pair.CanSync)
+        {
+            return false;
+        }
+
         if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
         {
-            return;
+            return false;
         }
 
         var wasActive = _runtimeRegistry.SetRuntimeActive(pair, DateTime.UtcNow);
@@ -2522,11 +2588,18 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             ScheduleCollectionRefreshNotifications();
         }
+
+        return !wasActive;
     }
 
     private void QueuePairRuntimeActivation(Pair pair)
     {
         var uid = pair.UserData.UID;
+        if (!pair.CanSync)
+        {
+            return;
+        }
+
         if (_pendingFrameworkRuntimeActivationSet.TryAdd(uid, 0))
         {
             _pendingFrameworkRuntimeActivations.Enqueue(uid);
@@ -2535,6 +2608,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void ProcessQueuedRuntimeActivations()
     {
+        if (_runtimeCompatibility.IsSyncSuspended)
+        {
+            ClearQueuedRuntimeActivations();
+            return;
+        }
+
         for (var i = 0; i < RuntimeActivationsPerDelayedUpdate; i++)
         {
             if (!_pendingFrameworkRuntimeActivations.TryDequeue(out var uid))
@@ -2559,7 +2638,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             try
             {
-                TryActivatePairRuntime(pair);
+                if (TryActivatePairRuntime(pair)
+                    && !pair.IsEffectivelyPaused
+                    && pair.CanSync)
+                {
+                    pair.ApplyLastReceivedData(forced: true);
+                }
             }
             catch (Exception ex)
             {

@@ -212,6 +212,40 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         return VisiblePlayersByHash.TryGetValue(hash, out descriptor);
     }
 
+    internal unsafe bool TryGetVisiblePlayerByObjectIndex(ushort objectIndex, out ActorDescriptor descriptor)
+    {
+        var players = Snapshot.PlayerDescriptors;
+        for (var i = 0; i < players.Count; i++)
+        {
+            var candidate = players[i];
+            if (candidate.ObjectIndex != objectIndex
+                || candidate.IsInGpose && !_clientState.IsGPosing)
+            {
+                continue;
+            }
+
+            if (_framework.IsInFrameworkUpdateThread)
+            {
+                if (!TryGetGameObjectByDescriptor(candidate, out _))
+                {
+                    continue;
+                }
+
+                if (TryGetHashedCidFromDescriptor(candidate, out var liveHash)
+                    && !string.Equals(candidate.HashedContentId, liveHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = candidate with { HashedContentId = liveHash };
+                }
+            }
+
+            descriptor = candidate;
+            return true;
+        }
+
+        descriptor = default;
+        return false;
+    }
+
     public bool TryGetValidatedActorByHash(string hash, out ActorDescriptor descriptor)
     {
         descriptor = default;

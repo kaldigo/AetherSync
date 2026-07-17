@@ -1331,7 +1331,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return Path.Combine(directory, $"{NormalizeHash(hash)}-{Guid.NewGuid():N}{extension}");
     }
 
-    public FileCacheEntity? GetFileCacheByHash(string hash)
+    internal FileCacheEntity? GetFileCacheByHash(string hash)
         => GetPreferredFileCacheByHash(hash, cacheOnly: false);
 
     public bool HasUsableCacheEntryByHash(string hash)

@@ -5,6 +5,7 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.Utils;
@@ -21,6 +22,7 @@ public class Pair
     private readonly ILogger<Pair>                      _logger;
     private readonly LightlessMediator                  _mediator;
     private readonly PairRuntimeController              _runtime;
+    private readonly RuntimeCompatibilityService        _runtimeCompatibility;
     private readonly ServerConfigurationManager         _serverConfigurationManager;
     private readonly string                             _pairUid;
     private readonly Lock                               _receivedStateLock = new();
@@ -47,6 +49,7 @@ public class Pair
         PairHandlerFactory cachedPlayerFactory,
         LightlessMediator mediator,
         PairRuntimeDisposalService runtimeDisposalService,
+        RuntimeCompatibilityService runtimeCompatibility,
         ServerConfigurationManager serverConfigurationManager)
     {
         _logger                     = logger;
@@ -54,7 +57,12 @@ public class Pair
         _pairUid                    = userPair.User.UID;
         _userPair                   = userPair;
         _mediator                   = mediator;
-        _runtime                    = new PairRuntimeController(loggerFactory.CreateLogger<PairRuntimeController>(), this, cachedPlayerFactory, runtimeDisposalService);
+        _runtimeCompatibility       = runtimeCompatibility;
+        _runtime                    = new PairRuntimeController(
+            loggerFactory.CreateLogger<PairRuntimeController>(),
+            this,
+            cachedPlayerFactory,
+            runtimeDisposalService);
         _serverConfigurationManager = serverConfigurationManager;
     }
 
@@ -63,6 +71,7 @@ public class Pair
     public bool IsDirectlyPaired => IndividualPairStatus != IndividualPairStatus.None;
     public bool IsOneSidedPair => IndividualPairStatus == IndividualPairStatus.OneSided;
     public bool IsOnline => _runtime.IsOnline;
+    internal bool CanSync => _runtimeCompatibility.CanSync(_pairUid);
     public ClientCapabilitiesDto? Capabilities => _runtime.Capabilities;
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
@@ -472,6 +481,14 @@ public class Pair
             _hasReceivedBaseline = false;
             _pendingBeforeBaseline.Clear();
         }
+
+        var clearedOverrides = !_forceOriginalTextureHashes.IsEmpty || !_forceOriginalModelHashes.IsEmpty;
+        _forceOriginalTextureHashes.Clear();
+        _forceOriginalModelHashes.Clear();
+        if (clearedOverrides)
+        {
+            Interlocked.Increment(ref _originalAssetOverrideVersion);
+        }
     }
 
     internal PairInboundDeltaState CreateReceivedDeltaSnapshot(IReadOnlyList<PairInboundDeltaHint> deltaHints)
@@ -533,6 +550,19 @@ public class Pair
 
     public void ReleaseCachedPlayer()
         => _runtime.ReleaseCachedPlayer();
+
+    internal async Task ClearRuntimeDataAsync(string reason)
+    {
+        ClearReceivedCharacterData();
+        try
+        {
+            await _runtime.ClearCachedPlayerAsync(reason).ConfigureAwait(false);
+        }
+        finally
+        {
+            ClearReceivedCharacterData();
+        }
+    }
 
     public bool EnsureCachedPlayer()
         => _runtime.EnsureCachedPlayer();

@@ -10,8 +10,8 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -72,6 +72,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
     private readonly PairManager _pairManager;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly PairPauseService _pauseService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
@@ -106,19 +107,22 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private int _pendingShardedInboundWorkCount;
     private int _pendingShardedInboundWorkGeneration;
     private int _inboundQueueGeneration;
+    private int _pairReseedRequested;
+    private int _pairReseedRunning;
     private CensusUpdateMessage? _lastCensus;
     private IReadOnlyList<ZoneChatChannelInfoDto> _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();
     private IReadOnlyList<GroupChatChannelInfoDto> _groupChatChannels = Array.Empty<GroupChatChannelInfoDto>();
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        PairManager pairManager, RuntimeCompatibilityService runtimeCompatibility, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
         TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService,
         HttpClient httpClient) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
         _pairManager = pairManager;
+        _runtimeCompatibility = runtimeCompatibility;
         _pauseService = pauseService;
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
@@ -951,6 +955,45 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
+    internal void RequestPairInboundFullReseed(string reason)
+    {
+        Interlocked.Exchange(ref _pairReseedRequested, 1);
+        if (Interlocked.CompareExchange(ref _pairReseedRunning, 1, 0) == 0)
+        {
+            _ = ProcessPairInboundFullReseedRequestsAsync(reason);
+        }
+    }
+
+    private async Task ProcessPairInboundFullReseedRequestsAsync(string reason)
+    {
+        try
+        {
+            while (Interlocked.Exchange(ref _pairReseedRequested, 0) != 0)
+            {
+                if (!IsConnected || _runtimeCompatibility.IsSyncSuspended)
+                {
+                    continue;
+                }
+
+                Logger.LogDebug("Requesting fresh pair state after {reason}", reason);
+                // querying online pairs also announces this client, prompting peers to resend full state
+                await UserGetOnlinePairs(BuildOnlinePairsCensusData()).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed requesting fresh pair state after {reason}", reason);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pairReseedRunning, 0);
+            if (Volatile.Read(ref _pairReseedRequested) != 0)
+            {
+                RequestPairInboundFullReseed(reason);
+            }
+        }
+    }
+
     private CensusDataDto? BuildOnlinePairsCensusData()
     {
         if (!_serverManager.SendCensusData || _lastCensus == null)
@@ -1109,6 +1152,22 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private void DispatchPairInboundWork(string userUid, string description, Action action)
     {
         DispatchPairInboundWork(userUid, description, _ => action());
+    }
+
+    private void DispatchPairSyncDataWork(string userUid, string description, Action action)
+    {
+        if (!_runtimeCompatibility.CanSync(userUid))
+        {
+            return;
+        }
+
+        DispatchPairInboundWork(userUid, description, () =>
+        {
+            if (_runtimeCompatibility.CanSync(userUid))
+            {
+                action();
+            }
+        });
     }
 
     private void DispatchPairInboundWork(string userUid, string description, Action<long> action)

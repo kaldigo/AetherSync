@@ -1,6 +1,7 @@
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using Microsoft.Extensions.Logging;
 
@@ -12,6 +13,7 @@ public sealed class PairFactory
     private readonly ILoggerFactory _loggerFactory;
     private readonly LightlessMediator _lightlessMediator;
     private readonly PairRuntimeDisposalService _runtimeDisposalService;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly ServerConfigurationManager _serverConfigurationManager;
 
     public PairFactory(
@@ -19,12 +21,14 @@ public sealed class PairFactory
         PairHandlerFactory cachedPlayerFactory,
         LightlessMediator lightlessMediator,
         PairRuntimeDisposalService runtimeDisposalService,
+        RuntimeCompatibilityService runtimeCompatibility,
         ServerConfigurationManager serverConfigurationManager)
     {
         _loggerFactory = loggerFactory;
         _cachedPlayerFactory = cachedPlayerFactory;
         _lightlessMediator = lightlessMediator;
         _runtimeDisposalService = runtimeDisposalService;
+        _runtimeCompatibility = runtimeCompatibility;
         _serverConfigurationManager = serverConfigurationManager;
     }
 
@@ -37,6 +41,7 @@ public sealed class PairFactory
             _cachedPlayerFactory,
             _lightlessMediator,
             _runtimeDisposalService,
+            _runtimeCompatibility,
             _serverConfigurationManager);
     }
 
@@ -49,6 +54,7 @@ public sealed class PairFactory
             _cachedPlayerFactory,
             _lightlessMediator,
             _runtimeDisposalService,
+            _runtimeCompatibility,
             _serverConfigurationManager);
     }
 }

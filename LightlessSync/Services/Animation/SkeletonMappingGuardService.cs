@@ -16,6 +16,8 @@ internal sealed unsafe class SkeletonMappingGuardService(
     IGameInteropProvider gameInteropProvider,
     ISigScanner sigScanner) : IHostedService, IDisposable
 {
+    private readonly record struct ValidatedMapper(nint Binding, nint Mapper);
+
     private const string SetSkeletonMapperSignature = "48 89 5C 24 ?? 57 48 83 EC ?? 4C 8B 81 ?? ?? ?? ?? 48 8B FA 48 8B D9";
     private const string SetupSkeletonMappingSignature = "4C 89 4C 24 ?? 4C 89 44 24 ?? 55 53 56";
     private const string AddAnimationControlSignature = "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 8B 41 ?? 48 8B DA";
@@ -31,6 +33,8 @@ internal sealed unsafe class SkeletonMappingGuardService(
     private unsafe delegate void AddAnimationControlDelegate(hkaAnimatedSkeleton* skeleton, hkaAnimationControl* control);
 
     private readonly Lock _warningLock = new();
+    private readonly Lock _validatedMapperLock = new();
+    private readonly Dictionary<nint, ValidatedMapper> _validatedMappers = [];
     private Hook<SetSkeletonMapperDelegate>? _setSkeletonMapperHook;
     private Hook<SetupSkeletonMappingDelegate>? _setupSkeletonMappingHook;
     private Hook<AddAnimationControlDelegate>? _addAnimationControlHook;
@@ -72,6 +76,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
         _setSkeletonMapperHook?.Disable();
         _setupSkeletonMappingHook?.Disable();
         _addAnimationControlHook?.Disable();
+        ClearValidatedMappers();
         return Task.CompletedTask;
     }
 
@@ -83,6 +88,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
         _setSkeletonMapperHook = null;
         _setupSkeletonMappingHook = null;
         _addAnimationControlHook = null;
+        ClearValidatedMappers();
     }
 
     private nint SetSkeletonMapperDetour(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
@@ -101,23 +107,36 @@ internal sealed unsafe class SkeletonMappingGuardService(
                         out outputShape,
                         out var failure))
                 {
-                    LogRejectedSetup(failure);
+                    LogRejection("set mapper", failure, control: (hkaAnimationControl*)control, mapper: mapper);
                     mapper = null;
                 }
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Skeleton mapping validation failed; disabling the mapper");
+                logger.LogError(ex, "Could not validate an animation while setting its skeleton mapper; disabling the mapper");
                 mapper = null;
             }
         }
 
         var result = _setSkeletonMapperHook!.Original(control, mapper);
-        if (mapper == null || HasExpectedOutputShape(control->Mapper, mapper, outputShape))
+        if (mapper == null)
+        {
+            RemoveValidatedMapper(control);
             return result;
+        }
+        if (HasExpectedOutputShape(control->Mapper, mapper, outputShape))
+        {
+            StoreValidatedMapper(control, mapper);
+            return result;
+        }
 
         // failed setup allocations can leave a half built mapper attached
-        LogRejectedSetup(new SkeletonMappingValidationFailure("incomplete mapping setup"));
+        LogRejection(
+            "set mapper",
+            new SkeletonMappingValidationFailure("incomplete mapping setup"),
+            control: (hkaAnimationControl*)control,
+            mapper: mapper);
+        RemoveValidatedMapper(control);
         return _setSkeletonMapperHook.Original(control, null);
     }
 
@@ -137,7 +156,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
                 out var failure))
         {
             ClearMappingOutputs(sourceBoneToTrackIndices, destinationBoneToTrackIndices, destinationTrackToBoneIndices);
-            LogRejectedSetup(failure);
+            LogRejection("setup mapping", failure, binding: binding, mapper: mapper);
             return;
         }
 
@@ -173,20 +192,61 @@ internal sealed unsafe class SkeletonMappingGuardService(
 
     private void AddAnimationControlDetour(hkaAnimatedSkeleton* skeleton, hkaAnimationControl* control)
     {
+        var mapper = TakeValidatedMapper(control);
         try
         {
-            if (SkeletonMappingValidator.TryValidate(skeleton, (hkaDefaultAnimationControl*)control, out var failure))
+            if (SkeletonMappingValidator.TryValidateControl(skeleton, control, mapper, out var failure))
             {
                 _addAnimationControlHook!.Original(skeleton, control);
                 return;
             }
 
-            LogRejectedSetup(failure);
+            LogRejection("add control", failure, animatedSkeleton: skeleton, control: control, mapper: mapper);
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Could not validate animation compatibility, skipping the animation control");
+            logger.LogError(ex, "Could not validate an animation while adding its control; skipping the animation control");
         }
+    }
+
+    private void StoreValidatedMapper(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
+    {
+        var animationControl = (hkaAnimationControl*)control;
+        lock (_validatedMapperLock)
+        {
+            _validatedMappers[(nint)control] = new ValidatedMapper(
+                (nint)animationControl->Binding.ptr,
+                (nint)mapper);
+        }
+    }
+
+    private hkaSkeletonMapper* TakeValidatedMapper(hkaAnimationControl* control)
+    {
+        if (control == null)
+            return null;
+
+        ValidatedMapper validated;
+        lock (_validatedMapperLock)
+        {
+            if (!_validatedMappers.Remove((nint)control, out validated))
+                return null;
+        }
+
+        return validated.Binding == (nint)control->Binding.ptr
+            ? (hkaSkeletonMapper*)validated.Mapper
+            : null;
+    }
+
+    private void RemoveValidatedMapper(hkaDefaultAnimationControl* control)
+    {
+        lock (_validatedMapperLock)
+            _validatedMappers.Remove((nint)control);
+    }
+
+    private void ClearValidatedMappers()
+    {
+        lock (_validatedMapperLock)
+            _validatedMappers.Clear();
     }
 
     private static bool HasExpectedOutputShape(
@@ -216,7 +276,13 @@ internal sealed unsafe class SkeletonMappingGuardService(
             destinationTrackToBoneIndices->Length = 0;
     }
 
-    private void LogRejectedSetup(SkeletonMappingValidationFailure failure)
+    private void LogRejection(
+        string stage,
+        SkeletonMappingValidationFailure failure,
+        hkaAnimatedSkeleton* animatedSkeleton = null,
+        hkaAnimationControl* control = null,
+        hkaAnimationBinding* binding = null,
+        hkaSkeletonMapper* mapper = null)
     {
         var now = DateTime.UtcNow;
         var suppressed = 0;
@@ -233,12 +299,31 @@ internal sealed unsafe class SkeletonMappingGuardService(
             _suppressedWarnings = 0;
         }
 
+        var skeleton = animatedSkeleton != null ? animatedSkeleton->Skeleton : null;
+        if (control != null && binding == null)
+            binding = control->Binding.ptr;
+
+        var inspectBinding = !string.Equals(failure.Reason, "missing mapping setup input", StringComparison.Ordinal);
+        var animation = inspectBinding && binding != null ? binding->Animation.ptr : null;
+        var transformTracks = inspectBinding && binding != null ? binding->TransformTrackToBoneIndices.Length : -1;
         logger.LogWarning(
-            "Blocked an animation that is not compatible with the loaded skeleton: {reason} (index={index}, value={value}, limit={limit}, suppressed={suppressed})",
+            "Blocked an animation that is not compatible with the loaded skeleton: {reason} "
+            + "(stage={stage}, index={index}, value={value}, limit={limit}, animatedSkeleton=0x{animatedSkeleton:X}, "
+            + "skeleton=0x{skeleton:X}, skeletonBones={skeletonBones}, control=0x{control:X}, binding=0x{binding:X}, "
+            + "animation=0x{animation:X}, transformTracks={transformTracks}, mapper=0x{mapper:X}, suppressed={suppressed})",
             failure.Reason,
+            stage,
             failure.Index,
             failure.Value,
             failure.Limit,
+            (nuint)animatedSkeleton,
+            (nuint)skeleton,
+            skeleton != null ? skeleton->Bones.Length : -1,
+            (nuint)control,
+            (nuint)binding,
+            (nuint)animation,
+            transformTracks,
+            (nuint)mapper,
             suppressed);
     }
 }

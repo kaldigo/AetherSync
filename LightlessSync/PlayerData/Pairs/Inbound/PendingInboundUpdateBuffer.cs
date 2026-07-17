@@ -134,6 +134,27 @@ internal sealed class PendingInboundUpdateBuffer
         }
     }
 
+    public void Remove(string uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            _entries.Remove(uid);
+        }
+    }
+
+    public void Clear()
+    {
+        lock (_lock)
+        {
+            _entries.Clear();
+        }
+    }
+
     private void PruneExpiredLocked(DateTimeOffset now, TimeSpan ttl)
     {
         _nextPruneAt = now + (ttl < PruneCheckInterval ? ttl : PruneCheckInterval);

@@ -52,9 +52,10 @@ internal static unsafe class SkeletonMappingValidator
         return TryValidate(binding, mapper, out outputShape, out failure);
     }
 
-    public static bool TryValidate(
+    public static bool TryValidateControl(
         hkaAnimatedSkeleton* animatedSkeleton,
-        hkaDefaultAnimationControl* control,
+        hkaAnimationControl* control,
+        hkaSkeletonMapper* mapper,
         out SkeletonMappingValidationFailure failure)
     {
         failure = default;
@@ -63,31 +64,41 @@ internal static unsafe class SkeletonMappingValidator
         if (control == null)
             return Fail("missing animation control", out failure);
 
-        var skeleton = animatedSkeleton->Skeleton;
-        if (skeleton == null)
-            return Fail("missing animation skeleton", out failure);
-
         var binding = control->Binding.ptr;
         if (binding == null)
             return true;
 
         var animation = binding->Animation.ptr;
         if (animation == null)
-            return true;
+            return Fail("missing animation", out failure);
 
-        // mapped bindings address SkeletonA, direct bindings address the animated skeleton
-        var mapperData = control->Mapper;
-        if (mapperData != null && mapperData->Mapper != null)
-            return TryValidate(binding, mapperData->Mapper, out _, out failure);
+        var skeleton = animatedSkeleton->Skeleton;
+        if (skeleton == null)
+            return Fail("missing animation skeleton", out failure);
 
-        var bones = skeleton->Bones;
-        if (!HasValidArrayShape(bones)
-         || bones.Length is <= 0 or > MaxNativeShortCount)
+        if (!TryValidateSamplingSkeleton(skeleton, out var boneCount, out var floatSlotCount, out failure))
+            return false;
+
+        // direct combiners skip destination ids, but their sample buffers still use skeleton capacity
+        if (mapper == null
+         && (!TryValidateTrackMap(
+                 binding->TransformTrackToBoneIndices,
+                 animation->NumberOfTransformTracks,
+                 "transform",
+                 out failure)
+          || !TryValidateSampleCount(animation->NumberOfTransformTracks, boneCount, "transform", out failure)))
         {
-            return Fail("invalid animation skeleton bones", -1, bones.Length, MaxNativeShortCount, out failure);
+            return false;
         }
 
-        return TryValidateBinding(binding, animation, bones.Length, out _, out failure);
+        return (mapper == null || TryValidate(binding, mapper, out _, out failure))
+            && TryValidateTrackMap(
+                binding->FloatTrackToFloatSlotIndices,
+                animation->NumberOfFloatTracks,
+                "float",
+                out failure)
+            && TryValidateSampleCount(animation->NumberOfFloatTracks, floatSlotCount, "float", out failure)
+            && TryValidatePartitions(binding, skeleton, boneCount, out failure);
     }
 
     internal static bool TryValidate(
@@ -118,6 +129,7 @@ internal static unsafe class SkeletonMappingValidator
         if (!TryValidateSkeleton(skeletonA, "source", requireReferencePose: false, out var parentsA, out failure)
          || !TryValidateSkeleton(skeletonB, "destination", requireReferencePose: true, out var parentsB, out failure)
          || !TryValidateBinding(binding, animation, parentsA.Length, out var transformTracks, out failure)
+         || !TryValidatePartitions(binding, skeletonB, parentsB.Length, out failure)
          || !TryGetAlignedSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(mapping->SimpleMappings, out var simpleMappings)
          || !TryGetAlignedSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(mapping->ChainMappings, out var chainMappings))
         {
@@ -163,19 +175,8 @@ internal static unsafe class SkeletonMappingValidator
     {
         transformTracks = default;
         failure = default;
-        if (!TryGetSpan(binding->TransformTrackToBoneIndices, out transformTracks))
-            return Fail("invalid binding array", out failure);
-
-        if (animation->NumberOfTransformTracks != transformTracks.Length
-         || transformTracks.Length > MaxNativeShortCount)
-        {
-            return Fail(
-                "transform track count",
-                -1,
-                transformTracks.Length,
-                animation->NumberOfTransformTracks,
-                out failure);
-        }
+        if (!TryGetTransformTracks(binding, animation, out transformTracks, out failure))
+            return false;
 
         for (var i = 0; i < transformTracks.Length; i++)
         {
@@ -183,6 +184,125 @@ internal static unsafe class SkeletonMappingValidator
                 return Fail("negative transform track bone", i, transformTracks[i], 0, out failure);
             if (transformTracks[i] >= sourceBoneCount)
                 return Fail("transform track bone", i, transformTracks[i], sourceBoneCount, out failure);
+        }
+
+        return true;
+    }
+
+    private static bool TryGetTransformTracks(
+        hkaAnimationBinding* binding,
+        hkaAnimation* animation,
+        out ReadOnlySpan<short> transformTracks,
+        out SkeletonMappingValidationFailure failure)
+    {
+        transformTracks = default;
+        failure = default;
+        if (!TryGetSpan(binding->TransformTrackToBoneIndices, out transformTracks))
+            return Fail("invalid binding array", out failure);
+
+        if (animation->NumberOfTransformTracks == transformTracks.Length
+         && transformTracks.Length <= MaxNativeShortCount)
+        {
+            return true;
+        }
+
+        return Fail(
+            "transform track count",
+            -1,
+            transformTracks.Length,
+            animation->NumberOfTransformTracks,
+            out failure);
+    }
+
+    private static bool TryValidateSamplingSkeleton(
+        hkaSkeleton* skeleton,
+        out int boneCount,
+        out int floatSlotCount,
+        out SkeletonMappingValidationFailure failure)
+    {
+        boneCount = skeleton->Bones.Length;
+        floatSlotCount = skeleton->FloatSlots.Length;
+        failure = default;
+        if (!HasValidArrayShape(skeleton->Bones)
+         || boneCount is <= 0 or > MaxNativeShortCount)
+        {
+            return Fail("invalid animation skeleton bones", -1, boneCount, MaxNativeShortCount, out failure);
+        }
+
+        if (!HasValidArrayShape(skeleton->ReferencePose)
+         || skeleton->ReferencePose.Length < boneCount)
+        {
+            return Fail("invalid animation reference pose", -1, skeleton->ReferencePose.Length, boneCount, out failure);
+        }
+
+        if (!HasValidArrayShape(skeleton->FloatSlots)
+         || floatSlotCount > 0
+         && (!HasValidArrayShape(skeleton->ReferenceFloats)
+          || skeleton->ReferenceFloats.Length < floatSlotCount))
+        {
+            return Fail("invalid animation reference floats", -1, skeleton->ReferenceFloats.Length, floatSlotCount, out failure);
+        }
+
+        return true;
+    }
+
+    private static bool TryValidateSampleCount(
+        int trackCount,
+        int capacity,
+        string trackKind,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        return trackCount <= capacity
+            || Fail($"{trackKind} sample count", -1, trackCount, capacity, out failure);
+    }
+
+    private static bool TryValidateTrackMap(
+        hkArray<short> trackMap,
+        int trackCount,
+        string trackKind,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (trackCount < 0 || !HasValidArrayShape(trackMap))
+            return Fail($"invalid {trackKind} track map", -1, trackMap.Length, trackCount, out failure);
+
+        // null maps use the native identity path
+        if (trackMap.Data == null)
+            return trackMap.Length == 0 || Fail($"invalid {trackKind} track map", out failure);
+
+        return trackMap.Length == trackCount
+            || Fail($"{trackKind} track count", -1, trackMap.Length, trackCount, out failure);
+    }
+
+    private static bool TryValidatePartitions(
+        hkaAnimationBinding* binding,
+        hkaSkeleton* skeleton,
+        int boneCount,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (!TryGetSpan(binding->PartitionIndices, out var partitionIndices))
+            return Fail("invalid binding partition array", out failure);
+        if (partitionIndices.Length == 0)
+            return true;
+        if (!TryGetSpan(skeleton->Partitions, out var partitions))
+            return Fail("invalid skeleton partition array", out failure);
+
+        for (var i = 0; i < partitionIndices.Length; i++)
+        {
+            var partitionIndex = partitionIndices[i];
+            if (!SkeletonMappingValidationUtility.IsValidBoneIndex(partitionIndex, partitions.Length))
+                return Fail("binding partition", i, partitionIndex, partitions.Length, out failure);
+
+            ref readonly var partition = ref partitions[partitionIndex];
+            var startBone = partition.StartBoneIndex;
+            var partitionBoneCount = partition.NumBones;
+            if (partitionBoneCount > 0
+             && (startBone < 0 || startBone > boneCount - partitionBoneCount))
+            {
+                return Fail("skeleton partition range", partitionIndex, startBone, boneCount, out failure);
+            }
         }
 
         return true;

@@ -20,6 +20,8 @@ internal interface IPairAnimationPolicy
 
     AnimationValidationSnapshotBuilder? LastSnapshotBuilder { get; }
 
+    void ClearRetainedState();
+
     Task VerifyOutgoingPlayerAnimationBonesAsync(
         IReadOnlyList<SkeletonDefinition>? playerSkeletons,
         PlayerCharacterDataFragment fragment,

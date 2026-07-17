@@ -2,6 +2,7 @@ using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -23,6 +24,7 @@ public sealed class PairOptimizationService : IDisposable
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairManager _pairManager;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly Channel<PairUniqueIdentifier> _optimizationQueue;
     private readonly ConcurrentDictionary<PairUniqueIdentifier, PairOptimizationAccumulator> _pendingOptimizationWork = new();
     private readonly ConcurrentDictionary<PairUniqueIdentifier, ManualReprocessState> _manualReprocessStates = new();
@@ -36,7 +38,8 @@ public sealed class PairOptimizationService : IDisposable
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
-        PairManager pairManager)
+        PairManager pairManager,
+        RuntimeCompatibilityService runtimeCompatibility)
     {
         _logger = logger;
         _playerPerformanceService = playerPerformanceService;
@@ -44,6 +47,7 @@ public sealed class PairOptimizationService : IDisposable
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _pairManager = pairManager;
+        _runtimeCompatibility = runtimeCompatibility;
 
         _optimizationQueue = Channel.CreateBounded<PairUniqueIdentifier>(new BoundedChannelOptions(OptimizationQueueCapacity)
         {
@@ -71,7 +75,8 @@ public sealed class PairOptimizationService : IDisposable
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
-        QueueOptimizationOperation(
+        QueuePairOptimizationOperation(
+            pairIdent,
             "Manual pair reprocess setup",
             () =>
             {
@@ -107,7 +112,7 @@ public sealed class PairOptimizationService : IDisposable
     {
         var manualWorkQueued = false;
         var completionStatus = "completed";
-        if (Volatile.Read(ref _disposeState) != 0 || _optimizationQueueCts.IsCancellationRequested)
+        if (!CanProcessPair(pairIdent))
         {
             CompleteManualReprocess(pairIdent, "canceled");
             return;
@@ -157,11 +162,14 @@ public sealed class PairOptimizationService : IDisposable
                 return;
             }
 
-            EnqueueOptimizationWork(new PairOptimizationWorkItem(
+            manualWorkQueued = EnqueueOptimizationWork(new PairOptimizationWorkItem(
                 pairIdent,
                 scheduled.TextureHashes.ToList(),
                 scheduled.ModelHashes.ToList()));
-            manualWorkQueued = true;
+            if (!manualWorkQueued)
+            {
+                completionStatus = "canceled";
+            }
         }
         catch (OperationCanceledException) when (_optimizationQueueCts.IsCancellationRequested)
         {
@@ -182,11 +190,11 @@ public sealed class PairOptimizationService : IDisposable
         }
     }
 
-    private void EnqueueOptimizationWork(PairOptimizationWorkItem workItem)
+    private bool EnqueueOptimizationWork(PairOptimizationWorkItem workItem)
     {
-        if (Volatile.Read(ref _disposeState) != 0)
+        if (!CanProcessPair(workItem.PairIdent))
         {
-            return;
+            return false;
         }
 
         while (true)
@@ -222,16 +230,16 @@ public sealed class PairOptimizationService : IDisposable
 
             if (!shouldQueue)
             {
-                return;
+                return true;
             }
 
             if (_optimizationQueue.Writer.TryWrite(workItem.PairIdent))
             {
-                return;
+                return true;
             }
 
             _ = EnqueueOptimizationWorkAsync(workItem.PairIdent);
-            return;
+            return true;
         }
     }
 
@@ -239,15 +247,21 @@ public sealed class PairOptimizationService : IDisposable
     {
         try
         {
+            if (!CanProcessPair(pairIdent))
+            {
+                CancelPendingOptimizationWork(pairIdent);
+                return;
+            }
+
             await _optimizationQueue.Writer.WriteAsync(pairIdent, _optimizationQueueCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            // queue is shutting down
+            CancelPendingOptimizationWork(pairIdent);
         }
         catch (ChannelClosedException)
         {
-            // queue is shutting down
+            CancelPendingOptimizationWork(pairIdent);
         }
     }
 
@@ -297,10 +311,22 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
+        if (!CanProcessPair(pairIdent))
+        {
+            RetireOptimizationWork(pairIdent, accumulator, "canceled");
+            return;
+        }
+
         try
         {
             while (true)
             {
+                if (!CanProcessPair(pairIdent))
+                {
+                    RetireOptimizationWork(pairIdent, accumulator, "canceled");
+                    return;
+                }
+
                 List<string> textureHashes;
                 List<string> modelHashes;
                 lock (accumulator.SyncRoot)
@@ -371,6 +397,12 @@ public sealed class PairOptimizationService : IDisposable
                     ReapplyPair(pairIdent);
                 }
 
+                if (!CanProcessPair(pairIdent))
+                {
+                    RetireOptimizationWork(pairIdent, accumulator, "canceled");
+                    return;
+                }
+
                 lock (accumulator.SyncRoot)
                 {
                     if (accumulator.TextureHashes.Count == 0 && accumulator.ModelHashes.Count == 0)
@@ -432,6 +464,32 @@ public sealed class PairOptimizationService : IDisposable
         TryRemoveAccumulatorEntry(pairIdent, accumulator);
     }
 
+    private void CancelPendingOptimizationWork(PairUniqueIdentifier pairIdent)
+    {
+        if (_pendingOptimizationWork.TryGetValue(pairIdent, out var accumulator))
+        {
+            RetireOptimizationWork(pairIdent, accumulator, "canceled");
+        }
+    }
+
+    private void RetireOptimizationWork(
+        PairUniqueIdentifier pairIdent,
+        PairOptimizationAccumulator accumulator,
+        string status)
+    {
+        lock (accumulator.SyncRoot)
+        {
+            accumulator.TextureHashes.Clear();
+            accumulator.ModelHashes.Clear();
+            accumulator.IsQueued = false;
+            accumulator.IsProcessing = false;
+            accumulator.IsRetired = true;
+        }
+
+        TryRemoveAccumulatorEntry(pairIdent, accumulator);
+        CompleteManualReprocess(pairIdent, status);
+    }
+
     private void TryRemoveAccumulatorEntry(PairUniqueIdentifier pairIdent, PairOptimizationAccumulator accumulator)
     {
         if (!_pendingOptimizationWork.TryGetValue(pairIdent, out var existingAccumulator)
@@ -449,7 +507,8 @@ public sealed class PairOptimizationService : IDisposable
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
-        QueueOptimizationOperation(
+        QueuePairOptimizationOperation(
+            pairIdent,
             "Restore original pair assets setup",
             () =>
             {
@@ -478,7 +537,7 @@ public sealed class PairOptimizationService : IDisposable
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
-        if (Volatile.Read(ref _disposeState) != 0 || _optimizationQueueCts.IsCancellationRequested)
+        if (!CanProcessPair(pairIdent))
         {
             return;
         }
@@ -540,6 +599,11 @@ public sealed class PairOptimizationService : IDisposable
 
     private void ReapplyPair(PairUniqueIdentifier pairIdent)
     {
+        if (!CanProcessPair(pairIdent))
+        {
+            return;
+        }
+
         var pair = _pairManager.GetPairByUID(pairIdent.UserId);
         if (pair is null)
         {
@@ -597,9 +661,9 @@ public sealed class PairOptimizationService : IDisposable
         return false;
     }
 
-    private void QueueOptimizationOperation(string operationName, Action operation)
+    private void QueuePairOptimizationOperation(PairUniqueIdentifier pairIdent, string operationName, Action operation)
     {
-        if (Volatile.Read(ref _disposeState) != 0 || _optimizationQueueCts.IsCancellationRequested)
+        if (!CanProcessPair(pairIdent))
         {
             return;
         }
@@ -609,7 +673,10 @@ public sealed class PairOptimizationService : IDisposable
             {
                 try
                 {
-                    operation();
+                    if (CanProcessPair(pairIdent))
+                    {
+                        operation();
+                    }
                 }
                 catch (OperationCanceledException) when (_optimizationQueueCts.IsCancellationRequested)
                 {
@@ -623,6 +690,11 @@ public sealed class PairOptimizationService : IDisposable
             _optimizationQueueCts.Token);
     }
 
+    private bool CanProcessPair(PairUniqueIdentifier pairIdent)
+        => Volatile.Read(ref _disposeState) == 0
+            && !_optimizationQueueCts.IsCancellationRequested
+            && _runtimeCompatibility.CanSync(pairIdent.UserId);
+
     private void SetPairOptimizationOverrideState(
         PairUniqueIdentifier pairIdent,
         PairAssetOptimizationTargets targets,
@@ -630,6 +702,11 @@ public sealed class PairOptimizationService : IDisposable
         bool modelOptimizationsEnabled,
         bool useOriginal)
     {
+        if (!CanProcessPair(pairIdent))
+        {
+            return;
+        }
+
         if (textureOptimizationsEnabled)
         {
             _textureDownscaleService.SetDownscaleSuppressed(targets.Textures.Select(static target => target.Hash), suppressed: false);

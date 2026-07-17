@@ -35,7 +35,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private bool _shownPenumbraUnavailable;
     private string? _modDirectory;
 
-    public IpcCallerPenumbra(
+    internal IpcCallerPenumbra(
         ILogger<IpcCallerPenumbra> logger,
         IDalamudPluginInterface pluginInterface,
         DalamudUtilService dalamudUtil,
@@ -52,7 +52,6 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         _penumbraEnabledChanged = EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged);
         _penumbraModDirectoryChanged = ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged);
         _penumbraModSettingChanged = ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged);
-
         _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
         _resources = RegisterInterop(new PenumbraResource(logger, pluginInterface, dalamudUtil, mediator));
         _redraw = RegisterInterop(new PenumbraRedraw(logger, pluginInterface, dalamudUtil, mediator, redrawManager));
@@ -213,12 +212,12 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             {
                 CheckModDirectory();
             }
+
             return;
         }
 
         ModDirectory = string.Empty;
         _redraw.CancelPendingRedraws();
-
         if (_shownPenumbraUnavailable || current == IpcConnectionState.Unknown)
         {
             return;
@@ -269,9 +268,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     }
 
     private void HandlePenumbraModDirectoryChanged(string path, bool valid)
-    {
-        ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
-    }
+        => ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid _, string __, bool ___)
     {

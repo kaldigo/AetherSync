@@ -3,6 +3,7 @@ using LightlessSync.API.Data.Comparer;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
@@ -17,6 +18,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
     private readonly ApiController _apiController;
     private readonly FileUploadManager _fileTransferManager;
     private readonly IPairOutboundUpdateIngestor _outboundUpdateIngestor;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly LightlessMediator _mediator;
     private readonly PairManager _pairManager;
     private readonly Lock _stateLock = new();
@@ -34,6 +36,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         ApiController apiController,
         FileUploadManager fileTransferManager,
         IPairOutboundUpdateIngestor outboundUpdateIngestor,
+        RuntimeCompatibilityService runtimeCompatibility,
         LightlessMediator mediator,
         PairManager pairManager)
     {
@@ -41,6 +44,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         _apiController = apiController;
         _fileTransferManager = fileTransferManager;
         _outboundUpdateIngestor = outboundUpdateIngestor;
+        _runtimeCompatibility = runtimeCompatibility;
         _mediator = mediator;
         _pairManager = pairManager;
     }
@@ -121,7 +125,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
 
     public void PushCharacterData(bool forced = false)
     {
-        if (_disposed)
+        if (_disposed || _runtimeCompatibility.IsSyncSuspended)
         {
             return;
         }
@@ -150,6 +154,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             await _pushDataSemaphore.WaitAsync(_runtimeCts.Token).ConfigureAwait(false);
             try
             {
+                if (_runtimeCompatibility.IsSyncSuspended)
+                {
+                    return;
+                }
+
                 if (!_apiController.IsConnected)
                 {
                     if (_logger.IsEnabled(LogLevel.Debug))
@@ -182,6 +191,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
                     usersToPushDataTo = [.. _usersToPushDataTo];
                     capturedRecipients = usersToPushDataTo;
                     _usersToPushDataTo.Clear();
+                }
+
+                if (!_runtimeCompatibility.FilterRecipients(usersToPushDataTo))
+                {
+                    return;
                 }
 
                 var dispatchPlan = PairOutboundDispatchRules.ResolveDispatchPlan(dispatchSnapshot.PendingState);
@@ -376,7 +390,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         Func<Task<CharacterData?>> getPreparedFullDataAsync,
         List<UserData> failedRecipients)
     {
-        if (recipients.Count == 0)
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
         {
             return (false, null);
         }
@@ -409,7 +423,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         CharacterData currentData,
         List<UserData> failedRecipients)
     {
-        if (recipients.Count == 0)
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
         {
             return (false, null);
         }
@@ -417,6 +431,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         try
         {
             var payload = await _fileTransferManager.UploadFiles(currentData.DeepClone(), recipients).ConfigureAwait(false);
+            if (!_runtimeCompatibility.FilterRecipients(recipients))
+            {
+                return (false, null);
+            }
+
             _logger.LogDebug(
                 "Pushing full character data {hash} to {count} users",
                 payload.DataHash.Value,
@@ -447,7 +466,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         Func<Task<CharacterData?>> getPreparedFullDataAsync,
         List<UserData> failedRecipients)
     {
-        if (recipients.Count == 0)
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
         {
             return (false, false, null);
         }
@@ -484,7 +503,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         Func<Task<CharacterData?>> getPreparedFullDataAsync,
         List<UserData> failedRecipients)
     {
-        if (recipients.Count == 0)
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
         {
             return (false, false, null, null);
         }
@@ -495,6 +514,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             if (modDelta.FileReplacements.Count > 0)
             {
                 payloadModDelta = await _fileTransferManager.UploadModFiles(modDelta, recipients).ConfigureAwait(false);
+            }
+
+            if (!_runtimeCompatibility.FilterRecipients(recipients))
+            {
+                return (false, false, null, null);
             }
 
             if (payloadModDelta.FileReplacements.Count == 0 && !hasManipulationUpdate)
@@ -532,7 +556,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         PairVisualDeltaDto? singleVisualPayload,
         PairVisualDeltaDto? visualBatchFallback)
     {
-        if (singleVisualPayload is null)
+        if (singleVisualPayload is null || !_runtimeCompatibility.FilterRecipients(recipients))
         {
             return false;
         }
@@ -542,6 +566,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         if (sentSingle)
         {
             return true;
+        }
+
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
+        {
+            return false;
         }
 
         var visualBatchPayload = visualBatchFallback ?? singleVisualPayload;
@@ -564,6 +593,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         {
             foreach (var recipient in recipients)
             {
+                if (!_runtimeCompatibility.CanSync(recipient.UID))
+                {
+                    continue;
+                }
+
                 if (_recipientPendingFullSyncState.Contains(recipient.UID))
                 {
                     (fullRecipients ??= []).Add(recipient);
@@ -625,6 +659,14 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         {
             foreach (var recipient in recipients)
             {
+                if (!_runtimeCompatibility.CanSync(recipient.UID))
+                {
+                    _usersToPushDataTo.Remove(recipient);
+                    _recipientPendingFullSyncState.Remove(recipient.UID);
+                    _recipientFullSyncState.Remove(recipient.UID);
+                    continue;
+                }
+
                 _usersToPushDataTo.Remove(recipient);
                 if (_usersToPushDataTo.Add(recipient))
                 {
