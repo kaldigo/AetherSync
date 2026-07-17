@@ -125,7 +125,7 @@ internal sealed class PairApplyPenumbraStage(
 
         if (!applied)
         {
-            runtime.CacheApplyState(consumedForceApplyMods, "Penumbra collection unavailable during temp file apply", "PenumbraUnavailable");
+            runtime.CacheApplyState(consumedForceApplyMods, "Penumbra temporary files apply failed", "PenumbraApplyFailed");
             return new PairApplyPenumbraStageResult(false, null);
         }
 

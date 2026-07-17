@@ -1679,7 +1679,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             : null;
 
         token.ThrowIfCancellationRequested();
-        await ApplyPlayerCustomizationBatchAsync(
+        return await ApplyPlayerCustomizationBatchAsync(
             handler,
             changes.ObjectKind,
             changes.Changes,
@@ -1687,11 +1687,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             applicationId,
             token,
             penumbraAssignedObjectIndex).ConfigureAwait(false);
-
-        return true;
     }
 
-    private async Task ApplyPlayerCustomizationBatchAsync(
+    private async Task<bool> ApplyPlayerCustomizationBatchAsync(
         GameObjectHandler handler,
         ObjectKind objectKind,
         PairApplyObjectChanges customizationChanges,
@@ -1702,7 +1700,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         if (customizationChanges.Has(PlayerChanges.ModManip))
         {
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            var glamourerApplied = await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1711,15 +1709,23 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 token,
                 penumbraAssignedObjectIndex,
                 PairFrameworkCustomizationApplicator.Pass.BeforeManipulation).ConfigureAwait(false);
+            if (!glamourerApplied)
+            {
+                return false;
+            }
 
-            await ApplyCustomizationLaneManipulationAsync(
+            _pairRedrawManager.CaptureHardRedrawBaselineBeforeManipulationIfQueued(handler);
+            if (!await ApplyCustomizationLaneManipulationAsync(
                 handler,
                 realization,
                 applicationId,
                 token,
-                penumbraAssignedObjectIndex).ConfigureAwait(false);
+                penumbraAssignedObjectIndex).ConfigureAwait(false))
+            {
+                return false;
+            }
 
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            return await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1731,7 +1737,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
         else
         {
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            return await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1740,8 +1746,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 token,
                 penumbraAssignedObjectIndex).ConfigureAwait(false);
         }
-
-        token.ThrowIfCancellationRequested();
     }
 
     private bool TryApplyMoodlesOnFrameworkThread(nint address, string moodlesData)
@@ -1790,7 +1794,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             .ConfigureAwait(false);
     }
 
-    private async Task ApplyCustomizationLaneManipulationAsync(
+    private async Task<bool> ApplyCustomizationLaneManipulationAsync(
         GameObjectHandler handler,
         PlayerRealizationRequest realization,
         Guid applicationId,
@@ -1805,7 +1809,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: temp collection unavailable",
                 applicationId,
                 GetLogIdentifier());
-            return;
+            return false;
         }
 
         var manipulationData = realization.GetSharedValue(PairChangeType.Manipulation);
@@ -1828,7 +1832,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: game object unavailable",
                     applicationId,
                     handler);
-                return;
+                return false;
             }
         }
 
@@ -1851,13 +1855,15 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         if (!applied)
         {
-            return;
+            return false;
         }
 
         if (updateManipulationData)
         {
             StoreAppliedManipulation(penumbraCollection, manipulationData);
         }
+
+        return true;
     }
 
     private async Task RevertMoodlesAsync(nint address)
@@ -3405,8 +3411,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 _applyMetricsTracker.RecordDrop(lane, "mod changes queued as player reapply", applicationBase);
             }
 
-            deferCommitUntilAfterRedraw = redrawQueueResult.QueuedModFileRedraw;
-            _pairRedrawManager.CaptureHardRedrawBaselineIfQueued(handlerForApply);
+            deferCommitUntilAfterRedraw = redrawQueueResult.RequiresRedrawBeforeCommit;
+            _pairRedrawManager.CaptureHardRedrawBaselineBeforePenumbraIfQueued(handlerForApply);
 
             // Install Penumbra mods before customization, so that Glamourer picks up the
             // correct mods. The other order has an issue: if Glamourer does a race swap
@@ -3432,6 +3438,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (changeSet.HasCustomizationChanges)
             {
+                _pairRedrawManager.CaptureHardRedrawBaselineBeforeCustomizationIfQueued(handlerForApply);
                 PairApplyCustomizationStageResult customizationStageResult;
                 using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Customization))
                 {

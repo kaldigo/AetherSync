@@ -60,31 +60,32 @@ public sealed class PenumbraRedraw : PenumbraBase
             token).ConfigureAwait(false);
     }
 
-    public async Task RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    public async Task<bool> RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
     {
         if (!IsAvailable)
         {
             logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: Penumbra IPC unavailable", applicationId);
-            return;
+            return false;
         }
 
         if (DalamudUtil.IsZoning)
         {
             logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: zoning", applicationId);
-            return;
+            return false;
         }
 
         token.ThrowIfCancellationRequested();
-        await DalamudUtil.RunOnFrameworkThread(() =>
+        return await DalamudUtil.RunOnFrameworkThread(() =>
         {
             if (!IpcTargetResolver.TryGetCharacter(handler, out var chara))
             {
                 logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);
-                return;
+                return false;
             }
 
             logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedrawDirect", applicationId);
             _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
+            return true;
         }).ConfigureAwait(false);
     }
 
