@@ -139,7 +139,7 @@ internal sealed class PairRuntimeCompatibilityCoordinator : DisposableMediatorSu
             "Pair sync stopped",
             $"Sync with {pair.UserData.AliasOrUID} was stopped.",
             NotificationType.Warning,
-            TimeSpan.FromSeconds(12)));
+            RuntimeCompatibilityService.WarningNotificationDuration));
         _pairManager.PublishRuntimeStateChanged();
         return true;
     }

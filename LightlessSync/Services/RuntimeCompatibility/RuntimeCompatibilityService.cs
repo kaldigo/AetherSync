@@ -21,6 +21,8 @@ internal interface IRuntimeCompatibilitySource
 
 public sealed class RuntimeCompatibilityService
 {
+    internal static TimeSpan WarningNotificationDuration { get; } = TimeSpan.FromMinutes(2);
+
     private sealed record State(string[] BlockReasons)
     {
         public static State Empty { get; } = new([]);
@@ -138,7 +140,7 @@ public sealed class RuntimeCompatibilityService
                 "Syncing paused",
                 $"Synced appearances are paused: {state.Reason}.",
                 NotificationType.Warning,
-                TimeSpan.FromSeconds(12)));
+                WarningNotificationDuration));
             return;
         }
 
