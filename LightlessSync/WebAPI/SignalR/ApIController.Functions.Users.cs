@@ -1,5 +1,5 @@
-using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
@@ -136,6 +136,20 @@ public partial class ApiController
     public async Task<List<UserFullPairDto>> UserGetPairedClients()
     {
         return await _lightlessHub!.InvokeAsync<List<UserFullPairDto>>(nameof(UserGetPairedClients)).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncUpdateClaims), dto).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncClearClaims), source).ConfigureAwait(false);
     }
 
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)

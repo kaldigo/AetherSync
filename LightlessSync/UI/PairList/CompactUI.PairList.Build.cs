@@ -61,6 +61,15 @@ public partial class CompactUi
             }
         }
 
+        var allTemporaryPairs = SortOnlineEntries(allEntries.Where(static entry => entry.IsTemporaryOnly), sortKey);
+        if (allTemporaryPairs.Count > 0)
+        {
+            var filteredTemporaryPairs = hasTextFilter
+                ? SortOnlineEntries(filteredEntries.Where(static entry => entry.IsTemporaryOnly), sortKey)
+                : allTemporaryPairs;
+            AddTagFolder(rows, TagHandler.CustomTemporaryTag, filteredTemporaryPairs, allTemporaryPairs, 0);
+        }
+
         // filter not foldered syncshells
         var syncshellGroups = new List<CompactSyncshellGroup>();
         foreach (var group in groupInfos)
@@ -262,13 +271,15 @@ public partial class CompactUi
         => entry.IsOnline || entry.IsPaused || !showOfflineUsersSeparately;
 
     private static bool FilterVisibleUsers(PairUiEntry entry, bool showSyncshellUsersInVisible)
-        => entry.IsVisible && entry.IsOnline && (showSyncshellUsersInVisible || entry.IsDirectlyPaired);
+        => entry.IsVisible && entry.IsOnline && (entry.IsTemporaryOnly || showSyncshellUsersInVisible || entry.IsDirectlyPaired);
 
     private static bool FilterTagUsers(PairUiEntry entry, IReadOnlySet<string> taggedUids)
         => entry.IsDirectlyPaired && !entry.IsOneSided && taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
 
     private static bool FilterNotTaggedUsers(PairUiEntry entry, IReadOnlySet<string> taggedUids)
-        => entry.IsDirectlyPaired && !entry.IsOneSided && !taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
+        => entry.IsDirectlyPaired
+            && !entry.IsOneSided
+            && !taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
 
     private static bool FilterNotTaggedSyncshells(
         GroupFullInfoDto group,

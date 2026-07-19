@@ -191,6 +191,29 @@ public partial class ApiController
         return Task.CompletedTask;
     }
 
+    public Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto)
+    {
+        Logger.LogDebug("Client_TemporarySyncPairChanged: {dto}", dto);
+        DispatchPairInboundWork(dto.User.User.UID, "temporary pair changed", () =>
+        {
+            var pair = _pairManager.GetPairByUID(dto.User.User.UID);
+            if (pair is not null && !pair.HasPersistentConnection)
+            {
+                var permissions = _pauseService.ReconcileSelfPermissionUpdate(
+                    dto.User.User.UID,
+                    dto.OwnPermissions,
+                    pair.UserPair.OwnPermissions);
+                if (permissions != dto.OwnPermissions)
+                {
+                    dto = dto with { OwnPermissions = permissions };
+                }
+            }
+
+            _pairManager.UpdateTemporaryPair(dto);
+        });
+        return Task.CompletedTask;
+    }
+
     public Task Client_PairReceiveVisualSingle(PairInboundDto<PairVisualDeltaDto> dataDto)
     {
         Logger.LogTrace("Client_PairReceiveVisualSingle: {user}, types={types}",
@@ -459,6 +482,12 @@ public partial class ApiController
     {
         if (_initialized) return;
         _lightlessHub!.On(nameof(Client_UserAddClientPair), act);
+    }
+
+    public void OnTemporarySyncPairChanged(Action<TemporarySyncPairDto> act)
+    {
+        CheckConnection();
+        _lightlessHub!.On(nameof(Client_TemporarySyncPairChanged), act);
     }
 
     public void OnUserDefaultPermissionUpdate(Action<DefaultPermissionsDto> act)

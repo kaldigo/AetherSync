@@ -13,6 +13,7 @@ public sealed record PairUiEntry(
     bool IsVisible,
     bool IsOnline,
     bool IsDirectlyPaired,
+    bool IsTemporaryOnly,
     bool IsOneSided,
     bool HasAnyConnection,
     bool IsPaused,

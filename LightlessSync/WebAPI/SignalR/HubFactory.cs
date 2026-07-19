@@ -24,7 +24,8 @@ public class HubFactory : MediatorSubscriberBase
 
     private static readonly ClientCapabilitiesDto _clientCapabilities = new(
         ClientVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown",
-        DeltaUpdates: true
+        DeltaUpdates: true,
+        TemporarySync: true
     );
 
     public HubFactory(ILogger<HubFactory> logger, LightlessMediator mediator,

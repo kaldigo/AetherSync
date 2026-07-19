@@ -863,6 +863,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         OnUserSendOffline((dto) => _ = Client_UserSendOffline(dto));
         OnUserAddClientPair((dto) => _ = Client_UserAddClientPair(dto));
+        OnTemporarySyncPairChanged((dto) => _ = Client_TemporarySyncPairChanged(dto));
         OnUserReceiveCharacterData((dto) => _ = Client_UserReceiveCharacterData(dto));
         OnPairReceiveVisualSingle((dto) => _ = Client_PairReceiveVisualSingle(dto));
         OnPairReceiveVisualDelta((dto) => _ = Client_PairReceiveVisualDelta(dto));

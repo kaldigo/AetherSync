@@ -514,14 +514,17 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             else
             {
                 var pair = GetPair(dto.User);
-                if (pair.UserPair.Groups.Contains(dto.Group.GID, StringComparer.Ordinal))
+                var previousStatus = pair.UserPair.IndividualPairStatus;
+                var previousGroups = pair.UserPair.Groups.ToList();
+                if (!pair.AddPersistentGroup(
+                        dto.Group.GID,
+                        dto.SelfToOtherPermissions,
+                        dto.OtherToSelfPermissions))
                 {
                     return;
                 }
 
-                var previousStatus = pair.UserPair.IndividualPairStatus;
-                var previousGroups = pair.UserPair.Groups.ToList();
-                pair.UserPair.Groups.Add(dto.Group.GID);
+                pair.UpdateUserData(dto.User);
                 RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
                 pairToRequestOutboundResend = pair;
             }
@@ -624,7 +627,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 allowedUserIds.Add(userPair.User.UID);
                 if (nextPairsByUid.TryGetValue(userPair.User.UID, out var existingPair))
                 {
-                    existingPair.UpdateUserPair(userPair);
+                    existingPair.UpdatePersistentPair(userPair);
                     pairsToFlush.Add(existingPair);
                     continue;
                 }
@@ -644,7 +647,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
             foreach (var removedUid in removedUserIds)
             {
-                if (!nextPairsByUid.Remove(removedUid, out var pair))
+                Pair pair = nextPairsByUid[removedUid];
+                if (pair.HasTemporaryConnection)
+                {
+                    pair.ClearPersistentConnection();
+                    pairsToFlush.Add(pair);
+                    continue;
+                }
+
+                if (!nextPairsByUid.Remove(removedUid))
                 {
                     continue;
                 }
@@ -661,7 +672,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
             foreach (var pair in nextPairsByUid.Values)
             {
-                if (!pair.IsOnline || preparation.OnlineByUid.ContainsKey(pair.UserData.UID))
+                if (!pair.IsOnline || pair.IsTemporaryOnly || preparation.OnlineByUid.ContainsKey(pair.UserData.UID))
                 {
                     continue;
                 }
@@ -793,11 +804,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 addToLastAddedUser = false;
                 previousStatus = pair.UserPair.IndividualPairStatus;
                 previousGroups = pair.UserPair.Groups.ToList();
+                pair.UpdateUserData(dto.User);
             }
 
-            pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
-            pair.UserPair.OwnPermissions = dto.OwnPermissions;
-            pair.UserPair.OtherPermissions = dto.OtherPermissions;
+            pair.SetPersistentPairState(dto.IndividualPairStatus, dto.OwnPermissions, dto.OtherPermissions);
             effectivePaused = pair.IsEffectivelyPaused;
             shouldApplyLastReceivedData = !effectivePaused;
             if (!shouldFlushPending && previousGroups is not null)
@@ -827,6 +837,93 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         if (!shouldFlushPending)
         {
             RequestOutboundFullResendIfVisible(pair, "direct pair membership changed");
+        }
+
+        ScheduleCollectionRefreshNotifications();
+    }
+
+    public void UpdateTemporaryPair(TemporarySyncPairDto dto)
+    {
+        if (IsBlacklisted(dto.User.User.UID))
+        {
+            RemovePairCompletely(dto.User.User.UID);
+            return;
+        }
+
+        Pair? pair = null;
+        bool added = false;
+        bool removed = false;
+        bool becameConnected = false;
+        bool wasEffectivelyPaused = false;
+        bool effectivePaused = false;
+        lock (_registryStateLock)
+        {
+            if (!TryGetPair(dto.User.User, out pair))
+            {
+                if (dto.Sources == TemporarySyncSource.None)
+                {
+                    return;
+                }
+
+                pair = _pairFactory.Create(new UserFullPairDto(
+                    dto.User.User,
+                    IndividualPairStatus.None,
+                    [],
+                    dto.OwnPermissions,
+                    dto.OtherPermissions));
+                pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                AddPairToRegistryStateUnsafe(pair);
+                added = true;
+                becameConnected = true;
+            }
+            else
+            {
+                wasEffectivelyPaused = pair.IsEffectivelyPaused;
+                becameConnected = !pair.HasTemporaryConnection && dto.Sources != TemporarySyncSource.None;
+                if (!pair.HasPersistentConnection)
+                {
+                    pair.UpdateUserData(dto.User.User);
+                }
+                pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                if (!pair.HasAnyConnection())
+                {
+                    MarkPairOfflineInternal(pair);
+                    RemovePairFromRegistryStateUnsafe(pair);
+                    removed = true;
+                }
+            }
+
+            if (!removed)
+            {
+                effectivePaused = pair.IsEffectivelyPaused;
+            }
+        }
+
+        if (removed)
+        {
+            ScheduleCollectionRefreshNotifications();
+            return;
+        }
+
+        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
+        if (added)
+        {
+            FlushPendingInboundUpdates(pair);
+            ApplyPendingPresenceState(pair);
+        }
+
+        if (dto.Sources != TemporarySyncSource.None && !effectivePaused && (added || !pair.IsOnline))
+        {
+            ApplyOnlineState(pair, dto.User, sendNotification: false);
+        }
+
+        if (!effectivePaused)
+        {
+            pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
+            if (becameConnected || wasEffectivelyPaused)
+            {
+                RequestOutboundFullResendIfVisible(pair, "temporary pair permissions changed");
+            }
         }
 
         ScheduleCollectionRefreshNotifications();
@@ -1000,7 +1097,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             {
                 var previousStatus = pair.UserPair.IndividualPairStatus;
                 var previousGroups = pair.UserPair.Groups.ToList();
-                pair.UserPair.Groups.Remove(data.GID);
+                if (!pair.RemovePersistentGroup(data.GID))
+                {
+                    continue;
+                }
+
                 if (!pair.HasAnyConnection())
                 {
                     MarkPairOfflineInternal(pair);
@@ -1025,18 +1126,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             {
                 var previousStatus = pair.UserPair.IndividualPairStatus;
                 var previousGroups = pair.UserPair.Groups.ToList();
-                pair.UserPair.Groups.Remove(dto.Group.GID);
-                if (!pair.HasAnyConnection())
+                if (pair.RemovePersistentGroup(dto.Group.GID))
                 {
-                    MarkPairOfflineInternal(pair);
-                    RemovePairFromRegistryStateUnsafe(pair);
-                }
-                else
-                {
-                    RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
-                }
+                    if (!pair.HasAnyConnection())
+                    {
+                        MarkPairOfflineInternal(pair);
+                        RemovePairFromRegistryStateUnsafe(pair);
+                    }
+                    else
+                    {
+                        RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
+                    }
 
-                shouldRemovePairUserInfo = false;
+                    shouldRemovePairUserInfo = false;
+                }
             }
 
             if (shouldRemovePairUserInfo && TryGetGroupEntry(dto.Group, out var groupEntry))
@@ -1058,7 +1161,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             {
                 var previousStatus = pair.UserPair.IndividualPairStatus;
                 var previousGroups = pair.UserPair.Groups.ToList();
-                pair.UserPair.IndividualPairStatus = IndividualPairStatus.None;
+                pair.SetPersistentIndividualStatus(IndividualPairStatus.None);
                 if (!pair.HasAnyConnection())
                 {
                     MarkPairOfflineInternal(pair);
@@ -1198,7 +1301,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             {
                 var previousStatus = pair.UserPair.IndividualPairStatus;
                 var previousGroups = pair.UserPair.Groups.ToList();
-                pair.UserPair.IndividualPairStatus = dto.IndividualPairStatus;
+                pair.SetPersistentIndividualStatus(dto.IndividualPairStatus);
                 RefreshPairMembershipInRegistryStateUnsafe(pair, previousStatus, previousGroups);
                 pairToRequestOutboundResend = pair;
                 changed = true;
@@ -1225,7 +1328,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
         }
 
-        pair.UserPair.OtherPermissions = dto.Permissions;
+        pair.SetPersistentOtherPermissions(dto.Permissions);
         Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
             pair.UserPair.OtherPermissions.IsPaused(),
             pair.UserPair.OtherPermissions.IsDisableAnimations(),
@@ -1254,7 +1357,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        pair.UpdateUserPair(pair.UserPair with { User = dto.User });
+        pair.UpdateUserData(dto.User);
         ScheduleCollectionRefreshNotifications();
     }
 
@@ -1271,7 +1374,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             Mediator.Publish(new ClearProfileUserDataMessage(dto.User));
         }
 
-        pair.UserPair.OwnPermissions = dto.Permissions;
+        pair.SetPersistentOwnPermissions(dto.Permissions);
         Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
             pair.UserPair.OwnPermissions.IsPaused(),
             pair.UserPair.OwnPermissions.IsDisableAnimations(),

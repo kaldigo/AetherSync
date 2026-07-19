@@ -1388,7 +1388,7 @@ public sealed class TopTabMenu : IDisposable
             {
                 _ = GlobalControlCountdown(10);
                 var bulkIndividualPairs = Snapshot.PairsWithGroups.Keys
-                    .Where(g => g.IndividualPairStatus == IndividualPairStatus.Bidirectional)
+                    .Where(IsIndividualPermissionTarget)
                     .ToDictionary(g => g.UserPair.User.UID, g =>
                     {
                         return actEnable(g.UserPair.OwnPermissions);
@@ -1402,7 +1402,7 @@ public sealed class TopTabMenu : IDisposable
             {
                 _ = GlobalControlCountdown(10);
                 var bulkIndividualPairs = Snapshot.PairsWithGroups.Keys
-                    .Where(g => g.IndividualPairStatus == IndividualPairStatus.Bidirectional)
+                    .Where(IsIndividualPermissionTarget)
                     .ToDictionary(g => g.UserPair.User.UID, g =>
                     {
                         return actDisable(g.UserPair.OwnPermissions);
@@ -1414,6 +1414,10 @@ public sealed class TopTabMenu : IDisposable
             ImGui.EndPopup();
         }
     }
+
+    private static bool IsIndividualPermissionTarget(Pair pair)
+        => pair.IndividualPairStatus == IndividualPairStatus.Bidirectional || pair.IsTemporaryOnly;
+
     private void PopupSyncshellSetting(string popupTitle, string enableText, string disableText,
         FontAwesomeIcon enableIcon, FontAwesomeIcon disableIcon,
         Func<GroupUserPreferredPermissions, GroupUserPreferredPermissions> actEnable,

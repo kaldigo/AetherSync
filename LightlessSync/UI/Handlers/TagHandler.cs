@@ -8,6 +8,7 @@ public class TagHandler
     public const string CustomOfflineTag = "Lightless_Offline";
     public const string CustomOfflineSyncshellTag = "Lightless_OfflineSyncshell";
     public const string CustomOnlineTag = "Lightless_Online";
+    public const string CustomTemporaryTag = "Lightless_Temporary";
     public const string CustomUnpairedTag = "Lightless_Unpaired";
     public const string CustomVisibleTag = "Lightless_Visible";
     private readonly ServerConfigurationManager _serverConfigurationManager;

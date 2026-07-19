@@ -110,6 +110,7 @@ public sealed class PairUiEntryFactory
             isVisible,
             isOnline,
             pair.IsDirectlyPaired,
+            pair.IsTemporaryOnly,
             pair.IsOneSidedPair,
             pair.HasAnyConnection(),
             isPaused,

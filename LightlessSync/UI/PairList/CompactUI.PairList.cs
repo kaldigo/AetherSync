@@ -1390,6 +1390,7 @@ public partial class CompactUi
             and not TagHandler.CustomOnlineTag
             and not TagHandler.CustomOfflineTag
             and not TagHandler.CustomVisibleTag
+            and not TagHandler.CustomTemporaryTag
             and not TagHandler.CustomAllTag
             and not TagHandler.CustomOfflineSyncshellTag;
 
@@ -1410,6 +1411,7 @@ public partial class CompactUi
             TagHandler.CustomOfflineTag => FontAwesomeIcon.Unlink,
             TagHandler.CustomOfflineSyncshellTag => FontAwesomeIcon.Unlink,
             TagHandler.CustomVisibleTag => FontAwesomeIcon.Eye,
+            TagHandler.CustomTemporaryTag => FontAwesomeIcon.Clock,
             TagHandler.CustomAllTag => FontAwesomeIcon.User,
             _ => FontAwesomeIcon.Folder,
         };
@@ -1422,6 +1424,7 @@ public partial class CompactUi
             TagHandler.CustomOfflineTag => "Offline / Paused by other",
             TagHandler.CustomOfflineSyncshellTag => "Offline Syncshell Users",
             TagHandler.CustomVisibleTag => "Visible",
+            TagHandler.CustomTemporaryTag => "Temporary",
             TagHandler.CustomAllTag => "Users",
             _ => id,
         };

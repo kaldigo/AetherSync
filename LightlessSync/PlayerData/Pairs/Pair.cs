@@ -29,6 +29,7 @@ public class Pair
     private readonly ConcurrentDictionary<string, byte> _forceOriginalTextureHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _forceOriginalModelHashes   = new(StringComparer.OrdinalIgnoreCase);
     private readonly PairLiveState                      _receivedState = new();
+    private readonly PairRelationshipState              _relationships;
     private bool _hasReceivedState;
     private long _originalAssetOverrideVersion;
     private CharacterData? _lastReceivedCharacterData;
@@ -56,6 +57,7 @@ public class Pair
         ArgumentNullException.ThrowIfNull(userPair);
         _pairUid                    = userPair.User.UID;
         _userPair                   = userPair;
+        _relationships              = new(userPair.OwnPermissions, userPair.OtherPermissions);
         _mediator                   = mediator;
         _runtimeCompatibility       = runtimeCompatibility;
         _runtime                    = new PairRuntimeController(
@@ -70,10 +72,14 @@ public class Pair
     public IndividualPairStatus IndividualPairStatus => UserPair.IndividualPairStatus;
     public bool IsDirectlyPaired => IndividualPairStatus != IndividualPairStatus.None;
     public bool IsOneSidedPair => IndividualPairStatus == IndividualPairStatus.OneSided;
+    public bool HasPersistentConnection => UserPair.Groups.Count != 0 || IndividualPairStatus != IndividualPairStatus.None;
+    public bool HasTemporaryConnection => _relationships.HasTemporaryConnection;
+    public bool IsTemporaryOnly => HasTemporaryConnection && !HasPersistentConnection;
+    public TemporarySyncSource TemporarySources => _relationships.TemporarySources;
     public bool IsOnline => _runtime.IsOnline;
     internal bool CanSync => _runtimeCompatibility.CanSync(_pairUid);
     public ClientCapabilitiesDto? Capabilities => _runtime.Capabilities;
-    public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
+    public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Count != 0 || HasTemporaryConnection;
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
     internal bool IsEffectivelyPaused => IsEffectivelyPausedWithOwnPaused(UserPair.OwnPermissions.IsPaused());
     public bool IsVisible => _runtime.GetCachedPlayerValue(static handler => handler.IsVisible, false);
@@ -577,7 +583,7 @@ public class Pair
 
     public bool HasAnyConnection()
     {
-        return UserPair.Groups.Any() || UserPair.IndividualPairStatus != IndividualPairStatus.None;
+        return HasPersistentConnection || HasTemporaryConnection;
     }
 
     internal PairDisplayRuntimeState GetDisplayRuntimeState(bool includePerformanceMetrics, bool includeSoundActivity)
@@ -606,7 +612,7 @@ public class Pair
         }
     }
 
-    internal void UpdateUserPair(UserFullPairDto userPair)
+    internal void UpdatePersistentPair(UserFullPairDto userPair)
     {
         ArgumentNullException.ThrowIfNull(userPair);
         if (!string.Equals(userPair.User.UID, _pairUid, StringComparison.Ordinal))
@@ -614,7 +620,97 @@ public class Pair
             throw new InvalidOperationException($"Cannot replace pair {_pairUid} with user {userPair.User.UID}");
         }
 
+        _relationships.SetPersistent(userPair.OwnPermissions, userPair.OtherPermissions);
         _userPair = userPair;
+        RefreshEffectivePermissions();
+    }
+
+    internal void UpdateUserData(UserData user)
+    {
+        if (!string.Equals(user.UID, _pairUid, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Cannot replace pair {_pairUid} with user {user.UID}");
+        }
+
+        _userPair = _userPair with { User = user };
+    }
+
+    internal bool AddPersistentGroup(
+        string groupId,
+        UserPermissions ownPermissions,
+        UserPermissions otherPermissions)
+    {
+        if (UserPair.Groups.Contains(groupId, StringComparer.Ordinal))
+        {
+            return false;
+        }
+
+        UserPair.Groups.Add(groupId);
+        _relationships.SetPersistent(ownPermissions, otherPermissions);
+        RefreshEffectivePermissions();
+        return true;
+    }
+
+    internal bool RemovePersistentGroup(string groupId)
+    {
+        if (!UserPair.Groups.Remove(groupId))
+        {
+            return false;
+        }
+
+        RefreshEffectivePermissions();
+        return true;
+    }
+
+    internal void SetPersistentPairState(
+        IndividualPairStatus status,
+        UserPermissions ownPermissions,
+        UserPermissions otherPermissions)
+    {
+        UserPair.IndividualPairStatus = status;
+        _relationships.SetPersistent(ownPermissions, otherPermissions);
+        RefreshEffectivePermissions();
+    }
+
+    internal void SetPersistentIndividualStatus(IndividualPairStatus status)
+    {
+        UserPair.IndividualPairStatus = status;
+        RefreshEffectivePermissions();
+    }
+
+    internal void SetPersistentOwnPermissions(UserPermissions permissions)
+    {
+        _relationships.SetPersistentOwn(permissions);
+        RefreshEffectivePermissions();
+    }
+
+    internal void SetPersistentOtherPermissions(UserPermissions permissions)
+    {
+        _relationships.SetPersistentOther(permissions);
+        RefreshEffectivePermissions();
+    }
+
+    internal void SetTemporaryState(
+        TemporarySyncSource sources,
+        UserPermissions ownPermissions,
+        UserPermissions otherPermissions)
+    {
+        _relationships.SetTemporary(sources, ownPermissions, otherPermissions);
+        RefreshEffectivePermissions();
+    }
+
+    internal void ClearPersistentConnection()
+    {
+        _userPair.IndividualPairStatus = IndividualPairStatus.None;
+        _userPair.Groups.Clear();
+        RefreshEffectivePermissions();
+    }
+
+    private void RefreshEffectivePermissions()
+    {
+        (UserPermissions own, UserPermissions other) = _relationships.GetEffectivePermissions(HasPersistentConnection);
+        _userPair.OwnPermissions = own;
+        _userPair.OtherPermissions = other;
     }
 
     public void MarkOffline()
