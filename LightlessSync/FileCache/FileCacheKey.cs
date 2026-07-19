@@ -1,0 +1,113 @@
+using System.Text;
+
+namespace LightlessSync.FileCache;
+
+internal static class FileCacheKey
+{
+    public static string NormalizeHash(string? hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return string.Empty;
+        }
+
+        var normalized = hash.Trim();
+        foreach (var character in normalized)
+        {
+            if (char.IsLower(character))
+            {
+                return normalized.ToUpperInvariant();
+            }
+        }
+
+        return normalized;
+    }
+
+    public static string NormalizeHash(ReadOnlySpan<char> hash)
+    {
+        hash = hash.Trim();
+        if (hash.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        for (var index = 0; index < hash.Length; index++)
+        {
+            if (!char.IsLower(hash[index]))
+            {
+                continue;
+            }
+
+            Span<char> buffer = hash.Length <= 128 ? stackalloc char[hash.Length] : new char[hash.Length];
+            for (var characterIndex = 0; characterIndex < hash.Length; characterIndex++)
+            {
+                buffer[characterIndex] = char.ToUpperInvariant(hash[characterIndex]);
+            }
+
+            return new string(buffer);
+        }
+
+        return hash.ToString();
+    }
+
+    public static bool TryNormalizeHash(ReadOnlySpan<char> hash, out string normalized)
+    {
+        hash = hash.Trim();
+        if (hash.Length is not (40 or 64))
+        {
+            normalized = string.Empty;
+            return false;
+        }
+
+        for (var index = 0; index < hash.Length; index++)
+        {
+            if (!IsHexCharacter(hash[index]))
+            {
+                normalized = string.Empty;
+                return false;
+            }
+        }
+
+        normalized = NormalizeHash(hash);
+        return true;
+    }
+
+    public static string NormalizePath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)
+            || (!path.Contains('/') && !path.Contains("\\\\", StringComparison.Ordinal)))
+        {
+            return path ?? string.Empty;
+        }
+
+        StringBuilder normalized = new(path.Length);
+        var preserveLeadingPair = path.Length > 1
+            && IsSeparator(path[0])
+            && IsSeparator(path[1]);
+        var previousWasSeparator = false;
+        for (var index = 0; index < path.Length; index++)
+        {
+            var character = path[index];
+            var normalizedCharacter = character == '/' ? '\\' : character;
+            if (normalizedCharacter == '\\'
+                && previousWasSeparator
+                && !(preserveLeadingPair && index == 1))
+            {
+                continue;
+            }
+
+            normalized.Append(normalizedCharacter);
+            previousWasSeparator = normalizedCharacter == '\\';
+        }
+
+        return normalized.ToString();
+    }
+
+    private static bool IsSeparator(char character)
+        => character is '/' or '\\';
+
+    private static bool IsHexCharacter(char character)
+        => character is >= '0' and <= '9'
+            or >= 'a' and <= 'f'
+            or >= 'A' and <= 'F';
+}

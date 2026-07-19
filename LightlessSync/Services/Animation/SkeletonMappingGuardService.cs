@@ -8,6 +8,7 @@ using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
 
@@ -16,11 +17,17 @@ internal sealed unsafe class SkeletonMappingGuardService(
     IGameInteropProvider gameInteropProvider,
     ISigScanner sigScanner) : IHostedService, IDisposable
 {
-    private readonly record struct ValidatedMapper(nint Binding, nint Mapper);
+    [StructLayout(LayoutKind.Explicit, Size = 0x90)]
+    private struct NativeAnimationControlVTable
+    {
+        [FieldOffset(0x88)] public delegate* unmanaged<hkaAnimationControl*, hkaSkeletonMapper*> GetSkeletonMapper;
+    }
 
     private const string SetSkeletonMapperSignature = "48 89 5C 24 ?? 57 48 83 EC ?? 4C 8B 81 ?? ?? ?? ?? 48 8B FA 48 8B D9";
     private const string SetupSkeletonMappingSignature = "4C 89 4C 24 ?? 4C 89 44 24 ?? 55 53 56";
     private const string AddAnimationControlSignature = "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 8B 41 ?? 48 8B DA";
+    private const string ReserveArraySignature = "48 89 5C 24 ?? 48 89 74 24 ?? 48 89 7C 24 ?? 41 56 48 83 EC ?? 8B 74 24";
+    private const string HavokAllocatorSignature = "48 8D 15 ?? ?? ?? ?? 45 8B CF 48 8D 4D ?? 44 0F 4C C8 4D 8B C4";
     private static readonly TimeSpan WarningInterval = TimeSpan.FromSeconds(30);
 
     private unsafe delegate nint SetSkeletonMapperDelegate(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper);
@@ -33,11 +40,11 @@ internal sealed unsafe class SkeletonMappingGuardService(
     private unsafe delegate void AddAnimationControlDelegate(hkaAnimatedSkeleton* skeleton, hkaAnimationControl* control);
 
     private readonly Lock _warningLock = new();
-    private readonly Lock _validatedMapperLock = new();
-    private readonly Dictionary<nint, ValidatedMapper> _validatedMappers = [];
     private Hook<SetSkeletonMapperDelegate>? _setSkeletonMapperHook;
     private Hook<SetupSkeletonMappingDelegate>? _setupSkeletonMappingHook;
     private Hook<AddAnimationControlDelegate>? _addAnimationControlHook;
+    private delegate* unmanaged<int*, void*, hkArray<short>*, int, int, void> _reserveArray;
+    private nint _havokAllocator;
     private DateTime _nextWarningUtc;
     private int _suppressedWarnings;
 
@@ -50,6 +57,8 @@ internal sealed unsafe class SkeletonMappingGuardService(
             var setMapperAddress = sigScanner.ScanText(SetSkeletonMapperSignature);
             var setupMappingAddress = sigScanner.ScanText(SetupSkeletonMappingSignature);
             var addAnimationControlAddress = sigScanner.ScanText(AddAnimationControlSignature);
+            _reserveArray = (delegate* unmanaged<int*, void*, hkArray<short>*, int, int, void>)sigScanner.ScanText(ReserveArraySignature);
+            _havokAllocator = sigScanner.GetStaticAddressFromSig(HavokAllocatorSignature);
 
             _setSkeletonMapperHook = gameInteropProvider.HookFromAddress<SetSkeletonMapperDelegate>(setMapperAddress, SetSkeletonMapperDetour);
             _setupSkeletonMappingHook = gameInteropProvider.HookFromAddress<SetupSkeletonMappingDelegate>(setupMappingAddress, SetupSkeletonMappingDetour);
@@ -76,7 +85,6 @@ internal sealed unsafe class SkeletonMappingGuardService(
         _setSkeletonMapperHook?.Disable();
         _setupSkeletonMappingHook?.Disable();
         _addAnimationControlHook?.Disable();
-        ClearValidatedMappers();
         return Task.CompletedTask;
     }
 
@@ -88,7 +96,6 @@ internal sealed unsafe class SkeletonMappingGuardService(
         _setSkeletonMapperHook = null;
         _setupSkeletonMappingHook = null;
         _addAnimationControlHook = null;
-        ClearValidatedMappers();
     }
 
     private nint SetSkeletonMapperDetour(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
@@ -120,15 +127,9 @@ internal sealed unsafe class SkeletonMappingGuardService(
 
         var result = _setSkeletonMapperHook!.Original(control, mapper);
         if (mapper == null)
-        {
-            RemoveValidatedMapper(control);
             return result;
-        }
         if (HasExpectedOutputShape(control->Mapper, mapper, outputShape))
-        {
-            StoreValidatedMapper(control, mapper);
             return result;
-        }
 
         // failed setup allocations can leave a half built mapper attached
         LogRejection(
@@ -136,7 +137,6 @@ internal sealed unsafe class SkeletonMappingGuardService(
             new SkeletonMappingValidationFailure("incomplete mapping setup"),
             control: (hkaAnimationControl*)control,
             mapper: mapper);
-        RemoveValidatedMapper(control);
         return _setSkeletonMapperHook.Original(control, null);
     }
 
@@ -147,7 +147,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
         hkArray<short>* destinationBoneToTrackIndices,
         hkArray<short>* destinationTrackToBoneIndices)
     {
-        if (!TryValidateMappingSetup(
+        if (!TryPrepareMappingArrays(
                 mapper,
                 binding,
                 sourceBoneToTrackIndices,
@@ -168,7 +168,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
             destinationTrackToBoneIndices);
     }
 
-    private static bool TryValidateMappingSetup(
+    private bool TryPrepareMappingArrays(
         hkaSkeletonMapper* mapper,
         hkaAnimationBinding* binding,
         hkArray<short>* sourceBoneToTrackIndices,
@@ -187,14 +187,69 @@ internal sealed unsafe class SkeletonMappingGuardService(
             return false;
         }
 
-        return SkeletonMappingValidator.TryValidate(binding, mapper, out _, out failure);
+        if (!SkeletonMappingValidator.TryValidate(binding, mapper, out var outputShape, out failure))
+            return false;
+
+        return TryEnsureCapacity(
+                sourceBoneToTrackIndices,
+                outputShape.SourceCapacity,
+                "source bone map allocation",
+                out failure)
+            && TryEnsureCapacity(
+                destinationBoneToTrackIndices,
+                outputShape.DestinationBoneCount,
+                "destination bone map allocation",
+                out failure)
+            && TryEnsureCapacity(
+                destinationTrackToBoneIndices,
+                outputShape.DestinationTrackCount,
+                "destination track map allocation",
+                out failure);
+    }
+
+    private bool TryEnsureCapacity(
+        hkArray<short>* array,
+        int requiredCapacity,
+        string failureReason,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (!SkeletonMappingValidator.HasValidArrayShape(*array))
+        {
+            failure = new SkeletonMappingValidationFailure(
+                "invalid mapping output array",
+                -1,
+                array->Length,
+                array->Capacity);
+            return false;
+        }
+
+        if (requiredCapacity == 0 || array->Capacity >= requiredCapacity)
+            return true;
+
+        var reserveResult = 1;
+        _reserveArray(&reserveResult, (void*)_havokAllocator, array, requiredCapacity, sizeof(short));
+        if (reserveResult == 0
+         && array->Capacity >= requiredCapacity
+         && array->Data != null)
+        {
+            return true;
+        }
+
+        failure = new SkeletonMappingValidationFailure(
+            failureReason,
+            -1,
+            requiredCapacity,
+            array->Capacity);
+        return false;
     }
 
     private void AddAnimationControlDetour(hkaAnimatedSkeleton* skeleton, hkaAnimationControl* control)
     {
-        var mapper = TakeValidatedMapper(control);
+        hkaSkeletonMapper* mapper = null;
         try
         {
+            mapper = GetSkeletonMapper(control);
             if (SkeletonMappingValidator.TryValidateControl(skeleton, control, mapper, out var failure))
             {
                 _addAnimationControlHook!.Original(skeleton, control);
@@ -209,44 +264,17 @@ internal sealed unsafe class SkeletonMappingGuardService(
         }
     }
 
-    private void StoreValidatedMapper(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
-    {
-        var animationControl = (hkaAnimationControl*)control;
-        lock (_validatedMapperLock)
-        {
-            _validatedMappers[(nint)control] = new ValidatedMapper(
-                (nint)animationControl->Binding.ptr,
-                (nint)mapper);
-        }
-    }
-
-    private hkaSkeletonMapper* TakeValidatedMapper(hkaAnimationControl* control)
+    private static hkaSkeletonMapper* GetSkeletonMapper(hkaAnimationControl* control)
     {
         if (control == null)
             return null;
 
-        ValidatedMapper validated;
-        lock (_validatedMapperLock)
-        {
-            if (!_validatedMappers.Remove((nint)control, out validated))
-                return null;
-        }
+        var vtable = *(NativeAnimationControlVTable**)control;
+        if (vtable == null || vtable->GetSkeletonMapper == null)
+            return null;
 
-        return validated.Binding == (nint)control->Binding.ptr
-            ? (hkaSkeletonMapper*)validated.Mapper
-            : null;
-    }
-
-    private void RemoveValidatedMapper(hkaDefaultAnimationControl* control)
-    {
-        lock (_validatedMapperLock)
-            _validatedMappers.Remove((nint)control);
-    }
-
-    private void ClearValidatedMappers()
-    {
-        lock (_validatedMapperLock)
-            _validatedMappers.Clear();
+        // slot 17 returns the mapper for default controls and null for the base control
+        return vtable->GetSkeletonMapper(control);
     }
 
     private static bool HasExpectedOutputShape(

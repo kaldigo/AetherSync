@@ -188,6 +188,14 @@ internal sealed class PairPlayerRedrawState
 
     private static PairHardRedrawBaselinePhase ResolveHardRedrawBaselinePhase(PairApplyObjectChanges changes)
     {
+        if (changes.Has(PlayerChanges.ModFiles))
+        {
+            var remainingChanges = changes & ~(PairApplyObjectChanges.ModFiles | PairApplyObjectChanges.ModManip);
+            return remainingChanges.RequiresCustomizationStage()
+                ? PairHardRedrawBaselinePhase.BeforeCustomization
+                : PairHardRedrawBaselinePhase.BeforePenumbra;
+        }
+
         if (changes.Has(PlayerChanges.ModManip))
         {
             return PairHardRedrawBaselinePhase.BeforeManipulation;

@@ -306,12 +306,10 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     {
         try
         {
-            var validHashes = _fileCacheManager.GetKnownFileHashesSnapshot();
-
             var removedAny = false;
             foreach (var hash in _textureCache.Keys)
             {
-                if (validHashes.Contains(hash))
+                if (_fileCacheManager.ContainsFileHash(hash))
                 {
                     continue;
                 }
@@ -322,7 +320,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
 
             foreach (var hash in _modelCache.Keys)
             {
-                if (validHashes.Contains(hash))
+                if (_fileCacheManager.ContainsFileHash(hash))
                 {
                     continue;
                 }

@@ -5,7 +5,6 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Globalization;
 
 namespace LightlessSync.Services.ModelDecimation;
 
@@ -561,7 +560,7 @@ public sealed class ModelDecimationService
             var replacement = new FileCacheEntity(
                 hash,
                 prefixed,
-                info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                info.LastWriteTimeUtc.Ticks,
                 originalSize,
                 cacheEntry.CompressedSize,
                 contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
@@ -574,7 +573,7 @@ public sealed class ModelDecimationService
 
             _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
             _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
-            _fileCacheManager.RequestCsvCheckpoint();
+            _fileCacheManager.RequestCheckpoint();
 
             _logger.LogTrace("Replaced cache entry for model {Hash} to decimated path {Path}", hash, destination);
             return true;

@@ -1062,8 +1062,8 @@ public sealed class DiagnosticsSettingsTab
                 var rebuildResult = await _ctx.FileCacheManager.RebuildFromCacheFolderAsync(rebuildProgress).ConfigureAwait(false);
 
                 sb.AppendLine("--- Before Deletion ---");
-                sb.AppendLine($"FileCache.csv Size: {UiSharedService.ByteToString(rebuildResult.OldFileSize)} ({rebuildResult.OldFileSize} bytes)");
-                sb.AppendLine($"FileCache.csv Entries: {rebuildResult.OldEntryCount}");
+                sb.AppendLine($"FileCache.db Size: {UiSharedService.ByteToString(rebuildResult.OldFileSize)} ({rebuildResult.OldFileSize} bytes)");
+                sb.AppendLine($"FileCache.db Entries: {rebuildResult.OldEntryCount}");
                 sb.AppendLine();
 
                 if (rebuildResult.Success)

@@ -1,267 +1,517 @@
 using LightlessSync.LightlessConfiguration;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
+using System.IO.Hashing;
+using System.Text;
 
 namespace LightlessSync.FileCache;
 
-public enum FileCacheMutationType
+internal enum FileCacheMutationType : byte
 {
-    Upsert,
-    Delete,
+    Upsert = 1,
+    Delete = 2,
 }
 
-public readonly record struct FileCacheMutationOperation(
+internal readonly record struct FileCacheMutationOperation(
     FileCacheMutationType Type,
     FileCacheEntity? Entity,
     string Hash,
     string PrefixedFilePath);
 
-public sealed class FileCacheMutationService
+public sealed class FileCacheMutationService : IDisposable
 {
-    private const int MutationLogVersion = 1;
-    private const string MutationLogVersionHeaderPrefix = "#lightless-file-cache-mutation-version:";
-    private const char UpsertOperationToken = 'U';
-    private const char DeleteOperationToken = 'D';
+    private const int HeaderLength = 12;
+    private const int LegacyJournalVersion = 1;
+    private const int MaxRecordLength = FileCacheBinaryCodec.MaxPathBytes + 256;
+    private const int JournalVersion = 1;
+    private const string LegacyJournalVersionHeader = "#lightless-file-cache-mutation-version:";
+
+    private static ReadOnlySpan<byte> Magic => "LLJOURN1"u8;
 
     private readonly Lock _ioLock = new();
+    private readonly string _journalPath;
+    private readonly string _legacyJournalPath;
     private readonly ILogger<FileCacheMutationService> _logger;
-    private readonly string _mutationLogPath;
+    private readonly MemoryStream _recordBuffer = new(1024);
+    private readonly BinaryWriter _recordWriter;
+    private FileStream? _appendStream;
+    private bool _disposed;
 
     public FileCacheMutationService(
         ILogger<FileCacheMutationService> logger,
         LightlessConfigService configService)
+        : this(logger, configService.ConfigurationDirectory)
+    {
+    }
+
+    internal FileCacheMutationService(
+        ILogger<FileCacheMutationService> logger,
+        string configurationDirectory)
     {
         _logger = logger;
-        _mutationLogPath = Path.Combine(configService.ConfigurationDirectory, "FileCache.mutations");
+        _journalPath = Path.Combine(configurationDirectory, "FileCache.journal");
+        _legacyJournalPath = Path.Combine(configurationDirectory, "FileCache.mutations");
+        _recordWriter = new BinaryWriter(_recordBuffer, Encoding.UTF8, leaveOpen: true);
     }
 
-    public void AppendUpsert(FileCacheEntity entity)
+    internal bool AppendUpsert(FileCacheEntity entity)
     {
-        if (entity is null)
+        ArgumentNullException.ThrowIfNull(entity);
+        lock (_ioLock)
         {
-            return;
+            try
+            {
+                BeginRecord(FileCacheMutationType.Upsert);
+                FileCacheBinaryCodec.WriteEntry(_recordWriter, entity);
+                AppendRecord();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to append file cache mutation entry");
+                return false;
+            }
         }
-
-        var normalizedHash = NormalizeHash(entity.Hash);
-        var normalizedContentHash = NormalizeHash(entity.EffectiveContentHash);
-        var serialized = string.Join(
-            FileCacheManager.CsvSplit,
-            UpsertOperationToken.ToString(CultureInfo.InvariantCulture),
-            normalizedHash,
-            entity.PrefixedFilePath,
-            entity.LastModifiedDateTicks,
-            (entity.Size ?? -1).ToString(CultureInfo.InvariantCulture),
-            (entity.CompressedSize ?? -1).ToString(CultureInfo.InvariantCulture),
-            normalizedContentHash);
-
-        AppendLine(serialized);
     }
 
-    public void AppendDelete(string hash, string prefixedFilePath)
+    internal bool AppendDelete(string hash, string prefixedFilePath)
     {
         if (string.IsNullOrWhiteSpace(hash) || string.IsNullOrWhiteSpace(prefixedFilePath))
         {
-            return;
+            return false;
         }
 
-        var serialized = string.Join(
-            FileCacheManager.CsvSplit,
-            DeleteOperationToken.ToString(CultureInfo.InvariantCulture),
-            NormalizeHash(hash),
-            prefixedFilePath);
-
-        AppendLine(serialized);
+        lock (_ioLock)
+        {
+            try
+            {
+                BeginRecord(FileCacheMutationType.Delete);
+                FileCacheBinaryCodec.WriteHash(_recordWriter, FileCacheKey.NormalizeHash(hash));
+                FileCacheBinaryCodec.WriteUtf8(_recordWriter, prefixedFilePath);
+                AppendRecord();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to append file cache mutation entry");
+                return false;
+            }
+        }
     }
 
-    public List<FileCacheMutationOperation> ReadAll()
+    internal List<FileCacheMutationOperation> ReadAll()
     {
         lock (_ioLock)
         {
-            if (!File.Exists(_mutationLogPath))
+            CloseAppendStream();
+            var operations = ReadLegacyJournal();
+            if (!File.Exists(_journalPath))
             {
-                return [];
+                return operations;
             }
 
-            var operations = new List<FileCacheMutationOperation>();
-            using var stream = new FileStream(_mutationLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream);
-
-            var lineNumber = 0;
-            var firstLine = reader.ReadLine();
-            lineNumber = 1;
-            if (!string.IsNullOrWhiteSpace(firstLine) && TryParseMutationLogVersion(firstLine, out var version))
+            try
             {
-                if (version != MutationLogVersion)
-                {
-                    _logger.LogWarning(
-                        "Unsupported file cache mutation log version {Version} (expected {Expected}), ignoring mutation log",
-                        version,
-                        MutationLogVersion);
-                    return [];
-                }
+                ReadJournal(operations);
             }
-            else if (!string.IsNullOrWhiteSpace(firstLine))
+            catch (Exception ex)
             {
-                if (TryParseOperation(firstLine, out var firstOperation))
-                {
-                    operations.Add(firstOperation);
-                }
-                else
-                {
-                    _logger.LogWarning("Skipping invalid file cache mutation line {Line}", lineNumber);
-                }
-            }
-
-            while (true)
-            {
-                var line = reader.ReadLine();
-                if (line is null)
-                {
-                    break;
-                }
-
-                lineNumber++;
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-
-                if (TryParseOperation(line, out var operation))
-                {
-                    operations.Add(operation);
-                }
-                else
-                {
-                    _logger.LogWarning("Skipping invalid file cache mutation line {Line}", lineNumber);
-                }
+                _logger.LogWarning(ex, "Failed to read file cache journal");
+                TryBackupUnreadableJournal();
             }
 
             return operations;
         }
     }
 
-    public void Clear()
+    internal void Clear()
     {
         lock (_ioLock)
         {
+            CloseAppendStream();
+            TryDelete(_journalPath);
+            TryDelete(_legacyJournalPath);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_ioLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CloseAppendStream();
+            _recordWriter.Dispose();
+            _recordBuffer.Dispose();
+        }
+    }
+
+    private void BeginRecord(FileCacheMutationType type)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _recordBuffer.SetLength(0);
+        _recordBuffer.Position = 0;
+        _recordWriter.Write((byte)type);
+    }
+
+    private void AppendRecord()
+    {
+        _recordWriter.Flush();
+        if (_recordBuffer.Length is <= 0 or > MaxRecordLength)
+        {
+            throw new InvalidDataException($"Invalid file cache journal record length: {_recordBuffer.Length}");
+        }
+
+        var stream = GetAppendStream();
+        var recordStart = stream.Position;
+        try
+        {
+            var payload = _recordBuffer.GetBuffer().AsSpan(0, (int)_recordBuffer.Length);
+            Span<byte> header = stackalloc byte[sizeof(int) + sizeof(uint)];
+            BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(header[sizeof(int)..], Crc32.HashToUInt32(payload));
+            stream.Write(header);
+            stream.Write(payload);
+            stream.Flush(flushToDisk: false);
+        }
+        catch
+        {
             try
             {
-                if (File.Exists(_mutationLogPath))
+                stream.SetLength(recordStart);
+            }
+            catch
+            {
+                // the next startup will discard the incomplete tail
+            }
+
+            CloseAppendStream();
+            throw;
+        }
+    }
+
+    private FileStream GetAppendStream()
+    {
+        if (_appendStream is not null)
+        {
+            return _appendStream;
+        }
+
+        var directory = Path.GetDirectoryName(_journalPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        while (true)
+        {
+            var stream = new FileStream(
+                _journalPath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.Read,
+                4096,
+                FileOptions.SequentialScan);
+            try
+            {
+                if (stream.Length == 0)
                 {
-                    File.Delete(_mutationLogPath);
+                    WriteHeader(stream);
+                }
+                else
+                {
+                    using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+                    if (!ReadHeader(stream, reader))
+                    {
+                        throw new InvalidDataException("The file cache journal header is invalid.");
+                    }
+                }
+
+                stream.Position = stream.Length;
+                _appendStream = stream;
+                return stream;
+            }
+            catch (InvalidDataException)
+            {
+                stream.Dispose();
+                if (!TryBackupUnreadableJournal())
+                {
+                    throw;
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                _logger.LogWarning(ex, "Failed to clear file cache mutation log {Path}", _mutationLogPath);
+                stream.Dispose();
+                throw;
             }
         }
     }
 
-    private void AppendLine(string line)
+    private void ReadJournal(List<FileCacheMutationOperation> operations)
     {
-        lock (_ioLock)
+        using var stream = new FileStream(
+            _journalPath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.Read,
+            64 * 1024,
+            FileOptions.SequentialScan);
+        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        if (!ReadHeader(stream, reader))
         {
-            try
-            {
-                var directory = Path.GetDirectoryName(_mutationLogPath);
-                if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
+            throw new InvalidDataException("The file cache journal header is invalid.");
+        }
 
-                if (!File.Exists(_mutationLogPath))
-                {
-                    var header = BuildMutationLogVersionHeader();
-                    File.WriteAllText(_mutationLogPath, header + Environment.NewLine + line + Environment.NewLine);
-                    return;
-                }
-
-                File.AppendAllText(_mutationLogPath, line + Environment.NewLine);
-            }
-            catch (Exception ex)
+        while (stream.Position < stream.Length)
+        {
+            var recordStart = stream.Position;
+            if (TryReadRecord(stream, reader, out var operation))
             {
-                _logger.LogWarning(ex, "Failed to append file cache mutation entry");
+                operations.Add(operation);
+                continue;
             }
+
+            stream.SetLength(recordStart);
+            stream.Flush(flushToDisk: true);
+            _logger.LogWarning("Discarded an incomplete or invalid file cache journal tail at offset {Offset}", recordStart);
+            break;
         }
     }
 
-    private static bool TryParseOperation(string line, out FileCacheMutationOperation operation)
+    private List<FileCacheMutationOperation> ReadLegacyJournal()
+    {
+        if (!File.Exists(_legacyJournalPath))
+        {
+            return [];
+        }
+
+        List<FileCacheMutationOperation> operations = [];
+        try
+        {
+            using var stream = new FileStream(
+                _legacyJournalPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+
+            var lineNumber = 0;
+            while (reader.ReadLine() is { } line)
+            {
+                lineNumber++;
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                if (line.StartsWith(LegacyJournalVersionHeader, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!int.TryParse(
+                            line.AsSpan(LegacyJournalVersionHeader.Length),
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out var version)
+                        || version != LegacyJournalVersion)
+                    {
+                        _logger.LogWarning("Unsupported legacy file cache mutation version in {Path}", _legacyJournalPath);
+                        return [];
+                    }
+
+                    continue;
+                }
+
+                if (TryParseLegacyOperation(line, out var operation))
+                {
+                    operations.Add(operation);
+                }
+                else
+                {
+                    _logger.LogWarning("Skipping invalid legacy file cache mutation line {Line}", lineNumber);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to read legacy file cache mutation log {Path}", _legacyJournalPath);
+        }
+
+        return operations;
+    }
+
+    private static bool TryParseLegacyOperation(string line, out FileCacheMutationOperation operation)
     {
         operation = default;
-        var split = line.Split(FileCacheManager.CsvSplit, StringSplitOptions.None);
-        if (split.Length < 3)
+        if (line.Length < 3 || line[1] != FileCacheCsv.Delimiter)
         {
             return false;
         }
 
-        var operationToken = split[0];
-        if (string.IsNullOrWhiteSpace(operationToken))
+        var payload = line.AsSpan(2);
+        if (char.ToUpperInvariant(line[0]) == 'U'
+            && FileCacheCsv.TryParseEntry(payload, out var parsed, out _))
+        {
+            var entity = parsed.Entity;
+            operation = new FileCacheMutationOperation(
+                FileCacheMutationType.Upsert,
+                entity,
+                entity.Hash,
+                entity.PrefixedFilePath);
+            return true;
+        }
+
+        if (char.ToUpperInvariant(line[0]) != 'D')
         {
             return false;
         }
 
-        switch (char.ToUpperInvariant(operationToken[0]))
+        var separator = payload.IndexOf(FileCacheCsv.Delimiter);
+        if (separator < 0
+            || !FileCacheKey.TryNormalizeHash(payload[..separator], out var hash))
         {
-            case UpsertOperationToken:
-            {
-                if (split.Length < 7)
-                {
-                    return false;
-                }
+            return false;
+        }
 
-                var hash = NormalizeHash(split[1]);
-                var path = split[2];
-                var ticks = split[3];
-                var size = ParseNullableLong(split[4]);
-                var compressedSize = ParseNullableLong(split[5]);
-                var contentHash = string.IsNullOrWhiteSpace(split[6]) ? hash : NormalizeHash(split[6]);
-                var entity = new FileCacheEntity(hash, path, ticks, size, compressedSize, contentHash);
-                operation = new FileCacheMutationOperation(FileCacheMutationType.Upsert, entity, hash, path);
-                return true;
-            }
-            case DeleteOperationToken:
+        var path = FileCacheKey.NormalizePath(payload[(separator + 1)..].ToString());
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        operation = new FileCacheMutationOperation(FileCacheMutationType.Delete, null, hash, path);
+        return true;
+    }
+
+    private static void WriteHeader(FileStream stream)
+    {
+        stream.Position = 0;
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        writer.Write(Magic);
+        writer.Write(JournalVersion);
+        writer.Flush();
+    }
+
+    private static bool ReadHeader(FileStream stream, BinaryReader reader)
+    {
+        if (stream.Length < HeaderLength)
+        {
+            return false;
+        }
+
+        stream.Position = 0;
+        Span<byte> magic = stackalloc byte[8];
+        stream.ReadExactly(magic);
+        return magic.SequenceEqual(Magic) && reader.ReadInt32() == JournalVersion;
+    }
+
+    private static bool TryReadRecord(
+        FileStream stream,
+        BinaryReader reader,
+        out FileCacheMutationOperation operation)
+    {
+        operation = default;
+        if (stream.Length - stream.Position < sizeof(int) + sizeof(uint))
+        {
+            return false;
+        }
+
+        var length = reader.ReadInt32();
+        var expectedChecksum = reader.ReadUInt32();
+        if (length is <= 0 or > MaxRecordLength || stream.Length - stream.Position < length)
+        {
+            return false;
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var payload = rented.AsSpan(0, length);
+            stream.ReadExactly(payload);
+            if (Crc32.HashToUInt32(payload) != expectedChecksum)
             {
-                var hash = NormalizeHash(split[1]);
-                var path = split[2];
-                operation = new FileCacheMutationOperation(FileCacheMutationType.Delete, null, hash, path);
-                return true;
-            }
-            default:
                 return false;
+            }
+
+            using var payloadStream = new MemoryStream(rented, 0, length, writable: false, publiclyVisible: true);
+            using var payloadReader = new BinaryReader(payloadStream, Encoding.UTF8, leaveOpen: true);
+            var type = (FileCacheMutationType)payloadReader.ReadByte();
+            operation = type switch
+            {
+                FileCacheMutationType.Upsert => CreateUpsertOperation(payloadReader, length),
+                FileCacheMutationType.Delete => CreateDeleteOperation(payloadReader, length),
+                _ => default,
+            };
+
+            return type is FileCacheMutationType.Upsert or FileCacheMutationType.Delete
+                && payloadStream.Position == length;
         }
-    }
-
-    private static string BuildMutationLogVersionHeader()
-        => $"{MutationLogVersionHeaderPrefix}{MutationLogVersion}";
-
-    private static bool TryParseMutationLogVersion(string line, out int version)
-    {
-        version = 0;
-        if (string.IsNullOrWhiteSpace(line))
+        catch (Exception ex) when (ex is EndOfStreamException or InvalidDataException or DecoderFallbackException)
         {
             return false;
         }
-
-        if (!line.StartsWith(MutationLogVersionHeaderPrefix, StringComparison.OrdinalIgnoreCase))
+        finally
         {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static FileCacheMutationOperation CreateUpsertOperation(BinaryReader reader, long endPosition)
+    {
+        var entity = FileCacheBinaryCodec.ReadEntry(reader, endPosition);
+        return new FileCacheMutationOperation(
+            FileCacheMutationType.Upsert,
+            entity,
+            entity.Hash,
+            entity.PrefixedFilePath);
+    }
+
+    private static FileCacheMutationOperation CreateDeleteOperation(BinaryReader reader, long endPosition)
+    {
+        var hash = FileCacheBinaryCodec.ReadHash(reader, endPosition);
+        var path = FileCacheBinaryCodec.ReadUtf8(reader, endPosition);
+        return new FileCacheMutationOperation(FileCacheMutationType.Delete, null, hash, path);
+    }
+
+    private void CloseAppendStream()
+    {
+        _appendStream?.Dispose();
+        _appendStream = null;
+    }
+
+    private bool TryBackupUnreadableJournal()
+    {
+        if (!File.Exists(_journalPath))
+        {
+            return true;
+        }
+
+        var backupPath = _journalPath + $".corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+        try
+        {
+            File.Move(_journalPath, backupPath);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to preserve unreadable file cache journal {Path}", _journalPath);
             return false;
         }
-
-        var versionSpan = line.AsSpan(MutationLogVersionHeaderPrefix.Length);
-        return int.TryParse(versionSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out version);
     }
 
-    private static long? ParseNullableLong(string value)
+    private void TryDelete(string path)
     {
-        if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        try
         {
-            return null;
+            File.Delete(path);
         }
-
-        return parsed >= 0 ? parsed : null;
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to delete file cache journal {Path}", path);
+        }
     }
-
-    private static string NormalizeHash(string hash)
-        => string.IsNullOrWhiteSpace(hash) ? string.Empty : hash.Trim().ToUpperInvariant();
 }

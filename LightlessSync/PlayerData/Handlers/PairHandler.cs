@@ -704,7 +704,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 CacheApplyState,
                 SplitPapMappings,
                 IsModStateAlreadyApplied,
-                StoreAppliedModState));
+                StoreAppliedModState,
+                IsManipulationAlreadyApplied,
+                StoreAppliedManipulation));
     }
 
     private PairFrameworkCustomizationApplicator CreateFrameworkCustomizationApplicator()
@@ -917,10 +919,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
                 _tempCollectionJanitor.Register(collection);
                 _penumbraCollection = collection;
-                _lastAppliedManipulationCollection = Guid.Empty;
+                _lastAppliedManipulationCollection = collection;
                 _lastAppliedManipulationData = string.Empty;
-                _lastAppliedModCollection = Guid.Empty;
-                _lastAppliedModPaths = null;
+                _lastAppliedModCollection = collection;
+                _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
                 return _penumbraCollection;
             }
             catch (Exception ex)
@@ -1006,6 +1008,20 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
+    private bool TryGetAppliedModPaths(Guid penumbraCollection, out Dictionary<string, string> modPaths)
+    {
+        lock (_collectionGate)
+        {
+            if (_lastAppliedModCollection != penumbraCollection || _lastAppliedModPaths == null)
+            {
+                modPaths = [];
+                return false;
+            }
+
+            modPaths = new Dictionary<string, string>(_lastAppliedModPaths, StringComparer.Ordinal);
+            return true;
+        }
+    }
 
     bool IPairPerformanceSubject.IsPaused => IsPaused();
 
@@ -1819,6 +1835,19 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger.LogTrace("[{applicationId}] Skipping manipulation data rewrite for {handler}: data already applied to current temp collection",
                 applicationId,
                 GetLogIdentifier());
+            if (penumbraAssignedObjectIndex.HasValue)
+            {
+                return true;
+            }
+        }
+
+        Dictionary<string, string> appliedModPaths = [];
+        if (updateManipulationData && !TryGetAppliedModPaths(penumbraCollection, out appliedModPaths))
+        {
+            Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: current temp file state unavailable",
+                applicationId,
+                GetLogIdentifier());
+            return false;
         }
 
         int? objectIndex = penumbraAssignedObjectIndex;
@@ -1847,10 +1876,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     penumbraCollection,
                     objectIndex.Value,
                     AssignCollection: !penumbraAssignedObjectIndex.HasValue,
-                    ModPaths: null,
-                    UpdateModPaths: false,
+                    ModPaths: appliedModPaths,
                     ManipulationData: manipulationData,
-                    UpdateManipulationData: updateManipulationData)).ConfigureAwait(false);
+                    UpdateState: updateManipulationData)).ConfigureAwait(false);
         }
 
         if (!applied)
@@ -4001,9 +4029,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                             actorSnapshot.Value.ObjectIndex,
                             AssignCollection: true,
                             ModPaths: emptyModPaths,
-                            UpdateModPaths: true,
                             ManipulationData: string.Empty,
-                            UpdateManipulationData: true)).ConfigureAwait(false);
+                            UpdateState: true)).ConfigureAwait(false);
                     if (cleared)
                     {
                         StoreAppliedModState(penumbraCollection, emptyModPaths);

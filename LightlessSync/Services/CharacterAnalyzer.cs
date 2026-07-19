@@ -98,7 +98,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 CurrentFile++;
             }
 
-            await _fileCacheManager.ForceCsvCheckpointAsync(cancelToken).ConfigureAwait(false);
+            await _fileCacheManager.ForceCheckpointAsync(cancelToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

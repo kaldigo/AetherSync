@@ -1,12 +1,10 @@
-using System.Globalization;
-using System.Numerics;
 using Dalamud.Utility;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
-using Penumbra.Api.Enums;
+using System.Numerics;
 
 // 
 // OtterTex made by Ottermandias
@@ -319,7 +317,7 @@ public sealed partial class TextureCompressionService
                     entry.CompressedSize = null;
                     var hashForAlgo = string.IsNullOrWhiteSpace(entry.ContentHash) ? entry.Hash : entry.ContentHash;
                     entry.ContentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(hashForAlgo));
-                    entry.LastModifiedDateTicks = info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+                    entry.LastModifiedTicks = info.LastWriteTimeUtc.Ticks;
                     _fileCacheManager.RefreshFileMetadata(entry, computeProperties: false);
                 }
                 else

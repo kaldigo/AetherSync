@@ -140,14 +140,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         ApplyObjectKinds(batch.ClearCacheKinds, HandleClearCacheForObjectKind);
         ApplyObjectKinds(batch.ClassJobKinds, HandleClassJobChanged);
 
-        if (batch.HasPenumbraModdedPathChange)
+        if (batch.HasPenumbraStateChange)
         {
-            HandlePenumbraModStateChanged();
-        }
-
-        if (batch.HasPenumbraManipulationChange)
-        {
-            HandlePenumbraManipulationChanged();
+            HandlePenumbraStateChanged();
         }
 
         ApplyAddresses(batch.TransientResourceAddresses, HandleTransientResourceChanged);
@@ -415,30 +410,12 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             objectKind);
     }
 
-    private void HandlePenumbraModStateChanged()
+    private void HandlePenumbraStateChanged()
     {
-        Logger.LogDebug("Received Penumbra mod state change, rebuilding outbound mod fragments");
+        Logger.LogDebug("Received Penumbra state change, rebuilding outbound paths and manipulations");
         RequestImmediateStateUpdate(
-            "penumbra mod state change",
-            RefreshPenumbraModdedPathFragmentsAsync);
-    }
-
-    private void HandlePenumbraManipulationChanged()
-    {
-        Logger.LogDebug("Received Penumbra manipulation change, rebuilding outbound manipulation fragment");
-        RequestImmediateStateUpdate(
-            "penumbra manipulation change",
-            _ =>
-            {
-                var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
-                if (string.Equals(_playerData.ManipulationString, nextManipulationData, StringComparison.Ordinal))
-                {
-                    return Task.FromResult<PairOutboundLiveDelta?>(null);
-                }
-
-                _playerData.ManipulationString = nextManipulationData;
-                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Manipulation, nextManipulationData));
-            });
+            "penumbra state change",
+            RefreshPenumbraStateAsync);
     }
 
     private void HandleFrameworkUpdate()
@@ -1043,8 +1020,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task<PairOutboundLiveDelta?> RefreshPenumbraModdedPathFragmentsAsync(CancellationToken token)
+    private async Task<PairOutboundLiveDelta?> RefreshPenumbraStateAsync(CancellationToken token)
     {
+        Dictionary<ObjectKind, HashSet<FileReplacement>> nextFileReplacements = [];
         Dictionary<ObjectKind, List<ApiFileReplacementData>> modChanges = [];
         Dictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements = [];
 
@@ -1056,7 +1034,12 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            HashSet<FileReplacement> nextReplacements = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
+            nextFileReplacements[objectKind] = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
+        }
+
+        var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
+        foreach (var (objectKind, nextReplacements) in nextFileReplacements)
+        {
             if (!ApplyCurrentFileReplacementState(objectKind, nextReplacements, out var apiReplacements))
             {
                 continue;
@@ -1066,13 +1049,24 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             localFileReplacements[objectKind] = CharacterData.BuildLocalFileReplacementList(nextReplacements);
         }
 
-        if (modChanges.Count == 0)
+        var manipulationChanged = !string.Equals(_playerData.ManipulationString, nextManipulationData, StringComparison.Ordinal);
+        if (!manipulationChanged && modChanges.Count == 0)
         {
             return null;
         }
 
+        var visualDelta = new PairVisualDeltaDto();
+        if (manipulationChanged)
+        {
+            _playerData.ManipulationString = nextManipulationData;
+            visualDelta = new PairVisualDeltaDto(
+            [
+                new PairVisualDeltaEntryDto(ObjectKind.Player, PairChangeType.Manipulation, nextManipulationData),
+            ]);
+        }
+
         return new PairOutboundLiveDelta(
-            new PairVisualDeltaDto(),
+            visualDelta,
             new PairModDeltaDto
             {
                 FileReplacements = modChanges,

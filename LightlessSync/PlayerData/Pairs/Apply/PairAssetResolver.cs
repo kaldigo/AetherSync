@@ -254,7 +254,7 @@ internal sealed class PairAssetResolver
 
         if (hasMigrationChanges != 0 || hasInvalidatedHashChanges != 0)
         {
-            _fileDbManager.RequestCsvCheckpoint();
+            _fileDbManager.RequestCheckpoint();
         }
 
         var result = BuildResolutionSnapshot(session);

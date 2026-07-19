@@ -847,9 +847,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                     objectIndex.Value,
                     AssignCollection: true,
                     ModPaths: modPaths,
-                    UpdateModPaths: true,
                     ManipulationData: manipData ?? string.Empty,
-                    UpdateManipulationData: true)).ConfigureAwait(false);
+                    UpdateState: true)).ConfigureAwait(false);
             if (!penumbraApplied)
                 throw new InvalidOperationException("Penumbra temporary collection could not be applied");
 

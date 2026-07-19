@@ -22,8 +22,7 @@ internal readonly record struct LocalOutboundChangeBatch(
     string HonorificTitle,
     bool PetNamesChanged,
     string PetNamesData,
-    bool HasPenumbraModdedPathChange,
-    bool HasPenumbraManipulationChange);
+    bool HasPenumbraStateChange);
 
 /// <summary> debounces local outbound source changes before cache refresh work runs </summary>
 internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberBase
@@ -49,8 +48,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
     private bool _hasMoodlesClear;
     private bool _petNamesChanged;
     private string _petNamesData = string.Empty;
-    private bool _hasPenumbraModdedPathChange;
-    private bool _hasPenumbraManipulationChange;
+    private bool _hasPenumbraStateChange;
     private bool _isZoning;
     private bool _haltCharaDataCreation;
     private int _frameworkUpdateSubscribed;
@@ -229,42 +227,26 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
 
     private void QueuePenumbraModSettingChange(ModSettingChange change)
     {
-        if (!PenumbraModSettingRules.RequiresOutboundFragmentRefresh(change))
+        if (!PenumbraModSettingRules.RequiresOutboundStateRefresh(change))
         {
             return;
         }
 
-        lock (_pendingLock)
-        {
-            if (PenumbraModSettingRules.RequiresOutboundModdedPathRefresh(change))
-            {
-                QueuePenumbraModdedPathRefreshLocked();
-            }
-
-            if (PenumbraModSettingRules.RequiresOutboundManipulationRefresh(change))
-            {
-                _hasPenumbraManipulationChange = true;
-                RefreshDebounceLocked(PairChangeType.Manipulation);
-            }
-        }
-
-        RequestFrameworkUpdateProcessing();
+        QueuePenumbraStateRefresh();
     }
 
     private void QueuePenumbraModdedPathRefresh()
+        => QueuePenumbraStateRefresh();
+
+    private void QueuePenumbraStateRefresh()
     {
         lock (_pendingLock)
         {
-            QueuePenumbraModdedPathRefreshLocked();
+            _hasPenumbraStateChange = true;
+            RefreshDebounceLocked(PairChangeType.ModdedPaths | PairChangeType.Manipulation);
         }
 
         RequestFrameworkUpdateProcessing();
-    }
-
-    private void QueuePenumbraModdedPathRefreshLocked()
-    {
-        _hasPenumbraModdedPathChange = true;
-        RefreshDebounceLocked(PairChangeType.ModdedPaths);
     }
 
     private void HandleFrameworkUpdate()
@@ -308,8 +290,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
                 _honorificTitle,
                 _petNamesChanged,
                 _petNamesData,
-                _hasPenumbraModdedPathChange,
-                _hasPenumbraManipulationChange);
+                _hasPenumbraStateChange);
 
             ClearPendingChangesLocked();
         }
@@ -375,8 +356,7 @@ internal sealed class LocalOutboundChangeService : DisposableMediatorSubscriberB
         _hasMoodlesClear = false;
         _petNamesChanged = false;
         _petNamesData = string.Empty;
-        _hasPenumbraModdedPathChange = false;
-        _hasPenumbraManipulationChange = false;
+        _hasPenumbraStateChange = false;
     }
 
     private bool HasPendingChanges()

@@ -6,6 +6,64 @@ internal static class SkeletonMappingValidationUtility
 {
     private const int StackStateLimit = 512;
 
+    public static bool TryGetRequiredBoneIndexCapacity(
+        ReadOnlySpan<short> boneIndices,
+        int minimumCapacity,
+        out int requiredCapacity,
+        out int invalidIndex)
+    {
+        requiredCapacity = minimumCapacity;
+        invalidIndex = -1;
+
+        for (var i = 0; i < boneIndices.Length; i++)
+        {
+            var boneIndex = boneIndices[i];
+            if (boneIndex < 0)
+            {
+                invalidIndex = i;
+                return false;
+            }
+
+            requiredCapacity = Math.Max(requiredCapacity, boneIndex + 1);
+        }
+
+        return true;
+    }
+
+    public static bool IsTrackMapSafe(
+        int mapCapacity,
+        bool hasMap,
+        int trackCount,
+        int destinationCount,
+        bool identityIndicesAreBoundsChecked)
+        => trackCount is >= 0 and <= short.MaxValue
+        && (hasMap
+            ? mapCapacity >= trackCount
+            : mapCapacity == 0 && (identityIndicesAreBoundsChecked || trackCount <= destinationCount));
+
+    public static bool IsSampleCountSafe(int trackCount, int sampleCapacity)
+        => trackCount is >= 0 and <= short.MaxValue
+        && trackCount <= sampleCapacity;
+
+    public static int GetRequiredTrackWeightCapacity(
+        ReadOnlySpan<short> trackMap,
+        int trackCount,
+        int destinationCount,
+        bool identityIndicesAreBoundsChecked)
+    {
+        if (trackMap.IsEmpty)
+            return identityIndicesAreBoundsChecked ? Math.Min(trackCount, destinationCount) : trackCount;
+
+        var requiredCapacity = 0;
+        for (var i = 0; i < trackCount; i++)
+        {
+            if (IsValidBoneIndex(trackMap[i], destinationCount))
+                requiredCapacity = i + 1;
+        }
+
+        return requiredCapacity;
+    }
+
     public static bool IsValidBoneIndex(int boneIndex, int boneCount)
         => (uint)boneIndex < (uint)boneCount;
 

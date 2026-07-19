@@ -469,7 +469,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             }
 
             if (anyCsvChange)
-                _fileDbManager.RequestCsvCheckpoint();
+                _fileDbManager.RequestCheckpoint();
         }
     }
 
@@ -513,7 +513,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             if (rewritten.Equals(normalized, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            entity.ResolvedFilepath = rewritten;
+            entity.SetResolvedFilePath(rewritten);
             _fileDbManager.RefreshFileMetadata(entity);
             updated++;
         }
@@ -921,7 +921,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 _fileDbManager.RemoveHashedFile(entity.Hash, entity.PrefixedFilePath);
             }
 
-            _fileDbManager.RequestCsvCheckpoint();
+            _fileDbManager.RequestCheckpoint();
         }
 
         Logger.LogTrace("Scanner validated existing db files");

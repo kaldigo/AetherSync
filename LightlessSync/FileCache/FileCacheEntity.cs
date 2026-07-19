@@ -6,6 +6,14 @@ namespace LightlessSync.FileCache;
 
 public class FileCacheEntity
 {
+    private const long NullSize = long.MinValue;
+    private long _compressedSize = NullSize;
+    private long _lastModifiedDateTicks;
+    private string _resolvedFilepath;
+    private string _resolvedPathRoot;
+    private int _resolvedPathPrefixLength;
+    private long _size = NullSize;
+
     [JsonConstructor]
     public FileCacheEntity(
         string hash,
@@ -14,30 +22,44 @@ public class FileCacheEntity
         long? size = null,
         long? compressedSize = null,
         string contentHash = null)
+        : this(hash, prefixedFilePath, size, compressedSize, contentHash)
     {
-        Size = size;
-        CompressedSize = compressedSize;
-        Hash = NormalizeHash(hash);
-        ContentHash = string.IsNullOrWhiteSpace(contentHash) ? Hash : NormalizeHash(contentHash);
-        PrefixedFilePath = prefixedFilePath;
         LastModifiedDateTicks = lastModifiedDateTicks;
     }
 
-    public long? CompressedSize { get; set; }
-    public string CsvEntry
+    internal FileCacheEntity(
+        string hash,
+        string prefixedFilePath,
+        long lastModifiedDateTicks,
+        long? size = null,
+        long? compressedSize = null,
+        string contentHash = null)
+        : this(hash, prefixedFilePath, size, compressedSize, contentHash)
     {
-        get
-        {
-            var normalizedContentHash = EffectiveContentHash;
-            var metadata = $"{LastModifiedDateTicks}|{Size ?? -1}|{CompressedSize ?? -1}";
+        _lastModifiedDateTicks = lastModifiedDateTicks;
+    }
 
-            if (string.Equals(normalizedContentHash, Hash, StringComparison.OrdinalIgnoreCase))
-            {
-                return $"{Hash}{FileCacheManager.CsvSplit}{PrefixedFilePath}{FileCacheManager.CsvSplit}{metadata}";
-            }
+    private FileCacheEntity(
+        string hash,
+        string prefixedFilePath,
+        long? size,
+        long? compressedSize,
+        string contentHash)
+    {
+        Size = size;
+        CompressedSize = compressedSize;
+        Hash = FileCacheKey.NormalizeHash(hash);
+        var normalizedContentHash = string.IsNullOrWhiteSpace(contentHash)
+            ? Hash
+            : FileCacheKey.NormalizeHash(contentHash);
+        ContentHash = string.Equals(normalizedContentHash, Hash, StringComparison.Ordinal) ? Hash : normalizedContentHash;
+        PrefixedFilePath = FileCacheKey.NormalizePath(prefixedFilePath);
+    }
 
-            return $"{Hash}{FileCacheManager.CsvSplit}{PrefixedFilePath}{FileCacheManager.CsvSplit}{metadata}|{normalizedContentHash}";
-        }
+    public long? CompressedSize
+    {
+        get => _compressedSize == NullSize ? null : _compressedSize;
+        set => _compressedSize = value ?? NullSize;
     }
     public string ContentHash { get; set; }
     public string Hash { get; set; }
@@ -45,21 +67,62 @@ public class FileCacheEntity
     public bool PreservesLookupHashOnContentChange => IsCacheEntry;
     public string EffectiveContentHash => string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;
     public string LookupHash => Hash;
-    public string LastModifiedDateTicks { get; set; }
+    public string LastModifiedDateTicks
+    {
+        get => _lastModifiedDateTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        set => _lastModifiedDateTicks = long.TryParse(
+            value,
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out var ticks)
+                ? ticks
+                : 0;
+    }
+    internal long LastModifiedTicks
+    {
+        get => _lastModifiedDateTicks;
+        set => _lastModifiedDateTicks = value;
+    }
     public string PrefixedFilePath { get; init; }
-    public string ResolvedFilepath { get; internal set; } = string.Empty;
-    public long? Size { get; set; }
+    public string ResolvedFilepath
+    {
+        get
+        {
+            if (_resolvedFilepath != null)
+            {
+                return _resolvedFilepath;
+            }
+
+            if (_resolvedPathRoot == null)
+            {
+                return string.Empty;
+            }
+
+            var resolved = string.Concat(_resolvedPathRoot, PrefixedFilePath.AsSpan(_resolvedPathPrefixLength));
+            Interlocked.CompareExchange(ref _resolvedFilepath, resolved, null);
+            return _resolvedFilepath;
+        }
+        internal set => SetResolvedFilePath(value);
+    }
+    public long? Size
+    {
+        get => _size == NullSize ? null : _size;
+        set => _size = value ?? NullSize;
+    }
 
     public void SetResolvedFilePath(string filePath)
-        => ResolvedFilepath = filePath.Replace("\\\\", "\\", StringComparison.Ordinal);
-
-    private static string NormalizeHash(string hash)
     {
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return string.Empty;
-        }
-
-        return hash.Trim().ToUpperInvariant();
+        var resolved = FileCacheKey.NormalizePath(filePath);
+        Interlocked.Exchange(ref _resolvedFilepath, resolved);
+        _resolvedPathRoot = null;
+        _resolvedPathPrefixLength = 0;
     }
+
+    internal void SetResolvedPathRoot(string root, int prefixLength)
+    {
+        _resolvedPathPrefixLength = prefixLength;
+        _resolvedPathRoot = FileCacheKey.NormalizePath(root);
+        Volatile.Write(ref _resolvedFilepath, null);
+    }
+
 }
