@@ -3,13 +3,13 @@ using OtterTex;
 
 namespace LightlessSync.Services.TextureCompression;
 
-internal static class XuastcNativeModule
+internal static class Xubc7NativeModule
 {
     private const int MaxNativeMipLevels = 16;
     private const int MaxTexMipLevels = 13;
     private const uint DefaultBc7TranscodeFlags = 0;
     private static readonly Lock StateLock = new();
-    private static XuastcNativeBindings? _bindings;
+    private static Xubc7NativeBindings? _bindings;
     private static string? _failureReason;
     private static string? _candidatePath;
     private static nint _libraryHandle;
@@ -30,7 +30,7 @@ internal static class XuastcNativeModule
         }
     }
 
-    public static bool TryGetBindings(out XuastcNativeBindings bindings, out string? failureReason)
+    public static bool TryGetBindings(out Xubc7NativeBindings bindings, out string? failureReason)
     {
         lock (StateLock)
         {
@@ -80,7 +80,7 @@ internal static class XuastcNativeModule
 
         if (ktx2.Length == 0)
         {
-            failureReason = "XUASTC KTX2 payload is empty.";
+            failureReason = "XUBC7 KTX2 payload is empty.";
             return false;
         }
 
@@ -90,7 +90,7 @@ internal static class XuastcNativeModule
         }
 
         var levels = CreateLevelBuffer();
-        var info = XuastcBc7Info.Create();
+        var info = Xubc7Bc7Info.Create();
         nint outputData = 0;
         UIntPtr outputSize = UIntPtr.Zero;
 
@@ -118,7 +118,7 @@ internal static class XuastcNativeModule
 
             if (outputData == 0 || outputSize == UIntPtr.Zero)
             {
-                failureReason = "XUASTC BC7 transcode returned an empty output.";
+                failureReason = "XUBC7 BC7 transcode returned an empty output.";
                 return false;
             }
 
@@ -144,18 +144,18 @@ internal static class XuastcNativeModule
             baseDirectory = AppContext.BaseDirectory;
         }
 
-        return Path.Combine(baseDirectory!, "xuastc_ldr.dll");
+        return Path.Combine(baseDirectory!, "xubc7_ldr.dll");
     }
 
     private static bool TryLoadBindings(
         string candidatePath,
-        out XuastcNativeBindings? bindings,
+        out Xubc7NativeBindings? bindings,
         out string? failureReason)
     {
         if (!File.Exists(candidatePath))
         {
             bindings = null;
-            failureReason = $"Unable to load xuastc_ldr.dll. Checked: {candidatePath}";
+            failureReason = $"Unable to load xubc7_ldr.dll. Checked: {candidatePath}";
             return false;
         }
 
@@ -167,24 +167,24 @@ internal static class XuastcNativeModule
         catch (Exception ex)
         {
             bindings = null;
-            failureReason = $"Unable to load xuastc_ldr.dll. Checked: {candidatePath}. Failure: {ex.Message}";
+            failureReason = $"Unable to load xubc7_ldr.dll. Checked: {candidatePath}. Failure: {ex.Message}";
             return false;
         }
 
         try
         {
-            var getVersion = Marshal.GetDelegateForFunctionPointer<LightlessXuastcGetVersionDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXuastc_GetVersion"));
-            var transcodeKtx2ToBc7 = Marshal.GetDelegateForFunctionPointer<LightlessXuastcTranscodeKtx2ToBc7Delegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXuastc_TranscodeKtx2ToBc7"));
-            var freeBuffer = Marshal.GetDelegateForFunctionPointer<LightlessXuastcFreeBufferDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXuastc_FreeBuffer"));
-            var getLastError = Marshal.GetDelegateForFunctionPointer<LightlessXuastcGetLastErrorDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessXuastc_GetLastError"));
+            var getVersion = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetVersionDelegate>(
+                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_GetVersion"));
+            var transcodeKtx2ToBc7 = Marshal.GetDelegateForFunctionPointer<LightlessXubc7TranscodeKtx2ToBc7Delegate>(
+                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_TranscodeKtx2ToBc7"));
+            var freeBuffer = Marshal.GetDelegateForFunctionPointer<LightlessXubc7FreeBufferDelegate>(
+                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_FreeBuffer"));
+            var getLastError = Marshal.GetDelegateForFunctionPointer<LightlessXubc7GetLastErrorDelegate>(
+                NativeLibrary.GetExport(libraryHandle, "LightlessXubc7_GetLastError"));
 
             _ = getVersion();
             _libraryHandle = libraryHandle;
-            bindings = new XuastcNativeBindings(transcodeKtx2ToBc7, freeBuffer, getLastError);
+            bindings = new Xubc7NativeBindings(transcodeKtx2ToBc7, freeBuffer, getLastError);
             failureReason = null;
             return true;
         }
@@ -192,15 +192,15 @@ internal static class XuastcNativeModule
         {
             NativeLibrary.Free(libraryHandle);
             bindings = null;
-            failureReason = $"Unable to bind xuastc_ldr.dll exports. Checked: {candidatePath}. Failure: {ex.Message}";
+            failureReason = $"Unable to bind xubc7_ldr.dll exports. Checked: {candidatePath}. Failure: {ex.Message}";
             return false;
         }
     }
 
-    private static XuastcBc7Level[] CreateLevelBuffer()
+    private static Xubc7Bc7Level[] CreateLevelBuffer()
     {
-        var levels = new XuastcBc7Level[MaxNativeMipLevels];
-        var structSize = (uint)Marshal.SizeOf<XuastcBc7Level>();
+        var levels = new Xubc7Bc7Level[MaxNativeMipLevels];
+        var structSize = (uint)Marshal.SizeOf<Xubc7Bc7Level>();
         for (var i = 0; i < levels.Length; i++)
         {
             levels[i].StructSize = structSize;
@@ -212,8 +212,8 @@ internal static class XuastcNativeModule
     private static unsafe bool TryCreateBc7Scratch(
         nint outputData,
         UIntPtr outputSize,
-        XuastcBc7Info info,
-        XuastcBc7Level[] levels,
+        Xubc7Bc7Info info,
+        Xubc7Bc7Level[] levels,
         out ScratchImage? scratch,
         out string? failureReason)
     {
@@ -222,26 +222,26 @@ internal static class XuastcNativeModule
 
         if (info.Width == 0 || info.Height == 0 || info.LevelCount == 0 || info.LevelCount > MaxTexMipLevels)
         {
-            failureReason = "XUASTC BC7 transcode returned invalid texture dimensions.";
+            failureReason = "XUBC7 BC7 transcode returned invalid texture dimensions.";
             return false;
         }
 
         if (info.Width > ushort.MaxValue || info.Height > ushort.MaxValue)
         {
-            failureReason = "XUASTC BC7 transcode returned a texture larger than TEX supports.";
+            failureReason = "XUBC7 BC7 transcode returned a texture larger than TEX supports.";
             return false;
         }
 
         var outputBytes = outputSize.ToUInt64();
         if (outputBytes > int.MaxValue)
         {
-            failureReason = "XUASTC BC7 output is too large.";
+            failureReason = "XUBC7 BC7 output is too large.";
             return false;
         }
 
         if (info.OutputBytes != outputBytes)
         {
-            failureReason = "XUASTC BC7 output size metadata is invalid.";
+            failureReason = "XUBC7 BC7 output size metadata is invalid.";
             return false;
         }
 
@@ -269,7 +269,7 @@ internal static class XuastcNativeModule
         {
             scratch.Dispose();
             scratch = null;
-            failureReason = "XUASTC BC7 output layout does not match TEX layout.";
+            failureReason = "XUBC7 BC7 output layout does not match TEX layout.";
             return false;
         }
 
@@ -282,15 +282,15 @@ internal static class XuastcNativeModule
     }
 
     private static bool ValidateNativeLevelLayout(
-        XuastcBc7Info info,
-        XuastcBc7Level[] levels,
+        Xubc7Bc7Info info,
+        Xubc7Bc7Level[] levels,
         ulong outputBytes,
         out string? failureReason)
     {
         failureReason = null;
         if (info.LevelCount > (uint)levels.Length)
         {
-            failureReason = "XUASTC BC7 transcode returned too many mip levels.";
+            failureReason = "XUBC7 BC7 transcode returned too many mip levels.";
             return false;
         }
 
@@ -318,7 +318,7 @@ internal static class XuastcNativeModule
                 || level.Offset != expectedOffset
                 || expectedOffset + level.SlicePitch > outputBytes)
             {
-                failureReason = "XUASTC BC7 transcode returned invalid mip layout.";
+                failureReason = "XUBC7 BC7 transcode returned invalid mip layout.";
                 return false;
             }
 
@@ -327,7 +327,7 @@ internal static class XuastcNativeModule
 
         if (expectedOffset != outputBytes)
         {
-            failureReason = "XUASTC BC7 mip layout does not cover the full output.";
+            failureReason = "XUBC7 BC7 mip layout does not cover the full output.";
             return false;
         }
 
@@ -335,27 +335,27 @@ internal static class XuastcNativeModule
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate int LightlessXuastcGetVersionDelegate();
+    internal delegate int LightlessXubc7GetVersionDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal unsafe delegate int LightlessXuastcTranscodeKtx2ToBc7Delegate(
+    internal unsafe delegate int LightlessXubc7TranscodeKtx2ToBc7Delegate(
         byte* ktx2Data,
         UIntPtr ktx2Size,
         uint flags,
         out nint outputData,
         out UIntPtr outputSize,
-        ref XuastcBc7Info info,
-        [In, Out] XuastcBc7Level[] levels,
+        ref Xubc7Bc7Info info,
+        [In, Out] Xubc7Bc7Level[] levels,
         uint maxLevels);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void LightlessXuastcFreeBufferDelegate(nint buffer);
+    internal delegate void LightlessXubc7FreeBufferDelegate(nint buffer);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate nint LightlessXuastcGetLastErrorDelegate();
+    internal delegate nint LightlessXubc7GetLastErrorDelegate();
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct XuastcBc7Level
+    internal struct Xubc7Bc7Level
     {
         public uint StructSize;
         public uint Width;
@@ -374,7 +374,7 @@ internal static class XuastcNativeModule
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct XuastcBc7Info
+    internal struct Xubc7Bc7Info
     {
         public uint StructSize;
         public uint Width;
@@ -393,35 +393,35 @@ internal static class XuastcNativeModule
         public uint Reserved6;
         public uint Reserved7;
 
-        public static XuastcBc7Info Create()
+        public static Xubc7Bc7Info Create()
             => new()
             {
-                StructSize = (uint)Marshal.SizeOf<XuastcBc7Info>(),
+                StructSize = (uint)Marshal.SizeOf<Xubc7Bc7Info>(),
             };
     }
 
-    internal sealed class XuastcNativeBindings
+    internal sealed class Xubc7NativeBindings
     {
-        internal XuastcNativeBindings(
-            LightlessXuastcTranscodeKtx2ToBc7Delegate transcodeKtx2ToBc7,
-            LightlessXuastcFreeBufferDelegate freeBuffer,
-            LightlessXuastcGetLastErrorDelegate getLastError)
+        internal Xubc7NativeBindings(
+            LightlessXubc7TranscodeKtx2ToBc7Delegate transcodeKtx2ToBc7,
+            LightlessXubc7FreeBufferDelegate freeBuffer,
+            LightlessXubc7GetLastErrorDelegate getLastError)
         {
             TranscodeKtx2ToBc7 = transcodeKtx2ToBc7;
             FreeBuffer = freeBuffer;
             GetLastError = getLastError;
         }
 
-        internal LightlessXuastcTranscodeKtx2ToBc7Delegate TranscodeKtx2ToBc7 { get; }
-        internal LightlessXuastcFreeBufferDelegate FreeBuffer { get; }
-        internal LightlessXuastcGetLastErrorDelegate GetLastError { get; }
+        internal LightlessXubc7TranscodeKtx2ToBc7Delegate TranscodeKtx2ToBc7 { get; }
+        internal LightlessXubc7FreeBufferDelegate FreeBuffer { get; }
+        internal LightlessXubc7GetLastErrorDelegate GetLastError { get; }
 
         internal string GetLastErrorText()
         {
             var pointer = GetLastError();
             return pointer == 0
-                ? "XUASTC native transcode failed."
-                : Marshal.PtrToStringUTF8(pointer) ?? "XUASTC native transcode failed.";
+                ? "XUBC7 native transcode failed."
+                : Marshal.PtrToStringUTF8(pointer) ?? "XUBC7 native transcode failed.";
         }
     }
 }

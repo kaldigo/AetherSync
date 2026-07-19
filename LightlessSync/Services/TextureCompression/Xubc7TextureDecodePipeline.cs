@@ -4,24 +4,24 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.TextureCompression;
 
-public sealed class XuastcTextureDecodePipeline
+public sealed class Xubc7TextureDecodePipeline
 {
     private static ReadOnlySpan<byte> Ktx2Magic =>
     [
         0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
     ];
 
-    private readonly ILogger<XuastcTextureDecodePipeline> _logger;
+    private readonly ILogger<Xubc7TextureDecodePipeline> _logger;
 
-    public XuastcTextureDecodePipeline(ILogger<XuastcTextureDecodePipeline> logger)
+    public Xubc7TextureDecodePipeline(ILogger<Xubc7TextureDecodePipeline> logger)
     {
         _logger = logger;
     }
 
     public bool IsAvailable(out string? failureReason)
-        => XuastcNativeModule.TryGetBindings(out _, out failureReason);
+        => Xubc7NativeModule.TryGetBindings(out _, out failureReason);
 
-    public async Task<XuastcTextureDecodeResult> TryDecodeAscfToTexFileAsync(
+    public async Task<Xubc7TextureDecodeResult> TryDecodeAscfToTexFileAsync(
         string encodedAscfPath,
         string outputTexPath,
         string profile,
@@ -36,19 +36,19 @@ public sealed class XuastcTextureDecodePipeline
         }
         catch (InvalidDataException ex)
         {
-            _logger.LogDebug(ex, "Rejected XUASTC derived texture payload because the ASCF file is invalid");
-            return XuastcTextureDecodeResult.Failed("invalid ASCF payload");
+            _logger.LogDebug(ex, "Rejected XUBC7 derived texture payload because the ASCF file is invalid");
+            return Xubc7TextureDecodeResult.Failed("invalid ASCF payload");
         }
 
         if (!LooksLikeKtx2(ktx2))
         {
-            return XuastcTextureDecodeResult.Failed("decoded payload is not KTX2");
+            return Xubc7TextureDecodeResult.Failed("decoded payload is not KTX2");
         }
 
-        if (!XuastcNativeModule.TryTranscodeKtx2ToBc7Scratch(ktx2, out var texture, out var failureReason)
+        if (!Xubc7NativeModule.TryTranscodeKtx2ToBc7Scratch(ktx2, out var texture, out var failureReason)
             || texture is null)
         {
-            return XuastcTextureDecodeResult.Failed(failureReason ?? "native transcode failed");
+            return Xubc7TextureDecodeResult.Failed(failureReason ?? "native transcode failed");
         }
 
         using (texture)
@@ -57,22 +57,22 @@ public sealed class XuastcTextureDecodePipeline
         }
 
         _logger.LogTrace(
-            "Decoded XUASTC derived texture payload ({Profile}, {Bytes} bytes) to {Path}",
+            "Decoded XUBC7 derived texture payload ({Profile}, {Bytes} bytes) to {Path}",
             string.IsNullOrWhiteSpace(profile) ? "default" : profile,
             ktx2.Length,
             outputTexPath);
-        return XuastcTextureDecodeResult.Success(ktx2.Length);
+        return Xubc7TextureDecodeResult.Success(ktx2.Length);
     }
 
     private static bool LooksLikeKtx2(ReadOnlySpan<byte> bytes)
         => bytes.StartsWith(Ktx2Magic);
 }
 
-public readonly record struct XuastcTextureDecodeResult(bool Succeeded, int Ktx2Bytes, string? FailureReason)
+public readonly record struct Xubc7TextureDecodeResult(bool Succeeded, int Ktx2Bytes, string? FailureReason)
 {
-    public static XuastcTextureDecodeResult Success(int ktx2Bytes)
+    public static Xubc7TextureDecodeResult Success(int ktx2Bytes)
         => new(true, ktx2Bytes, null);
 
-    public static XuastcTextureDecodeResult Failed(string failureReason)
+    public static Xubc7TextureDecodeResult Failed(string failureReason)
         => new(false, 0, failureReason);
 }

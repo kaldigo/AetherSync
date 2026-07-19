@@ -56,7 +56,7 @@ public sealed class TransfersSettingsTab
     internal static string GetSearchSectionKeywords(string sectionKey)
         => sectionKey switch
         {
-            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer xuastc texture",
+            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer xubc7 texture",
             "Transfer UI" => "download upload transfer window progress ui",
             "Speed Test" => "speed test server download upload",
             "Current Transfers" => "current active uploads downloads transfers queue",
@@ -70,7 +70,7 @@ public sealed class TransfersSettingsTab
             "Transfer Settings" =>
             [
                 SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
-                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xuastc texture"),
+                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xubc7 texture"),
                 SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
                 SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
                 SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
@@ -222,7 +222,7 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
         var enableDirectDownloads = cfg.UseDirectDownloads;
-        var preferXuastcTextureDownloads = cfg.PreferXuastcTextureDownloads;
+        var preferXubc7TextureDownloads = cfg.PreferXubc7TextureDownloads;
 
         if (UiSharedService.ToggleSwitch("##transfer-enable-direct-downloads", ref enableDirectDownloads))
         {
@@ -240,12 +240,12 @@ public sealed class TransfersSettingsTab
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         DrawNestedToggleRow(
             layout.ContentStartX,
-            "##transfer-prefer-xuastc-textures",
-            "Prefer XUASTC texture downloads",
-            ref preferXuastcTextureDownloads,
+            "##transfer-prefer-xubc7-textures",
+            "Prefer XUBC7 texture downloads",
+            ref preferXubc7TextureDownloads,
             value =>
             {
-                cfg.PreferXuastcTextureDownloads = value;
+                cfg.PreferXubc7TextureDownloads = value;
                 _ctx.ConfigService.Save();
             });
 

@@ -154,7 +154,7 @@ internal static class PluginHostFactory
         services.AddSingleton<ModelProcessingQueue>();
         services.AddSingleton<GpuProcessingService>();
         services.AddSingleton<TextureCompressionService>();
-        services.AddSingleton<XuastcTextureDecodePipeline>();
+        services.AddSingleton<Xubc7TextureDecodePipeline>();
         services.AddSingleton<TextureDerivedCacheService>();
         services.AddSingleton<TextureDownscaleService>();
         services.AddSingleton<TextureDownloadOptimizationService>();

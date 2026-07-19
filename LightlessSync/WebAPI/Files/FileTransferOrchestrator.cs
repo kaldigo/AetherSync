@@ -1,4 +1,4 @@
-﻿using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Routes;
 using LightlessSync.Services.Mediator;
@@ -69,10 +69,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
     public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
     public long MaxUploadSizeBytes => FileTransfers.MaxUploadSizeBytes;
-    public bool SupportsXuastcDerivedDownload => FileTransfers.SupportsXuastcDerivedDownload;
-    public string XuastcDerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.XuastcDerivedProfile)
-        ? LightlessFiles.DerivedXuastcDefaultProfile
-        : FileTransfers.XuastcDerivedProfile;
+    public bool SupportsXubc7DerivedDownload => FileTransfers.SupportsXubc7DerivedDownload;
+    public string Xubc7DerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.Xubc7DerivedProfile)
+        ? LightlessFiles.DerivedXubc7DefaultProfile
+        : FileTransfers.Xubc7DerivedProfile;
 
     public int ForbiddenTransferCount
     {
@@ -111,8 +111,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["supportsAscfChunkUpload"] = SupportsAscfChunkUpload,
             ["ascfUploadChunkSizeBytes"] = AscfUploadChunkSizeBytes,
             ["maxUploadSizeBytes"] = MaxUploadSizeBytes,
-            ["supportsXuastcDerivedDownload"] = SupportsXuastcDerivedDownload,
-            ["xuastcDerivedProfile"] = XuastcDerivedProfile,
+            ["supportsXubc7DerivedDownload"] = SupportsXubc7DerivedDownload,
+            ["xubc7DerivedProfile"] = Xubc7DerivedProfile,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }

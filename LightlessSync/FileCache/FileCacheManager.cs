@@ -626,7 +626,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return false;
         }
 
-        return normalized.Contains("\\xuastc\\", StringComparison.OrdinalIgnoreCase)
+        return normalized.Contains("\\xubc7\\", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("\\downscaled\\", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains($"\\{ModelDecimationCache.FolderName}\\", StringComparison.OrdinalIgnoreCase);
     }
@@ -2389,7 +2389,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, "downscaled", $"{hash}.tex"), notificationBatch);
-        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, TextureDerivedCacheService.XuastcFolderName, $"{hash}.tex"), notificationBatch);
+        TryDeleteDerivedCacheFile(Path.Combine(cacheFolder, TextureDerivedCacheService.Xubc7FolderName, $"{hash}.tex"), notificationBatch);
         TryDeleteDerivedCacheFile(ModelDecimationCache.GetPath(cacheFolder, hash), notificationBatch);
     }
 
@@ -3026,7 +3026,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         var derivedDirectories = new[]
         {
-            Path.Combine(CacheFolder, TextureDerivedCacheService.XuastcFolderName),
+            Path.Combine(CacheFolder, TextureDerivedCacheService.Xubc7FolderName),
             Path.Combine(CacheFolder, "downscaled"),
             Path.Combine(CacheFolder, ModelDecimationCache.FolderName),
         };

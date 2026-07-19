@@ -176,8 +176,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ["currentDownloadCount"] = CurrentDownloads.Count,
             ["forbiddenTransferCount"] = _orchestrator.ForbiddenTransferCount,
             ["directDownloadsConfigEnabled"] = _configService.Current.UseDirectDownloads,
-            ["preferXuastcTextureDownloads"] = _configService.Current.PreferXuastcTextureDownloads,
-            ["requestXuastcDerivedDownloads"] = ShouldRequestXuastcDerivedMetadata(),
+            ["preferXubc7TextureDownloads"] = _configService.Current.PreferXubc7TextureDownloads,
+            ["requestXubc7DerivedDownloads"] = ShouldRequestXubc7DerivedMetadata(),
             ["downloadDecompressionConcurrency"] = _decompressionLimiter.CurrentLimit,
             ["sessionStats"] = _sessionStats.GetDiagnosticInfo(),
         };
@@ -298,7 +298,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     }
 
     private string BuildDownloadMetadataCacheKey(string hash, bool requestDerivedMetadata)
-        => requestDerivedMetadata ? $"{hash}|derived:xuastc:{_orchestrator.XuastcDerivedProfile}" : hash;
+        => requestDerivedMetadata ? $"{hash}|derived:xubc7:{_orchestrator.Xubc7DerivedProfile}" : hash;
 
     private bool TryGetCachedDownloadMetadata(string cacheKey, out DownloadFileDto dto)
     {
@@ -2183,8 +2183,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Dictionary<string, DownloadFileTransfer> transfers = new(hashes.Count, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, DownloadFileTransfer> fetchedTransfers = new(StringComparer.OrdinalIgnoreCase);
         List<string> missingHashes = new(hashes.Count);
-        var (xuastcTextureHashes, xuastcCacheSatisfiedHashes) = ShouldRequestXuastcDerivedMetadata()
-            ? BuildXuastcTextureHashSets(fileReplacement)
+        var (xubc7TextureHashes, xubc7CacheSatisfiedHashes) = ShouldRequestXubc7DerivedMetadata()
+            ? BuildXubc7TextureHashSets(fileReplacement)
             : (null, null);
         var shouldResolvePending = false;
 
@@ -2215,9 +2215,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (xuastcCacheSatisfiedHashes is not null
-                && xuastcCacheSatisfiedHashes.Contains(hash)
-                && _textureDerivedCacheService.HasUsableXuastcTexture(hash))
+            if (xubc7CacheSatisfiedHashes is not null
+                && xubc7CacheSatisfiedHashes.Contains(hash)
+                && _textureDerivedCacheService.HasUsableXubc7Texture(hash))
             {
                 shouldResolvePending = true;
                 continue;
@@ -2228,7 +2228,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         if (missingHashes.Count > 0)
         {
-            var metadata = await CollectDownloadMetadataAsync(missingHashes, xuastcTextureHashes, ct).ConfigureAwait(false);
+            var metadata = await CollectDownloadMetadataAsync(missingHashes, xubc7TextureHashes, ct).ConfigureAwait(false);
             if (metadata.AddedForbidden)
             {
                 shouldResolvePending = true;
@@ -2295,7 +2295,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private async Task<(Dictionary<string, DownloadFileTransfer> TransfersByHash, bool AddedForbidden)> CollectDownloadMetadataAsync(
         IReadOnlyList<string> missingHashes,
-        IReadOnlySet<string>? xuastcTextureHashes,
+        IReadOnlySet<string>? xubc7TextureHashes,
         CancellationToken ct)
     {
         if (missingHashes.Count == 0)
@@ -2320,9 +2320,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            var requestDerivedMetadata = ShouldRequestXuastcDerivedMetadata()
-                && xuastcTextureHashes is not null
-                && xuastcTextureHashes.Contains(hash);
+            var requestDerivedMetadata = ShouldRequestXubc7DerivedMetadata()
+                && xubc7TextureHashes is not null
+                && xubc7TextureHashes.Contains(hash);
             var metadataCacheKey = BuildDownloadMetadataCacheKey(hash, requestDerivedMetadata);
 
             if (TryGetCachedDownloadMetadata(metadataCacheKey, out var cachedDto))
@@ -3085,7 +3085,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         throw new InvalidDataException("No direct download candidates were available.");
     }
 
-    private async Task<bool> TryProcessXuastcDerivedDirectAsync(
+    private async Task<bool> TryProcessXubc7DerivedDirectAsync(
         DownloadSession session,
         DownloadFileTransfer directDownload,
         (string Extension, string GamePath) replacement,
@@ -3096,7 +3096,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         TextureDownloadOptimizationSession textureOptimization)
     {
         using var derivedProfile = OperationTimingProfile.MeasureCurrent("download.direct.derived");
-        if (!ShouldUseXuastcDerivedDirect(directDownload, replacement, out var derivedFile))
+        if (!ShouldUseXubc7DerivedDirect(directDownload, replacement, out var derivedFile))
         {
             return false;
         }
@@ -3109,7 +3109,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         var tempFilename = _fileDbManager.GetCacheFilePath(
             $"{directDownload.Hash}.{Guid.NewGuid():N}",
-            "xuastc.ascf.bin");
+            "xubc7.ascf.bin");
         var slowSettings = BuildSlowDownloadSettings();
         Exception? lastFailure = null;
         var completed = false;
@@ -3144,14 +3144,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 if (bytes != derivedFile.Size)
                 {
                     throw new InvalidDataException(
-                        $"{directDownload.Hash}: XUASTC derived download size mismatch (expected {derivedFile.Size}, got {bytes}).");
+                        $"{directDownload.Hash}: XUBC7 derived download size mismatch (expected {derivedFile.Size}, got {bytes}).");
                 }
 
                 SetStatus(session, statusKey, DownloadStatus.Decompressing);
                 await using (await decompressionLimiter.AcquireAsync(ct).ConfigureAwait(false))
                 {
                     var derivedPath = await _textureDerivedCacheService
-                        .TryPersistDownloadedXuastcAsync(
+                        .TryPersistDownloadedXubc7Async(
                             directDownload.Hash,
                             tempFilename,
                             derivedFile.Profile,
@@ -3160,7 +3160,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
                     if (string.IsNullOrWhiteSpace(derivedPath))
                     {
-                        throw new InvalidDataException($"{directDownload.Hash}: XUASTC derived texture could not be persisted.");
+                        throw new InvalidDataException($"{directDownload.Hash}: XUBC7 derived texture could not be persisted.");
                     }
 
                     textureOptimization.ScheduleTexture(directDownload.Hash, derivedPath, replacement.GamePath, ct, "derived direct");
@@ -3176,13 +3176,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         ? (1.0 - bytes / (double)canonicalBytes) * 100.0
                         : 0.0;
                     Logger.LogInformation(
-                        "{hash}: XUASTC derived download completed from {host} (wireBytes={wireBytes}, canonicalBytes={canonicalBytes}, sizeDelta={sizeDeltaPercent:F1}%).",
+                        "{hash}: XUBC7 derived download completed from {host} (wireBytes={wireBytes}, canonicalBytes={canonicalBytes}, sizeDelta={sizeDeltaPercent:F1}%).",
                         directDownload.Hash,
                         requestUri.Host,
                         bytes,
                         canonicalBytes,
                         sizeDeltaPercent);
-                    Logger.LogDebug("Finished XUASTC derived direct download of {hash}.", directDownload.Hash);
+                    Logger.LogDebug("Finished XUBC7 derived direct download of {hash}.", directDownload.Hash);
                     completed = true;
                 }
 
@@ -3208,7 +3208,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
                 Logger.LogInformation(
                     ex,
-                    "{hash}: XUASTC derived direct download failed from {url}; trying canonical download.",
+                    "{hash}: XUBC7 derived direct download failed from {url}; trying canonical download.",
                     directDownload.Hash,
                     SanitizeDirectUrl(candidate.DirectUrl));
             }
@@ -3221,7 +3221,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         if (lastFailure is not null)
         {
-            Logger.LogDebug(lastFailure, "{hash}: All XUASTC derived direct candidates failed.", directDownload.Hash);
+            Logger.LogDebug(lastFailure, "{hash}: All XUBC7 derived direct candidates failed.", directDownload.Hash);
         }
 
         SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
@@ -3232,23 +3232,23 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         => !string.IsNullOrEmpty(download.DirectDownloadUrl)
             || download.DerivedFiles.Any(static derived =>
                 derived.Size > 0
-                && string.Equals(derived.Kind, LightlessFiles.Derived_Xuastc, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(derived.Kind, LightlessFiles.Derived_Xubc7, StringComparison.OrdinalIgnoreCase)
                 && derived.DirectUrls is { Count: > 0 });
 
-    private bool ShouldUseXuastcDerivedDirect(
+    private bool ShouldUseXubc7DerivedDirect(
         DownloadFileTransfer directDownload,
         (string Extension, string GamePath) replacement,
         out DownloadFileDerivedDto derivedFile)
     {
         derivedFile = null!;
-        if (!ShouldRequestXuastcDerivedMetadata() || !IsTextureReplacement(replacement))
+        if (!ShouldRequestXubc7DerivedMetadata() || !IsTextureReplacement(replacement))
         {
             return false;
         }
 
-        var profile = _orchestrator.XuastcDerivedProfile;
-        derivedFile = directDownload.FindDerivedFile(LightlessFiles.Derived_Xuastc, profile)
-            ?? directDownload.FindDerivedFile(LightlessFiles.Derived_Xuastc, string.Empty)!;
+        var profile = _orchestrator.Xubc7DerivedProfile;
+        derivedFile = directDownload.FindDerivedFile(LightlessFiles.Derived_Xubc7, profile)
+            ?? directDownload.FindDerivedFile(LightlessFiles.Derived_Xubc7, string.Empty)!;
         return derivedFile is not null
             && derivedFile.Size > 0
             && derivedFile.DirectUrls is { Count: > 0 };
@@ -3291,7 +3291,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         var directStatusKey = GetDirectDownloadStatusKey(directDownload);
         var progress = CreateInlineProgress(bytes => AddTransferredBytes(session, directStatusKey, bytes));
-        if (await TryProcessXuastcDerivedDirectAsync(
+        if (await TryProcessXubc7DerivedDirectAsync(
                 session,
                 directDownload,
                 repl,
@@ -3543,13 +3543,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     }
 
     private string? GetPreferredDerivedDownloadKind()
-        => ShouldRequestXuastcDerivedMetadata() ? LightlessFiles.Derived_Xuastc : null;
+        => ShouldRequestXubc7DerivedMetadata() ? LightlessFiles.Derived_Xubc7 : null;
 
-    private bool ShouldRequestXuastcDerivedMetadata()
-        => _orchestrator.SupportsXuastcDerivedDownload
-            && _textureDerivedCacheService.ShouldRequestXuastcDownloads;
+    private bool ShouldRequestXubc7DerivedMetadata()
+        => _orchestrator.SupportsXubc7DerivedDownload
+            && _textureDerivedCacheService.ShouldRequestXubc7Downloads;
 
-    private static (HashSet<string>? MetadataHashes, HashSet<string>? CacheSatisfiedHashes) BuildXuastcTextureHashSets(
+    private static (HashSet<string>? MetadataHashes, HashSet<string>? CacheSatisfiedHashes) BuildXubc7TextureHashSets(
         IReadOnlyList<FileReplacementData> fileReplacement)
     {
         HashSet<string>? metadataHashes = null;

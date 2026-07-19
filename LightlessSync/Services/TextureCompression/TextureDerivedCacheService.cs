@@ -7,21 +7,21 @@ namespace LightlessSync.Services.TextureCompression;
 
 public sealed class TextureDerivedCacheService
 {
-    public const string XuastcFolderName = "xuastc";
+    public const string Xubc7FolderName = "xubc7";
 
     private readonly ILogger<TextureDerivedCacheService> _logger;
     private readonly LightlessConfigService _configService;
     private readonly FileCacheManager _fileCacheManager;
-    private readonly XuastcTextureDecodePipeline _decodePipeline;
+    private readonly Xubc7TextureDecodePipeline _decodePipeline;
     private readonly TaskRegistry<string> _persistTasks = new();
-    private readonly ProcessedAssetPathTracker _xuastcPaths = new(XuastcFolderName);
+    private readonly ProcessedAssetPathTracker _xubc7Paths = new(Xubc7FolderName);
     private int _availabilityLogged;
 
     public TextureDerivedCacheService(
         ILogger<TextureDerivedCacheService> logger,
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
-        XuastcTextureDecodePipeline decodePipeline)
+        Xubc7TextureDecodePipeline decodePipeline)
     {
         _logger = logger;
         _configService = configService;
@@ -29,11 +29,11 @@ public sealed class TextureDerivedCacheService
         _decodePipeline = decodePipeline;
     }
 
-    public bool ShouldRequestXuastcDownloads
+    public bool ShouldRequestXubc7Downloads
     {
         get
         {
-            if (!_configService.Current.PreferXuastcTextureDownloads)
+            if (!_configService.Current.PreferXubc7TextureDownloads)
             {
                 return false;
             }
@@ -46,7 +46,7 @@ public sealed class TextureDerivedCacheService
             if (!string.IsNullOrWhiteSpace(failureReason)
                 && Interlocked.Exchange(ref _availabilityLogged, 1) == 0)
             {
-                _logger.LogDebug("XUASTC derived texture support unavailable: {Reason}", failureReason);
+                _logger.LogDebug("XUBC7 derived texture support unavailable: {Reason}", failureReason);
             }
 
             return false;
@@ -54,17 +54,17 @@ public sealed class TextureDerivedCacheService
     }
 
     public string GetPreferredPath(string hash, string originalPath)
-        => _configService.Current.PreferXuastcTextureDownloads
-            ? _xuastcPaths.GetPreferredPath(hash, originalPath, () => TryGetExistingXuastcPath(hash, out var path) ? path : null)
+        => _configService.Current.PreferXubc7TextureDownloads
+            ? _xubc7Paths.GetPreferredPath(hash, originalPath, () => TryGetExistingXubc7Path(hash, out var path) ? path : null)
             : originalPath;
 
-    public string GetXuastcPath(string hash)
-        => Path.Combine(GetXuastcDirectory(), $"{NormalizeHash(hash)}.tex");
+    public string GetXubc7Path(string hash)
+        => Path.Combine(GetXubc7Directory(), $"{NormalizeHash(hash)}.tex");
 
-    public bool HasUsableXuastcTexture(string hash)
-        => TryGetExistingXuastcPath(hash, out _);
+    public bool HasUsableXubc7Texture(string hash)
+        => TryGetExistingXubc7Path(hash, out _);
 
-    public bool TryGetExistingXuastcPath(string hash, out string path)
+    public bool TryGetExistingXubc7Path(string hash, out string path)
     {
         path = string.Empty;
 
@@ -74,16 +74,16 @@ public sealed class TextureDerivedCacheService
             return false;
         }
 
-        if (_xuastcPaths.TryGetLiveTrackedPath(normalizedHash, out path))
+        if (_xubc7Paths.TryGetLiveTrackedPath(normalizedHash, out path))
         {
-            return TryUseExistingXuastcPath(normalizedHash, path, out path);
+            return TryUseExistingXubc7Path(normalizedHash, path, out path);
         }
 
-        var candidate = GetXuastcPath(normalizedHash);
-        return TryUseExistingXuastcPath(normalizedHash, candidate, out path);
+        var candidate = GetXubc7Path(normalizedHash);
+        return TryUseExistingXubc7Path(normalizedHash, candidate, out path);
     }
 
-    private bool TryUseExistingXuastcPath(string hash, string candidate, out string path)
+    private bool TryUseExistingXubc7Path(string hash, string candidate, out string path)
     {
         path = string.Empty;
 
@@ -95,36 +95,36 @@ public sealed class TextureDerivedCacheService
 
         if (!TexFileHelper.IsValidBc7TexFile(candidate))
         {
-            _logger.LogWarning("Deleting invalid XUASTC derived texture for {Hash}: {Path}", hash, candidate);
+            _logger.LogWarning("Deleting invalid XUBC7 derived texture for {Hash}: {Path}", hash, candidate);
             TryDelete(candidate);
-            _xuastcPaths.Remove(hash);
+            _xubc7Paths.Remove(hash);
             return false;
         }
 
-        _xuastcPaths.Track(hash, candidate);
+        _xubc7Paths.Track(hash, candidate);
         path = candidate;
         return true;
     }
 
-    public async Task<string?> TryPersistDownloadedXuastcAsync(
+    public async Task<string?> TryPersistDownloadedXubc7Async(
         string hash,
         string encodedAscfPath,
         string profile,
         CancellationToken token)
     {
         var normalizedHash = NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(normalizedHash) || !ShouldRequestXuastcDownloads)
+        if (string.IsNullOrWhiteSpace(normalizedHash) || !ShouldRequestXubc7Downloads)
         {
             return null;
         }
 
         var task = _persistTasks.GetOrStart(
             normalizedHash,
-            () => PersistDownloadedXuastcAsync(normalizedHash, encodedAscfPath, profile, token));
+            () => PersistDownloadedXubc7Async(normalizedHash, encodedAscfPath, profile, token));
         return await task.WaitAsync(token).ConfigureAwait(false);
     }
 
-    private async Task<string?> PersistDownloadedXuastcAsync(
+    private async Task<string?> PersistDownloadedXubc7Async(
         string hash,
         string encodedAscfPath,
         string profile,
@@ -135,21 +135,21 @@ public sealed class TextureDerivedCacheService
             return null;
         }
 
-        var destinationPath = GetXuastcPath(hash);
-        if (TryGetExistingXuastcPath(hash, out var existingPath))
+        var destinationPath = GetXubc7Path(hash);
+        if (TryGetExistingXubc7Path(hash, out var existingPath))
         {
-            _xuastcPaths.Track(hash, existingPath);
+            _xubc7Paths.Track(hash, existingPath);
             return existingPath;
         }
 
         if (!_fileCacheManager.CanMutateCacheFilePath(destinationPath))
         {
-            _logger.LogWarning("Skipping XUASTC derived texture for {Hash}; destination path is outside managed cache roots: {Path}", hash, destinationPath);
+            _logger.LogWarning("Skipping XUBC7 derived texture for {Hash}; destination path is outside managed cache roots: {Path}", hash, destinationPath);
             return null;
         }
 
         var stagingId = Guid.NewGuid().ToString("N");
-        var directory = Path.GetDirectoryName(destinationPath) ?? GetXuastcDirectory();
+        var directory = Path.GetDirectoryName(destinationPath) ?? GetXubc7Directory();
         var texStagingPath = Path.Combine(directory, $"{hash}.{stagingId}.tex.tmp");
 
         try
@@ -162,7 +162,7 @@ public sealed class TextureDerivedCacheService
             if (!decodeResult.Succeeded)
             {
                 _logger.LogInformation(
-                    "XUASTC derived texture decode failed for {Hash} ({Profile}): {Reason}",
+                    "XUBC7 derived texture decode failed for {Hash} ({Profile}): {Reason}",
                     hash,
                     NormalizeProfile(profile),
                     decodeResult.FailureReason ?? "unknown failure");
@@ -171,15 +171,15 @@ public sealed class TextureDerivedCacheService
 
             if (!TexFileHelper.IsValidBc7TexFile(texStagingPath))
             {
-                _logger.LogWarning("Rejected invalid XUASTC derived texture for {Hash} after decode: {Path}", hash, texStagingPath);
+                _logger.LogWarning("Rejected invalid XUBC7 derived texture for {Hash} after decode: {Path}", hash, texStagingPath);
                 return null;
             }
 
             RegisterExpectedCacheWrite(destinationPath);
             File.Move(texStagingPath, destinationPath, overwrite: true);
-            _xuastcPaths.Track(hash, destinationPath);
+            _xubc7Paths.Track(hash, destinationPath);
             _fileCacheManager.ReportCachePathAddedOrUpdated(destinationPath);
-            _logger.LogDebug("Stored XUASTC derived texture {Hash} -> {Path}", hash, destinationPath);
+            _logger.LogDebug("Stored XUBC7 derived texture {Hash} -> {Path}", hash, destinationPath);
             return destinationPath;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -188,7 +188,7 @@ public sealed class TextureDerivedCacheService
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to persist XUASTC derived texture {Hash}; falling back to canonical download", hash);
+            _logger.LogDebug(ex, "Failed to persist XUBC7 derived texture {Hash}; falling back to canonical download", hash);
             return null;
         }
         finally
@@ -197,19 +197,19 @@ public sealed class TextureDerivedCacheService
         }
     }
 
-    public bool TryClearXuastcTexture(string hash, bool deleteFile = true)
+    public bool TryClearXubc7Texture(string hash, bool deleteFile = true)
     {
         if (string.IsNullOrWhiteSpace(hash))
         {
             return false;
         }
 
-        return _xuastcPaths.TryClear(hash, deleteFile, TryDelete, () => TryGetExistingXuastcPath(hash, out var path) ? path : null);
+        return _xubc7Paths.TryClear(hash, deleteFile, TryDelete, () => TryGetExistingXubc7Path(hash, out var path) ? path : null);
     }
 
-    private string GetXuastcDirectory()
+    private string GetXubc7Directory()
     {
-        var directory = Path.Combine(_configService.Current.CacheFolder, XuastcFolderName);
+        var directory = Path.Combine(_configService.Current.CacheFolder, Xubc7FolderName);
         if (!Directory.Exists(directory))
         {
             try
@@ -218,7 +218,7 @@ public sealed class TextureDerivedCacheService
             }
             catch (Exception ex)
             {
-                _logger.LogTrace(ex, "Failed to create XUASTC derived texture directory {Directory}", directory);
+                _logger.LogTrace(ex, "Failed to create XUBC7 derived texture directory {Directory}", directory);
             }
         }
 
@@ -243,7 +243,7 @@ public sealed class TextureDerivedCacheService
 
         if (!_fileCacheManager.CanMutateCacheFilePath(path))
         {
-            _logger.LogWarning("Refusing to delete XUASTC derived texture file outside managed cache roots: {Path}", path);
+            _logger.LogWarning("Refusing to delete XUBC7 derived texture file outside managed cache roots: {Path}", path);
             return;
         }
 

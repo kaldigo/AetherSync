@@ -81,7 +81,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowTransferWindow { get; set; } = false;
     public bool ShowPlayerLinesTransferWindow { get; set; } = true;
     public bool ShowPlayerSpeedBarsTransferWindow { get; set; } = true;
-    public bool PreferXuastcTextureDownloads { get; set; } = false;
+    public bool PreferXubc7TextureDownloads { get; set; } = false;
     public bool UseNotificationsForDownloads { get; set; } = true;
     public bool ShowUploading { get; set; } = true;
     public bool ShowUploadingBigText { get; set; } = true;

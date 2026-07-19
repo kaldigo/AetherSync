@@ -138,9 +138,9 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>bc7f.dll</TargetPath>
     </None>
-    <None Include="lib\xuastc_ldr.dll">
+    <None Include="lib\xubc7_ldr.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <TargetPath>xuastc_ldr.dll</TargetPath>
+      <TargetPath>xubc7_ldr.dll</TargetPath>
     </None>
   </ItemGroup>
 
@@ -161,8 +161,8 @@
     <Copy SourceFiles="lib\bc7f.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\bc7f.dll')" />
   </Target>
 
-  <Target Name="CopyXuastcLdr" AfterTargets="Build">
-    <Copy SourceFiles="lib\xuastc_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xuastc_ldr.dll')" />
+  <Target Name="CopyXubc7Ldr" AfterTargets="Build">
+    <Copy SourceFiles="lib\xubc7_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xubc7_ldr.dll')" />
   </Target>
 	
 </Project>
