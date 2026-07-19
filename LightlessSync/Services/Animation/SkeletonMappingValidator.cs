@@ -451,7 +451,7 @@ internal static unsafe partial class SkeletonMappingValidator
         if (sizeof(TNative) < sizeof(TSource) || !HasValidArrayShape(array))
             return false;
 
-        // the game advances over tail padding omitted by the ClientStructs mapper record
+        // the game spaces these structs 0x40 and 0x70 bytes apart, but actually I guess CS is not using the correct sizes
         span = array.Length == 0 ? [] : new ReadOnlySpan<TNative>(array.Data, array.Length);
         return true;
     }
