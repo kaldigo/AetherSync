@@ -64,16 +64,14 @@ internal sealed unsafe class SkeletonMappingGuardService(
             _setupSkeletonMappingHook = gameInteropProvider.HookFromAddress<SetupSkeletonMappingDelegate>(setupMappingAddress, SetupSkeletonMappingDetour);
             _addAnimationControlHook = gameInteropProvider.HookFromAddress<AddAnimationControlDelegate>(addAnimationControlAddress, AddAnimationControlDetour);
             _addAnimationControlHook.Enable();
-            // setup may run as soon as the mapper is attached, so hook it first
             _setupSkeletonMappingHook.Enable();
+            // setup may run as soon as the mapper is attached, so hook it first
             _setSkeletonMapperHook.Enable();
             logger.LogInformation("Enabled animation and skeleton compatibility checks");
         }
         catch (Exception ex)
         {
-            _setSkeletonMapperHook?.Disable();
-            _setupSkeletonMappingHook?.Disable();
-            _addAnimationControlHook?.Disable();
+            DisposeHooks();
             logger.LogWarning(ex, "Could not enable animation and skeleton compatibility checks");
         }
 
@@ -82,21 +80,12 @@ internal sealed unsafe class SkeletonMappingGuardService(
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        _setSkeletonMapperHook?.Disable();
-        _setupSkeletonMappingHook?.Disable();
-        _addAnimationControlHook?.Disable();
+        DisableHooks();
         return Task.CompletedTask;
     }
 
     public void Dispose()
-    {
-        _setSkeletonMapperHook?.Dispose();
-        _setupSkeletonMappingHook?.Dispose();
-        _addAnimationControlHook?.Dispose();
-        _setSkeletonMapperHook = null;
-        _setupSkeletonMappingHook = null;
-        _addAnimationControlHook = null;
-    }
+        => DisposeHooks();
 
     private nint SetSkeletonMapperDetour(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
     {
@@ -108,7 +97,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
         {
             try
             {
-                if (!SkeletonMappingValidator.TryValidate(
+                if (!SkeletonMappingValidator.TryValidateMapper(
                         control,
                         mapper,
                         out outputShape,
@@ -147,13 +136,25 @@ internal sealed unsafe class SkeletonMappingGuardService(
         hkArray<short>* destinationBoneToTrackIndices,
         hkArray<short>* destinationTrackToBoneIndices)
     {
-        if (!TryPrepareMappingArrays(
+        var failure = default(SkeletonMappingValidationFailure);
+        var prepared = false;
+        try
+        {
+            prepared = TryPrepareMappingArrays(
                 mapper,
                 binding,
                 sourceBoneToTrackIndices,
                 destinationBoneToTrackIndices,
                 destinationTrackToBoneIndices,
-                out var failure))
+                out failure);
+        }
+        catch (Exception ex)
+        {
+            failure = new SkeletonMappingValidationFailure("mapping setup validation failed");
+            logger.LogError(ex, "Could not validate an animation while setting up its skeleton mapping");
+        }
+
+        if (!prepared)
         {
             ClearMappingOutputs(sourceBoneToTrackIndices, destinationBoneToTrackIndices, destinationTrackToBoneIndices);
             LogRejection("setup mapping", failure, binding: binding, mapper: mapper);
@@ -187,7 +188,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
             return false;
         }
 
-        if (!SkeletonMappingValidator.TryValidate(binding, mapper, out var outputShape, out failure))
+        if (!SkeletonMappingValidator.TryValidateMapping(binding, mapper, out var outputShape, out failure))
             return false;
 
         return TryEnsureCapacity(
@@ -302,6 +303,24 @@ internal sealed unsafe class SkeletonMappingGuardService(
             destinationBoneToTrackIndices->Length = 0;
         if (destinationTrackToBoneIndices != null)
             destinationTrackToBoneIndices->Length = 0;
+    }
+
+    private void DisableHooks()
+    {
+        _setSkeletonMapperHook?.Disable();
+        _setupSkeletonMappingHook?.Disable();
+        _addAnimationControlHook?.Disable();
+    }
+
+    private void DisposeHooks()
+    {
+        DisableHooks();
+        _setSkeletonMapperHook?.Dispose();
+        _setupSkeletonMappingHook?.Dispose();
+        _addAnimationControlHook?.Dispose();
+        _setSkeletonMapperHook = null;
+        _setupSkeletonMappingHook = null;
+        _addAnimationControlHook = null;
     }
 
     private void LogRejection(

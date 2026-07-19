@@ -38,7 +38,7 @@ internal static unsafe class SkeletonMappingValidator
     private const int MaxNativeShortCount = short.MaxValue;
     private const int StackBoneMapLimit = 512;
 
-    public static bool TryValidate(
+    public static bool TryValidateMapper(
         hkaDefaultAnimationControl* control,
         hkaSkeletonMapper* mapper,
         out SkeletonMappingOutputShape outputShape,
@@ -53,7 +53,7 @@ internal static unsafe class SkeletonMappingValidator
         if (binding == null)
             return Fail("missing animation binding", out failure);
 
-        return TryValidate(binding, mapper, out outputShape, out failure);
+        return TryValidateMapping(binding, mapper, out outputShape, out failure);
     }
 
     public static bool TryValidateControl(
@@ -84,7 +84,7 @@ internal static unsafe class SkeletonMappingValidator
             return false;
 
         var mapperShape = default(SkeletonMappingOutputShape);
-        if (mapper != null && !TryValidate(binding, mapper, out mapperShape, out failure))
+        if (mapper != null && !TryValidateMapping(binding, mapper, out mapperShape, out failure))
             return false;
 
         // Havok samples direct controls into the active skeleton and mapped controls into mapper SkeletonA before retargeting
@@ -154,7 +154,7 @@ internal static unsafe class SkeletonMappingValidator
             && TryValidateTrackWeights(control->FloatTrackWeights, floatWeightCapacity, "float", out failure);
     }
 
-    internal static bool TryValidate(
+    internal static bool TryValidateMapping(
         hkaAnimationBinding* binding,
         hkaSkeletonMapper* mapper,
         out SkeletonMappingOutputShape outputShape,
@@ -189,8 +189,8 @@ internal static unsafe class SkeletonMappingValidator
                 out var transformTracks,
                 out var sourceCapacity,
                 out failure)
-         || !TryGetAlignedSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(mapping->SimpleMappings, out var simpleMappings)
-         || !TryGetAlignedSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(mapping->ChainMappings, out var chainMappings))
+         || !TryGetNativeSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(mapping->SimpleMappings, out var simpleMappings)
+         || !TryGetNativeSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(mapping->ChainMappings, out var chainMappings))
         {
             if (string.IsNullOrEmpty(failure.Reason))
                 failure = new SkeletonMappingValidationFailure("invalid mapper array");
@@ -621,33 +621,17 @@ internal static unsafe class SkeletonMappingValidator
     }
 
     private static bool TryGetSpan<T>(hkArray<T> array, out ReadOnlySpan<T> span) where T : unmanaged
-    {
-        span = default;
-        if (!HasValidArrayShape(array))
-            return false;
-        if (array.Length == 0)
-        {
-            span = [];
-            return true;
-        }
-        span = new ReadOnlySpan<T>(array.Data, array.Length);
-        return true;
-    }
+        => TryGetNativeSpan<T, T>(array, out span);
 
-    private static bool TryGetAlignedSpan<TSource, TAligned>(hkArray<TSource> array, out ReadOnlySpan<TAligned> span)
+    private static bool TryGetNativeSpan<TSource, TElement>(hkArray<TSource> array, out ReadOnlySpan<TElement> span)
         where TSource : unmanaged
-        where TAligned : unmanaged
+        where TElement : unmanaged
     {
         span = default;
-        if (!HasValidArrayShape(array))
+        if (sizeof(TSource) != sizeof(TElement) || !HasValidArrayShape(array))
             return false;
-        if (array.Length == 0)
-        {
-            span = [];
-            return true;
-        }
 
-        span = new ReadOnlySpan<TAligned>(array.Data, array.Length);
+        span = array.Length == 0 ? [] : new ReadOnlySpan<TElement>(array.Data, array.Length);
         return true;
     }
 
