@@ -1800,6 +1800,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var oldHash = fileCache.LookupHash;
         var oldContentHash = fileCache.EffectiveContentHash;
         var prefixedPath = fileCache.PrefixedFilePath;
+        var refreshedHash = oldHash;
+        var refreshedContentHash = oldContentHash;
+        var refreshedSize = fileCache.Size;
+        var refreshedCompressedSize = fileCache.CompressedSize;
+        var refreshedLastModifiedTicks = fileCache.LastModifiedTicks;
         var contentChanged = false;
         if (computeProperties)
         {
@@ -1810,20 +1815,25 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 : PrimaryFileHashAlgorithm;
             var computedHash = Crypto.ComputeFileHash(fileCache.ResolvedFilepath, algo);
             contentChanged = !string.Equals(oldContentHash, computedHash, StringComparison.OrdinalIgnoreCase);
-            fileCache.Size = fi.Length;
-            fileCache.CompressedSize = null;
-            fileCache.ContentHash = computedHash;
+            refreshedSize = fi.Length;
+            refreshedCompressedSize = null;
+            refreshedContentHash = computedHash;
             if (!fileCache.PreservesLookupHashOnContentChange)
             {
-                fileCache.Hash = computedHash;
+                refreshedHash = computedHash;
             }
-            fileCache.LastModifiedTicks = fi.LastWriteTimeUtc.Ticks;
+            refreshedLastModifiedTicks = fi.LastWriteTimeUtc.Ticks;
         }
 
         lock (_mutationSync)
         {
-            var removeDerivedFiles = !string.Equals(oldHash, fileCache.Hash, StringComparison.OrdinalIgnoreCase);
+            var removeDerivedFiles = !string.Equals(oldHash, refreshedHash, StringComparison.OrdinalIgnoreCase);
             RemoveHashedFileInternal(oldHash, prefixedPath, removeDerivedFiles, persistMutation: false);
+            fileCache.Hash = refreshedHash;
+            fileCache.ContentHash = refreshedContentHash;
+            fileCache.Size = refreshedSize;
+            fileCache.CompressedSize = refreshedCompressedSize;
+            fileCache.LastModifiedTicks = refreshedLastModifiedTicks;
             AddHashedFileInternal(fileCache, persistMutation: false);
             MarkMutation(_mutationPersistenceService.AppendUpsert(fileCache));
         }
