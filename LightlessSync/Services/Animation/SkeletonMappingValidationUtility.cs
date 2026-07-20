@@ -1,6 +1,16 @@
+using FFXIVClientStructs.Havok.Animation.Animation;
 using System.Buffers;
 
 namespace LightlessSync.Services.Animation;
+
+internal enum AnimationSamplingPath
+{
+    Unsupported,
+    FixedOutput,
+    SourceTracks,
+    MirroredSourceTracks,
+    ReferencePose,
+}
 
 internal static class SkeletonMappingValidationUtility
 {
@@ -30,38 +40,64 @@ internal static class SkeletonMappingValidationUtility
         return true;
     }
 
-    public static bool IsTrackMapSafe(
-        int mapCapacity,
-        bool hasMap,
-        int trackCount,
-        int destinationCount,
-        bool identityIndicesAreBoundsChecked)
-        => trackCount is >= 0 and <= short.MaxValue
-        && (hasMap
-            ? mapCapacity >= trackCount
-            : mapCapacity == 0 && (identityIndicesAreBoundsChecked || trackCount <= destinationCount));
-
-    public static bool IsSampleCountSafe(int trackCount, int sampleCapacity)
-        => trackCount is >= 0 and <= short.MaxValue
-        && trackCount <= sampleCapacity;
-
-    public static int GetRequiredTrackWeightCapacity(
-        ReadOnlySpan<short> trackMap,
-        int trackCount,
-        int destinationCount,
-        bool identityIndicesAreBoundsChecked)
+    public static bool TryGetSamplingPath(
+        hkaAnimation.AnimationType animationType,
+        out AnimationSamplingPath samplingPath)
     {
-        if (trackMap.IsEmpty)
-            return identityIndicesAreBoundsChecked ? Math.Min(trackCount, destinationCount) : trackCount;
-
-        var requiredCapacity = 0;
-        for (var i = 0; i < trackCount; i++)
+        samplingPath = animationType switch
         {
-            if (IsValidBoneIndex(trackMap[i], destinationCount))
-                requiredCapacity = i + 1;
+            hkaAnimation.AnimationType.InterleavedAnimation or
+            hkaAnimation.AnimationType.SplineCompressedAnimation => AnimationSamplingPath.SourceTracks,
+            hkaAnimation.AnimationType.MirroredAnimation => AnimationSamplingPath.MirroredSourceTracks,
+            hkaAnimation.AnimationType.QuantizedCompressedAnimation or
+            hkaAnimation.AnimationType.PredictiveCompressedAnimation => AnimationSamplingPath.FixedOutput,
+            hkaAnimation.AnimationType.ReferencePoseAnimation => AnimationSamplingPath.ReferencePose,
+            _ => AnimationSamplingPath.Unsupported,
+        };
+        return samplingPath != AnimationSamplingPath.Unsupported;
+    }
+
+    public static bool IsFixedOutputCapacitySafe(int encodedTrackCount, int outputCapacity)
+        => encodedTrackCount >= 0 && encodedTrackCount <= outputCapacity;
+
+    public static bool IsSourceSampleCountSafe(int requestedSampleCount, int availableSourceCount)
+        => requestedSampleCount >= 0 && requestedSampleCount <= availableSourceCount;
+
+    public static bool TryGetMappedSourceSampleCount(
+        ReadOnlySpan<short> trackMap,
+        ReadOnlySpan<byte> trackWeights,
+        int destinationCount,
+        out int requestedSampleCount,
+        out int invalidIndex)
+    {
+        requestedSampleCount = 0;
+        invalidIndex = -1;
+        if (!trackWeights.IsEmpty && trackWeights.Length < trackMap.Length)
+        {
+            invalidIndex = trackWeights.Length;
+            return false;
         }
 
-        return requiredCapacity;
+        for (var i = trackMap.Length - 1; i >= 0; i--)
+        {
+            if (IsValidBoneIndex(trackMap[i], destinationCount)
+             && (trackWeights.IsEmpty || trackWeights[i] != 0))
+            {
+                requestedSampleCount = i + 1;
+                break;
+            }
+        }
+
+        for (var i = 0; i < requestedSampleCount; i++)
+        {
+            if (IsValidBoneIndex(trackMap[i], destinationCount))
+                continue;
+
+            invalidIndex = i;
+            return false;
+        }
+
+        return true;
     }
 
     public static bool IsValidBoneIndex(int boneIndex, int boneCount)
