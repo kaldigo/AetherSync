@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
@@ -7,7 +8,6 @@ using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Dalamud.Game.Text.SeStringHandling;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using Lifestream.Enums;
 using LightlessSync.API.Data;
@@ -15,6 +15,7 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
@@ -23,7 +24,6 @@ using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp.Formats;
 using System.Globalization;
 using System.Numerics;
-using LightlessSync.Services.Profiles;
 
 namespace LightlessSync.UI;
 
@@ -33,7 +33,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private readonly FileDialogManager _fileDialogManager;
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly UiSharedService _uiSharedService;
-    private readonly ProfileTagService _profileTagService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly NotificationService _notificationService;
     private const string LoadingProfileDescription = "Loading Profile Data from server...";
@@ -41,7 +40,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private static readonly Vector4 TooltipHeaderColor = new(0.85f, 0.85f, 0.9f, 1f);
     private static readonly Vector4 TooltipMacroColor = new(0.52f, 0.78f, 1f, 1f);
     private static readonly Vector4 TooltipAccentColor = new(0.98f, 0.74f, 0.36f, 1f);
-    private static readonly Vector4 TooltipNoteColor = new(0.7f, 0.7f, 0.7f, 1f);
 
     private static readonly HashSet<string> _supportedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -108,7 +106,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     ];
     private readonly List<int> _tagEditorSelection;
     private int[] _profileTagIds = [];
-    private readonly List<SeStringUtils.SeStringSegment> _tagPreviewSegments = new();
+    private readonly List<SeStringUtils.SeStringSegment> _tagPreviewSegments = [];
     private enum ProfileEditorMode
     {
         User,
@@ -260,7 +258,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
     public EditProfileUi(ILogger<EditProfileUi> logger, LightlessMediator mediator,
         ApiController apiController, UiSharedService uiSharedService, FileDialogManager fileDialogManager,
-        LightlessProfileManager lightlessProfileManager, ProfileTagService profileTagService, PerformanceCollectorService performanceCollectorService,
+        LightlessProfileManager lightlessProfileManager, PerformanceCollectorService performanceCollectorService,
         DalamudUtilService dalamudUtilService, NotificationService notificationService)
         : base(logger, mediator, "Lightless Sync Edit Profile###LightlessSyncEditProfileUI", performanceCollectorService)
     {
@@ -278,7 +276,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _uiSharedService = uiSharedService;
         _fileDialogManager = fileDialogManager;
         _lightlessProfileManager = lightlessProfileManager;
-        _profileTagService = profileTagService;
         _dalamudUtilService = dalamudUtilService;
         _notificationService = notificationService;
         _tagEditorSelection = new List<int>(_maxProfileTags);
@@ -606,17 +603,17 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 break;
             case ProfileSection.Media:
                 DrawSectionHeader("Profile Image", scale);
-                DrawProfileImageControls(profile);
+                DrawProfileImageControls();
                 ImGui.Dummy(new Vector2(0f, 8f * scale));
                 DrawSectionHeader("Profile Banner", scale);
-                DrawProfileBannerControls(profile);
+                DrawProfileBannerControls();
                 break;
             case ProfileSection.Details:
                 DrawSectionHeader("Profile Description", scale);
-                DrawProfileDescriptionEditor(profile, scale);
+                DrawProfileDescriptionEditor(scale);
                 ImGui.Dummy(new Vector2(0f, 8f * scale));
                 DrawSectionHeader("Profile Tags", scale);
-                DrawProfileTagsEditor(profile, scale);
+                DrawProfileTagsEditor(scale);
                 break;
             case ProfileSection.Style:
                 DrawSectionHeader("Profile Colors", scale);
@@ -662,7 +659,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private void DrawBannerPreviewCore(string childId, IDalamudTextureWrap? texture, float height, string emptyText, float scale)
     {
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f * scale))
-        using (var child = ImRaii.Child(childId, new Vector2(-1f, height), true))
+        using (var child = ImRaii.Child(childId, new Vector2(-1f, height), border: true))
         {
             if (child)
             {
@@ -883,7 +880,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     }
 
 
-    private void DrawProfileImageControls(LightlessUserProfileData profile)
+    private void DrawProfileImageControls()
     {
         DrawImageControlsCore(
             "Profile pictures must be 512x512 and under 2 MiB.", "Upload new profile picture",
@@ -929,7 +926,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             });
     }
 
-    private void DrawProfileBannerControls(LightlessUserProfileData profile)
+    private void DrawProfileBannerControls()
     {
         DrawImageControlsCore(
             "Profile banners must be 840x260 and under 2 MiB.", "Upload new profile banner",
@@ -975,7 +972,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             });
     }
 
-    private void DrawProfileDescriptionEditor(LightlessUserProfileData profile, float scale)
+    private void DrawProfileDescriptionEditor(float scale)
     {
         DrawDescriptionHeader($"Description {_descriptionText.Length}/{MaxDescriptionLength}", disabled: false);
         DrawDescriptionEditorLauncher(isGroup: false, scale);
@@ -991,7 +988,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             useGameFont: true);
     }
 
-    private void DrawProfileTagsEditor(LightlessUserProfileData profile, float scale)
+    private void DrawProfileTagsEditor(float scale)
     {
         DrawTagEditor(
             scale,

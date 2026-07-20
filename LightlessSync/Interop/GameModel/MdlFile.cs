@@ -179,7 +179,6 @@ public class MdlFile
         public ushort BoneTableArrayCountTotal;
         public ushort Unknown8;
         public ushort Unknown9;
-        private fixed byte _padding[6];
     }
 
     public struct ShapeStruct
@@ -190,10 +189,12 @@ public class MdlFile
 
         public static ShapeStruct Read(LuminaBinaryReader br)
         {
-            ShapeStruct ret = new ShapeStruct();
-            ret.StringOffset = br.ReadUInt32();
-            ret.ShapeMeshStartIndex = br.ReadUInt16Array(3);
-            ret.ShapeMeshCount = br.ReadUInt16Array(3);
+            ShapeStruct ret = new()
+            {
+                StringOffset = br.ReadUInt32(),
+                ShapeMeshStartIndex = br.ReadUInt16Array(3),
+                ShapeMeshCount = br.ReadUInt16Array(3)
+            };
             return ret;
         }
     }

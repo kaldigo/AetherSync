@@ -574,8 +574,8 @@ internal sealed partial class CharaDataHubUi
                 ImGuiHelpers.ScaledDummy(10, 1);
                 ImGui.SameLine();
 
-                var worldData = pose.WorldData;
-                bool hasWorldData = (worldData ?? default) != default;
+                var worldData = pose.WorldData.GetValueOrDefault();
+                bool hasWorldData = worldData != default;
                 _uiSharedService.IconText(FontAwesomeIcon.Globe, UiSharedService.GetBoolColor(hasWorldData));
                 var tooltipText = !hasWorldData ? "This Pose has no world data attached." : "This Pose has world data attached.";
                 if (hasWorldData)
@@ -586,8 +586,8 @@ internal sealed partial class CharaDataHubUi
                 UiSharedService.AttachToolTip(tooltipText);
                 if (hasWorldData && ImGui.IsItemClicked(ImGuiMouseButton.Left))
                 {
-                    _dalamudUtilService.SetMarkerAndOpenMap(position: new Vector3(x: worldData.Value.PositionX, y: worldData.Value.PositionY, z: worldData.Value.PositionZ),
-                        _dalamudUtilService.MapData.Value[worldData.Value.LocationInfo.MapId].Map);
+                    _dalamudUtilService.SetMarkerAndOpenMap(position: new Vector3(x: worldData.PositionX, y: worldData.PositionY, z: worldData.PositionZ),
+                        _dalamudUtilService.MapData.Value[worldData.LocationInfo.MapId].Map);
                 }
 
                 ImGui.SameLine();

@@ -351,16 +351,13 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(4f);
 
-        bool smallUi = false;
         switch (_selectedTopLevelTab)
         {
             case TopLevelTab.GposeTogether:
-                smallUi = true;
                 DrawGposeTogether();
                 break;
 
             case TopLevelTab.DataApplication:
-                smallUi = true;
 
                 if (_openDataApplicationShared)
                 {
@@ -395,7 +392,6 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                         break;
 
                     case ApplicationLevelTab.ApplyData:
-                        smallUi = true;
                         _charaDataNearbyManager.ComputeNearbyData = false;
                         using (var id = ImRaii.PushId("applyData"))
                             DrawDataApplication();
@@ -438,7 +434,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
         DrawEditEntryWindow();
 
-        SetWindowSizeConstraints(smallUi);
+        SetWindowSizeConstraints();
         selune.DrawHighlightOnly(ImGui.GetIO().DeltaTime);
     }
 

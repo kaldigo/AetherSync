@@ -220,7 +220,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 var owned = _pairUiService.GetSnapshot().Groups
                     .Where(g => string.Equals(g.Owner.UID, _apiController.UID, StringComparison.Ordinal))
                     .ToList();
-                PostingFormWidgets.GroupAttachSection(_uiSharedService, _state, owned, editMode: false);
+                PostingFormWidgets.GroupAttachSection(_state, owned, editMode: false);
             });
 
             PostingFormWidgets.Section("Image", () =>

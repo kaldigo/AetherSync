@@ -16,10 +16,10 @@ namespace LightlessSync.Services.TextureCompression;
 public sealed partial class TextureDownscaleService
 {
     private static readonly Lazy<byte[]> GpuIndexDownscaleShaderBytecode = new(CreateGpuIndexDownscaleShaderBytecode);
-    private const string GpuIndexDownscaleShaderResourceName = "LightlessSync.Services.TextureCompression.Shaders.IndexDownscale.hlsl";
+    private const string _gpuIndexDownscaleShaderResourceName = "LightlessSync.Services.TextureCompression.Shaders.IndexDownscale.hlsl";
 
     private static byte[] CreateGpuIndexDownscaleShaderBytecode()
-        => CreateGpuComputeShaderBytecode(GpuIndexDownscaleShaderResourceName, "GPU index downscale shader");
+        => CreateGpuComputeShaderBytecode(_gpuIndexDownscaleShaderResourceName, "GPU index downscale shader");
 
     private ScratchImage? TryCreateGpuDownscaledScratch(
         ScratchImage source,
@@ -118,7 +118,7 @@ public sealed partial class TextureDownscaleService
             var expectedLength = checked(sourceWidth * sourceHeight * bytesPerPixel);
             if (source.Pixels.Length < expectedLength)
             {
-                sourcePixels = Array.Empty<uint>();
+                sourcePixels = [];
                 return false;
             }
 
@@ -134,7 +134,7 @@ public sealed partial class TextureDownscaleService
         var rgbaLength = checked(sourceWidth * sourceHeight * bytesPerPixel);
         if (rgbaScratch.Pixels.Length < rgbaLength)
         {
-            sourcePixels = Array.Empty<uint>();
+            sourcePixels = [];
             return false;
         }
 

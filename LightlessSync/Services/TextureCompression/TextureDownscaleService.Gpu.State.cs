@@ -13,7 +13,7 @@ public sealed partial class TextureDownscaleService
 {
     private sealed class TextureGpuExecutionContext : IDisposable
     {
-        private readonly object _shaderSync = new();
+        private readonly Lock _shaderSync = new();
         private bool _disposed;
         private ComputeShader? _indexDownscaleShader;
         private ComputeShader? _bgraConvertShader;

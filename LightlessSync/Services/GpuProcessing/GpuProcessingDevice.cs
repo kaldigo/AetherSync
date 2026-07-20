@@ -8,11 +8,11 @@ namespace LightlessSync.Services.GpuProcessing;
 
 internal sealed partial class GpuProcessingDevice : IDisposable
 {
-    private const uint D3D11SdkVersion = 7;
+    private const uint _d3D11SdkVersion = 7;
 
     private readonly ILogger _logger;
     private readonly IUiBuilder _uiBuilder;
-    private readonly object _sync = new();
+    private readonly Lock _sync = new();
 
     private nint _device;
     private nint _deviceContext;
@@ -159,7 +159,7 @@ internal sealed partial class GpuProcessingDevice : IDisposable
             0,
             nint.Zero,
             0,
-            D3D11SdkVersion,
+            _d3D11SdkVersion,
             out device,
             out _,
             out context);
@@ -210,7 +210,7 @@ internal sealed partial class GpuProcessingDevice : IDisposable
                         (uint)uiDevice.CreationFlags,
                         requestedFeatureLevelMemory,
                         1,
-                        D3D11SdkVersion,
+                        _d3D11SdkVersion,
                         out device,
                         out var createdFeatureLevel,
                         out context);

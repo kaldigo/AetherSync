@@ -14,8 +14,6 @@ namespace LightlessSync.UI.Settings.Tabs;
 public sealed class NotificationsSettingsTab
 {
     private readonly SettingsContext _ctx;
-    private string? _notificationsScrollTarget;
-    private string? _notificationsOpenTreeTarget;
 
     private static readonly string[] _sectionOrder =
     [
@@ -136,8 +134,6 @@ public sealed class NotificationsSettingsTab
 
     public void FocusSection(string label)
     {
-        _notificationsOpenTreeTarget = label;
-        _notificationsScrollTarget = label;
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)

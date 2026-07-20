@@ -89,7 +89,7 @@ internal sealed class PluginLifecycle(
         var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName
             ?? throw new InvalidOperationException("plugin assembly directory is unavailable");
         NativeDll.Initialize(pluginDirectory);
-        Bc7fNativeModule.Initialize(pluginDirectory);
+        Bc7FNativeModule.Initialize(pluginDirectory);
         Xubc7NativeModule.Initialize(pluginDirectory);
         _nativeModulesInitialized = true;
     }
@@ -99,7 +99,7 @@ internal sealed class PluginLifecycle(
         if (_nativeModulesInitialized)
         {
             Xubc7NativeModule.Unload();
-            Bc7fNativeModule.Unload();
+            Bc7FNativeModule.Unload();
         }
     }
 

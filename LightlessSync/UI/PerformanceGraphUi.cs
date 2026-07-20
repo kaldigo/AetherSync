@@ -200,9 +200,10 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
         var series = new List<GraphSeries>(2);
         var maxMs = stats.MaxMs;
 
+        var primaryName = _selectedCounter ?? "Primary";
         var primarySamples = BuildSeries(filtered, _maxPoints, quantizedNow, _windowSeconds);
         series.Add(new GraphSeries(
-            _selectedCounter,
+            primaryName,
             primarySamples,
             ImGui.GetColorU32(UIColors.Get("LightlessYellow"))));
 
@@ -241,7 +242,7 @@ internal sealed class PerformanceGraphUi : WindowMediatorSubscriberBase
         DrawSpikeList(spikeList);
 
         ImGuiHelpers.ScaledDummy(6);
-        var statsText = BuildStatsText(_selectedCounter, stats, filtered.Count);
+        var statsText = BuildStatsText(primaryName, stats, filtered.Count);
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Copy, "Copy Selected Stats"))
         {
             ImGui.SetClipboardText(statsText);

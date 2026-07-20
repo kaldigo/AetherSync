@@ -99,7 +99,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             Message = message,
             Type = type,
             Duration = duration ?? GetDefaultDurationForType(type),
-            Actions = actions ?? new List<LightlessNotificationAction>(),
+            Actions = actions ?? [],
             SoundEffectId = GetSoundEffectId(type, soundEffectId),
             ShowProgress = _configService.Current.ShowNotificationProgress,
             CreatedAt = DateTime.UtcNow
@@ -433,13 +433,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         {
             _logger.LogWarning(ex, "Failed to play notification sound effect {SoundId}", soundEffectId);
         }
-    }
-    private Pair? ResolvePair(UserData userData)
-    {
-        var snapshot = _pairUiService.GetSnapshot();
-        return snapshot.PairsByUid.TryGetValue(userData.UID, out var pair)
-            ? pair
-            : null;
     }
 
     private void HandleNotificationMessage(NotificationMessage msg)

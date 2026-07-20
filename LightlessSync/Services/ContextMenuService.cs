@@ -21,7 +21,6 @@ internal class ContextMenuService : IHostedService
     private readonly IContextMenu _contextMenu;
     private readonly IChatGui _chatGui;
     private readonly IDalamudPluginInterface _pluginInterface;
-    private readonly IDataManager _gameData;
     private readonly ILogger<ContextMenuService> _logger;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly IClientState _clientState;
@@ -29,7 +28,6 @@ internal class ContextMenuService : IHostedService
     private readonly PairRequestService _pairRequestService;
     private readonly ApiController _apiController;
     private readonly LightlessConfigService _configService;
-    private readonly NotificationService _lightlessNotification;
     private readonly LightFinderScannerService _broadcastScannerService;
     private readonly LightFinderService _broadcastService;
     private readonly LightlessProfileManager _lightlessProfileManager;
@@ -40,7 +38,6 @@ internal class ContextMenuService : IHostedService
     public ContextMenuService(
         IContextMenu contextMenu,
         IDalamudPluginInterface pluginInterface,
-        IDataManager gameData,
         ILogger<ContextMenuService> logger,
         DalamudUtilService dalamudUtil,
         ApiController apiController,
@@ -52,12 +49,10 @@ internal class ContextMenuService : IHostedService
         LightFinderService broadcastService,
         LightlessProfileManager lightlessProfileManager,
         LightlessMediator mediator,
-        IChatGui chatGui,
-        NotificationService lightlessNotification)
+        IChatGui chatGui)
     {
         _contextMenu = contextMenu;
         _pluginInterface = pluginInterface;
-        _gameData = gameData;
         _logger = logger;
         _dalamudUtil = dalamudUtil;
         _apiController = apiController;
@@ -70,7 +65,6 @@ internal class ContextMenuService : IHostedService
         _lightlessProfileManager = lightlessProfileManager;
         _mediator = mediator;
         _chatGui = chatGui;
-        _lightlessNotification = lightlessNotification;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)

@@ -137,15 +137,15 @@ internal sealed class ReadbackBufferRing : IDisposable
 
 public sealed class GpuResourcePoolService : IDisposable
 {
-    private const int MaxItemsPerBucket = 4;
-    private const int DefaultReadbackRingSize = 3;
+    private const int _maxItemsPerBucket = 4;
+    private const int _defaultReadbackRingSize = 3;
 
     public static GpuResourcePoolService Shared { get; } = new();
 
-    private readonly object _sync = new();
-    private readonly Dictionary<StructuredBufferPoolKey, Stack<PooledStructuredBuffer>> _structuredBuffers = new();
-    private readonly Dictionary<Texture2DPoolKey, Stack<PooledTexture2D>> _textures = new();
-    private readonly Dictionary<ReadbackRingKey, ReadbackBufferRing> _readbackRings = new();
+    private readonly Lock _sync = new();
+    private readonly Dictionary<StructuredBufferPoolKey, Stack<PooledStructuredBuffer>> _structuredBuffers = [];
+    private readonly Dictionary<Texture2DPoolKey, Stack<PooledTexture2D>> _textures = [];
+    private readonly Dictionary<ReadbackRingKey, ReadbackBufferRing> _readbackRings = [];
 
     public GpuResourcePoolService()
     { }
@@ -178,11 +178,11 @@ public sealed class GpuResourcePoolService : IDisposable
         {
             if (!_structuredBuffers.TryGetValue(buffer.Key, out var stack))
             {
-                stack = new Stack<PooledStructuredBuffer>(MaxItemsPerBucket);
+                stack = new Stack<PooledStructuredBuffer>(_maxItemsPerBucket);
                 _structuredBuffers[buffer.Key] = stack;
             }
 
-            if (stack.Count < MaxItemsPerBucket)
+            if (stack.Count < _maxItemsPerBucket)
             {
                 stack.Push(buffer);
                 return;
@@ -217,11 +217,11 @@ public sealed class GpuResourcePoolService : IDisposable
         {
             if (!_textures.TryGetValue(texture.Key, out var stack))
             {
-                stack = new Stack<PooledTexture2D>(MaxItemsPerBucket);
+                stack = new Stack<PooledTexture2D>(_maxItemsPerBucket);
                 _textures[texture.Key] = stack;
             }
 
-            if (stack.Count < MaxItemsPerBucket)
+            if (stack.Count < _maxItemsPerBucket)
             {
                 stack.Push(texture);
                 return;
@@ -231,7 +231,7 @@ public sealed class GpuResourcePoolService : IDisposable
         texture.Dispose();
     }
 
-    public D3D11Buffer RentReadbackBufferFromRing(Device device, int sizeInBytes, int ringSize = DefaultReadbackRingSize)
+    public D3D11Buffer RentReadbackBufferFromRing(Device device, int sizeInBytes, int ringSize = _defaultReadbackRingSize)
     {
         ringSize = Math.Max(1, ringSize);
         var key = new ReadbackRingKey(device.NativePointer, sizeInBytes, ringSize);
@@ -313,9 +313,9 @@ public sealed class GpuResourcePoolService : IDisposable
         List<ReadbackBufferRing> ringsToDispose;
         lock (_sync)
         {
-            structuredToDispose = _structuredBuffers.Values.SelectMany(static stack => stack).ToList();
-            texturesToDispose = _textures.Values.SelectMany(static stack => stack).ToList();
-            ringsToDispose = _readbackRings.Values.ToList();
+            structuredToDispose = [.. _structuredBuffers.Values.SelectMany(static stack => stack)];
+            texturesToDispose = [.. _textures.Values.SelectMany(static stack => stack)];
+            ringsToDispose = [.. _readbackRings.Values];
             _structuredBuffers.Clear();
             _textures.Clear();
             _readbackRings.Clear();

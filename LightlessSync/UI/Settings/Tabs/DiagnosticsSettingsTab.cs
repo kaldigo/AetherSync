@@ -48,9 +48,6 @@ public sealed class DiagnosticsSettingsTab
     private string? _doctorResult = null;
     private string? _doctorStatus = null;
 
-    private string _diagnosticsOpenTreeTarget;
-    private string _diagnosticsScrollTarget;
-
     public DiagnosticsSettingsTab(SettingsContext ctx)
     {
         _ctx = ctx;
@@ -1192,19 +1189,5 @@ public sealed class DiagnosticsSettingsTab
     {
         AddSettingsCardSectionSpacing(contentStartX);
         InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
-    }
-
-    private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
     }
 }

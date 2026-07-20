@@ -26,7 +26,6 @@ public class UiFactory
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly PerformanceCollectorService _performanceCollectorService;
-    private readonly ProfileTagService _profileTagService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly CommunityBoardManager _communityBoardManager;
     private readonly LightlessConfigService _configService;
@@ -41,7 +40,6 @@ public class UiFactory
         ServerConfigurationManager serverConfigManager,
         LightlessProfileManager lightlessProfileManager,
         PerformanceCollectorService performanceCollectorService,
-        ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
         CommunityBoardManager communityBoardManager,
         LightlessConfigService configService,
@@ -55,7 +53,6 @@ public class UiFactory
         _serverConfigManager = serverConfigManager;
         _lightlessProfileManager = lightlessProfileManager;
         _performanceCollectorService = performanceCollectorService;
-        _profileTagService = profileTagService;
         _dalamudUtilService = dalamudUtilService;
         _communityBoardManager = communityBoardManager;
         _configService = configService;
@@ -125,7 +122,6 @@ public class UiFactory
             _lightlessMediator,
             _uiSharedService,
             _serverConfigManager,
-            _profileTagService,
             dalamudUtilService: _dalamudUtilService,
             lightlessProfileManager: _lightlessProfileManager,
             pairUiService: _pairUiService,
