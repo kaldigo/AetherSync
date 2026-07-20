@@ -163,17 +163,19 @@ internal static unsafe partial class SkeletonMappingValidator
                 parentsA.Length,
                 out var transformTracks,
                 out var sourceCapacity,
-                out failure)
-         || !TryGetPaddedNativeSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(
-                 mapping->SimpleMappings,
-                 out var simpleMappings)
-         || !TryGetPaddedNativeSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(
-                 mapping->ChainMappings,
-                 out var chainMappings))
+                out failure))
         {
-            if (string.IsNullOrEmpty(failure.Reason))
-                failure = new SkeletonMappingValidationFailure("invalid mapper array");
             return false;
+        }
+
+        if (!TryGetPaddedNativeSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(
+                mapping->SimpleMappings,
+                out var simpleMappings)
+         || !TryGetPaddedNativeSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(
+                mapping->ChainMappings,
+                out var chainMappings))
+        {
+            return Fail("invalid mapper array", out failure);
         }
 
         if (simpleMappings.Length > MaxNativeShortCount)

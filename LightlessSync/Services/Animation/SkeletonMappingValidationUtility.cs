@@ -1,9 +1,11 @@
+using FFXIVClientStructs.Havok.Animation.Animation;
 using System.Buffers;
 
 namespace LightlessSync.Services.Animation;
 
 internal enum AnimationSamplingPath
 {
+    Unsupported,
     FixedOutput,
     SourceTracks,
     MirroredSourceTracks,
@@ -38,24 +40,28 @@ internal static class SkeletonMappingValidationUtility
         return true;
     }
 
-    public static bool TryGetSamplingPath(int animationType, out AnimationSamplingPath samplingPath)
+    public static bool TryGetSamplingPath(
+        hkaAnimation.AnimationType animationType,
+        out AnimationSamplingPath samplingPath)
     {
         samplingPath = animationType switch
         {
-            1 or 3 => AnimationSamplingPath.SourceTracks,
-            2 => AnimationSamplingPath.MirroredSourceTracks,
-            4 or 5 => AnimationSamplingPath.FixedOutput,
-            6 => AnimationSamplingPath.ReferencePose,
-            _ => default,
+            hkaAnimation.AnimationType.InterleavedAnimation or
+            hkaAnimation.AnimationType.SplineCompressedAnimation => AnimationSamplingPath.SourceTracks,
+            hkaAnimation.AnimationType.MirroredAnimation => AnimationSamplingPath.MirroredSourceTracks,
+            hkaAnimation.AnimationType.QuantizedCompressedAnimation or
+            hkaAnimation.AnimationType.PredictiveCompressedAnimation => AnimationSamplingPath.FixedOutput,
+            hkaAnimation.AnimationType.ReferencePoseAnimation => AnimationSamplingPath.ReferencePose,
+            _ => AnimationSamplingPath.Unsupported,
         };
-        return animationType is >= 1 and <= 6;
+        return samplingPath != AnimationSamplingPath.Unsupported;
     }
 
     public static bool IsFixedOutputCapacitySafe(int encodedTrackCount, int outputCapacity)
-        => encodedTrackCount <= outputCapacity;
+        => encodedTrackCount >= 0 && encodedTrackCount <= outputCapacity;
 
     public static bool IsSourceSampleCountSafe(int requestedSampleCount, int availableSourceCount)
-        => requestedSampleCount <= availableSourceCount;
+        => requestedSampleCount >= 0 && requestedSampleCount <= availableSourceCount;
 
     public static bool TryGetMappedSourceSampleCount(
         ReadOnlySpan<short> trackMap,

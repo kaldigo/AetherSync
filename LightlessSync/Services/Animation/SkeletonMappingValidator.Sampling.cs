@@ -72,7 +72,7 @@ internal static unsafe partial class SkeletonMappingValidator
                 out failure);
         }
 
-        if (!SkeletonMappingValidationUtility.TryGetSamplingPath((int)animationType, out var samplingPath))
+        if (!SkeletonMappingValidationUtility.TryGetSamplingPath(animationType, out var samplingPath))
             return Fail($"unsupported {trackKind} animation type", -1, (int)animationType, 0, out failure);
 
         // fixed formats sample into runtime output instead of the mapped source buffer below
