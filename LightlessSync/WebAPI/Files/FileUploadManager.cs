@@ -243,7 +243,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
 
         HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
         if (unverifiedUploads.Any())
         {
             await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
@@ -269,7 +268,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
 
         HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
         if (unverifiedUploads.Any())
         {
             await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
@@ -388,24 +386,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
 
         return unverifiedUploadHashes;
-    }
-
-    private void EnsureLocalUploadSourcesAvailable(IEnumerable<string> hashes)
-    {
-        var missingLocalHashes = hashes
-            .Where(hash => _fileDbManager.GetFileCacheByHash(hash) == null)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        if (missingLocalHashes.Count == 0)
-        {
-            return;
-        }
-
-        Logger.LogWarning(
-            "Upload payload references {count} hashes that are missing from local cache: {hashes}",
-            missingLocalHashes.Count,
-            string.Join(',', missingLocalHashes));
-        throw new FileNotFoundException("Upload payload references hashes that are missing from local cache");
     }
 
     private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
@@ -1151,8 +1131,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private async Task UploadUnverifiedFiles(HashSet<string> unverifiedUploadHashes, List<UserData> visiblePlayers, CancellationToken uploadToken, int uploadBatchId)
     {
-        unverifiedUploadHashes = unverifiedUploadHashes.Where(h => _fileDbManager.GetFileCacheByHash(h) != null).ToHashSet(StringComparer.Ordinal);
-
         Logger.LogDebug("Verifying {count} files", unverifiedUploadHashes.Count);
         var filesToUpload = await FilesSend([.. unverifiedUploadHashes], visiblePlayers.Select(p => p.UID).ToList(), uploadToken).ConfigureAwait(false);
         var requestedUploadDtos = filesToUpload
