@@ -1,35 +1,34 @@
-﻿using System.Globalization;
-using System.Numerics;
-using System.Reflection;
-using LightlessSync.API.Data;
-using LightlessSync.API.Data.Extensions;
-using LightlessSync.API.Data.Enum;
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Chat;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Factories;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
-using LightlessSync.UI.Models;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
-using Dalamud.Interface.Textures.TextureWraps;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
-using LightlessSync.PlayerData.Factories;
-using LightlessSync.PlayerData.Pairs;
+using System.Globalization;
+using System.Numerics;
+using System.Reflection;
 
 namespace LightlessSync.UI;
 
@@ -60,8 +59,10 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
     private const int MaxMentionSuggestions = 8;
     private const int CollapsedMessageCountDisplayCap = 999;
 
+#pragma warning disable S3011 // Dalamud's Window keeps fade-out position/size private.
     private static readonly FieldInfo? FadeOutOriginField = typeof(Window).GetField("fadeOutOrigin", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? FadeOutSizeField = typeof(Window).GetField("fadeOutSize", BindingFlags.Instance | BindingFlags.NonPublic);
+#pragma warning restore S3011
 
     private enum ChatSettingsTab
     {
@@ -865,7 +866,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                     if (emoteWidth > remainingWidth)
                     {
                         ImGui.SetCursorPosX(wrappedLineStartX);
-                        firstOnLine = true;
                         remainingWidth = ImGui.GetContentRegionAvail().X;
                     }
                     else
@@ -893,7 +893,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                     if (mentionWidth > remainingWidth)
                     {
                         ImGui.SetCursorPosX(wrappedLineStartX);
-                        firstOnLine = true;
                         remainingWidth = ImGui.GetContentRegionAvail().X;
                     }
                     else
@@ -944,7 +943,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         if (firstCharWidth > remainingWidth)
                         {
                             ImGui.SetCursorPosX(wrappedLineStartX);
-                            firstOnLine = true;
                             remainingWidth = ImGui.GetContentRegionAvail().X;
                         }
                         else
@@ -1557,7 +1555,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
     private static IReadOnlyList<Pair> GetPairsForGroup(PairCollectionView snapshot, string groupId, GroupFullInfoDto? groupInfo)
     {
-        if (groupInfo is not null && snapshot.GroupPairs.TryGetValue(groupInfo, out IReadOnlyList<Pair> groupPairs))
+        if (groupInfo is not null && snapshot.GroupPairs.TryGetValue(groupInfo, out IReadOnlyList<Pair>? groupPairs))
         {
             return groupPairs;
         }
@@ -1613,7 +1611,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         string selfUid = _apiController.UID;
 
         GroupFullInfoDto? groupInfo = null;
-        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto found))
+        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto? found))
         {
             groupInfo = found;
         }
@@ -1677,7 +1675,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
 
         GroupFullInfoDto? groupInfo = null;
-        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto found))
+        if (snapshot.GroupsByGid.TryGetValue(groupId, out GroupFullInfoDto? found))
         {
             groupInfo = found;
         }
@@ -1853,7 +1851,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         if (showRoleIcons)
         {
             firstLineStartX += MeasureRolePrefixWidth(timestampText, isOwner, isModerator, isPinned, itemSpacing);
-            wrappedLineStartX = cursorStartX;
             prefix = $"{message.DisplayName}: ";
         }
         else
@@ -1906,7 +1903,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 {
                     totalHeight += lineHeight + spacingY;
                     lineHeight = baseLineHeight;
-                    firstOnLine = true;
                     remainingWidth = wrappedLineWidth;
                 }
 
@@ -1923,7 +1919,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                 {
                     totalHeight += lineHeight + spacingY;
                     lineHeight = baseLineHeight;
-                    firstOnLine = true;
                     remainingWidth = wrappedLineWidth;
                 }
 
@@ -1961,7 +1956,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         {
                             totalHeight += lineHeight + spacingY;
                             lineHeight = baseLineHeight;
-                            firstOnLine = true;
                             remainingWidth = wrappedLineWidth;
                         }
                     }
@@ -2267,7 +2261,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                                     _refocusChatInput = true;
                                     _refocusChatInputKey = channel.Key;
                                     enterPressed = false;
-                                    mentionHandled = true;
                                     ImGui.CloseCurrentPopup();
                                     break;
                                 }
@@ -2819,12 +2812,12 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         if (message.IsSystem || message.Payload is not { } payload)
             yield break;
 
-        if (TryCreateCopyMessageAction(message, payload, out var copyAction))
+        if (TryCreateCopyMessageAction(payload, out var copyAction))
         {
             yield return copyAction;
         }
 
-        if (TryCreateViewProfileAction(channel, message, payload, out var viewProfile))
+        if (TryCreateViewProfileAction(channel, payload, out var viewProfile))
         {
             yield return viewProfile;
         }
@@ -2855,7 +2848,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         }
     }
 
-    private static bool TryCreateCopyMessageAction(ChatMessageEntry message, ChatMessageDto payload, out ChatMessageContextAction action)
+    private static bool TryCreateCopyMessageAction(ChatMessageDto payload, out ChatMessageContextAction action)
     {
         var text = payload.Message;
         if (string.IsNullOrEmpty(text))
@@ -2872,7 +2865,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         return true;
     }
 
-    private bool TryCreateViewProfileAction(ChatChannelSnapshot channel, ChatMessageEntry message, ChatMessageDto payload, out ChatMessageContextAction action)
+    private bool TryCreateViewProfileAction(ChatChannelSnapshot channel, ChatMessageDto payload, out ChatMessageContextAction action)
     {
         action = default;
         switch (channel.Type)
@@ -4131,8 +4124,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
                         _scrollToBottom = true;
                     }
 
-                    if (ShouldShowChannelTabContextMenu(channel)
-                        && ImGui.BeginPopupContextItem($"chat_channel_ctx##{channel.Key}"))
+                    if (ImGui.BeginPopupContextItem($"chat_channel_ctx##{channel.Key}"))
                     {
                         DrawChannelTabContextMenu(channel);
                         ImGui.EndPopup();
@@ -4334,11 +4326,6 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
         var ellipsis = "...";
         var maxPrefix = Math.Max(0, MaxChannelNoteTabLength - ellipsis.Length);
         return note[..maxPrefix] + ellipsis;
-    }
-
-    private bool ShouldShowChannelTabContextMenu(ChatChannelSnapshot channel)
-    {
-        return true;
     }
 
     private void DrawChannelTabContextMenu(ChatChannelSnapshot channel)

@@ -19,7 +19,7 @@ public sealed partial class TextureCompressionService
     }
 
     private IBc7CpuEncoderBackend[] CreateBc7CpuEncoderBackends()
-        => [new Bc7fCpuEncoderBackend(_logger), new DirectXTexBc7CpuEncoderBackend()];
+        => [new Bc7FCpuEncoderBackend(_logger), new DirectXTexBc7CpuEncoderBackend()];
 
     private bool TryEncodeBc7WithPreferredBackend(
         ScratchImage input,

@@ -1,12 +1,9 @@
-using System;
-using System.Collections.Generic;
-using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Utility;
-using LightlessSync.UI;
+using System.Numerics;
 
 // imagine putting this goober name here
+// goober the goober name
 
 namespace LightlessSync.UI.Style;
 
@@ -709,8 +706,7 @@ internal static class SeluneRenderer
                     highlightPeakVec,
                     settings.HighlightMidpoint,
                     highlightState.BorderOnly,
-                    highlightState.BorderThickness,
-                    highlightState.Rounding);
+                    highlightState.BorderThickness);
                 break;
 
             case SeluneHighlightMode.Vertical:
@@ -726,8 +722,7 @@ internal static class SeluneRenderer
                     highlightPeakVec,
                     settings.HighlightMidpoint,
                     highlightState.BorderOnly,
-                    highlightState.BorderThickness,
-                    highlightState.Rounding);
+                    highlightState.BorderThickness);
                 break;
 
             case SeluneHighlightMode.Both:
@@ -774,8 +769,7 @@ internal static class SeluneRenderer
         Vector4 peakColor,
         float midpoint,
         bool borderOnly,
-        float borderThickness,
-        float rounding)
+        float borderThickness)
     {
         var highlightTop = MathF.Max(clampedTopY, center.Y - halfSize.Y);
         var highlightBottom = MathF.Min(clampedBottomY, center.Y + halfSize.Y);
@@ -843,8 +837,7 @@ internal static class SeluneRenderer
         Vector4 peakColor,
         float midpoint,
         bool borderOnly,
-        float borderThickness,
-        float rounding)
+        float borderThickness)
     {
         var highlightTop = MathF.Max(clampedTopY, center.Y - halfSize.Y);
         var highlightBottom = MathF.Min(clampedBottomY, center.Y + halfSize.Y);

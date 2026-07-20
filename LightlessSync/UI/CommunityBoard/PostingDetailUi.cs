@@ -1055,7 +1055,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var profileText = "Open syncshell profile";
         var adminDeleteText = _isDeleting ? "Deleting…" : "Admin Delete";
 
-        var posterUid = _posting.UserUID;
+        var posterUid = _posting.UserUID ?? string.Empty;
         var showPosterUid = showAdminDelete && !string.IsNullOrEmpty(posterUid);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(16f, 8f) * scale))

@@ -1,3 +1,4 @@
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -8,9 +9,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
-
 using System.Numerics;
-using Dalamud.Bindings.ImGui;
 
 namespace LightlessSync.UI;
 
@@ -700,7 +699,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                     action.OnClick(notification);
                     //_logger.LogTrace("Action executed successfully: {ActionId}", action.Id);
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
                     //_logger.LogError(ex, "Error executing notification action: {ActionId}", action.Id);
                 }
@@ -823,13 +822,5 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         return corner == NotificationCorner.Left
             ? ImDrawFlags.RoundCornersRight
             : ImDrawFlags.RoundCornersLeft;
-    }
-    
-    private ImDrawFlags GetEdgeAwareBottomCornerFlags()
-    {
-        var corner = _configService.Current.NotificationCorner;
-        return corner == NotificationCorner.Left
-            ? ImDrawFlags.RoundCornersBottomRight
-            : ImDrawFlags.RoundCornersBottomLeft;
     }
 }

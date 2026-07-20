@@ -13,8 +13,6 @@ public sealed class StorageSettingsTab
 {
     private readonly SettingsContext _ctx;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
-    private string? _storageScrollTarget = null;
-    private string? _storageOpenTreeTarget = null;
     
     private CancellationTokenSource? _validationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _validationTask;
@@ -106,8 +104,6 @@ public sealed class StorageSettingsTab
 
     public void FocusSection(string label)
     {
-        _storageOpenTreeTarget = label;
-        _storageScrollTarget = label;
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)

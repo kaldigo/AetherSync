@@ -9,7 +9,6 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
 {
     private readonly DalamudUtilService _dalamudUtil;
     private readonly PairUiService _pairUiService;
-    private readonly BlacklistService _blacklistService;
     private readonly Lazy<WebAPI.ApiController> _apiController;
     private readonly Lock _syncRoot = new();
     private readonly List<PairRequestEntry> _requests = [];
@@ -22,8 +21,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         LightlessMediator mediator,
         DalamudUtilService dalamudUtil,
         PairUiService pairUiService,
-        Lazy<WebAPI.ApiController> apiController,
-        BlacklistService blacklistService)
+        Lazy<WebAPI.ApiController> apiController)
         : base(logger, mediator)
     {
         _dalamudUtil = dalamudUtil;
@@ -43,7 +41,6 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
                 Mediator.Publish(new PairRequestsUpdatedMessage());
             }
         });
-        _blacklistService = blacklistService;
     }
 
     public PairRequestDisplay RegisterIncomingRequest(string hashedCid, string messageTemplate)

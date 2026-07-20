@@ -84,7 +84,6 @@ public sealed class GeneralSettingsTab
     private bool _overwriteExistingLabels = false;
 
     private string? _scrollTarget = null;
-    private string? _openHeaderTarget = null;
 
     public GeneralSettingsTab(SettingsContext ctx)
     {
@@ -202,7 +201,6 @@ public sealed class GeneralSettingsTab
     public void FocusSection(string label)
     {
         _scrollTarget = label;
-        _openHeaderTarget = label;
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)

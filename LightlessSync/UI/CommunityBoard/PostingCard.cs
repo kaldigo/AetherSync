@@ -1,11 +1,7 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.CommunityBoard;
-using LightlessSync.UI.FreyjaUI;
-using LightlessSync.UI.Style;
 using LightlessSync.UI.Tags;
 using System.Globalization;
 using System.Numerics;
@@ -88,14 +84,14 @@ internal static class PostingCard
         var descMaxHeight = (origin.Y + height - pad - badgeRowHeight) - descStartY;
         var descArea = new Vector2(textMaxX - textOrigin.X, descMaxHeight);
 
-        DrawClippedDescription(draw, descStart, descArea, posting.Description, scale);
+        DrawClippedDescription(draw, descStart, descArea, posting.Description);
 
-        DrawBadges(draw, origin, max, posting, isOwn, scale);
+        DrawBadges(draw, origin, max, posting, scale);
 
         return clicked;
     }
 
-    private static void DrawClippedDescription(ImDrawListPtr draw, Vector2 start, Vector2 area, string text, float scale)
+    private static void DrawClippedDescription(ImDrawListPtr draw, Vector2 start, Vector2 area, string text)
     {
         if (string.IsNullOrEmpty(text)) return;
 
@@ -107,7 +103,7 @@ internal static class PostingCard
         draw.PushClipRect(start, start + area, true);
 
         var cursor = start;
-        var remaining = text.Replace("\r", string.Empty).AsSpan();
+        var remaining = text.Replace("\r", string.Empty, StringComparison.Ordinal).AsSpan();
         for (var i = 0; i < maxLines && !remaining.IsEmpty; i++)
         {
             var newlineIdx = remaining.IndexOf('\n');
@@ -156,7 +152,7 @@ internal static class PostingCard
         return line[..lo] + ellipsis;
     }
 
-    private static void DrawBadges(ImDrawListPtr draw, Vector2 origin, Vector2 max, PostingDto posting, bool isOwn, float scale)
+    private static void DrawBadges(ImDrawListPtr draw, Vector2 origin, Vector2 max, PostingDto posting, float scale)
     {
         var pad = 10f * scale;
         var gap = 6f * scale;

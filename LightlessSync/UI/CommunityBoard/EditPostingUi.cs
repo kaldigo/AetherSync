@@ -157,7 +157,7 @@ public class EditPostingUi : WindowMediatorSubscriberBase
                     .ToList();
                 var originallyAttached = _original is not null
                     && (_original.HasTempGroup || !string.IsNullOrEmpty(_original.GroupGID));
-                PostingFormWidgets.GroupAttachSection(_uiSharedService, _state, owned, editMode: true, originallyAttached: originallyAttached);
+                PostingFormWidgets.GroupAttachSection(_state, owned, editMode: true, originallyAttached: originallyAttached);
             });
 
             PostingFormWidgets.Section("Image", () =>

@@ -419,7 +419,6 @@ internal static class PluginHostFactory
         services.AddSingleton(sp => new ContextMenuService(
             contextMenu,
             pluginInterface,
-            gameData,
             sp.GetRequiredService<ILogger<ContextMenuService>>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<ApiController>(),
@@ -431,8 +430,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightFinderService>(),
             sp.GetRequiredService<LightlessProfileManager>(),
             sp.GetRequiredService<LightlessMediator>(),
-            chatGui,
-            sp.GetRequiredService<NotificationService>())
+            chatGui)
             );
 
         // IPC callers / manager
@@ -646,7 +644,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<UiSharedService>(),
             sp.GetRequiredService<FileDialogManager>(),
             sp.GetRequiredService<LightlessProfileManager>(),
-            sp.GetRequiredService<ProfileTagService>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<NotificationService>()));

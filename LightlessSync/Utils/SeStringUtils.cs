@@ -9,8 +9,8 @@ using Lumina.Text.ReadOnly;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
-using System.Text.RegularExpressions;
 using System.Text;
+using System.Text.RegularExpressions;
 using DalamudSeString = Dalamud.Game.Text.SeStringHandling.SeString;
 using DalamudSeStringBuilder = Dalamud.Game.Text.SeStringHandling.SeStringBuilder;
 using LuminaSeStringBuilder = Lumina.Text.SeStringBuilder;
@@ -18,13 +18,13 @@ using LuminaSeStringBuilder = Lumina.Text.SeStringBuilder;
 namespace LightlessSync.Utils;
 
 public static class SeStringUtils
-{
+{   
     private static int _seStringHitboxCounter;
     private static int _iconHitboxCounter;
-    private static readonly Regex ColorTagEqualsRegex = new(@"<(color|edgecolor)=(?<value>[^>]+)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ColorTagParenRegex = new(@"<(color|edgecolor)\((?<value>[^)]*)\)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ColorCloseRegex = new(@"</color>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex EdgeColorCloseRegex = new(@"</edgecolor>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _colorTagEqualsRegex = new(@"<(color|edgecolor)=(?<value>[^>]+)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _colorTagParenRegex = new(@"<(color|edgecolor)\((?<value>[^)]*)\)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _colorCloseRegex = new(@"</color>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _edgeColorCloseRegex = new(@"</edgecolor>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static bool TryRenderSeStringMarkupAtCursor(string payload)
     {
@@ -37,9 +37,8 @@ public static class SeStringUtils
 
         var normalizedPayload = payload.ReplaceLineEndings("<br>");
         var normalizedArgb = NormalizeColorTags(normalizedPayload);
-        var candidates = normalizedArgb == normalizedPayload
-            ? new[] { normalizedPayload }
-            : new[] { normalizedPayload, normalizedArgb };
+        string[] strings = [normalizedPayload, normalizedArgb];
+        var candidates = string.Equals(normalizedArgb, normalizedPayload, StringComparison.Ordinal) ? [normalizedPayload] : strings;
 
         for (int i = 0; i < candidates.Length; i++)
         {
@@ -317,7 +316,7 @@ public static class SeStringUtils
         var type = payload.GetType();
 
         static string? ReadStringProperty(Type type, object instance, string propertyName)
-            => type.GetProperty(propertyName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            => type.GetProperty(propertyName, BindingFlags.Instance | BindingFlags.Public)
                    ?.GetValue(instance) as string;
 
         string? candidate = ReadStringProperty(type, payload, "Uri")
@@ -331,7 +330,7 @@ public static class SeStringUtils
             return true;
         }
 
-        var dataProperty = type.GetProperty("Data", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var dataProperty = type.GetProperty("Data", BindingFlags.Instance | BindingFlags.Public);
         if (dataProperty?.GetValue(payload) is IEnumerable<string> sequence)
         {
             foreach (var entry in sequence)
@@ -344,14 +343,14 @@ public static class SeStringUtils
             }
         }
 
-        var extraStringProp = type.GetProperty("ExtraString", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var extraStringProp = type.GetProperty("ExtraString", BindingFlags.Instance | BindingFlags.Public);
         if (IsHttpUrl(extraStringProp?.GetValue(payload) as string))
         {
             url = (extraStringProp!.GetValue(payload) as string)!;
             return true;
         }
 
-        var textProp = type.GetProperty("Text", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var textProp = type.GetProperty("Text", BindingFlags.Instance | BindingFlags.Public);
         if (IsHttpUrl(textProp?.GetValue(payload) as string))
         {
             url = (textProp!.GetValue(payload) as string)!;
@@ -370,10 +369,10 @@ public static class SeStringUtils
         while (index >= 0)
         {
             var end = index;
-            while (end < text.Length && !char.IsWhiteSpace(text[end]) && !"\"')]>".Contains(text[end]))
+            while (end < text.Length && !char.IsWhiteSpace(text[end]) && !"\"')]>".Contains(text[end], StringComparison.Ordinal))
                 end++;
 
-            var candidate = text.Substring(index, end - index).TrimEnd('.', ',', ';');
+            var candidate = text[index..end].TrimEnd('.', ',', ';');
             if (IsHttpUrl(candidate))
                 return candidate;
 
@@ -429,7 +428,7 @@ public static class SeStringUtils
         var trimmed = value.Trim();
         if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
             trimmed = trimmed[2..];
-        if (trimmed.StartsWith("#", StringComparison.Ordinal))
+        if (trimmed.StartsWith('#'))
             trimmed = trimmed[1..];
 
         var hex = trimmed.AsSpan();
@@ -477,7 +476,7 @@ public static class SeStringUtils
         if (string.IsNullOrEmpty(payload))
             return payload;
 
-        string ReplaceTag(Match match)
+        static string ReplaceTag(Match match)
         {
             var tagName = match.Groups[1].Value;
             var rawValue = match.Groups["value"].Value;
@@ -487,10 +486,10 @@ public static class SeStringUtils
             return $"<{tagName}({normalized})>";
         }
 
-        var normalized = ColorTagParenRegex.Replace(payload, ReplaceTag);
-        normalized = ColorTagEqualsRegex.Replace(normalized, ReplaceTag);
-        normalized = ColorCloseRegex.Replace(normalized, "<color(stackcolor)>");
-        normalized = EdgeColorCloseRegex.Replace(normalized, "<edgecolor(stackcolor)>");
+        var normalized = _colorTagParenRegex.Replace(payload, ReplaceTag);
+        normalized = _colorTagEqualsRegex.Replace(normalized, ReplaceTag);
+        normalized = _colorCloseRegex.Replace(normalized, "<color(stackcolor)>");
+        normalized = _edgeColorCloseRegex.Replace(normalized, "<edgecolor(stackcolor)>");
         return normalized;
     }
 
@@ -505,7 +504,7 @@ public static class SeStringUtils
             return false;
 
         bool startedWith0x = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
-        bool startedWithHash = trimmed.StartsWith("#", StringComparison.Ordinal);
+        bool startedWithHash = trimmed.StartsWith('#');
         var hex = startedWith0x ? trimmed[2..] : (startedWithHash ? trimmed[1..] : trimmed);
 
         if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
@@ -531,11 +530,11 @@ public static class SeStringUtils
 
     private static string? ExtractMacroValue(string tagContent)
     {
-        var equalsIndex = tagContent.IndexOf('=');
+        var equalsIndex = tagContent.IndexOf('=', StringComparison.Ordinal);
         if (equalsIndex >= 0)
             return tagContent[(equalsIndex + 1)..].Trim().Trim('"');
 
-        var openIndex = tagContent.IndexOf('(');
+        var openIndex = tagContent.IndexOf('(', StringComparison.Ordinal);
         var closeIndex = tagContent.LastIndexOf(')');
         if (openIndex >= 0 && closeIndex > openIndex)
             return tagContent[(openIndex + 1)..closeIndex].Trim().Trim('"');
@@ -599,12 +598,12 @@ public static class SeStringUtils
             }
 
             if (fragment.Bold)
-                builder.AppendSetBold(true);
+                builder.AppendSetBold(enable: true);
 
             builder.Append(fragment.Text.AsSpan());
 
             if (fragment.Bold)
-                builder.AppendSetBold(false);
+                builder.AppendSetBold(enable: false);
 
             if (hasColor)
                 builder.PopColor();
@@ -847,7 +846,7 @@ public static class SeStringUtils
 
         protected override byte[] EncodeImpl()
         {
-            return new byte[] { 0x02, ChunkType, 0x05, 0xF6, Red, Green, Blue, 0x03 };
+            return [0x02, ChunkType, 0x05, 0xF6, Red, Green, Blue, 0x03];
         }
 
         protected override void DecodeImpl(BinaryReader reader, long endOfStream) { }
@@ -860,7 +859,7 @@ public static class SeStringUtils
     {
         protected override byte[] EncodeImpl()
         {
-            return new byte[] { 0x02, ChunkType, 0x02, 0xEC, 0x03 };
+            return [0x02, ChunkType, 0x02, 0xEC, 0x03];
         }
 
         protected override void DecodeImpl(BinaryReader reader, long endOfStream) { }

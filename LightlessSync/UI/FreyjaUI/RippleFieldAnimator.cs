@@ -261,23 +261,6 @@ internal sealed class RippleFieldAnimator
         }
     }
 
-    private static float ComputeAmbientPulse(Vector2 position, Vector2 origin, float time, float cycleDuration, float activeDuration, float maxRadius, float waveWidth, float phaseOffset)
-    {
-        var phase = (time + phaseOffset) % cycleDuration;
-        if (phase > activeDuration)
-        {
-            return 0f;
-        }
-
-        var progress = phase / activeDuration;
-        var distance = Vector2.Distance(position, origin);
-        var rippleRadius = progress * maxRadius;
-        var normalizedDistance = (distance - rippleRadius) / MathF.Max(1f, waveWidth);
-        var wave = MathF.Exp(-(normalizedDistance * normalizedDistance) * 2.4f);
-        var centerGlow = MathF.Exp(-((distance * distance) / MathF.Max(1f, waveWidth * waveWidth))) * MathF.Pow(MathF.Max(0f, 1f - progress), 1.8f);
-        return MathF.Max(wave * 0.9f, centerGlow);
-    }
-
     private static float ComputeClickPulse(Vector2 position, Vector2 origin, float elapsed, float duration, float maxRadius, float waveWidth)
     {
         if (elapsed < 0f || duration <= 0f)

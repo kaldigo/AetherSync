@@ -166,8 +166,7 @@ internal sealed partial class CharaDataHubUi
     /// <summary>
     /// Sets the window size constraints based on whether the UI is being rendered in the GPose tab or not.
     /// </summary>
-    /// <param name="inGposeTab">Indicates if the UI is being rendered in the GPose tab.</param>
-    private void SetWindowSizeConstraints(bool? inGposeTab = null)
+    private void SetWindowSizeConstraints()
     {
         SizeConstraints = new()
         {

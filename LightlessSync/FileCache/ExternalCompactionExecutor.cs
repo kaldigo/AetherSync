@@ -7,7 +7,7 @@ namespace LightlessSync.FileCache;
 
 internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposable
 {
-    private static readonly TimeSpan DisposeConnectTimeout = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan _disposeConnectTimeout = TimeSpan.FromMilliseconds(250);
 
     private readonly ILogger<ExternalCompactionExecutor> _logger;
     private readonly ICompactorContext _context;
@@ -176,7 +176,7 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
 
         try
         {
-            pipe.Connect((int)DisposeConnectTimeout.TotalMilliseconds);
+            pipe.Connect((int)_disposeConnectTimeout.TotalMilliseconds);
         }
         catch
         {
@@ -266,7 +266,6 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
 
     private sealed class CompactorResponse
     {
-        public bool Success { get; init; }
-        public string? Error { get; init; }
+        public bool Success { get; }
     }
 }

@@ -49,6 +49,7 @@ internal static class PostingFormWidgets
         using (ImRaii.PushColor(ImGuiCol.Text, color))
             ImGui.TextUnformatted($"({len} / {MaxTitleLength})");
 
+        title ??= string.Empty;
         ImGui.SetNextItemWidth(-1f);
         ImGui.InputTextWithHint(id, _titleHint, ref title, MaxTitleLength);
 
@@ -73,6 +74,7 @@ internal static class PostingFormWidgets
         using (ImRaii.PushColor(ImGuiCol.Text, color))
             ImGui.TextUnformatted($"({len} / {MaxDescriptionLength})");
 
+        description ??= string.Empty;
         ImGui.InputTextMultiline(id, ref description, MaxDescriptionLength,
             new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
 
@@ -213,7 +215,6 @@ internal static class PostingFormWidgets
     }
 
     public static void GroupAttachSection(
-        UiSharedService ui,
         PostingFormState state,
         IReadOnlyList<GroupFullInfoDto> ownedGroups,
         bool editMode,
@@ -337,7 +338,7 @@ internal static class PostingFormWidgets
                 DrawAetheryteLocation(state, scale);
                 break;
             case PostingLocationKind.Custom:
-                DrawCustomLocation(state, scale);
+                DrawCustomLocation(state);
                 break;
         }
     }
@@ -469,7 +470,7 @@ internal static class PostingFormWidgets
             state.LocationInstanceId = (uint)Math.Clamp(instance, 1, 9);
     }
 
-    private static void DrawCustomLocation(PostingFormState state, float scale)
+    private static void DrawCustomLocation(PostingFormState state)
     {
         ImGuiHelpers.ScaledDummy(2f);
         ImGui.SetNextItemWidth(-1f);

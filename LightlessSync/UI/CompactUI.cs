@@ -44,7 +44,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private const float CompactSidebarRailBorderAlpha = 0.18f;
     private const float CompactSidebarRailHighlightAlpha = 0.10f;
     private const int CompactSidebarDotColumns = 5;
-    private const float CompactSidebarDotSpacing = 8f;
     private const float CompactSidebarDotRadius = 0.8f;
     private const float CompactSidebarDotInset = 6f;
     private const float CompactSidebarDotAlpha = 0.16f;

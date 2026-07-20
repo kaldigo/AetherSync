@@ -27,7 +27,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
-    private readonly ProfileTagService _profileTagService;
     private readonly ApiController _apiController;
     private readonly UiSharedService _uiSharedService;
     private UserData? _userData;
@@ -73,7 +72,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         LightlessMediator mediator,
         UiSharedService uiBuilder,
         ServerConfigurationManager serverManager,
-        ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
         LightlessProfileManager lightlessProfileManager,
         PairUiService pairUiService,
@@ -93,7 +91,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     {
         _uiSharedService = uiBuilder;
         _serverManager = serverManager;
-        _profileTagService = profileTagService;
         _lightlessProfileManager = lightlessProfileManager;
         Pair = pair;
         _pairUiService = pairUiService;
