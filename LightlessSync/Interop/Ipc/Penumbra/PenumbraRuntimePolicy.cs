@@ -51,7 +51,7 @@ internal sealed class PenumbraRuntimePolicy : IRuntimeCompatibilitySource
 
             if (!_pairRuntime.TrySuspendPair(pairUid, "character pack export requested"))
             {
-                _logger.LogInformation("Blocked PCP export for object index {objectIndex}, but its pair was no longer active", objectIndex);
+                _logger.LogInformation("Blocked PCP export for object index {objectIndex}, but its pair was no longer available", objectIndex);
                 return;
             }
 

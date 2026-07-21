@@ -26,6 +26,9 @@ public record SwitchToIntroUiMessage : MessageBase;
 public record SwitchToMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
+public record LightfinderBroadcastCacheChangedMessage : MessageBase;
+public record LightfinderNearbyPlayersChangedMessage : MessageBase;
+public record LightfinderNearbySyncshellsChangedMessage : MessageBase;
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
 public record OpenDiagnosticSettingsMessage() : MessageBase;
 public record DalamudLoginMessage : MessageBase;
@@ -152,6 +155,7 @@ public record DownloadFinishedMessage(
 public record DownloadClearedMessage(string? DownloadKey = null, GameObjectHandler? Handler = null, string? OwnerKey = null) : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
 public record OpenCompactChatPanelMessage : MessageBase;
+public record OpenCompactLightfinderPanelMessage : MessageBase;
 public record PlayerUploadingMessage(string UploadKey, GameObjectHandler? Handler, bool IsUploading, string? OwnerKey = null) : MessageBase;
 public record ClearProfileUserDataMessage(UserData? UserData = null) : MessageBase;
 public record ClearProfileGroupDataMessage(GroupData? GroupData = null) : MessageBase;

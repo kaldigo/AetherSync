@@ -2,6 +2,7 @@ using Dalamud.Utility;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.PairList;
@@ -30,11 +31,37 @@ public partial class CompactUi
             config.ShowRecentSoundActivityInPairList,
             _playerPerformanceConfig.Current.ShowPerformanceIndicator);
 
-        var allEntries = _pairUiEntryFactory.GetAllEntries(pairSnapshot, options);
+        var allEntries = _pairUiEntryFactory.GetEntries(pairSnapshot, options);
 
         IReadOnlyList<PairUiEntry> filteredEntries = hasTextFilter
             ? allEntries.Where(e => PassesFilter(e, filter)).ToList()
             : allEntries;
+
+        if ((config.ShowLightfinderPlayersInPairList || config.ShowLightfinderSyncshellsInPairList)
+            && _broadcastService.IsBroadcasting)
+        {
+            IReadOnlyList<LightFinderPlayer> nearbyPlayers = config.ShowLightfinderPlayersInPairList
+                ? _lightFinderPlayerService.GetNearbyPlayers()
+                : [];
+            IReadOnlyList<LightFinderNearbySyncshell> nearbySyncshells = config.ShowLightfinderSyncshellsInPairList
+                ? _lightFinderSyncshellService.GetNearbySyncshells()
+                : [];
+            if (nearbyPlayers.Count > 0 || nearbySyncshells.Count > 0)
+            {
+                IReadOnlyList<LightFinderPlayer> filteredNearbyPlayers = hasTextFilter
+                    ? nearbyPlayers.Where(player => PassesLightfinderFilter(player, filter)).ToList()
+                    : nearbyPlayers;
+                IReadOnlyList<LightFinderNearbySyncshell> filteredNearbySyncshells = hasTextFilter
+                    ? nearbySyncshells.Where(syncshell => PassesLightfinderFilter(syncshell, filter)).ToList()
+                    : nearbySyncshells;
+                AddLightfinderFolder(
+                    rows,
+                    filteredNearbyPlayers,
+                    nearbyPlayers.Count,
+                    filteredNearbySyncshells,
+                    nearbySyncshells.Count);
+            }
+        }
 
         var groupInfos = pairSnapshot.Groups
             .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
@@ -243,6 +270,14 @@ public partial class CompactUi
                || (!string.IsNullOrEmpty(entry.Note) && entry.Note.Contains(filter, StringComparison.OrdinalIgnoreCase))
                || (!string.IsNullOrEmpty(entry.DisplayName) && entry.DisplayName.Contains(filter, StringComparison.OrdinalIgnoreCase));
     }
+
+    private static bool PassesLightfinderFilter(LightFinderPlayer entry, string filter)
+        => entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(entry.World) && entry.World.Contains(filter, StringComparison.OrdinalIgnoreCase));
+
+    private static bool PassesLightfinderFilter(LightFinderNearbySyncshell entry, string filter)
+        => entry.Shell.Group.AliasOrGID.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || entry.BroadcasterName.Contains(filter, StringComparison.OrdinalIgnoreCase);
 
     private Func<PairUiEntry, string> CreateAlphabeticalSortKey()
     {

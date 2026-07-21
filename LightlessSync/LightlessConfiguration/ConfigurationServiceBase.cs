@@ -57,7 +57,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         {
             try
             {
-                config = JsonSerializer.Deserialize<T>(File.ReadAllText(ConfigurationPath));
+                using var stream = OpenConfigReadStream(ConfigurationPath);
+                config = JsonSerializer.Deserialize<T>(stream);
             }
             catch
             {
@@ -99,7 +100,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
             T? config;
             try
             {
-                config = JsonSerializer.Deserialize<T>(File.ReadAllText(file));
+                using var stream = OpenConfigReadStream(file);
+                config = JsonSerializer.Deserialize<T>(stream);
             }
             catch
             {
@@ -126,6 +128,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         try { File.Delete(file); }
         catch { }
     }
+
+    private static FileStream OpenConfigReadStream(string path)
+        => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
 
     private async Task WatchForChangesAsync(CancellationToken token)
     {

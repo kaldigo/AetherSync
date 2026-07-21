@@ -74,7 +74,7 @@ internal sealed class PairRuntimeCompatibilityCoordinator : DisposableMediatorSu
         Logger.LogWarning("Pausing local pair runtimes because {reason}", _runtimeCompatibility.SuspensionReason);
         _pairManager.ClearPendingSyncWork();
 
-        var cleanupTasks = _pairManager.EnumeratePairs()
+        var cleanupTasks = _pairManager.SnapshotPairsForRuntimeCleanup()
             .Where(pair => !_runtimeCompatibility.IsPairSuspended(pair.UserData.UID))
             .Select(pair => StartPairCleanup(pair, "runtime compatibility suspension"))
             .ToArray();
@@ -106,8 +106,7 @@ internal sealed class PairRuntimeCompatibilityCoordinator : DisposableMediatorSu
     {
         if (_actorObjectService.TryGetVisiblePlayerByObjectIndex(objectIndex, out var descriptor)
             && !string.IsNullOrWhiteSpace(descriptor.HashedContentId)
-            && _pairManager.TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair)
-            && pair.IsPaired)
+            && _pairManager.GetPairForRuntimeCleanupByIdent(descriptor.HashedContentId) is { } pair)
         {
             pairUid = pair.UserData.UID;
             return true;
@@ -122,8 +121,8 @@ internal sealed class PairRuntimeCompatibilityCoordinator : DisposableMediatorSu
         ArgumentException.ThrowIfNullOrWhiteSpace(uid);
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
 
-        var pair = _pairManager.GetPairByUID(uid);
-        if (pair is not { IsPaired: true })
+        var pair = _pairManager.GetPairForRuntimeCleanup(uid);
+        if (pair is null)
         {
             return false;
         }

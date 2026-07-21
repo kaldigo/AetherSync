@@ -11,15 +11,18 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     private PairCollectionView _snapshot = PairCollectionView.Empty;
     private int _snapshotVersion;
     private int _builtSnapshotVersion = -1;
+    private int _pairStateVersion;
 
     public PairUiService(ILogger<PairUiService> logger, PairManager pairManager, LightlessMediator mediator)
         : base(logger, mediator)
     {
         _pairManager = pairManager;
-        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot());
-        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
+        Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
+        Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot(pairStateChanged: true));
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidateSnapshot());
     }
+
+    internal int PairStateVersion => Volatile.Read(ref _pairStateVersion);
 
     public PairCollectionView GetSnapshot()
     {
@@ -37,7 +40,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
                 return _snapshot;
             }
 
-            _snapshot = BuildSnapshot();
+            _snapshot = _pairManager.GetCollectionView();
             _builtSnapshotVersion = snapshotVersion;
             return _snapshot;
         }
@@ -49,9 +52,12 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase
     public void ClearLastAddedPair()
         => _pairManager.ClearLastAddedUser();
 
-    private void InvalidateSnapshot()
-        => Interlocked.Increment(ref _snapshotVersion);
-
-    private PairCollectionView BuildSnapshot()
-        => _pairManager.GetCollectionView();
+    private void InvalidateSnapshot(bool pairStateChanged = false)
+    {
+        Interlocked.Increment(ref _snapshotVersion);
+        if (pairStateChanged)
+        {
+            Interlocked.Increment(ref _pairStateVersion);
+        }
+    }
 }

@@ -1,10 +1,9 @@
 using LightlessSync.FileCache;
-using LightlessSync.Interop.GameModel;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Factories;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using MdlFile = Penumbra.GameData.Files.MdlFile;
 
 namespace LightlessSync.Services;
 
@@ -162,7 +161,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
         {
             try
             {
-                var file = new MdlFile(filePath);
+                var file = new MdlFile(File.ReadAllBytes(filePath));
                 if (file.LodCount <= 0)
                 {
                     failedSet.TryAdd(hash, 0);

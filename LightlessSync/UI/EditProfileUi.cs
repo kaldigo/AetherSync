@@ -418,7 +418,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         try
         {
-            var connection = await _apiController.GetConnectionDtoAsync(publishConnected: false).ConfigureAwait(false);
+            var connection = await _apiController.GetConnectionDto().ConfigureAwait(false);
             return connection.User with
             {
                 IsAdmin = connection.IsAdmin,

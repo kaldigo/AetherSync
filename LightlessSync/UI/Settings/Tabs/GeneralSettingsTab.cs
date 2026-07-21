@@ -133,6 +133,8 @@ public sealed class GeneralSettingsTab
             "Lightfinder" =>
             [
                 SettingsSearchTarget.ForSection("Lightfinder", "Auto-enable Lightfinder on server connection", "auto enable lightfinder reconnect server connection"),
+                SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder players in the main pair list", "nearby players main pair list folder"),
+                SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder Syncshells in the main pair list", "nearby syncshells main pair list folder"),
                 SettingsSearchTarget.ForSection("Lightfinder", "Lightfinder Nameplate Colors", "nameplate text outline color lightfinder"),
                 SettingsSearchTarget.Create("Show Lightfinder status in Server info bar", "dtr nearby pending pair requests lightfinder status"),
                 SettingsSearchTarget.Create("Color-code the Lightfinder info bar according to status", "dtr colors enabled disabled cooldown unavailable status"),
@@ -484,6 +486,8 @@ public sealed class GeneralSettingsTab
         {
             bool autoEnable = _ctx.ConfigService.Current.LightfinderAutoEnableOnConnect;
             bool autoRefresh = _ctx.ConfigService.Current.LightfinderAutoRefresh;
+            bool showPlayersInPairList = _ctx.ConfigService.Current.ShowLightfinderPlayersInPairList;
+            bool showSyncshellsInPairList = _ctx.ConfigService.Current.ShowLightfinderSyncshellsInPairList;
             var autoAlign = _ctx.ConfigService.Current.LightfinderAutoAlign;
             var offsetX = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetX;
             var offsetY = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetY;
@@ -508,6 +512,22 @@ public sealed class GeneralSettingsTab
                 _ctx.ConfigService.Save();
             }
             _ctx.UiShared.DrawHelpText("When enabled, the client will automatically refresh Lightfinder, keeping it enabled until turned off.");
+
+            if (UiSharedService.ToggleSwitch("Show nearby Lightfinder players in the main pair list", ref showPlayersInPairList))
+            {
+                _ctx.ConfigService.Current.ShowLightfinderPlayersInPairList = showPlayersInPairList;
+                _ctx.ConfigService.Save();
+                _ctx.Mediator.Publish(new RefreshUiMessage());
+            }
+            _ctx.UiShared.DrawHelpText("Adds a Lightfinder folder containing nearby broadcasting players to the main pair list.");
+
+            if (UiSharedService.ToggleSwitch("Show nearby Lightfinder Syncshells in the main pair list", ref showSyncshellsInPairList))
+            {
+                _ctx.ConfigService.Current.ShowLightfinderSyncshellsInPairList = showSyncshellsInPairList;
+                _ctx.ConfigService.Save();
+                _ctx.Mediator.Publish(new RefreshUiMessage());
+            }
+            _ctx.UiShared.DrawHelpText("Adds nearby broadcast Syncshells to the Lightfinder folder in the main pair list.");
 
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 

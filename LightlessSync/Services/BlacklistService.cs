@@ -9,6 +9,7 @@ namespace LightlessSync.Services
         private readonly Lock _lock = new();
         private readonly Lazy<ApiController> _api;
         private readonly HashSet<string> _blacklistedUids = new(StringComparer.Ordinal);
+        private int _connectionGeneration;
 
         public BlacklistService(
             ILogger<BlacklistService> logger,
@@ -18,8 +19,7 @@ namespace LightlessSync.Services
         {
             _api = api;
 
-            Mediator.Subscribe<ConnectedMessage>(this, _ => RefreshFromServerAsync());
-            Mediator.Subscribe<HubReconnectedMessage>(this, _ => RefreshFromServerAsync());
+            Mediator.Subscribe<ConnectedMessage>(this, _ => RefreshForConnection());
             Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearLocal());
         }
 
@@ -37,9 +37,15 @@ namespace LightlessSync.Services
 
         public async Task RefreshFromServerAsync()
         {
+            ApiController api = _api.Value;
+            if (!api.IsConnected) return;
+
+            int generation;
+            lock (_lock) generation = _connectionGeneration;
+
             try
             {
-                var list = await _api.Value.UserGetBlacklistedUsers().ConfigureAwait(false);
+                var list = await api.UserGetBlacklistedUsers().ConfigureAwait(false);
 
                 var uids = list
                     .Select(x => x.BlacklistedUser.UID) 
@@ -49,6 +55,8 @@ namespace LightlessSync.Services
 
                 lock (_lock)
                 {
+                    if (generation != _connectionGeneration || !api.IsConnected) return;
+
                     _blacklistedUids.Clear();
                     foreach (var uid in uids)
                         _blacklistedUids.Add(uid);
@@ -58,6 +66,10 @@ namespace LightlessSync.Services
 
                 Mediator.Publish(new RefreshUiMessage());
                 Mediator.Publish(new VisibilityChange());
+            }
+            catch (Exception ex) when (!api.IsConnected)
+            {
+                Logger.LogDebug(ex, "Blacklist refresh stopped because the connection closed.");
             }
             catch (Exception ex)
             {
@@ -132,9 +144,19 @@ namespace LightlessSync.Services
 
         private void ClearLocal()
         {
-            lock (_lock) _blacklistedUids.Clear();
+            lock (_lock)
+            {
+                _connectionGeneration++;
+                _blacklistedUids.Clear();
+            }
             Mediator.Publish(new RefreshUiMessage());
             Mediator.Publish(new VisibilityChange());
+        }
+
+        private void RefreshForConnection()
+        {
+            lock (_lock) _connectionGeneration++;
+            _ = RefreshFromServerAsync();
         }
     }
 }

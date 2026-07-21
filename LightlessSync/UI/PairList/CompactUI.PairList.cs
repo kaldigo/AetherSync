@@ -7,6 +7,7 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization;
@@ -40,6 +41,7 @@ public partial class CompactUi
     private enum CompactFolderKind
     {
         Tag,
+        Lightfinder,
         SyncshellBundle,
         SyncshellGroup,
     }
@@ -58,6 +60,10 @@ public partial class CompactUi
     }
 
     private abstract record CompactPairListRow(string Id, int Depth);
+
+    private sealed record CompactLightfinderFolderContent(
+        IReadOnlyList<LightFinderPlayer> Players,
+        IReadOnlyList<LightFinderNearbySyncshell> Syncshells);
 
     private sealed record CompactFolderRow(
         string Id,
@@ -80,13 +86,24 @@ public partial class CompactUi
         IReadOnlyList<PairUiEntry> DrawEntries,
         IReadOnlyList<PairUiEntry> AllEntries,
         GroupFullInfoDto? Group = null,
-        IReadOnlyList<CompactSyncshellGroup>? Groups = null) : CompactPairListRow(Id, Depth);
+        IReadOnlyList<CompactSyncshellGroup>? Groups = null,
+        CompactLightfinderFolderContent? Lightfinder = null) : CompactPairListRow(Id, Depth);
 
     private sealed record CompactPairRow(
         string Id,
         int Depth,
         PairUiEntry Entry,
         GroupFullInfoDto? CurrentGroup) : CompactPairListRow(Id, Depth);
+
+    private sealed record CompactLightfinderRow(
+        string Id,
+        int Depth,
+        LightFinderPlayer Entry) : CompactPairListRow(Id, Depth);
+
+    private sealed record CompactLightfinderSyncshellRow(
+        string Id,
+        int Depth,
+        LightFinderNearbySyncshell Entry) : CompactPairListRow(Id, Depth);
 
     private sealed record CompactSyncshellGroup(
         string Id,
@@ -102,6 +119,7 @@ public partial class CompactUi
     private Action<CompactPairListRow, int>? _drawCompactPairListRow;
     private bool _compactShowRecentSoundActivity;
     private bool _compactShowVisiblePairsGreenEye;
+    private bool _compactLightfinderFolderOpen;
     private DateTimeOffset _compactPairListNow;
 
     private void AddTagFolder(
@@ -142,6 +160,65 @@ public partial class CompactUi
         if (isOpen)
         {
             AddPairRows(rows, id, drawEntries, null, depth + 1);
+        }
+    }
+
+    private void AddLightfinderFolder(
+        List<CompactPairListRow> rows,
+        IReadOnlyList<LightFinderPlayer> playerEntries,
+        int playerCount,
+        IReadOnlyList<LightFinderNearbySyncshell> syncshellEntries,
+        int syncshellCount)
+    {
+        const string id = "__folder_lightfinder";
+        bool isOpen = _compactLightfinderFolderOpen;
+        int totalCount = playerCount + syncshellCount;
+        rows.Add(new CompactFolderRow(
+            id,
+            0,
+            CompactFolderKind.Lightfinder,
+            "Lightfinder",
+            false,
+            GetFolderCaretIcon(isOpen),
+            FontAwesomeIcon.Compass,
+            false,
+            false,
+            false,
+            true,
+            CompactSortButtonKind.None,
+            FormatFolderCount(totalCount),
+            FormatLightfinderCountTooltip(playerCount, syncshellCount),
+            null,
+            FontAwesomeIcon.None,
+            null,
+            Array.Empty<PairUiEntry>(),
+            Array.Empty<PairUiEntry>(),
+            Lightfinder: new CompactLightfinderFolderContent(playerEntries, syncshellEntries)));
+
+        if (isOpen)
+        {
+            AddLightfinderRows(rows, playerEntries, syncshellEntries, 1);
+        }
+    }
+
+    private static string FormatLightfinderCountTooltip(int playerCount, int syncshellCount)
+        => $"{playerCount} nearby player{(playerCount == 1 ? string.Empty : "s")}, "
+            + $"{syncshellCount} nearby Syncshell{(syncshellCount == 1 ? string.Empty : "s")}";
+
+    private static void AddLightfinderRows(
+        List<CompactPairListRow> rows,
+        IReadOnlyList<LightFinderPlayer> playerEntries,
+        IReadOnlyList<LightFinderNearbySyncshell> syncshellEntries,
+        int depth)
+    {
+        foreach (LightFinderPlayer entry in playerEntries)
+        {
+            rows.Add(new CompactLightfinderRow($"lightfinder:{entry.HashedCid}", depth, entry));
+        }
+
+        foreach (LightFinderNearbySyncshell entry in syncshellEntries)
+        {
+            rows.Add(new CompactLightfinderSyncshellRow($"lightfinder:syncshell:{entry.Shell.Group.GID}", depth, entry));
         }
     }
 
@@ -277,13 +354,29 @@ public partial class CompactUi
                 DrawCompactFolderRow(folder, ref suppressRowClick);
                 if (EndCompactPairListRow(frame, suppressRowClick) && folder.AllowRowToggle)
                 {
-                    ToggleCompactFolder(folder.Id);
+                    ToggleCompactFolder(folder);
                 }
                 return;
 
             case CompactPairRow pair:
                 DrawCompactPairRow(pair, ref suppressRowClick);
                 break;
+
+            case CompactLightfinderRow lightfinder:
+                DrawCompactLightfinderRow(lightfinder, frame.Hovered, ref suppressRowClick);
+                if (EndCompactPairListRow(frame, suppressRowClick))
+                {
+                    _ = _lightFinderPlayerService.OpenProfileAsync(lightfinder.Entry);
+                }
+                return;
+
+            case CompactLightfinderSyncshellRow syncshell:
+                DrawCompactLightfinderSyncshellRow(syncshell, frame.Hovered, ref suppressRowClick);
+                if (EndCompactPairListRow(frame, suppressRowClick))
+                {
+                    _lightFinderSyncshellRowRenderer.OpenProfile(syncshell.Entry);
+                }
+                return;
         }
 
         EndCompactPairListRow(frame, suppressRowClick);
@@ -319,8 +412,8 @@ public partial class CompactUi
         }
 
         return index + 1 >= _pairList.Rows.Count
-            || _pairList.Rows[index + 1] is not CompactPairRow nextPair
-            || nextPair.Depth != row.Depth;
+            || _pairList.Rows[index + 1] is CompactFolderRow
+            || _pairList.Rows[index + 1].Depth != row.Depth;
     }
 
     private bool EndCompactPairListRow(UiFlatRowFrame frame, bool suppressRowClick)
@@ -345,7 +438,7 @@ public partial class CompactUi
     {
         if (DrawCompactFolderIcons(row, ref suppressRowClick))
         {
-            ToggleCompactFolder(row.Id);
+            ToggleCompactFolder(row);
             suppressRowClick = true;
         }
 
@@ -751,6 +844,33 @@ public partial class CompactUi
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactPairRight(row, ref suppressRowClick);
         _idDisplayHandler.DrawPairText(row.Id, row.Entry, labelStart, MathF.Max(rightSide - labelStart, 0f));
+    }
+
+    private void DrawCompactLightfinderRow(CompactLightfinderRow row, bool rowHovered, ref bool suppressRowClick)
+    {
+        _lightFinderPlayerRowRenderer.Draw(row.Entry, CompactRowInputHoverFlags, ref suppressRowClick);
+
+        _uiSharedService.AttachLightlessTextTooltip(
+            "compact_lightfinder_profile",
+            rowHovered && !suppressRowClick,
+            "Click to open the player's profile.",
+            delaySeconds: 0.1f,
+            wrapEms: 32f);
+    }
+
+    private void DrawCompactLightfinderSyncshellRow(
+        CompactLightfinderSyncshellRow row,
+        bool rowHovered,
+        ref bool suppressRowClick)
+    {
+        _lightFinderSyncshellRowRenderer.Draw(row.Entry, CompactRowInputHoverFlags, ref suppressRowClick);
+
+        _uiSharedService.AttachLightlessTextTooltip(
+            "compact_lightfinder_syncshell_profile",
+            rowHovered && !suppressRowClick,
+            row.Entry.ProfileTooltip,
+            delaySeconds: 0.1f,
+            wrapEms: 36f);
     }
 
     private void DrawCompactPairLeft(PairUiEntry entry, Pair pair)
@@ -1197,36 +1317,25 @@ public partial class CompactUi
 
     private bool DrawCompactRowIconButton(FontAwesomeIcon icon, float cursorX, ref bool suppressRowClick, out bool ownsInput)
     {
-        var clicked = UiRowActionButton.DrawIcon(_uiSharedService, icon, cursorX, CompactRowInputHoverFlags, out ownsInput);
-        DrawCompactListIconButtonHighlight(ownsInput);
+        var clicked = UiRowActionButton.DrawHighlightedIcon(_uiSharedService, icon, cursorX, CompactRowInputHoverFlags, out ownsInput);
         suppressRowClick |= clicked || ownsInput;
         return clicked;
     }
 
-    private static void DrawCompactListIconButtonHighlight(bool isHovered)
+    private void ToggleCompactFolder(CompactFolderRow folder)
     {
-        var isActive = ImGui.IsItemActive();
-        if (isHovered)
+        bool open;
+        if (folder.Kind == CompactFolderKind.Lightfinder)
         {
-            Selune.RegisterHighlight(
-                ImGui.GetItemRectMin(),
-                ImGui.GetItemRectMax(),
-                SeluneHighlightMode.Both,
-                borderOnly: true,
-                borderThicknessOverride: 4f,
-                exactSize: true,
-                clipToElement: true,
-                roundingOverride: ImGui.GetStyle().FrameRounding,
-                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
-                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+            open = _compactLightfinderFolderOpen = !_compactLightfinderFolderOpen;
         }
-    }
+        else
+        {
+            open = !_tagHandler.IsTagOpen(folder.Id);
+            _tagHandler.SetTagOpen(folder.Id, open);
+        }
 
-    private void ToggleCompactFolder(string id)
-    {
-        var open = !_tagHandler.IsTagOpen(id);
-        _tagHandler.SetTagOpen(id, open);
-        if (!TryApplyCompactFolderToggle(id, open))
+        if (!TryApplyCompactFolderToggle(folder.Id, open))
         {
             InvalidatePairList(immediate: true);
         }
@@ -1243,7 +1352,10 @@ public partial class CompactUi
             }
 
             var next = FindAfterCompactFolder(source, i, folder.Depth);
-            var rows = new List<CompactPairListRow>(source.Count + (open ? folder.DrawEntries.Count + (folder.Groups?.Count ?? 0) : 0));
+            int childCapacity = folder.Lightfinder is { } lightfinder
+                ? lightfinder.Players.Count + lightfinder.Syncshells.Count
+                : folder.DrawEntries.Count + (folder.Groups?.Count ?? 0);
+            var rows = new List<CompactPairListRow>(source.Count + (open ? childCapacity : 0));
             AddRows(rows, source, 0, i);
             rows.Add(UpdateCompactFolderCaret(folder, open));
             if (open)
@@ -1265,6 +1377,13 @@ public partial class CompactUi
         {
             case CompactFolderKind.Tag:
                 AddPairRows(rows, folder.Id, folder.DrawEntries, null, folder.Depth + 1);
+                break;
+            case CompactFolderKind.Lightfinder when folder.Lightfinder is { } lightfinder:
+                AddLightfinderRows(
+                    rows,
+                    lightfinder.Players,
+                    lightfinder.Syncshells,
+                    folder.Depth + 1);
                 break;
             case CompactFolderKind.SyncshellBundle:
                 foreach (var group in folder.Groups ?? Array.Empty<CompactSyncshellGroup>())

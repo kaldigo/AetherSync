@@ -1398,22 +1398,15 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     {
         if (cacheOnly)
         {
-            return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry => !IsDerivedCachePath(entry.PrefixedFilePath))
-                ?? FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry => IsDerivedCachePath(entry.PrefixedFilePath));
+            return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry => !IsDerivedCachePath(entry.PrefixedFilePath));
         }
 
         return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
                 => entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
                    && !IsDerivedCachePath(entry.PrefixedFilePath))
             ?? FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
-                => entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
-                   && IsDerivedCachePath(entry.PrefixedFilePath))
-            ?? FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
                 => !entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
-                   && !IsDerivedCachePath(entry.PrefixedFilePath))
-            ?? FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
-                => !entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
-                   && IsDerivedCachePath(entry.PrefixedFilePath));
+                   && !IsDerivedCachePath(entry.PrefixedFilePath));
     }
 
     private FileCacheEntity? FindFirstValidatedPreferredEntry(

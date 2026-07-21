@@ -192,10 +192,33 @@ public partial class ApiController
     }
 
     public Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto)
+        => Client_TemporarySyncPairChanged(dto, static () => true);
+
+    internal Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto, Func<bool> isCurrent)
     {
-        Logger.LogDebug("Client_TemporarySyncPairChanged: {dto}", dto);
+        if (dto.Sources == TemporarySyncSource.None)
+        {
+            Logger.LogWarning(
+                "Temporary sync pair {uid} lost all sources: {reason}",
+                dto.User.User.UID,
+                dto.ChangeReason);
+        }
+        else
+        {
+            Logger.LogDebug(
+                "Temporary sync pair {uid} changed to {sources}: {reason}",
+                dto.User.User.UID,
+                dto.Sources,
+                dto.ChangeReason);
+        }
+
         DispatchPairInboundWork(dto.User.User.UID, "temporary pair changed", () =>
         {
+            if (!isCurrent())
+            {
+                return;
+            }
+
             var pair = _pairManager.GetPairByUID(dto.User.User.UID);
             if (pair is not null && !pair.HasPersistentConnection)
             {

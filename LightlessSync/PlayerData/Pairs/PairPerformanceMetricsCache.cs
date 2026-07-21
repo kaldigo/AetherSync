@@ -3,6 +3,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
@@ -26,6 +27,7 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
     private const string MetricsVersionHeaderPrefix = "#lightless-performance-metrics-version:";
     private const int MetricsVersion = 1;
     private const int FlushIntervalMs = 2000;
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly ConcurrentDictionary<string, PairCacheEntry> _pairCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TextureCacheEntry> _textureCache = new(StringComparer.OrdinalIgnoreCase);
@@ -434,33 +436,39 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                 var textureEntries = _textureCache.Snapshot();
                 var modelEntries = _modelCache.Snapshot();
                 Directory.CreateDirectory(Path.GetDirectoryName(_metricsCsvPath)!);
+                var tempPath = _metricsCsvPath + ".tmp";
 
-                var sb = new StringBuilder();
-                sb.AppendLine($"{MetricsVersionHeaderPrefix}{MetricsVersion}");
-
-                foreach (var entry in textureEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
+                using (var writer = new StreamWriter(tempPath, append: false, Utf8NoBom, 64 * 1024))
                 {
-                    sb.Append("tex").Append(CsvSplit)
-                        .Append(entry.Key).Append(CsvSplit)
-                        .Append(entry.Value.OriginalBytes.ToString(CultureInfo.InvariantCulture)).Append(CsvSplit)
-                        .Append(entry.Value.EffectiveBytes.ToString(CultureInfo.InvariantCulture)).Append(CsvSplit)
-                        .Append(EncodeStamp(entry.Value.EffectiveStamp)).Append(CsvSplit)
-                        .Append(entry.Value.UpdatedUtcTicks.ToString(CultureInfo.InvariantCulture))
-                        .AppendLine();
+                    writer.Write(MetricsVersionHeaderPrefix);
+                    writer.WriteLine(MetricsVersion);
+
+                    foreach (var entry in textureEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        WriteMetricLine(
+                            writer,
+                            "tex",
+                            entry.Key,
+                            entry.Value.OriginalBytes,
+                            entry.Value.EffectiveBytes,
+                            entry.Value.EffectiveStamp,
+                            entry.Value.UpdatedUtcTicks);
+                    }
+
+                    foreach (var entry in modelEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        WriteMetricLine(
+                            writer,
+                            "mdl",
+                            entry.Key,
+                            entry.Value.OriginalTriangles,
+                            entry.Value.EffectiveTriangles,
+                            entry.Value.EffectiveStamp,
+                            entry.Value.UpdatedUtcTicks);
+                    }
                 }
 
-                foreach (var entry in modelEntries.OrderBy(static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase))
-                {
-                    sb.Append("mdl").Append(CsvSplit)
-                        .Append(entry.Key).Append(CsvSplit)
-                        .Append(entry.Value.OriginalTriangles.ToString(CultureInfo.InvariantCulture)).Append(CsvSplit)
-                        .Append(entry.Value.EffectiveTriangles.ToString(CultureInfo.InvariantCulture)).Append(CsvSplit)
-                        .Append(EncodeStamp(entry.Value.EffectiveStamp)).Append(CsvSplit)
-                        .Append(entry.Value.UpdatedUtcTicks.ToString(CultureInfo.InvariantCulture))
-                        .AppendLine();
-                }
-
-                File.WriteAllText(_metricsCsvPath, sb.ToString());
+                File.Move(tempPath, _metricsCsvPath, overwrite: true);
                 if (generation == Volatile.Read(ref _generation))
                 {
                     Volatile.Write(ref _dirty, 0);
@@ -482,17 +490,25 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
 
         try
         {
-            var lines = File.ReadAllLines(_metricsCsvPath);
-            if (lines.Length == 0)
+            using var stream = new FileStream(
+                _metricsCsvPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                64 * 1024,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 64 * 1024);
+
+            var line = reader.ReadLine();
+            if (line is null)
             {
                 return;
             }
 
-            var startIndex = 0;
-            if (lines[0].StartsWith(MetricsVersionHeaderPrefix, StringComparison.OrdinalIgnoreCase))
+            if (line.StartsWith(MetricsVersionHeaderPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 if (!int.TryParse(
-                    lines[0].AsSpan(MetricsVersionHeaderPrefix.Length),
+                    line.AsSpan(MetricsVersionHeaderPrefix.Length),
                     NumberStyles.Integer,
                     CultureInfo.InvariantCulture,
                     out var parsedVersion)
@@ -501,70 +517,89 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
                     _logger.LogWarning("Unsupported pair performance metrics cache version in {Path}; ignoring file", _metricsCsvPath);
                     return;
                 }
-
-                startIndex = 1;
+            }
+            else
+            {
+                LoadMetricLine(line);
             }
 
-            for (var index = startIndex; index < lines.Length; index++)
+            while ((line = reader.ReadLine()) is not null)
             {
-                var line = lines[index];
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-
-                var split = line.Split(CsvSplit, StringSplitOptions.None);
-                if (split.Length < 6)
-                {
-                    continue;
-                }
-
-                var kind = split[0];
-                var hash = split[1];
-                if (string.IsNullOrWhiteSpace(hash))
-                {
-                    continue;
-                }
-
-                var stamp = DecodeStamp(split[4]);
-                _ = long.TryParse(split[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var updatedTicks);
-
-                if (string.Equals(kind, "tex", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!long.TryParse(split[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var originalBytes))
-                    {
-                        continue;
-                    }
-
-                    if (!long.TryParse(split[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var effectiveBytes))
-                    {
-                        continue;
-                    }
-
-                    _textureCache.TryAdd(hash, new TextureCacheEntry(stamp, originalBytes, effectiveBytes, updatedTicks));
-                    continue;
-                }
-
-                if (string.Equals(kind, "mdl", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!long.TryParse(split[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var originalTriangles))
-                    {
-                        continue;
-                    }
-
-                    if (!long.TryParse(split[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var effectiveTriangles))
-                    {
-                        continue;
-                    }
-
-                    _modelCache.TryAdd(hash, new ModelCacheEntry(stamp, originalTriangles, effectiveTriangles, updatedTicks));
-                }
+                LoadMetricLine(line);
             }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load pair performance metrics cache from {Path}", _metricsCsvPath);
         }
+    }
+
+    private void LoadMetricLine(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return;
+
+        var remaining = line.AsSpan();
+        if (!TryTakeField(ref remaining, out var kind)
+            || !TryTakeField(ref remaining, out var hashSpan)
+            || !TryTakeField(ref remaining, out var originalSpan)
+            || !TryTakeField(ref remaining, out var effectiveSpan)
+            || !TryTakeField(ref remaining, out var stampSpan)
+            || hashSpan.IsWhiteSpace())
+        {
+            return;
+        }
+
+        var hash = hashSpan.ToString();
+        var stamp = DecodeStamp(stampSpan);
+        _ = long.TryParse(remaining, NumberStyles.Integer, CultureInfo.InvariantCulture, out var updatedTicks);
+
+        if (!long.TryParse(originalSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out var original)
+            || !long.TryParse(effectiveSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out var effective))
+        {
+            return;
+        }
+
+        if (kind.Equals("tex", StringComparison.OrdinalIgnoreCase))
+            _textureCache.TryAdd(hash, new TextureCacheEntry(stamp, original, effective, updatedTicks));
+        else if (kind.Equals("mdl", StringComparison.OrdinalIgnoreCase))
+            _modelCache.TryAdd(hash, new ModelCacheEntry(stamp, original, effective, updatedTicks));
+    }
+
+    private static bool TryTakeField(ref ReadOnlySpan<char> remaining, out ReadOnlySpan<char> field)
+    {
+        var separator = remaining.IndexOf(CsvSplit[0]);
+        if (separator < 0)
+        {
+            field = default;
+            return false;
+        }
+
+        field = remaining[..separator];
+        remaining = remaining[(separator + 1)..];
+        return true;
+    }
+
+    private static void WriteMetricLine(
+        TextWriter writer,
+        string kind,
+        string hash,
+        long original,
+        long effective,
+        string stamp,
+        long updatedTicks)
+    {
+        writer.Write(kind);
+        writer.Write(CsvSplit);
+        writer.Write(hash);
+        writer.Write(CsvSplit);
+        writer.Write(original.ToString(CultureInfo.InvariantCulture));
+        writer.Write(CsvSplit);
+        writer.Write(effective.ToString(CultureInfo.InvariantCulture));
+        writer.Write(CsvSplit);
+        writer.Write(EncodeStamp(stamp));
+        writer.Write(CsvSplit);
+        writer.WriteLine(updatedTicks.ToString(CultureInfo.InvariantCulture));
     }
 
     private static string EncodeStamp(string stamp)
@@ -577,23 +612,35 @@ public sealed class PairPerformanceMetricsCache : IDisposable, IMediatorSubscrib
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(stamp));
     }
 
-    private static string DecodeStamp(string encoded)
+    private static string DecodeStamp(ReadOnlySpan<char> encoded)
     {
-        if (string.IsNullOrEmpty(encoded))
+        if (encoded.IsEmpty)
         {
             return string.Empty;
         }
 
+        var maximumLength = (encoded.Length / 4 * 3) + 2;
+        if (maximumLength <= 512)
+        {
+            Span<byte> bytes = stackalloc byte[maximumLength];
+            return DecodeStamp(encoded, bytes);
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(maximumLength);
         try
         {
-            var bytes = Convert.FromBase64String(encoded);
-            return Encoding.UTF8.GetString(bytes);
+            return DecodeStamp(encoded, rented);
         }
-        catch
+        finally
         {
-            return string.Empty;
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    private static string DecodeStamp(ReadOnlySpan<char> encoded, Span<byte> bytes)
+        => Convert.TryFromBase64Chars(encoded, bytes, out var written)
+            ? Encoding.UTF8.GetString(bytes[..written])
+            : string.Empty;
 
     public void Dispose()
     {

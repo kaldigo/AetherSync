@@ -7,6 +7,8 @@ namespace LightlessSync.LightlessConfiguration;
 
 public class ConfigurationSaveService : IHostedService
 {
+    private static readonly JsonSerializerOptions CompactJsonOptions = new();
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
     private readonly HashSet<IConfigService<ILightlessConfiguration>> _configsToSave = [];
     private readonly ILogger<ConfigurationSaveService> _logger;
     private readonly Lock _configSaveLock = new();
@@ -126,10 +128,22 @@ public class ConfigurationSaveService : IHostedService
         try
         {
             var current = config.Current;
-            await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(current, current.GetType(), new JsonSerializerOptions()
+            await using (var stream = new FileStream(
+                             temp,
+                             FileMode.Create,
+                             FileAccess.Write,
+                             FileShare.None,
+                             64 * 1024,
+                             FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                WriteIndented = !isTempCollections
-            })).ConfigureAwait(false);
+                await JsonSerializer.SerializeAsync(
+                        stream,
+                        current,
+                        current.GetType(),
+                        isTempCollections ? CompactJsonOptions : IndentedJsonOptions)
+                    .ConfigureAwait(false);
+            }
+
             File.Move(temp, config.ConfigurationPath, true);
             config.UpdateLastWriteTime();
             return true;

@@ -402,6 +402,9 @@ internal class PlayerDataFactory
         Task<string> getGlamourerData = _ipcManager.Glamourer.GetCharacterCustomizationAsync(playerRelatedObject.Address);
         Task<string?> getCustomizeData = _ipcManager.CustomizePlus.GetScaleAsync(playerRelatedObject.Address);
         Task<string> getHonorificTitle = _ipcManager.Honorific.GetTitle();
+        Task<string?>? getMoodlesData = objectKind == ObjectKind.Player
+            ? _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address)
+            : null;
 
         fragment.GlamourerString = await getGlamourerData.ConfigureAwait(false);
         var customizeScale = await getCustomizeData.ConfigureAwait(false);
@@ -416,7 +419,7 @@ internal class PlayerDataFactory
 
             playerFragment.HeelsData = await getHeelsOffset.ConfigureAwait(false);
 
-            playerFragment.MoodlesData = await _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address).ConfigureAwait(false) ?? string.Empty;
+            playerFragment.MoodlesData = await getMoodlesData!.ConfigureAwait(false) ?? string.Empty;
 
             playerFragment.PetNamesData = _ipcManager.PetNames.GetLocalNames();
         }

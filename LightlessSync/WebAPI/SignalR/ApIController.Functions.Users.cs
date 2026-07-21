@@ -97,6 +97,12 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
     }
 
+    public async Task<List<IncompatiblePluginDto>> GetIncompatiblePlugins()
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<List<IncompatiblePluginDto>>(nameof(GetIncompatiblePlugins)).ConfigureAwait(false);
+    }
+
     public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
     {
         if (!IsConnected || _lightlessHub is null) return;
@@ -138,18 +144,28 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<List<UserFullPairDto>>(nameof(UserGetPairedClients)).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
+        => TemporarySyncUpdateClaims(dto, CancellationToken.None);
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
     {
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncUpdateClaims), dto).ConfigureAwait(false);
+            nameof(TemporarySyncUpdateClaims), dto, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+        => TemporarySyncClearClaims(source, CancellationToken.None);
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+        TemporarySyncSource source,
+        CancellationToken cancellationToken)
     {
         CheckConnection();
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
-            nameof(TemporarySyncClearClaims), source).ConfigureAwait(false);
+            nameof(TemporarySyncClearClaims), source, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)

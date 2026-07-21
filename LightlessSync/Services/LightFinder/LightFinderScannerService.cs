@@ -168,6 +168,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
 
         _lightFinderPlateHandler.UpdateBroadcastingCids(activeCids);
         _lightFinderNativePlateHandler.UpdateBroadcastingCids(activeCids);
+        PublishBroadcastCacheChanged();
         UpdateSyncshellBroadcasts();
     }
 
@@ -193,6 +194,7 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
             }
             _lightFinderPlateHandler.UpdateBroadcastingCids([]);
             _lightFinderNativePlateHandler.UpdateBroadcastingCids([]);
+            PublishBroadcastCacheChanged();
             return;
         }
 
@@ -374,10 +376,16 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
                 await Task.Delay(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
 
                 var now = DateTime.UtcNow;
+                bool removed = false;
                 foreach (var (cid, entry) in _broadcastCache)
                 {
                     if (entry.ExpiryTime <= now)
-                        _broadcastCache.TryRemove(cid, out _);
+                        removed |= _broadcastCache.TryRemove(cid, out _);
+                }
+
+                if (removed)
+                {
+                    PublishBroadcastCacheChanged();
                 }
             }
         }
@@ -391,6 +399,23 @@ public class LightFinderScannerService : DisposableMediatorSubscriberBase
         }
 
         UpdateSyncshellBroadcasts();
+    }
+
+    private void PublishBroadcastCacheChanged()
+    {
+        if (_framework.IsInFrameworkUpdateThread)
+        {
+            Mediator.Publish(new LightfinderBroadcastCacheChangedMessage());
+            return;
+        }
+
+        _ = _framework.RunOnFrameworkThread(() =>
+        {
+            if (!_disposed)
+            {
+                Mediator.Publish(new LightfinderBroadcastCacheChangedMessage());
+            }
+        });
     }
 
     public int CountActiveBroadcasts(string? excludeHashedCid = null)

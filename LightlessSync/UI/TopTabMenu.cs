@@ -34,6 +34,8 @@ public sealed class TopTabMenu : IDisposable
     private readonly GlobalModFilterUi              _globalModFilterUi;
     private readonly Action                         _toggleCompactChat;
     private readonly Func<bool>                     _isCompactChatOpen;
+    private readonly Action                         _toggleCompactLightfinder;
+    private readonly Func<bool>                     _isCompactLightfinderOpen;
     private readonly Func<CompactUiSidebarPosition> _getCompactSidebarPosition;
 
     private readonly HashSet<string> _pendingPairRequestActions = new(StringComparer.Ordinal);
@@ -64,6 +66,8 @@ public sealed class TopTabMenu : IDisposable
         ITextureProvider textureProvider,
         Action toggleCompactChat,
         Func<bool> isCompactChatOpen,
+        Action toggleCompactLightfinder,
+        Func<bool> isCompactLightfinderOpen,
         Func<CompactUiSidebarPosition> getCompactSidebarPosition)
     {
         _lightlessMediator          = lightlessMediator;
@@ -78,6 +82,8 @@ public sealed class TopTabMenu : IDisposable
         _textureProvider            = textureProvider;
         _toggleCompactChat          = toggleCompactChat;
         _isCompactChatOpen          = isCompactChatOpen;
+        _toggleCompactLightfinder   = toggleCompactLightfinder;
+        _isCompactLightfinderOpen   = isCompactLightfinderOpen;
         _getCompactSidebarPosition  = getCompactSidebarPosition;
     }
 
@@ -92,7 +98,6 @@ public sealed class TopTabMenu : IDisposable
         None,
         Individual,
         Syncshell,
-        Lightfinder,
         GlobalModFilter,
         UserConfig,
         Settings
@@ -247,7 +252,7 @@ public sealed class TopTabMenu : IDisposable
             {
                 if (ImGui.Button(FontAwesomeIcon.Compass.ToIconString(), buttonSize))
                 {
-                    _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+                    _toggleCompactLightfinder();
                 }
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
                 {
@@ -391,6 +396,17 @@ public sealed class TopTabMenu : IDisposable
         DrawSidebarSeparator();
 
         if (DrawSidebarButton(
+            "lightfinder",
+            FontAwesomeIcon.Compass,
+            nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
+            _isCompactLightfinderOpen() && TabSelection == SelectedTab.None,
+            nearbyCount))
+        {
+            _toggleCompactLightfinder();
+        }
+        DrawSidebarSeparator();
+
+        if (DrawSidebarButton(
             "chat",
             FontAwesomeIcon.Comments,
             _chatConfigService.Current.UseCompactUiChat ? "Lightless Chat (Compact)" : "Lightless Chat",
@@ -404,17 +420,6 @@ public sealed class TopTabMenu : IDisposable
             {
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
             }
-        }
-        DrawSidebarSeparator();
-
-        if (DrawSidebarButton(
-            "lightfinder",
-            FontAwesomeIcon.Compass,
-            nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
-            false,
-            nearbyCount))
-        {
-            _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
         }
         DrawSidebarSeparator();
 

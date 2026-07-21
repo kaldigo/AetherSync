@@ -22,6 +22,7 @@ internal sealed class PairRuntimeController
         public volatile bool Initializing;
         public volatile bool Retiring;
         public volatile bool PreparingOfflineRetirement;
+        public long RetirementGeneration;
     }
 
     private readonly ILogger<PairRuntimeController> _logger;
@@ -350,6 +351,7 @@ internal sealed class PairRuntimeController
             {
                 replacedRetiredSlot = _retiredOfflineSlot;
                 _retiredOfflineSlot = detachedSlot;
+                detachedSlot.RetirementGeneration++;
                 detachedSlot.Handler.ScheduledForDeletion = true;
             }
         }
@@ -441,10 +443,11 @@ internal sealed class PairRuntimeController
 
     private void ScheduleOfflineRetirement(PairRuntimeSlot detachedSlot)
     {
+        long retirementGeneration = detachedSlot.RetirementGeneration;
         _runtimeDisposalService.ScheduleOfflineRetirement(
             _pair.UserData.UID,
             detachedSlot.Handler.Ident,
-            () => TryFinalizeRetiredOfflineSlot(detachedSlot));
+            () => TryFinalizeRetiredOfflineSlot(detachedSlot, retirementGeneration));
     }
 
     private OnlineUserIdentDto? GetOnlineState()
@@ -546,6 +549,7 @@ internal sealed class PairRuntimeController
             }
 
             _retiredOfflineSlot = null;
+            retiredSlot.RetirementGeneration++;
             retiredSlot.Retiring = false;
             retiredSlot.PreparingOfflineRetirement = false;
             retiredSlot.Handler.CancelDetachedDisposal();
@@ -557,12 +561,13 @@ internal sealed class PairRuntimeController
         return false;
     }
 
-    private void TryFinalizeRetiredOfflineSlot(PairRuntimeSlot retiredSlot)
+    private void TryFinalizeRetiredOfflineSlot(PairRuntimeSlot retiredSlot, long retirementGeneration)
     {
         PairRuntimeSlot? slotToDispose = null;
         lock (_lock)
         {
-            if (ReferenceEquals(_retiredOfflineSlot, retiredSlot))
+            if (ReferenceEquals(_retiredOfflineSlot, retiredSlot)
+                && retiredSlot.RetirementGeneration == retirementGeneration)
             {
                 _retiredOfflineSlot = null;
                 slotToDispose = retiredSlot;

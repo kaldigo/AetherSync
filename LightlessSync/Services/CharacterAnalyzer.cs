@@ -23,6 +23,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
     private readonly XivDataAnalyzer _xivDataAnalyzer;
     private readonly Dictionary<ObjectKind, List<FileReplacementData>> _currentFileReplacements = [];
     private readonly Dictionary<ObjectKind, List<LocalFileReplacementData>> _currentLocalFileReplacements = [];
+    private readonly SemaphoreSlim _baseAnalysisGate = new(1, 1);
     private CancellationTokenSource? _analysisCts;
     private CancellationTokenSource _baseAnalysisCts = new();
     private CharacterAnalysisSummary _latestSummary = CharacterAnalysisSummary.Empty;
@@ -124,7 +125,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
     public void Dispose()
     {
         _analysisCts.CancelDispose();
-        _baseAnalysisCts.Dispose();
+        _baseAnalysisCts.CancelDispose();
     }
 
     public async Task UpdateFileEntriesAsync(IEnumerable<string> filePaths, CancellationToken token, bool force = false)
@@ -197,8 +198,19 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
 
         _baseAnalysisCts = _baseAnalysisCts.CancelRecreate();
         var token = _baseAnalysisCts.Token;
-        _ = Task.Run(async () =>
+        _ = Task.Run(() => ProcessLocalCharacterDataSnapshotUpdateAsync(message, token));
+    }
+
+    private async Task ProcessLocalCharacterDataSnapshotUpdateAsync(
+        LocalCharacterDataSnapshotUpdatedMessage message,
+        CancellationToken token)
+    {
+        var enteredGate = false;
+        try
         {
+            await _baseAnalysisGate.WaitAsync(token).ConfigureAwait(false);
+            enteredGate = true;
+
             var snapshot = _localCharacterDataSnapshotProvider.CurrentSnapshot;
             var fileReplacements = snapshot?.FileReplacements ?? EmptyFileReplacements;
             var localFileReplacements = _localCharacterDataSnapshotProvider.CurrentLocalFileReplacements;
@@ -210,7 +222,22 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             }
 
             await ApplyChangedObjectFileStateAsync(fileReplacements, localFileReplacements, message.ChangedObjectKinds, token).ConfigureAwait(false);
-        }, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            Logger.LogTrace("Character analysis refresh superseded by a newer snapshot");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to refresh character analysis from the local snapshot");
+        }
+        finally
+        {
+            if (enteredGate)
+            {
+                _baseAnalysisGate.Release();
+            }
+        }
     }
 
     private static string NormalizePathForCompare(string path)
@@ -346,6 +373,8 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             }
         }
 
+        token.ThrowIfCancellationRequested();
+
         _currentFileReplacements.Clear();
         foreach (var (objectKind, replacements) in nextFileReplacements)
         {
@@ -436,19 +465,8 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             changedReplacements = [.. replacementCopy];
         }
 
-        if (replacementCopy.Count == 0)
-        {
-            _currentFileReplacements.Remove(objectKind);
-            _currentLocalFileReplacements.Remove(objectKind);
-        }
-        else
-        {
-            _currentFileReplacements[objectKind] = replacementCopy;
-            _currentLocalFileReplacements[objectKind] = localReplacementCopy;
-        }
-
         var analysisByEntryKey = LastAnalysis.TryGetValue(objectKind, out var existingAnalysis)
-            ? existingAnalysis
+            ? new Dictionary<string, FileDataEntry>(existingAnalysis, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, FileDataEntry>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var removedHash in previousGroups.Keys)
@@ -471,6 +489,19 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
             {
                 analysisByEntryKey[entryKey] = rebuiltEntry;
             }
+        }
+
+        token.ThrowIfCancellationRequested();
+
+        if (replacementCopy.Count == 0)
+        {
+            _currentFileReplacements.Remove(objectKind);
+            _currentLocalFileReplacements.Remove(objectKind);
+        }
+        else
+        {
+            _currentFileReplacements[objectKind] = replacementCopy;
+            _currentLocalFileReplacements[objectKind] = localReplacementCopy;
         }
 
         if (analysisByEntryKey.Count == 0)
@@ -501,11 +532,6 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                 .ConfigureAwait(false))
                 .ToList();
 
-            if (fileCacheEntries.Count == 0)
-            {
-                continue;
-            }
-
             if (activeReplacementsByHash.TryGetValue(fileEntry.Hash, out var activeReplacements))
             {
                 foreach (var activeReplacement in activeReplacements)
@@ -525,6 +551,11 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
                             token).ConfigureAwait(false);
                 }
 
+                continue;
+            }
+
+            if (fileCacheEntries.Count == 0)
+            {
                 continue;
             }
 
@@ -550,7 +581,9 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
     {
         token.ThrowIfCancellationRequested();
 
-        var resolved = filePaths.FirstOrDefault() ?? fileCacheEntries[0].ResolvedFilepath;
+        var resolved = filePaths.FirstOrDefault()
+            ?? fileCacheEntries.FirstOrDefault()?.ResolvedFilepath
+            ?? string.Empty;
 
         var extWithDot = Path.GetExtension(resolved);
         var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
@@ -568,9 +601,9 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         }
 
         long orig = 0, comp = 0;
-        var first = fileCacheEntries[0];
-        if (first.Size > 0) orig = first.Size.Value;
-        if (first.CompressedSize > 0) comp = first.CompressedSize.Value;
+        var first = fileCacheEntries.FirstOrDefault();
+        if (first?.Size > 0) orig = first.Size.Value;
+        if (first?.CompressedSize > 0) comp = first.CompressedSize.Value;
         if (orig <= 0 && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
         {
             orig = new FileInfo(resolved).Length;
@@ -663,7 +696,7 @@ public sealed class CharacterAnalyzer : MediatorSubscriberBase, IDisposable
         ];
     }
 
-    private static List<string> BuildDistinctFilePaths(
+    internal static List<string> BuildDistinctFilePaths(
         IReadOnlyList<string>? activePaths,
         IReadOnlyCollection<FileCacheEntity> fileCacheEntries)
     {

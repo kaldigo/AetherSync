@@ -61,6 +61,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             => new(null, false, false);
     }
 
+    private sealed record RetiredPair(Pair Pair, DateTime ExpiresAt);
+
     private sealed class PairRuntimeRegistry
     {
         private sealed class RuntimeEntry
@@ -288,6 +290,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
     private readonly ConcurrentDictionary<string, byte> _pendingFrameworkRuntimeActivationSet = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingPresenceState> _pendingPresenceByUid = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RetiredPair> _retiredPairsByUid = new(StringComparer.Ordinal);
     private bool _bufferOnlineDuringBootstrap;
     private PairRegistryState _registryState;
     private Pair? _lastAddedUser;
@@ -445,6 +448,41 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     internal IEnumerable<Pair> EnumeratePairs()
         => Volatile.Read(ref _registryState).AllPairs;
 
+    internal Pair[] SnapshotPairsForRuntimeCleanup()
+    {
+        lock (_registryStateLock)
+        {
+            return
+            [
+                .. _registryState.AllPairs,
+                .. _retiredPairsByUid.Values.Select(static retired => retired.Pair),
+            ];
+        }
+    }
+
+    internal Pair? GetPairForRuntimeCleanup(string uid)
+    {
+        lock (_registryStateLock)
+        {
+            if (_registryState.PairsByUid.TryGetValue(uid, out var pair))
+            {
+                return pair;
+            }
+
+            return _retiredPairsByUid.TryGetValue(uid, out var retired) ? retired.Pair : null;
+        }
+    }
+
+    internal Pair? GetPairForRuntimeCleanupByIdent(string ident)
+    {
+        if (_runtimeRegistry.TryGetOnlinePairByIdent(ident, out var pair))
+        {
+            return pair;
+        }
+
+        return SnapshotPairsForRuntimeCleanup().FirstOrDefault(candidate => candidate.MatchesKnownIdent(ident));
+    }
+
     private bool ContainsPair(UserData user)
         => Volatile.Read(ref _registryState).PairsByUid.ContainsKey(user.UID);
 
@@ -503,7 +541,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             if (!ContainsPair(dto.User))
             {
-                pairToFlush = _pairFactory.Create(new UserFullPairDto(
+                pairToFlush = RestoreOrCreatePairUnsafe(new UserFullPairDto(
                     dto.User,
                     IndividualPairStatus.None,
                     [dto.Group.GID],
@@ -632,10 +670,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     continue;
                 }
 
-                if (!preparation.PreparedPairsByUid.TryGetValue(userPair.User.UID, out var createdPair))
-                {
-                    createdPair = _pairFactory.Create(userPair);
-                }
+                preparation.PreparedPairsByUid.TryGetValue(userPair.User.UID, out var preparedPair);
+                Pair createdPair = RestoreOrCreatePairUnsafe(userPair, preparedPair);
 
                 nextPairsByUid[userPair.User.UID] = createdPair;
                 pairsToFlush.Add(createdPair);
@@ -661,6 +697,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 }
 
                 _runtimeRegistry.MarkOffline(pair, pair.Ident);
+                RetainDisconnectedPairUnsafe(pair);
                 AddOfflinePair(pair);
                 ClearLastAddedUserUnsafe(removedUid);
 
@@ -795,7 +832,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             shouldFlushPending = !ContainsPair(dto.User);
             if (shouldFlushPending)
             {
-                pair = _pairFactory.Create(dto);
+                pair = RestoreOrCreatePairUnsafe(new UserFullPairDto(
+                    dto.User,
+                    dto.IndividualPairStatus,
+                    [],
+                    dto.OwnPermissions,
+                    dto.OtherPermissions));
                 AddPairToRegistryStateUnsafe(pair);
             }
             else
@@ -854,6 +896,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         bool added = false;
         bool removed = false;
         bool becameConnected = false;
+        bool temporaryStateChanged = false;
+        bool effectivePermissionsChanged = false;
+        bool userDataChanged = false;
         bool wasEffectivelyPaused = false;
         bool effectivePaused = false;
         lock (_registryStateLock)
@@ -865,13 +910,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                pair = _pairFactory.Create(new UserFullPairDto(
+                pair = RestoreOrCreatePairUnsafe(new UserFullPairDto(
                     dto.User.User,
                     IndividualPairStatus.None,
                     [],
                     dto.OwnPermissions,
                     dto.OtherPermissions));
-                pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                temporaryStateChanged = pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                effectivePermissionsChanged = true;
                 AddPairToRegistryStateUnsafe(pair);
                 added = true;
                 becameConnected = true;
@@ -882,13 +928,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 becameConnected = !pair.HasTemporaryConnection && dto.Sources != TemporarySyncSource.None;
                 if (!pair.HasPersistentConnection)
                 {
-                    pair.UpdateUserData(dto.User.User);
+                    userDataChanged = pair.UserData != dto.User.User;
+                    if (userDataChanged)
+                    {
+                        pair.UpdateUserData(dto.User.User);
+                    }
                 }
-                pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                UserPermissions previousOwnPermissions = pair.UserPair.OwnPermissions;
+                UserPermissions previousOtherPermissions = pair.UserPair.OtherPermissions;
+                temporaryStateChanged = pair.SetTemporaryState(dto.Sources, dto.OwnPermissions, dto.OtherPermissions);
+                effectivePermissionsChanged = previousOwnPermissions != pair.UserPair.OwnPermissions
+                    || previousOtherPermissions != pair.UserPair.OtherPermissions;
                 if (!pair.HasAnyConnection())
                 {
-                    MarkPairOfflineInternal(pair);
-                    RemovePairFromRegistryStateUnsafe(pair);
+                    RetireDisconnectedPairUnsafe(pair);
                     removed = true;
                 }
             }
@@ -905,22 +958,31 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        var pauseTransition = pair.SetRuntimePaused(effectivePaused);
+        if (!added && !temporaryStateChanged && !userDataChanged && pair.IsOnline)
+        {
+            return;
+        }
+
+        Task pauseTransition = added || effectivePermissionsChanged
+            ? pair.SetRuntimePaused(effectivePaused)
+            : Task.CompletedTask;
         if (added)
         {
             FlushPendingInboundUpdates(pair);
             ApplyPendingPresenceState(pair);
         }
 
-        if (dto.Sources != TemporarySyncSource.None && !effectivePaused && (added || !pair.IsOnline))
+        bool becameOnline = dto.Sources != TemporarySyncSource.None && !effectivePaused && (added || !pair.IsOnline);
+        if (becameOnline)
         {
             ApplyOnlineState(pair, dto.User, sendNotification: false);
         }
 
-        if (!effectivePaused)
+        bool newTemporaryConnection = becameConnected && !pair.HasPersistentConnection;
+        if (!effectivePaused && (added || effectivePermissionsChanged || newTemporaryConnection || becameOnline))
         {
             pair.ApplyLastReceivedDataAfterRuntimeTransition(pauseTransition);
-            if (becameConnected || wasEffectivelyPaused)
+            if (newTemporaryConnection || wasEffectivelyPaused)
             {
                 RequestOutboundFullResendIfVisible(pair, "temporary pair permissions changed");
             }
@@ -1104,8 +1166,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
                 if (!pair.HasAnyConnection())
                 {
-                    MarkPairOfflineInternal(pair);
-                    RemovePairFromRegistryStateUnsafe(pair);
+                    RetireDisconnectedPairUnsafe(pair);
                 }
                 else
                 {
@@ -1130,8 +1191,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 {
                     if (!pair.HasAnyConnection())
                     {
-                        MarkPairOfflineInternal(pair);
-                        RemovePairFromRegistryStateUnsafe(pair);
+                        RetireDisconnectedPairUnsafe(pair);
                     }
                     else
                     {
@@ -1164,8 +1224,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 pair.SetPersistentIndividualStatus(IndividualPairStatus.None);
                 if (!pair.HasAnyConnection())
                 {
-                    MarkPairOfflineInternal(pair);
-                    RemovePairFromRegistryStateUnsafe(pair);
+                    RetireDisconnectedPairUnsafe(pair);
                 }
                 else
                 {
@@ -1433,6 +1492,10 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         _snapshotRefreshCts.Dispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;
         DisposePairs();
+        lock (_registryStateLock)
+        {
+            _retiredPairsByUid.Clear();
+        }
     }
 
     private void DalamudContextMenuOnMenuOpened(IMenuOpenedArgs args)
@@ -1852,6 +1915,33 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         ReplaceRegistryStateUnsafe(new(pairsByUid, allPairs, directPairs, groupPairs, pairsWithGroups, groupsByGid));
+    }
+
+    private Pair RestoreOrCreatePairUnsafe(UserFullPairDto userPair, Pair? preparedPair = null)
+    {
+        if (_retiredPairsByUid.Remove(userPair.User.UID, out var retiredPair)
+            && retiredPair.ExpiresAt > DateTime.UtcNow)
+        {
+            Logger.LogDebug("Restoring recently disconnected pair {uid}", userPair.User.UID);
+            retiredPair.Pair.UpdatePersistentPair(userPair);
+            return retiredPair.Pair;
+        }
+
+        return preparedPair ?? _pairFactory.Create(userPair);
+    }
+
+    private void RetireDisconnectedPairUnsafe(Pair pair)
+    {
+        MarkPairOfflineInternal(pair);
+        RemovePairFromRegistryStateUnsafe(pair);
+        RetainDisconnectedPairUnsafe(pair);
+    }
+
+    private void RetainDisconnectedPairUnsafe(Pair pair)
+    {
+        _retiredPairsByUid[pair.UserData.UID] = new(
+            pair,
+            DateTime.UtcNow.Add(PairRuntimeDisposalService.OfflineRetirementGracePeriod));
     }
 
     private void RemovePairFromRegistryStateUnsafe(Pair pair)
@@ -2298,10 +2388,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private bool RemovePairCompletelyUnsafe(string uid)
     {
         RemovePendingPresenceState(uid);
+        bool removedRetiredPair = _retiredPairsByUid.Remove(uid);
 
         if (!TryGetPairByUid(uid, out var pair))
         {
-            return false;
+            return removedRetiredPair;
         }
 
         MarkPairOfflineInternal(pair);
@@ -2777,6 +2868,16 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         _nextRuntimeCleanupAt = now.Add(RuntimeCleanupInterval);
+        lock (_registryStateLock)
+        {
+            foreach (string uid in _retiredPairsByUid
+                         .Where(entry => entry.Value.ExpiresAt <= now)
+                         .Select(static entry => entry.Key)
+                         .ToArray())
+            {
+                _retiredPairsByUid.Remove(uid);
+            }
+        }
 
         _ = Task.Run(() =>
         {

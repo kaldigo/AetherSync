@@ -30,14 +30,22 @@ internal sealed class PairRelationshipState
     public void SetPersistentOther(UserPermissions permissions)
         => _persistentOtherPermissions = permissions;
 
-    public void SetTemporary(
+    public bool SetTemporary(
         TemporarySyncSource sources,
         UserPermissions ownPermissions,
         UserPermissions otherPermissions)
     {
+        if (TemporarySources == sources
+            && _temporaryOwnPermissions == ownPermissions
+            && _temporaryOtherPermissions == otherPermissions)
+        {
+            return false;
+        }
+
         TemporarySources = sources;
         _temporaryOwnPermissions = ownPermissions;
         _temporaryOtherPermissions = otherPermissions;
+        return true;
     }
 
     public (UserPermissions Own, UserPermissions Other) GetEffectivePermissions(bool hasPersistentConnection)

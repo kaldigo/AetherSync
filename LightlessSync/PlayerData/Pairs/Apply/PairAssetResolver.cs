@@ -213,14 +213,16 @@ internal sealed class PairAssetResolver
                         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
                         {
                             hashState.UpdateSourcePath(string.Empty);
-                            if (!TryResolveDerivedTexturePath(hash, item, out sourcePath)
-                                && !TryResolveActualCachePath(hashState, hash, item, out sourcePath))
+                            if (!TryResolveDerivedTexturePath(hash, item, out sourcePath))
                             {
-                                MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
-                                continue;
-                            }
+                                if (!TryResolveActualCachePath(hashState, hash, item, out sourcePath))
+                                {
+                                    MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
+                                    continue;
+                                }
 
-                            hashState.UpdateSourcePath(sourcePath);
+                                hashState.UpdateSourcePath(sourcePath);
+                            }
                         }
 
                         var resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, sourcePath, item, out var isMissing);

@@ -3453,7 +3453,7 @@ public sealed class ZoneChatUi : WindowMediatorSubscriberBase
 
         if (ImGui.IsItemClicked())
         {
-            Mediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+            Mediator.Publish(new OpenCompactLightfinderPanelMessage());
         }
         if (ImGui.IsItemHovered())
         {

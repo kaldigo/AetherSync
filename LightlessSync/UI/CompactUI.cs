@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
@@ -16,6 +17,7 @@ using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization;
+using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -59,6 +61,13 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private readonly record struct TagMemberSet(string Name, IReadOnlySet<string> Members);
 
+    private enum CompactMainSection
+    {
+        Pairs,
+        Chat,
+        Lightfinder,
+    }
+
     #region Services
 
     private readonly ApiController _apiController;
@@ -70,6 +79,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly FileUploadManager _fileTransferManager;
     private readonly IpcManager _ipcManager;
     private readonly LightFinderService _broadcastService;
+    private readonly LightFinderPlayerService _lightFinderPlayerService;
+    private readonly LightFinderSyncshellService _lightFinderSyncshellService;
+    private readonly LightFinderPlayerRowRenderer _lightFinderPlayerRowRenderer;
+    private readonly LightFinderSyncshellRowRenderer _lightFinderSyncshellRowRenderer;
     private readonly ChatConfigService _chatConfigService;
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
@@ -81,6 +94,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly IdDisplayHandler _idDisplayHandler;
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
+    private readonly LightFinderPanel _lightFinderPanel;
     private readonly OAuth2StatusPanel _oauthPanel;
 
     #endregion
@@ -120,7 +134,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private bool _showModalForUserAddition;
     private float _footerPartHeight;
     private bool _hasFooterPartHeight;
-    private bool _showCompactChat;
+    private CompactMainSection _mainSection;
     private bool _wasOpen;
     private float _windowContentWidth;
     private readonly UiFormattedTextCache _formattedTextCache = new();
@@ -163,6 +177,11 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         LightFinderScannerService lightFinderScannerService,
         ChatConfigService chatConfigService,
         ZoneChatUi zoneChatUi,
+        LightFinderPanel lightFinderPanel,
+        LightFinderPlayerService lightFinderPlayerService,
+        LightFinderSyncshellService lightFinderSyncshellService,
+        LightFinderPlayerRowRenderer lightFinderPlayerRowRenderer,
+        LightFinderSyncshellRowRenderer lightFinderSyncshellRowRenderer,
         TextureProcessingQueue textureProcessingQueue,
         ModelProcessingQueue modelProcessingQueue,
         ITextureProvider textureProvider,
@@ -193,6 +212,11 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _broadcastService = broadcastService;
         _dalamudUtilService = dalamudUtilService;
         _zoneChatUi = zoneChatUi;
+        _lightFinderPanel = lightFinderPanel;
+        _lightFinderPlayerService = lightFinderPlayerService;
+        _lightFinderSyncshellService = lightFinderSyncshellService;
+        _lightFinderPlayerRowRenderer = lightFinderPlayerRowRenderer;
+        _lightFinderSyncshellRowRenderer = lightFinderSyncshellRowRenderer;
         _oauthPanel = oauthPanel;
         _tabMenu = new TopTabMenu(
             Mediator,
@@ -207,6 +231,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             textureProvider,
             ToggleCompactChat,
             IsCompactChatOpen,
+            ToggleCompactLightfinder,
+            IsCompactLightfinderOpen,
             GetCompactSidebarPosition);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
@@ -243,8 +269,15 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             }
 
             IsOpen = true;
-            _showCompactChat = true;
+            _mainSection = CompactMainSection.Chat;
             _zoneChatUi.IsOpen = false;
+        });
+        Mediator.Subscribe<OpenCompactLightfinderPanelMessage>(this, _ =>
+        {
+            IsOpen = true;
+            _mainSection = CompactMainSection.Lightfinder;
+            _zoneChatUi.IsOpen = false;
+            _lightFinderPanel.Open();
         });
         Mediator.Subscribe<DownloadStartedMessage>(this, msg =>
         {
@@ -271,6 +304,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<SoundActivityChangedMessage>(this, _ => InvalidatePairListForSoundActivity());
         Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<LightfinderNearbyPlayersChangedMessage>(this, _ =>
+            InvalidateLightfinderPairList(_configService.Current.ShowLightfinderPlayersInPairList));
+        Mediator.Subscribe<LightfinderNearbySyncshellsChangedMessage>(this, _ =>
+            InvalidateLightfinderPairList(_configService.Current.ShowLightfinderSyncshellsInPairList));
 
         _characterAnalyzer = characterAnalyzer;
         _playerPerformanceConfig = playerPerformanceConfig;
@@ -311,7 +348,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         if (_apiController.ServerState is ServerState.Connected)
         {
             var pairSnapshot = _pairUiService.GetSnapshot();
-            RefreshPairListIfNeeded(pairSnapshot);
 
             _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
             _animatedHeader.EnableBottomGradient = true;
@@ -324,10 +360,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             if (!_chatConfigService.Current.UseCompactUiChat)
             {
-                _showCompactChat = false;
+                if (_mainSection == CompactMainSection.Chat)
+                {
+                    _mainSection = CompactMainSection.Pairs;
+                }
             }
 
-            EnsurePairListUpToDate(pairSnapshot);
             Vector2 sidebarRailWindowPos;
             Vector2 sidebarRailWindowSize;
             var bodyHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
@@ -366,6 +404,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             selune.DrawHighlightOnly(deltaTime);
         }
 
+        _lightFinderSyncshellRowRenderer.ProcessJoinRequest();
         ProcessFocusTracker();
 
         var lastAddedPair = _pairUiService.GetLastAddedPair();
@@ -449,6 +488,14 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
 
         InvalidatePairList();
+    }
+
+    private void InvalidateLightfinderPairList(bool visible)
+    {
+        if (visible)
+        {
+            InvalidatePairList();
+        }
     }
 
     private void RefreshPairList(PairCollectionView snapshot)
@@ -592,12 +639,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             var contentMinY = ImGui.GetWindowPos().Y + ImGui.GetWindowContentRegionMin().Y;
             var gradientTop = MathF.Max(contentMinY, ImGui.GetCursorScreenPos().Y - style.ItemSpacing.Y + gradientInset);
 
-            using (ImRaii.PushId("compact-main-controls"))
-            {
-                _tabMenu.DrawMainControls(_windowContentWidth);
-            }
-
-            if (_showCompactChat)
+            if (_mainSection == CompactMainSection.Chat)
             {
                 ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
                 using (ImRaii.PushId("compact-chat-panel")) DrawCompactChatPanel();
@@ -607,8 +649,26 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 _footerPartHeight = 0f;
                 _hasFooterPartHeight = true;
             }
+            else if (_mainSection == CompactMainSection.Lightfinder)
+            {
+                ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
+                using (ImRaii.PushId("compact-lightfinder-panel")) DrawCompactLightfinderPanel();
+                var panelBottom = ImGui.GetCursorScreenPos().Y;
+                var gradientBottom = MathF.Max(gradientTop, panelBottom - style.ItemSpacing.Y - gradientInset);
+                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
+                _footerPartHeight = 0f;
+                _hasFooterPartHeight = true;
+            }
             else
             {
+                RefreshPairListIfNeeded(pairSnapshot);
+                EnsurePairListUpToDate(pairSnapshot);
+
+                using (ImRaii.PushId("compact-main-controls"))
+                {
+                    _tabMenu.DrawMainControls(_windowContentWidth);
+                }
+
                 _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
 
                 ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
@@ -762,7 +822,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     }
 
     private bool IsCompactChatOpen()
-        => _showCompactChat;
+        => _mainSection == CompactMainSection.Chat;
 
     private void ToggleCompactChat()
     {
@@ -771,10 +831,35 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        _showCompactChat = !_showCompactChat;
-        if (_showCompactChat)
+        _mainSection = _mainSection == CompactMainSection.Chat ? CompactMainSection.Pairs : CompactMainSection.Chat;
+        if (_mainSection == CompactMainSection.Chat)
         {
             _zoneChatUi.IsOpen = false;
+        }
+    }
+
+    private void DrawCompactLightfinderPanel()
+    {
+        float availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
+        using var panel = ImRaii.Child("compact_lightfinder_content", new Vector2(-1f, availableHeight), false);
+        if (panel)
+        {
+            _lightFinderPanel.Draw();
+        }
+    }
+
+    private bool IsCompactLightfinderOpen()
+        => _mainSection == CompactMainSection.Lightfinder;
+
+    private void ToggleCompactLightfinder()
+    {
+        _mainSection = _mainSection == CompactMainSection.Lightfinder
+            ? CompactMainSection.Pairs
+            : CompactMainSection.Lightfinder;
+        if (_mainSection == CompactMainSection.Lightfinder)
+        {
+            _zoneChatUi.IsOpen = false;
+            _lightFinderPanel.Open();
         }
     }
 
@@ -856,7 +941,9 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        var obj = analysisSummary.FirstObjectWithEntries;
+        var obj = analysisSummary.Objects.TryGetValue(ObjectKind.Player, out var playerSummary)
+            ? playerSummary
+            : analysisSummary.FirstObjectWithEntries;
         if (!obj.HasEntries)
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1122,7 +1209,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             }
 
             if (clicked)
-                _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+                ToggleCompactLightfinder();
         }
 
         // Warning threshold icon (next to lightfinder or UID text)

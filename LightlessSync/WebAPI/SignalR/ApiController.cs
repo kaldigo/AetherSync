@@ -520,10 +520,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 _connectionDto = await GetConnectionDto().ConfigureAwait(false);
 
-                ClearFailureRecord();
-                ServerState = ServerState.Connected;
-                OnConnected?.Invoke();
-
                 var currentClientVer = Assembly.GetExecutingAssembly().GetName().Version!;
 
                 if (_connectionDto.ServerVersion != ILightlessHub.ApiVersion)
@@ -539,6 +535,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     await StopConnectionAsync(ServerState.VersionMisMatch).ConfigureAwait(false);
                     return;
                 }
+
+                ClearFailureRecord();
+                ServerState = ServerState.Connected;
+                OnConnected?.Invoke();
 
                 if (_connectionDto.CurrentClientVersion > currentClientVer)
                 {
@@ -580,6 +580,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 }
 
                 await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                Mediator.Publish(new ConnectedMessage(_connectionDto));
             }
             catch (OperationCanceledException)
             {
@@ -701,17 +702,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
     }
 
-    public Task<ConnectionDto> GetConnectionDto() => GetConnectionDtoAsync(true);
+    public Task<ConnectionDto> GetConnectionDto()
+        => _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto));
 
     public Task ShutdownAsync(ServerState state = ServerState.Disconnected)
         => StopConnectionAsync(state);
-
-    public async Task<ConnectionDto> GetConnectionDtoAsync(bool publishConnected)
-    {
-        var dto = await _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto)).ConfigureAwait(false);
-        if (publishConnected) Mediator.Publish(new ConnectedMessage(dto));
-        return dto;
-    }
 
     protected override void Dispose(bool disposing)
     {
@@ -1055,7 +1050,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         try
         {
             InitializeApiHooks();
-            _connectionDto = await GetConnectionDtoAsync(publishConnected: false).ConfigureAwait(false);
+            _connectionDto = await GetConnectionDto().ConfigureAwait(false);
             if (_connectionDto.ServerVersion != ILightlessHub.ApiVersion)
             {
                 await StopConnectionAsync(ServerState.VersionMisMatch).ConfigureAwait(false);

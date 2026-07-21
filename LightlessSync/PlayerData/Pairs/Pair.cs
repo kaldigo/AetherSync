@@ -690,13 +690,18 @@ public class Pair
         RefreshEffectivePermissions();
     }
 
-    internal void SetTemporaryState(
+    internal bool SetTemporaryState(
         TemporarySyncSource sources,
         UserPermissions ownPermissions,
         UserPermissions otherPermissions)
     {
-        _relationships.SetTemporary(sources, ownPermissions, otherPermissions);
+        if (!_relationships.SetTemporary(sources, ownPermissions, otherPermissions))
+        {
+            return false;
+        }
+
         RefreshEffectivePermissions();
+        return true;
     }
 
     internal void ClearPersistentConnection()

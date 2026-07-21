@@ -2185,9 +2185,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         Dictionary<string, DownloadFileTransfer> transfers = new(hashes.Count, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, DownloadFileTransfer> fetchedTransfers = new(StringComparer.OrdinalIgnoreCase);
         List<string> missingHashes = new(hashes.Count);
-        var (xubc7TextureHashes, xubc7CacheSatisfiedHashes) = ShouldRequestXubc7DerivedMetadata()
-            ? BuildXubc7TextureHashSets(fileReplacement)
-            : (null, null);
+        var xubc7TextureHashes = ShouldRequestXubc7DerivedMetadata()
+            ? BuildXubc7TextureOnlyHashSet(fileReplacement)
+            : null;
         var shouldResolvePending = false;
 
         foreach (var hash in hashes)
@@ -2217,8 +2217,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (xubc7CacheSatisfiedHashes is not null
-                && xubc7CacheSatisfiedHashes.Contains(hash)
+            if (xubc7TextureHashes is not null
+                && xubc7TextureHashes.Contains(hash)
                 && _textureDerivedCacheService.HasUsableXubc7Texture(hash))
             {
                 shouldResolvePending = true;
@@ -3551,11 +3551,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         => _orchestrator.SupportsXubc7DerivedDownload
             && _textureDerivedCacheService.ShouldRequestXubc7Downloads;
 
-    private static (HashSet<string>? MetadataHashes, HashSet<string>? CacheSatisfiedHashes) BuildXubc7TextureHashSets(
+    internal static HashSet<string>? BuildXubc7TextureOnlyHashSet(
         IReadOnlyList<FileReplacementData> fileReplacement)
     {
-        HashSet<string>? metadataHashes = null;
-        HashSet<string>? mixedUseHashes = null;
+        HashSet<string>? textureHashes = null;
+        HashSet<string>? nonTextureHashes = null;
         foreach (var replacement in fileReplacement)
         {
             if (replacement == null || string.IsNullOrWhiteSpace(replacement.Hash))
@@ -3565,29 +3565,28 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
             if (IsTextureReplacement(replacement))
             {
-                metadataHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                metadataHashes.Add(replacement.Hash);
+                textureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                textureHashes.Add(replacement.Hash);
             }
 
             if (!IsOnlyTextureReplacement(replacement))
             {
-                mixedUseHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                mixedUseHashes.Add(replacement.Hash);
+                nonTextureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                nonTextureHashes.Add(replacement.Hash);
             }
         }
 
-        if (metadataHashes is null)
+        if (textureHashes is null)
         {
-            return (null, null);
+            return null;
         }
 
-        var cacheSatisfiedHashes = new HashSet<string>(metadataHashes, StringComparer.OrdinalIgnoreCase);
-        if (mixedUseHashes is not null)
+        if (nonTextureHashes is not null)
         {
-            cacheSatisfiedHashes.ExceptWith(mixedUseHashes);
+            textureHashes.ExceptWith(nonTextureHashes);
         }
 
-        return (metadataHashes, cacheSatisfiedHashes.Count == 0 ? null : cacheSatisfiedHashes);
+        return textureHashes.Count == 0 ? null : textureHashes;
     }
 
     private static bool IsTextureReplacement(FileReplacementData replacement)
