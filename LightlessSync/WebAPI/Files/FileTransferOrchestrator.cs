@@ -1,6 +1,6 @@
-using LightlessSync.LightlessConfiguration;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Routes;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
@@ -10,7 +10,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
-using System.Reflection;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -21,13 +20,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
     private readonly Lock _forbiddenTransfersLock = new();
-    private readonly Lock _semaphoreModificationLock = new();
     private readonly TokenProvider _tokenProvider;
 
-    private int _availableDownloadSlots;
-    private SemaphoreSlim _downloadSemaphore;
+    private readonly PriorityDownloadSlotGate _downloadSlots;
 
-    private int CurrentlyUsedDownloadSlots => _availableDownloadSlots - _downloadSemaphore.CurrentCount;
+    private int CurrentlyUsedDownloadSlots => _downloadSlots.UsedSlots;
 
     public FileTransferOrchestrator(
         ILogger<FileTransferOrchestrator> logger,
@@ -42,8 +39,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
-        _availableDownloadSlots = Math.Max(1, lightlessConfig.Current.ParallelDownloads);
-        _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
+        _downloadSlots = new PriorityDownloadSlotGate(Math.Max(1, lightlessConfig.Current.ParallelDownloads));
 
         Mediator.Subscribe<ConnectedMessage>(this, msg =>
         {
@@ -202,41 +198,25 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// </summary>
     public void ReleaseDownloadSlot()
     {
-        try
-        {
-            _downloadSemaphore.Release();
-            Mediator.Publish(new DownloadLimitChangedMessage());
-        }
-        catch (SemaphoreFullException)
-        {
-            // ignore
-        }
+        _downloadSlots.Release();
+        Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
     /// <summary>
-    /// Wait for an available download slot asyncronously
+    /// Wait for an available download slot asyncronously. Higher-priority waiters (direct/preferred
+    /// pairs) are granted freed slots ahead of normal ones when downloads are contended.
     /// </summary>
+    /// <param name="priority">Priority tier of the requesting download.</param>
     /// <param name="token">Cancellation Token</param>
     /// <returns>Task of the slot</returns>
-    public async Task WaitForDownloadSlotAsync(CancellationToken token)
+    public async Task WaitForDownloadSlotAsync(DownloadPriority priority, CancellationToken token)
     {
-        lock (_semaphoreModificationLock)
-        {
-            var desired = Math.Max(1, _lightlessConfig.Current.ParallelDownloads);
+        // Update the max slots in case the user changed the setting while waiting for a slot
+        _downloadSlots.SetMaxSlots(Math.Max(1, _lightlessConfig.Current.ParallelDownloads));
 
-            if (_availableDownloadSlots != desired &&
-                _availableDownloadSlots == _downloadSemaphore.CurrentCount)
-            {
-                _availableDownloadSlots = desired;
+        // Wait for a download slot to become available, respecting the priority of the request
+        await _downloadSlots.WaitAsync(priority, token).ConfigureAwait(false);
 
-                var old = _downloadSemaphore;
-                _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
-
-                try { old.Dispose(); } catch { /* ignore */ }
-            }
-        }
-
-        await _downloadSemaphore.WaitAsync(token).ConfigureAwait(false);
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
@@ -264,7 +244,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             Logger.LogWarning(
                 "Calculated Bandwidth Limit is negative, returning Infinity: {value}, usedSlots={usedSlots}, limit={limit}, avail={avail}, currentCount={count}",
-                divided, usedSlots, limit, _availableDownloadSlots, _downloadSemaphore.CurrentCount);
+                divided, usedSlots, limit, _downloadSlots.MaxSlots, _downloadSlots.AvailableSlots);
             return long.MaxValue;
         }
 
@@ -448,5 +428,19 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             current = current.InnerException;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Dispose the orchestrator and release resources
+    /// </summary>
+    /// <param name="disposing"></param>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _downloadSlots.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }

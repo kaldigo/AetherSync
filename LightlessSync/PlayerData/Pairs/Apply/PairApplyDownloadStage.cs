@@ -32,6 +32,7 @@ internal sealed class PairApplyDownloadStage(
         Func<string?> GetPlayerName,
         Func<UserData> GetPrimaryUserData,
         Func<string?> GetDownloadOwnerKey,
+        Func<DownloadPriority> GetDownloadPriority,
         Func<bool> ShouldSkipDownscale,
         Func<bool> ShouldSkipDecimation,
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
@@ -217,7 +218,8 @@ internal sealed class PairApplyDownloadStage(
                         downloadToken,
                         skipDownscale: true,
                         skipDecimation: true,
-                        ownerUid: ownerKey);
+                        ownerUid: ownerKey,
+                        priority: runtime.GetDownloadPriority());
 
                     using (OperationTimingProfile.MeasureCurrent("download.execute"))
                     {

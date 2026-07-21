@@ -109,6 +109,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly BlacklistService                 _blacklist;
     private readonly SoundActivityMonitor             _soundActivityMonitor;
     private readonly PlayerPerformanceConfigService   _playerPerformanceConfigService;
+    private readonly LightlessConfigService           _lightlessConfigService;
     private readonly PlayerPerformanceService         _playerPerformanceService;
     private readonly PairProcessingLimiter            _pairProcessingLimiter;
     private readonly ServerConfigurationManager       _serverConfigManager;
@@ -359,6 +360,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _lifetime                         = lifetime;
         _fileDbManager                    = fileDbManager;
         _playerPerformanceConfigService   = playerPerformanceConfigService;
+        _lightlessConfigService           = configService;
         _playerPerformanceService         = playerPerformanceService;
         _pairProcessingLimiter            = pairProcessingLimiter;
         _serverConfigManager              = serverConfigManager;
@@ -650,6 +652,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 () => PlayerName,
                 GetPrimaryUserData,
                 GetDownloadOwnerKey,
+                GetDownloadPriority,
                 ShouldSkipTextureDownscaleForPreferredPair,
                 ShouldSkipModelDecimationForPreferredPair,
                 CreateApplyAssetResolutionSession,
@@ -740,6 +743,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _playerCustomizeId.Set(customizeId.Value);
         else
             _playerCustomizeId.Clear();
+    }
+
+    private DownloadPriority GetDownloadPriority()
+    {
+        if (!_lightlessConfigService.Current.PrioritizeDirectAndPreferredPairDownloads)
+            return DownloadPriority.Normal;
+
+        return _pair.IsDirectlyPaired || _pair.UserPair.OwnPermissions.IsSticky()
+            ? DownloadPriority.High
+            : DownloadPriority.Normal;
     }
 
     private bool ShouldSkipTextureDownscaleForPreferredPair()

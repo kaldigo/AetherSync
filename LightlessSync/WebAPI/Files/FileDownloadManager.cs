@@ -651,7 +651,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    public async Task DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null)
+    public async Task DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null, DownloadPriority priority = DownloadPriority.Normal)
     {
         var preparation = await PrepareDownloadsAsync(
             gameObject,
@@ -665,12 +665,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        await DownloadFiles(gameObject, fileReplacementDto, downloads, ct, skipDownscale, skipDecimation, ownerUid).ConfigureAwait(false);
+        await DownloadFiles(gameObject, fileReplacementDto, downloads, ct, skipDownscale, skipDecimation, ownerUid, priority).ConfigureAwait(false);
     }
 
-    public Task DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, List<DownloadFileTransfer> downloads, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null)
+    public Task DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, List<DownloadFileTransfer> downloads, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null, DownloadPriority priority = DownloadPriority.Normal)
     {
-        var session = new DownloadSession(BuildSessionKey(gameObject, ownerUid), gameObject, downloads, ownerUid);
+        var session = new DownloadSession(BuildSessionKey(gameObject, ownerUid), gameObject, downloads, ownerUid, priority);
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var request = new DownloadRequest(session, fileReplacementDto, ct, skipDownscale, skipDecimation, completion);
         return EnqueueDownloadAsync(request);
@@ -793,13 +793,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private sealed class DownloadSession
     {
-        public DownloadSession(string? sessionKey, GameObjectHandler? handler, List<DownloadFileTransfer> downloads, string? ownerUid)
+        public DownloadSession(string? sessionKey, GameObjectHandler? handler, List<DownloadFileTransfer> downloads, string? ownerUid, DownloadPriority priority)
         {
             SessionKey = sessionKey;
             Handler = handler;
             ObjectName = handler?.Name ?? "Unknown";
             Downloads = downloads;
             OwnerUid = ownerUid;
+            Priority = priority;
         }
 
         public string? SessionKey { get; }
@@ -807,6 +808,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         public string ObjectName { get; }
         public List<DownloadFileTransfer> Downloads { get; }
         public string? OwnerUid { get; }
+        public DownloadPriority Priority { get; }
         public int OwnerIndexTracked;
         public ConcurrentDictionary<string, FileDownloadStatus> Status { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, byte> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -865,9 +867,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private async ValueTask<DownloadSlotLease> AcquireSlotAsync(CancellationToken ct)
+    private async ValueTask<DownloadSlotLease> AcquireSlotAsync(DownloadPriority priority, CancellationToken ct)
     {
-        await _orchestrator.WaitForDownloadSlotAsync(ct).ConfigureAwait(false);
+        await _orchestrator.WaitForDownloadSlotAsync(priority, ct).ConfigureAwait(false);
         return new DownloadSlotLease(_orchestrator);
     }
 
@@ -1830,7 +1832,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         // the server will only wait 5s for us to start - so if the slots are all already-occupied, we can easily
         // blow past that and end up missing our shot to download.
         SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
-        await using ((await AcquireSlotAsync(ct).ConfigureAwait(false)).ConfigureAwait(false))
+        await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
         {
             SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
             await WaitForDownloadReady(transfers, requestId, ct).ConfigureAwait(false);
@@ -2925,7 +2927,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    await using ((await AcquireSlotAsync(ct).ConfigureAwait(false)).ConfigureAwait(false))
+                    await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
                     {
                         SetStatus(session, candidate.DirectUrl, DownloadStatus.Downloading);
 
@@ -3043,7 +3045,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         return;
                     }
 
-                    await using ((await AcquireSlotAsync(ct).ConfigureAwait(false)).ConfigureAwait(false))
+                    await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
                     {
                         SetStatus(session, directUrlFallback, DownloadStatus.Downloading);
                         Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, directUrlFallback);
@@ -3123,7 +3125,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             try
             {
                 SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
-                await using ((await AcquireSlotAsync(ct).ConfigureAwait(false)).ConfigureAwait(false))
+                await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
                 {
                     SetStatus(session, statusKey, DownloadStatus.Downloading);
                     await DownloadFileThrottled(

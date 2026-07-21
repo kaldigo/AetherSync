@@ -267,6 +267,7 @@ public sealed class TransfersSettingsTab
         var maxParallelDownloads = cfg.ParallelDownloads;
         var downloadDecompressionConcurrency = TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(cfg.DownloadDecompressionConcurrency);
         var maxParallelUploads = cfg.ParallelUploads;
+        var prioritizeDirectAndPreferredPairs = cfg.PrioritizeDirectAndPreferredPairDownloads;
 
         SetCardContentStart(layout.ContentStartX);
         if (UiSharedService.SliderInt("Maximum Parallel Downloads##transfer", ref maxParallelDownloads, 1, 10))
@@ -280,6 +281,23 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Controls how many download slots can be active at once.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##transfer-prioritize-direct-preferred",
+            "Prioritize direct & preferred pairs",
+            ref prioritizeDirectAndPreferredPairs,
+            value =>
+            {
+                cfg.PrioritizeDirectAndPreferredPairDownloads = value;
+                _ctx.ConfigService.Save();
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "When download slots are contended, direct pairs and pairs with preferred permissions get slots first.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);
