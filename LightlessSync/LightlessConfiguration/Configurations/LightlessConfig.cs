@@ -72,8 +72,8 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowGroupedSyncshellsInAll { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
     public bool PartySyncEnabled { get; set; } = false;
-    public bool ShowLightfinderPlayersInPairList { get; set; } = false;
-    public bool ShowLightfinderSyncshellsInPairList { get; set; } = false;
+    public bool ShowLightfinderPlayersInPairList { get; set; } = true;
+    public bool ShowLightfinderSyncshellsInPairList { get; set; } = true;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
     public bool ShowOnlineNotifications { get; set; } = false;
