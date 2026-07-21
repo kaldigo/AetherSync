@@ -72,6 +72,7 @@ public sealed class TransfersSettingsTab
                 SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
                 SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xubc7 texture"),
                 SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
+                SettingsSearchTarget.Create("Parallel transfer limits", "prioritize direct & preferred pairs"),
                 SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
                 SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
             ],
