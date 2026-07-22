@@ -4,27 +4,62 @@ namespace LightlessSync.Services.RuntimeCompatibility;
 
 internal sealed class PluginCompatibilitySource : IRuntimeCompatibilitySource, IDisposable
 {
-    private readonly IDalamudPluginInterface        _pluginInterface;
-    private readonly PluginCompatibilityDefinition  _definition;
-    private readonly Lock                           _stateLock = new();
+    private readonly IDalamudPluginInterface _pluginInterface;
+    private readonly Lock                    _stateLock = new();
 
+    private const string VerificationFailureReason =
+        "Could not verify the incompatible plugin list from the server (possible tampering)";
+
+    private IReadOnlyList<PluginCompatibilityDefinition> _definitions;
     private string? _blockReason;
+    private bool _verificationFailed;
     private int _disposed;
 
-    internal PluginCompatibilitySource(
-        IDalamudPluginInterface pluginInterface,
-        PluginCompatibilityDefinition definition)
+    internal PluginCompatibilitySource(IDalamudPluginInterface pluginInterface)
     {
         _pluginInterface = pluginInterface;
-        _definition      = definition;
+        _definitions     = PluginCompatibilityDefinitions.Baseline;
         _pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
         Refresh(notify: false);
     }
 
     public event Action<IRuntimeCompatibilitySource>? Changed;
 
-    public string Id => _definition.Id;
+    public string Id => "plugin-compatibility";
     public string? BlockReason => Volatile.Read(ref _blockReason);
+
+    internal void UpdateDefinitions(IReadOnlyList<PluginCompatibilityDefinition> definitions)
+    {
+        ArgumentNullException.ThrowIfNull(definitions);
+
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            _definitions = definitions;
+            _verificationFailed = false;
+        }
+
+        Refresh(notify: true);
+    }
+
+    internal void SetVerificationFailure()
+    {
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            _verificationFailed = true;
+        }
+
+        Refresh(notify: true);
+    }
 
     public void Dispose()
     {
@@ -49,7 +84,7 @@ internal sealed class PluginCompatibilitySource : IRuntimeCompatibilitySource, I
                 return;
             }
 
-            var next = _pluginInterface.InstalledPlugins.Any(IsConflictingPlugin) ? _definition.Reason : null;
+            var next = ResolveBlockReason();
             if (string.Equals(_blockReason, next, StringComparison.Ordinal))
             {
                 return;
@@ -64,20 +99,48 @@ internal sealed class PluginCompatibilitySource : IRuntimeCompatibilitySource, I
         }
     }
 
-    private bool IsConflictingPlugin(IExposedPlugin plugin)
+    private string? ResolveBlockReason()
+    {
+        List<string>? reasons = null;
+
+        if (_verificationFailed)
+        {
+            reasons = [VerificationFailureReason];
+        }
+
+        var installed = _pluginInterface.InstalledPlugins;
+
+        foreach (var definition in _definitions)
+        {
+            if (!installed.Any(plugin => IsConflictingPlugin(plugin, definition)))
+            {
+                continue;
+            }
+
+            reasons ??= [];
+            if (!reasons.Contains(definition.Reason, StringComparer.Ordinal))
+            {
+                reasons.Add(definition.Reason);
+            }
+        }
+
+        return reasons is { Count: > 0 } ? string.Join("; ", reasons) : null;
+    }
+
+    private static bool IsConflictingPlugin(IExposedPlugin plugin, PluginCompatibilityDefinition definition)
     {
         if (!plugin.IsLoaded)
         {
             return false;
         }
 
-        if (_definition.InternalNames.Contains(plugin.InternalName, StringComparer.OrdinalIgnoreCase))
+        if (definition.InternalNames.Contains(plugin.InternalName, StringComparer.OrdinalIgnoreCase))
         {
             return true;
         }
 
         var repositoryUrl = plugin.Manifest.RepoUrl?.TrimEnd('/');
         return repositoryUrl is not null
-            && _definition.RepositoryUrls.Contains(repositoryUrl, StringComparer.OrdinalIgnoreCase);
+            && definition.RepositoryUrls.Contains(repositoryUrl, StringComparer.OrdinalIgnoreCase);
     }
 }
