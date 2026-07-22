@@ -6,7 +6,7 @@ namespace LightlessSync.Services.RuntimeCompatibility;
 internal static class IncompatiblePluginListVerifier
 {
     private const string PublicKeySpkiBase64 =
-        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMxnbsyfwcI1ILywxHmE2tBnd2YZB2ASe64wFtMOqOmyqacnftVaDuTbViEIugAft8R8xnAL7sa4m3w9/B98t4g==";
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErFYfiHLrSe48/oTcpQCn0ll26+uAl9rqOA+S4rqO/haf16v6HO7c5jG0RMjyCaXOXxVVKBACOSw6p3IR3dKcFw==";
 
     private const long MaxClockSkewSeconds = 600;
 
