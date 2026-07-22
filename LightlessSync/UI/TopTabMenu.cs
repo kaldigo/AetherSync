@@ -33,6 +33,7 @@ public sealed class TopTabMenu : IDisposable
     private readonly CommunityBoardPromotionUi      _communityBoardPromotion;
     private readonly UiSharedService                _uiSharedService;
     private readonly ChatConfigService              _chatConfigService;
+    private readonly LightlessConfigService         _configService;
     private readonly GlobalModFilterUi              _globalModFilterUi;
     private readonly Action                         _toggleCompactChat;
     private readonly Func<bool>                     _isCompactChatOpen;
@@ -81,6 +82,7 @@ public sealed class TopTabMenu : IDisposable
         _lightFinderScannerService  = lightFinderScannerService;
         _blacklistService           = blacklistService;
         _chatConfigService          = chatConfigService;
+        _configService              = configService;
         _globalModFilterUi          = new GlobalModFilterUi(uiSharedService, configService, lightlessMediator);
         _textureProvider            = textureProvider;
         _communityBoardPromotion    = communityBoardPromotion;
@@ -426,14 +428,17 @@ public sealed class TopTabMenu : IDisposable
         }
         DrawSidebarSeparator();
 
+        var showCommunityBoardBadge = _configService.Current.ShowCommunityBoardBadge;
         if (DrawSidebarButton(
             "community_board",
             FontAwesomeIcon.Bullhorn,
             string.Empty,
             false,
-            _communityBoardPromotion.UnseenCount,
-            _communityBoardPromotion.GetAttentionIntensity(),
-            attachTooltip: false))
+            showCommunityBoardBadge ? _communityBoardPromotion.UnseenCount : 0,
+            showCommunityBoardBadge ? _communityBoardPromotion.GetAttentionIntensity() : 0f,
+            attachTooltip: false,
+            accentColor: UIColors.Get("LightlessGreen"),
+            badgeColor: UIColors.Get("LightlessGreenDefault")))
         {
             _communityBoardPromotion.Open();
         }
@@ -653,7 +658,9 @@ public sealed class TopTabMenu : IDisposable
         bool isActive,
         int badgeCount = 0,
         float attention = 0f,
-        bool attachTooltip = true)
+        bool attachTooltip = true,
+        Vector4? accentColor = null,
+        Vector4? badgeColor = null)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var buttonSize = GetSidebarButtonSize();
@@ -663,6 +670,8 @@ public sealed class TopTabMenu : IDisposable
         var rounding = 10f * scale;
         var iconText = _uiSharedService.GetIconText(icon);
         var iconSize = _uiSharedService.GetIconSize(icon);
+        var accent = accentColor ?? UIColors.Get("LightlessPurple");
+        var accentActive = accentColor ?? UIColors.Get("LightlessPurpleActive");
 
         using var pushId = ImRaii.PushId(id);
         ImGui.SetCursorPosX(contentMinX + buttonOffsetX);
@@ -676,16 +685,18 @@ public sealed class TopTabMenu : IDisposable
         if (isActive)
         {
             fillColor = hovered
-                ? UIColors.Get("LightlessPurpleActive").WithAlpha(0.36f)
-                : UIColors.Get("LightlessPurple").WithAlpha(0.24f);
+                ? accentActive.WithAlpha(0.36f)
+                : accent.WithAlpha(0.24f);
         }
         else if (hovered)
         {
-            fillColor = UIColors.Get("ButtonDefault").WithAlpha(0.30f);
+            fillColor = accentColor.HasValue
+                ? accent.WithAlpha(0.28f)
+                : UIColors.Get("ButtonDefault").WithAlpha(0.30f);
         }
         else if (attention > 0f)
         {
-            fillColor = UIColors.Get("LightlessPurple").WithAlpha(0.10f + (attention * 0.18f));
+            fillColor = accent.WithAlpha(0.10f + (attention * 0.18f));
         }
 
         if (fillColor.W > 0f)
@@ -697,9 +708,10 @@ public sealed class TopTabMenu : IDisposable
             rectMin.X + ((buttonSize.X - iconSize.X) * 0.5f),
             rectMin.Y + ((buttonSize.Y - iconSize.Y) * 0.5f));
 
+        var iconColor = accentColor.HasValue ? ImGui.GetColorU32(accent) : ImGui.GetColorU32(ImGuiCol.Text);
         using (_uiSharedService.IconFont.Push())
         {
-            drawList.AddText(iconPosition, ImGui.GetColorU32(ImGuiCol.Text), iconText);
+            drawList.AddText(iconPosition, iconColor, iconText);
         }
 
         if (hovered || isActive || attention > 0f)
@@ -719,13 +731,13 @@ public sealed class TopTabMenu : IDisposable
                 exactSize: true,
                 clipToElement: true,
                 roundingOverride: rounding,
-                highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
+                highlightColorOverride: isActive ? accentActive : accent,
                 highlightAlphaOverride: isActive ? 2.6f : hovered ? 1.7f : 0.8f + (attention * 1.8f));
         }
 
         if (badgeCount > 0)
         {
-            DrawSidebarBadge(badgeCount);
+            DrawSidebarBadge(badgeCount, badgeColor);
         }
 
         if (attachTooltip)
@@ -733,7 +745,7 @@ public sealed class TopTabMenu : IDisposable
         return clicked;
     }
 
-    private static void DrawSidebarBadge(int count)
+    private static void DrawSidebarBadge(int count, Vector4? fillColor = null)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var badgeRadius = 8f * scale;
@@ -745,7 +757,7 @@ public sealed class TopTabMenu : IDisposable
         var badgeCenter = new Vector2(buttonMax.X - badgeRadius * 0.75f, buttonMin.Y + badgeRadius * 0.95f);
 
         drawList.AddCircleFilled(badgeCenter, badgeRadius + 1f, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.55f)));
-        drawList.AddCircleFilled(badgeCenter, badgeRadius, ImGui.GetColorU32(UIColors.Get("LightlessPurple")));
+        drawList.AddCircleFilled(badgeCenter, badgeRadius, ImGui.GetColorU32(fillColor ?? UIColors.Get("LightlessPurple")));
         drawList.AddText(
             new Vector2(badgeCenter.X - textSize.X * 0.5f, badgeCenter.Y - textSize.Y * 0.5f),
             ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 1f)),

@@ -342,11 +342,13 @@ internal static class PluginHostFactory
         services.AddSingleton<PairRedrawEventTracker>();
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
-        foreach (var definition in PluginCompatibilityDefinitions.All)
-        {
-            services.AddSingleton<IRuntimeCompatibilitySource>(_ =>
-                new PluginCompatibilitySource(pluginInterface, definition));
-        }
+        services.AddSingleton(_ => new PluginCompatibilitySource(pluginInterface));
+        services.AddSingleton<IRuntimeCompatibilitySource>(sp => sp.GetRequiredService<PluginCompatibilitySource>());
+        services.AddSingleton(sp => new IncompatiblePluginService(
+            sp.GetRequiredService<ILogger<IncompatiblePluginService>>(),
+            sp.GetRequiredService<LightlessMediator>(),
+            sp.GetRequiredService<Lazy<ApiController>>(),
+            sp.GetRequiredService<PluginCompatibilitySource>()));
 
         services.AddSingleton(sp => new RuntimeCompatibilityService(
             sp.GetRequiredService<ILogger<RuntimeCompatibilityService>>(),
@@ -778,6 +780,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<IpcProvider>());
         services.AddHostedService(sp => sp.GetRequiredService<PairRuntimeCompatibilityCoordinator>());
         services.AddHostedService(sp => sp.GetRequiredService<RuntimeCompatibilityMonitor>());
+        services.AddHostedService(sp => sp.GetRequiredService<IncompatiblePluginService>());
         services.AddHostedService(sp => sp.GetRequiredService<PenumbraRuntimeMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<PapRebuildTempCleanupService>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());

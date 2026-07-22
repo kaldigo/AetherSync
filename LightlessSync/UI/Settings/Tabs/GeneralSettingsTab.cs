@@ -368,6 +368,7 @@ public sealed class GeneralSettingsTab
         var enableParticleEffects = _ctx.ConfigService.Current.EnableParticleEffects;
         var enableRightClickMenu = _ctx.ConfigService.Current.EnableRightClickMenus;
         var showSettingsSidebarPanel = _ctx.ConfigService.Current.ShowSettingsSidebarPanel;
+        var showCommunityBoardBadge = _ctx.ConfigService.Current.ShowCommunityBoardBadge;
 
         using var behaviorSection = BeginGeneralSection("Behavior", unifiedSection);
         if (behaviorSection.Visible)
@@ -411,6 +412,14 @@ public sealed class GeneralSettingsTab
             }
 
             _ctx.UiShared.DrawHelpText("Draws a panel behind the settings window's navigation list so the dotted background is muted, making the section labels easier to read.");
+
+            if (UiSharedService.ToggleSwitch("Show community board badge", ref showCommunityBoardBadge))
+            {
+                _ctx.ConfigService.Current.ShowCommunityBoardBadge = showCommunityBoardBadge;
+                _ctx.ConfigService.Save();
+            }
+
+            _ctx.UiShared.DrawHelpText("Shows a badge and highlight on the Community Board button when there are new postings you haven't seen yet.");
 
             behaviorSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }

@@ -97,10 +97,10 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
     }
 
-    public async Task<List<IncompatiblePluginDto>> GetIncompatiblePlugins()
+    public async Task<SignedIncompatiblePluginListDto> GetIncompatiblePlugins(string nonce)
     {
         CheckConnection();
-        return await _lightlessHub!.InvokeAsync<List<IncompatiblePluginDto>>(nameof(GetIncompatiblePlugins)).ConfigureAwait(false);
+        return await _lightlessHub!.InvokeAsync<SignedIncompatiblePluginListDto>(nameof(GetIncompatiblePlugins), nonce).ConfigureAwait(false);
     }
 
     public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
