@@ -31,7 +31,7 @@ internal static class UiFlatRow
             min,
             max,
             min with { Y = min.Y + options.Stride },
-            ImGui.IsMouseHoveringRect(min, max));
+            ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max));
 
         if (options.DrawSeparator)
         {
@@ -54,6 +54,20 @@ internal static class UiFlatRow
 
     public static void SuppressLastItemInput(ref bool suppressRowClick, ImGuiHoveredFlags hoverFlags)
         => suppressRowClick |= LastItemUsesInput(hoverFlags);
+
+    public static void AttachTooltip(
+        UiSharedService uiSharedService,
+        string id,
+        UiFlatRowFrame frame,
+        bool suppressRowClick,
+        string text,
+        float wrapEms)
+        => uiSharedService.AttachLightlessTextTooltip(
+            id,
+            frame.Hovered && !suppressRowClick,
+            text,
+            delaySeconds: 0.1f,
+            wrapEms: wrapEms);
 }
 
 internal sealed class UiFlatRowClickState

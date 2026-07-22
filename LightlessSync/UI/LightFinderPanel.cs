@@ -6,6 +6,7 @@ using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
@@ -25,17 +26,18 @@ public sealed class LightFinderPanel
     private const ImGuiHoveredFlags RowInputHoverFlags =
         ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
 
-    private readonly LightFinderService              _lightFinderService;
-    private readonly LightFinderSyncshellService     _syncshellService;
-    private readonly LightlessConfigService          _configService;
-    private readonly LightFinderPlayerService        _playerService;
-    private readonly LightFinderPlayerRowRenderer    _playerRowRenderer;
+    private readonly LightFinderService _lightFinderService;
+    private readonly LightFinderSyncshellService _syncshellService;
+    private readonly LightlessConfigService _configService;
+    private readonly LightFinderPlayerService _playerService;
+    private readonly LightFinderPlayerRowRenderer _playerRowRenderer;
     private readonly LightFinderSyncshellRowRenderer _syncshellRowRenderer;
-    private readonly PairUiEntryFactory              _pairUiEntryFactory;
-    private readonly PairUiEntryRowRenderer          _pairRowRenderer;
-    private readonly PairUiService                   _pairUiService;
-    private readonly UiSharedService                 _uiSharedService;
-    private readonly LightlessMediator               _mediator;
+    private readonly PairUiEntryFactory _pairUiEntryFactory;
+    private readonly PairUiEntryRowRenderer _pairRowRenderer;
+    private readonly PairUiService _pairUiService;
+    private readonly UiSharedService _uiSharedService;
+    private readonly LightlessMediator _mediator;
+    private readonly CommunityBoardPromotionUi _communityBoardPromotion;
 
     private readonly UiFlatRowClickState _nearbyRowClickState = new();
     private bool _playersExpanded = true;
@@ -59,19 +61,21 @@ public sealed class LightFinderPanel
         PairUiEntryFactory pairUiEntryFactory,
         PairUiEntryRowRenderer pairRowRenderer,
         PairUiService pairUiService,
-        UiSharedService uiSharedService)
+        UiSharedService uiSharedService,
+        CommunityBoardPromotionUi communityBoardPromotion)
     {
-        _lightFinderService   = lightFinderService;
-        _syncshellService     = syncshellService;
-        _configService        = configService;
-        _playerService        = playerService;
-        _playerRowRenderer    = playerRowRenderer;
+        _lightFinderService = lightFinderService;
+        _syncshellService = syncshellService;
+        _configService = configService;
+        _playerService = playerService;
+        _playerRowRenderer = playerRowRenderer;
         _syncshellRowRenderer = syncshellRowRenderer;
-        _pairUiEntryFactory   = pairUiEntryFactory;
-        _pairRowRenderer      = pairRowRenderer;
-        _pairUiService        = pairUiService;
-        _uiSharedService      = uiSharedService;
-        _mediator             = mediator;
+        _pairUiEntryFactory = pairUiEntryFactory;
+        _pairRowRenderer = pairRowRenderer;
+        _pairUiService = pairUiService;
+        _uiSharedService = uiSharedService;
+        _mediator = mediator;
+        _communityBoardPromotion = communityBoardPromotion;
     }
 
     public void Open()
@@ -79,6 +83,7 @@ public sealed class LightFinderPanel
 
     public void Draw()
     {
+        _communityBoardPromotion.Update();
         IReadOnlyList<LightFinderPlayer> players = [];
         IReadOnlyList<LightFinderNearbySyncshell> syncshells = [];
         IReadOnlyList<PairUiEntry> temporaryPairs = GetTemporaryPairs();
@@ -106,6 +111,23 @@ public sealed class LightFinderPanel
         var cooldown = _lightFinderService.RemainingCooldown;
         bool lightFinderDisabled = !_lightFinderService.IsLightFinderAvailable
             || (!_lightFinderService.IsBroadcasting && cooldown is { } remaining && remaining > TimeSpan.Zero);
+
+        int unseen = _communityBoardPromotion.UnseenCount;
+        if (DrawFeatureButton(
+            "community_board",
+            FontAwesomeIcon.Bullhorn,
+            "Community Board",
+            unseen > 0,
+            false,
+            new Vector2(ImGui.GetContentRegionAvail().X, 32f * scale),
+            unseen > 0 ? $"{unseen} NEW" : "OPEN",
+            UIColors.Get("LightlessPurpleActive")))
+        {
+            _communityBoardPromotion.Open();
+        }
+        _communityBoardPromotion.DrawTooltip(
+            "community_board_lightfinder",
+            ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem));
 
         if (DrawFeatureButton(
             "lightfinder",
@@ -151,7 +173,9 @@ public sealed class LightFinderPanel
         string label,
         bool enabled,
         bool disabled,
-        Vector2 size)
+        Vector2 size,
+        string? stateOverride = null,
+        Vector4? accentOverride = null)
     {
         using var buttonId = ImRaii.PushId(id);
         using var disabledScope = ImRaii.Disabled(disabled);
@@ -163,7 +187,7 @@ public sealed class LightFinderPanel
         Vector2 max = ImGui.GetItemRectMax();
         float scale = ImGuiHelpers.GlobalScale;
         float rounding = 5f * scale;
-        var accent = enabled ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple");
+        var accent = accentOverride ?? (enabled ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple"));
         float alpha = disabled ? 0.16f : hovered ? 0.42f : enabled ? 0.34f : 0.22f;
         var left = accent.WithAlpha(alpha * 0.45f);
         var right = accent.WithAlpha(alpha);
@@ -191,7 +215,7 @@ public sealed class LightFinderPanel
                 iconText);
         }
 
-        string state = enabled ? "ON" : "OFF";
+        string state = stateOverride ?? (enabled ? "ON" : "OFF");
         Vector2 stateSize = ImGui.CalcTextSize(state);
         float textStart = min.X + (34f * scale);
         Vector2 labelSize = ImGui.CalcTextSize(label);
@@ -201,7 +225,7 @@ public sealed class LightFinderPanel
             label);
         drawList.AddText(
             new Vector2(max.X - stateSize.X - (10f * scale), min.Y + ((size.Y - stateSize.Y) * 0.5f)),
-            ImGui.GetColorU32(enabled ? UIColors.Get("LightlessGreen") : ImGuiColors.DalamudGrey),
+            ImGui.GetColorU32(accentOverride ?? (enabled ? UIColors.Get("LightlessGreen") : ImGuiColors.DalamudGrey)),
             state);
 
         return clicked && !disabled;
@@ -508,7 +532,7 @@ public sealed class LightFinderPanel
             _ = _playerService.OpenProfileAsync(player);
         }
 
-        DrawProfileTooltip("nearby_player_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
+        UiFlatRow.AttachTooltip(_uiSharedService, "nearby_player_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
     }
 
     private void DrawNearbySyncshells(IReadOnlyList<LightFinderNearbySyncshell> syncshells)
@@ -525,26 +549,44 @@ public sealed class LightFinderPanel
             return;
         }
 
-        _currentListCount = syncshells.Count;
         UiVirtualList.Draw(
             syncshells,
-            UiVirtualListOptions.Rows(GetNearbyRowStride()),
+            UiVirtualListOptions.Rows(LightFinderSyncshellCardRenderer.GetStride()),
             _drawNearbySyncshellRow ??= DrawNearbySyncshellRow);
     }
 
-    private void DrawNearbySyncshellRow(LightFinderNearbySyncshell entry, int index)
+    private void DrawNearbySyncshellRow(LightFinderNearbySyncshell entry, int _)
     {
         using var id = ImRaii.PushId(entry.Shell.Group.GID);
-        UiFlatRowFrame frame = BeginNearbyRow(entry.Shell.Group.GID, index + 1 == _currentListCount);
+        UiFlatRowFrame frame = BeginNearbySyncshellCard(entry.Shell.Group.GID);
         bool suppressRowClick = false;
 
-        _syncshellRowRenderer.Draw(entry, RowInputHoverFlags, ref suppressRowClick);
+        _syncshellRowRenderer.DrawCard(entry, frame, RowInputHoverFlags, ref suppressRowClick);
         if (_nearbyRowClickState.End(frame, suppressRowClick))
         {
             _syncshellRowRenderer.OpenProfile(entry);
         }
 
-        DrawProfileTooltip("nearby_syncshell_profile", frame, suppressRowClick, entry.ProfileTooltip, 36f);
+        UiFlatRow.AttachTooltip(
+            _uiSharedService,
+            "nearby_syncshell_profile",
+            frame,
+            suppressRowClick,
+            _syncshellRowRenderer.GetProfileTooltip(entry),
+            36f);
+    }
+
+    private static UiFlatRowFrame BeginNearbySyncshellCard(string id)
+    {
+        float scale = ImGuiHelpers.GlobalScale;
+        return UiFlatRow.Begin(
+            id,
+            UiFlatRowOptions.Current(
+                LightFinderSyncshellCardRenderer.GetHeight(),
+                LightFinderSyncshellCardRenderer.GetStride()) with
+            {
+                Indent = 20f * scale,
+            });
     }
 
     private void DrawTemporaryPairs(IReadOnlyList<PairUiEntry> pairs)
@@ -574,21 +616,8 @@ public sealed class LightFinderPanel
             _pairRowRenderer.OpenProfile(entry);
         }
 
-        DrawProfileTooltip("temporary_pair_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
+        UiFlatRow.AttachTooltip(_uiSharedService, "temporary_pair_profile", frame, suppressRowClick, "Click to open the player's profile.", 32f);
     }
-
-    private void DrawProfileTooltip(
-        string id,
-        UiFlatRowFrame frame,
-        bool suppressRowClick,
-        string text,
-        float wrapEms)
-        => _uiSharedService.AttachLightlessTextTooltip(
-            id,
-            frame.Hovered && !suppressRowClick,
-            text,
-            delaySeconds: 0.1f,
-            wrapEms: wrapEms);
 
     private IReadOnlyList<PairUiEntry> GetTemporaryPairs()
     {

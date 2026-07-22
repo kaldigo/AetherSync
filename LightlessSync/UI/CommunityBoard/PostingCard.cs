@@ -3,7 +3,6 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.UI.Tags;
-using System.Globalization;
 using System.Numerics;
 
 namespace LightlessSync.UI.CommunityBoard;
@@ -241,14 +240,4 @@ internal static class PostingCard
         return "ENDED";
     }
 
-    public static string FormatTimeRange(PostingDto posting)
-    {
-        var local = TimeZoneInfo.Local;
-        var start = TimeZoneInfo.ConvertTime(posting.StartTime, local);
-        var end = TimeZoneInfo.ConvertTime(posting.EndTime, local);
-        var fmt = CultureInfo.CurrentCulture;
-        if (start.Date == end.Date)
-            return $"{start.ToString("ddd MMM d, h:mm tt", fmt)} – {end.ToString("h:mm tt", fmt)}";
-        return $"{start.ToString("ddd MMM d, h:mm tt", fmt)} – {end.ToString("ddd MMM d, h:mm tt", fmt)}";
-    }
 }

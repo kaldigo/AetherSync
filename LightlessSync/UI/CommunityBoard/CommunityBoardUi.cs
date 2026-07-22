@@ -1,19 +1,17 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.CommunityBoard;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 using System.Numerics;
 
 namespace LightlessSync.UI.CommunityBoard;
@@ -23,14 +21,11 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
     private readonly ApiController _apiController;
     private readonly LightlessConfigService _configService;
     private readonly CommunityBoardManager _manager;
+    private readonly ImageAssetService _imageAssets;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly UiSharedService _uiSharedService;
+    private readonly CommunityBoardPromotionUi _promotion;
     private readonly AnimatedHeader _animatedHeader = new();
-
-    private readonly ConcurrentDictionary<Guid, IDalamudTextureWrap?> _cardTextures = new();
-    private readonly ConcurrentDictionary<Guid, byte[]> _cardBytes = new();
-    private readonly HashSet<Guid> _imageFetchInFlight = new();
-    private IDalamudTextureWrap? _defaultCardTexture;
 
     private readonly HashSet<World> _worldFilters = new();
     private string _searchQuery = string.Empty;
@@ -53,6 +48,8 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         UiSharedService uiSharedService,
         LightlessConfigService configService,
         CommunityBoardManager manager,
+        CommunityBoardPromotionUi promotion,
+        ImageAssetService imageAssets,
         DalamudUtilService dalamudUtilService,
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Community Board###LightlessSyncCommunityBoard", performanceCollectorService)
@@ -61,6 +58,8 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         _uiSharedService = uiSharedService;
         _configService = configService;
         _manager = manager;
+        _promotion = promotion;
+        _imageAssets = imageAssets;
         _dalamudUtilService = dalamudUtilService;
 
         _animatedHeader.Height = 120f;
@@ -81,32 +80,14 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         _refreshRequestedOnOpen = true;
+        _promotion.MarkSeen();
         _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
     }
 
     public override void OnClose()
     {
         _animatedHeader.ClearParticles();
-        ClearTextures();
         base.OnClose();
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-        if (!disposing) return;
-        ClearTextures();
-    }
-
-    private void ClearTextures()
-    {
-        foreach (var (_, wrap) in _cardTextures)
-            wrap?.Dispose();
-        _cardTextures.Clear();
-        _cardBytes.Clear();
-        _imageFetchInFlight.Clear();
-        _defaultCardTexture?.Dispose();
-        _defaultCardTexture = null;
     }
 
     protected override void DrawInternal()
@@ -132,7 +113,6 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(14f);
 
-        var bodyHeight = ImGui.GetContentRegionAvail().Y;
         DrawToolbar();
         ImGuiHelpers.ScaledDummy(4f);
         DrawMainColumn(ImGui.GetContentRegionAvail().Y);
@@ -140,30 +120,17 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
 
     private async Task RefreshAsync()
     {
-        var world = ResolvePlayerWorld();
-        if (world == null) return;
+        if (!_dalamudUtilService.TryGetCurrentWorld(out World world))
+            return;
+
         _isManualRefreshing = true;
         try
         {
-            await _manager.RefreshAsync(world.Value).ConfigureAwait(false);
+            await _manager.RefreshAsync(world).ConfigureAwait(false);
         }
         finally
         {
             _isManualRefreshing = false;
-        }
-    }
-
-    private World? ResolvePlayerWorld()
-    {
-        try
-        {
-            var id = _dalamudUtilService.GetWorldId();
-            if (id == 0) return null;
-            return (World)(int)id;
-        }
-        catch
-        {
-            return null;
         }
     }
 
@@ -174,13 +141,9 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
 
         // Mods/admins receive every posting from the server. When Admin View is off we mirror
         // what a regular user would see by clipping to the caller's visible worlds.
-        HashSet<World>? visibleScope = null;
-        if (_apiController.IsModeratorOrAdmin && !_adminView)
-        {
-            var player = ResolvePlayerWorld();
-            if (player != null)
-                visibleScope = FfxivTravelMap.GetVisibleWorlds(player.Value).ToHashSet();
-        }
+        IReadOnlySet<World>? visibleScope = null;
+        if (_apiController.IsModeratorOrAdmin && !_adminView && _manager.LastWorld is not null)
+            visibleScope = _manager.VisibleWorlds;
 
         foreach (var p in _manager.Postings)
         {
@@ -199,50 +162,6 @@ public partial class CommunityBoardUi : WindowMediatorSubscriberBase
         }
     }
 
-    private IDalamudTextureWrap? EnsureTexture(PostingDto posting)
-    {
-        if (string.IsNullOrEmpty(posting.ImageUrl))
-            return _defaultCardTexture ??= _uiSharedService.LoadImage(_manager.DefaultImageBytes);
-
-        if (_manager.TryGetImageBytes(posting, out var bytes))
-        {
-            if (!_cardBytes.TryGetValue(posting.Guid, out var prev) || !prev.SequenceEqual(bytes))
-            {
-                if (_cardTextures.TryGetValue(posting.Guid, out var oldWrap))
-                    oldWrap?.Dispose();
-                var wrap = _uiSharedService.LoadImage(bytes);
-                _cardTextures[posting.Guid] = wrap;
-                _cardBytes[posting.Guid] = bytes;
-            }
-
-            _cardTextures.TryGetValue(posting.Guid, out var existing);
-            return existing;
-        }
-
-        QueueImageFetch(posting);
-        return null;
-    }
-
-    private void QueueImageFetch(PostingDto posting)
-    {
-        lock (_imageFetchInFlight)
-        {
-            if (!_imageFetchInFlight.Add(posting.Guid)) return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _manager.GetImageBytesAsync(posting).ConfigureAwait(false);
-            }
-            finally
-            {
-                lock (_imageFetchInFlight)
-                {
-                    _imageFetchInFlight.Remove(posting.Guid);
-                }
-            }
-        });
-    }
+    private IDalamudTextureWrap? GetTexture(PostingDto posting)
+        => _imageAssets.GetTexture(_manager.GetImage(posting));
 }

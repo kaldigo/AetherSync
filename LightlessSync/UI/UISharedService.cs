@@ -2164,6 +2164,9 @@ private static void SetOptionalContentStart(float? contentStartX)
         return _textureProvider.CreateFromImageAsync(imageData).Result;
     }
 
+    public IDalamudTextureWrap? LoadImageOrNull(byte[] imageData)
+        => imageData.Length == 0 ? null : LoadImage(imageData);
+
     private static readonly (bool ItemHq, bool HiRes)[] IconLookupOrders =
     [
         (false, true),
@@ -2209,6 +2212,32 @@ private static void SetOptionalContentStart(float? contentStartX)
 
         wrap = null;
         return false;
+    }
+
+    public IDalamudTextureWrap? GetIconOrNull(uint iconId)
+        => TryGetIcon(iconId, out IDalamudTextureWrap? texture) ? texture : null;
+
+    public bool DrawGameIconAt(
+        uint iconId,
+        ImDrawListPtr drawList,
+        Vector2 position,
+        float scale,
+        out Vector2 size)
+    {
+        if (!TryGetIcon(iconId, out IDalamudTextureWrap? texture) || texture is null)
+        {
+            size = Vector2.Zero;
+            return false;
+        }
+
+        size = SeStringUtils.GetIconSize(texture, scale);
+        float lineHeight = ImGui.GetTextLineHeight();
+        if (size.Y > lineHeight)
+            size *= lineHeight / size.Y;
+
+        Vector2 min = position + new Vector2(0f, MathF.Max(0f, (lineHeight - size.Y) * 0.5f));
+        drawList.AddImage(texture.Handle, min, min + size);
+        return true;
     }
 
     private bool TryLoadTextureFromPath(string path, uint iconId, out IDalamudTextureWrap? wrap)

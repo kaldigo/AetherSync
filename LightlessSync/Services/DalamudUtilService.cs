@@ -30,6 +30,7 @@ using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using GameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
+using LightlessWorld = LightlessSync.API.Data.Enum.World;
 using Map = Lumina.Excel.Sheets.Map;
 using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
@@ -828,6 +829,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public uint GetWorldId()
     {
         return _playerState.CurrentWorld.RowId;
+    }
+
+    public bool TryGetCurrentWorld(out LightlessWorld world)
+    {
+        try
+        {
+            uint worldId = GetWorldId();
+            world = (LightlessWorld)(int)worldId;
+            return worldId != 0;
+        }
+        catch
+        {
+            world = default;
+            return false;
+        }
     }
 
     public unsafe LocationInfo GetMapData()

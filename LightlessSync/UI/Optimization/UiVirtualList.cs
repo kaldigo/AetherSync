@@ -19,6 +19,65 @@ internal readonly record struct UiVirtualListOptions(float ItemHeight)
 
 internal static class UiVirtualList
 {
+    public static void DrawVariable<TItem>(
+        IReadOnlyList<TItem> items,
+        Func<TItem, float> getItemHeight,
+        Action<TItem, int> drawItem)
+    {
+        if (items.Count == 0)
+            return;
+
+        float originY = ImGui.GetCursorScreenPos().Y;
+        float clipMinY = ImGui.GetWindowDrawList().GetClipRectMin().Y;
+        float clipMaxY = ImGui.GetWindowDrawList().GetClipRectMax().Y;
+        float leadingHeight = 0f;
+        float trailingHeight = 0f;
+        float offset = 0f;
+        int firstVisible = items.Count;
+        int lastVisible = items.Count;
+        for (int index = 0; index < items.Count; index++)
+        {
+            float height = MathF.Max(1f, getItemHeight(items[index]));
+            float top = originY + offset;
+            if (top + height < clipMinY)
+            {
+                leadingHeight += height;
+            }
+            else if (top <= clipMaxY)
+            {
+                if (firstVisible == items.Count)
+                    firstVisible = index;
+
+                lastVisible = index + 1;
+            }
+            else
+            {
+                trailingHeight += height;
+            }
+
+            offset += height;
+        }
+
+        AddVerticalSpace(leadingHeight);
+
+        for (int index = firstVisible; index < lastVisible; index++)
+        {
+            drawItem(items[index], index);
+        }
+
+        AddVerticalSpace(trailingHeight);
+    }
+
+    private static void AddVerticalSpace(float height)
+    {
+        if (height <= 0f)
+            return;
+
+        Vector2 start = ImGui.GetCursorScreenPos();
+        ImGui.Dummy(new Vector2(0f, height));
+        ImGui.SetCursorScreenPos(start with { Y = start.Y + height });
+    }
+
     public static void Draw<TItem>(
         IReadOnlyList<TItem> items,
         UiVirtualListOptions options,

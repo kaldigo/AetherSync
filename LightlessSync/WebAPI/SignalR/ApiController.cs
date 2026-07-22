@@ -17,7 +17,6 @@ using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -77,7 +76,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
     private readonly LightlessConfigService _lightlessConfigService;
-    private readonly HttpClient _httpClient;
     private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
     {
         SingleReader = true,
@@ -116,8 +114,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
         PairManager pairManager, RuntimeCompatibilityService runtimeCompatibility, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
-        TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService,
-        HttpClient httpClient) : base(logger, mediator)
+        TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
+        NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
@@ -127,7 +125,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
         _lightlessConfigService = lightlessConfigService;
-        _httpClient = httpClient;
         _connectionCancellationTokenSource = new CancellationTokenSource();
         _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
 
@@ -311,30 +308,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         var channels = await _lightlessHub.InvokeAsync<IReadOnlyList<GroupChatChannelInfoDto>>("GetGroupChatChannels").ConfigureAwait(false);
         _groupChatChannels = channels;
         return channels;
-    }
-
-    public async Task<byte[]> GetProfileImageBytesAsync(string imageUrl, CancellationToken ct = default)
-    {
-        var imageUri = BuildProfileImageUri(imageUrl);
-        using var request = new HttpRequestMessage(HttpMethod.Get, imageUri);
-        var token = await _tokenProvider.GetOrUpdateToken(ct).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(token))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-
-        using var response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-    }
-
-    private Uri BuildProfileImageUri(string imageUrl)
-    {
-        if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
-            return absoluteUri;
-
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
-            throw new InvalidOperationException("Current server URI is invalid");
-
-        return new Uri(baseUri, imageUrl);
     }
 
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()

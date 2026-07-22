@@ -80,7 +80,7 @@ public partial class CommunityBoardUi
         var own = _manager.OwnPosting;
         if (own != null)
         {
-            var tex = EnsureTexture(own);
+            var tex = GetTexture(own);
             if (PostingCard.Draw($"own_{own.Guid:N}", own, tex, true))
                 Mediator.Publish(new OpenPostingDetailMessage(own));
             ImGuiHelpers.ScaledDummy(10f);
@@ -101,7 +101,7 @@ public partial class CommunityBoardUi
         for (var i = 0; i < filtered.Count; i++)
         {
             var posting = filtered[i];
-            var tex = EnsureTexture(posting);
+            var tex = GetTexture(posting);
             if (PostingCard.Draw(posting.Guid.ToString("N"), posting, tex, false, colWidth))
                 Mediator.Publish(new OpenPostingDetailMessage(posting));
 

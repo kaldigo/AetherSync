@@ -1,7 +1,6 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
-using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -4530,57 +4529,15 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private static bool TryDrawTextureMapMacroIcon(uint iconId)
     {
-        var iconMacro = $"<icon({iconId})>";
-        var font = ImGui.GetFont();
-        var baseFontSize = ImGui.GetFontSize();
-        var lineHeight = ImGui.GetTextLineHeight();
-        var startLocal = ImGui.GetCursorPos();
-        var startScreen = ImGui.GetCursorScreenPos();
-        var drawList = ImGui.GetWindowDrawList();
-
-        Vector2 MeasureIcon(float fontSize)
-        {
-            var measureParams = new SeStringDrawParams
-            {
-                Font = font,
-                FontSize = fontSize,
-                Color = 0xFFFFFFFF,
-                WrapWidth = float.MaxValue,
-            };
-
-            var result = ImGuiHelpers.CompileSeStringWrapped(iconMacro, measureParams);
-            var size = result.Size;
-            if (size.X <= 0f || float.IsNaN(size.X) || float.IsInfinity(size.X))
-                size.X = lineHeight;
-            if (size.Y <= 0f || float.IsNaN(size.Y) || float.IsInfinity(size.Y))
-                size.Y = lineHeight;
-            return size;
-        }
-
         try
         {
-            var iconFontSize = baseFontSize;
-            var iconSize = MeasureIcon(iconFontSize);
-            if (iconSize.Y > lineHeight && iconSize.Y > 0f)
-            {
-                iconFontSize = baseFontSize * (lineHeight / iconSize.Y);
-                iconSize = MeasureIcon(iconFontSize);
-            }
-
-            ImGui.SetCursorPos(startLocal);
-            var iconOffsetY = MathF.Max(0f, (lineHeight - iconSize.Y) * 0.5f);
-            var iconParams = new SeStringDrawParams
-            {
-                Font = font,
-                FontSize = iconFontSize,
-                Color = ImGui.GetColorU32(ImGuiCol.Text),
-                WrapWidth = float.MaxValue,
-                TargetDrawList = drawList,
-                ScreenOffset = startScreen + new Vector2(0f, iconOffsetY),
-            };
-            ImGuiHelpers.CompileSeStringWrapped(iconMacro, iconParams);
-
-            ImGui.SetCursorPos(startLocal);
+            float lineHeight = ImGui.GetTextLineHeight();
+            Vector2 iconSize = SeStringUtils.DrawMacroAt(
+                $"<icon({iconId})>",
+                ImGui.GetWindowDrawList(),
+                ImGui.GetCursorScreenPos(),
+                ImGui.GetColorU32(ImGuiCol.Text),
+                lineHeight);
             ImGui.Dummy(new Vector2(iconSize.X, lineHeight));
             return true;
         }

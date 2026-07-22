@@ -14,6 +14,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.Services;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Style;
@@ -35,6 +36,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private readonly UiSharedService _uiSharedService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly NotificationService _notificationService;
+    private readonly ImageAssetService _imageAssets;
     private const string LoadingProfileDescription = "Loading Profile Data from server...";
     private const int MaxDescriptionLength = 1500;
     private static readonly Vector4 TooltipHeaderColor = new(0.85f, 0.85f, 0.9f, 1f);
@@ -137,7 +139,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     private ProfileSection _selectedProfileSection = ProfileSection.Preview;
     private ProfileSection _selectedGroupProfileSection = ProfileSection.Preview;
     private GroupFullInfoDto? _groupInfo;
-    private LightlessGroupProfileData? _groupProfileData;
     private bool _groupIsNsfw;
     private bool _groupIsDisabled;
     private bool _groupServerIsNsfw;
@@ -259,7 +260,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
     public EditProfileUi(ILogger<EditProfileUi> logger, LightlessMediator mediator,
         ApiController apiController, UiSharedService uiSharedService, FileDialogManager fileDialogManager,
         LightlessProfileManager lightlessProfileManager, PerformanceCollectorService performanceCollectorService,
-        DalamudUtilService dalamudUtilService, NotificationService notificationService)
+        DalamudUtilService dalamudUtilService, NotificationService notificationService,
+        ImageAssetService imageAssets)
         : base(logger, mediator, "Lightless Sync Edit Profile###LightlessSyncEditProfileUI", performanceCollectorService)
     {
         IsOpen = false;
@@ -278,6 +280,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         _lightlessProfileManager = lightlessProfileManager;
         _dalamudUtilService = dalamudUtilService;
         _notificationService = notificationService;
+        _imageAssets = imageAssets;
         _tagEditorSelection = new List<int>(_maxProfileTags);
 
         Mediator.Subscribe<GposeStartMessage>(this, (_) => { _wasOpen = IsOpen; IsOpen = false; });
@@ -2820,26 +2823,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         ImGui.GetWindowDrawList().AddRectFilled(swatchMin, swatchMax, ImGui.GetColorU32(blended), ImGui.GetStyle().FrameRounding);
     }
 
-    private static bool TryParseProfileColor(string? hex, out Vector4 color)
-    {
-        if (string.IsNullOrWhiteSpace(hex))
-        {
-            color = default;
-            return false;
-        }
-
-        try
-        {
-            color = UIColors.HexToRgba(hex);
-            return true;
-        }
-        catch (Exception)
-        {
-            color = default;
-            return false;
-        }
-    }
-
     private void DrawTagEditor(
         float scale,
         string contextPrefix,
@@ -2858,7 +2841,16 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         var style = ImGui.GetStyle();
         var defaultTextColor = style.Colors[(int)ImGuiCol.Text];
-        var defaultTextColorU32 = ImGui.GetColorU32(ImGuiCol.Text);
+        var tagContext = new ProfileTagRenderContext(
+            scale,
+            ImGui.GetWindowDrawList(),
+            style,
+            _tagBackgroundColor,
+            _tagBorderColor,
+            defaultTextColor,
+            _tagPreviewSegments,
+            _uiSharedService.GetIconOrNull,
+            _logger);
 
         var selectedCount = _tagEditorSelection.Count;
         ImGui.TextColored(UIColors.Get("LightlessBlue"), $"Selected Tags ({selectedCount}/{_maxProfileTags})");
@@ -2893,14 +2885,14 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
                     var displayName = GetTagDisplayName(definition, tagId);
                     var idLabel = $"ID {tagId}";
-                    var previewSize = ProfileTagRenderer.MeasureTag(definition, scale, style, _tagBackgroundColor, _tagBorderColor, defaultTextColor, defaultTextColorU32, _tagPreviewSegments, ResolveIconWrap, _logger);
+                    var previewSize = ProfileTagRenderer.MeasureTag(definition, tagContext);
                     var textHeight = ImGui.CalcTextSize(displayName).Y + style.ItemSpacing.Y + ImGui.CalcTextSize(idLabel).Y;
                     var rowHeight = MathF.Max(previewSize.Y + style.CellPadding.Y * 2f, textHeight + style.CellPadding.Y * 2f);
 
                     ImGui.TableNextRow(ImGuiTableRowFlags.None, rowHeight);
                     ImGui.TableNextColumn();
                     using (ImRaii.PushId($"{contextPrefix}-selected-tag-{tagId}-{i}"))
-                        DrawCenteredTagCell(definition, scale, previewSize, rowHeight, defaultTextColor, defaultTextColorU32);
+                        DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
                     if (ImGui.IsItemHovered())
                     {
                         ImGui.BeginTooltip();
@@ -3020,13 +3012,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     if (!tagLibrary.TryGetValue(tagId, out var definition) || !definition.HasContent)
                         continue;
 
-                    var previewSize = ProfileTagRenderer.MeasureTag(definition, scale, style, _tagBackgroundColor, _tagBorderColor, defaultTextColor, defaultTextColorU32, _tagPreviewSegments, ResolveIconWrap, _logger);
+                    var previewSize = ProfileTagRenderer.MeasureTag(definition, tagContext);
                     var rowHeight = previewSize.Y + style.CellPadding.Y * 2f;
 
                     ImGui.TableNextRow(ImGuiTableRowFlags.None, rowHeight);
                     ImGui.TableNextColumn();
                     using (ImRaii.PushId($"{contextPrefix}-available-tag-{tagId}"))
-                        DrawCenteredTagCell(definition, scale, previewSize, rowHeight, defaultTextColor, defaultTextColorU32);
+                        DrawCenteredTagCell(definition, previewSize, rowHeight, tagContext);
                     if (ImGui.IsItemHovered())
                     {
                         var name = GetTagDisplayName(definition, tagId);
@@ -3127,9 +3119,13 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         return false;
     }
 
-    private void DrawCenteredTagCell(ProfileTagDefinition tag, float scale, Vector2 tagSize, float rowHeight, Vector4 defaultTextColor, uint defaultTextColorU32)
+    private static void DrawCenteredTagCell(
+        ProfileTagDefinition tag,
+        Vector2 tagSize,
+        float rowHeight,
+        in ProfileTagRenderContext context)
     {
-        var style = ImGui.GetStyle();
+        ImGuiStylePtr style = context.Style;
         var cellStart = ImGui.GetCursorPos();
         var available = ImGui.GetContentRegionAvail();
         var innerHeight = MathF.Max(0f, rowHeight - style.CellPadding.Y * 2f);
@@ -3139,8 +3135,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPos(new Vector2(cellStart.X + offsetX, cellStart.Y + style.CellPadding.Y + offsetY));
         ImGui.InvisibleButton("##tagPreview", tagSize);
         var rectMin = ImGui.GetItemRectMin();
-        var drawList = ImGui.GetWindowDrawList();
-        ProfileTagRenderer.RenderTag(tag, rectMin, scale, drawList, style, _tagBackgroundColor, _tagBorderColor, defaultTextColor, defaultTextColorU32, _tagPreviewSegments, ResolveIconWrap, _logger);
+        ProfileTagRenderer.RenderTag(tag, rectMin, context);
     }
 
     private void DrawReorderCell(
@@ -3246,13 +3241,6 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         var displayName = GetTagDisplayName(tag, tagId);
         return displayName.Contains(filter, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private IDalamudTextureWrap? ResolveIconWrap(uint iconId)
-    {
-        if (_uiSharedService.TryGetIcon(iconId, out var wrap) && wrap != null)
-            return wrap;
-        return null;
     }
 
     private int[] GetServerTagPayload()
@@ -3423,7 +3411,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
 
         if (!_profileColorsInitialized)
         {
-            if (TryParseProfileColor(profile.Colors?.BackgroundColorHex, out var backgroundColor))
+            if (UIColors.TryHexToRgba(profile.Colors?.BackgroundColorHex, out var backgroundColor))
             {
                 _profileBackgroundEnabled = true;
                 _profileBackgroundColor = backgroundColor;
@@ -3434,7 +3422,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                 _profileBackgroundColor = GetDefaultProfileBackgroundColor();
             }
 
-            if (TryParseProfileColor(profile.Colors?.AccentColorHex, out var accentColor))
+            if (UIColors.TryHexToRgba(profile.Colors?.AccentColorHex, out var accentColor))
             {
                 _profileAccentEnabled = true;
                 _profileAccentColor = accentColor;
@@ -3470,21 +3458,8 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
             _profileTimeInitialized = true;
         }
 
-        var profileBytes = profile.ImageData.Value;
-        if (_pfpTextureWrap == null || !_profileImage.SequenceEqual(profileBytes))
-        {
-            _profileImage = profileBytes;
-            _pfpTextureWrap?.Dispose();
-            _pfpTextureWrap = _profileImage.Length > 0 ? _uiSharedService.LoadImage(_profileImage) : null;
-        }
-
-        var bannerBytes = profile.BannerImageData.Value;
-        if (_bannerTextureWrap == null || !_bannerImage.SequenceEqual(bannerBytes))
-        {
-            _bannerImage = bannerBytes;
-            _bannerTextureWrap?.Dispose();
-            _bannerTextureWrap = _bannerImage.Length > 0 ? _uiSharedService.LoadImage(_bannerImage) : null;
-        }
+        UpdateImagePreview(profile.ProfileImage, ref _profileImage, ref _pfpTextureWrap);
+        UpdateImagePreview(profile.BannerImage, ref _bannerImage, ref _bannerTextureWrap);
 
         if (!string.Equals(_profileDescription, profile.Description, StringComparison.Ordinal))
         {
@@ -3508,6 +3483,19 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
                     _tagEditorSelection.AddRange(_profileTagIds);
             }
         }
+    }
+
+    private void UpdateImagePreview(ImageAsset asset, ref byte[] bytes, ref IDalamudTextureWrap? texture)
+    {
+        if (!_imageAssets.TryGetBytes(asset, out ReadOnlyMemory<byte> cached)
+            || texture is not null && bytes.AsSpan().SequenceEqual(cached.Span))
+        {
+            return;
+        }
+
+        bytes = cached.ToArray();
+        texture?.Dispose();
+        texture = _uiSharedService.LoadImageOrNull(bytes);
     }
 
     private static bool IsWindowBeingDragged()

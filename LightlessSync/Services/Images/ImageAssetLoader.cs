@@ -1,0 +1,136 @@
+using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.WebAPI.SignalR;
+using SixLabors.ImageSharp;
+using System.Buffers;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace LightlessSync.Services.Images;
+
+internal sealed class ImageAssetLoader(
+    HttpClient httpClient,
+    TokenProvider tokenProvider,
+    ServerConfigurationManager serverManager)
+{
+    public (Uri Uri, bool Authenticate) ResolveUri(string imageUrl)
+    {
+        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverManager.CurrentApiUrl, out Uri baseUri))
+            throw new InvalidOperationException("Current server URI is invalid");
+
+        Uri uri = Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? absoluteUri)
+            ? absoluteUri
+            : new Uri(baseUri, imageUrl);
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Image URI must use HTTP or HTTPS");
+        }
+
+        bool authenticate = IsSameOrigin(uri, baseUri);
+        return (uri, authenticate);
+    }
+
+    internal static bool IsSameOrigin(Uri uri, Uri baseUri)
+        => string.Equals(uri.Scheme, baseUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(uri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase)
+            && uri.Port == baseUri.Port;
+
+    public async Task<byte[]> DownloadAsync(ImageAssetSource source, CancellationToken cancellationToken)
+    {
+        Uri uri = source.Uri ?? throw new InvalidOperationException("Remote image source has no URI");
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (source.Authenticate)
+        {
+            string? token = await tokenProvider.GetOrUpdateToken(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(token))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+
+        using HttpResponseMessage response = await httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        if (response.Content.Headers.ContentLength is long contentLength
+            && contentLength > source.Limits.MaxBytes)
+        {
+            throw new InvalidDataException($"Image response exceeds {source.Limits.MaxBytes} bytes");
+        }
+
+        MediaTypeHeaderValue? contentType = response.Content.Headers.ContentType;
+        if (contentType?.MediaType is { } mediaType
+            && !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(mediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException($"Unsupported image content type {mediaType}");
+        }
+
+        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadBoundedAsync(stream, source.Limits.MaxBytes, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<byte[]> ReadBoundedAsync(
+        Stream source,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var output = new MemoryStream(Math.Min(maxBytes, 64 * 1024));
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            long remaining = (long)maxBytes + 1;
+            while (remaining > 0)
+            {
+                int read = await source.ReadAsync(
+                    buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                    cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+
+                output.Write(buffer, 0, read);
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        if (output.Length > maxBytes)
+            throw new InvalidDataException($"Image response exceeds {maxBytes} bytes");
+
+        return output.ToArray();
+    }
+
+    internal static (int Width, int Height) Validate(ReadOnlySpan<byte> bytes, ImageAssetLimits limits)
+    {
+        limits.Validate();
+        if (bytes.IsEmpty || bytes.Length > limits.MaxBytes)
+            throw new InvalidDataException("Image data is empty or exceeds the encoded size limit");
+
+        ImageInfo? info;
+        try
+        {
+            info = Image.Identify(bytes);
+        }
+        catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException)
+        {
+            throw new InvalidDataException("Image format could not be identified", ex);
+        }
+
+        if (info is null || info.Width <= 0 || info.Height <= 0)
+            throw new InvalidDataException("Image format could not be identified");
+        if (info.Width > limits.MaxWidth || info.Height > limits.MaxHeight)
+            throw new InvalidDataException($"Image dimensions {info.Width}x{info.Height} exceed {limits.MaxWidth}x{limits.MaxHeight}");
+
+        return (info.Width, info.Height);
+    }
+
+    internal static string Hash(string value)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    internal static string GetCacheIdentity(Uri uri, string? revision)
+        => string.IsNullOrWhiteSpace(revision) ? uri.AbsoluteUri : $"{uri.AbsoluteUri}\n{revision}";
+}

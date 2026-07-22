@@ -32,7 +32,6 @@ public partial class EditProfileUi
         _groupTimeInitialized = false;
 
         var profile = _lightlessProfileManager.GetLightlessGroupProfile(groupInfo.Group);
-        _groupProfileData = profile;
         SyncGroupProfileState(profile, resetSelection: true);
 
         var scale = ImGuiHelpers.GlobalScale;
@@ -48,7 +47,6 @@ public partial class EditProfileUi
     private void ResetGroupEditorState()
     {
         _groupInfo = null;
-        _groupProfileData = null;
         _descriptionEditorOpen = false;
         _groupIsNsfw = false;
         _groupIsDisabled = false;
@@ -141,7 +139,6 @@ public partial class EditProfileUi
             ApplyQueuedGroupBannerImage();
 
         var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupInfo.Group);
-        _groupProfileData = profile;
         SyncGroupProfileState(profile, resetSelection: false);
 
         var accent = UIColors.Get("LightlessPurple");
@@ -600,9 +597,6 @@ public partial class EditProfileUi
         if (_queuedProfileImage is not null && _queuedProfileImage.Length > 0)
             return Convert.ToBase64String(_queuedProfileImage);
 
-        if (!string.IsNullOrWhiteSpace(_groupProfileData?.Base64ProfilePicture))
-            return _groupProfileData!.Base64ProfilePicture;
-
         return _profileImage.Length > 0 ? Convert.ToBase64String(_profileImage) : null;
     }
 
@@ -610,9 +604,6 @@ public partial class EditProfileUi
     {
         if (_queuedBannerImage is not null && _queuedBannerImage.Length > 0)
             return Convert.ToBase64String(_queuedBannerImage);
-
-        if (!string.IsNullOrWhiteSpace(_groupProfileData?.Base64BannerPicture))
-            return _groupProfileData!.Base64BannerPicture;
 
         return _bannerImage.Length > 0 ? Convert.ToBase64String(_bannerImage) : null;
     }
@@ -841,7 +832,7 @@ public partial class EditProfileUi
 
         _profileImage = _queuedProfileImage;
         _pfpTextureWrap?.Dispose();
-        _pfpTextureWrap = _profileImage.Length > 0 ? _uiSharedService.LoadImage(_profileImage) : null;
+        _pfpTextureWrap = _uiSharedService.LoadImageOrNull(_profileImage);
         _queuedProfileImage = null;
     }
 
@@ -852,7 +843,7 @@ public partial class EditProfileUi
 
         _bannerImage = _queuedBannerImage;
         _bannerTextureWrap?.Dispose();
-        _bannerTextureWrap = _bannerImage.Length > 0 ? _uiSharedService.LoadImage(_bannerImage) : null;
+        _bannerTextureWrap = _uiSharedService.LoadImageOrNull(_bannerImage);
         _queuedBannerImage = null;
     }
 
@@ -861,19 +852,8 @@ public partial class EditProfileUi
         if (ReferenceEquals(profile, _lightlessProfileManager.LoadingProfileGroupData))
             return;
 
-        if (!_profileImage.SequenceEqual(profile.ProfileImageData.Value))
-        {
-            _profileImage = profile.ProfileImageData.Value;
-            _pfpTextureWrap?.Dispose();
-            _pfpTextureWrap = _profileImage.Length > 0 ? _uiSharedService.LoadImage(_profileImage) : null;
-        }
-
-        if (!_bannerImage.SequenceEqual(profile.BannerImageData.Value))
-        {
-            _bannerImage = profile.BannerImageData.Value;
-            _bannerTextureWrap?.Dispose();
-            _bannerTextureWrap = _bannerImage.Length > 0 ? _uiSharedService.LoadImage(_bannerImage) : null;
-        }
+        UpdateImagePreview(profile.ProfileImage, ref _profileImage, ref _pfpTextureWrap);
+        UpdateImagePreview(profile.BannerImage, ref _bannerImage, ref _bannerTextureWrap);
 
         if (!string.Equals(_profileDescription, profile.Description, StringComparison.Ordinal))
         {
@@ -898,7 +878,7 @@ public partial class EditProfileUi
 
         if (!_groupColorsInitialized)
         {
-            if (TryParseProfileColor(profile.Colors?.BackgroundColorHex, out var backgroundColor))
+            if (UIColors.TryHexToRgba(profile.Colors?.BackgroundColorHex, out var backgroundColor))
             {
                 _groupBackgroundEnabled = true;
                 _groupBackgroundColor = backgroundColor;
@@ -909,7 +889,7 @@ public partial class EditProfileUi
                 _groupBackgroundColor = GetDefaultProfileBackgroundColor();
             }
 
-            if (TryParseProfileColor(profile.Colors?.AccentColorHex, out var accentColor))
+            if (UIColors.TryHexToRgba(profile.Colors?.AccentColorHex, out var accentColor))
             {
                 _groupAccentEnabled = true;
                 _groupAccentColor = accentColor;

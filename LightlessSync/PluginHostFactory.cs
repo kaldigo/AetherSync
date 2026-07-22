@@ -20,6 +20,7 @@ using LightlessSync.Services.CharaData;
 using LightlessSync.Services.Chat;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.GpuProcessing;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
@@ -29,6 +30,7 @@ using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TemporarySync;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Components.Popup;
 using LightlessSync.UI.Handlers;
@@ -148,6 +150,7 @@ internal static class PluginHostFactory
                 sp.GetRequiredService<IClientState>());
             return ui;
         });
+        services.AddSingleton<ImageAssetService>();
         services.AddSingleton<LightlessProfileManager>();
         services.AddSingleton<LightlessSync.Services.CommunityBoard.CommunityBoardManager>();
         services.AddSingleton<OptimizationQueueThresholdService>();
@@ -616,7 +619,9 @@ internal static class PluginHostFactory
         services.AddScoped<PairListFlyoutMenuRenderer>();
         services.AddScoped<PairUiEntryRowRenderer>();
         services.AddScoped<LightFinderPlayerRowRenderer>();
+        services.AddScoped<LightFinderSyncshellCardRenderer>();
         services.AddScoped<LightFinderSyncshellRowRenderer>();
+        services.AddScoped<CommunityBoardPromotionUi>();
         services.AddScoped<UiFactory>();
         services.AddScoped<SelectTagForPairUi>();
         services.AddScoped<SelectTagForSyncshellUi>();
@@ -660,7 +665,8 @@ internal static class PluginHostFactory
             sp.GetRequiredService<LightlessProfileManager>(),
             sp.GetRequiredService<PerformanceCollectorService>(),
             sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<NotificationService>()));
+            sp.GetRequiredService<NotificationService>(),
+            sp.GetRequiredService<ImageAssetService>()));
 
         services.AddScoped<WindowMediatorSubscriberBase, PopupHandler>();
 

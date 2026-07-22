@@ -519,7 +519,7 @@ public sealed class GeneralSettingsTab
                 _ctx.ConfigService.Save();
                 _ctx.Mediator.Publish(new RefreshUiMessage());
             }
-            _ctx.UiShared.DrawHelpText("Adds a Lightfinder folder containing nearby broadcasting players to the main pair list.");
+            _ctx.UiShared.DrawHelpText("Adds a Lightfinder Players folder to the main pair list.");
 
             if (UiSharedService.ToggleSwitch("Show nearby Lightfinder Syncshells in the main pair list", ref showSyncshellsInPairList))
             {
@@ -527,7 +527,7 @@ public sealed class GeneralSettingsTab
                 _ctx.ConfigService.Save();
                 _ctx.Mediator.Publish(new RefreshUiMessage());
             }
-            _ctx.UiShared.DrawHelpText("Adds nearby broadcast Syncshells to the Lightfinder folder in the main pair list.");
+            _ctx.UiShared.DrawHelpText("Adds a Lightfinder Syncshells folder to the main pair list.");
 
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 

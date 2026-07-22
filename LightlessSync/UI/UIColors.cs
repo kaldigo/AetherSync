@@ -188,6 +188,29 @@ namespace LightlessSync.UI
             return new Vector4(r / 255f, g / 255f, b / 255f, a / 255f);
         }
 
+        public static bool TryHexToRgba(string? hexColor, out Vector4 color)
+        {
+            if (string.IsNullOrWhiteSpace(hexColor))
+            {
+                color = default;
+                return false;
+            }
+
+            try
+            {
+                color = HexToRgba(hexColor);
+                return true;
+            }
+            catch (Exception)
+            {
+                color = default;
+                return false;
+            }
+        }
+
+        public static Vector4? HexToRgbaOrNull(string? hexColor)
+            => TryHexToRgba(hexColor, out Vector4 color) ? color : null;
+
         /// <summary>
         /// Converts an RGBA Vector4 to a hex color string.
         /// </summary>

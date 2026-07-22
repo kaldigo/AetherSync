@@ -1,6 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
-using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
@@ -10,46 +8,46 @@ namespace LightlessSync.UI.Optimization.Rows;
 
 public sealed class LightFinderSyncshellRowRenderer
 {
-    private readonly UiSharedService               _uiSharedService;
-    private readonly LightFinderSyncshellService   _syncshellService;
-    private readonly LightlessMediator             _mediator;
-    private readonly JoinSyncshellUI               _joinSyncshellUi;
+    private readonly LightFinderSyncshellService _syncshellService;
+    private readonly LightlessMediator _mediator;
+    private readonly JoinSyncshellUI _joinSyncshellUi;
+    private readonly LightFinderSyncshellCardRenderer _cardRenderer;
 
     private LightFinderPendingSyncshellJoin? _pendingJoin;
     private int _joinPreparationRunning;
 
     public LightFinderSyncshellRowRenderer(
-        UiSharedService uiSharedService,
         LightFinderSyncshellService syncshellService,
         LightlessMediator mediator,
-        JoinSyncshellUI joinSyncshellUi)
+        JoinSyncshellUI joinSyncshellUi,
+        LightFinderSyncshellCardRenderer cardRenderer)
     {
-        _uiSharedService = uiSharedService;
         _syncshellService = syncshellService;
         _mediator = mediator;
         _joinSyncshellUi = joinSyncshellUi;
+        _cardRenderer = cardRenderer;
     }
 
-    public void Draw(LightFinderNearbySyncshell entry, ImGuiHoveredFlags hoverFlags, ref bool suppressRowClick)
+    internal void DrawCard(
+        LightFinderNearbySyncshell entry,
+        UiFlatRowFrame frame,
+        ImGuiHoveredFlags hoverFlags,
+        ref bool suppressRowClick)
     {
-        ImGui.AlignTextToFramePadding();
-        _uiSharedService.IconText(
-            FontAwesomeIcon.Users,
-            entry.IsOwnBroadcast ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessPurple"));
-        ImGui.SameLine();
-        float labelStart = ImGui.GetCursorPosX();
-
-        float spacing = ImGui.GetStyle().ItemSpacing.X;
-        float right = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
-        right -= _uiSharedService.GetIconButtonSize(FontAwesomeIcon.SignInAlt).X;
-        DrawJoinButton(entry, right, hoverFlags, ref suppressRowClick);
-
-        ImGui.SameLine(labelStart);
-        ImGui.TextUnformatted(UiText.ClipToWidth(entry.Shell.Group.AliasOrGID, MathF.Max(1f, right - labelStart - spacing)));
+        bool unavailable = IsJoinUnavailable(entry, out string tooltip);
+        if (_cardRenderer.Draw(entry, frame, hoverFlags, unavailable, tooltip, ref suppressRowClick))
+        {
+            _ = PrepareJoinAsync(entry.Shell);
+        }
     }
 
     public void OpenProfile(LightFinderNearbySyncshell entry)
         => _mediator.Publish(new GroupProfileOpenStandaloneMessage(entry.Shell.Group));
+
+    public string GetProfileTooltip(LightFinderNearbySyncshell entry)
+        => $"Broadcast by {entry.BroadcasterName}"
+            + UiSharedService.TooltipSeparator
+            + "Click to open the Syncshell profile.";
 
     public void ProcessJoinRequest()
     {
@@ -63,38 +61,18 @@ public sealed class LightFinderSyncshellRowRenderer
             permissions => _syncshellService.FinalizeJoinAsync(pending, permissions)));
     }
 
-    private void DrawJoinButton(
-        LightFinderNearbySyncshell entry,
-        float cursorX,
-        ImGuiHoveredFlags hoverFlags,
-        ref bool suppressRowClick)
+    private bool IsJoinUnavailable(LightFinderNearbySyncshell entry, out string tooltip)
     {
         bool preparing = Volatile.Read(ref _joinPreparationRunning) != 0;
         bool joinOpen = _joinSyncshellUi.IsActive;
-        bool unavailable = entry.IsOwnBroadcast
-            || entry.AlreadyJoined
-            || preparing
-            || joinOpen;
-        using (ImRaii.Disabled(unavailable))
-        {
-            bool clicked = UiRowActionButton.DrawHighlightedRowIcon(
-                _uiSharedService,
-                FontAwesomeIcon.SignInAlt,
-                cursorX,
-                hoverFlags,
-                ref suppressRowClick);
-            if (clicked)
-                _ = PrepareJoinAsync(entry.Shell);
-        }
-
-        string tooltip = entry.IsOwnBroadcast
+        tooltip = entry.IsOwnBroadcast
             ? "You cannot join your own broadcast."
             : entry.AlreadyJoined
                 ? "Already a member of this Syncshell."
                 : preparing
                     ? "Preparing Syncshell join."
                     : joinOpen ? "A Syncshell join is already open." : "Join Syncshell.";
-        UiSharedService.AttachToolTip(tooltip);
+        return entry.IsOwnBroadcast || entry.AlreadyJoined || preparing || joinOpen;
     }
 
     private async Task PrepareJoinAsync(GroupJoinDto syncshell)

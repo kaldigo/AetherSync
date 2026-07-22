@@ -82,7 +82,52 @@ public readonly record struct ProfileHousingAddress(
             _ => 60754
         };
     }
-    
+
+    public static uint GetTerritoryId(ProfileHousingDistrict district) => district switch
+    {
+        ProfileHousingDistrict.Mist => 339u,
+        ProfileHousingDistrict.LavenderBeds => 340u,
+        ProfileHousingDistrict.Goblet => 341u,
+        ProfileHousingDistrict.Shirogane => 641u,
+        ProfileHousingDistrict.Empyreum => 979u,
+        _ => 339u,
+    };
+
+    public static ProfileHousingDistrict GetDistrict(uint territoryId)
+        => TryGetDistrictFromTerritoryId(territoryId, out ProfileHousingDistrict district) ? district : ProfileHousingDistrict.Mist;
+
+    public static bool TryGetDistrictFromTerritoryId(uint territoryId, out ProfileHousingDistrict district)
+    {
+        ProfileHousingDistrict? resolvedDistrict = territoryId switch
+        {
+            339u => ProfileHousingDistrict.Mist,
+            340u => ProfileHousingDistrict.LavenderBeds,
+            341u => ProfileHousingDistrict.Goblet,
+            641u => ProfileHousingDistrict.Shirogane,
+            979u => ProfileHousingDistrict.Empyreum,
+            _ => null,
+        };
+
+        district = resolvedDistrict.GetValueOrDefault();
+        return resolvedDistrict.HasValue;
+    }
+
+    public static ResidentialAetheryteKind GetResidentialAetheryteKind(uint territoryId)
+    {
+        if (!TryGetDistrictFromTerritoryId(territoryId, out ProfileHousingDistrict district))
+            return ResidentialAetheryteKind.None;
+
+        return district switch
+        {
+            ProfileHousingDistrict.Mist => ResidentialAetheryteKind.Limsa,
+            ProfileHousingDistrict.LavenderBeds => ResidentialAetheryteKind.Gridania,
+            ProfileHousingDistrict.Goblet => ResidentialAetheryteKind.Uldah,
+            ProfileHousingDistrict.Shirogane => ResidentialAetheryteKind.Kugane,
+            ProfileHousingDistrict.Empyreum => ResidentialAetheryteKind.Foundation,
+            _ => ResidentialAetheryteKind.None,
+        };
+    }
+
     public static bool TryGetDistrict(TerritoryTypeIdHousing territoryHousing, out ProfileHousingDistrict district)
     {
         ProfileHousingDistrict? resolvedDistrict = territoryHousing switch

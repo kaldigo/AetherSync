@@ -46,20 +46,20 @@ public partial class CompactUi
             IReadOnlyList<LightFinderNearbySyncshell> nearbySyncshells = config.ShowLightfinderSyncshellsInPairList
                 ? _lightFinderSyncshellService.GetNearbySyncshells()
                 : [];
-            if (nearbyPlayers.Count > 0 || nearbySyncshells.Count > 0)
+            if (nearbyPlayers.Count > 0)
             {
                 IReadOnlyList<LightFinderPlayer> filteredNearbyPlayers = hasTextFilter
                     ? nearbyPlayers.Where(player => PassesLightfinderFilter(player, filter)).ToList()
                     : nearbyPlayers;
+                AddLightfinderPlayerFolder(rows, filteredNearbyPlayers, nearbyPlayers.Count);
+            }
+
+            if (nearbySyncshells.Count > 0)
+            {
                 IReadOnlyList<LightFinderNearbySyncshell> filteredNearbySyncshells = hasTextFilter
                     ? nearbySyncshells.Where(syncshell => PassesLightfinderFilter(syncshell, filter)).ToList()
                     : nearbySyncshells;
-                AddLightfinderFolder(
-                    rows,
-                    filteredNearbyPlayers,
-                    nearbyPlayers.Count,
-                    filteredNearbySyncshells,
-                    nearbySyncshells.Count);
+                AddLightfinderSyncshellFolder(rows, filteredNearbySyncshells, nearbySyncshells.Count);
             }
         }
 

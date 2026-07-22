@@ -12,6 +12,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Style;
@@ -29,6 +30,7 @@ public sealed class TopTabMenu : IDisposable
     private readonly LightFinderService             _lightFinderService;
     private readonly LightFinderScannerService      _lightFinderScannerService;
     private readonly ITextureProvider               _textureProvider;
+    private readonly CommunityBoardPromotionUi      _communityBoardPromotion;
     private readonly UiSharedService                _uiSharedService;
     private readonly ChatConfigService              _chatConfigService;
     private readonly GlobalModFilterUi              _globalModFilterUi;
@@ -64,6 +66,7 @@ public sealed class TopTabMenu : IDisposable
         ChatConfigService chatConfigService,
         LightlessConfigService configService,
         ITextureProvider textureProvider,
+        CommunityBoardPromotionUi communityBoardPromotion,
         Action toggleCompactChat,
         Func<bool> isCompactChatOpen,
         Action toggleCompactLightfinder,
@@ -80,6 +83,7 @@ public sealed class TopTabMenu : IDisposable
         _chatConfigService          = chatConfigService;
         _globalModFilterUi          = new GlobalModFilterUi(uiSharedService, configService, lightlessMediator);
         _textureProvider            = textureProvider;
+        _communityBoardPromotion    = communityBoardPromotion;
         _toggleCompactChat          = toggleCompactChat;
         _isCompactChatOpen          = isCompactChatOpen;
         _toggleCompactLightfinder   = toggleCompactLightfinder;
@@ -145,6 +149,7 @@ public sealed class TopTabMenu : IDisposable
 
     public void DrawSidebar(PairCollectionView snapshot)
     {
+        _communityBoardPromotion.Update();
         _currentSnapshot = snapshot;
         try
         {
@@ -159,6 +164,7 @@ public sealed class TopTabMenu : IDisposable
 
     public void Draw(PairCollectionView snapshot)
     {
+        _communityBoardPromotion.Update();
         _currentSnapshot = snapshot;
         try
         {
@@ -279,18 +285,32 @@ public sealed class TopTabMenu : IDisposable
             _uiSharedService.AttachLightlessToolTip(tooltipText, "lightfinder_menu_item");
 
             ImGui.SameLine();
+            float boardAttention = _communityBoardPromotion.GetAttentionIntensity();
+            bool boardHovered;
             using (ImRaii.PushFont(UiBuilder.IconFont))
             {
-                if (ImGui.Button(FontAwesomeIcon.CalendarCheck.ToIconString(), buttonSize))
+                if (ImGui.Button(FontAwesomeIcon.Bullhorn.ToIconString(), buttonSize))
                 {
-                    _lightlessMediator.Publish(new OpenCommunityBoardMessage());
+                    _communityBoardPromotion.Open();
                 }
-                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
+                boardHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+                if (boardHovered || boardAttention > 0f)
                 {
-                    Selune.RegisterHighlight(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), SeluneHighlightMode.Both, true, buttonBorderThickness, exactSize: true, clipToElement: true, roundingOverride: buttonRounding);
+                    Selune.RegisterHighlight(
+                        ImGui.GetItemRectMin(),
+                        ImGui.GetItemRectMax(),
+                        SeluneHighlightMode.Both,
+                        true,
+                        buttonBorderThickness,
+                        exactSize: true,
+                        clipToElement: true,
+                        roundingOverride: buttonRounding,
+                        highlightAlphaOverride: 1.5f + boardAttention);
                 }
             }
-            _uiSharedService.AttachLightlessToolTip("Open Community Board", "community_board_menu_item");
+            if (_communityBoardPromotion.UnseenCount > 0)
+                DrawSidebarBadge(_communityBoardPromotion.UnseenCount);
+            _communityBoardPromotion.DrawTooltip("community_board_menu_item", boardHovered);
 
             ImGui.SameLine();
             using (ImRaii.PushFont(UiBuilder.IconFont))
@@ -407,6 +427,21 @@ public sealed class TopTabMenu : IDisposable
         DrawSidebarSeparator();
 
         if (DrawSidebarButton(
+            "community_board",
+            FontAwesomeIcon.Bullhorn,
+            string.Empty,
+            false,
+            _communityBoardPromotion.UnseenCount,
+            _communityBoardPromotion.GetAttentionIntensity(),
+            attachTooltip: false))
+        {
+            _communityBoardPromotion.Open();
+        }
+        bool communityBoardHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        _communityBoardPromotion.DrawTooltip("community_board_sidebar", communityBoardHovered);
+        DrawSidebarSeparator();
+
+        if (DrawSidebarButton(
             "chat",
             FontAwesomeIcon.Comments,
             _chatConfigService.Current.UseCompactUiChat ? "Lightless Chat (Compact)" : "Lightless Chat",
@@ -420,16 +455,6 @@ public sealed class TopTabMenu : IDisposable
             {
                 _lightlessMediator.Publish(new UiToggleMessage(typeof(ZoneChatUi)));
             }
-        }
-        DrawSidebarSeparator();
-
-        if (DrawSidebarButton(
-            "community_board",
-            FontAwesomeIcon.CalendarCheck,
-            "Open Community Board",
-            false))
-        {
-            _lightlessMediator.Publish(new OpenCommunityBoardMessage());
         }
         DrawSidebarSeparator();
 
@@ -621,7 +646,14 @@ public sealed class TopTabMenu : IDisposable
             MathF.Max(1f, scale));
     }
 
-    private bool DrawSidebarButton(string id, FontAwesomeIcon icon, string tooltip, bool isActive, int badgeCount = 0)
+    private bool DrawSidebarButton(
+        string id,
+        FontAwesomeIcon icon,
+        string tooltip,
+        bool isActive,
+        int badgeCount = 0,
+        float attention = 0f,
+        bool attachTooltip = true)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var buttonSize = GetSidebarButtonSize();
@@ -651,6 +683,10 @@ public sealed class TopTabMenu : IDisposable
         {
             fillColor = UIColors.Get("ButtonDefault").WithAlpha(0.30f);
         }
+        else if (attention > 0f)
+        {
+            fillColor = UIColors.Get("LightlessPurple").WithAlpha(0.10f + (attention * 0.18f));
+        }
 
         if (fillColor.W > 0f)
         {
@@ -666,7 +702,7 @@ public sealed class TopTabMenu : IDisposable
             drawList.AddText(iconPosition, ImGui.GetColorU32(ImGuiCol.Text), iconText);
         }
 
-        if (hovered || isActive)
+        if (hovered || isActive || attention > 0f)
         {
             Selune.RegisterHighlight(
                 rectMin,
@@ -684,7 +720,7 @@ public sealed class TopTabMenu : IDisposable
                 clipToElement: true,
                 roundingOverride: rounding,
                 highlightColorOverride: isActive ? UIColors.Get("LightlessPurpleActive") : UIColors.Get("LightlessPurple"),
-                highlightAlphaOverride: isActive ? 2.6f : 1.7f);
+                highlightAlphaOverride: isActive ? 2.6f : hovered ? 1.7f : 0.8f + (attention * 1.8f));
         }
 
         if (badgeCount > 0)
@@ -692,7 +728,8 @@ public sealed class TopTabMenu : IDisposable
             DrawSidebarBadge(badgeCount);
         }
 
-        _uiSharedService.AttachLightlessToolTip(tooltip, SidebarButtonTooltipId);
+        if (attachTooltip)
+            _uiSharedService.AttachLightlessToolTip(tooltip, SidebarButtonTooltipId);
         return clicked;
     }
 

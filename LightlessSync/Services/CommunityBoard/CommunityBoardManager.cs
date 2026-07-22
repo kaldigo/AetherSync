@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.CommunityBoard;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
@@ -12,37 +13,60 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     public const int RefreshCooldownSeconds = 60;
 
     private readonly ApiController _apiController;
-    private readonly ConcurrentDictionary<string, byte[]> _imageBytesByEtag = new(StringComparer.Ordinal);
+    private readonly ImageAssetService _imageAssets;
+    private readonly ConcurrentDictionary<PostingAssetKey, ImageAsset> _assets = new();
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
-    private IReadOnlyList<PostingDto> _postings = Array.Empty<PostingDto>();
+    private readonly ImageAsset _defaultImage;
+    private readonly ImageAsset _defaultBanner;
+
+    private IReadOnlyList<PostingDto> _postings = [];
+    private IReadOnlySet<World> _visibleWorlds = new HashSet<World>();
     private World? _lastWorld;
     private DateTime _lastRefreshUtc = DateTime.MinValue;
-    private byte[]? _defaultImageBytes;
-    private byte[]? _defaultBannerBytes;
+    private int _version;
+    private int _refreshPending;
 
-    public byte[] DefaultImageBytes
-        => _defaultImageBytes ??= Convert.FromBase64String(LightlessProfileManager._lightlessLogo);
-
-    public byte[] DefaultBannerBytes
-        => _defaultBannerBytes ??= Convert.FromBase64String(LightlessProfileManager._lightlessBanner);
-
-    public CommunityBoardManager(ILogger<CommunityBoardManager> logger, LightlessMediator mediator,
-        ApiController apiController) : base(logger, mediator)
+    public CommunityBoardManager(
+        ILogger<CommunityBoardManager> logger,
+        LightlessMediator mediator,
+        ApiController apiController,
+        ImageAssetService imageAssets)
+        : base(logger, mediator)
     {
         _apiController = apiController;
+        _imageAssets = imageAssets;
+        _defaultImage = imageAssets.GetEmbedded(
+            "profile:logo",
+            static () => Convert.FromBase64String(LightlessProfileManager._lightlessLogo));
+        _defaultBanner = imageAssets.GetEmbedded(
+            "profile:banner",
+            static () => Convert.FromBase64String(LightlessProfileManager._lightlessBanner));
 
         Mediator.Subscribe<DisconnectedMessage>(this, _ =>
         {
-            _postings = Array.Empty<PostingDto>();
-            _imageBytesByEtag.Clear();
+            _postings = [];
+            _visibleWorlds = new HashSet<World>();
+            ClearAssets();
             _lastWorld = null;
             _lastRefreshUtc = DateTime.MinValue;
+            Interlocked.Increment(ref _version);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
         });
     }
 
     public IReadOnlyList<PostingDto> Postings => _postings;
+    public IReadOnlySet<World> VisibleWorlds => _visibleWorlds;
     public World? LastWorld => _lastWorld;
+    public int Version => Volatile.Read(ref _version);
+
+    public void RequestRefresh(World world)
+    {
+        if ((_lastWorld == world && TimeUntilNextRefresh() > TimeSpan.Zero)
+            || Interlocked.Exchange(ref _refreshPending, 1) != 0)
+            return;
+
+        _ = RefreshRequestedAsync(world);
+    }
 
     public TimeSpan TimeUntilNextRefresh()
     {
@@ -63,7 +87,7 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
 
     public async Task RefreshAsync(World callerWorld, bool force = false)
     {
-        if (!force && TimeUntilNextRefresh() > TimeSpan.Zero)
+        if (!force && _lastWorld == callerWorld && TimeUntilNextRefresh() > TimeSpan.Zero)
             return;
 
         if (!await _refreshLock.WaitAsync(0).ConfigureAwait(false))
@@ -71,10 +95,17 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
 
         try
         {
-            _lastWorld = callerWorld;
-            var list = await _apiController.CommunityBoardGetPostings(callerWorld).ConfigureAwait(false);
-            _postings = list ?? new List<PostingDto>();
+            if (_lastWorld != callerWorld)
+            {
+                _lastWorld = callerWorld;
+                _visibleWorlds = FfxivTravelMap.GetVisibleWorlds(callerWorld).ToHashSet();
+            }
+
             _lastRefreshUtc = DateTime.UtcNow;
+            var list = await _apiController.CommunityBoardGetPostings(callerWorld).ConfigureAwait(false);
+            _postings = list ?? [];
+            PruneAssets();
+            Interlocked.Increment(ref _version);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
         }
         catch (Exception ex)
@@ -87,64 +118,95 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
         }
     }
 
+    public ImageAsset GetImage(PostingDto posting)
+        => GetAsset(posting, "image", posting.ImageUrl, posting.ImageETag, _defaultImage, ImageAssetLimits.Thumbnail);
+
+    public ImageAsset GetBanner(PostingDto posting)
+        => GetAsset(posting, "banner", posting.BannerImageUrl, posting.BannerImageETag, _defaultBanner, ImageAssetLimits.Banner);
+
     public Task<byte[]?> GetImageBytesAsync(PostingDto posting)
-        => FetchCachedAsync(posting.Guid, "img", posting.ImageUrl, posting.ImageETag);
+        => GetBytesAsync(GetImage(posting), _defaultImage);
 
     public Task<byte[]?> GetBannerBytesAsync(PostingDto posting)
-        => FetchCachedAsync(posting.Guid, "banner", posting.BannerImageUrl, posting.BannerImageETag);
+        => GetBytesAsync(GetBanner(posting), _defaultBanner);
 
-    public bool TryGetImageBytes(PostingDto posting, out byte[] bytes)
-        => TryGetCached(posting.Guid, "img", posting.ImageUrl, posting.ImageETag, out bytes);
-
-    public bool TryGetBannerBytes(PostingDto posting, out byte[] bytes)
-        => TryGetCached(posting.Guid, "banner", posting.BannerImageUrl, posting.BannerImageETag, out bytes);
-
-    public void InvalidateImage(Guid postingGuid)
+    public void InvalidateImages(PostingDto posting)
     {
-        var prefix = postingGuid.ToString("N");
-        foreach (var key in _imageBytesByEtag.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
-            _imageBytesByEtag.TryRemove(key, out _);
+        foreach ((PostingAssetKey key, ImageAsset asset) in _assets)
+        {
+            if (key.Posting == posting.Guid && _assets.TryRemove(key, out _))
+                _imageAssets.Remove(asset);
+        }
     }
 
-    private async Task<byte[]?> FetchCachedAsync(Guid guid, string slot, string? url, string? etag)
+    private async Task RefreshRequestedAsync(World world)
     {
-        if (string.IsNullOrEmpty(url)) return null;
-
-        var key = $"{guid:N}:{slot}:{etag ?? string.Empty}";
-        if (_imageBytesByEtag.TryGetValue(key, out var cached))
-            return cached;
-
         try
         {
-            var bytes = await _apiController.GetProfileImageBytesAsync(url).ConfigureAwait(false);
-            if (bytes.Length == 0) return null;
-            _imageBytesByEtag[key] = bytes;
-            return bytes;
+            await RefreshAsync(world).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        finally
         {
-            Logger.LogDebug(ex, "Failed fetching posting {slot} for {guid}", slot, guid);
-            return null;
+            Volatile.Write(ref _refreshPending, 0);
         }
     }
 
-    private bool TryGetCached(Guid guid, string slot, string? url, string? etag, out byte[] bytes)
+    private void ClearAssets()
     {
-        if (string.IsNullOrEmpty(url))
+        foreach (ImageAsset asset in _assets.Values)
+            _imageAssets.Remove(asset);
+
+        _assets.Clear();
+    }
+
+    private void PruneAssets()
+    {
+        var active = new HashSet<PostingAssetKey>(_postings.Count * 2);
+        foreach (PostingDto posting in _postings)
         {
-            bytes = Array.Empty<byte>();
-            return false;
+            AddAssetKey(active, posting, "image", posting.ImageUrl, posting.ImageETag);
+            AddAssetKey(active, posting, "banner", posting.BannerImageUrl, posting.BannerImageETag);
         }
 
-        var key = $"{guid:N}:{slot}:{etag ?? string.Empty}";
-        if (_imageBytesByEtag.TryGetValue(key, out var cached))
+        foreach ((PostingAssetKey key, ImageAsset asset) in _assets)
         {
-            bytes = cached;
-            return true;
+            if (!active.Contains(key) && _assets.TryRemove(key, out _))
+                _imageAssets.Remove(asset);
         }
+    }
 
-        bytes = Array.Empty<byte>();
-        return false;
+    private static void AddAssetKey(HashSet<PostingAssetKey> keys, PostingDto posting, string slot, string? url, string? revision)
+    {
+        if (CreateAssetKey(posting, slot, url, revision) is { } key)
+            keys.Add(key);
+    }
+
+    private ImageAsset GetAsset(
+        PostingDto posting,
+        string slot,
+        string? url,
+        string? revision,
+        ImageAsset fallback,
+        ImageAssetLimits limits)
+    {
+        if (CreateAssetKey(posting, slot, url, revision) is not { } key)
+            return fallback;
+
+        return _assets.GetOrAdd(
+            key,
+            _ => _imageAssets.GetRemote($"community:{posting.Guid:N}:{slot}", url, key.Revision, fallback, limits));
+    }
+
+    private static PostingAssetKey? CreateAssetKey(PostingDto posting, string slot, string? url, string? revision)
+        => string.IsNullOrWhiteSpace(url) ? null : new PostingAssetKey(posting.Guid, slot, url, revision ?? url);
+
+    private async Task<byte[]?> GetBytesAsync(ImageAsset asset, ImageAsset fallback)
+    {
+        if (asset == fallback)
+            return null;
+
+        ReadOnlyMemory<byte> bytes = await _imageAssets.GetSourceBytesAsync(asset).ConfigureAwait(false);
+        return bytes.IsEmpty ? null : bytes.ToArray();
     }
 
     public PostingDto? FindByGuid(Guid postingGuid)
@@ -153,8 +215,12 @@ public sealed class CommunityBoardManager : DisposableMediatorSubscriberBase
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        if (!disposing) return;
+        if (!disposing)
+            return;
+
+        ClearAssets();
         _refreshLock.Dispose();
-        _imageBytesByEtag.Clear();
     }
+
+    private readonly record struct PostingAssetKey(Guid Posting, string Slot, string Url, string Revision);
 }

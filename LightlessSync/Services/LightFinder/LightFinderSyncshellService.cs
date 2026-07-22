@@ -17,14 +17,14 @@ namespace LightlessSync.Services.LightFinder;
 
 public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBase
 {
-    private readonly ApiController             _apiController;
-    private readonly IFramework                _framework;
-    private readonly DalamudUtilService        _dalamudUtilService;
-    private readonly ActorObjectService        _actorObjectService;
+    private readonly ApiController _apiController;
+    private readonly IFramework _framework;
+    private readonly DalamudUtilService _dalamudUtilService;
+    private readonly ActorObjectService _actorObjectService;
     private readonly LightFinderScannerService _scannerService;
-    private readonly LightFinderService        _lightFinderService;
-    private readonly LightlessConfigService    _configService;
-    private readonly PairManager               _pairManager;
+    private readonly LightFinderService _lightFinderService;
+    private readonly LightlessConfigService _configService;
+    private readonly PairManager _pairManager;
 
     private readonly ConcurrentDictionary<string, byte> _recentlyJoined = new(StringComparer.Ordinal);
     private readonly Lock _snapshotLock = new();
@@ -52,14 +52,14 @@ public sealed class LightFinderSyncshellService : DisposableMediatorSubscriberBa
         LightlessMediator mediator)
         : base(logger, mediator)
     {
-        _apiController      = apiController;
-        _framework          = framework;
+        _apiController = apiController;
+        _framework = framework;
         _dalamudUtilService = dalamudUtilService;
         _actorObjectService = actorObjectService;
-        _scannerService     = scannerService;
+        _scannerService = scannerService;
         _lightFinderService = lightFinderService;
-        _configService      = configService;
-        _pairManager        = pairManager;
+        _configService = configService;
+        _pairManager = pairManager;
 
         Mediator.Subscribe<SyncshellBroadcastsUpdatedMessage>(this, _ => RequestNearbyRefresh());
         Mediator.Subscribe<BroadcastStatusChangedMessage>(this, _ => RequestNearbyRefresh());
@@ -381,10 +381,7 @@ public readonly record struct LightFinderNearbySyncshell(
     GroupJoinDto Shell,
     string BroadcasterName,
     bool IsOwnBroadcast,
-    bool AlreadyJoined)
-{
-    public string ProfileTooltip { get; } = $"Broadcast by {BroadcasterName}. Click to open the Syncshell profile.";
-}
+    bool AlreadyJoined);
 
 public sealed record LightFinderPendingSyncshellJoin(
     GroupJoinDto Dto,

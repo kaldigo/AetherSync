@@ -14,6 +14,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization;
@@ -182,6 +183,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         LightFinderSyncshellService lightFinderSyncshellService,
         LightFinderPlayerRowRenderer lightFinderPlayerRowRenderer,
         LightFinderSyncshellRowRenderer lightFinderSyncshellRowRenderer,
+        CommunityBoardPromotionUi communityBoardPromotion,
         TextureProcessingQueue textureProcessingQueue,
         ModelProcessingQueue modelProcessingQueue,
         ITextureProvider textureProvider,
@@ -229,6 +231,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             chatConfigService,
             configService,
             textureProvider,
+            communityBoardPromotion,
             ToggleCompactChat,
             IsCompactChatOpen,
             ToggleCompactLightfinder,

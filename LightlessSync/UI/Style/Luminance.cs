@@ -84,5 +84,65 @@ namespace LightlessSync.UI.Style
 
             return currentText;
         }
+
+        public static Vector4 EnsureContrast(Vector4 foreground, Vector4 background, float minimumRatio)
+        {
+            minimumRatio = Math.Clamp(minimumRatio, 1f, 21f);
+            if (ContrastRatio(foreground, background) >= minimumRatio)
+                return foreground;
+
+            var black = new Vector4(0f, 0f, 0f, 1f);
+            var white = new Vector4(1f, 1f, 1f, 1f);
+            var target = ContrastRatio(black, background) >= ContrastRatio(white, background) ? black : white;
+            if (ContrastRatio(target, background) < minimumRatio)
+                return target;
+
+            float low = 0f;
+            float high = 1f;
+            for (int i = 0; i < 10; i++)
+            {
+                float amount = (low + high) * 0.5f;
+                var candidate = Vector4.Lerp(foreground, target, amount);
+                if (ContrastRatio(candidate, background) >= minimumRatio)
+                    high = amount;
+                else
+                    low = amount;
+            }
+
+            return Vector4.Lerp(foreground, target, high);
+        }
+
+        public static float ContrastRatio(Vector4 first, Vector4 second)
+        {
+            if (second.W < 1f)
+                second = CompositeOver(second, new Vector4(0f, 0f, 0f, 1f));
+            if (first.W < 1f)
+                first = CompositeOver(first, second);
+
+            float firstLuminance = RelativeLuminance(first);
+            float secondLuminance = RelativeLuminance(second);
+            float lighter = Math.Max(firstLuminance, secondLuminance);
+            float darker = Math.Min(firstLuminance, secondLuminance);
+            return (lighter + 0.05f) / (darker + 0.05f);
+        }
+
+        private static Vector4 CompositeOver(Vector4 foreground, Vector4 background)
+        {
+            float alpha = Math.Clamp(foreground.W, 0f, 1f);
+            return new Vector4(
+                Vector3.Lerp(new Vector3(background.X, background.Y, background.Z), new Vector3(foreground.X, foreground.Y, foreground.Z), alpha),
+                1f);
+        }
+
+        private static float RelativeLuminance(Vector4 color)
+            => (0.2126f * Linearize(color.X)) + (0.7152f * Linearize(color.Y)) + (0.0722f * Linearize(color.Z));
+
+        private static float Linearize(float channel)
+        {
+            channel = Math.Clamp(channel, 0f, 1f);
+            return channel <= 0.04045f
+                ? channel / 12.92f
+                : MathF.Pow((channel + 0.055f) / 1.055f, 2.4f);
+        }
     }
 }

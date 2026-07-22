@@ -98,6 +98,55 @@ public static class SeStringUtils
         return false;
     }
 
+    public static Vector2 DrawMacroAt(
+        string payload,
+        ImDrawListPtr drawList,
+        Vector2 position,
+        uint color,
+        float maxHeight,
+        bool fitHeight = true,
+        ImFontPtr? font = null)
+    {
+        ImFontPtr usedFont = font ?? ImGui.GetFont();
+        float fontSize = usedFont.FontSize > 0f ? usedFont.FontSize : ImGui.GetFontSize();
+
+        Vector2 Measure(float size)
+        {
+            Vector2 measured = ImGuiHelpers.CompileSeStringWrapped(payload, new SeStringDrawParams
+            {
+                TargetDrawList = default(ImDrawListPtr),
+                ScreenOffset = Vector2.Zero,
+                Font = usedFont,
+                FontSize = size,
+                Color = color,
+                WrapWidth = float.MaxValue,
+            }).Size;
+            if (measured.X <= 0f || !float.IsFinite(measured.X))
+                measured.X = maxHeight;
+            if (measured.Y <= 0f || !float.IsFinite(measured.Y))
+                measured.Y = maxHeight;
+            return measured;
+        }
+
+        Vector2 measured = Measure(fontSize);
+        if (fitHeight && measured.Y > maxHeight)
+        {
+            fontSize *= maxHeight / measured.Y;
+            measured = Measure(fontSize);
+        }
+
+        ImGuiHelpers.CompileSeStringWrapped(payload, new SeStringDrawParams
+        {
+            Font = usedFont,
+            FontSize = fontSize,
+            Color = color,
+            WrapWidth = float.MaxValue,
+            TargetDrawList = drawList,
+            ScreenOffset = position + new Vector2(0f, MathF.Max(0f, (maxHeight - measured.Y) * 0.5f)),
+        });
+        return measured;
+    }
+
     public enum SeStringSegmentType
     {
         Text,
@@ -778,39 +827,11 @@ public static class SeStringUtils
         var drawList = ImGui.GetWindowDrawList();
         var usedFont = font ?? UiBuilder.MonoFont;
         var iconMacro = $"<icon({iconId})>";
-
-        var measureParams = new SeStringDrawParams
-        {
-            Font = usedFont,
-            FontSize = usedFont.FontSize,
-            Color = 0xFFFFFFFF,
-            WrapWidth = float.MaxValue
-        };
-
-        var measureResult = ImGuiHelpers.CompileSeStringWrapped(iconMacro, measureParams);
-        var iconSize = measureResult.Size;
-        if (iconSize.Y <= 0f)
-        {
-            iconSize.Y = usedFont.FontSize > 0f ? usedFont.FontSize : ImGui.GetFontSize();
-        }
-
         var style = ImGui.GetStyle();
         var fontHeight = usedFont.FontSize > 0f ? usedFont.FontSize : ImGui.GetFontSize();
         var frameHeight = fontHeight + style.FramePadding.Y * 2f;
+        Vector2 iconSize = DrawMacroAt(iconMacro, drawList, position, uint.MaxValue, frameHeight, fitHeight: false, font: usedFont);
         var hitboxHeight = MathF.Max(frameHeight, iconSize.Y);
-        var verticalOffset = MathF.Max((hitboxHeight - iconSize.Y) * 0.5f, 0f);
-
-        var drawPos = new Vector2(position.X, position.Y + verticalOffset);
-        var drawParams = new SeStringDrawParams
-        {
-            Font = usedFont,
-            FontSize = usedFont.FontSize,
-            Color = 0xFFFFFFFF,
-            WrapWidth = float.MaxValue,
-            TargetDrawList = drawList,
-            ScreenOffset = drawPos
-        };
-        ImGuiHelpers.CompileSeStringWrapped(iconMacro, drawParams);
 
         ImGui.SetCursorScreenPos(position);
         if (id is not null)
