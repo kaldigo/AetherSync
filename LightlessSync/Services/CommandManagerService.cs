@@ -133,7 +133,8 @@ public sealed class CommandManagerService : IDisposable
         {
             _mediator.PrintSubscriberInfo();
         }
-        else if (string.Equals(splitArgs[0], "analyze", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(splitArgs[0], "analyze", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(splitArgs[0], "analysis", StringComparison.OrdinalIgnoreCase))
         {
             _mediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
         }
