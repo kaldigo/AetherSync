@@ -67,7 +67,7 @@ public sealed class IncompatiblePluginService : DisposableMediatorSubscriberBase
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Failed to fetch incompatible plugin definitions from server; keeping current definitions.");
+            Logger.LogWarning(ex, "Failed to fetch incompatible plugin definitions from server; keeping current definitions.");
             return;
         }
 
