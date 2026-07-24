@@ -243,7 +243,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         WindowBuilder.For(this)
             .AllowPinning(true)
             .AllowClickthrough(false)
-            .SetSizeConstraints(new Vector2(CompactUiWidth, 400), new Vector2(CompactUiWidth, 2000))
+            .SetSizeConstraints(new Vector2(CompactUiWidth, 480), new Vector2(CompactUiWidth, 2000))
             .AddFlags(ImGuiWindowFlags.NoDocking)
             .AddTitleBarButton(FontAwesomeIcon.Cog, "Open Lightless Settings", () => Mediator.Publish(new UiToggleMessage(typeof(SettingsUi))))
             .AddTitleBarButton(FontAwesomeIcon.Book, "Open Lightless Event Viewer", () => Mediator.Publish(new UiToggleMessage(typeof(EventViewerUI))))
