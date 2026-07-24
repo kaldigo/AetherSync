@@ -14,6 +14,9 @@ internal enum AnimationSamplingPath
 
 internal static class SkeletonMappingValidationUtility
 {
+    private const int NativeScratchAlignment = 128;
+    private const int TransformSize = 48;
+    private const int FloatSize = sizeof(float);
     private const int StackStateLimit = 512;
 
     public static bool TryGetRequiredBoneIndexCapacity(
@@ -63,10 +66,17 @@ internal static class SkeletonMappingValidationUtility
     public static bool IsSourceSampleCountSafe(int requestedSampleCount, int availableSourceCount)
         => requestedSampleCount >= 0 && requestedSampleCount <= availableSourceCount;
 
+    public static int GetTransformScratchWriteCapacity(int logicalCount)
+        => GetScratchWriteCapacity(logicalCount, TransformSize);
+
+    public static int GetFloatScratchWriteCapacity(int logicalCount)
+        => GetScratchWriteCapacity(logicalCount, FloatSize);
+
     public static bool TryGetMappedSourceSampleCount(
         ReadOnlySpan<short> trackMap,
         ReadOnlySpan<byte> trackWeights,
         int destinationCount,
+        int writableDestinationCount,
         out int requestedSampleCount,
         out int invalidIndex)
     {
@@ -90,7 +100,7 @@ internal static class SkeletonMappingValidationUtility
 
         for (var i = 0; i < requestedSampleCount; i++)
         {
-            if (IsValidBoneIndex(trackMap[i], destinationCount))
+            if (IsValidBoneIndex(trackMap[i], writableDestinationCount))
                 continue;
 
             invalidIndex = i;
@@ -98,6 +108,15 @@ internal static class SkeletonMappingValidationUtility
         }
 
         return true;
+    }
+
+    private static int GetScratchWriteCapacity(int logicalCount, int elementSize)
+    {
+        if (logicalCount <= 0)
+            return logicalCount;
+
+        var byteCount = logicalCount * elementSize;
+        return ((byteCount + NativeScratchAlignment - 1) & -NativeScratchAlignment) / elementSize;
     }
 
     public static bool IsValidBoneIndex(int boneIndex, int boneCount)

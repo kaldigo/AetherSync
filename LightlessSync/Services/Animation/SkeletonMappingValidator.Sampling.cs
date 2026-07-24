@@ -46,6 +46,7 @@ internal static unsafe partial class SkeletonMappingValidator
         hkArray<byte> trackWeights,
         int encodedTrackCount,
         int outputCapacity,
+        int mappedWriteCapacity,
         int unmappedSampleCount,
         int referenceCount,
         bool useTrackMap,
@@ -95,6 +96,7 @@ internal static unsafe partial class SkeletonMappingValidator
             weights,
             encodedTrackCount,
             outputCapacity,
+            mappedWriteCapacity,
             unmappedSampleCount,
             referenceCount,
             hasMap,
@@ -160,6 +162,7 @@ internal static unsafe partial class SkeletonMappingValidator
         ReadOnlySpan<byte> weights,
         int encodedTrackCount,
         int outputCapacity,
+        int mappedWriteCapacity,
         int unmappedSampleCount,
         int referenceCount,
         bool hasMap,
@@ -177,6 +180,7 @@ internal static unsafe partial class SkeletonMappingValidator
                     mappedDestinations,
                     weights,
                     outputCapacity,
+                    mappedWriteCapacity,
                     out requestedSampleCount,
                     out var invalidIndex))
             {
@@ -184,7 +188,7 @@ internal static unsafe partial class SkeletonMappingValidator
                     $"{trackKind} mapped destination",
                     invalidIndex,
                     mappedDestinations[invalidIndex],
-                    outputCapacity,
+                    mappedWriteCapacity,
                     out failure);
             }
         }
