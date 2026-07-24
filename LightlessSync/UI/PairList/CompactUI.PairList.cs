@@ -34,10 +34,10 @@ public partial class CompactUi
     private const string CompactPairStaffTooltipId = "pair_staff_tooltip";
     private const string CompactPairPauseTooltipId = "pair_pause_tooltip";
     private const string CompactPairGroupRoleTooltipId = "pair_group_role_tooltip";
-    private const string CompactPairPermissionTooltipId = "pair_permission_tooltip"; 
+    private const string CompactPairPermissionTooltipId = "pair_permission_tooltip";
     private const string AllSyncshellsFolderId = "__folder_syncshells";
-    private const ImGuiHoveredFlags CompactRowInputHoverFlags = ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
-
+    private const ImGuiHoveredFlags CompactRowInputHoverFlags =
+        ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
 
     private enum CompactFolderKind
     {
@@ -56,9 +56,46 @@ public partial class CompactUi
         Offline,
     }
 
-    private sealed record CompactPairList(IReadOnlyList<CompactPairListRow> Rows)
+    private sealed class CompactPairList
     {
         public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>());
+
+        private readonly UiVariableListLayout _layout = new();
+        private float _rowStride;
+        private float _syncshellCardStride;
+
+        public CompactPairList(IReadOnlyList<CompactPairListRow> rows)
+        {
+            Rows = rows;
+            for (var index = 0; index < rows.Count; ++index)
+            {
+                if (rows[index] is CompactLightfinderSyncshellRow)
+                {
+                    HasVariableRows = true;
+                    break;
+                }
+            }
+        }
+
+        public IReadOnlyList<CompactPairListRow> Rows { get; }
+        public bool HasVariableRows { get; }
+
+        public UiVariableListLayout GetLayout(float rowStride, float syncshellCardStride)
+        {
+            if (_layout.Count == Rows.Count
+                && MathF.Abs(_rowStride - rowStride) <= 0.001f
+                && MathF.Abs(_syncshellCardStride - syncshellCardStride) <= 0.001f)
+            {
+                return _layout;
+            }
+
+            _rowStride = rowStride;
+            _syncshellCardStride = syncshellCardStride;
+            _layout.Rebuild(
+                Rows.Count,
+                index => Rows[index] is CompactLightfinderSyncshellRow ? syncshellCardStride : rowStride);
+            return _layout;
+        }
     }
 
     private abstract record CompactPairListRow(string Id, int Depth);
@@ -114,6 +151,26 @@ public partial class CompactUi
         IReadOnlyList<PairUiEntry> DrawEntries,
         IReadOnlyList<PairUiEntry> AllEntries);
 
+    private readonly record struct CompactPairListDrawState(
+        bool ShowRecentSoundActivity,
+        DateTimeOffset Now,
+        bool WindowHovered,
+        float RowHeight,
+        float RowStride,
+        float SyncshellCardHeight,
+        float SyncshellCardStride,
+        float SeparatorOffsetY,
+        float RowWidth,
+        float RightSide,
+        float SpacingX,
+        Vector2 FramePadding,
+        uint TextColor,
+        Vector4 Yellow,
+        Vector4 Red,
+        Vector4 PairBlue,
+        Vector4 Visible,
+        Vector4 Green);
+
     private float _compactPairMenuWidth;
     private float _compactGroupMenuWidth;
     private float _compactTagMenuWidth;
@@ -121,11 +178,9 @@ public partial class CompactUi
     private readonly UiFlatRowClickState _compactRowClickState = new();
     private readonly UiTextClipCache _compactFolderLabelClipCache = new();
     private Action<CompactPairListRow, int>? _drawCompactPairListRow;
-    private bool _compactShowRecentSoundActivity;
-    private bool _compactShowVisiblePairsGreenEye;
+    private CompactPairListDrawState _compactPairListDrawState;
     private bool _compactLightfinderPlayersFolderOpen;
     private bool _compactLightfinderSyncshellsFolderOpen;
-    private DateTimeOffset _compactPairListNow;
 
     private static string GetFolderOrderKey(CompactFolderRow row) => row.Kind switch
     {
@@ -425,22 +480,46 @@ public partial class CompactUi
         CaptureCompactPairListDrawSettings();
         _compactRowClickState.ResetIfIdle();
         Action<CompactPairListRow, int> drawRow = _drawCompactPairListRow ??= DrawCompactPairListRow;
-        if (pairList.Rows.Any(static row => row is CompactLightfinderSyncshellRow))
+        if (pairList.HasVariableRows)
         {
-            UiVirtualList.DrawVariable(pairList.Rows, GetCompactRowStride, drawRow);
+            UiVirtualList.DrawVariable(
+                pairList.Rows,
+                pairList.GetLayout(
+                    _compactPairListDrawState.RowStride,
+                    _compactPairListDrawState.SyncshellCardStride),
+                drawRow);
         }
         else
         {
-            UiVirtualList.Draw(pairList.Rows, UiVirtualListOptions.Rows(GetCompactRowStride()), drawRow);
+            UiVirtualList.Draw(pairList.Rows, UiVirtualListOptions.Rows(_compactPairListDrawState.RowStride), drawRow);
         }
     }
 
     private void CaptureCompactPairListDrawSettings()
     {
         var config = _configService.Current;
-        _compactShowRecentSoundActivity = config.ShowRecentSoundActivityInPairList;
-        _compactShowVisiblePairsGreenEye = config.ShowVisiblePairsGreenEye;
-        _compactPairListNow = DateTimeOffset.UtcNow;
+        var style = ImGui.GetStyle();
+        var rowHeight = ImGui.GetFrameHeight();
+        var visibleColor = UIColors.Get(config.ShowVisiblePairsGreenEye ? "LightlessGreen" : "LightlessBlue");
+        _compactPairListDrawState = new CompactPairListDrawState(
+            config.ShowRecentSoundActivityInPairList,
+            DateTimeOffset.UtcNow,
+            ImGui.IsWindowHovered(),
+            rowHeight,
+            ImGui.GetFrameHeightWithSpacing() + MathF.Max(1f, ImGuiHelpers.GlobalScale),
+            LightFinderSyncshellCardRenderer.GetHeight(),
+            LightFinderSyncshellCardRenderer.GetStride(),
+            style.ItemSpacing.Y * 0.5f,
+            MathF.Max(1f, UiSharedService.GetWindowContentRegionWidth() - ImGui.GetCursorPosX()),
+            ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth(),
+            style.ItemSpacing.X,
+            style.FramePadding,
+            ImGui.GetColorU32(ImGuiCol.Text),
+            UIColors.Get("LightlessYellow"),
+            UIColors.Get("DimRed"),
+            UIColors.Get("PairBlue"),
+            visibleColor,
+            UIColors.Get("LightlessGreen"));
     }
 
     private void DrawCompactPairListRow(CompactPairListRow row, int index)
@@ -496,20 +575,22 @@ public partial class CompactUi
 
     private UiFlatRowFrame BeginCompactPairListRow(CompactPairListRow row, bool drawSeparator)
     {
-        var style = ImGui.GetStyle();
         var indent = GetCompactRowIndent(row.Depth);
-        bool syncshellCard = row is CompactLightfinderSyncshellRow;
+        var syncshellCard = row is CompactLightfinderSyncshellRow;
+        var state = _compactPairListDrawState;
         var frame = UiFlatRow.Begin(
             row.Id,
-            UiFlatRowOptions.Current(
-                syncshellCard ? LightFinderSyncshellCardRenderer.GetHeight() : ImGui.GetFrameHeight(),
-                GetCompactRowStride(row)) with
+            new UiFlatRowOptions(
+                syncshellCard ? state.SyncshellCardHeight : state.RowHeight,
+                state.RowWidth,
+                syncshellCard ? state.SyncshellCardStride : state.RowStride) with
             {
                 Indent = indent,
                 DrawSeparator = drawSeparator && !syncshellCard,
                 SeparatorIndent = indent,
-                SeparatorOffsetY = style.ItemSpacing.Y * 0.5f,
-            });
+                SeparatorOffsetY = state.SeparatorOffsetY,
+            },
+            state.WindowHovered);
 
         if (frame.Hovered && !syncshellCard)
         {
@@ -537,14 +618,6 @@ public partial class CompactUi
     private static float GetCompactRowIndent(int depth)
         => depth <= 0 ? 0f : depth * 20f;
 
-    private static float GetCompactRowStride()
-        => ImGui.GetFrameHeightWithSpacing() + MathF.Max(1f, ImGuiHelpers.GlobalScale);
-
-    private static float GetCompactRowStride(CompactPairListRow row)
-        => row is CompactLightfinderSyncshellRow
-            ? LightFinderSyncshellCardRenderer.GetStride()
-            : GetCompactRowStride();
-
     private void DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
     {
         DrawCompactFolderLeft(row, ref suppressRowClick);
@@ -553,9 +626,6 @@ public partial class CompactUi
         var rightSide = DrawCompactFolderRight(row, ref suppressRowClick);
         DrawCompactFolderLabel(row, labelStart, rightSide);
     }
-
-    private static Vector4? GetCompactFolderColor(CompactFolderRow row)
-        => row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
     {
@@ -567,13 +637,10 @@ public partial class CompactUi
 
         if (row.CountText is not null)
         {
-            using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, ImGui.GetStyle().ItemSpacing with { X = ImGui.GetStyle().ItemSpacing.X / 2f }))
-            {
-                ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(row.CountText);
-                DrawCompactFolderCountTooltip(row);
-            }
+            ImGui.SameLine(0f, _compactPairListDrawState.SpacingX * 0.5f);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(row.CountText);
+            DrawCompactFolderCountTooltip(row);
         }
 
         DrawCompactFolderRoleIcon(row);
@@ -593,15 +660,14 @@ public partial class CompactUi
 
     private bool DrawCompactFolderIcons(CompactFolderRow row, ref bool suppressRowClick)
     {
-        var style = ImGui.GetStyle();
+        var state = _compactPairListDrawState;
         var start = ImGui.GetCursorScreenPos();
-        var iconY = start.Y + style.FramePadding.Y;
+        var iconY = start.Y + state.FramePadding.Y;
         var caretIcon = UiInlineIcon.Resolve(_uiSharedService, row.CaretIcon);
         var icon = UiInlineIcon.Resolve(_uiSharedService, row.Icon);
-        var iconX = start.X + caretIcon.Size.X + style.ItemSpacing.X;
+        var iconX = start.X + caretIcon.Size.X + state.SpacingX;
         var drawList = ImGui.GetWindowDrawList();
-        var folderColor = GetCompactFolderColor(row);
-        var color = folderColor is { } fc ? ImGui.ColorConvertFloat4ToU32(fc) : ImGui.GetColorU32(ImGuiCol.Text);
+        var color = row.FolderColor ?? state.TextColor;
 
         UiInlineIcon.DrawPair(
             _uiSharedService.IconFont,
@@ -612,10 +678,10 @@ public partial class CompactUi
             icon.Text,
             color);
 
-        var frameHeight = ImGui.GetFrameHeight();
+        var frameHeight = state.RowHeight;
         var clicked = ImGui.InvisibleButton("##folder_caret", new Vector2(caretIcon.Size.X, frameHeight), ImGuiButtonFlags.MouseButtonLeft);
         SuppressCompactRowClickForLastItem(ref suppressRowClick);
-        ImGui.SameLine(0f, style.ItemSpacing.X);
+        ImGui.SameLine(0f, state.SpacingX);
         ImGui.Dummy(new Vector2(icon.Size.X, frameHeight));
         DrawCompactFolderIconTooltip(row);
         return clicked;
@@ -649,8 +715,8 @@ public partial class CompactUi
 
     private float DrawCompactFolderRight(CompactFolderRow row, ref bool suppressRowClick)
     {
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
-        var currentRightSide = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
+        var spacingX = _compactPairListDrawState.SpacingX;
+        var currentRightSide = _compactPairListDrawState.RightSide;
 
         if (row.CanMenu)
         {
@@ -683,7 +749,7 @@ public partial class CompactUi
 
     private float DrawCompactMenuButton(float currentRightSide, ref bool suppressRowClick)
     {
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.EllipsisV);
         var buttonX = currentRightSide - buttonSize.X;
         if (DrawCompactRowIconButton(FontAwesomeIcon.EllipsisV, buttonX, ref suppressRowClick, out _))
@@ -719,7 +785,7 @@ public partial class CompactUi
     private float DrawCompactSortButton(CompactFolderRow row, float currentRightSide, ref bool suppressRowClick)
     {
         var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Filter);
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         var buttonX = currentRightSide - buttonSize.X - spacingX + 3f;
         if (DrawCompactRowIconButton(FontAwesomeIcon.Filter, buttonX, ref suppressRowClick, out var buttonOwnsInput))
         {
@@ -812,7 +878,7 @@ public partial class CompactUi
             return currentRightSide;
         }
 
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         var iconSize = _uiSharedService.GetIconSize(FontAwesomeIcon.UsersCog);
         var iconX = currentRightSide - iconSize.X;
         var permissions = row.Group.GroupUserPermissions;
@@ -826,7 +892,7 @@ public partial class CompactUi
 
         ImGui.SameLine(iconX);
         ImGui.AlignTextToFramePadding();
-        _uiSharedService.IconText(FontAwesomeIcon.UsersCog, mismatched ? UIColors.Get("LightlessYellow") : null);
+        _uiSharedService.IconText(FontAwesomeIcon.UsersCog, mismatched ? _compactPairListDrawState.Yellow : null);
 
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactFolderGroupPermissionTooltipId, hovered))
@@ -949,7 +1015,7 @@ public partial class CompactUi
 
     private void DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
     {
-        var folderColor = GetCompactFolderColor(row);
+        Vector4? folderColor = row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
@@ -1016,12 +1082,12 @@ public partial class CompactUi
         ImGui.AlignTextToFramePadding();
         if (entry.IsPaused)
         {
-            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"));
+            using var color = ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.Yellow);
             _uiSharedService.IconText(FontAwesomeIcon.PauseCircle);
         }
         else if (!entry.IsOnline)
         {
-            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed"));
+            using var color = ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.Red);
             _uiSharedService.IconText(entry.PairStatus switch
             {
                 IndividualPairStatus.OneSided => FontAwesomeIcon.ArrowsLeftRight,
@@ -1031,8 +1097,7 @@ public partial class CompactUi
         }
         else if (entry.IsVisible)
         {
-            var color = _compactShowVisiblePairsGreenEye ? UIColors.Get("LightlessGreen") : UIColors.Get("LightlessBlue");
-            _uiSharedService.IconText(FontAwesomeIcon.Eye, color);
+            _uiSharedService.IconText(FontAwesomeIcon.Eye, _compactPairListDrawState.Visible);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
             {
                 Mediator.Publish(new PairFocusCharacterMessage(pair));
@@ -1044,7 +1109,7 @@ public partial class CompactUi
         }
         else
         {
-            using var color = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("PairBlue"));
+            using var color = ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.PairBlue);
             _uiSharedService.IconText(entry.PairStatus == IndividualPairStatus.Bidirectional ? FontAwesomeIcon.User : FontAwesomeIcon.Users);
         }
 
@@ -1066,7 +1131,7 @@ public partial class CompactUi
         }
 
         ImGui.SameLine();
-        _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
+        _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, _compactPairListDrawState.Yellow);
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(warning.TooltipId, hovered, 0.10f))
         {
@@ -1102,8 +1167,8 @@ public partial class CompactUi
     private float DrawCompactPairRight(CompactPairRow row, ref bool suppressRowClick)
     {
         var pair = row.Entry.DisplayEntry.Pair;
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
-        var currentRightSide = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
+        var spacingX = _compactPairListDrawState.SpacingX;
+        var currentRightSide = _compactPairListDrawState.RightSide;
 
         currentRightSide = DrawCompactMenuButton(currentRightSide, ref suppressRowClick);
         using (var popup = ImRaii.Popup(CompactFlyoutPopupId))
@@ -1135,7 +1200,7 @@ public partial class CompactUi
         }
 
         currentRightSide -= spacingX;
-        currentRightSide = _pairLocationIndicator.Draw(row.Entry, currentRightSide, _compactPairListNow, out var locationOwnsInput);
+        currentRightSide = _pairLocationIndicator.Draw(row.Entry, currentRightSide, _compactPairListDrawState.Now, out var locationOwnsInput);
         suppressRowClick |= locationOwnsInput;
         currentRightSide = DrawCompactPairSoundIcon(row.Entry, pair, currentRightSide);
         currentRightSide = DrawCompactPairPermissionIcon(pair, currentRightSide);
@@ -1177,7 +1242,7 @@ public partial class CompactUi
             return currentRightSide;
         }
 
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         currentRightSide -= _uiSharedService.GetIconSize(icon).X;
         ImGui.SameLine(currentRightSide);
         _uiSharedService.IconText(icon);
@@ -1199,11 +1264,11 @@ public partial class CompactUi
             return currentRightSide;
         }
 
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         var icon = sticky ? FontAwesomeIcon.ArrowCircleUp : FontAwesomeIcon.InfoCircle;
         currentRightSide -= _uiSharedService.GetIconSize(icon).X;
         ImGui.SameLine(currentRightSide);
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow"), soundsDisabled || animDisabled || vfxDisabled))
+        using (ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.Yellow, soundsDisabled || animDisabled || vfxDisabled))
             _uiSharedService.IconText(icon);
 
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
@@ -1232,16 +1297,16 @@ public partial class CompactUi
 
     private float DrawCompactPairSoundIcon(PairUiEntry entry, Pair pair, float currentRightSide)
     {
-        if (!_compactShowRecentSoundActivity || entry.RecentSoundActivity is not { } recentSoundActivity)
+        if (!_compactPairListDrawState.ShowRecentSoundActivity || entry.RecentSoundActivity is not { } recentSoundActivity)
         {
             return currentRightSide;
         }
 
-        var spacingX = ImGui.GetStyle().ItemSpacing.X;
+        var spacingX = _compactPairListDrawState.SpacingX;
         currentRightSide -= _uiSharedService.GetIconSize(FontAwesomeIcon.VolumeUp).X;
         ImGui.SameLine(currentRightSide);
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, recentSoundActivity.IsCurrentlyPlaying ? 1.0f : 0.85f))
-            _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, UIColors.Get("LightlessGreen"));
+            _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, _compactPairListDrawState.Green);
 
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(recentSoundActivity.TooltipId, hovered, 0.08f))

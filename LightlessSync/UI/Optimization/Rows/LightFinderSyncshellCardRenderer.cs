@@ -62,6 +62,8 @@ public sealed class LightFinderSyncshellCardRenderer
         IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(card.Source.BannerImage);
         SyncshellCardPalette palette = card.GetPalette(GetPaletteTheme());
         Vector4 background = card.Background with { W = 0.90f };
+        uint textColor = ImGui.GetColorU32(palette.Text);
+        uint mutedTextColor = ImGui.GetColorU32(palette.MutedText);
         bool hovered = frame.Hovered && ImGui.IsMouseHoveringRect(min, max);
 
         DrawSurface(draw, bannerTexture ?? profileTexture, min, max, bodyMin, background, palette, entry.IsOwnBroadcast, hovered, scale, rounding);
@@ -79,7 +81,7 @@ public sealed class LightFinderSyncshellCardRenderer
         string name = UiText.ClipToWidth(
             entry.Shell.Group.AliasOrGID,
             MathF.Max(1f, buttonPosition.X - (7f * scale) - titlePosition.X));
-        draw.AddText(titlePosition, ImGui.GetColorU32(palette.Text), name);
+        draw.AddText(titlePosition, textColor, name);
 
         float contentLeft = min.X + padding;
         float contentRight = max.X - padding;
@@ -88,16 +90,17 @@ public sealed class LightFinderSyncshellCardRenderer
         float permissionLeft = DrawPermissionIcons(draw, entry, palette, contentRight, permissionY, scale);
         if (card.IsLoading)
         {
-            UiText.DrawClipped(draw, "Loading profile...", metadataPosition, contentRight, ImGui.GetColorU32(palette.MutedText));
+            UiText.DrawClipped(draw, "Loading profile...", metadataPosition, contentRight, mutedTextColor);
         }
         else
         {
-            DrawMetadata(draw, card.Metadata, metadataPosition, contentRight, palette.MutedText, scale);
+            DrawMetadata(draw, card.Metadata, metadataPosition, contentRight, mutedTextColor, scale);
             DrawTagSummary(
                 card,
                 new Vector2(contentLeft, permissionY),
                 permissionLeft - (6f * scale),
                 palette,
+                mutedTextColor,
                 scale,
                 hovered,
                 ref suppressRowClick);
@@ -132,10 +135,11 @@ public sealed class LightFinderSyncshellCardRenderer
         float scale,
         float rounding)
     {
-        draw.AddRectFilled(min, max, ImGui.GetColorU32(background), rounding);
+        uint backgroundColor = ImGui.GetColorU32(background);
+        draw.AddRectFilled(min, max, backgroundColor, rounding);
         DrawCoverImage(draw, cover, min, max, rounding);
         draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.02f, 0.015f, 0.03f, 0.10f)), rounding);
-        draw.AddRectFilled(bodyMin, max, ImGui.GetColorU32(background), rounding, ImDrawFlags.RoundCornersBottom);
+        draw.AddRectFilled(bodyMin, max, backgroundColor, rounding, ImDrawFlags.RoundCornersBottom);
         if (hovered)
             draw.AddRectFilled(min, max, ImGui.GetColorU32(palette.Accent with { W = 0.08f }), rounding);
 
@@ -175,29 +179,40 @@ public sealed class LightFinderSyncshellCardRenderer
         float scale)
     {
         var permissions = entry.Shell.GroupUserPreferredPermissions;
-        right = DrawPermissionIcon(draw, FontAwesomeIcon.Magic, !permissions.IsDisableVFX(), palette.Accent, palette.Disabled, right, y, scale);
-        right = DrawPermissionIcon(draw, FontAwesomeIcon.VolumeUp, !permissions.IsDisableSounds(), palette.Accent, palette.Disabled, right, y, scale);
-        right = DrawPermissionIcon(draw, FontAwesomeIcon.Running, !permissions.IsDisableAnimations(), palette.Accent, palette.Disabled, right, y, scale);
-        return entry.Shell.Group.HasPassword
-            ? DrawPermissionIcon(draw, FontAwesomeIcon.Lock, true, palette.Warning, palette.Disabled, right, y, scale)
-            : right;
+        uint accentColor = ImGui.GetColorU32(palette.Accent with { W = 0.92f });
+        uint disabledColor = ImGui.GetColorU32(palette.Disabled);
+        var vfxIcon = UiInlineIcon.Resolve(_uiSharedService, FontAwesomeIcon.Magic);
+        var soundIcon = UiInlineIcon.Resolve(_uiSharedService, FontAwesomeIcon.VolumeUp);
+        var animationIcon = UiInlineIcon.Resolve(_uiSharedService, FontAwesomeIcon.Running);
+        var lockIcon = entry.Shell.Group.HasPassword
+            ? UiInlineIcon.Resolve(_uiSharedService, FontAwesomeIcon.Lock)
+            : default;
+
+        using var iconFont = _uiSharedService.IconFont.Push();
+        right = DrawPermissionIcon(draw, vfxIcon, !permissions.IsDisableVFX(), accentColor, disabledColor, right, y, scale);
+        right = DrawPermissionIcon(draw, soundIcon, !permissions.IsDisableSounds(), accentColor, disabledColor, right, y, scale);
+        right = DrawPermissionIcon(draw, animationIcon, !permissions.IsDisableAnimations(), accentColor, disabledColor, right, y, scale);
+        if (entry.Shell.Group.HasPassword)
+        {
+            uint warningColor = ImGui.GetColorU32(palette.Warning with { W = 0.92f });
+            right = DrawPermissionIcon(draw, lockIcon, true, warningColor, disabledColor, right, y, scale);
+        }
+
+        return right;
     }
 
     private float DrawPermissionIcon(
         ImDrawListPtr draw,
-        FontAwesomeIcon icon,
+        UiInlineIconMetrics icon,
         bool enabled,
-        Vector4 enabledColor,
-        Vector4 disabledColor,
+        uint enabledColor,
+        uint disabledColor,
         float right,
         float y,
         float scale)
     {
-        Vector2 size = _uiSharedService.GetIconSize(icon);
-        right -= size.X;
-        Vector4 color = enabled ? enabledColor with { W = 0.92f } : disabledColor;
-        using (_uiSharedService.IconFont.Push())
-            draw.AddText(new Vector2(right, y), ImGui.GetColorU32(color), _uiSharedService.GetIconText(icon));
+        right -= icon.Size.X;
+        draw.AddText(new Vector2(right, y), enabled ? enabledColor : disabledColor, icon.Text);
 
         return right - (6f * scale);
     }
@@ -212,13 +227,14 @@ public sealed class LightFinderSyncshellCardRenderer
         float scale)
     {
         float radius = (max.X - min.X) * 0.5f;
+        Vector2 center = (min + max) * 0.5f;
         if (texture is null)
-            draw.AddCircleFilled((min + max) * 0.5f, radius, ImGui.GetColorU32(background));
+            draw.AddCircleFilled(center, radius, ImGui.GetColorU32(background));
         else
             draw.AddImageRounded(texture.Handle, min, max, Vector2.Zero, Vector2.One, uint.MaxValue, radius);
 
-        draw.AddCircle((min + max) * 0.5f, radius, ImGui.GetColorU32(palette.Outline with { W = 0.72f }), 32, 3f * scale);
-        draw.AddCircle((min + max) * 0.5f, radius, ImGui.GetColorU32(palette.Accent), 32, 1.5f * scale);
+        draw.AddCircle(center, radius, ImGui.GetColorU32(palette.Outline with { W = 0.72f }), 32, 3f * scale);
+        draw.AddCircle(center, radius, ImGui.GetColorU32(palette.Accent), 32, 1.5f * scale);
     }
 
     private void DrawMetadata(
@@ -226,7 +242,7 @@ public sealed class LightFinderSyncshellCardRenderer
         SyncshellCardMetadata metadata,
         Vector2 position,
         float right,
-        Vector4 color,
+        uint color,
         float scale)
     {
         float x = position.X;
@@ -236,21 +252,21 @@ public sealed class LightFinderSyncshellCardRenderer
                 x += iconSize.X + (3f * scale);
 
             float housingRight = metadata.World.Length > 0 ? position.X + ((right - position.X) * 0.46f) : right;
-            x = UiText.DrawClipped(draw, housing.Text, new Vector2(x, position.Y), housingRight, ImGui.GetColorU32(color));
+            x = UiText.DrawClipped(draw, housing.Text, new Vector2(x, position.Y), housingRight, color);
         }
 
         if (metadata.World.Length > 0)
         {
             if (metadata.Housing is not null)
-                x = UiText.DrawClipped(draw, " | ", new Vector2(x, position.Y), right, ImGui.GetColorU32(color));
+                x = UiText.DrawClipped(draw, " | ", new Vector2(x, position.Y), right, color);
 
             x = UiText.DrawMacro(
                 draw,
                 ProfileLocationText.WorldIconPayload,
                 new Vector2(x, position.Y),
-                ImGui.GetColorU32(color),
+                color,
                 3f * scale);
-            UiText.DrawClipped(draw, metadata.World, new Vector2(x, position.Y), right, ImGui.GetColorU32(color));
+            UiText.DrawClipped(draw, metadata.World, new Vector2(x, position.Y), right, color);
         }
     }
 
@@ -259,6 +275,7 @@ public sealed class LightFinderSyncshellCardRenderer
         Vector2 position,
         float right,
         SyncshellCardPalette palette,
+        uint textColor,
         float scale,
         bool cardHovered,
         ref bool suppressRowClick)
@@ -268,7 +285,7 @@ public sealed class LightFinderSyncshellCardRenderer
 
         string rendered = UiText.ClipToWidth(card.TagSummary, MathF.Max(1f, right - position.X));
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        draw.AddText(position, ImGui.GetColorU32(palette.MutedText), rendered);
+        draw.AddText(position, textColor, rendered);
         Vector2 size = ImGui.CalcTextSize(rendered);
         if (!cardHovered || !ImGui.IsMouseHoveringRect(position, position + size))
             return;

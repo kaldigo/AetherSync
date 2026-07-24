@@ -734,7 +734,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         var textPos = new Vector2(
             rectMin.X + ((buttonSize.X - textSize.X) * 0.5f),
             rectMin.Y + ((buttonSize.Y - textSize.Y) * 0.5f));
-        drawList.AddText(textPos, ImGui.GetColorU32(ImGui.GetStyle().Colors[(int)ImGuiCol.Text]), buttonLabel);
+        drawList.AddText(textPos, ImGui.GetColorU32(ImGuiCol.Text), buttonLabel);
 
         if (clicked)
         {
@@ -1213,8 +1213,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 ImGui.GetWindowDrawList().AddText(iconPos, ImGui.GetColorU32(UIColors.Get("LightlessGreen")), _uiSharedService.GetIconText(FontAwesomeIcon.Wifi));
 
             nextIconX = rectMax.X + 6f;
-
-            _uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered);
+            var tooltipReady = _uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered);
 
             if (hovered)
             {
@@ -1224,7 +1223,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                     highlightColorOverride: UIColors.Get("LightlessGreen"),
                     highlightAlphaOverride: 0.2f);
 
-                if (_uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered))
+                if (tooltipReady)
                 {
                     UiSharedService.DrawLightlessTooltip(() =>
                     {

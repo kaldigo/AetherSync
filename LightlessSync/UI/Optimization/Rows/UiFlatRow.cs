@@ -23,6 +23,9 @@ internal readonly record struct UiFlatRowFrame(string Id, Vector2 Min, Vector2 M
 internal static class UiFlatRow
 {
     public static UiFlatRowFrame Begin(string id, UiFlatRowOptions options)
+        => Begin(id, options, ImGui.IsWindowHovered());
+
+    public static UiFlatRowFrame Begin(string id, UiFlatRowOptions options, bool windowHovered)
     {
         var min = ImGui.GetCursorScreenPos();
         var max = min + new Vector2(options.RowWidth, options.RowHeight);
@@ -31,7 +34,7 @@ internal static class UiFlatRow
             min,
             max,
             min with { Y = min.Y + options.Stride },
-            ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max));
+            windowHovered && ImGui.IsMouseHoveringRect(min, max));
 
         if (options.DrawSeparator)
         {

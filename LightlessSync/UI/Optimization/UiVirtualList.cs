@@ -17,55 +17,61 @@ internal readonly record struct UiVirtualListOptions(float ItemHeight)
         };
 }
 
+internal readonly record struct UiVirtualListRange(int First, int Last, float LeadingHeight, float TrailingHeight);
+
+internal sealed class UiVariableListLayout
+{
+    private float[] _offsets = [0f];
+
+    public int Count => _offsets.Length - 1;
+
+    public void Rebuild(int count, Func<int, float> getItemHeight)
+    {
+        if (_offsets.Length != count + 1)
+            _offsets = new float[count + 1];
+
+        _offsets[0] = 0f;
+        for (var index = 0; index < count; ++index)
+            _offsets[index + 1] = _offsets[index] + MathF.Max(1f, getItemHeight(index));
+    }
+
+    public UiVirtualListRange GetVisibleRange(float clipMin, float clipMax)
+    {
+        if (Count == 0)
+            return default;
+
+        var bottomSearch = Array.BinarySearch(_offsets, 1, Count, clipMin);
+        var first = Math.Clamp((bottomSearch >= 0 ? bottomSearch : ~bottomSearch) - 1, 0, Count);
+        var topSearch = Array.BinarySearch(_offsets, 0, Count, clipMax);
+        var last = Math.Clamp(topSearch >= 0 ? topSearch + 1 : ~topSearch, first, Count);
+        return new UiVirtualListRange(
+            first,
+            last,
+            _offsets[first],
+            _offsets[Count] - _offsets[last]);
+    }
+}
+
 internal static class UiVirtualList
 {
     public static void DrawVariable<TItem>(
         IReadOnlyList<TItem> items,
-        Func<TItem, float> getItemHeight,
+        UiVariableListLayout layout,
         Action<TItem, int> drawItem)
     {
         if (items.Count == 0)
             return;
 
-        float originY = ImGui.GetCursorScreenPos().Y;
-        float clipMinY = ImGui.GetWindowDrawList().GetClipRectMin().Y;
-        float clipMaxY = ImGui.GetWindowDrawList().GetClipRectMax().Y;
-        float leadingHeight = 0f;
-        float trailingHeight = 0f;
-        float offset = 0f;
-        int firstVisible = items.Count;
-        int lastVisible = items.Count;
-        for (int index = 0; index < items.Count; index++)
-        {
-            float height = MathF.Max(1f, getItemHeight(items[index]));
-            float top = originY + offset;
-            if (top + height < clipMinY)
-            {
-                leadingHeight += height;
-            }
-            else if (top <= clipMaxY)
-            {
-                if (firstVisible == items.Count)
-                    firstVisible = index;
+        var originY = ImGui.GetCursorScreenPos().Y;
+        var drawList = ImGui.GetWindowDrawList();
+        var range = layout.GetVisibleRange(
+            drawList.GetClipRectMin().Y - originY,
+            drawList.GetClipRectMax().Y - originY);
 
-                lastVisible = index + 1;
-            }
-            else
-            {
-                trailingHeight += height;
-            }
-
-            offset += height;
-        }
-
-        AddVerticalSpace(leadingHeight);
-
-        for (int index = firstVisible; index < lastVisible; index++)
-        {
+        AddVerticalSpace(range.LeadingHeight);
+        for (var index = range.First; index < range.Last; ++index)
             drawItem(items[index], index);
-        }
-
-        AddVerticalSpace(trailingHeight);
+        AddVerticalSpace(range.TrailingHeight);
     }
 
     private static void AddVerticalSpace(float height)
