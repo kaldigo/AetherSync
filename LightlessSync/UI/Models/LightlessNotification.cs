@@ -1,3 +1,4 @@
+using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration.Models;
 
 namespace LightlessSync.UI.Models;
@@ -5,6 +6,7 @@ namespace LightlessSync.UI.Models;
 public class LightlessNotification
 {
     public string Id { get; set; } = Guid.NewGuid().ToString();
+    public UserData? ProfileUser { get; set; }
     public string Title { get; set; } = string.Empty;
     public string Message { get; set; } = string.Empty;
     public NotificationType Type { get; set; } = NotificationType.Info;

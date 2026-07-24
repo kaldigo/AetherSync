@@ -116,6 +116,7 @@ public sealed class NotificationsSettingsTab
                 SettingsSearchTarget.ForSection("Online Status Notifications", "Enable online notifications", "online offline pair status notification"),
                 SettingsSearchTarget.ForSection("Online Status Notifications", "Notify only for individual pairs", "individual pair online notification only"),
                 SettingsSearchTarget.ForSection("Online Status Notifications", "Notify only for named pairs", "named noted pairs online notification only"),
+                SettingsSearchTarget.ForSection("Online Status Notifications", "Show profile picture in notification", "online notification profile picture image avatar"),
             ],
             "Pair Request Notifications" =>
             [
@@ -536,42 +537,10 @@ public sealed class NotificationsSettingsTab
 
     private void DrawAppearanceAndAnimation()
     {
-        DrawOpacityCard();
         DrawSizeAndLayoutCard();
         DrawPositionCard();
         DrawAnimationSettingsCard();
         DrawVisualEffectsCard();
-    }
-
-    private void DrawOpacityCard()
-    {
-        const string title = "Notification Opacity";
-        var accent = UIColors.Get("LightlessPurple");
-        var layout = BeginSettingsCard(title);
-
-        float opacity = _ctx.ConfigService.Current.NotificationOpacity;
-
-        SetCardContentStart(layout.ContentStartX);
-        ImGui.SetNextItemWidth(MathF.Min(layout.ContentWidth, 260f * ImGuiHelpers.GlobalScale));
-        if (UiSharedService.SliderFloat("##notification-opacity", ref opacity, 0.1f, 1.0f, "%.2f"))
-        {
-            _ctx.ConfigService.Current.NotificationOpacity = Math.Clamp(opacity, 0.1f, 1.0f);
-            _ctx.ConfigService.Save();
-        }
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-        {
-            _ctx.ConfigService.Current.NotificationOpacity = 0.95f;
-            _ctx.ConfigService.Save();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to reset to default (0.95).");
-
-        DrawSettingsCardInfoCallout(
-            layout.ContentStartX,
-            layout.ContentWidth,
-            "Transparency level of notification windows. 0.10 = nearly invisible, 1.00 = fully opaque.");
-
-        EndSettingsCard(title, accent, layout);
     }
 
     private void DrawSizeAndLayoutCard()
@@ -1045,6 +1014,19 @@ public sealed class NotificationsSettingsTab
                 value =>
                 {
                     _ctx.ConfigService.Current.ShowOnlineNotificationsOnlyForNamedPairs = value;
+                    _ctx.ConfigService.Save();
+                });
+
+            var onlineNotifsProfileImage = _ctx.ConfigService.Current.ShowProfileImageInOnlineNotifications;
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##online-notification-profile-image",
+                "Show profile picture in notification",
+                ref onlineNotifsProfileImage,
+                value =>
+                {
+                    _ctx.ConfigService.Current.ShowProfileImageInOnlineNotifications = value;
                     _ctx.ConfigService.Save();
                 });
         }

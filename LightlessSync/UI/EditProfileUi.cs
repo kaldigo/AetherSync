@@ -818,7 +818,7 @@ public partial class EditProfileUi : WindowMediatorSubscriberBase
         DrawMacroTooltipLine(TooltipAccentColor, "<colortype(n)> / <edgecolortype(n)>", "Palette indices.");
 
         DrawMacroTooltipLine(TooltipMacroColor, "<bold(1|0)> <italic(1|0)> <shadow(1|0)> <edge(1|0)>", "Style toggles.");
-        DrawMacroTooltipLine(TooltipMacroColor, "<link(0x0E,0,0,0,[\"text\",\"https://\"])>label<link(0xCE)>", "Clickable link.");
+        DrawMacroTooltipLine(TooltipMacroColor, "<link(0x0E,0,0,0,\\[\"text\"\\, \"https://\"\\])>label<link(0xCE)>", "Clickable link.");
 
         ImGui.EndTooltip();
     }

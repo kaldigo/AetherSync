@@ -34,6 +34,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
+using Environment = System.Environment;
 
 namespace LightlessSync.UI;
 
@@ -683,14 +684,14 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         var currentServerName = _serverConfigurationManager.CurrentServer?.ServerName ?? "No service selected";
         var serviceLead = isConnected
             ? $"{_apiController.OnlineUsers.ToString(CultureInfo.InvariantCulture)} online"
-            : "unavailable";
+            : "Unavailable";
 
         DrawInfoLead(serviceLead, serviceAccent, 1.14f);
         DrawInfoLine(currentServerName, UIColors.Get("LightlessGrey"), FontAwesomeIcon.Server);
         ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
         StatusPill.Draw(
             "settings-service-status",
-            isConnected ? "connected" : "disconnected",
+            isConnected ? "Connected" : "Disconnected",
             serviceAccent,
             active: isConnected);
     }

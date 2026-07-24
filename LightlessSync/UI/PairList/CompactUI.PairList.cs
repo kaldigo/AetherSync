@@ -34,9 +34,10 @@ public partial class CompactUi
     private const string CompactPairStaffTooltipId = "pair_staff_tooltip";
     private const string CompactPairPauseTooltipId = "pair_pause_tooltip";
     private const string CompactPairGroupRoleTooltipId = "pair_group_role_tooltip";
-    private const string CompactPairPermissionTooltipId = "pair_permission_tooltip";
-    private const ImGuiHoveredFlags CompactRowInputHoverFlags =
-        ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
+    private const string CompactPairPermissionTooltipId = "pair_permission_tooltip"; 
+    private const string AllSyncshellsFolderId = "__folder_syncshells";
+    private const ImGuiHoveredFlags CompactRowInputHoverFlags = ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
+
 
     private enum CompactFolderKind
     {
@@ -115,6 +116,7 @@ public partial class CompactUi
     private float _compactPairMenuWidth;
     private float _compactGroupMenuWidth;
     private float _compactTagMenuWidth;
+    private bool _compactRowMenuOpenedThisFrame;
     private readonly UiFlatRowClickState _compactRowClickState = new();
     private readonly UiTextClipCache _compactFolderLabelClipCache = new();
     private Action<CompactPairListRow, int>? _drawCompactPairListRow;
@@ -123,6 +125,53 @@ public partial class CompactUi
     private bool _compactLightfinderPlayersFolderOpen;
     private bool _compactLightfinderSyncshellsFolderOpen;
     private DateTimeOffset _compactPairListNow;
+
+    private static string GetFolderOrderKey(CompactFolderRow row) => row.Kind switch
+    {
+        CompactFolderKind.Tag => "tag:" + row.Id,
+        CompactFolderKind.SyncshellGroup => "gid:" + (row.Group?.GID ?? row.Id),
+        CompactFolderKind.SyncshellBundle => IsAllSyncshellsFolder(row) ? "syncshells:all" : "syncshells:" + row.Label,
+        _ => row.Id,
+    };
+
+    private static bool IsAllSyncshellsFolder(CompactFolderRow row)
+        => string.Equals(row.Id, AllSyncshellsFolderId, StringComparison.Ordinal);
+
+    private static string GetSyncshellBundleKey(CompactFolderRow row)
+        => IsAllSyncshellsFolder(row) ? TagHandler.CustomAllSyncshellsTag : row.Label;
+
+    private List<CompactPairListRow> ApplyFolderOrder(List<CompactPairListRow> rows)
+    {
+        if (rows.Count == 0)
+        {
+            return rows;
+        }
+
+        var blocks = new List<(string Key, List<CompactPairListRow> Rows)>();
+        List<CompactPairListRow>? current = null;
+        foreach (var row in rows)
+        {
+            if (row.Depth == 0 && row is CompactFolderRow folder)
+            {
+                current = new List<CompactPairListRow> { row };
+                blocks.Add((GetFolderOrderKey(folder), current));
+            }
+            else
+            {
+                current?.Add(row);
+            }
+        }
+
+        _tagHandler.EnsureFolderOrder(blocks.Select(b => b.Key).ToList(), "tag:" + TagHandler.CustomVisibleTag);
+
+        var ordered = new List<CompactPairListRow>(rows.Count);
+        foreach (var block in blocks.OrderBy(b => _tagHandler.GetFolderOrderIndex(b.Key)))
+        {
+            ordered.AddRange(block.Rows);
+        }
+
+        return ordered;
+    }
 
     private void AddTagFolder(
         List<CompactPairListRow> rows,
@@ -276,7 +325,7 @@ public partial class CompactUi
             icon,
             canPause,
             canPause && AreAllGroupsPaused(groups),
-            !string.IsNullOrEmpty(tag),
+            true,
             string.IsNullOrEmpty(tag),
             CompactSortButtonKind.None,
             FormatFolderCount(onlineCount),
@@ -389,6 +438,7 @@ public partial class CompactUi
         {
             case CompactFolderRow folder:
                 DrawCompactFolderRow(folder, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, folder.CanMenu);
                 if (EndCompactPairListRow(frame, suppressRowClick) && folder.AllowRowToggle)
                 {
                     ToggleCompactFolder(folder);
@@ -397,6 +447,7 @@ public partial class CompactUi
 
             case CompactPairRow pair:
                 DrawCompactPairRow(pair, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, hasMenu: true);
                 break;
 
             case CompactLightfinderRow lightfinder:
@@ -417,6 +468,15 @@ public partial class CompactUi
         }
 
         EndCompactPairListRow(frame, suppressRowClick);
+    }
+    
+    private void OpenFlyoutOnRowRightClick(UiFlatRowFrame frame, bool hasMenu)
+    {
+        if (hasMenu && frame.Hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            ImGui.OpenPopup("flyout");
+            _compactRowMenuOpenedThisFrame = true;
+        }
     }
 
     private UiFlatRowFrame BeginCompactPairListRow(CompactPairListRow row, bool drawSeparator)
@@ -479,6 +539,32 @@ public partial class CompactUi
         DrawCompactFolderLabel(row, labelStart, rightSide);
     }
 
+    private Vector4? GetCompactFolderColor(CompactFolderRow row)
+    {
+        var packed = row.Kind switch
+        {
+            CompactFolderKind.Tag when IsUserPairTag(row.Id) => _tagHandler.GetPairTagColor(row.Id),
+            CompactFolderKind.SyncshellGroup when row.Group is not null => _tagHandler.GetSyncshellColor(row.Group.GID),
+            CompactFolderKind.SyncshellBundle => _tagHandler.GetSyncshellTagColor(GetSyncshellBundleKey(row)),
+            _ => null,
+        };
+
+        return packed is { } c ? ImGui.ColorConvertU32ToFloat4(c) : null;
+    }
+
+    private FontAwesomeIcon GetCompactFolderIcon(CompactFolderRow row)
+    {
+        var custom = row.Kind switch
+        {
+            CompactFolderKind.Tag when IsUserPairTag(row.Id) => _tagHandler.GetPairTagIcon(row.Id),
+            CompactFolderKind.SyncshellGroup when row.Group is not null => _tagHandler.GetSyncshellIcon(row.Group.GID),
+            CompactFolderKind.SyncshellBundle => _tagHandler.GetSyncshellTagIcon(GetSyncshellBundleKey(row)),
+            _ => null,
+        };
+
+        return custom ?? row.Icon;
+    }
+
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
     {
         if (DrawCompactFolderIcons(row, ref suppressRowClick))
@@ -519,10 +605,11 @@ public partial class CompactUi
         var start = ImGui.GetCursorScreenPos();
         var iconY = start.Y + style.FramePadding.Y;
         var caretIcon = UiInlineIcon.Resolve(_uiSharedService, row.CaretIcon);
-        var icon = UiInlineIcon.Resolve(_uiSharedService, row.Icon);
+        var icon = UiInlineIcon.Resolve(_uiSharedService, GetCompactFolderIcon(row));
         var iconX = start.X + caretIcon.Size.X + style.ItemSpacing.X;
         var drawList = ImGui.GetWindowDrawList();
-        var color = ImGui.GetColorU32(ImGuiCol.Text);
+        var folderColor = GetCompactFolderColor(row);
+        var color = folderColor is { } fc ? ImGui.ColorConvertFloat4ToU32(fc) : ImGui.GetColorU32(ImGuiCol.Text);
 
         UiInlineIcon.DrawPair(
             _uiSharedService.IconFont,
@@ -631,7 +718,9 @@ public partial class CompactUi
 
         if (row.Kind is CompactFolderKind.SyncshellBundle && row.CanMenu)
         {
-            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth);
+            _compactGroupMenuWidth = IsAllSyncshellsFolder(row)
+                ? _pairListMenus.DrawAllSyncshellsFolderMenu(_compactGroupMenuWidth)
+                : _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth);
         }
     }
 
@@ -868,8 +957,11 @@ public partial class CompactUi
 
     private void DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
     {
+        var folderColor = GetCompactFolderColor(row);
+
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
+            using var nameColor = ImRaii.PushColor(ImGuiCol.Text, folderColor ?? default, folderColor is not null);
             _idDisplayHandler.DrawGroupText(row.Group, row.LabelUsesMonoFont, row.Label, labelStart, MathF.Max(rightSide - labelStart, 0f));
             return;
         }
@@ -877,7 +969,14 @@ public partial class CompactUi
         ImGui.SameLine(labelStart);
         ImGui.AlignTextToFramePadding();
         var text = _compactFolderLabelClipCache.ClipToWidth(row.Label, MathF.Max(rightSide - labelStart, 0f));
-        ImGui.TextUnformatted(text);
+        if (folderColor is { } labelColor)
+        {
+            ImGui.TextColored(labelColor, text);
+        }
+        else
+        {
+            ImGui.TextUnformatted(text);
+        }
     }
 
     private void DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)

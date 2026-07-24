@@ -25,6 +25,7 @@ public partial class CompactUi
         var showSyncshellUsersInVisible = config.ShowSyncshellUsersInVisible;
         var showGroupedSyncshellsInAll = config.ShowGroupedSyncshellsInAll;
         var groupUpSyncshells = config.GroupUpSyncshells;
+        var showOfflineInCustomFolders = config.ShowOfflineInCustomFolders;
         var sortKey = CreateAlphabeticalSortKey();
         var options = new PairUiEntryBuildOptions(
             _playerPerformanceConfig.Current.ShowPerformanceIndicator || UsesPerformanceMetricSort(config.VisiblePairSortMode),
@@ -131,7 +132,9 @@ public partial class CompactUi
             var allTagPairs = SortEntries(allEntries.Where(e => FilterTagUsers(e, tagGroup.Members)), sortKey);
             if (allTagPairs.Count > 0)
             {
-                var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tagGroup.Members) && FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately)), sortKey);
+                // When enabled, custom folders show their offline members inline (instead of pushing them to the global Offline bucket).
+                var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tagGroup.Members)
+                    && (showOfflineInCustomFolders || FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately))), sortKey);
                 AddTagFolder(rows, tagGroup.Name, filteredTagPairs, allTagPairs, 0);
             }
         }
@@ -173,11 +176,13 @@ public partial class CompactUi
 
         if (showOfflineUsersSeparately)
         {
-            var allOfflinePairs = SortEntries(allEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately)), sortKey);
+            // Tagged pairs shown offline inside their custom folder must not be duplicated in the global Offline bucket.
+            bool NotInCustomFolder(PairUiEntry e) => !showOfflineInCustomFolders || !taggedPairUids.Contains(e.DisplayEntry.Ident.UserId);
+            var allOfflinePairs = SortEntries(allEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately) && NotInCustomFolder(e)), sortKey);
             if (allOfflinePairs.Count > 0)
             {
                 var filteredOfflinePairs = hasTextFilter
-                    ? SortOfflineEntries(filteredEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately)), sortKey)
+                    ? SortOfflineEntries(filteredEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately) && NotInCustomFolder(e)), sortKey)
                     : allOfflinePairs;
                 AddTagFolder(rows, TagHandler.CustomOfflineTag, filteredOfflinePairs, allOfflinePairs, 0);
             }
@@ -204,7 +209,7 @@ public partial class CompactUi
             AddTagFolder(rows, TagHandler.CustomUnpairedTag, unpairedFiltered, unpairedAllEntries, 0);
         }
 
-        return new CompactPairList(rows);
+        return new CompactPairList(ApplyFolderOrder(rows));
     }
 
     private static List<TagMemberSet> BuildTagMemberSets(IReadOnlyCollection<string> tags, Func<string, IReadOnlySet<string>> resolveMembers)

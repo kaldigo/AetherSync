@@ -1254,7 +1254,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             var message = !string.IsNullOrEmpty(note)
                 ? $"{note} ({pair.UserData.AliasOrUID}) is now online"
                 : $"{pair.UserData.AliasOrUID} is now online";
-            Mediator.Publish(new NotificationMessage("User online", message, NotificationType.Info, TimeSpan.FromSeconds(5)));
+            var profileUser = _configService.Current.ShowProfileImageInOnlineNotifications ? pair.UserData : null;
+            Mediator.Publish(new NotificationMessage("User online", message, NotificationType.Info, TimeSpan.FromSeconds(5), ProfileUser: profileUser));
         }
 
         if (ShouldActivatePairRuntime(pair))

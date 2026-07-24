@@ -45,7 +45,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NReco.Logging.File;
-using System.Net;
+using System.Net; 
 using System.Net.Http.Headers;
 using System.Reflection;
 
@@ -680,7 +680,9 @@ internal static class PluginHostFactory
                 sp.GetRequiredService<ILogger<LightlessNotificationUi>>(),
                 sp.GetRequiredService<LightlessMediator>(),
                 sp.GetRequiredService<PerformanceCollectorService>(),
-                sp.GetRequiredService<LightlessConfigService>()));
+                sp.GetRequiredService<LightlessConfigService>(),
+                sp.GetRequiredService<LightlessProfileManager>(),
+                sp.GetRequiredService<ImageAssetService>()));
 
         services.AddScoped(sp => new PlayerDataFactory(
             sp.GetRequiredService<ILogger<PlayerDataFactory>>(),

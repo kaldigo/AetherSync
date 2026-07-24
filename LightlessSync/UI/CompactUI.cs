@@ -138,6 +138,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private CompactMainSection _mainSection;
     private bool _wasOpen;
     private float _windowContentWidth;
+    private string _newFolderName = string.Empty;
     private readonly UiFormattedTextCache _formattedTextCache = new();
     private int _cachedOnlineUsers = -1;
     private string _cachedOnlineUsersText = "0";
@@ -809,9 +810,77 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         {
             if (list)
             {
+                _compactRowMenuOpenedThisFrame = false;
                 DrawCompactPairList(_pairList);
+
+                if (!_compactRowMenuOpenedThisFrame
+                    && ImGui.IsWindowHovered()
+                    && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                {
+                    ImGui.OpenPopup("create-folder-popup");
+                }
+
+                if (ImGui.BeginPopup("create-folder-popup"))
+                {
+                    DrawCreateFolderPopup();
+                    ImGui.EndPopup();
+                }
             }
         }
+    }
+
+    private void DrawCreateFolderPopup()
+    {
+        ImGui.TextUnformatted("Create folder");
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
+        var create = false;
+        if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
+        {
+            create = true;
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(180f * ImGuiHelpers.GlobalScale);
+        if (ImGui.IsWindowAppearing())
+        {
+            ImGui.SetKeyboardFocusHere();
+        }
+
+        if (ImGui.InputTextWithHint("##new-folder-name", "New folder name", ref _newFolderName, 20, ImGuiInputTextFlags.EnterReturnsTrue))
+        {
+            create = true;
+        }
+
+        if (create && TryCreateFolder(_newFolderName))
+        {
+            _newFolderName = string.Empty;
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    private bool TryCreateFolder(string rawName)
+    {
+        var name = rawName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        // Reserved internal tag ids must not be used as folder names.
+        if (name is TagHandler.CustomAllTag
+            or TagHandler.CustomOnlineTag
+            or TagHandler.CustomOfflineTag
+            or TagHandler.CustomOfflineSyncshellTag
+            or TagHandler.CustomUnpairedTag
+            or TagHandler.CustomVisibleTag)
+        {
+            return false;
+        }
+
+        _tagHandler.AddPairTag(name);
+        Mediator.Publish(new RefreshUiMessage());
+        return true;
     }
 
     private void DrawCompactChatPanel()

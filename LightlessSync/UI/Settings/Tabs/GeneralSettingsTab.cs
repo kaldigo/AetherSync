@@ -1423,6 +1423,20 @@ public sealed class GeneralSettingsTab
                     _ctx.ConfigService.Save();
                     _ctx.Mediator.Publish(new RefreshUiMessage());
                 });
+
+            var showOfflineInCustomFolders = _ctx.ConfigService.Current.ShowOfflineInCustomFolders;
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##pair-list-show-offline-in-custom-folders",
+                "Show offline members inside custom folders",
+                ref showOfflineInCustomFolders,
+                value =>
+                {
+                    _ctx.ConfigService.Current.ShowOfflineInCustomFolders = value;
+                    _ctx.ConfigService.Save();
+                    _ctx.Mediator.Publish(new RefreshUiMessage());
+                });
         }
 
         EndSettingsCard(title, accent, layout);

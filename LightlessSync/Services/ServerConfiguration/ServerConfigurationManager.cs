@@ -548,6 +548,223 @@ public class ServerConfigurationManager
 
     internal HashSet<string> GetServerAvailablePairTags() => CurrentPairTagStorage().ServerAvailablePairTags;
 
+    internal uint? GetPairTagColor(string tag)
+        => CurrentPairTagStorage().PairTagColors.TryGetValue(tag, out var color) ? color : null;
+
+    internal void SetPairTagColor(string tag, uint? color, bool save = true)
+    {
+        var storage = CurrentPairTagStorage();
+        if (color is { } value)
+        {
+            storage.PairTagColors[tag] = value;
+        }
+        else
+        {
+            storage.PairTagColors.Remove(tag);
+        }
+        
+        if (save)
+        {
+            _pairTagConfig.Save();
+        }
+    }
+
+    internal int? GetPairTagIcon(string tag)
+        => CurrentPairTagStorage().PairTagIcons.TryGetValue(tag, out var icon) ? icon : null;
+
+    internal void SetPairTagIcon(string tag, int? icon, bool save = true)
+    {
+        var storage = CurrentPairTagStorage();
+        if (icon is { } value)
+        {
+            storage.PairTagIcons[tag] = value;
+        }
+        else
+        {
+            storage.PairTagIcons.Remove(tag);
+        }
+
+        if (save)
+        {
+            _pairTagConfig.Save();
+        }
+    }
+
+    internal uint? GetSyncshellColor(string gid)
+        => CurrentSyncshellTagStorage().SyncshellColors.TryGetValue(gid, out var color) ? color : null;
+
+    internal void SetSyncshellColor(string gid, uint? color, bool save = true)
+    {
+        var storage = CurrentSyncshellTagStorage();
+        if (color is { } value)
+        {
+            storage.SyncshellColors[gid] = value;
+        }
+        else
+        {
+            storage.SyncshellColors.Remove(gid);
+        }
+
+        if (save)
+        {
+            _syncshellTagConfig.Save();
+        }
+    }
+    
+    internal uint? GetSyncshellTagColor(string tag)
+        => CurrentSyncshellTagStorage().SyncshellTagColors.TryGetValue(tag, out var color) ? color : null;
+
+    internal void SetSyncshellTagColor(string tag, uint? color, bool save = true)
+    {
+        var storage = CurrentSyncshellTagStorage();
+        if (color is { } value)
+        {
+            storage.SyncshellTagColors[tag] = value;
+        }
+        else
+        {
+            storage.SyncshellTagColors.Remove(tag);
+        }
+
+        if (save)
+        {
+            _syncshellTagConfig.Save();
+        }
+    }
+
+    internal int? GetSyncshellIcon(string gid)
+        => CurrentSyncshellTagStorage().SyncshellIcons.TryGetValue(gid, out var icon) ? icon : null;
+
+    internal void SetSyncshellIcon(string gid, int? icon, bool save = true)
+    {
+        var storage = CurrentSyncshellTagStorage();
+        if (icon is { } value)
+        {
+            storage.SyncshellIcons[gid] = value;
+        }
+        else
+        {
+            storage.SyncshellIcons.Remove(gid);
+        }
+
+        if (save)
+        {
+            _syncshellTagConfig.Save();
+        }
+    }
+
+    internal int? GetSyncshellTagIcon(string tag)
+        => CurrentSyncshellTagStorage().SyncshellTagIcons.TryGetValue(tag, out var icon) ? icon : null;
+
+    internal void SetSyncshellTagIcon(string tag, int? icon, bool save = true)
+    {
+        var storage = CurrentSyncshellTagStorage();
+        if (icon is { } value)
+        {
+            storage.SyncshellTagIcons[tag] = value;
+        }
+        else
+        {
+            storage.SyncshellTagIcons.Remove(tag);
+        }
+
+        if (save)
+        {
+            _syncshellTagConfig.Save();
+        }
+    }
+
+    internal void EnsureFolderOrder(IReadOnlyList<string> keysInDefaultOrder, string? defaultTopKey = null)
+    {
+        var storage = CurrentPairTagStorage();
+        var newOrder = new List<string>(storage.FolderOrder);
+        var known = new HashSet<string>(newOrder, StringComparer.Ordinal);
+        var changed = false;
+        foreach (var key in keysInDefaultOrder)
+        {
+            if (known.Add(key))
+            {
+                if (defaultTopKey != null && string.Equals(key, defaultTopKey, StringComparison.Ordinal))
+                {
+                    newOrder.Insert(0, key);
+                }
+                else
+                {
+                    newOrder.Add(key);
+                }
+
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            storage.FolderOrder = newOrder;
+            _pairTagConfig.Save();
+        }
+    }
+
+    internal int GetFolderOrderIndex(string key)
+    {
+        var idx = CurrentPairTagStorage().FolderOrder.IndexOf(key);
+        return idx < 0 ? int.MaxValue : idx;
+    }
+
+    internal bool CanMoveFolder(string key, bool up)
+    {
+        var list = CurrentPairTagStorage().FolderOrder;
+        var idx = list.IndexOf(key);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        return up ? idx > 0 : idx < list.Count - 1;
+    }
+
+    internal void MoveFolder(string key, bool up)
+    {
+        var list = CurrentPairTagStorage().FolderOrder;
+        var idx = list.IndexOf(key);
+        if (idx < 0)
+        {
+            return;
+        }
+
+        var swap = up ? idx - 1 : idx + 1;
+        if (swap < 0 || swap >= list.Count)
+        {
+            return;
+        }
+
+        (list[idx], list[swap]) = (list[swap], list[idx]);
+        _pairTagConfig.Save();
+        _lightlessMediator.Publish(new RefreshUiMessage());
+    }
+
+    internal void MoveFolderToEdge(string key, bool top)
+    {
+        var list = CurrentPairTagStorage().FolderOrder;
+        var idx = list.IndexOf(key);
+        if (idx < 0 || (top && idx == 0) || (!top && idx == list.Count - 1))
+        {
+            return;
+        }
+
+        list.RemoveAt(idx);
+        if (top)
+        {
+            list.Insert(0, key);
+        }
+        else
+        {
+            list.Add(key);
+        }
+
+        _pairTagConfig.Save();
+        _lightlessMediator.Publish(new RefreshUiMessage());
+    }
+
     internal HashSet<string> GetServerAvailableSyncshellTags() => CurrentSyncshellTagStorage().ServerAvailableSyncshellTags;
 
     internal Dictionary<string, List<string>> GetUidServerPairedUserTags() => CurrentPairTagStorage().UidServerPairedUserTags;
@@ -576,6 +793,8 @@ public class ServerConfigurationManager
     internal void RemovePairTag(string tag)
     {
         RemoveTag(CurrentPairTagStorage().ServerAvailablePairTags, tag);
+        CurrentPairTagStorage().PairTagColors.Remove(tag);
+        CurrentPairTagStorage().PairTagIcons.Remove(tag);
         _pairTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
@@ -583,6 +802,8 @@ public class ServerConfigurationManager
     internal void RemoveSyncshellTag(string tag)
     {
         RemoveTag(CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, tag, true);
+        CurrentSyncshellTagStorage().SyncshellTagColors.Remove(tag);
+        CurrentSyncshellTagStorage().SyncshellTagIcons.Remove(tag);
         _syncshellTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
@@ -634,9 +855,29 @@ public class ServerConfigurationManager
         }
     }
 
-    internal void RenamePairTag(string oldName, string newName) => RenameTag(CurrentPairTagStorage().UidServerPairedUserTags, CurrentPairTagStorage().ServerAvailablePairTags, oldName, newName, () => _pairTagConfig.Save());
+    internal void RenamePairTag(string oldName, string newName)
+    {
+        MoveFolderStyle(CurrentPairTagStorage().PairTagColors, oldName, newName);
+        MoveFolderStyle(CurrentPairTagStorage().PairTagIcons, oldName, newName);
 
-    internal void RenameSyncshellTag(string oldName, string newName) => RenameTag(CurrentSyncshellTagStorage().SyncshellPairedTags, CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, oldName, newName, () => _syncshellTagConfig.Save());
+        RenameTag(CurrentPairTagStorage().UidServerPairedUserTags, CurrentPairTagStorage().ServerAvailablePairTags, oldName, newName, () => _pairTagConfig.Save());
+    }
+
+    internal void RenameSyncshellTag(string oldName, string newName)
+    {
+        MoveFolderStyle(CurrentSyncshellTagStorage().SyncshellTagColors, oldName, newName);
+        MoveFolderStyle(CurrentSyncshellTagStorage().SyncshellTagIcons, oldName, newName);
+
+        RenameTag(CurrentSyncshellTagStorage().SyncshellPairedTags, CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, oldName, newName, () => _syncshellTagConfig.Save());
+    }
+
+    private void MoveFolderStyle<T>(Dictionary<string, T> styles, string oldName, string newName)
+    {
+        if (newName.Length <= _maxCharactersFolder && styles.Remove(oldName, out var style) && !styles.ContainsKey(newName))
+        {
+            styles[newName] = style;
+        }
+    }
 
     internal void RenameTag(Dictionary<string, List<string>> tags, HashSet<string> storage, string oldName, string newName, System.Action saveAction)
     {
