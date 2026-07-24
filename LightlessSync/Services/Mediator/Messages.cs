@@ -176,6 +176,7 @@ public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData ProfileData, string HashedCid) : MessageBase;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
+public record PairListFolderStyleChangedMessage : MessageBase;
 public record OpenBanUserPopupMessage(Pair PairToBan, GroupFullInfoDto GroupFullInfoDto) : MessageBase;
 public record OpenBanGroupUserPopupMessage(UserData User, GroupFullInfoDto GroupFullInfo) : MessageBase;
 public record OpenCensusPopupMessage() : MessageBase;

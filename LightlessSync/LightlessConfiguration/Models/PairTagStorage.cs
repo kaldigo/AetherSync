@@ -8,5 +8,5 @@ public class PairTagStorage
     public Dictionary<string, List<string>> UidServerPairedUserTags { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, uint> PairTagColors { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> PairTagIcons { get; set; } = new(StringComparer.Ordinal);
-    public List<string> FolderOrder { get; set; } = new();
+    public List<string> FolderOrder { get; set; } = [];
 }

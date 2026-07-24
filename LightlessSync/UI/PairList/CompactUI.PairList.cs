@@ -89,7 +89,8 @@ public partial class CompactUi
         IReadOnlyList<PairUiEntry> AllEntries,
         GroupFullInfoDto? Group = null,
         IReadOnlyList<CompactSyncshellGroup>? Groups = null,
-        CompactLightfinderFolderContent? Lightfinder = null) : CompactPairListRow(Id, Depth);
+        CompactLightfinderFolderContent? Lightfinder = null,
+        uint? FolderColor = null) : CompactPairListRow(Id, Depth);
 
     private sealed record CompactPairRow(
         string Id,
@@ -137,8 +138,8 @@ public partial class CompactUi
     private static bool IsAllSyncshellsFolder(CompactFolderRow row)
         => string.Equals(row.Id, AllSyncshellsFolderId, StringComparison.Ordinal);
 
-    private static string GetSyncshellBundleKey(CompactFolderRow row)
-        => IsAllSyncshellsFolder(row) ? TagHandler.CustomAllSyncshellsTag : row.Label;
+    private static string GetSyncshellBundleStyleKey(string id, string tag)
+        => string.Equals(id, AllSyncshellsFolderId, StringComparison.Ordinal) ? TagHandler.CustomAllSyncshellsTag : tag;
 
     private List<CompactPairListRow> ApplyFolderOrder(List<CompactPairListRow> rows)
     {
@@ -185,6 +186,12 @@ public partial class CompactUi
         var isOpen = _tagHandler.IsTagOpen(id);
         var caretIcon = GetFolderCaretIcon(isOpen);
         var icon = GetTagFolderIcon(id);
+        uint? folderColor = null;
+        if (isUserTag)
+        {
+            icon = _tagHandler.GetPairTagIcon(id) ?? icon;
+            folderColor = _tagHandler.GetPairTagColor(id);
+        }
         var canPause = isUserTag && allEntries.Count != 0;
         var row = new CompactFolderRow(
             id,
@@ -205,7 +212,8 @@ public partial class CompactUi
             FontAwesomeIcon.None,
             null,
             drawEntries,
-            allEntries);
+            allEntries,
+            FolderColor: folderColor);
 
         rows.Add(row);
         if (isOpen)
@@ -312,7 +320,10 @@ public partial class CompactUi
     {
         var isOpen = _tagHandler.IsTagOpen(id);
         var caretIcon = GetFolderCaretIcon(isOpen);
+        var styleKey = GetSyncshellBundleStyleKey(id, tag);
         var icon = string.IsNullOrEmpty(tag) ? FontAwesomeIcon.UsersRectangle : FontAwesomeIcon.FolderPlus;
+        icon = _tagHandler.GetSyncshellTagIcon(styleKey) ?? icon;
+        var folderColor = _tagHandler.GetSyncshellTagColor(styleKey);
         var onlineCount = CountOnlineDistinct(groups);
         var canPause = groups.Count > 0;
         var row = new CompactFolderRow(
@@ -335,7 +346,8 @@ public partial class CompactUi
             null,
             Array.Empty<PairUiEntry>(),
             Array.Empty<PairUiEntry>(),
-            Groups: groups);
+            Groups: groups,
+            FolderColor: folderColor);
 
         rows.Add(row);
         if (isOpen)
@@ -353,6 +365,8 @@ public partial class CompactUi
         var (labelUsesMonoFont, label) = _idDisplayHandler.GetGroupText(group.Group);
         var caretIcon = GetFolderCaretIcon(isOpen);
         var icon = group.Group.GroupPermissions.IsDisableInvites() ? FontAwesomeIcon.Lock : FontAwesomeIcon.Users;
+        icon = _tagHandler.GetSyncshellIcon(group.Group.GID) ?? icon;
+        var folderColor = _tagHandler.GetSyncshellColor(group.Group.GID);
         var iconTooltip = group.Group.GroupPermissions.IsDisableInvites()
             ? "Syncshell " + group.Group.GroupAliasOrGID + " is closed for invites"
             : null;
@@ -378,7 +392,8 @@ public partial class CompactUi
             roleTooltip,
             group.DrawEntries,
             group.AllEntries,
-            group.Group);
+            group.Group,
+            FolderColor: folderColor);
 
         rows.Add(row);
         if (isOpen)
@@ -539,31 +554,8 @@ public partial class CompactUi
         DrawCompactFolderLabel(row, labelStart, rightSide);
     }
 
-    private Vector4? GetCompactFolderColor(CompactFolderRow row)
-    {
-        var packed = row.Kind switch
-        {
-            CompactFolderKind.Tag when IsUserPairTag(row.Id) => _tagHandler.GetPairTagColor(row.Id),
-            CompactFolderKind.SyncshellGroup when row.Group is not null => _tagHandler.GetSyncshellColor(row.Group.GID),
-            CompactFolderKind.SyncshellBundle => _tagHandler.GetSyncshellTagColor(GetSyncshellBundleKey(row)),
-            _ => null,
-        };
-
-        return packed is { } c ? ImGui.ColorConvertU32ToFloat4(c) : null;
-    }
-
-    private FontAwesomeIcon GetCompactFolderIcon(CompactFolderRow row)
-    {
-        var custom = row.Kind switch
-        {
-            CompactFolderKind.Tag when IsUserPairTag(row.Id) => _tagHandler.GetPairTagIcon(row.Id),
-            CompactFolderKind.SyncshellGroup when row.Group is not null => _tagHandler.GetSyncshellIcon(row.Group.GID),
-            CompactFolderKind.SyncshellBundle => _tagHandler.GetSyncshellTagIcon(GetSyncshellBundleKey(row)),
-            _ => null,
-        };
-
-        return custom ?? row.Icon;
-    }
+    private static Vector4? GetCompactFolderColor(CompactFolderRow row)
+        => row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
     {
@@ -605,7 +597,7 @@ public partial class CompactUi
         var start = ImGui.GetCursorScreenPos();
         var iconY = start.Y + style.FramePadding.Y;
         var caretIcon = UiInlineIcon.Resolve(_uiSharedService, row.CaretIcon);
-        var icon = UiInlineIcon.Resolve(_uiSharedService, GetCompactFolderIcon(row));
+        var icon = UiInlineIcon.Resolve(_uiSharedService, row.Icon);
         var iconX = start.X + caretIcon.Size.X + style.ItemSpacing.X;
         var drawList = ImGui.GetWindowDrawList();
         var folderColor = GetCompactFolderColor(row);

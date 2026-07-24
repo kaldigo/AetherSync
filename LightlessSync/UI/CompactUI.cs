@@ -303,6 +303,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());

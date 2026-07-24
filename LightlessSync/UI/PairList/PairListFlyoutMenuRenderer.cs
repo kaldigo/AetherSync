@@ -137,7 +137,11 @@ public sealed class PairListFlyoutMenuRenderer
             menuWidth,
             FontAwesomeIcon.Folder,
             _tagHandler.GetPairTagIcon(tag),
-            icon => _tagHandler.SetPairTagIcon(tag, icon));
+            icon =>
+            {
+                _tagHandler.SetPairTagIcon(tag, icon);
+                NotifyFolderStyleChanged();
+            });
 
         DrawFolderReorderSection("tag:" + tag, menuWidth);
 
@@ -160,13 +164,19 @@ public sealed class PairListFlyoutMenuRenderer
         ImGui.TextUnformatted("Folder color");
         ImGui.SameLine();
 
+        void Apply(uint? color, bool save)
+        {
+            setColor(color, save);
+            NotifyFolderStyleChanged();
+        }
+
         if (ImGui.ColorEdit4(id, ref colorVec, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel | ImGuiColorEditFlags.NoAlpha))
         {
-            setColor(ImGui.ColorConvertFloat4ToU32(colorVec), false);
+            Apply(ImGui.ColorConvertFloat4ToU32(colorVec), false);
         }
         if (ImGui.IsItemDeactivatedAfterEdit())
         {
-            setColor(ImGui.ColorConvertFloat4ToU32(colorVec), true);
+            Apply(ImGui.ColorConvertFloat4ToU32(colorVec), true);
         }
 
         if (current is not null)
@@ -174,11 +184,13 @@ public sealed class PairListFlyoutMenuRenderer
             ImGui.SameLine();
             if (_uiSharedService.IconButton(FontAwesomeIcon.Undo))
             {
-                setColor(null, true);
+                Apply(null, true);
             }
             UiSharedService.AttachToolTip("Reset this folder's color to default.");
         }
     }
+
+    private void NotifyFolderStyleChanged() => _mediator.Publish(new PairListFolderStyleChangedMessage());
     
     private void DrawFolderReorderSection(string orderKey, float menuWidth)
     {
@@ -262,7 +274,11 @@ public sealed class PairListFlyoutMenuRenderer
             menuWidth,
             FontAwesomeIcon.FolderPlus,
             _tagHandler.GetSyncshellTagIcon(tag),
-            icon => _tagHandler.SetSyncshellTagIcon(tag, icon));
+            icon =>
+            {
+                _tagHandler.SetSyncshellTagIcon(tag, icon);
+                NotifyFolderStyleChanged();
+            });
 
         DrawFolderReorderSection("syncshells:" + tag, menuWidth);
         return CaptureMenuWidth(menuWidth);
@@ -283,7 +299,11 @@ public sealed class PairListFlyoutMenuRenderer
             menuWidth,
             FontAwesomeIcon.UsersRectangle,
             _tagHandler.GetSyncshellTagIcon(TagHandler.CustomAllSyncshellsTag),
-            icon => _tagHandler.SetSyncshellTagIcon(TagHandler.CustomAllSyncshellsTag, icon));
+            icon =>
+            {
+                _tagHandler.SetSyncshellTagIcon(TagHandler.CustomAllSyncshellsTag, icon);
+                NotifyFolderStyleChanged();
+            });
 
         DrawFolderReorderSection("syncshells:all", menuWidth);
         return CaptureMenuWidth(menuWidth);
@@ -349,7 +369,11 @@ public sealed class PairListFlyoutMenuRenderer
             menuWidth,
             group.GroupPermissions.IsDisableInvites() ? FontAwesomeIcon.Lock : FontAwesomeIcon.Users,
             _tagHandler.GetSyncshellIcon(group.GID),
-            icon => _tagHandler.SetSyncshellIcon(group.GID, icon));
+            icon =>
+            {
+                _tagHandler.SetSyncshellIcon(group.GID, icon);
+                NotifyFolderStyleChanged();
+            });
 
         DrawFolderReorderSection("gid:" + group.GID, menuWidth);
 
