@@ -127,6 +127,10 @@ internal sealed class PairVisibleReplayCoordinator
         {
             if (!await WaitForReplayReadyAsync(applicationId, token).ConfigureAwait(false))
             {
+                if (!token.IsCancellationRequested && !_isPaused() && _isVisible())
+                {
+                    RequestReplay();
+                }
                 return;
             }
 

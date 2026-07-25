@@ -3626,6 +3626,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 Logger.LogTrace("[BASE-{applicationId}] Timed out waiting for {handler} to fully load, caching data for later application",
                     applicationBase, GetLogIdentifier());
                 CacheApplyState(consumedForceApplyMods, "Actor not fully loaded within timeout", "FullyLoadedTimeout");
+                _visibleReplayCoordinator.RequestReplay();
                 return new PairApplyTargetPreparationResult(false, Guid.Empty, default);
             }
 

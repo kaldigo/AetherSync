@@ -35,7 +35,9 @@ public sealed class PairPauseService
             return false;
         }
 
-        _pendingLocalRequests[uid] = new PendingPauseRequest(requestedPaused, DateTime.UtcNow.Add(PendingRequestTimeout));
+        var pendingRequest = new PendingPauseRequest(requestedPaused, DateTime.UtcNow.Add(PendingRequestTimeout));
+        _pendingLocalRequests[uid] = pendingRequest;
+        _ = ExpirePauseRequestAsync(uid, pendingRequest);
         _ = pair.SetRuntimePaused(pair.IsEffectivelyPausedWithOwnPaused(requestedPaused));
 
         if (_logger.IsEnabled(LogLevel.Trace))
@@ -105,6 +107,20 @@ public sealed class PairPauseService
         {
             _ = pair.SetRuntimePaused(pair.IsEffectivelyPaused);
         }
+    }
+
+    private async Task ExpirePauseRequestAsync(string uid, PendingPauseRequest pendingRequest)
+    {
+        await Task.Delay(PendingRequestTimeout).ConfigureAwait(false);
+
+        var pendingRequests = (ICollection<KeyValuePair<string, PendingPauseRequest>>)_pendingLocalRequests;
+        if (!pendingRequests.Remove(new KeyValuePair<string, PendingPauseRequest>(uid, pendingRequest)))
+        {
+            return;
+        }
+
+        _logger.LogDebug("Pending pause request for {Uid} expired after {TimeoutSeconds}s", uid, PendingRequestTimeout.TotalSeconds);
+        ReconcileRuntimePaused(uid);
     }
 
     private readonly record struct PendingPauseRequest(bool ExpectedPaused, DateTime ExpiresAt);

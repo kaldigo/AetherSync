@@ -91,6 +91,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly SortedDictionary<long, InboundDispatchItem> _pendingDispatchItems = new();
     private readonly CancellationTokenSource _inboundWorkCts = new();
     private readonly Task[] _inboundWorkerTasks;
+    private readonly ManualResetEventSlim _inboundDispatchEnabled = new(initialState: true);
     private readonly ManualResetEventSlim _pendingShardedInboundWorkIdle = new(initialState: true);
     private CancellationTokenSource _connectionCancellationTokenSource;
     private ConnectionDto? _connectionDto;
@@ -488,6 +489,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 _lightlessHub = _hubFactory.GetOrCreate(token);
                 InitializeApiHooks();
+                BeginInboundBootstrap();
 
                 await _lightlessHub.StartAsync(token).ConfigureAwait(false);
 
@@ -552,8 +554,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     _naggedAboutLod = false;
                 }
 
-                await LoadBootstrapPairsAsync().ConfigureAwait(false);
-                Mediator.Publish(new ConnectedMessage(_connectionDto));
+                try
+                {
+                    await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                    Mediator.Publish(new ConnectedMessage(_connectionDto));
+                }
+                finally
+                {
+                    _inboundDispatchEnabled.Set();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -708,6 +717,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         _inboundWorkCts.Dispose();
         _pendingShardedInboundWorkIdle.Dispose();
+        _inboundDispatchEnabled.Dispose();
         _inboundExecutionLock.Dispose();
         _healthCheckTokenSource?.Cancel();
         if (_lightlessHub != null && ServerState is not ServerState.Disconnected and not ServerState.Offline)
@@ -1032,8 +1042,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             ClearFailureRecord();
             ServerState = ServerState.Connected;
             OnConnected?.Invoke();
-            await LoadBootstrapPairsAsync().ConfigureAwait(false);
-            Mediator.Publish(new ConnectedMessage(_connectionDto));
+            try
+            {
+                await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                Mediator.Publish(new ConnectedMessage(_connectionDto));
+            }
+            finally
+            {
+                _inboundDispatchEnabled.Set();
+            }
         }
         catch (Exception ex)
         {
@@ -1048,6 +1065,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         _doNotNotifyOnNextInfo = true;
         _healthCheckTokenSource?.Cancel();
+        BeginInboundBootstrap();
         ServerState = ServerState.Reconnecting;
         Logger.LogWarning(arg, "Connection closed... Reconnecting");
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Warning,
@@ -1252,6 +1270,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private void DispatchInboundWork(InboundDispatchItem workItem, CancellationToken token)
     {
+        _inboundDispatchEnabled.Wait(token);
+
         if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
         {
             return;
@@ -1340,7 +1360,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return readyWorkItems;
     }
 
-    private void ResetInboundWork()
+    private void BeginInboundBootstrap()
+    {
+        _inboundDispatchEnabled.Reset();
+        ResetInboundWork(resumeDispatch: false);
+    }
+
+    private void ResetInboundWork(bool resumeDispatch = true)
     {
         _inboundExecutionLock.EnterWriteLock();
         try
@@ -1364,6 +1390,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         finally
         {
             _inboundExecutionLock.ExitWriteLock();
+            if (resumeDispatch)
+            {
+                _inboundDispatchEnabled.Set();
+            }
         }
     }
 

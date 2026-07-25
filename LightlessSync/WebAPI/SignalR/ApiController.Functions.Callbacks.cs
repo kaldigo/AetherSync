@@ -509,6 +509,7 @@ public partial class ApiController
 
     public void OnTemporarySyncPairChanged(Action<TemporarySyncPairDto> act)
     {
+        if (_initialized) return;
         CheckConnection();
         _lightlessHub!.On(nameof(Client_TemporarySyncPairChanged), act);
     }
