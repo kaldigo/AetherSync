@@ -22,9 +22,9 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly Lock _forbiddenTransfersLock = new();
     private readonly TokenProvider _tokenProvider;
 
-    private readonly PriorityDownloadSlotGate _downloadSlots;
+    private readonly DownloadTransferScheduler _downloadScheduler;
 
-    private int CurrentlyUsedDownloadSlots => _downloadSlots.UsedSlots;
+    private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
     public FileTransferOrchestrator(
         ILogger<FileTransferOrchestrator> logger,
@@ -39,7 +39,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
-        _downloadSlots = new PriorityDownloadSlotGate(Math.Max(1, lightlessConfig.Current.ParallelDownloads));
+        _downloadScheduler = new DownloadTransferScheduler(Math.Max(1, lightlessConfig.Current.ParallelDownloads));
 
         Mediator.Subscribe<ConnectedMessage>(this, msg =>
         {
@@ -198,24 +198,19 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// </summary>
     public void ReleaseDownloadSlot()
     {
-        _downloadSlots.Release();
+        _downloadScheduler.Release();
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
-    /// <summary>
-    /// Wait for an available download slot asyncronously. Higher-priority waiters (direct/preferred
-    /// pairs) are granted freed slots ahead of normal ones when downloads are contended.
-    /// </summary>
-    /// <param name="priority">Priority tier of the requesting download.</param>
-    /// <param name="token">Cancellation Token</param>
-    /// <returns>Task of the slot</returns>
-    public async Task WaitForDownloadSlotAsync(DownloadPriority priority, CancellationToken token)
+    /// <summary> waits for a download slot with priority and fair session scheduling </summary>
+    /// <param name="sessionId">stable identifier for the active download session</param>
+    /// <param name="priority">priority assigned to the transfer</param>
+    /// <param name="token">cancellation token</param>
+    public async Task WaitForDownloadSlotAsync(Guid sessionId, DownloadPriority priority, CancellationToken token)
     {
-        // Update the max slots in case the user changed the setting while waiting for a slot
-        _downloadSlots.SetMaxSlots(Math.Max(1, _lightlessConfig.Current.ParallelDownloads));
+        _downloadScheduler.SetMaxSlots(Math.Max(1, _lightlessConfig.Current.ParallelDownloads));
 
-        // Wait for a download slot to become available, respecting the priority of the request
-        await _downloadSlots.WaitAsync(priority, token).ConfigureAwait(false);
+        await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
 
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
@@ -244,7 +239,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             Logger.LogWarning(
                 "Calculated Bandwidth Limit is negative, returning Infinity: {value}, usedSlots={usedSlots}, limit={limit}, avail={avail}, currentCount={count}",
-                divided, usedSlots, limit, _downloadSlots.MaxSlots, _downloadSlots.AvailableSlots);
+                divided, usedSlots, limit, _downloadScheduler.MaxSlots, _downloadScheduler.AvailableSlots);
             return long.MaxValue;
         }
 
@@ -440,7 +435,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     {
         if (disposing)
         {
-            _downloadSlots.Dispose();
+            _downloadScheduler.Dispose();
         }
 
         base.Dispose(disposing);

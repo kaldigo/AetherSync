@@ -692,7 +692,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             forceRebuild: false,
             _pair.ShouldUseOriginalTexture,
             _pair.ShouldUseOriginalModel,
-            cancellationToken);
+            priority: AssetProcessingPriority.Foreground,
+            cancellationToken: cancellationToken);
     }
 
     private PairApplyPenumbraStage CreateApplyPenumbraStage()

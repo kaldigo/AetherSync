@@ -816,11 +816,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
 
         public string? SessionKey { get; }
+        public Guid Id { get; } = Guid.NewGuid();
         public GameObjectHandler? Handler { get; }
         public string ObjectName { get; }
         public List<DownloadFileTransfer> Downloads { get; }
         public string? OwnerUid { get; }
         public DownloadPriority Priority { get; }
+        public AssetProcessingPriority OptimizationPriority
+            => Handler is null ? AssetProcessingPriority.Background : AssetProcessingPriority.Foreground;
         public int OwnerIndexTracked;
         public ConcurrentDictionary<string, FileDownloadStatus> Status { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, byte> OwnedDownloads { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -879,9 +882,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private async ValueTask<DownloadSlotLease> AcquireSlotAsync(DownloadPriority priority, CancellationToken ct)
+    private async ValueTask<DownloadSlotLease> AcquireSlotAsync(DownloadSession session, CancellationToken ct)
     {
-        await _orchestrator.WaitForDownloadSlotAsync(priority, ct).ConfigureAwait(false);
+        await _orchestrator.WaitForDownloadSlotAsync(session.Id, session.Priority, ct).ConfigureAwait(false);
         return new DownloadSlotLease(_orchestrator);
     }
 
@@ -1887,7 +1890,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         // blow past that and end up missing our shot to download.
         SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
         Task consumerCompletion;
-        await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
+        await using ((await AcquireSlotAsync(session, ct).ConfigureAwait(false)).ConfigureAwait(false))
         {
             SetStatus(session, statusKey, DownloadStatus.WaitingForQueue);
             await WaitForDownloadReady(transfers, requestId, ct).ConfigureAwait(false);
@@ -2464,7 +2467,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         var allowDirectDownloads = ShouldUseDirectDownloads();
         var replacementLookup = BuildReplacementLookup(fileReplacement);
-        var textureOptimization = _textureDownloadOptimizationService.CreateSession(fileReplacement, !skipDownscale);
+        var textureOptimization = _textureDownloadOptimizationService.CreateSession(
+            fileReplacement,
+            !skipDownscale,
+            session.OptimizationPriority);
         var rawSizeLookup = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var download in session.Downloads)
@@ -2907,7 +2913,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 try
                 {
                     DownloadTransferResult transfer;
-                    await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
+                    await using ((await AcquireSlotAsync(session, ct).ConfigureAwait(false)).ConfigureAwait(false))
                     {
                         SetStatus(session, candidate.DirectUrl, DownloadStatus.Downloading);
 
@@ -3036,7 +3042,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
 
                     DownloadTransferResult transfer;
-                    await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
+                    await using ((await AcquireSlotAsync(session, ct).ConfigureAwait(false)).ConfigureAwait(false))
                     {
                         SetStatus(session, directUrlFallback, DownloadStatus.Downloading);
                         Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, directUrlFallback);
@@ -3129,7 +3135,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 string? derivedPath = null;
                 DownloadTransferResult transfer;
                 SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
-                await using ((await AcquireSlotAsync(session.Priority, ct).ConfigureAwait(false)).ConfigureAwait(false))
+                await using ((await AcquireSlotAsync(session, ct).ConfigureAwait(false)).ConfigureAwait(false))
                 {
                     SetStatus(session, statusKey, DownloadStatus.Downloading);
                     transfer = await DownloadFileThrottled(
@@ -3968,7 +3974,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             }
 
             if (!skipDecimation)
-                _modelDecimationService.TryScheduleDecimation(fileHash, filePath, gamePath, cancellationToken);
+                _modelDecimationService.TryScheduleDecimation(
+                    fileHash,
+                    filePath,
+                    gamePath,
+                    cancellationToken,
+                    session.OptimizationPriority);
         }
         catch (Exception ex)
         {

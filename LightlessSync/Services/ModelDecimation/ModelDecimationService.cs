@@ -60,26 +60,30 @@ public sealed class ModelDecimationService
         string hash,
         string filePath,
         string? gamePath = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
         => ScheduleDecimationInternal(
             hash,
             filePath,
             gamePath,
             preserveOriginal: _performanceConfigService.Current.KeepOriginalModelFiles,
+            priority,
             cancellationToken);
 
     public bool TryScheduleDecimationPreserveOriginal(
         string hash,
         string filePath,
         string? gamePath = null,
-        CancellationToken cancellationToken = default)
-        => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
+        => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, priority, cancellationToken);
 
     private bool ScheduleDecimationInternal(
         string hash,
         string filePath,
         string? gamePath,
         bool preserveOriginal,
+        AssetProcessingPriority priority,
         CancellationToken cancellationToken)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl"))
@@ -116,7 +120,8 @@ public sealed class ModelDecimationService
             "Model decimation",
             ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
             cancellationToken,
-            $"Decimate {hash}"));
+            $"Decimate {hash}",
+            priority));
         return true;
     }
 
@@ -161,7 +166,8 @@ public sealed class ModelDecimationService
                 allowPenumbraMutation: allowPenumbraMutation,
                 cancellationToken: ct),
             cancellationToken,
-            $"BatchDecimate {hash}"));
+            $"BatchDecimate {hash}",
+            AssetProcessingPriority.Background));
     }
 
     private async Task StartScheduledDecimationAsync(
@@ -169,7 +175,8 @@ public sealed class ModelDecimationService
         string operation,
         Func<CancellationToken, Task> work,
         CancellationToken token,
-        string queueLabel)
+        string queueLabel,
+        AssetProcessingPriority priority)
     {
         token.ThrowIfCancellationRequested();
         var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "mdl", token).ConfigureAwait(false);
@@ -181,7 +188,8 @@ public sealed class ModelDecimationService
         await _processingQueue.Enqueue(
             queuedToken => ExecuteScheduledDecimationAsync(hash, operation, work, queuedToken),
             token,
-            queueLabel).ConfigureAwait(false);
+            queueLabel,
+            priority).ConfigureAwait(false);
     }
 
     private async Task ExecuteScheduledDecimationAsync(

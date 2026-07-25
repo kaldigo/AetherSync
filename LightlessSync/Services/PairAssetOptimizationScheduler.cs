@@ -24,6 +24,7 @@ public sealed class PairAssetOptimizationScheduler(
         bool forceRebuild,
         Func<string, bool>? skipTexture,
         Func<string, bool>? skipModel,
+        AssetProcessingPriority priority,
         CancellationToken cancellationToken)
     {
         if (!optimizeTextures && !optimizeModels)
@@ -59,6 +60,7 @@ public sealed class PairAssetOptimizationScheduler(
                         sourcePath,
                         target.GamePaths,
                         preserveOriginal: forceRebuild,
+                        priority,
                         cancellationToken,
                         forceRebuild ? "manual pair reprocess" : "pair realization"))
                 {
@@ -89,8 +91,18 @@ public sealed class PairAssetOptimizationScheduler(
 
                 var outputVersion = modelDecimationService.GetOutputVersion(target.Hash);
                 var wasScheduled = forceRebuild
-                    ? modelDecimationService.TryScheduleDecimationPreserveOriginal(target.Hash, sourcePath, gamePath, cancellationToken)
-                    : modelDecimationService.TryScheduleDecimation(target.Hash, sourcePath, gamePath, cancellationToken);
+                    ? modelDecimationService.TryScheduleDecimationPreserveOriginal(
+                        target.Hash,
+                        sourcePath,
+                        gamePath,
+                        cancellationToken,
+                        priority)
+                    : modelDecimationService.TryScheduleDecimation(
+                        target.Hash,
+                        sourcePath,
+                        gamePath,
+                        cancellationToken,
+                        priority);
                 if (wasScheduled)
                     scheduledModels.Add(new PairAssetOptimizationWork(target.Hash, outputVersion));
             }

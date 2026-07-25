@@ -140,7 +140,8 @@ public sealed class PairOptimizationService : IDisposable
                 forceRebuild: true,
                 skipTexture: null,
                 skipModel: null,
-                _optimizationQueueCts.Token);
+                priority: AssetProcessingPriority.Background,
+                cancellationToken: _optimizationQueueCts.Token);
 
             if (scheduled.TextureHashes.Count == 0 && scheduled.ModelHashes.Count == 0)
             {
