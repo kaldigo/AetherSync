@@ -6,8 +6,8 @@ using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
-using LightlessSync.Services.Animation;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Animation;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -577,38 +577,44 @@ internal class PlayerDataFactory
         var reversePaths = reverseResolve.ToArray();
         if (forwardPaths.Length == 0 && reversePaths.Length == 0)
         {
-            return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase).AsReadOnly();
+            return new Dictionary<string, string[]>(StringComparer.Ordinal).AsReadOnly();
         }
 
-        var reversePathsLower = reversePaths.Length == 0 ? [] : reversePaths.Select(p => p.ToLowerInvariant()).ToArray();
-
-        Dictionary<string, List<string>> resolvedPaths = new(forwardPaths.Length + reversePaths.Length, StringComparer.Ordinal);
         var (forward, reverse) = await _ipcManager.Penumbra.ResolvePathsAsync(forwardPaths, reversePaths).ConfigureAwait(false);
+        return BuildResolvedPathMap(forwardPaths, reversePaths, forward, reverse);
+    }
 
+    internal static IReadOnlyDictionary<string, string[]> BuildResolvedPathMap(
+        string[] forwardPaths,
+        string[] reversePaths,
+        string[] forward,
+        string[][] reverse)
+    {
+        Dictionary<string, HashSet<string>> resolvedPaths = new(forwardPaths.Length + reversePaths.Length, StringComparer.Ordinal);
         for (int i = 0; i < forwardPaths.Length; i++)
         {
-            var filePath = forward[i].ToLowerInvariant();
-            if (resolvedPaths.TryGetValue(filePath, out var list))
-                list.Add(forwardPaths[i].ToLowerInvariant());
-            else
-                resolvedPaths[filePath] = [forwardPaths[i].ToLowerInvariant()];
+            AddResolvedPath(forward[i], forwardPaths[i]);
         }
 
         for (int i = 0; i < reversePaths.Length; i++)
         {
-            var filePath = reversePathsLower[i];
-            var reverseResolvedLower = new string[reverse[i].Length];
-            for (var j = 0; j < reverseResolvedLower.Length; j++)
+            foreach (string gamePath in reverse[i])
             {
-                reverseResolvedLower[j] = reverse[i][j].ToLowerInvariant();
+                AddResolvedPath(reversePaths[i], gamePath);
             }
-            if (resolvedPaths.TryGetValue(filePath, out var list))
-                list.AddRange(reverse[i].Select(c => c.ToLowerInvariant()));
-            else
-                resolvedPaths[filePath] = [.. reverse[i].Select(c => c.ToLowerInvariant()).ToList()];
         }
 
-        return resolvedPaths.ToDictionary(k => k.Key, k => k.Value.ToArray(), StringComparer.OrdinalIgnoreCase).AsReadOnly();
+        return resolvedPaths.ToDictionary(static entry => entry.Key, static entry => entry.Value.ToArray(), StringComparer.Ordinal);
+
+        void AddResolvedPath(string filePath, string gamePath)
+        {
+            if (!resolvedPaths.TryGetValue(filePath, out HashSet<string>? gamePaths))
+            {
+                resolvedPaths[filePath] = gamePaths = new(StringComparer.Ordinal);
+            }
+
+            gamePaths.Add(FileReplacement.NormalizeGamePath(gamePath));
+        }
     }
 
     private HashSet<string> ManageSemiTransientData(ObjectKind objectKind)

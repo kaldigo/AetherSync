@@ -1,16 +1,15 @@
-﻿using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
-using LightlessSync.API.Data.Enum;
+﻿using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
-using LightlessSync.PlayerData;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
+using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
 
 namespace LightlessSync.PlayerData.Services;
 
@@ -1315,7 +1314,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private static FileReplacementStateKey BuildFileReplacementStateKey(FileReplacement replacement)
         => new(
             replacement.Hash.ToLowerInvariant(),
-            replacement.ResolvedPath.ToLowerInvariant(),
+            replacement.ResolvedPath,
             replacement.IsFileSwap,
             string.Join("\n", replacement.GamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)));
 

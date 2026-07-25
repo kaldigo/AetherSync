@@ -1,7 +1,4 @@
 using LightlessSync.API.Data;
-using System;
-using System.Collections.Generic;
-using System.Linq;
 
 namespace LightlessSync.PlayerData.Data;
 
@@ -33,7 +30,7 @@ public class FileReplacementDataComparer : IEqualityComparer<FileReplacementData
 
         var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Hash ?? string.Empty);
         hash = HashCode.Combine(hash, GetSetHashCode(obj.GamePaths));
-        hash = HashCode.Combine(hash, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileSwapPath ?? string.Empty));
+        hash = HashCode.Combine(hash, StringComparer.Ordinal.GetHashCode(obj.FileSwapPath ?? string.Empty));
         return hash;
     }
 

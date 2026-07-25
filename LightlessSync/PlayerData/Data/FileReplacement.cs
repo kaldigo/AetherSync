@@ -1,24 +1,26 @@
 ﻿using LightlessSync.API.Data;
 
-using System.Text.RegularExpressions;
-
 namespace LightlessSync.PlayerData.Data;
 
-public partial class FileReplacement
+public class FileReplacement
 {
     public FileReplacement(string[] gamePaths, string filePath)
     {
-        GamePaths = gamePaths.Select(g => g.Replace('\\', '/').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
-        ResolvedPath = filePath.Replace('\\', '/');
+        GamePaths = gamePaths.Select(NormalizeGamePath).ToHashSet(StringComparer.Ordinal);
+        ResolvedPath = NormalizeResolvedPath(filePath);
     }
 
     public HashSet<string> GamePaths { get; init; }
 
-    public bool HasFileReplacement => GamePaths.Count >= 1 && GamePaths.Any(p => !string.Equals(p, ResolvedPath, StringComparison.Ordinal));
+    public bool HasFileReplacement => GamePaths.Count >= 1
+        && GamePaths.Any(p => !string.Equals(p, ResolvedPath, StringComparison.OrdinalIgnoreCase));
 
     public string Hash { get; set; } = string.Empty;
-    public bool IsFileSwap => !LocalPathRegex().IsMatch(ResolvedPath) && GamePaths.All(p => !LocalPathRegex().IsMatch(p));
+    public bool IsFileSwap => !Path.IsPathRooted(ResolvedPath) && GamePaths.All(p => !Path.IsPathRooted(p));
     public string ResolvedPath { get; init; }
+
+    internal static string NormalizeGamePath(string path)
+        => path.Replace('\\', '/').ToLowerInvariant();
 
     public FileReplacementData ToFileReplacementDto()
     {
@@ -36,6 +38,9 @@ public partial class FileReplacement
         return $"HasReplacement:{HasFileReplacement},IsFileSwap:{IsFileSwap} - {string.Join(",", GamePaths)} => {ResolvedPath}";
     }
 
-    [GeneratedRegex(@"^[a-zA-Z]:(/|\\)", RegexOptions.ECMAScript)]
-    private static partial Regex LocalPathRegex();
+    private static string NormalizeResolvedPath(string path)
+    {
+        string normalized = path.Replace('\\', '/');
+        return Path.IsPathRooted(normalized) ? normalized : normalized.ToLowerInvariant();
+    }
 }
