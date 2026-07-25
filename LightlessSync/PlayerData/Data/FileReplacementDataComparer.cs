@@ -34,6 +34,19 @@ public class FileReplacementDataComparer : IEqualityComparer<FileReplacementData
         return hash;
     }
 
+    public bool SetEquals(
+        IEnumerable<FileReplacementData>? first,
+        IEnumerable<FileReplacementData>? second)
+    {
+        if (ReferenceEquals(first, second))
+        {
+            return true;
+        }
+
+        var left = new HashSet<FileReplacementData>(first ?? [], this);
+        return left.SetEquals(second ?? []);
+    }
+
     private static bool ComparePathSets(IEnumerable<string> first, IEnumerable<string> second)
     {
         var left = new HashSet<string>(first ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
@@ -44,7 +57,8 @@ public class FileReplacementDataComparer : IEqualityComparer<FileReplacementData
     private static int GetSetHashCode(IEnumerable<string> paths)
     {
         int hash = 0;
-        foreach (var element in paths ?? Enumerable.Empty<string>())
+        var uniquePaths = new HashSet<string>(paths ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var element in uniquePaths)
         {
             hash = unchecked(hash + StringComparer.OrdinalIgnoreCase.GetHashCode(element));
         }

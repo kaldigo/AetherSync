@@ -882,30 +882,7 @@ internal sealed class PairLiveState
     private static bool AreFileReplacementListsEqual(
         IReadOnlyList<FileReplacementData>? previousList,
         IReadOnlyList<FileReplacementData>? currentList)
-    {
-        var previousCount = previousList?.Count ?? 0;
-        var currentCount = currentList?.Count ?? 0;
-        if (previousCount == 0 && currentCount == 0)
-        {
-            return true;
-        }
-
-        if (previousList is null || currentList is null || previousCount != currentCount)
-        {
-            return false;
-        }
-
-        var comparer = LightlessSync.PlayerData.Data.FileReplacementDataComparer.Instance;
-        for (var i = 0; i < previousCount; i++)
-        {
-            if (!comparer.Equals(previousList[i], currentList[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+        => LightlessSync.PlayerData.Data.FileReplacementDataComparer.Instance.SetEquals(previousList, currentList);
 
     private static void AddSharedEntry(
         ICollection<PairVisualDeltaEntryDto> entries,

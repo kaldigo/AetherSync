@@ -45,6 +45,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
     private DateTimeOffset? _outboundSeedNextAttemptAt;
     private TimeSpan _outboundSeedRetryDelay = OutboundSeedInitialRetryDelay;
     private bool _outboundSeedInFlight;
+    private bool _outboundSeedForceRefresh;
 
     public PairOutboundUpdateService(
         ILogger<PairOutboundUpdateService> logger,
@@ -157,14 +158,14 @@ internal sealed class PairOutboundUpdateService : IDisposable
             logReason: "queued recipient retry");
     }
 
-    public void RequestOutboundStateSeedForQueuedRecipients(TimeSpan delay, string reason)
+    public void RequestOutboundStateSeedForQueuedRecipients(TimeSpan delay, string reason, bool forceRefresh = false)
     {
         if (_outboundDistributionCoordinator.PendingUserCount == 0)
         {
             return;
         }
 
-        if (_outboundUpdateIngestor.HasCurrentState)
+        if (_outboundUpdateIngestor.HasCurrentState && !forceRefresh)
         {
             return;
         }
@@ -172,6 +173,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
         lock (_outboundSeedLock)
         {
             _pendingOutboundSeedReason = reason;
+            _outboundSeedForceRefresh |= forceRefresh;
             var dueAt = DateTimeOffset.UtcNow.Add(delay);
             _outboundSeedNextAttemptAt = _outboundSeedNextAttemptAt is { } scheduled
                 ? (dueAt < scheduled ? dueAt : scheduled)
@@ -581,7 +583,13 @@ internal sealed class PairOutboundUpdateService : IDisposable
             return;
         }
 
-        if (_outboundUpdateIngestor.HasCurrentState)
+        bool forceRefresh;
+        lock (_outboundSeedLock)
+        {
+            forceRefresh = _outboundSeedForceRefresh;
+        }
+
+        if (_outboundUpdateIngestor.HasCurrentState && !forceRefresh)
         {
             lock (_outboundSeedLock)
             {
@@ -612,6 +620,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
 
             reason = string.IsNullOrWhiteSpace(_pendingOutboundSeedReason) ? "queued recipients outbound seed" : _pendingOutboundSeedReason;
             _pendingOutboundSeedReason = string.Empty;
+            _outboundSeedForceRefresh = false;
             _outboundSeedNextAttemptAt = null;
             _outboundSeedInFlight = true;
             workCts = _workCts;
@@ -667,6 +676,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
                     _pendingOutboundSeedReason = reason;
                 }
 
+                _outboundSeedForceRefresh = true;
                 retryDelay = _outboundSeedRetryDelay;
                 _outboundSeedNextAttemptAt = DateTimeOffset.UtcNow.Add(retryDelay);
                 _outboundSeedRetryDelay = IncreaseOutboundSeedRetryDelay(_outboundSeedRetryDelay);
@@ -751,6 +761,7 @@ internal sealed class PairOutboundUpdateService : IDisposable
     private void ResetOutboundSeedStateLocked()
     {
         _pendingOutboundSeedReason = string.Empty;
+        _outboundSeedForceRefresh = false;
         _outboundSeedNextAttemptAt = null;
         _outboundSeedRetryDelay = OutboundSeedInitialRetryDelay;
         _outboundSeedInFlight = false;

@@ -106,7 +106,7 @@ internal sealed class PendingInboundUpdateBuffer
 
         var droppedCount = entry.Updates.Count - MaxUpdatesPerUser;
         entry.Dropped += droppedCount;
-        entry.Updates.RemoveRange(0, droppedCount);
+        entry.Updates.RemoveRange(entry.Updates[0].UpdateType == PairInboundUpdateType.Full ? 1 : 0, droppedCount);
     }
 
     public bool TryDrain(string uid, out List<PairReceivedUpdate> updates)

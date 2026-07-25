@@ -122,7 +122,7 @@ public record PairOutboundLiveStateReseedMessage(
     PairOutboundRefreshOrigin Origin,
     IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
 public record PairOutboundRetryRequestedMessage(TimeSpan Delay) : MessageBase;
-public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason) : MessageBase;
+public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason, bool ForceRefresh = false) : MessageBase;
 public record LocalModdedPathRefreshRequestedMessage : MessageBase;
 public record LocalCharacterDataSnapshotUpdatedMessage(
     IReadOnlyCollection<ObjectKind> ChangedObjectKinds,

@@ -22,6 +22,12 @@ using System.Text.Json;
 
 namespace LightlessSync.WebAPI.Files;
 
+internal sealed class MissingLocalUploadFilesException(IReadOnlyCollection<string> hashes)
+    : IOException($"Upload requires {hashes.Count} files that are missing from the local cache")
+{
+    public IReadOnlyCollection<string> Hashes { get; } = hashes;
+}
+
 public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 {
     internal readonly record struct UploadMetrics(int TotalUploads, int DoneUploads, long TransferredBytes, long TotalBytes)
@@ -1190,7 +1196,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 "FilesSend requested {count} uploads that are no longer present locally: {hashes}",
                 missingRequestedLocalHashes.Count,
                 string.Join(',', missingRequestedLocalHashes));
-            throw new FileNotFoundException("FilesSend requested uploads that are no longer present locally");
+            throw new MissingLocalUploadFilesException(missingRequestedLocalHashes);
         }
 
         var requestedUploadHashes = filesToUpload
@@ -1206,7 +1212,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             var cacheEntry = _fileDbManager.GetFileCacheByHash(file.Hash);
             if (cacheEntry == null)
             {
-                throw new FileNotFoundException($"Upload requested for missing local hash {file.Hash}");
+                throw new MissingLocalUploadFilesException([file.Hash]);
             }
 
             try

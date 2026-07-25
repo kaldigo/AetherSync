@@ -18,6 +18,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
     {
         public PairOutboundDispatchSnapshot Snapshot { get; } = snapshot;
         public List<UserData> RetryRecipients { get; } = [];
+        public bool RequiresStateRefresh { get; set; }
     }
 
     private readonly ILogger<PairOutboundDistributionCoordinator> _logger;
@@ -332,7 +333,18 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
 
                 if (dispatchAttempt.RetryRecipients.Count > 0)
                 {
-                    RequeueRecipients(dispatchAttempt.RetryRecipients, clearFullSyncState: true);
+                    RequeueRecipients(
+                        dispatchAttempt.RetryRecipients,
+                        clearFullSyncState: true,
+                        scheduleRetry: !dispatchAttempt.RequiresStateRefresh);
+                }
+
+                if (dispatchAttempt.RequiresStateRefresh)
+                {
+                    _mediator.Publish(new PairOutboundStateSeedRequestedMessage(
+                        TimeSpan.Zero,
+                        "local upload files changed during outbound dispatch",
+                        ForceRefresh: true));
                 }
 
                 if (!anySuccess)
@@ -471,6 +483,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             MarkRecipientsDispatchSuccess(recipients);
             return (true, payload);
         }
+        catch (MissingLocalUploadFilesException ex)
+        {
+            HandleMissingLocalUploadFiles(dispatchAttempt, recipients, ex);
+            return (false, null);
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Full pair dispatch failed for {count} users", recipients.Count);
@@ -594,6 +611,11 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
                 getPreparedFullDataAsync).ConfigureAwait(false);
             return (fallbackDispatch.Sent, fallbackDispatch.Sent, fallbackDispatch.Payload, null);
         }
+        catch (MissingLocalUploadFilesException ex)
+        {
+            HandleMissingLocalUploadFiles(dispatchAttempt, recipients, ex);
+            return (false, false, null, null);
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Mods pair dispatch failed for {count} users", recipients.Count);
@@ -651,6 +673,18 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             recipients.Count);
         dispatchAttempt.RetryRecipients.AddRange(recipients);
         return false;
+    }
+
+    private void HandleMissingLocalUploadFiles(
+        DispatchAttempt dispatchAttempt,
+        List<UserData> recipients,
+        MissingLocalUploadFilesException exception)
+    {
+        dispatchAttempt.RequiresStateRefresh = true;
+        dispatchAttempt.RetryRecipients.AddRange(recipients);
+        _logger.LogWarning(
+            "Refreshing outbound state because {count} required upload files are no longer available locally",
+            exception.Hashes.Count);
     }
 
     private PairOutboundRecipientGroups PartitionRecipients(
@@ -727,7 +761,10 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
         }
     }
 
-    private void RequeueRecipients(IEnumerable<UserData> recipients, bool clearFullSyncState = false)
+    private void RequeueRecipients(
+        IEnumerable<UserData> recipients,
+        bool clearFullSyncState = false,
+        bool scheduleRetry = true)
     {
         var queuedAny = false;
         lock (_stateLock)
@@ -755,7 +792,7 @@ internal sealed class PairOutboundDistributionCoordinator : IPairOutboundDistrib
             }
         }
 
-        if (queuedAny)
+        if (queuedAny && scheduleRetry)
         {
             _mediator.Publish(new PairOutboundRetryRequestedMessage(RetryDispatchDelay));
         }
