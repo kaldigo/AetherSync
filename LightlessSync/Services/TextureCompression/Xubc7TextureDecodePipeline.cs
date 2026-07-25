@@ -22,7 +22,7 @@ public sealed class Xubc7TextureDecodePipeline
         => Xubc7NativeModule.TryGetBindings(out _, out failureReason);
 
     public async Task<Xubc7TextureDecodeResult> TryDecodeAscfToTexFileAsync(
-        string encodedAscfPath,
+        Stream encodedAscf,
         string outputTexPath,
         string profile,
         CancellationToken token)
@@ -31,7 +31,7 @@ public sealed class Xubc7TextureDecodePipeline
         try
         {
             ktx2 = await AscfFileReader
-                .DecodeFileToArrayAsync(encodedAscfPath, ClientAscfOptions.Reader, token)
+                .DecodeStreamToArrayAsync(encodedAscf, ClientAscfOptions.Reader, token)
                 .ConfigureAwait(false);
         }
         catch (InvalidDataException ex)
@@ -45,15 +45,15 @@ public sealed class Xubc7TextureDecodePipeline
             return Xubc7TextureDecodeResult.Failed("decoded payload is not KTX2");
         }
 
-        if (!Xubc7NativeModule.TryTranscodeKtx2ToBc7Scratch(ktx2, out var texture, out var failureReason)
-            || texture is null)
+        if (!Xubc7NativeModule.TryTranscodeKtx2ToBc7(ktx2, out var bc7, out var failureReason)
+            || bc7 is null)
         {
             return Xubc7TextureDecodeResult.Failed(failureReason ?? "native transcode failed");
         }
 
-        using (texture)
+        using (bc7)
         {
-            TexFileHelper.Save(outputTexPath, texture);
+            TexFileHelper.SaveBc7(outputTexPath, bc7);
         }
 
         _logger.LogTrace(

@@ -7,14 +7,13 @@ namespace LightlessSync.FileFormats.Ascf;
 internal static class ClientAscfOptions
 {
     private const AscfRawHashAlgorithms StoredIdentityHash = AscfRawHashAlgorithms.Blake3;
-    private const AscfRawHashAlgorithms UploadResultHashes = AscfRawHashAlgorithms.Sha1 | AscfRawHashAlgorithms.Blake3;
     private const int DownloadDecodeWorkerCount = 1;
     private static int UploadCompressionWorkerCount { get; } = Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
 
     public static AscfWriterOptions UploadWriter { get; } = new()
     {
         RawHashAlgorithms = StoredIdentityHash,
-        ResultHashAlgorithms = UploadResultHashes,
+        ResultHashAlgorithms = StoredIdentityHash,
         CompressionWorkerCount = UploadCompressionWorkerCount,
     };
 
@@ -36,10 +35,14 @@ internal static class ClientAscfOptions
         };
 
     public static AscfWriterOptions CreateUploadWriter(string expectedHash)
-        => UploadWriter with
+    {
+        var expectedAlgorithm = GetRawHashAlgorithm(expectedHash);
+        return UploadWriter with
         {
-            ResultHashAlgorithms = StoredIdentityHash | GetRawHashAlgorithm(expectedHash)
+            RawHashAlgorithms = StoredIdentityHash | expectedAlgorithm,
+            ResultHashAlgorithms = StoredIdentityHash | expectedAlgorithm
         };
+    }
 
     public static AscfRawHashAlgorithms GetRawHashAlgorithm(string hash)
         => GetRawHashAlgorithm(Crypto.DetectAlgo(hash));

@@ -49,7 +49,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private readonly Lock _uploadThrottleLock = new();
     private UploadThrottle? _uploadThrottle;
     private readonly Dictionary<string, FileTransfer> _currentUploadsByHash = new(StringComparer.Ordinal);
-    private CancellationTokenSource? _uploadCancellationTokenSource = new();
+    private CancellationTokenSource? _uploadCancellationTokenSource;
     private int _uploadBatchId;
 
     public FileUploadManager(ILogger<FileUploadManager> logger, LightlessMediator mediator,
@@ -79,7 +79,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             lock (_currentUploadsLock)
             {
-                return CurrentUploads.Count > 0;
+                return _uploadCancellationTokenSource != null;
             }
         }
     }
@@ -147,21 +147,65 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     public bool CancelUpload()
     {
-        if (IsUploading)
+        CancellationTokenSource? cancellationTokenSource;
+        lock (_currentUploadsLock)
         {
-            Logger.LogDebug("Cancelling current upload");
-            _uploadCancellationTokenSource?.Cancel();
-            _uploadCancellationTokenSource?.Dispose();
+            cancellationTokenSource = _uploadCancellationTokenSource;
             _uploadCancellationTokenSource = null;
-            lock (_currentUploadsLock)
-            {
-                CurrentUploads.Clear();
-                _currentUploadsByHash.Clear();
-            }
-            return true;
+            CurrentUploads.Clear();
+            _currentUploadsByHash.Clear();
         }
 
-        return false;
+        if (cancellationTokenSource == null)
+        {
+            return false;
+        }
+
+        Logger.LogDebug("Cancelling current upload");
+        cancellationTokenSource.Cancel();
+        cancellationTokenSource.Dispose();
+        return true;
+    }
+
+    private (CancellationTokenSource CancellationTokenSource, CancellationToken Token, int BatchId) StartUploadBatch()
+    {
+        var cancellationTokenSource = new CancellationTokenSource();
+        var token = cancellationTokenSource.Token;
+        CancellationTokenSource? previous;
+        int batchId;
+
+        lock (_currentUploadsLock)
+        {
+            previous = _uploadCancellationTokenSource;
+            _uploadCancellationTokenSource = cancellationTokenSource;
+            CurrentUploads.Clear();
+            _currentUploadsByHash.Clear();
+            batchId = Interlocked.Increment(ref _uploadBatchId);
+        }
+
+        if (previous != null)
+        {
+            Logger.LogDebug("Cancelling superseded upload");
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        return (cancellationTokenSource, token, batchId);
+    }
+
+    private void FinishUploadBatch(CancellationTokenSource cancellationTokenSource)
+    {
+        lock (_currentUploadsLock)
+        {
+            if (!ReferenceEquals(_uploadCancellationTokenSource, cancellationTokenSource))
+            {
+                return;
+            }
+
+            _uploadCancellationTokenSource = null;
+        }
+
+        cancellationTokenSource.Dispose();
     }
 
     public async Task DeleteAllFiles()
@@ -235,49 +279,55 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     public async Task<CharacterData> UploadFiles(CharacterData data, List<UserData> visiblePlayers)
     {
-        CancelUpload();
-
-        _uploadCancellationTokenSource = new CancellationTokenSource();
-        var uploadToken = _uploadCancellationTokenSource.Token;
-        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
-        Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
-
-        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        if (unverifiedUploads.Any())
+        var (uploadCancellationTokenSource, uploadToken, uploadBatchId) = StartUploadBatch();
+        try
         {
-            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
-            Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
-        }
+            Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
 
-        var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
-        foreach (var kvp in data.FileReplacements)
+            HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+            if (unverifiedUploads.Any())
+            {
+                await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
+                Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
+            }
+
+            var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
+            foreach (var kvp in data.FileReplacements)
+            {
+                data.FileReplacements[kvp.Key].RemoveAll(i => forbiddenHashes.Contains(i.Hash));
+            }
+
+            return data;
+        }
+        finally
         {
-            data.FileReplacements[kvp.Key].RemoveAll(i => forbiddenHashes.Contains(i.Hash));
+            FinishUploadBatch(uploadCancellationTokenSource);
         }
-
-        return data;
     }
 
     public async Task<PairModDeltaDto> UploadModFiles(PairModDeltaDto data, List<UserData> visiblePlayers)
     {
-        CancelUpload();
-
-        _uploadCancellationTokenSource = new CancellationTokenSource();
-        var uploadToken = _uploadCancellationTokenSource.Token;
-        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
-        Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
-
-        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        if (unverifiedUploads.Any())
+        var (uploadCancellationTokenSource, uploadToken, uploadBatchId) = StartUploadBatch();
+        try
         {
-            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
-            Logger.LogInformation("Mod delta upload complete for {count} object kinds", data.FileReplacements.Count);
+            Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
+
+            HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+            if (unverifiedUploads.Any())
+            {
+                await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
+                Logger.LogInformation("Mod delta upload complete for {count} object kinds", data.FileReplacements.Count);
+            }
+
+            return new PairModDeltaDto
+            {
+                FileReplacements = CreateAllowedFileReplacementPayload(data.FileReplacements)
+            };
         }
-
-        return new PairModDeltaDto
+        finally
         {
-            FileReplacements = CreateAllowedFileReplacementPayload(data.FileReplacements)
-        };
+            FinishUploadBatch(uploadCancellationTokenSource);
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -630,14 +680,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private void Reset()
     {
-        _uploadCancellationTokenSource?.Cancel();
-        _uploadCancellationTokenSource?.Dispose();
-        _uploadCancellationTokenSource = null;
-        lock (_currentUploadsLock)
-        {
-            CurrentUploads.Clear();
-            _currentUploadsByHash.Clear();
-        }
+        CancelUpload();
         _verifiedUploadedHashes.Clear();
     }
 

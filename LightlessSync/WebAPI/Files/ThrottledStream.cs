@@ -12,6 +12,7 @@
         private readonly Lock _bandwidthChangeLock = new();
         private long _bandwidthLimit;
         private CancellationTokenSource _bandwidthChangeTokenSource = new();
+        private int _wasBandwidthLimited;
         private bool _disposed;
 
         /// <summary>
@@ -62,6 +63,8 @@
             }
         }
 
+        public bool WasBandwidthLimited => Volatile.Read(ref _wasBandwidthLimited) != 0;
+
         /// <inheritdoc />
         public override bool CanRead => _baseStream.CanRead;
 
@@ -102,15 +105,55 @@
         /// <inheritdoc />
         public override int Read(byte[] buffer, int offset, int count)
         {
-            Throttle(count).Wait();
-            return _baseStream.Read(buffer, offset, count);
+            if (BandwidthLimit == Infinite)
+                return _baseStream.Read(buffer, offset, count);
+
+            var read = _baseStream.Read(buffer, offset, GetLimitedReadSize(count));
+            Throttle(read).Wait();
+            return read;
         }
 
-        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count,
-            CancellationToken cancellationToken)
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            await Throttle(count, cancellationToken).ConfigureAwait(false);
-            return await _baseStream.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+            if (BandwidthLimit == Infinite)
+                return _baseStream.ReadAsync(buffer, offset, count, cancellationToken);
+
+            return ReadThrottledAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (BandwidthLimit == Infinite)
+                return _baseStream.ReadAsync(buffer, cancellationToken);
+
+            return ReadThrottledAsync(buffer, cancellationToken);
+        }
+
+        private async Task<int> ReadThrottledAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var read = await _baseStream
+                .ReadAsync(buffer, offset, GetLimitedReadSize(count), cancellationToken)
+                .ConfigureAwait(false);
+            await Throttle(read, cancellationToken).ConfigureAwait(false);
+            return read;
+        }
+
+        private async ValueTask<int> ReadThrottledAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            var read = await _baseStream
+                .ReadAsync(buffer[..GetLimitedReadSize(buffer.Length)], cancellationToken)
+                .ConfigureAwait(false);
+            await Throttle(read, cancellationToken).ConfigureAwait(false);
+            return read;
+        }
+
+        private int GetLimitedReadSize(int requested)
+        {
+            const int intervalsPerSecond = 20;
+            var limit = BandwidthLimit;
+            return limit == Infinite
+                ? requested
+                : (int)Math.Min(requested, Math.Max(1, limit / intervalsPerSecond));
         }
 
         /// <inheritdoc />
@@ -154,13 +197,12 @@
 
         private async Task Throttle(int transmissionVolume, CancellationToken token = default)
         {
-            // Make sure the buffer isn't empty.
-            if (BandwidthLimit > 0 && transmissionVolume > 0)
-            {
-                // Calculate the time to sleep.
-                _bandwidth.CalculateSpeed(transmissionVolume);
-                await Sleep(_bandwidth.PopSpeedRetrieveTime(), token).ConfigureAwait(false);
-            }
+            if (transmissionVolume <= 0 || BandwidthLimit == Infinite)
+                return;
+
+            Volatile.Write(ref _wasBandwidthLimited, 1);
+            _bandwidth.CalculateSpeed(transmissionVolume);
+            await Sleep(_bandwidth.PopSpeedRetrieveTime(), token).ConfigureAwait(false);
         }
 
         private async Task Sleep(int time, CancellationToken token = default)

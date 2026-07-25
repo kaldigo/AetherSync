@@ -13,6 +13,8 @@ internal sealed class ImageAssetLoader(
     TokenProvider tokenProvider,
     ServerConfigurationManager serverManager)
 {
+    private static readonly TimeSpan DownloadNoProgressTimeout = TimeSpan.FromSeconds(30);
+
     public (Uri Uri, bool Authenticate) ResolveUri(string imageUrl)
     {
         if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serverManager.CurrentApiUrl, out Uri baseUri))
@@ -71,21 +73,48 @@ internal sealed class ImageAssetLoader(
         return await ReadBoundedAsync(stream, source.Limits.MaxBytes, cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task<byte[]> ReadBoundedAsync(
+    internal static Task<byte[]> ReadBoundedAsync(
         Stream source,
         int maxBytes,
         CancellationToken cancellationToken)
+        => ReadBoundedAsync(source, maxBytes, DownloadNoProgressTimeout, cancellationToken);
+
+    internal static async Task<byte[]> ReadBoundedAsync(
+        Stream source,
+        int maxBytes,
+        TimeSpan noProgressTimeout,
+        CancellationToken cancellationToken)
     {
         using var output = new MemoryStream(Math.Min(maxBytes, 64 * 1024));
+        using var readCts = noProgressTimeout > TimeSpan.Zero && noProgressTimeout != Timeout.InfiniteTimeSpan
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
             long remaining = (long)maxBytes + 1;
             while (remaining > 0)
             {
-                int read = await source.ReadAsync(
-                    buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
-                    cancellationToken).ConfigureAwait(false);
+                if (readCts != null)
+                    readCts.CancelAfter(noProgressTimeout);
+
+                int read;
+                try
+                {
+                    read = await source.ReadAsync(
+                        buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                        readCts?.Token ?? cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (readCts != null && !cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"Image download stalled for {noProgressTimeout}.", ex);
+                }
+                finally
+                {
+                    if (readCts is { IsCancellationRequested: false })
+                        readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                }
+
                 if (read == 0)
                     break;
 

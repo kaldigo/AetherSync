@@ -108,7 +108,7 @@ public sealed class TextureDerivedCacheService
 
     public async Task<string?> TryPersistDownloadedXubc7Async(
         string hash,
-        string encodedAscfPath,
+        Stream encodedAscf,
         string profile,
         CancellationToken token)
     {
@@ -120,21 +120,16 @@ public sealed class TextureDerivedCacheService
 
         var task = _persistTasks.GetOrStart(
             normalizedHash,
-            () => PersistDownloadedXubc7Async(normalizedHash, encodedAscfPath, profile, token));
+            () => PersistDownloadedXubc7Async(normalizedHash, encodedAscf, profile, token));
         return await task.WaitAsync(token).ConfigureAwait(false);
     }
 
     private async Task<string?> PersistDownloadedXubc7Async(
         string hash,
-        string encodedAscfPath,
+        Stream encodedAscf,
         string profile,
         CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(encodedAscfPath))
-        {
-            return null;
-        }
-
         var destinationPath = GetXubc7Path(hash);
         if (TryGetExistingXubc7Path(hash, out var existingPath))
         {
@@ -156,7 +151,7 @@ public sealed class TextureDerivedCacheService
         {
             RegisterExpectedCacheWrite(texStagingPath);
             var decodeResult = await _decodePipeline
-                .TryDecodeAscfToTexFileAsync(encodedAscfPath, texStagingPath, profile, token)
+                .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
                 .ConfigureAwait(false);
 
             if (!decodeResult.Succeeded)

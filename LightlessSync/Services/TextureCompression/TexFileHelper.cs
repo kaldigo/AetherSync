@@ -114,6 +114,16 @@ internal static class TexFileHelper
         GC.KeepAlive(image);
     }
 
+    public static void SaveBc7(string path, Xubc7NativeModule.Xubc7Bc7Buffer buffer)
+    {
+        var header = BuildBc7Header(buffer);
+        var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
+        using var stream = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
+        using var writer = new BinaryWriter(stream);
+        WriteHeader(writer, header);
+        writer.Write(buffer.Pixels);
+    }
+
     public static void WarmRuntimeBackends()
     {
         _ = DXGIFormat.B8G8R8A8UNorm.BitsPerPixel();
@@ -390,6 +400,25 @@ internal static class TexFileHelper
         return header;
     }
 
+    private static unsafe TexFile.TexHeader BuildBc7Header(Xubc7NativeModule.Xubc7Bc7Buffer buffer)
+    {
+        var header = new TexFile.TexHeader
+        {
+            Width = buffer.Width,
+            Height = buffer.Height,
+            Depth = 1,
+            MipCount = checked((byte)buffer.MipCount),
+            Format = TexFile.TextureFormat.BC7,
+            Type = TexFile.Attribute.TextureType2D,
+        };
+
+        for (var i = 0; i < buffer.MipCount; i++)
+            header.OffsetToSurface[i] = checked(HeaderSize + buffer.GetMipOffset(i));
+
+        SetLodOffsets(ref header);
+        return header;
+    }
+
     private static unsafe void PopulateOffsets(ref TexFile.TexHeader header, ScratchImage image)
     {
         var index = 0;
@@ -412,6 +441,11 @@ internal static class TexFileHelper
             header.OffsetToSurface[index++] = 0;
         }
 
+        SetLodOffsets(ref header);
+    }
+
+    private static unsafe void SetLodOffsets(ref TexFile.TexHeader header)
+    {
         header.LodOffset[0] = 0;
         header.LodOffset[1] = (byte)Math.Min(header.MipCount - 1, 1);
         header.LodOffset[2] = (byte)Math.Min(header.MipCount - 1, 2);

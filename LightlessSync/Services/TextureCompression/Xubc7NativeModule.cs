@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using OtterTex;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -73,9 +72,12 @@ internal static class Xubc7NativeModule
         }
     }
 
-    public static unsafe bool TryTranscodeKtx2ToBc7Scratch(byte[] ktx2, out ScratchImage? scratch, out string? failureReason)
+    public static unsafe bool TryTranscodeKtx2ToBc7(
+        byte[] ktx2,
+        out Xubc7Bc7Buffer? buffer,
+        out string? failureReason)
     {
-        scratch = null;
+        buffer = null;
         failureReason = null;
 
         if (ktx2.Length == 0)
@@ -122,7 +124,20 @@ internal static class Xubc7NativeModule
                 return false;
             }
 
-            return TryCreateBc7Scratch(outputData, outputSize, info, levels, out scratch, out failureReason);
+            if (!TryCreateBc7Image(
+                    outputData,
+                    outputSize,
+                    info,
+                    levels,
+                    nativeBindings.FreeBuffer,
+                    out buffer,
+                    out failureReason))
+            {
+                return false;
+            }
+
+            outputData = 0;
+            return true;
         }
         finally
         {
@@ -209,15 +224,16 @@ internal static class Xubc7NativeModule
         return levels;
     }
 
-    private static unsafe bool TryCreateBc7Scratch(
+    private static bool TryCreateBc7Image(
         nint outputData,
         UIntPtr outputSize,
         Xubc7Bc7Info info,
         Xubc7Bc7Level[] levels,
-        out ScratchImage? scratch,
+        LightlessXubc7FreeBufferDelegate freeBuffer,
+        out Xubc7Bc7Buffer? buffer,
         out string? failureReason)
     {
-        scratch = null;
+        buffer = null;
         failureReason = null;
 
         if (info.Width == 0 || info.Height == 0 || info.LevelCount == 0 || info.LevelCount > MaxTexMipLevels)
@@ -250,34 +266,14 @@ internal static class Xubc7NativeModule
             return false;
         }
 
-        var outputLength = checked((int)outputBytes);
-        var meta = new TexMeta
-        {
-            Width = (int)info.Width,
-            Height = (int)info.Height,
-            Depth = 1,
-            ArraySize = 1,
-            MipLevels = (int)info.LevelCount,
-            Format = DXGIFormat.BC7UNorm,
-            Dimension = TexDimension.Tex2D,
-            MiscFlags = 0,
-            MiscFlags2 = 0,
-        };
-
-        scratch = ScratchImage.Initialize(meta);
-        if (scratch.Pixels.Length != outputLength)
-        {
-            scratch.Dispose();
-            scratch = null;
-            failureReason = "XUBC7 BC7 output layout does not match TEX layout.";
-            return false;
-        }
-
-        fixed (byte* destination = scratch.Pixels)
-        {
-            Buffer.MemoryCopy((void*)outputData, destination, outputLength, outputLength);
-        }
-
+        buffer = new Xubc7Bc7Buffer(
+            outputData,
+            checked((int)outputBytes),
+            checked((ushort)info.Width),
+            checked((ushort)info.Height),
+            levels,
+            checked((int)info.LevelCount),
+            freeBuffer);
         return true;
     }
 
@@ -311,10 +307,12 @@ internal static class Xubc7NativeModule
                 expectedHeight = 1;
             }
 
+            var expectedRowPitch = checked(((expectedWidth + 3) / 4) * 16);
+            var expectedSlicePitch = checked(expectedRowPitch * ((expectedHeight + 3) / 4));
             if (level.Width != expectedWidth
                 || level.Height != expectedHeight
-                || level.RowPitch == 0
-                || level.SlicePitch == 0
+                || level.RowPitch != expectedRowPitch
+                || level.SlicePitch != expectedSlicePitch
                 || level.Offset != expectedOffset
                 || expectedOffset + level.SlicePitch > outputBytes)
             {
@@ -422,6 +420,59 @@ internal static class Xubc7NativeModule
             return pointer == 0
                 ? "XUBC7 native transcode failed."
                 : Marshal.PtrToStringUTF8(pointer) ?? "XUBC7 native transcode failed.";
+        }
+    }
+
+    internal sealed class Xubc7Bc7Buffer : IDisposable
+    {
+        private readonly Xubc7Bc7Level[] _levels;
+        private readonly LightlessXubc7FreeBufferDelegate _freeBuffer;
+        private nint _data;
+
+        internal Xubc7Bc7Buffer(
+            nint data,
+            int length,
+            ushort width,
+            ushort height,
+            Xubc7Bc7Level[] levels,
+            int mipCount,
+            LightlessXubc7FreeBufferDelegate freeBuffer)
+        {
+            _data = data;
+            Length = length;
+            Width = width;
+            Height = height;
+            _levels = levels;
+            MipCount = mipCount;
+            _freeBuffer = freeBuffer;
+        }
+
+        public int Length { get; }
+        public ushort Width { get; }
+        public ushort Height { get; }
+        public int MipCount { get; }
+
+        public unsafe ReadOnlySpan<byte> Pixels
+        {
+            get
+            {
+                ObjectDisposedException.ThrowIf(_data == 0, this);
+                return new ReadOnlySpan<byte>((void*)_data, Length);
+            }
+        }
+
+        public uint GetMipOffset(int index)
+        {
+            ObjectDisposedException.ThrowIf(_data == 0, this);
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, MipCount);
+            return _levels[index].Offset;
+        }
+
+        public void Dispose()
+        {
+            var data = Interlocked.Exchange(ref _data, 0);
+            if (data != 0)
+                _freeBuffer(data);
         }
     }
 }

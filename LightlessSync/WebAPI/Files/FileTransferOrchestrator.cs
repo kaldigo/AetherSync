@@ -369,15 +369,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             }
 
-            if (requestMessage.Content is JsonContent jsonContent)
+            if (Logger.IsEnabled(LogLevel.Debug))
             {
-                // log content for debugging
-                var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
-                Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
-            }
-            else
-            {
-                Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri);
+                if (requestMessage.Content is JsonContent jsonContent)
+                {
+                    var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
+                    Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
+                }
+                else
+                {
+                    Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri);
+                }
             }
 
             try
