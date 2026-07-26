@@ -1019,8 +1019,13 @@ public partial class CompactUi
 
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            using var nameColor = ImRaii.PushColor(ImGuiCol.Text, folderColor ?? default, folderColor is not null);
-            _idDisplayHandler.DrawGroupText(row.Group, row.LabelUsesMonoFont, row.Label, labelStart, MathF.Max(rightSide - labelStart, 0f));
+            _idDisplayHandler.DrawGroupText(
+                row.Group,
+                row.LabelUsesMonoFont,
+                row.Label,
+                labelStart,
+                MathF.Max(rightSide - labelStart, 0f),
+                folderColor);
             return;
         }
 

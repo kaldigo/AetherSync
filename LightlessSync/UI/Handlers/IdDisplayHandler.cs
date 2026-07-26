@@ -63,12 +63,19 @@ public class IdDisplayHandler
         DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
     }
 
-    public void DrawGroupText(GroupFullInfoDto group, bool textIsUid, string playerText, float textPosX, float editBoxWidth)
+    public void DrawGroupText(
+        GroupFullInfoDto group,
+        bool textIsUid,
+        string playerText,
+        float textPosX,
+        float editBoxWidth,
+        Vector4? textColor = null)
     {
         ImGui.SameLine(textPosX);
         if (!string.Equals(_editEntry, group.GID, StringComparison.Ordinal))
         {
             using (ImRaii.PushFont(UiBuilder.MonoFont, textIsUid))
+            using (ImRaii.PushColor(ImGuiCol.Text, textColor ?? default, textColor.HasValue))
             {
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(playerText);
