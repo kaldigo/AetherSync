@@ -109,17 +109,21 @@ public sealed class IpcCallerMoodles : IpcServiceBase
         _requestApplyMoodles.Unsubscribe(OnRequestedApply);
     }
 
-    public async Task<string?> GetStatusAsync(nint address)
+    public async Task<string?> GetStatusAsync(nint address, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return null;
 
-        return await _dalamudUtil.RunOnFrameworkThread(() => GetStatusOnFrameworkThread(address)).ConfigureAwait(false);
+        return await _dalamudUtil.RunOnFrameworkThread(
+            () => GetStatusOnFrameworkThread(address),
+            cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task SetStatusAsync(nint pointer, string status)
+    public async Task SetStatusAsync(nint pointer, string status, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => SetStatusOnFrameworkThread(pointer, status)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => SetStatusOnFrameworkThread(pointer, status),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task RevertStatusAsync(nint pointer)

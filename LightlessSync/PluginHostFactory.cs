@@ -633,6 +633,7 @@ internal static class PluginHostFactory
         services.AddSingleton<AnimationCacheMutationService>();
         services.AddSingleton<AnimationRuntimeCacheManager>();
         services.AddSingleton<AnimationCacheSafetyService>();
+        services.AddSingleton<SkeletonResourceGuardService>();
         services.AddSingleton<SkeletonMappingGuardService>();
         services.AddSingleton<PapHavokRuntimeService>();
         services.AddSingleton<PapAnimationService>();
@@ -786,6 +787,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<PenumbraRuntimeMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<PapRebuildTempCleanupService>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());
+        services.AddHostedService(sp => sp.GetRequiredService<SkeletonResourceGuardService>());
         services.AddHostedService(sp => sp.GetRequiredService<SkeletonMappingGuardService>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationRuntimeCacheManager>());
         services.AddHostedService(sp => sp.GetRequiredService<LightlessPlugin>());

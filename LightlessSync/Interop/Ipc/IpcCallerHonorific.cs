@@ -58,10 +58,12 @@ public sealed class IpcCallerHonorific : IpcServiceBase
         _honorificReady.Unsubscribe(OnHonorificReady);
     }
 
-    public async Task ClearTitleAsync(nint character)
+    public async Task ClearTitleAsync(nint character, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => ClearTitleOnFrameworkThread(character)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => ClearTitleOnFrameworkThread(character),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<string> GetTitle()

@@ -1015,11 +1015,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return null;
     }
 
-    public async Task RunOnFrameworkThread(System.Action act, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+    public Task RunOnFrameworkThread(System.Action act, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+        => RunOnFrameworkThread(act, CancellationToken.None, callerMember, callerFilePath, callerLineNumber);
+
+    public async Task RunOnFrameworkThread(System.Action act, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
     {
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
         if (_framework.IsInFrameworkUpdateThread)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using (OperationTimingProfile.MeasureCurrent("framework.work"))
             {
                 _performanceCollector.LogPerformance(this, $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}", act);
@@ -1032,6 +1036,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         {
             await _framework.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
                 using (OperationTimingProfile.MeasureCurrent("framework.work"))
                 {
@@ -1040,7 +1045,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
                         act);
                 }
-            }).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1073,11 +1078,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }).ConfigureAwait(false);
     }
 
-    public async Task<T> RunOnFrameworkThread<T>(Func<T> func, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+    public Task<T> RunOnFrameworkThread<T>(Func<T> func, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
+        => RunOnFrameworkThread(func, CancellationToken.None, callerMember, callerFilePath, callerLineNumber);
+
+    public async Task<T> RunOnFrameworkThread<T>(Func<T> func, CancellationToken cancellationToken, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
     {
         var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
         if (_framework.IsInFrameworkUpdateThread)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using (OperationTimingProfile.MeasureCurrent("framework.work"))
             {
                 return _performanceCollector.LogPerformance(this, $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", func);
@@ -1089,6 +1098,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         {
             return await _framework.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
                 using (OperationTimingProfile.MeasureCurrent("framework.work"))
                 {
@@ -1097,7 +1107,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
                         func);
                 }
-            }).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 

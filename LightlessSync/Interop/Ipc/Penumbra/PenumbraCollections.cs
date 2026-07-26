@@ -60,7 +60,11 @@ public sealed class PenumbraCollections : PenumbraBase
         return collectionId;
     }
 
-    public async Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collectionId)
+    public async Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(
+        ILogger logger,
+        Guid applicationId,
+        Guid collectionId,
+        CancellationToken cancellationToken = default)
     {
         if (!IsAvailable || collectionId == Guid.Empty)
         {
@@ -73,7 +77,7 @@ public sealed class PenumbraCollections : PenumbraBase
             var result = _removeTemporaryCollection.Invoke(collectionId);
             logger.LogTrace("[{ApplicationId}] RemoveTemporaryCollection: {Result}", applicationId, result);
             return result;
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> ApplyTemporaryCollectionStateAsync(

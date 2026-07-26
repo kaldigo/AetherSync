@@ -949,27 +949,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private void ResetPenumbraCollection(bool releaseFromPenumbra = true, bool awaitIpc = true)
     {
-        Guid toRelease = Guid.Empty;
-        bool hadCollection = false;
-        lock (_collectionGate)
-        {
-            if (_penumbraCollection != Guid.Empty)
-            {
-                toRelease = _penumbraCollection;
-                _penumbraCollection = Guid.Empty;
-                _lastAppliedManipulationCollection = Guid.Empty;
-                _lastAppliedManipulationData = string.Empty;
-                _lastAppliedModCollection = Guid.Empty;
-                _lastAppliedModPaths = null;
-                hadCollection = true;
-            }
-        }
-
-        if (hadCollection)
-        {
-            _tempCollectionJanitor.Unregister(toRelease);
-        }
-
+        var toRelease = DetachPenumbraCollection();
         if (!releaseFromPenumbra || toRelease == Guid.Empty || !_ipcManager.Penumbra.APIAvailable)
         {
             return;
@@ -980,7 +960,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             try
             {
-
                 _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).GetAwaiter().GetResult();
             }
             catch (Exception ex)
@@ -994,7 +973,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             try
             {
-
                 await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -1002,6 +980,30 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
             }
         });
+    }
+
+    private Guid DetachPenumbraCollection()
+    {
+        Guid toRelease;
+        lock (_collectionGate)
+        {
+            toRelease = _penumbraCollection;
+            if (toRelease != Guid.Empty)
+            {
+                _penumbraCollection = Guid.Empty;
+                _lastAppliedManipulationCollection = Guid.Empty;
+                _lastAppliedManipulationData = string.Empty;
+                _lastAppliedModCollection = Guid.Empty;
+                _lastAppliedModPaths = null;
+            }
+        }
+
+        if (toRelease != Guid.Empty)
+        {
+            _tempCollectionJanitor.Unregister(toRelease);
+        }
+
+        return toRelease;
     }
 
     private bool IsManipulationAlreadyApplied(Guid penumbraCollection, string manipulationData)
@@ -1908,7 +1910,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return true;
     }
 
-    private async Task RevertMoodlesAsync(nint address)
+    private async Task RevertMoodlesAsync(nint address, CancellationToken cancellationToken = default)
     {
         if (!_ipcManager.Moodles.APIAvailable || address == nint.Zero)
         {
@@ -1930,7 +1932,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             if (lastAppliedSnapshot != null)
             {
                 Logger.LogTrace("No Moodles baseline snapshot for {handler}; clearing applied Moodles state", GetLogIdentifier());
-                await _ipcManager.Moodles.SetStatusAsync(address, string.Empty).ConfigureAwait(false);
+                await _ipcManager.Moodles.SetStatusAsync(address, string.Empty, cancellationToken).ConfigureAwait(false);
             }
 
             ResetMoodlesSnapshot();
@@ -1943,18 +1945,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        var currentSnapshot = await _ipcManager.Moodles.GetStatusAsync(address).ConfigureAwait(false);
+        var currentSnapshot = await _ipcManager.Moodles.GetStatusAsync(address, cancellationToken).ConfigureAwait(false);
         if (currentSnapshot == null)
         {
             Logger.LogTrace("Could not read current Moodles state for {handler}; restoring baseline snapshot directly", GetLogIdentifier());
-            await _ipcManager.Moodles.SetStatusAsync(address, originalSnapshot).ConfigureAwait(false);
+            await _ipcManager.Moodles.SetStatusAsync(address, originalSnapshot, cancellationToken).ConfigureAwait(false);
             ResetMoodlesSnapshot();
             return;
         }
 
         if (string.Equals(currentSnapshot, lastAppliedSnapshot, StringComparison.Ordinal))
         {
-            await _ipcManager.Moodles.SetStatusAsync(address, originalSnapshot).ConfigureAwait(false);
+            await _ipcManager.Moodles.SetStatusAsync(address, originalSnapshot, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -2139,11 +2141,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private bool IsPluginUnloadActive()
         => FrameworkUnloadUtility.IsPluginUnloadActive(_framework);
 
-    private bool IsGameFrameworkDestroying()
-        => FrameworkUnloadUtility.IsGameFrameworkDestroying();
+    private bool IsGameFrameworkExiting()
+        => FrameworkUnloadUtility.IsGameFrameworkExiting();
 
     private bool IsExpectedOperationCancellation(CancellationToken token)
-        => token.IsCancellationRequested || IsHandlerDisposing() || IsPluginUnloadActive() || IsGameFrameworkDestroying();
+        => token.IsCancellationRequested || IsHandlerDisposing() || IsPluginUnloadActive() || IsGameFrameworkExiting();
 
     private bool BlockIfBlacklisted(string where, Guid? appBase = null)
     {
@@ -2960,8 +2962,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _applyQueue.ApplyLastReceivedData(_lastInboundUpdateType, PairApplyIntent.FromForcedReplay(forced), _lastInboundDeltaHints);
     }
 
-    public Task ClearRetainedCharacterDataAsync(string reason)
-        => _cleanupService.ClearRetainedCharacterDataAsync(reason);
+    public Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
+        => _cleanupService.ClearRetainedCharacterDataAsync(reason, cancellationToken);
+
+    public void SuppressExternalCleanup()
+        => _cleanupService.SuppressExternalCleanup();
 
     public void PrepareForDetachedDisposal()
     {
@@ -3868,7 +3873,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private void StartRetirementRevert()
     {
-        if (_charaHandler is not { Address: not 0 } || IsPluginUnloadActive() || IsGameFrameworkDestroying())
+        if (_charaHandler is not { Address: not 0 } || IsPluginUnloadActive() || IsGameFrameworkExiting())
         {
             return;
         }

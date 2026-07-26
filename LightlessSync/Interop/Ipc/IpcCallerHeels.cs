@@ -68,10 +68,12 @@ public sealed class IpcCallerHeels : IpcServiceBase
         return await _dalamudUtil.RunOnFrameworkThread(_heelsGetOffset.InvokeFunc).ConfigureAwait(false);
     }
 
-    public async Task RestoreOffsetForPlayerAsync(IntPtr character)
+    public async Task RestoreOffsetForPlayerAsync(IntPtr character, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => RestoreOffsetForPlayerOnFrameworkThread(character)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => RestoreOffsetForPlayerOnFrameworkThread(character),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task SetOffsetForPlayerAsync(IntPtr character, string data)
