@@ -49,8 +49,12 @@ internal static class TextureProcessingTelemetry
         => Stopwatch.GetTimestamp();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long GetElapsedTicks(long startedAtTicks)
+        => Stopwatch.GetTimestamp() - startedAtTicks;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void EndStage(ref TextureTelemetryData telemetry, TextureTelemetryStage stage, long startedAtTicks)
-        => AddTicks(ref telemetry, stage, Stopwatch.GetTimestamp() - startedAtTicks);
+        => AddTicks(ref telemetry, stage, GetElapsedTicks(startedAtTicks));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void SetDimensions(

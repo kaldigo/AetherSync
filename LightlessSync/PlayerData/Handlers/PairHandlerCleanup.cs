@@ -12,6 +12,7 @@ internal sealed partial class PairHandler
     {
         private readonly Lock _preservedCleanupLock = new();
         private CleanupSnapshot? _preservedCleanup;
+        private int _retainedDataCleared;
 
         private readonly record struct CleanupSnapshot(
             string? Name,
@@ -66,6 +67,11 @@ internal sealed partial class PairHandler
                 if (!string.IsNullOrEmpty(name))
                 {
                     owner.Mediator.Publish(new EventMessage(new Event(name, user, nameof(PairHandler), EventSeverity.Informational, "Disposing User")));
+                }
+
+                if (Volatile.Read(ref _retainedDataCleared) != 0)
+                {
+                    return;
                 }
 
                 if (owner.IsGameFrameworkDestroying())
@@ -123,9 +129,31 @@ internal sealed partial class PairHandler
         public async Task ClearRetainedCharacterDataAsync(string reason)
         {
             PreserveCleanupState();
+            owner.CancelRetirementRevert();
             await owner.SetPaused(paused: true).ConfigureAwait(false);
             await RevertPreservedStateAsync().ConfigureAwait(false);
             ClearRetainedCharacterData(reason);
+
+            var handler = owner._charaHandler;
+            if (handler is not null
+                && handler.Address != nint.Zero
+                && owner._ipcManager.Penumbra.APIAvailable)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                await TryRedrawVisibleActorAsync(
+                    Guid.NewGuid(),
+                    owner.PlayerName ?? owner._lastKnownName ?? owner.GetPrimaryAliasOrUidSafe(),
+                    owner.GetPrimaryAliasOrUidSafe(),
+                    "after temp collection removal",
+                    cts.Token).ConfigureAwait(false);
+            }
+
+            lock (_preservedCleanupLock)
+            {
+                _preservedCleanup = null;
+            }
+
+            Volatile.Write(ref _retainedDataCleared, 1);
         }
 
         private Task RevertPreservedStateAsync()
@@ -198,7 +226,12 @@ internal sealed partial class PairHandler
 
                         if (owner._ipcManager.Penumbra.APIAvailable)
                         {
-                            var redrawOk = await TryRedrawVisibleActorBeforeCollectionReleaseAsync(applicationId, name, alias, cts.Token).ConfigureAwait(false);
+                            var redrawOk = await TryRedrawVisibleActorAsync(
+                                applicationId,
+                                name,
+                                alias,
+                                "before temp collection removal",
+                                cts.Token).ConfigureAwait(false);
                             if (!redrawOk)
                             {
                                 return;
@@ -215,12 +248,22 @@ internal sealed partial class PairHandler
             });
         }
 
-        private async Task<bool> TryRedrawVisibleActorBeforeCollectionReleaseAsync(Guid applicationId,  string name, string alias, CancellationToken token)
+        private async Task<bool> TryRedrawVisibleActorAsync(
+            Guid applicationId,
+            string name,
+            string alias,
+            string reason,
+            CancellationToken token)
         {
             var handler = owner._charaHandler;
             if (handler is null || handler.Address == nint.Zero)
             {
-                owner.Logger.LogWarning("[{applicationId}] Cannot redraw {name} ({user}) before temp collection removal: handler unavailable", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    "[{applicationId}] Cannot redraw {name} ({user}) {reason}: handler unavailable",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
 
@@ -237,19 +280,35 @@ internal sealed partial class PairHandler
                     .ConfigureAwait(false);
                 if (!drawCompleted)
                 {
-                    owner.Logger.LogWarning("[{applicationId}] Redraw safety draw wait did not complete for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                    owner.Logger.LogWarning(
+                        "[{applicationId}] Redraw did not complete for {name} ({user}) {reason}",
+                        applicationId,
+                        name,
+                        alias,
+                        reason);
                     return false;
                 }
                 return true;
             }
             catch (OperationCanceledException)
             {
-                owner.Logger.LogWarning("[{applicationId}] Redraw safety step canceled for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    "[{applicationId}] Redraw was canceled for {name} ({user}) {reason}",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
             catch (Exception ex)
             {
-                owner.Logger.LogWarning(ex, "[{applicationId}] Redraw safety step failed for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    ex,
+                    "[{applicationId}] Redraw failed for {name} ({user}) {reason}",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
         }

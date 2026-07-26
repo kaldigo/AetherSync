@@ -52,6 +52,7 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
     private readonly AdjustableConcurrencyLimiter _downscaleLimiter;
     private readonly AdjustableConcurrencyLimiter _compressionLimiter;
+    private readonly ByteBudgetLimiter _memoryLimiter = new(TextureProcessingMemory.BudgetBytes);
 
     public TextureDownscaleService(
         ILogger<TextureDownscaleService> logger,

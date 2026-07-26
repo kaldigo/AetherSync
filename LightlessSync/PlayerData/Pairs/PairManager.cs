@@ -460,6 +460,37 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
     }
 
+    internal async Task ClearAllPairRuntimeDataAsync(string reason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+
+        ClearPendingSyncWork();
+        ClearRuntimeIndexes();
+
+        var pairs = SnapshotPairsForRuntimeCleanup()
+            .DistinctBy(static pair => pair.UserData.UID)
+            .ToArray();
+        if (pairs.Length == 0)
+        {
+            return;
+        }
+
+        await Parallel.ForEachAsync(
+            pairs,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairs.Length) },
+            async (pair, _) =>
+            {
+                try
+                {
+                    await pair.ClearRuntimeDataAsync(reason).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Failed cleaning up pair runtime for {uid} during {reason}", pair.UserData.UID, reason);
+                }
+            }).ConfigureAwait(false);
+    }
+
     internal Pair? GetPairForRuntimeCleanup(string uid)
     {
         lock (_registryStateLock)

@@ -27,18 +27,7 @@ public sealed partial class TextureCompressionService
             or DXGIFormat.B8G8R8X8UNorm;
     }
 
-    private static int ReduceMipDimension(int value, int mipLevel)
-    {
-        var reduced = Math.Max(1, value);
-        for (var i = 0; i < mipLevel; i++)
-        {
-            reduced = Math.Max(1, reduced / 2);
-        }
-
-        return reduced;
-    }
-
-    private sealed class Bc7FCpuEncoderBackend : IBc7CpuEncoderBackend
+    private sealed class Bc7FCpuEncoderBackend : IStreamingBc7CpuEncoderBackend
     {
         private readonly ILogger _logger;
         private int _availabilityLogged;
@@ -78,10 +67,7 @@ public sealed partial class TextureCompressionService
             }
 
             var meta = input.Meta;
-            if (meta.Dimension != TexDimension.Tex2D
-                || meta.IsCubeMap
-                || meta.ArraySize != 1
-                || meta.Depth > 1)
+            if (!IsOrdinaryTexture2D(meta))
             {
                 return null;
             }
@@ -98,20 +84,7 @@ public sealed partial class TextureCompressionService
 
                     var sourceImage = input.GetImage(mip, 0, 0);
                     var destinationImage = output.GetImage(mip, 0, 0);
-                    var width = ReduceMipDimension(meta.Width, mip);
-                    var height = ReduceMipDimension(meta.Height, mip);
-
-                    var result = nativeBindings.EncodeImage2D(
-                        (uint)width,
-                        (uint)height,
-                        sourceImage.Pixels,
-                        (uint)sourceImage.RowPitch,
-                        (int)sourceLayout,
-                        destinationImage.Pixels,
-                        (uint)destinationImage.RowPitch,
-                        (uint)destinationImage.SlicePitch);
-
-                    if (result == 0)
+                    if (!EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage))
                     {
                         output.Dispose();
                         return null;
@@ -126,5 +99,96 @@ public sealed partial class TextureCompressionService
                 throw;
             }
         }
+
+        public Bc7StreamingEncodeResult? TryEncodeMipChain(
+            ScratchImage input,
+            int mipLevels,
+            FilterFlags mipFilter,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+
+            if (input.Meta.MipLevels == mipLevels
+                || mipLevels <= 1
+                || !Bc7FNativeModule.TryGetBindings(out var nativeBindings, out _)
+                || !TryGetBc7fSourceLayout(input.Meta.Format, out var sourceLayout)
+                || !IsOrdinaryTexture2D(input.Meta))
+            {
+                return null;
+            }
+
+            var outputMeta = input.Meta;
+            outputMeta.Format = DXGIFormat.BC7UNorm;
+            outputMeta.MipLevels = mipLevels;
+
+            var output = ScratchImage.Initialize(outputMeta);
+            ScratchImage? generatedMip = null;
+            long mipGenerationTicks = 0;
+            long compressionTicks = 0;
+            try
+            {
+                for (var mip = 0; mip < mipLevels; mip++)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    var sourceImage = (generatedMip ?? input).GetImage(0, 0, 0);
+                    var destinationImage = output.GetImage(mip, 0, 0);
+                    var startedAt = TextureProcessingTelemetry.BeginStage();
+                    var encoded = EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage);
+                    compressionTicks += TextureProcessingTelemetry.GetElapsedTicks(startedAt);
+                    if (!encoded)
+                    {
+                        output.Dispose();
+                        return null;
+                    }
+
+                    if (mip + 1 == mipLevels)
+                    {
+                        break;
+                    }
+
+                    startedAt = TextureProcessingTelemetry.BeginStage();
+                    var nextMip = (generatedMip ?? input).Resize(
+                        Math.Max(1, sourceImage.Width / 2),
+                        Math.Max(1, sourceImage.Height / 2),
+                        mipFilter);
+                    mipGenerationTicks += TextureProcessingTelemetry.GetElapsedTicks(startedAt);
+                    generatedMip?.Dispose();
+                    generatedMip = nextMip;
+                }
+
+                return new Bc7StreamingEncodeResult(output, mipGenerationTicks, compressionTicks);
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+            finally
+            {
+                generatedMip?.Dispose();
+            }
+        }
+
+        private static bool IsOrdinaryTexture2D(TexMeta meta)
+            => meta.Dimension == TexDimension.Tex2D
+                && !meta.IsCubeMap
+                && meta.ArraySize == 1
+                && meta.Depth <= 1;
+
+        private static bool EncodeMip(
+            Bc7FNativeModule.Bc7FNativeBindings nativeBindings,
+            Bc7fSourceLayout sourceLayout,
+            Image source,
+            Image destination)
+            => nativeBindings.EncodeImage2D(
+                (uint)source.Width,
+                (uint)source.Height,
+                source.Pixels,
+                (uint)source.RowPitch,
+                (int)sourceLayout,
+                destination.Pixels,
+                (uint)destination.RowPitch,
+                (uint)destination.SlicePitch) != 0;
     }
 }

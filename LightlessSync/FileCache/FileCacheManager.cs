@@ -23,6 +23,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     public const string CachePrefix = "{cache}";
     public const string PenumbraPrefix = "{penumbra}";
+    private const int KeyLockStripeCount = 512;
     private readonly SemaphoreSlim _fileWriteSemaphore = new(1, 1);
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
@@ -34,7 +35,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly ConcurrentDictionary<string, ValidatedLookupCacheEntry> _validatedCacheEntriesByHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ValidatedLookupCacheEntry> _validatedGeneralEntriesByHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _preferredMutableManagedPathsByHash = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Lock> _getCachesByPathLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock[] _pathLocks = CreateLockStripes();
     private readonly SemaphoreSlim _evictSemaphore = new(1, 1);
     private readonly Lock _mutationSync = new();
     private readonly IpcManager _ipcManager;
@@ -77,7 +78,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private static bool IsCompressedCacheEntry(FileCacheEntity entity)
         => entity.ResolvedFilepath?.EndsWith(_compressedCacheExtension, StringComparison.OrdinalIgnoreCase) ?? false;
 
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _compressLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim[] _compressionLocks = CreateSemaphoreStripes();
     private readonly ConcurrentDictionary<string, SizeInfo> _sizeCache =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ManagedWatcherSuppressionEntry> _managedWatcherSuppressions =
@@ -443,8 +444,14 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
-    private SemaphoreSlim GetCompressLock(string hash)
-        => _compressLocks.GetOrAdd(hash, _ => new SemaphoreSlim(1, 1));
+    private static Lock[] CreateLockStripes()
+        => Enumerable.Range(0, KeyLockStripeCount).Select(static _ => new Lock()).ToArray();
+
+    private static SemaphoreSlim[] CreateSemaphoreStripes()
+        => Enumerable.Range(0, KeyLockStripeCount).Select(static _ => new SemaphoreSlim(1, 1)).ToArray();
+
+    private static T GetKeyStripe<T>(T[] stripes, string key)
+        => stripes[(int)((uint)StringComparer.OrdinalIgnoreCase.GetHashCode(key) % stripes.Length)];
 
     public void SetSizeInfo(string hash, long original, long compressed)
         => _sizeCache[NormalizeHash(hash)] = new SizeInfo(original, compressed);
@@ -705,7 +712,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         if (existingPath != null)
             return existingPath;
 
-        var sem = GetCompressLock(hash);
+        var sem = GetKeyStripe(_compressionLocks, hash);
         await sem.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -1586,9 +1593,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 continue;
             }
 
-            // keyed lock... prevents duplicate mutation writes for the same normalized path,
-            // but does not block unrelated paths from being processed concurrently
-            var pathLock = _getCachesByPathLocks.GetOrAdd(normalized, static _ => new Lock());
+            var pathLock = GetKeyStripe(_pathLocks, normalized);
             lock (pathLock)
             {
                 if (_fileCacheIndex.TryGetByPath(normalized, out existing))
@@ -1652,7 +1657,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 continue;
             }
 
-            var pathLock = _getCachesByPathLocks.GetOrAdd(normalized, static _ => new Lock());
+            var pathLock = GetKeyStripe(_pathLocks, normalized);
             lock (pathLock)
             {
                 if (_fileCacheIndex.TryGetByPath(normalized, out existing))

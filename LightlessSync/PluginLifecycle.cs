@@ -69,6 +69,11 @@ internal sealed class PluginLifecycle(
 
         if (_hostStartRequested && _host is not null)
         {
+            if (_lightlessPlugin is not null)
+            {
+                failure = await CaptureFailureAsync(failure, _lightlessPlugin.PrepareForPluginUnloadAsync).ConfigureAwait(false);
+            }
+
             failure = await CaptureFailureAsync(failure, () => _host.StopAsync()).ConfigureAwait(false);
         }
 
@@ -109,7 +114,6 @@ internal sealed class PluginLifecycle(
         {
             await FrameworkThreadUtility.RunDuringShutdownAsync(framework, () =>
             {
-                failure = CaptureFailure(failure, () => _lightlessPlugin?.PrepareForPluginUnload());
                 failure = CaptureFailure(failure, () => _host?.Dispose());
             }).ConfigureAwait(false);
         }

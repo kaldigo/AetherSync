@@ -82,6 +82,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileCacheManager;
     private readonly LightlessConfigService _lightlessConfigService;
+    private readonly PairManager _pairManager;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
@@ -89,8 +90,10 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     private readonly TitleScreenUi _titleScreenUi;
     private readonly WindowSystem _titleScreenWindowSystem;
     private readonly Lock _runtimeLock = new();
+    private readonly Lock _shutdownLock = new();
     private UiService? _uiService;
     private IServiceScope? _runtimeServiceScope;
+    private Task? _shutdownTask;
     private Task? _launchTask = null;
     private UiOpenRequest? _pendingUiOpenRequest;
     private bool _titleScreenWindowSystemActive;
@@ -102,6 +105,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         DalamudUtilService dalamudUtil,
         FileCacheManager fileCacheManager,
         IServiceScopeFactory serviceScopeFactory,
+        PairManager pairManager,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         IUiBuilder uiBuilder,
         TitleScreenUi titleScreenUi,
@@ -114,6 +118,7 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         _dalamudUtil = dalamudUtil;
         _fileCacheManager = fileCacheManager;
         _serviceScopeFactory = serviceScopeFactory;
+        _pairManager = pairManager;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _uiBuilder = uiBuilder;
         _titleScreenUi = titleScreenUi;
@@ -146,24 +151,43 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
         return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
+        => PrepareForPluginUnloadAsync();
+
+    public Task PrepareForPluginUnloadAsync()
+    {
+        lock (_shutdownLock)
+        {
+            return _shutdownTask ??= StopCoreAsync();
+        }
+    }
+
+    private async Task StopCoreAsync()
     {
         Logger.LogDebug("Halting LightlessPlugin");
-
         _uiBuilder.OpenConfigUi -= OnOpenConfigUi;
         _uiBuilder.OpenMainUi -= OnOpenMainUi;
         _uiBuilder.Draw -= OnDrawTitleScreen;
 
         UnsubscribeAll();
 
-        await _apiController.ShutdownAsync(ServerState.Disconnected).ConfigureAwait(false);
-        DalamudUtilOnLogOut();
-    }
+        try
+        {
+            await _apiController.ShutdownAsync(ServerState.Disconnected).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to disconnect during plugin unload");
+        }
 
-    public void PrepareForPluginUnload()
-    {
-        Logger?.LogDebug("Preparing runtime scope for plugin unload");
-        DisposeRuntimeScope();
+        try
+        {
+            await _pairManager.ClearAllPairRuntimeDataAsync("plugin unload").ConfigureAwait(false);
+        }
+        finally
+        {
+            DalamudUtilOnLogOut();
+        }
     }
     
     private void CheckVersion()
