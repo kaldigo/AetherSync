@@ -1,11 +1,17 @@
 using System.Runtime.ExceptionServices;
+using System.Threading.Channels;
 
 namespace LightlessSync.WebAPI.Files;
 
 internal sealed class ProgressiveFileReadStream : Stream
 {
     private readonly FileStream _stream;
-    private readonly SemaphoreSlim _dataAvailable = new(0, 1);
+    private readonly Channel<byte> _dataAvailable = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropWrite,
+        });
     private long _availableLength;
     private ExceptionDispatchInfo? _failure;
     private int _completed;
@@ -73,7 +79,7 @@ internal sealed class ProgressiveFileReadStream : Stream
             if (TryFinishRead())
                 return 0;
 
-            _dataAvailable.Wait();
+            _dataAvailable.Reader.ReadAsync().AsTask().GetAwaiter().GetResult();
         }
     }
 
@@ -95,7 +101,7 @@ internal sealed class ProgressiveFileReadStream : Stream
             if (TryFinishRead())
                 return 0;
 
-            await _dataAvailable.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _dataAvailable.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -122,16 +128,7 @@ internal sealed class ProgressiveFileReadStream : Stream
     }
 
     private void SignalReader()
-    {
-        try
-        {
-            _dataAvailable.Release();
-        }
-        catch (SemaphoreFullException)
-        {
-            // one pending signal already covers the latest available length
-        }
-    }
+        => _dataAvailable.Writer.TryWrite(0);
 
     private static void ValidateBuffer(byte[] buffer, int offset, int count)
     {
@@ -148,7 +145,6 @@ internal sealed class ProgressiveFileReadStream : Stream
         {
             _disposed = true;
             _stream.Dispose();
-            _dataAvailable.Dispose();
         }
 
         base.Dispose(disposing);
@@ -160,7 +156,6 @@ internal sealed class ProgressiveFileReadStream : Stream
             return ValueTask.CompletedTask;
 
         _disposed = true;
-        _dataAvailable.Dispose();
         return _stream.DisposeAsync();
     }
 
