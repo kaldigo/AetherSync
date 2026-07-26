@@ -9,6 +9,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.DependencyInjection;
@@ -152,17 +153,17 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
     }
 
     public Task StopAsync(CancellationToken cancellationToken)
-        => PrepareForPluginUnloadAsync();
+        => PrepareForPluginUnloadAsync(PluginShutdownMode.LocalOnly, cancellationToken);
 
-    public Task PrepareForPluginUnloadAsync()
+    public Task PrepareForPluginUnloadAsync(PluginShutdownMode shutdownMode, CancellationToken cancellationToken)
     {
         lock (_shutdownLock)
         {
-            return _shutdownTask ??= StopCoreAsync();
+            return _shutdownTask ??= StopCoreAsync(shutdownMode, cancellationToken);
         }
     }
 
-    private async Task StopCoreAsync()
+    private async Task StopCoreAsync(PluginShutdownMode shutdownMode, CancellationToken cancellationToken)
     {
         Logger.LogDebug("Halting LightlessPlugin");
         _uiBuilder.OpenConfigUi -= OnOpenConfigUi;
@@ -182,7 +183,14 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
         try
         {
-            await _pairManager.ClearAllPairRuntimeDataAsync("plugin unload").ConfigureAwait(false);
+            if (shutdownMode == PluginShutdownMode.RestoreExternalState)
+            {
+                await _pairManager.ClearAllPairRuntimeDataAsync("plugin unload", cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Logger.LogWarning("External plugin unload cleanup was canceled");
         }
         finally
         {

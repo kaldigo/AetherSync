@@ -74,16 +74,17 @@ internal sealed partial class PairHandler
                     return;
                 }
 
-                if (owner.IsGameFrameworkDestroying())
+                if (owner.IsPluginUnloadActive() || owner.IsGameFrameworkExiting())
                 {
+                    owner.ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
                     owner.Logger.LogWarning("Framework is unloading, skipping disposal for {name} ({user})", name, alias);
                     return;
                 }
 
                 if (owner._lifetime.ApplicationStopping.IsCancellationRequested)
                 {
-                    // app shutdown path runs revert detached so dispose can finish quickly
-                    ScheduleCleanupSnapshotRevert(applicationId, CaptureCleanupSnapshot(name));
+                    owner.ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
+                    owner.Logger.LogDebug("Application is stopping, skipping disposal IPC for {name} ({user})", name, alias);
                     return;
                 }
 
@@ -126,28 +127,49 @@ internal sealed partial class PairHandler
             }
         }
 
-        public async Task ClearRetainedCharacterDataAsync(string reason)
+        public async Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         {
             PreserveCleanupState();
             owner.CancelRetirementRevert();
-            await owner.SetPaused(paused: true).ConfigureAwait(false);
-            await RevertPreservedStateAsync().ConfigureAwait(false);
-            ClearRetainedCharacterData(reason);
-
-            var handler = owner._charaHandler;
-            if (handler is not null
-                && handler.Address != nint.Zero
-                && owner._ipcManager.Penumbra.APIAvailable)
+            Guid collectionId = Guid.Empty;
+            var localStateCleared = false;
+            try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                await TryRedrawVisibleActorAsync(
-                    Guid.NewGuid(),
-                    owner.PlayerName ?? owner._lastKnownName ?? owner.GetPrimaryAliasOrUidSafe(),
-                    owner.GetPrimaryAliasOrUidSafe(),
-                    "after temp collection removal",
-                    cts.Token).ConfigureAwait(false);
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                await RevertPreservedStateAsync(cancellationToken).ConfigureAwait(false);
 
+                collectionId = owner.DetachPenumbraCollection();
+                ClearRetainedCharacterData(reason);
+                localStateCleared = true;
+                if (collectionId != Guid.Empty && owner._ipcManager.Penumbra.APIAvailable)
+                {
+                    await owner._ipcManager.Penumbra
+                        .RemoveTemporaryCollectionAsync(owner.Logger, Guid.NewGuid(), collectionId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                await RequestCleanupRedrawAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                owner.DetachPenumbraCollection();
+                if (!localStateCleared)
+                {
+                    ClearRetainedCharacterData(reason);
+                }
+
+                lock (_preservedCleanupLock)
+                {
+                    _preservedCleanup = null;
+                }
+
+                Volatile.Write(ref _retainedDataCleared, 1);
+            }
+        }
+
+        public void SuppressExternalCleanup()
+        {
+            owner.DetachPenumbraCollection();
             lock (_preservedCleanupLock)
             {
                 _preservedCleanup = null;
@@ -156,9 +178,9 @@ internal sealed partial class PairHandler
             Volatile.Write(ref _retainedDataCleared, 1);
         }
 
-        private Task RevertPreservedStateAsync()
+        private Task RevertPreservedStateAsync(CancellationToken cancellationToken)
             => TryGetPreservedCleanup(out var cleanup)
-                ? RevertCleanupSnapshotAsync(Guid.NewGuid(), cleanup)
+                ? RevertCleanupSnapshotAsync(Guid.NewGuid(), cleanup, cancellationToken)
                 : Task.CompletedTask;
 
         private void ClearRetainedCharacterData(string reason)
@@ -198,7 +220,32 @@ internal sealed partial class PairHandler
             owner.LastAppliedApproximateVRAMBytes = -1;
             owner.LastAppliedApproximateEffectiveVRAMBytes = -1;
             owner._performanceMetricsCache.Clear(owner.Ident);
-            owner.ResetPenumbraCollection();
+        }
+
+        private async Task RequestCleanupRedrawAsync(CancellationToken cancellationToken)
+        {
+            var handler = owner._charaHandler;
+            if (handler is null
+                || handler.Address == nint.Zero
+                || !owner._ipcManager.Penumbra.APIAvailable)
+            {
+                return;
+            }
+
+            try
+            {
+                await owner._ipcManager.Penumbra
+                    .RedrawDirectAsync(owner.Logger, handler, Guid.NewGuid(), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                owner.Logger.LogDebug(ex, "Final cleanup redraw failed for {handler}", owner.GetLogIdentifier());
+            }
         }
 
         private void ScheduleDisposalRevertAsync(Guid applicationId, bool wasVisible, string name, string alias)
@@ -313,11 +360,6 @@ internal sealed partial class PairHandler
             }
         }
 
-        private CleanupSnapshot CaptureCleanupSnapshot(string? currentName)
-            => TryGetPreservedCleanup(out var cleanup)
-                ? cleanup
-                : CaptureCurrentCleanupSnapshot(currentName);
-
         private CleanupSnapshot CaptureCurrentCleanupSnapshot(string? currentName)
         {
             // snapshot cleanup inputs now so async revert does not depend on mutable runtime state
@@ -368,31 +410,26 @@ internal sealed partial class PairHandler
             }
         }
 
-        private void ScheduleCleanupSnapshotRevert(Guid applicationId, CleanupSnapshot cleanup)
-        {
-            if (!cleanup.HasWork)
-            {
-                return;
-            }
-
-            _ = Task.Run(() => RevertCleanupSnapshotAsync(
-                applicationId,
-                cleanup));
-        }
-
         private async Task RevertCleanupSnapshotAsync(
             Guid applicationId,
-            CleanupSnapshot cleanup)
+            CleanupSnapshot cleanup,
+            CancellationToken cancellationToken = default)
         {
-            if (owner.IsGameFrameworkDestroying())
+            if (owner.IsPluginUnloadActive() || owner.IsGameFrameworkExiting())
             {
                 return;
             }
 
             if (!string.IsNullOrEmpty(cleanup.Name) && owner._ipcManager.Glamourer.APIAvailable)
             {
-                await TryCleanupStepAsync("player Glamourer state", () =>
-                    owner._ipcManager.Glamourer.RevertByNameAsync(owner.Logger, cleanup.Name, applicationId)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "player Glamourer state",
+                    () => owner._ipcManager.Glamourer.RevertByNameAsync(
+                        owner.Logger,
+                        cleanup.Name,
+                        applicationId,
+                        cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             if (owner._ipcManager.Glamourer.APIAvailable)
@@ -404,9 +441,14 @@ internal sealed partial class PairHandler
                         continue;
                     }
 
-                    await TryCleanupStepAsync($"{ownedSnapshot.ObjectKind} Glamourer state", () =>
-                        owner._ipcManager.Glamourer
-                            .RevertByNameAsync(owner.Logger, ownedSnapshot.LastKnownName, applicationId)).ConfigureAwait(false);
+                    await TryCleanupStepAsync(
+                        $"{ownedSnapshot.ObjectKind} Glamourer state",
+                        () => owner._ipcManager.Glamourer.RevertByNameAsync(
+                            owner.Logger,
+                            ownedSnapshot.LastKnownName,
+                            applicationId,
+                            cancellationToken),
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -414,12 +456,14 @@ internal sealed partial class PairHandler
             {
                 foreach (var customizeId in cleanup.CustomizeIds)
                 {
-                    await TryCleanupStepAsync("Customize+ state", () =>
-                        owner._ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
+                    await TryCleanupStepAsync(
+                        "Customize+ state",
+                        () => owner._ipcManager.CustomizePlus.RevertByIdAsync(customizeId, cancellationToken),
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
 
-            var address = await ResolveCleanupAddressAsync(cleanup).ConfigureAwait(false);
+            var address = await ResolveCleanupAddressAsync(cleanup, cancellationToken).ConfigureAwait(false);
             if (address == nint.Zero)
             {
                 return;
@@ -427,36 +471,46 @@ internal sealed partial class PairHandler
 
             if (owner._ipcManager.CustomizePlus.APIAvailable)
             {
-                await TryCleanupStepAsync("player Customize+ state", () =>
-                    owner._ipcManager.CustomizePlus.RevertAsync(address)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "player Customize+ state",
+                    () => owner._ipcManager.CustomizePlus.RevertAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             if (owner._ipcManager.Heels.APIAvailable)
             {
-                await TryCleanupStepAsync("heels offset", () =>
-                    owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "heels offset",
+                    () => owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             if (owner._ipcManager.Honorific.APIAvailable)
             {
-                await TryCleanupStepAsync("title state", () =>
-                    owner._ipcManager.Honorific.ClearTitleAsync(address)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "title state",
+                    () => owner._ipcManager.Honorific.ClearTitleAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             if (owner._ipcManager.Moodles.APIAvailable)
             {
-                await TryCleanupStepAsync("Moodles state", () =>
-                    owner.RevertMoodlesAsync(address)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "Moodles state",
+                    () => owner.RevertMoodlesAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             if (owner._ipcManager.PetNames.APIAvailable)
             {
-                await TryCleanupStepAsync("pet name state", () =>
-                    owner._ipcManager.PetNames.ClearPlayerData(address)).ConfigureAwait(false);
+                await TryCleanupStepAsync(
+                    "pet name state",
+                    () => owner._ipcManager.PetNames.ClearPlayerData(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
         }
 
-        private async Task<nint> ResolveCleanupAddressAsync(CleanupSnapshot cleanup)
+        private async Task<nint> ResolveCleanupAddressAsync(CleanupSnapshot cleanup, CancellationToken cancellationToken)
         {
             try
             {
@@ -478,7 +532,11 @@ internal sealed partial class PairHandler
                     }
 
                     return nint.Zero;
-                }).ConfigureAwait(false);
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -487,11 +545,16 @@ internal sealed partial class PairHandler
             }
         }
 
-        private async Task TryCleanupStepAsync(string step, Func<Task> action)
+        private async Task TryCleanupStepAsync(string step, Func<Task> action, CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await action().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {

@@ -460,7 +460,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
     }
 
-    internal async Task ClearAllPairRuntimeDataAsync(string reason)
+    internal async Task ClearAllPairRuntimeDataAsync(string reason, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
 
@@ -477,12 +477,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         await Parallel.ForEachAsync(
             pairs,
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairs.Length) },
-            async (pair, _) =>
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairs.Length),
+                CancellationToken = cancellationToken,
+            },
+            async (pair, token) =>
             {
                 try
                 {
-                    await pair.ClearRuntimeDataAsync(reason).ConfigureAwait(false);
+                    await pair.ClearRuntimeDataAsync(reason, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {

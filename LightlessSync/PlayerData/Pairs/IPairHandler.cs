@@ -45,6 +45,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
     void ApplyLastReceivedData(bool forced = false);
     void PrepareForDetachedDisposal();
+    void SuppressExternalCleanup();
     void CancelDetachedDisposal();
     bool TryGetPendingPauseTransition(out Task transitionTask);
     Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
@@ -52,7 +53,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     void LoadCachedCharacterData(CharacterData data);
     void SetUploading(bool uploading);
     Task SetPaused(bool paused);
-    Task ClearRetainedCharacterDataAsync(string reason);
+    Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

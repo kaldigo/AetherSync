@@ -86,7 +86,7 @@ public sealed class PenumbraRedraw : PenumbraBase
             logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedrawDirect", applicationId);
             _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
             return true;
-        }).ConfigureAwait(false);
+        }, token).ConfigureAwait(false);
     }
 
     private void HandlePenumbraRedrawEvent(IntPtr objectAddress, int objectTableIndex)

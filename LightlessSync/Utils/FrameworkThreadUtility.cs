@@ -6,9 +6,9 @@ internal static class FrameworkThreadUtility
 {
     public static T Run<T>(IFramework framework, Func<T> func)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
-            throw new InvalidOperationException("cannot run framework work while the game framework is destroying");
+            throw new InvalidOperationException("cannot run framework work while the game framework is exiting");
         }
 
         if (framework.IsInFrameworkUpdateThread)
@@ -21,9 +21,9 @@ internal static class FrameworkThreadUtility
 
     public static void Run(IFramework framework, Action action)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
-            throw new InvalidOperationException("cannot run framework work while the game framework is destroying");
+            throw new InvalidOperationException("cannot run framework work while the game framework is exiting");
         }
 
         if (framework.IsInFrameworkUpdateThread)
@@ -37,7 +37,7 @@ internal static class FrameworkThreadUtility
 
     public static bool TryRun(IFramework framework, Action action)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
             return false;
         }
@@ -54,7 +54,7 @@ internal static class FrameworkThreadUtility
 
     public static Task RunDuringShutdownAsync(IFramework framework, Action action)
     {
-        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
             action();
             return Task.CompletedTask;
@@ -65,7 +65,7 @@ internal static class FrameworkThreadUtility
 
     public static void RunDuringShutdown(IFramework framework, Action action)
     {
-        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkDestroying())
+        if (framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
         {
             action();
             return;

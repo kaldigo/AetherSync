@@ -395,15 +395,20 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
             token).ConfigureAwait(false);
     }
 
-    public async Task RevertByNameAsync(ILogger logger, string name, Guid applicationId)
+    public async Task RevertByNameAsync(
+        ILogger logger,
+        string name,
+        Guid applicationId,
+        CancellationToken cancellationToken = default)
     {
         if ((!APIAvailable) || _dalamudUtil.IsZoning) return;
 
+        cancellationToken.ThrowIfCancellationRequested();
         await _dalamudUtil.RunOnFrameworkThread(() =>
         {
             RevertByName(logger, name, applicationId);
 
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public void RevertByName(ILogger logger, string name, Guid applicationId)

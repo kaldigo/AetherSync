@@ -229,30 +229,57 @@ internal sealed class PairRuntimeController
         ScheduleDetachedSlotDisposal(DetachCurrentSlot(clearOnlineState: false));
     }
 
-    public async Task ClearCachedPlayerAsync(string reason)
+    public async Task ClearCachedPlayerAsync(string reason, CancellationToken cancellationToken)
     {
         var (currentSlot, retiredSlot) = DetachSlotsForCleanup();
-        await CleanupDetachedSlotAsync(currentSlot, reason).ConfigureAwait(false);
-        await CleanupDetachedSlotAsync(retiredSlot, reason).ConfigureAwait(false);
+        var cleanupCanceled = false;
+        try
+        {
+            await CleanupDetachedSlotAsync(currentSlot, reason, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            cleanupCanceled = true;
+        }
+
+        try
+        {
+            await CleanupDetachedSlotAsync(retiredSlot, reason, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            cleanupCanceled = true;
+        }
+
+        if (cleanupCanceled)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
     }
 
-    private async Task CleanupDetachedSlotAsync(PairRuntimeSlot? slot, string reason)
+    private async Task CleanupDetachedSlotAsync(PairRuntimeSlot? slot, string reason, CancellationToken cancellationToken)
     {
         if (slot is null)
         {
             return;
         }
 
-        await Task.Run(slot.Idle.Wait).ConfigureAwait(false);
+        var cleanupCanceled = false;
         try
         {
+            await Task.Run(() => slot.Idle.Wait(cancellationToken), cancellationToken).ConfigureAwait(false);
             Task cleanupTask;
             lock (slot.LifecycleLock)
             {
-                cleanupTask = slot.Handler.ClearRetainedCharacterDataAsync(reason);
+                cleanupTask = slot.Handler.ClearRetainedCharacterDataAsync(reason, cancellationToken);
             }
 
             await cleanupTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            slot.Handler.SuppressExternalCleanup();
+            cleanupCanceled = true;
         }
         catch (Exception ex)
         {
@@ -263,6 +290,11 @@ internal sealed class PairRuntimeController
             _pair.UserData.UID,
             slot.Handler.Ident,
             () => DisposeDetachedSlot(slot)).ConfigureAwait(false);
+
+        if (cleanupCanceled)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
     }
 
     public bool EnsureCachedPlayer()

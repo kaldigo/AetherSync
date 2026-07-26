@@ -557,12 +557,12 @@ public class Pair
     public void ReleaseCachedPlayer()
         => _runtime.ReleaseCachedPlayer();
 
-    internal async Task ClearRuntimeDataAsync(string reason)
+    internal async Task ClearRuntimeDataAsync(string reason, CancellationToken cancellationToken)
     {
         ClearReceivedCharacterData();
         try
         {
-            await _runtime.ClearCachedPlayerAsync(reason).ConfigureAwait(false);
+            await _runtime.ClearCachedPlayerAsync(reason, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

@@ -12,11 +12,13 @@ namespace LightlessSync;
 internal sealed class PluginLifecycle(
     IDalamudPluginInterface pluginInterface,
     IFramework framework,
+    IGameLifecycle gameLifecycle,
     Func<string, Action<LightlessPlugin>, IHost> hostFactory) : IAsyncDisposable
 {
     private const int TraceFileRetentionCount = 9;
     private const int TraceFileDeleteRetryCount = 5;
     private static readonly TimeSpan TraceFileDeleteRetryDelay = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(5);
 
     private IHost? _host;
     private LightlessPlugin? _lightlessPlugin;
@@ -71,7 +73,23 @@ internal sealed class PluginLifecycle(
         {
             if (_lightlessPlugin is not null)
             {
-                failure = await CaptureFailureAsync(failure, _lightlessPlugin.PrepareForPluginUnloadAsync).ConfigureAwait(false);
+                var shutdownMode = PluginShutdownModeResolver.Resolve(gameLifecycle, framework);
+                if (shutdownMode == PluginShutdownMode.RestoreExternalState)
+                {
+                    using var cleanupCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                        gameLifecycle.GameShuttingDownToken,
+                        gameLifecycle.DalamudUnloadingToken);
+                    cleanupCancellation.CancelAfter(ExternalCleanupTimeout);
+                    failure = await CaptureFailureAsync(
+                        failure,
+                        () => _lightlessPlugin.PrepareForPluginUnloadAsync(shutdownMode, cleanupCancellation.Token)).ConfigureAwait(false);
+                }
+                else
+                {
+                    failure = await CaptureFailureAsync(
+                        failure,
+                        () => _lightlessPlugin.PrepareForPluginUnloadAsync(shutdownMode, CancellationToken.None)).ConfigureAwait(false);
+                }
             }
 
             failure = await CaptureFailureAsync(failure, () => _host.StopAsync()).ConfigureAwait(false);

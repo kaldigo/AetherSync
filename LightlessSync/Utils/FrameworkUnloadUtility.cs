@@ -8,12 +8,12 @@ internal static class FrameworkUnloadUtility
     public static bool IsPluginUnloadActive(IFramework framework)
         => framework.IsFrameworkUnloading;
 
-    public static unsafe bool IsGameFrameworkDestroying()
+    public static unsafe bool IsGameFrameworkExiting()
     {
         var framework = ClientFramework.Instance();
-        return framework != null && (framework->IsDestroying || framework->IsFreed);
+        return framework != null && (framework->IsExiting || framework->IsDestroying || framework->IsFreed);
     }
 
     public static bool IsUnloadActive(IFramework framework)
-        => IsPluginUnloadActive(framework) || IsGameFrameworkDestroying();
+        => IsPluginUnloadActive(framework) || IsGameFrameworkExiting();
 }

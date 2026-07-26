@@ -43,10 +43,12 @@ public sealed class IpcCallerCustomize : IpcServiceBase
         CheckAPI();
     }
 
-    public async Task RevertAsync(nint character)
+    public async Task RevertAsync(nint character, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => RevertOnFrameworkThread(character)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => RevertOnFrameworkThread(character),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<Guid?> SetBodyScaleAsync(nint character, string scale)
@@ -55,11 +57,13 @@ public sealed class IpcCallerCustomize : IpcServiceBase
         return await _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale)).ConfigureAwait(false);
     }
 
-    public async Task RevertByIdAsync(Guid? profileId)
+    public async Task RevertByIdAsync(Guid? profileId, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable || profileId == null) return;
 
-        await _dalamudUtil.RunOnFrameworkThread(() => RevertByIdOnFrameworkThread(profileId.Value)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => RevertByIdOnFrameworkThread(profileId.Value),
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal Guid? ApplyOrRevertOnFrameworkThread(nint character, string? scale, Guid? currentProfileId)

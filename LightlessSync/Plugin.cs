@@ -8,7 +8,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private readonly PluginLifecycle _lifecycle;
 
     public Plugin(IDalamudPluginInterface pluginInterface, ICommandManager commandManager, IDataManager gameData,
-        IFramework framework, IObjectTable objectTable, IClientState clientState, ICondition condition, IChatGui chatGui,
+        IFramework framework, IGameLifecycle gameLifecycle, IObjectTable objectTable, IClientState clientState, ICondition condition, IChatGui chatGui,
         IGameGui gameGui, IDtrBar dtrBar, IPluginLog pluginLog, ITargetManager targetManager, INotificationManager notificationManager,
         ITextureProvider textureProvider, IContextMenu contextMenu, IGameInteropProvider gameInteropProvider, IGameConfig gameConfig,
         ISigScanner sigScanner, IAddonLifecycle addonLifecycle, IPlayerState playerState)
@@ -38,6 +38,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         _lifecycle = new PluginLifecycle(
             pluginInterface,
             framework,
+            gameLifecycle,
             (traceDirectory, trackLightlessPlugin) => PluginHostFactory.Build(traceDirectory, hostDependencies, trackLightlessPlugin));
     }
 

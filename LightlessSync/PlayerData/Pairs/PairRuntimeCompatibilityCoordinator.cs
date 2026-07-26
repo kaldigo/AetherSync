@@ -169,7 +169,7 @@ internal sealed class PairRuntimeCompatibilityCoordinator : DisposableMediatorSu
         var uid = pair.UserData.UID;
         try
         {
-            await pair.ClearRuntimeDataAsync(reason).ConfigureAwait(false);
+            await pair.ClearRuntimeDataAsync(reason, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

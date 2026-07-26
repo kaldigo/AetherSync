@@ -112,10 +112,12 @@ public sealed class IpcCallerPetNames : IpcServiceBase
         await _dalamudUtil.RunOnFrameworkThread(() => SetPlayerDataOnFrameworkThread(character, playerData)).ConfigureAwait(false);
     }
 
-    public async Task ClearPlayerData(nint characterPointer)
+    public async Task ClearPlayerData(nint characterPointer, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return;
-        await _dalamudUtil.RunOnFrameworkThread(() => ClearPlayerDataOnFrameworkThread(characterPointer)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => ClearPlayerDataOnFrameworkThread(characterPointer),
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal void SetPlayerDataOnFrameworkThread(nint character, string playerData)
