@@ -14,8 +14,6 @@ internal sealed class PairDownloadRealizationSession
     public string? OwnerKey { get; }
     public PairAssetResolutionSession ResolutionSession { get; }
     public Dictionary<string, DownloadFileTransfer> CachedTransfersByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public HashSet<string> DownloadedTextureHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public HashSet<string> DownloadedModelHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<FileReplacementData> PendingReplacements { get; set; } = [];
     public List<DownloadFileTransfer> PendingTransfers { get; set; } = [];
     public Dictionary<(string GamePath, string? Hash), string> ModdedPaths { get; set; } = [];

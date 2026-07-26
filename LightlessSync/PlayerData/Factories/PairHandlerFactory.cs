@@ -39,12 +39,14 @@ public sealed class PairHandlerFactory
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly ModelDecimationService _modelDecimationService;
+    private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
     private readonly PapAnimationService _papAnimationService;
     private readonly LightlessConfigService _configService;
     private readonly BlacklistService _blacklistService;
     private readonly SoundActivityMonitor _soundActivityMonitor;
+    private readonly PairInboundFilterPolicy _inboundFilterPolicy;
     private readonly PairRedrawEventTracker _redrawEventTracker;
     internal PairHandlerFactory(
         ILoggerFactory loggerFactory,
@@ -66,12 +68,14 @@ public sealed class PairHandlerFactory
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
         PapAnimationService papAnimationService,
         LightlessConfigService configService,
         BlacklistService blacklistService,
         SoundActivityMonitor soundActivityMonitor,
+        PairInboundFilterPolicy inboundFilterPolicy,
         PairRedrawEventTracker redrawEventTracker)
     {
         _loggerFactory = loggerFactory;
@@ -93,12 +97,14 @@ public sealed class PairHandlerFactory
         _textureDownscaleService = textureDownscaleService;
         _textureDerivedCacheService = textureDerivedCacheService;
         _modelDecimationService = modelDecimationService;
+        _assetOptimizationScheduler = assetOptimizationScheduler;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _tempCollectionJanitor = tempCollectionJanitor;
         _papAnimationService = papAnimationService;
         _configService = configService;
         _blacklistService = blacklistService;
         _soundActivityMonitor = soundActivityMonitor;
+        _inboundFilterPolicy = inboundFilterPolicy;
         _redrawEventTracker = redrawEventTracker;
     }
 
@@ -132,12 +138,14 @@ public sealed class PairHandlerFactory
             _textureDownscaleService,
             _textureDerivedCacheService,
             _modelDecimationService,
+            _assetOptimizationScheduler,
             _pairPerformanceMetricsCache,
             _tempCollectionJanitor,
             _papAnimationService,
             _configService,
             _blacklistService,
             _soundActivityMonitor,
+            _inboundFilterPolicy,
             _redrawEventTracker);
     }
 }

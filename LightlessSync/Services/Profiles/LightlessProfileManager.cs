@@ -2,6 +2,7 @@ using LightlessSync.API.Data;
 using LightlessSync.API.Data.Comparer;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.Profiles;
 using LightlessSync.WebAPI;
@@ -9,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
 namespace LightlessSync.Services;
+
 public class LightlessProfileManager : MediatorSubscriberBase
 {
     public LightlessGroupProfileData LoadingProfileGroupData => _loadingProfileGroupData;
@@ -22,120 +24,61 @@ public class LightlessProfileManager : MediatorSubscriberBase
     private const string _noGroupDescription = "-- Syncshell has no description set --";
     private const string _nsfwDescription = "Profile not displayed - NSFW";
     private const string _loadingData = "Loading Profile Data from server...";
-    private enum ProfileImageFallback
-    {
-        Logo,
-        Banner,
-    }
 
-    private static readonly Lazy<byte[]> _lightlessLogoBytes = new(() => DecodeImageData(_lightlessLogo));
-    private static readonly Lazy<byte[]> _lightlessBannerBytes = new(() => DecodeImageData(_lightlessBanner));
-    private static readonly Lazy<byte[]> _lightlessSupporterBytes = new(() => DecodeImageData(_lightlessSupporter));
     private readonly ApiController _apiController;
-    private readonly ILogger<LightlessProfileManager> _logger;
     private readonly LightlessConfigService _lightlessConfigService;
+    private readonly ImageAssetService _imageAssets;
     private readonly ConcurrentDictionary<UserData, LightlessUserProfileData> _lightlessUserProfiles = new(UserDataComparer.Instance);
     private readonly ConcurrentDictionary<GroupData, LightlessGroupProfileData> _lightlessGroupProfiles = new(GroupDataComparer.Instance);
+    private readonly ConcurrentDictionary<UserData, Lazy<Task>> _userProfileLoads = new(UserDataComparer.Instance);
+    private readonly ConcurrentDictionary<GroupData, Lazy<Task>> _groupProfileLoads = new(GroupDataComparer.Instance);
 
     private static readonly int[] _emptyTagSet = Array.Empty<int>();
-    private readonly LightlessUserProfileData _defaultProfileUserData = new(
-        IsFlagged: false,
-        IsNSFW: false,
-        Base64ProfilePicture: _lightlessLogo,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _noUserDescription,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessUserProfileData _loadingProfileUserData = new(
-        IsFlagged: false,
-        IsNSFW: false,
-        Base64ProfilePicture: _lightlessLogoLoading,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _loadingData,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessGroupProfileData _loadingProfileGroupData = new(
-        IsDisabled: false,
-        IsNsfw: false,
-        Base64ProfilePicture: _lightlessLogoLoading,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _loadingData,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessGroupProfileData _defaultProfileGroupData = new(
-        IsDisabled: false,
-        IsNsfw: false,
-        Base64ProfilePicture: _lightlessLogo,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _noGroupDescription,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessUserProfileData _nsfwProfileUserData = new(
-        IsFlagged: false,
-        IsNSFW: true,
-        Base64ProfilePicture: _lightlessLogoNsfw,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: string.Empty,
-        Description: _nsfwDescription,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessGroupProfileData _nsfwProfileGroupData = new(
-        IsDisabled: false,
-        IsNsfw: true,
-        Base64ProfilePicture: _lightlessLogoNsfw,
-        Base64BannerPicture: string.Empty,
-        Description: _nsfwDescription,
-        Tags: _emptyTagSet);
-
     private const string _noDescription = "-- Profile has no description set --";
     private readonly ConcurrentDictionary<UserData, LightlessProfileData> _lightlessProfiles = new(UserDataComparer.Instance);
-    private readonly LightlessProfileData _defaultProfileData = new(
-        IsFlagged: false,
-        IsNSFW: false,
-        Base64ProfilePicture: _lightlessLogo,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _noDescription,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessProfileData _loadingProfileData = new(
-        IsFlagged: false,
-        IsNSFW: false,
-        Base64ProfilePicture: _lightlessLogoLoading,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: _lightlessBanner,
-        Description: _loadingData,
-        Tags: _emptyTagSet);
-
-    private readonly LightlessProfileData _nsfwProfileData = new(
-        IsFlagged: false,
-        IsNSFW: false,
-        Base64ProfilePicture: _lightlessLogoNsfw,
-        Base64SupporterPicture: string.Empty,
-        Base64BannerPicture: string.Empty,
-        Description: _nsfwDescription,
-        Tags: _emptyTagSet);
+    private readonly LightlessUserProfileData _defaultProfileUserData;
+    private readonly LightlessUserProfileData _loadingProfileUserData;
+    private readonly LightlessUserProfileData _nsfwProfileUserData;
+    private readonly LightlessGroupProfileData _defaultProfileGroupData;
+    private readonly LightlessGroupProfileData _loadingProfileGroupData;
+    private readonly LightlessGroupProfileData _nsfwProfileGroupData;
+    private readonly LightlessProfileData _defaultProfileData;
+    private readonly LightlessProfileData _loadingProfileData;
+    private readonly LightlessProfileData _nsfwProfileData;
+    private readonly ImageAsset _supporterAsset;
 
     public LightlessProfileManager(ILogger<LightlessProfileManager> logger, LightlessConfigService lightlessConfigService,
-        LightlessMediator mediator, ApiController apiController) : base(logger, mediator)
+        LightlessMediator mediator, ApiController apiController, ImageAssetService imageAssets) : base(logger, mediator)
     {
-        _logger = logger;
         _lightlessConfigService = lightlessConfigService;
         _apiController = apiController;
+        _imageAssets = imageAssets;
+
+        ImageAsset logo = GetEmbeddedAsset("logo", _lightlessLogo);
+        ImageAsset loading = GetEmbeddedAsset("loading", _lightlessLogoLoading);
+        ImageAsset nsfw = GetEmbeddedAsset("nsfw", _lightlessLogoNsfw);
+        ImageAsset banner = GetEmbeddedAsset("banner", _lightlessBanner);
+        _supporterAsset = GetEmbeddedAsset("supporter", _lightlessSupporter);
+
+        _defaultProfileUserData = new(false, false, logo, ImageAsset.Empty, banner, _noUserDescription, _emptyTagSet);
+        _loadingProfileUserData = new(false, false, loading, ImageAsset.Empty, banner, _loadingData, _emptyTagSet);
+        _nsfwProfileUserData = new(false, true, nsfw, ImageAsset.Empty, ImageAsset.Empty, _nsfwDescription, _emptyTagSet);
+        _defaultProfileGroupData = new(false, false, logo, banner, _noGroupDescription, _emptyTagSet);
+        _loadingProfileGroupData = new(false, false, loading, banner, _loadingData, _emptyTagSet);
+        _nsfwProfileGroupData = new(false, true, nsfw, ImageAsset.Empty, _nsfwDescription, _emptyTagSet);
+        _defaultProfileData = new(false, false, logo, ImageAsset.Empty, banner, _noDescription, _emptyTagSet);
+        _loadingProfileData = new(false, false, loading, ImageAsset.Empty, banner, _loadingData, _emptyTagSet);
+        _nsfwProfileData = new(false, false, nsfw, ImageAsset.Empty, ImageAsset.Empty, _nsfwDescription, _emptyTagSet);
 
         Mediator.Subscribe<ClearProfileUserDataMessage>(this, (msg) =>
         {
             if (msg.UserData != null)
             {
-                _lightlessUserProfiles.Remove(msg.UserData, out _);
-                _lightlessProfiles.Remove(msg.UserData, out _);
+                RemoveUserProfile(msg.UserData);
             }
             else
             {
-                _lightlessUserProfiles.Clear();
-                _lightlessProfiles.Clear();
+                ClearUserProfiles();
             }
         });
 
@@ -143,21 +86,20 @@ public class LightlessProfileManager : MediatorSubscriberBase
         {
             if (msg.GroupData != null)
             {
-                _lightlessGroupProfiles.Remove(msg.GroupData, out _);
+                RemoveGroupProfile(msg.GroupData);
             }
             else
             {
-                _lightlessGroupProfiles.Clear();
+                ClearGroupProfiles();
             }
 
         });
 
         Mediator.Subscribe<DisconnectedMessage>(this, (_) =>
         {
-            _logger.LogTrace("Received Disconnect, Clearing Profiles");
-            _lightlessUserProfiles.Clear();
-            _lightlessGroupProfiles.Clear();
-            _lightlessProfiles.Clear();
+            Logger.LogTrace("Received Disconnect, Clearing Profiles");
+            ClearUserProfiles();
+            ClearGroupProfiles();
         }
         );
     }
@@ -171,18 +113,18 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         if (!_lightlessUserProfiles.TryGetValue(data, out var profile))
         {
-            _ = Task.Run(() => GetLightlessProfileFromService(data));
-            return (_loadingProfileUserData);
+            RequestUserProfile(data);
+            return _loadingProfileUserData;
         }
 
-        return (profile);
+        return profile;
     }
 
     public LightlessProfileData GetLightlessProfile(UserData data)
     {
         if (!_lightlessProfiles.TryGetValue(data, out var profile))
         {
-            _ = Task.Run(() => GetLightlessProfileFromService(data));
+            RequestUserProfile(data);
             return _loadingProfileData;
         }
 
@@ -199,11 +141,11 @@ public class LightlessProfileManager : MediatorSubscriberBase
     {
         if (!_lightlessGroupProfiles.TryGetValue(data, out var profile))
         {
-            _ = Task.Run(() => GetLightlessProfileFromService(data));
-            return (_loadingProfileGroupData);
+            RequestGroupProfile(data);
+            return _loadingProfileGroupData;
         }
 
-        return (profile);
+        return profile;
     }
 
     /// <summary>
@@ -211,7 +153,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
     /// </summary>
     /// <param name="data">User you want the profile from</param>
     /// <returns>New entry in the user profiles to fetch</returns>
-    private async Task GetLightlessProfileFromService(UserData data)
+    private async Task LoadUserProfileAsync(UserData data)
     {
         try
         {
@@ -249,38 +191,34 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 return;
             }
 
-            var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
-            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
+            ImageAsset profileImage = GetRemoteAsset($"user:{data.UID}:profile", profile.ProfilePictureUrl, _defaultProfileData.ProfileImage, ImageAssetLimits.Thumbnail);
+            ImageAsset bannerImage = GetRemoteAsset($"user:{data.UID}:banner", profile.BannerPictureUrl, _defaultProfileData.BannerImage, ImageAssetLimits.Banner);
+            await Task.WhenAll(_imageAssets.LoadAsync(profileImage), _imageAssets.LoadAsync(bannerImage)).ConfigureAwait(false);
             var profileData = BuildProfileData(
                 data,
                 profile,
                 tags,
-                profileImageBytes,
-                bannerImageBytes,
+                profileImage,
+                bannerImage,
                 housingFromServer ?? existingHousing,
                 worldFromServer ?? existingWorld,
                 timeFromServer ?? existingTime);
-            var supporterImageBytes = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
-                ? _lightlessSupporterBytes.Value
-                : Array.Empty<byte>();
+            ImageAsset supporterImage = HasSupporterIcon(data) ? _supporterAsset : ImageAsset.Empty;
             ProfileColorsInfo? colors = profile.Colors == null ? null : new ProfileColorsInfo(
                 profile.Colors.BackgroundColorHex,
                 profile.Colors.AccentColorHex);
             LightlessUserProfileData profileUserData = new(
                 IsFlagged: profile.Disabled,
                 IsNSFW: isNsfw,
-                Base64ProfilePicture: string.Empty,
-                Base64SupporterPicture: string.Empty,
-                Base64BannerPicture: string.Empty,
+                ProfileImage: profileImage,
+                SupporterImage: supporterImage,
+                BannerImage: bannerImage,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noUserDescription : profile.Description,
                 Tags: tags,
                 Colors: colors,
                 HousingAddress: housingFromServer ?? existingHousing,
                 WorldInfo: worldFromServer ?? existingWorld,
-                TimeInfo: timeFromServer ?? existingTime,
-                ProfileImageBytes: profileImageBytes,
-                SupporterImageBytes: supporterImageBytes,
-                BannerImageBytes: bannerImageBytes);
+                TimeInfo: timeFromServer ?? existingTime);
 
             _lightlessUserProfiles[data] = profileUserData;
             _lightlessProfiles[data] = profileData;
@@ -298,7 +236,7 @@ public class LightlessProfileManager : MediatorSubscriberBase
     /// </summary>
     /// <param name="data">Group you want the profile from</param>
     /// <returns>New entry in the group profiles to fetch</returns>
-    private async Task GetLightlessProfileFromService(GroupData data)
+    private async Task LoadGroupProfileAsync(GroupData data)
     {
         try
         {
@@ -322,8 +260,9 @@ public class LightlessProfileManager : MediatorSubscriberBase
                 return;
             }
 
-            var profileImageBytes = await GetProfileImageDataAsync(profile.PictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
-            var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
+            ImageAsset profileImage = GetRemoteAsset($"group:{data.GID}:profile", profile.PictureUrl, _defaultProfileGroupData.ProfileImage, ImageAssetLimits.Thumbnail);
+            ImageAsset bannerImage = GetRemoteAsset($"group:{data.GID}:banner", profile.BannerUrl, _defaultProfileGroupData.BannerImage, ImageAssetLimits.Banner);
+            await Task.WhenAll(_imageAssets.LoadAsync(profileImage), _imageAssets.LoadAsync(bannerImage)).ConfigureAwait(false);
             var housingFromServer = BuildHousingAddress(profile.Housing);
             var worldFromServer = BuildWorldInfo(profile.World);
             var timeFromServer = BuildTimeInfo(profile.Time);
@@ -334,16 +273,14 @@ public class LightlessProfileManager : MediatorSubscriberBase
             LightlessGroupProfileData profileGroupData = new(
                 IsDisabled: profile.IsDisabled ?? false,
                 IsNsfw: isNsfw,
-                Base64ProfilePicture: string.Empty,
-                Base64BannerPicture: string.Empty,
+                ProfileImage: profileImage,
+                BannerImage: bannerImage,
                 Description: string.IsNullOrEmpty(profile.Description) ? _noGroupDescription : profile.Description,
                 Tags: tags,
                 Colors: colors,
                 HousingAddress: housingFromServer ?? existingHousing,
                 WorldInfo: worldFromServer ?? existingWorld,
-                TimeInfo: timeFromServer ?? existingTime,
-                ProfileImageBytes: profileImageBytes,
-                BannerImageBytes: bannerImageBytes);
+                TimeInfo: timeFromServer ?? existingTime);
 
             _lightlessGroupProfiles.AddOrUpdate(data, profileGroupData, (_, _) => profileGroupData);
         }
@@ -354,39 +291,104 @@ public class LightlessProfileManager : MediatorSubscriberBase
         }
     }
 
-    private async Task<byte[]> GetProfileImageDataAsync(string? imageUrl, ProfileImageFallback fallback)
-    {
-        if (string.IsNullOrWhiteSpace(imageUrl))
-            return GetFallbackImageData(fallback);
-
-        return await _apiController.GetProfileImageBytesAsync(imageUrl).ConfigureAwait(false);
-    }
-
-    private static byte[] GetFallbackImageData(ProfileImageFallback fallback)
-        => fallback switch
-        {
-            ProfileImageFallback.Logo   => _lightlessLogoBytes.Value,
-            ProfileImageFallback.Banner => _lightlessBannerBytes.Value,
-            _                           => Array.Empty<byte>(),
-        };
-
     private static byte[] DecodeImageData(string imageBase64) => string.IsNullOrEmpty(imageBase64)
         ? Array.Empty<byte>()
         : Convert.FromBase64String(imageBase64);
+
+    private void RequestUserProfile(UserData data)
+        => _ = _userProfileLoads.GetOrAdd(
+            data,
+            key => new Lazy<Task>(() => LoadAsync(key), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+    private void RequestGroupProfile(GroupData data)
+        => _ = _groupProfileLoads.GetOrAdd(
+            data,
+            key => new Lazy<Task>(() => LoadAsync(key), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+    private async Task LoadAsync(UserData data)
+    {
+        try
+        {
+            await LoadUserProfileAsync(data).ConfigureAwait(false);
+        }
+        finally
+        {
+            _userProfileLoads.TryRemove(data, out _);
+        }
+    }
+
+    private async Task LoadAsync(GroupData data)
+    {
+        try
+        {
+            await LoadGroupProfileAsync(data).ConfigureAwait(false);
+        }
+        finally
+        {
+            _groupProfileLoads.TryRemove(data, out _);
+        }
+    }
+
+    private ImageAsset GetEmbeddedAsset(string name, string imageBase64)
+        => _imageAssets.GetEmbedded($"profile:{name}", () => DecodeImageData(imageBase64));
+
+    private ImageAsset GetRemoteAsset(string scope, string? url, ImageAsset fallback, ImageAssetLimits limits)
+        => _imageAssets.GetRemote(scope, url, url, fallback, limits);
+
+    private static bool HasSupporterIcon(UserData data)
+        => !string.IsNullOrEmpty(data.Alias)
+            && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal);
+
+    private void RemoveUserProfile(UserData data)
+    {
+        if (_lightlessUserProfiles.TryRemove(data, out LightlessUserProfileData? userProfile))
+            RemoveImages(userProfile.ProfileImage, userProfile.BannerImage);
+        if (_lightlessProfiles.TryRemove(data, out LightlessProfileData? profile))
+            RemoveImages(profile.ProfileImage, profile.BannerImage);
+    }
+
+    private void ClearUserProfiles()
+    {
+        foreach (LightlessUserProfileData profile in _lightlessUserProfiles.Values)
+            RemoveImages(profile.ProfileImage, profile.BannerImage);
+        foreach (LightlessProfileData profile in _lightlessProfiles.Values)
+            RemoveImages(profile.ProfileImage, profile.BannerImage);
+
+        _lightlessUserProfiles.Clear();
+        _lightlessProfiles.Clear();
+    }
+
+    private void RemoveGroupProfile(GroupData data)
+    {
+        if (_lightlessGroupProfiles.TryRemove(data, out LightlessGroupProfileData? profile))
+            RemoveImages(profile.ProfileImage, profile.BannerImage);
+    }
+
+    private void ClearGroupProfiles()
+    {
+        foreach (LightlessGroupProfileData profile in _lightlessGroupProfiles.Values)
+            RemoveImages(profile.ProfileImage, profile.BannerImage);
+
+        _lightlessGroupProfiles.Clear();
+    }
+
+    private void RemoveImages(ImageAsset profileImage, ImageAsset bannerImage)
+    {
+        _imageAssets.Remove(profileImage);
+        _imageAssets.Remove(bannerImage);
+    }
 
     private LightlessProfileData BuildProfileData(
         UserData data,
         UserProfileDto profile,
         IReadOnlyList<int> tags,
-        byte[] profileImageBytes,
-        byte[] bannerImageBytes,
+        ImageAsset profileImage,
+        ImageAsset bannerImage,
         ProfileHousingAddress? existingHousingOverride = null,
         ProfileWorldInfo? existingWorldOverride = null,
         ProfileTimeInfo? existingTimeOverride = null)
     {
-        var supporterImageBytes = !string.IsNullOrEmpty(data.Alias) && !string.Equals(data.Alias, data.UID, StringComparison.Ordinal)
-            ? _lightlessSupporterBytes.Value
-            : Array.Empty<byte>();
+        ImageAsset supporterImage = HasSupporterIcon(data) ? _supporterAsset : ImageAsset.Empty;
         var existingHousing = existingHousingOverride;
         var existingWorld = existingWorldOverride;
         var existingTime = existingTimeOverride;
@@ -408,18 +410,15 @@ public class LightlessProfileManager : MediatorSubscriberBase
         var profileData = new LightlessProfileData(
             IsFlagged: profile.Disabled,
             IsNSFW: profile.IsNSFW ?? false,
-            Base64ProfilePicture: string.Empty,
-            Base64SupporterPicture: string.Empty,
-            Base64BannerPicture: string.Empty,
+            ProfileImage: profileImage,
+            SupporterImage: supporterImage,
+            BannerImage: bannerImage,
             Description: string.IsNullOrEmpty(profile.Description) ? _noDescription : profile.Description,
             Tags: tags,
             Colors: colors,
             HousingAddress: housingFromServer ?? existingHousing,
             WorldInfo: worldFromServer ?? existingWorld,
-            TimeInfo: timeFromServer ?? existingTime,
-            ProfileImageBytes: profileImageBytes,
-            SupporterImageBytes: supporterImageBytes,
-            BannerImageBytes: bannerImageBytes);
+            TimeInfo: timeFromServer ?? existingTime);
 
         if (profileData.IsNSFW && !_lightlessConfigService.Current.ProfilesAllowNsfw && !string.Equals(_apiController.UID, data.UID, StringComparison.Ordinal))
         {
@@ -582,9 +581,10 @@ public class LightlessProfileManager : MediatorSubscriberBase
             var profileData = _nsfwProfileData;
             if (!profileBlocked)
             {
-                var profileImageBytes = await GetProfileImageDataAsync(profile.ProfilePictureUrl, ProfileImageFallback.Logo).ConfigureAwait(false);
-                var bannerImageBytes = await GetProfileImageDataAsync(profile.BannerPictureUrl, ProfileImageFallback.Banner).ConfigureAwait(false);
-                profileData = BuildProfileData(userData, profile, profileTags, profileImageBytes, bannerImageBytes);
+                ImageAsset profileImage = GetRemoteAsset($"user:{userData.UID}:profile", profile.ProfilePictureUrl, _defaultProfileData.ProfileImage, ImageAssetLimits.Thumbnail);
+                ImageAsset bannerImage = GetRemoteAsset($"user:{userData.UID}:banner", profile.BannerPictureUrl, _defaultProfileData.BannerImage, ImageAssetLimits.Banner);
+                await Task.WhenAll(_imageAssets.LoadAsync(profileImage), _imageAssets.LoadAsync(bannerImage)).ConfigureAwait(false);
+                profileData = BuildProfileData(userData, profile, profileTags, profileImage, bannerImage);
             }
 
             _lightlessProfiles[userData] = profileData;

@@ -27,6 +27,36 @@ public sealed class ProfileTagService
         return result;
     }
 
+    public static string BuildSummary(IReadOnlyList<ProfileTagDefinition> tags)
+    {
+        string? first = null;
+        string? second = null;
+        int count = 0;
+        foreach (ProfileTagDefinition tag in tags)
+        {
+            if (!tag.HasContent)
+                continue;
+
+            count++;
+            if (string.IsNullOrWhiteSpace(tag.Text))
+                continue;
+
+            if (first is null)
+                first = tag.Text;
+            else if (second is null)
+                second = tag.Text;
+        }
+
+        if (count == 0)
+            return string.Empty;
+        if (first is null)
+            return $"{count} tags";
+
+        string summary = second is null ? first : $"{first} | {second}";
+        int remaining = count - (second is null ? 1 : 2);
+        return remaining > 0 ? $"{summary} +{remaining}" : summary;
+    }
+
     public bool TryGetDefinition(int tagId, out ProfileTagDefinition definition)
         => TagLibrary.TryGetValue(tagId, out definition);
 

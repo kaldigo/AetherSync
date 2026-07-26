@@ -69,6 +69,11 @@ internal sealed class PluginLifecycle(
 
         if (_hostStartRequested && _host is not null)
         {
+            if (_lightlessPlugin is not null)
+            {
+                failure = await CaptureFailureAsync(failure, _lightlessPlugin.PrepareForPluginUnloadAsync).ConfigureAwait(false);
+            }
+
             failure = await CaptureFailureAsync(failure, () => _host.StopAsync()).ConfigureAwait(false);
         }
 
@@ -89,8 +94,8 @@ internal sealed class PluginLifecycle(
         var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName
             ?? throw new InvalidOperationException("plugin assembly directory is unavailable");
         NativeDll.Initialize(pluginDirectory);
-        Bc7fNativeModule.Initialize(pluginDirectory);
-        XuastcNativeModule.Initialize(pluginDirectory);
+        Bc7FNativeModule.Initialize(pluginDirectory);
+        Xubc7NativeModule.Initialize(pluginDirectory);
         _nativeModulesInitialized = true;
     }
 
@@ -98,8 +103,8 @@ internal sealed class PluginLifecycle(
     {
         if (_nativeModulesInitialized)
         {
-            XuastcNativeModule.Unload();
-            Bc7fNativeModule.Unload();
+            Xubc7NativeModule.Unload();
+            Bc7FNativeModule.Unload();
         }
     }
 
@@ -109,7 +114,6 @@ internal sealed class PluginLifecycle(
         {
             await FrameworkThreadUtility.RunDuringShutdownAsync(framework, () =>
             {
-                failure = CaptureFailure(failure, () => _lightlessPlugin?.PrepareForPluginUnload());
                 failure = CaptureFailure(failure, () => _host?.Dispose());
             }).ConfigureAwait(false);
         }

@@ -1,4 +1,3 @@
-using Dalamud.Game.ClientState.Objects.SubKinds;
 using K4os.Compression.LZ4.Legacy;
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
@@ -27,19 +26,22 @@ internal sealed class CharaDataFileHandler
     private readonly FileDownloadManager _fileDownloadManager;
     private readonly FileUploadManager _fileUploadManager;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
+    private readonly GposeActorService _gposeActors;
     private readonly ILogger<CharaDataFileHandler> _logger;
     private readonly LightlessCharaFileDataFactory _lightlessCharaFileDataFactory;
     private readonly PlayerDataFactory _playerDataFactory;
     private readonly NotificationService _notificationService;
 
     internal CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManager fileDownloadManager, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
-            DalamudUtilService dalamudUtilService, GameObjectHandlerFactory gameObjectHandlerFactory, PlayerDataFactory playerDataFactory, NotificationService notificationService)
+        DalamudUtilService dalamudUtilService, GposeActorService gposeActors, GameObjectHandlerFactory gameObjectHandlerFactory,
+        PlayerDataFactory playerDataFactory, NotificationService notificationService)
     {
         _fileDownloadManager = fileDownloadManager;
         _logger = logger;
         _fileUploadManager = fileUploadManager;
         _fileCacheManager = fileCacheManager;
         _dalamudUtilService = dalamudUtilService;
+        _gposeActors = gposeActors;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _playerDataFactory = playerDataFactory;
         _notificationService = notificationService;
@@ -87,16 +89,14 @@ internal sealed class CharaDataFileHandler
         if (chara == null)
             return null;
 
-        if (_dalamudUtilService.IsInGpose)
-        {
-            chara = (IPlayerCharacter?)(await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(chara.Name.TextValue, _dalamudUtilService.IsInGpose).ConfigureAwait(false));
-        }
-
-        if (chara == null)
+        var actor = _dalamudUtilService.IsInGpose
+            ? await _gposeActors.FindGposeMirrorAsync(chara.Name.TextValue).ConfigureAwait(false)
+            : await _gposeActors.FindActorAsync(chara.Address).ConfigureAwait(false);
+        if (actor == null)
             return null;
 
         using var tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-                        () => _dalamudUtilService.TryGetCharacterAddressByObjectIndex(chara.ObjectIndex, out var address) ? address : IntPtr.Zero, isPlayerRelated: false).ConfigureAwait(false);
+            () => _gposeActors.ResolveAddress(actor.Value), isPlayerRelated: false).ConfigureAwait(false);
         PlayerData.Data.CharacterData newCdata = new();
         var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);
         newCdata.SetFragment(ObjectKind.Player, fragment);

@@ -12,47 +12,60 @@ internal static class ProfileTagRenderer
 {
     public static Vector2 MeasureTag(
         ProfileTagDefinition tag,
-        float scale,
-        ImGuiStylePtr style,
-        Vector4 fallbackBackground,
-        Vector4 fallbackBorder,
-        Vector4 fallbackTextColor,
-        uint fallbackTextColorU32,
-        List<SeStringUtils.SeStringSegment> segmentBuffer,
-        Func<uint, IDalamudTextureWrap?> iconResolver,
-        ILogger? logger)
-        => RenderTagInternal(tag, Vector2.Zero, scale, default, style, fallbackBackground, fallbackBorder, fallbackTextColor, fallbackTextColorU32, segmentBuffer, iconResolver, logger, draw: false);
+        in ProfileTagRenderContext context)
+        => RenderTagInternal(tag, Vector2.Zero, context, draw: false);
 
     public static Vector2 RenderTag(
         ProfileTagDefinition tag,
         Vector2 screenMin,
-        float scale,
-        ImDrawListPtr drawList,
-        ImGuiStylePtr style,
-        Vector4 fallbackBackground,
-        Vector4 fallbackBorder,
-        Vector4 fallbackTextColor,
-        uint fallbackTextColorU32,
-        List<SeStringUtils.SeStringSegment> segmentBuffer,
-        Func<uint, IDalamudTextureWrap?> iconResolver,
-        ILogger? logger)
-        => RenderTagInternal(tag, screenMin, scale, drawList, style, fallbackBackground, fallbackBorder, fallbackTextColor, fallbackTextColorU32, segmentBuffer, iconResolver, logger, draw: true);
+        in ProfileTagRenderContext context)
+        => RenderTagInternal(tag, screenMin, context, draw: true);
+
+    public static Vector2 RenderWrapped(
+        IReadOnlyList<ProfileTagDefinition> tags,
+        Vector2 screenMin,
+        float availableWidth,
+        in ProfileTagRenderContext context)
+    {
+        availableWidth = MathF.Max(1f, availableWidth);
+        float x = screenMin.X;
+        float y = screenMin.Y;
+        float rowHeight = 0f;
+        foreach (ProfileTagDefinition tag in tags)
+        {
+            if (!tag.HasContent)
+                continue;
+
+            Vector2 size = MeasureTag(tag, context);
+            if (x > screenMin.X && x + size.X > screenMin.X + availableWidth)
+            {
+                x = screenMin.X;
+                y += rowHeight + context.Style.ItemSpacing.Y;
+                rowHeight = 0f;
+            }
+
+            RenderTag(tag, new Vector2(x, y), context);
+            x += size.X + context.Style.ItemSpacing.X;
+            rowHeight = MathF.Max(rowHeight, size.Y);
+        }
+
+        return new Vector2(availableWidth, (y - screenMin.Y) + rowHeight);
+    }
 
     private static Vector2 RenderTagInternal(
         ProfileTagDefinition tag,
         Vector2 screenMin,
-        float scale,
-        ImDrawListPtr drawList,
-        ImGuiStylePtr style,
-        Vector4 fallbackBackground,
-        Vector4 fallbackBorder,
-        Vector4 fallbackTextColor,
-        uint fallbackTextColorU32,
-        List<SeStringUtils.SeStringSegment> segmentBuffer,
-        Func<uint, IDalamudTextureWrap?> iconResolver,
-        ILogger? logger,
+        in ProfileTagRenderContext context,
         bool draw)
     {
+        float scale = context.Scale;
+        ImDrawListPtr drawList = context.DrawList;
+        ImGuiStylePtr style = context.Style;
+        Vector4 fallbackBackground = context.Background;
+        Vector4 fallbackBorder = context.Border;
+        List<SeStringUtils.SeStringSegment> segmentBuffer = context.SegmentBuffer;
+        Func<uint, IDalamudTextureWrap?> iconResolver = context.IconResolver;
+        ILogger? logger = context.Logger;
         segmentBuffer.Clear();
 
         var padding = new Vector2(10f * scale, 6f * scale);
@@ -60,7 +73,7 @@ internal static class ProfileTagRenderer
 
         var backgroundColor = tag.BackgroundColor ?? fallbackBackground;
         var borderColor = tag.BorderColor ?? fallbackBorder;
-        var textColorU32 = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : fallbackTextColorU32;
+        var textColorU32 = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : context.TextU32;
 
         string? textContent = tag.Text;
         Vector2 textSize = string.IsNullOrWhiteSpace(textContent) ? Vector2.Zero : ImGui.CalcTextSize(textContent);
@@ -78,13 +91,13 @@ internal static class ProfileTagRenderer
             {
                 try
                 {
-                    var fallbackTextColorU32Resolved = ImGui.ColorConvertFloat4ToU32(fallbackTextColor);
-                    var seColor = tag.TextColor.HasValue ? ImGui.ColorConvertFloat4ToU32(tag.TextColor.Value) : fallbackTextColorU32Resolved;
                     var drawParams = new SeStringDrawParams
                     {
-                        TargetDrawList = draw ? drawList : default,
-                        ScreenOffset = draw ? screenMin + padding : Vector2.Zero,
-                        Color = seColor,
+                        TargetDrawList = default(ImDrawListPtr),
+                        ScreenOffset = Vector2.Zero,
+                        Font = ImGui.GetFont(),
+                        FontSize = ImGui.GetFontSize(),
+                        Color = textColorU32,
                         WrapWidth = float.MaxValue
                     };
 
@@ -169,6 +182,9 @@ internal static class ProfileTagRenderer
             {
                 TargetDrawList = drawList,
                 ScreenOffset = basePos,
+                Font = ImGui.GetFont(),
+                FontSize = ImGui.GetFontSize(),
+                Color = textColorU32,
                 WrapWidth = float.MaxValue
             };
 
@@ -226,4 +242,18 @@ internal static class ProfileTagRenderer
 
         return tagSize;
     }
+}
+
+internal readonly record struct ProfileTagRenderContext(
+    float Scale,
+    ImDrawListPtr DrawList,
+    ImGuiStylePtr Style,
+    Vector4 Background,
+    Vector4 Border,
+    Vector4 Text,
+    List<SeStringUtils.SeStringSegment> SegmentBuffer,
+    Func<uint, IDalamudTextureWrap?> IconResolver,
+    ILogger? Logger)
+{
+    public uint TextU32 => ImGui.ColorConvertFloat4ToU32(Text);
 }

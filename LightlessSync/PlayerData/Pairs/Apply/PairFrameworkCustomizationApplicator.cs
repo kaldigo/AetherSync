@@ -50,6 +50,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
     private readonly record struct BatchResult(
         bool UpdatedCustomizeId,
         Guid? CustomizeId,
+        bool FailedGlamourerApply,
         bool FailedMoodlesApply);
 
     internal enum Pass
@@ -59,7 +60,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
         AfterManipulation,
     }
 
-    public Task ApplyAsync(
+    public Task<bool> ApplyAsync(
         GameObjectHandler handler,
         ObjectKind objectKind,
         PairApplyObjectChanges changes,
@@ -71,7 +72,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
     {
         var filteredChanges = changes & GetMask(pass);
         if (filteredChanges == PairApplyObjectChanges.None)
-            return Task.CompletedTask;
+            return Task.FromResult(true);
 
         return ApplyCoreAsync(handler, objectKind, filteredChanges, realization, applicationId, token, penumbraAssignedObjectIndex);
     }
@@ -84,7 +85,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
             _                       => FrameworkCustomizationMask,
         };
 
-    private async Task ApplyCoreAsync(
+    private async Task<bool> ApplyCoreAsync(
         GameObjectHandler handler,
         ObjectKind objectKind,
         PairApplyObjectChanges changes,
@@ -101,6 +102,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
 
         StoreResult(applicationId, result);
         token.ThrowIfCancellationRequested();
+        return !result.FailedGlamourerApply;
     }
 
     private Batch CreateBatch(
@@ -150,12 +152,13 @@ internal sealed class PairFrameworkCustomizationApplicator(
         var address = handler.Address;
         Guid? nextCustomizeId = null;
         var updatedCustomizeId = false;
+        var failedGlamourerApply = false;
         var failedMoodlesApply = false;
 
         if (changes.Has(PlayerChanges.Glamourer))
         {
             realization.TryGetObjectValue(PairChangeType.Glamourer, objectKind, out var glamourerData);
-            ipcManager.Glamourer.ApplyAllOrRevertDirectOnFrameworkThread(
+            failedGlamourerApply = !ipcManager.Glamourer.ApplyAllOrRevertDirectOnFrameworkThread(
                 logger,
                 handler,
                 glamourerData,
@@ -182,6 +185,6 @@ internal sealed class PairFrameworkCustomizationApplicator(
         if (changes.Has(PlayerChanges.PetNames))
             ipcManager.PetNames.SetPlayerDataOnFrameworkThread(address, realization.GetSharedValue(PairChangeType.PetNames));
 
-        return new BatchResult(updatedCustomizeId, nextCustomizeId, failedMoodlesApply);
+        return new BatchResult(updatedCustomizeId, nextCustomizeId, failedGlamourerApply, failedMoodlesApply);
     }
 }

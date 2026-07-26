@@ -10,7 +10,8 @@ public sealed class PairRuntimeDisposalService : IDisposable
         string PairUid,
         string Ident,
         DateTimeOffset DisposeAfter,
-        Action DisposeAction);
+        Action DisposeAction,
+        TaskCompletionSource? Completion);
 
     private readonly ILogger<PairRuntimeDisposalService> _logger;
     private readonly Channel<RetirementItem> _retirementChannel = Channel.CreateUnbounded<RetirementItem>(
@@ -36,7 +37,7 @@ public sealed class PairRuntimeDisposalService : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(pairUid);
         ArgumentNullException.ThrowIfNull(disposeAction);
 
-        ScheduleDisposal(pairUid, ident, OfflineRetirementGracePeriod, disposeAction);
+        ScheduleDisposal(pairUid, ident, OfflineRetirementGracePeriod, disposeAction, completion: null);
     }
 
     public void ScheduleDetachedDisposal(string pairUid, string ident, Action disposeAction)
@@ -44,16 +45,32 @@ public sealed class PairRuntimeDisposalService : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(pairUid);
         ArgumentNullException.ThrowIfNull(disposeAction);
 
-        ScheduleDisposal(pairUid, ident, TimeSpan.Zero, disposeAction);
+        ScheduleDisposal(pairUid, ident, TimeSpan.Zero, disposeAction, completion: null);
     }
 
-    private void ScheduleDisposal(string pairUid, string ident, TimeSpan delay, Action disposeAction)
+    public Task ScheduleDetachedDisposalAsync(string pairUid, string ident, Action disposeAction)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pairUid);
+        ArgumentNullException.ThrowIfNull(disposeAction);
+
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ScheduleDisposal(pairUid, ident, TimeSpan.Zero, disposeAction, completion);
+        return completion.Task;
+    }
+
+    private void ScheduleDisposal(
+        string pairUid,
+        string ident,
+        TimeSpan delay,
+        Action disposeAction,
+        TaskCompletionSource? completion)
     {
         Enqueue(new RetirementItem(
             pairUid,
             ident,
             DateTimeOffset.UtcNow.Add(delay),
-            disposeAction));
+            disposeAction,
+            completion));
     }
 
     private void Enqueue(RetirementItem item)
@@ -91,15 +108,12 @@ public sealed class PairRuntimeDisposalService : IDisposable
                     var waitForMoreItems = _retirementChannel.Reader.WaitToReadAsync(token).AsTask();
                     var waitForDelay = Task.Delay(delay, token);
                     var completed = await Task.WhenAny(waitForMoreItems, waitForDelay).ConfigureAwait(false);
-                    if (completed == waitForMoreItems)
+                    if (completed == waitForMoreItems && await waitForMoreItems.ConfigureAwait(false))
                     {
-                        if (!await waitForMoreItems.ConfigureAwait(false) && pending.Count == 0)
-                        {
-                            break;
-                        }
-
                         continue;
                     }
+
+                    await waitForDelay.ConfigureAwait(false);
                 }
 
                 DrainReadyItems(pending, force: false);
@@ -144,9 +158,11 @@ public sealed class PairRuntimeDisposalService : IDisposable
         try
         {
             item.DisposeAction();
+            item.Completion?.TrySetResult();
         }
         catch (Exception ex)
         {
+            item.Completion?.TrySetException(ex);
             _logger.LogWarning(ex, "Failed to retire detached runtime for {uid} ({ident})", item.PairUid, item.Ident);
         }
     }

@@ -187,7 +187,53 @@ public partial class ApiController
     public Task Client_UserReceiveCharacterData(OnlineUserCharaDataDto dataDto)
     {
         Logger.LogTrace("Client_UserReceiveCharacterData: {user}", dataDto.User);
-        DispatchPairInboundWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive character data", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromFullCharacterData(dataDto)));
+        return Task.CompletedTask;
+    }
+
+    public Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto)
+        => Client_TemporarySyncPairChanged(dto, static () => true);
+
+    internal Task Client_TemporarySyncPairChanged(TemporarySyncPairDto dto, Func<bool> isCurrent)
+    {
+        if (dto.Sources == TemporarySyncSource.None)
+        {
+            Logger.LogWarning(
+                "Temporary sync pair {uid} lost all sources: {reason}",
+                dto.User.User.UID,
+                dto.ChangeReason);
+        }
+        else
+        {
+            Logger.LogDebug(
+                "Temporary sync pair {uid} changed to {sources}: {reason}",
+                dto.User.User.UID,
+                dto.Sources,
+                dto.ChangeReason);
+        }
+
+        DispatchPairInboundWork(dto.User.User.UID, "temporary pair changed", () =>
+        {
+            if (!isCurrent())
+            {
+                return;
+            }
+
+            var pair = _pairManager.GetPairByUID(dto.User.User.UID);
+            if (pair is not null && !pair.HasPersistentConnection)
+            {
+                var permissions = _pauseService.ReconcileSelfPermissionUpdate(
+                    dto.User.User.UID,
+                    dto.OwnPermissions,
+                    pair.UserPair.OwnPermissions);
+                if (permissions != dto.OwnPermissions)
+                {
+                    dto = dto with { OwnPermissions = permissions };
+                }
+            }
+
+            _pairManager.UpdateTemporaryPair(dto);
+        });
         return Task.CompletedTask;
     }
 
@@ -196,21 +242,21 @@ public partial class ApiController
         Logger.LogTrace("Client_PairReceiveVisualSingle: {user}, types={types}",
             dataDto.User,
             dataDto.Payload.Types);
-        DispatchPairInboundWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual single", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualSingle(dataDto)));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveVisualDelta(PairInboundDto<PairVisualDeltaDto> dataDto)
     {
         Logger.LogTrace("Client_PairReceiveVisualDelta: {user}, types={types}", dataDto.User, dataDto.Payload.Types);
-        DispatchPairInboundWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive visual delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromVisualBatch(dataDto)));
         return Task.CompletedTask;
     }
 
     public Task Client_PairReceiveModDelta(OnlineUserModDataDto dataDto)
     {
         Logger.LogTrace("Client_PairReceiveModDelta: {user}", dataDto.User);
-        DispatchPairInboundWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
+        DispatchPairSyncDataWork(dataDto.User.UID, "receive mod delta", () => _pairManager.ReceiveInboundUpdate(PairReceivedUpdate.FromMod(dataDto)));
         return Task.CompletedTask;
     }
 
@@ -459,6 +505,13 @@ public partial class ApiController
     {
         if (_initialized) return;
         _lightlessHub!.On(nameof(Client_UserAddClientPair), act);
+    }
+
+    public void OnTemporarySyncPairChanged(Action<TemporarySyncPairDto> act)
+    {
+        if (_initialized) return;
+        CheckConnection();
+        _lightlessHub!.On(nameof(Client_TemporarySyncPairChanged), act);
     }
 
     public void OnUserDefaultPermissionUpdate(Action<DefaultPermissionsDto> act)

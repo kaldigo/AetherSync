@@ -213,14 +213,16 @@ internal sealed class PairAssetResolver
                         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
                         {
                             hashState.UpdateSourcePath(string.Empty);
-                            if (!TryResolveDerivedTexturePath(hash, item, out sourcePath)
-                                && !TryResolveActualCachePath(hashState, hash, item, out sourcePath))
+                            if (!TryResolveDerivedTexturePath(hash, item, out sourcePath))
                             {
-                                MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
-                                continue;
-                            }
+                                if (!TryResolveActualCachePath(hashState, hash, item, out sourcePath))
+                                {
+                                    MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
+                                    continue;
+                                }
 
-                            hashState.UpdateSourcePath(sourcePath);
+                                hashState.UpdateSourcePath(sourcePath);
+                            }
                         }
 
                         var resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, sourcePath, item, out var isMissing);
@@ -254,7 +256,7 @@ internal sealed class PairAssetResolver
 
         if (hasMigrationChanges != 0 || hasInvalidatedHashChanges != 0)
         {
-            _fileDbManager.RequestCsvCheckpoint();
+            _fileDbManager.RequestCheckpoint();
         }
 
         var result = BuildResolutionSnapshot(session);
@@ -570,7 +572,7 @@ internal sealed class PairAssetResolver
         out string resolvedPath)
     {
         resolvedPath = string.Empty;
-        if (!item.IsTexturePath || !_textureDerivedCacheService.TryGetExistingXuastcPath(hash, out var derivedPath))
+        if (!item.IsTexturePath || !_textureDerivedCacheService.TryGetExistingXubc7Path(hash, out var derivedPath))
         {
             return false;
         }
@@ -591,12 +593,11 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        if (candidatePath.Contains($"{Path.DirectorySeparatorChar}xuastc{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+        if (ModelDecimationCache.IsDerivedPath(candidatePath)
+            || candidatePath.Contains($"{Path.DirectorySeparatorChar}xubc7{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
             || candidatePath.Contains($"{Path.DirectorySeparatorChar}downscaled{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.DirectorySeparatorChar}decimated{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}xuastc{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}downscaled{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}decimated{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}xubc7{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+            || candidatePath.Contains($"{Path.AltDirectorySeparatorChar}downscaled{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

@@ -18,6 +18,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
     private readonly ILogger<TokenProvider> _logger;
     private readonly ServerConfigurationManager _serverManager;
     private readonly ConcurrentDictionary<JwtIdentifier, string> _tokenCache = new();
+    private readonly SemaphoreSlim _tokenUpdateLock = new(1, 1);
 
     public TokenProvider(ILogger<TokenProvider> logger, ServerConfigurationManager serverManager, DalamudUtilService dalamudUtil, LightlessMediator lightlessMediator, HttpClient httpClient)
     {
@@ -47,7 +48,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         Mediator.UnsubscribeAll(this);
     }
 
-    public async Task<string> GetNewToken(bool isRenewal, JwtIdentifier identifier, CancellationToken ct)
+    private async Task<string> GetNewToken(bool isRenewal, JwtIdentifier identifier, CancellationToken ct)
     {
         Uri tokenUri;
         string response = string.Empty;
@@ -67,12 +68,12 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     tokenUri = LightlessAuth.AuthFullPath(baseUri);
                     var secretKey = _serverManager.GetSecretKey(out _)!;
                     var auth = secretKey.GetHash256();
-                    _logger.LogInformation("Sending SecretKey Request to server with auth {auth}", string.Join("", identifier.SecretKeyOrOAuth.Take(10)));
-                    result = await _httpClient.PostAsync(tokenUri, new FormUrlEncodedContent(
+                    using var content = new FormUrlEncodedContent(
                     [
                             new KeyValuePair<string, string>("auth", auth),
                             new KeyValuePair<string, string>("charaIdent", _dalamudUtil.GetPlayerNameHashed()),
-                    ]), ct).ConfigureAwait(false);
+                    ]);
+                    result = await _httpClient.PostAsync(tokenUri, content, ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -80,13 +81,12 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                         throw new InvalidOperationException("Current server URI is invalid");
 
                     tokenUri = LightlessAuth.AuthWithOauthFullPath(baseUri);
-                    HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenUri.ToString());
+                    using HttpRequestMessage request = new(HttpMethod.Post, tokenUri);
                     request.Content = new FormUrlEncodedContent([
                         new KeyValuePair<string, string>("uid", identifier.UID),
                         new KeyValuePair<string, string>("charaIdent", identifier.CharaHash)
                         ]);
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identifier.SecretKeyOrOAuth);
-                    _logger.LogInformation("Sending OAuth Request to server with auth {auth}", string.Join("", identifier.SecretKeyOrOAuth.Take(10)));
                     result = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
                 }
             }
@@ -98,13 +98,14 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     throw new InvalidOperationException("Current server URI is invalid");
 
                 tokenUri = LightlessAuth.RenewTokenFullPath(baseUri);
-                HttpRequestMessage request = new(HttpMethod.Get, tokenUri.ToString());
+                using HttpRequestMessage request = new(HttpMethod.Get, tokenUri);
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _tokenCache[identifier]);
                 result = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
             }
 
-            response = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
-            result.EnsureSuccessStatusCode();
+            using var responseMessage = result;
+            response = await responseMessage.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            responseMessage.EnsureSuccessStatusCode();
             if (!ServerConfigurationMaintenance.TryReadOAuthToken(response, out var jwtToken))
             {
                 _tokenCache.TryRemove(identifier, out _);
@@ -160,7 +161,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         return response;
     }
 
-    private async Task<JwtIdentifier?> GetIdentifier()
+    private JwtIdentifier? GetIdentifier()
     {
         JwtIdentifier jwtIdentifier;
         try
@@ -169,7 +170,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             if (string.IsNullOrEmpty(playerIdentifier))
             {
-                _logger.LogTrace("GetIdentifier: PlayerIdentifier was null, returning last identifier {identifier}", _lastJwtIdentifier);
+                _logger.LogTrace("GetIdentifier: PlayerIdentifier was null, using cached identifier: {hasIdentifier}", _lastJwtIdentifier is not null);
                 return _lastJwtIdentifier;
             }
 
@@ -201,56 +202,77 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             return null;
         }
 
-        _logger.LogDebug("GetIdentifier: Using identifier {identifier}", jwtIdentifier);
+        _logger.LogDebug("GetIdentifier: Using identifier for {apiUrl}, UID {uid}, character {character}", jwtIdentifier.ApiUrl, jwtIdentifier.UID, jwtIdentifier.CharaHash);
         return jwtIdentifier;
     }
 
-    public async Task<string?> GetToken()
+    public Task<string?> GetToken()
     {
-        JwtIdentifier? jwtIdentifier = await GetIdentifier().ConfigureAwait(false);
-        if (jwtIdentifier == null) return null;
+        JwtIdentifier? jwtIdentifier = GetIdentifier();
+        if (jwtIdentifier == null) return Task.FromResult<string?>(null);
 
         if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
         {
-            return token;
+            return Task.FromResult<string?>(token);
         }
 
-        throw new InvalidOperationException("No token present");
+        return Task.FromException<string?>(new InvalidOperationException("No token present"));
     }
 
     public async Task<string?> GetOrUpdateToken(CancellationToken ct)
     {
-        JwtIdentifier? jwtIdentifier = await GetIdentifier().ConfigureAwait(false);
-        if (jwtIdentifier == null) return null;
-
-        bool renewal = false;
-        if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
+        await _tokenUpdateLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
+            JwtIdentifier? jwtIdentifier = GetIdentifier();
+            if (jwtIdentifier == null) return null;
+
+            bool renewal = false;
+            if (_tokenCache.TryGetValue(jwtIdentifier, out var token))
             {
-                _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
-                _tokenCache.TryRemove(jwtIdentifier, out _);
-            }
-            else if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromMinutes(5)) > DateTime.UtcNow)
-            {
-                return token;
+                if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
+                {
+                    _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
+                    _tokenCache.TryRemove(jwtIdentifier, out _);
+                }
+                else if (jwt.ValidTo == DateTime.MinValue || jwt.ValidTo.Subtract(TimeSpan.FromMinutes(5)) > DateTime.UtcNow)
+                {
+                    return token;
+                }
+                else
+                {
+                    _logger.LogDebug("GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}", jwt.ValidTo, DateTime.UtcNow);
+                    renewal = true;
+                }
             }
             else
             {
-                _logger.LogDebug("GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}", jwt.ValidTo, DateTime.UtcNow);
-                renewal = true;
+                _logger.LogDebug("GetOrUpdate: Did not find token in cache, requesting a new one");
             }
-        }
-        else
-        {
-            _logger.LogDebug("GetOrUpdate: Did not find token in cache, requesting a new one");
-        }
 
-        _logger.LogTrace("GetOrUpdate: Getting new token");
-        return await GetNewToken(renewal, jwtIdentifier, ct).ConfigureAwait(false);
+            _logger.LogTrace("GetOrUpdate: Getting new token");
+            return await GetNewToken(renewal, jwtIdentifier, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _tokenUpdateLock.Release();
+        }
     }
 
     public async Task<bool> TryUpdateOAuth2LoginTokenAsync(ServerStorage currentServer, bool forced = false)
+    {
+        await _tokenUpdateLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await TryUpdateOAuth2LoginTokenCoreAsync(currentServer, forced).ConfigureAwait(false);
+        }
+        finally
+        {
+            _tokenUpdateLock.Release();
+        }
+    }
+
+    private async Task<bool> TryUpdateOAuth2LoginTokenCoreAsync(ServerStorage currentServer, bool forced)
     {
         var oauth2 = _serverManager.GetOAuth2(out _);
         if (oauth2 == null) return false;
@@ -275,10 +297,9 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             return false;
 
         var tokenUri = LightlessAuth.RenewOAuthTokenFullPath(baseUri);
-        HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenUri.ToString());
+        using HttpRequestMessage request = new(HttpMethod.Post, tokenUri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauth2.Value.OAuthToken);
-        _logger.LogInformation("Sending Request to server with auth {auth}", string.Join("", oauth2.Value.OAuthToken.Take(10)));
-        var result = await _httpClient.SendAsync(request).ConfigureAwait(false);
+        using var result = await _httpClient.SendAsync(request).ConfigureAwait(false);
 
         if (!result.IsSuccessStatusCode)
         {

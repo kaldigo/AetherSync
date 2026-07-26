@@ -49,6 +49,7 @@ internal static class PostingFormWidgets
         using (ImRaii.PushColor(ImGuiCol.Text, color))
             ImGui.TextUnformatted($"({len} / {MaxTitleLength})");
 
+        title ??= string.Empty;
         ImGui.SetNextItemWidth(-1f);
         ImGui.InputTextWithHint(id, _titleHint, ref title, MaxTitleLength);
 
@@ -73,6 +74,7 @@ internal static class PostingFormWidgets
         using (ImRaii.PushColor(ImGuiCol.Text, color))
             ImGui.TextUnformatted($"({len} / {MaxDescriptionLength})");
 
+        description ??= string.Empty;
         ImGui.InputTextMultiline(id, ref description, MaxDescriptionLength,
             new Vector2(-1f, 120f * ImGuiHelpers.GlobalScale));
 
@@ -213,7 +215,6 @@ internal static class PostingFormWidgets
     }
 
     public static void GroupAttachSection(
-        UiSharedService ui,
         PostingFormState state,
         IReadOnlyList<GroupFullInfoDto> ownedGroups,
         bool editMode,
@@ -337,7 +338,7 @@ internal static class PostingFormWidgets
                 DrawAetheryteLocation(state, scale);
                 break;
             case PostingLocationKind.Custom:
-                DrawCustomLocation(state, scale);
+                DrawCustomLocation(state);
                 break;
         }
     }
@@ -386,9 +387,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Personal Estate"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.PersonalEstate);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.HouseKind = PostingHouseKind.Plot;
@@ -400,9 +402,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Freecompany Estate"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.FreeCompanyEstate);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.HouseKind = PostingHouseKind.Plot;
@@ -414,9 +417,10 @@ internal static class PostingFormWidgets
             if (ImGui.Button("Load Apartment"))
             {
                 var houseId = HousingManager.GetOwnedHouseId(EstateType.ApartmentRoom);
-                if (houseId.TerritoryTypeId != 0xFFFF)
+                if (houseId.TerritoryTypeId != 0xFFFF
+                    && ProfileHousingAddress.TryGetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId, out var district))
                 {
-                    state.HouseDistrict = ProfileHousingAddress.GetDistrict((TerritoryTypeIdHousing)houseId.TerritoryTypeId);
+                    state.HouseDistrict = district;
                     state.HouseWard = houseId.WardIndex + 1;
                     state.HousePlot = houseId.PlotIndex + 1;
                     state.ApartmentSubdivision = houseId.ApartmentDivision != 0;
@@ -466,7 +470,7 @@ internal static class PostingFormWidgets
             state.LocationInstanceId = (uint)Math.Clamp(instance, 1, 9);
     }
 
-    private static void DrawCustomLocation(PostingFormState state, float scale)
+    private static void DrawCustomLocation(PostingFormState state)
     {
         ImGuiHelpers.ScaledDummy(2f);
         ImGui.SetNextItemWidth(-1f);

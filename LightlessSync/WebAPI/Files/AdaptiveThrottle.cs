@@ -9,10 +9,10 @@ namespace LightlessSync.WebAPI.Files;
 /// </summary>
 public sealed class AdaptiveThrottle
 {
-    private const double K = 2.0;
+    private const double _k = 2.0;
     private double _requests;
     private double _accepts;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     public void RecordRequest() { lock (_gate) { Decay(); _requests += 1; } }
     public void RecordAccept() { lock (_gate) { _accepts += 1; } }
@@ -23,7 +23,7 @@ public sealed class AdaptiveThrottle
         lock (_gate)
         {
             Decay();
-            p = Math.Max(0.0, (_requests - K * _accepts) / (_requests + 1.0));
+            p = Math.Max(0.0, (_requests - _k * _accepts) / (_requests + 1.0));
         }
         return Random.Shared.NextDouble() < p;
     }

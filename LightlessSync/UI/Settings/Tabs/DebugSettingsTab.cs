@@ -34,6 +34,14 @@ public sealed class DebugSettingsTab
         HeaderMinHeight = 31f,
     };
 
+    private static readonly InfoCalloutStyle DebugCardInfoCalloutStyle = new()
+    {
+        TopSpacing = 0f,
+        BottomSpacing = 0f,
+        PaddingX = 14f,
+        PaddingY = 12f,
+    };
+
     private readonly record struct DebugCardLayout(
         SettingsCardStyle Style,
         Vector2 Min,
@@ -97,6 +105,7 @@ public sealed class DebugSettingsTab
             [
                 SettingsSearchTarget.ForSection("Performance Logging", "Log Level", "log level trace debug information warning error"),
                 SettingsSearchTarget.ForSection("Performance Logging", "Log Performance Counters", "performance counters stats logging"),
+                SettingsSearchTarget.ForSection("Performance Logging", "Verbose Diagnostic Logging", "verbose diagnostic logging"),
                 SettingsSearchTarget.ForSection("Performance Logging", "Print Performance Stats to /xllog", "print performance stats xllog"),
                 SettingsSearchTarget.ForSection("Performance Logging", "Copy Performance Stats to Clipboard", "copy performance stats clipboard"),
                 SettingsSearchTarget.ForSection("Performance Logging", "Do not notify for modified game files or enabled LOD", "modified game files lod notification unsupported"),
@@ -178,45 +187,10 @@ public sealed class DebugSettingsTab
             _ctx.ConfigService.Save();
         }, _ctx.ConfigService.Current.LogLevel);
 
-        bool logPerformance = _ctx.ConfigService.Current.LogPerformance;
-        if (UiSharedService.ToggleSwitch("Log Performance Counters", ref logPerformance))
-        {
-            _ctx.ConfigService.Current.LogPerformance = logPerformance;
-            _ctx.ConfigService.Save();
-        }
-
-        _ctx.UiShared.DrawHelpText(
-            "Enabling this can incur a (slight) performance impact. Enabling this for extended periods of time is not recommended.");
-
-        using (ImRaii.Disabled(!logPerformance))
-        {
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Print Performance Stats to /xllog"))
-            {
-                _ctx.PerformanceCollector.PrintPerformanceStats();
-            }
-
-            ImGui.SameLine();
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Print Performance Stats (last 60s) to /xllog"))
-            {
-                _ctx.PerformanceCollector.PrintPerformanceStats(60);
-            }
-
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats to Clipboard"))
-            {
-                ImGui.SetClipboardText(_ctx.PerformanceCollector.GetPerformanceStatsText());
-            }
-
-            ImGui.SameLine();
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats (last 60s) to Clipboard"))
-            {
-                ImGui.SetClipboardText(_ctx.PerformanceCollector.GetPerformanceStatsText(60));
-            }
-
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ChartLine, "Open Performance Graph"))
-            {
-                _ctx.Mediator.Publish(new UiToggleMessage(typeof(PerformanceGraphUi)));
-            }
-        }
+        DrawPerformanceCounterCard();
+        ImGuiHelpers.ScaledDummy(8f);
+        DrawVerboseDiagnosticLoggingCard();
+        ImGuiHelpers.ScaledDummy(8f);
 
         bool stopWhining = _ctx.ConfigService.Current.DebugStopWhining;
         if (UiSharedService.ToggleSwitch("Do not notify for modified game files or enabled LOD", ref stopWhining))
@@ -229,6 +203,79 @@ public sealed class DebugSettingsTab
             "Having modified game files will still mark your logs with UNSUPPORTED and you will not receive support, message shown or not." +
             UiSharedService.TooltipSeparator
             + "Keeping LOD enabled can lead to more crashes. Use at your own risk.");
+    }
+
+    private void DrawPerformanceCounterCard()
+    {
+        const string title = "Log Performance Counters";
+        var accent = UIColors.Get("LightlessYellow");
+        var layout = BeginDebugCard(title);
+        SetDebugCardContentStart(layout.ContentStartX);
+
+        bool enabled = _ctx.ConfigService.Current.LogPerformance;
+        if (UiSharedService.ToggleSwitch("##logPerformanceCounters", ref enabled, accent))
+        {
+            _ctx.ConfigService.Current.LogPerformance = enabled;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawDebugCardInfoCallout(layout,
+            "Enabling this can incur a slight performance impact. Enabling this for extended periods is not recommended.");
+
+        AddDebugCardSpacing(layout.ContentStartX);
+        using (ImRaii.Disabled(!enabled))
+        {
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Print Performance Stats to /xllog"))
+            {
+                _ctx.PerformanceCollector.PrintPerformanceStats();
+            }
+
+            ImGui.SameLine();
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.StickyNote, "Print Performance Stats (last 60s) to /xllog"))
+            {
+                _ctx.PerformanceCollector.PrintPerformanceStats(60);
+            }
+
+            SetDebugCardContentStart(layout.ContentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats to Clipboard"))
+            {
+                ImGui.SetClipboardText(_ctx.PerformanceCollector.GetPerformanceStatsText());
+            }
+
+            ImGui.SameLine();
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Performance Stats (last 60s) to Clipboard"))
+            {
+                ImGui.SetClipboardText(_ctx.PerformanceCollector.GetPerformanceStatsText(60));
+            }
+
+            SetDebugCardContentStart(layout.ContentStartX);
+            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ChartLine, "Open Performance Graph"))
+            {
+                _ctx.Mediator.Publish(new UiToggleMessage(typeof(PerformanceGraphUi)));
+            }
+        }
+
+        EndDebugCard(title, accent, layout);
+    }
+
+    private void DrawVerboseDiagnosticLoggingCard()
+    {
+        const string title = "Verbose Diagnostic Logging";
+        var accent = UIColors.Get("LightlessYellow");
+        var layout = BeginDebugCard(title);
+        SetDebugCardContentStart(layout.ContentStartX);
+
+        bool enabled = _ctx.ConfigService.Current.VerboseDiagnosticLogging;
+        if (UiSharedService.ToggleSwitch("##verboseDiagnosticLogging", ref enabled, accent))
+        {
+            _ctx.ConfigService.Current.VerboseDiagnosticLogging = enabled;
+            _ctx.ConfigService.Save();
+        }
+
+        DrawDebugCardInfoCallout(layout,
+            "Logs more stuff, only enable for syncing issue diagnostics.");
+
+        EndDebugCard(title, accent, layout);
     }
 
     private void DrawShardHealthSection()
@@ -1393,6 +1440,12 @@ public sealed class DebugSettingsTab
     {
         ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
         ImGui.SetCursorPosX(contentStartX);
+    }
+
+    private static void DrawDebugCardInfoCallout(in DebugCardLayout layout, params string[] sections)
+    {
+        AddDebugCardSpacing(layout.ContentStartX);
+        InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), layout.ContentWidth, DebugCardInfoCalloutStyle);
     }
 
     private static void SetDebugCardContentStart(float contentStartX)

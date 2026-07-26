@@ -12,7 +12,6 @@ public sealed class GpuProcessingService : IDisposable
     private readonly GpuProcessingDevice _device;
     private readonly SemaphoreSlim _globalOperationSemaphore = new(MaxConcurrentGpuOperations, MaxConcurrentGpuOperations);
     private readonly SemaphoreSlim _textureOperationSemaphore = new(1, 1);
-    private readonly SemaphoreSlim _modelOperationSemaphore = new(1, 1);
     private readonly SemaphoreSlim _genericOperationSemaphore = new(1, 1);
     private int _disposeState;
 
@@ -234,7 +233,6 @@ public sealed class GpuProcessingService : IDisposable
 
         var currentDevice = _device.GetCurrentDevicePointer();
         _genericOperationSemaphore.Dispose();
-        _modelOperationSemaphore.Dispose();
         _textureOperationSemaphore.Dispose();
         _globalOperationSemaphore.Dispose();
         _device.Dispose();
@@ -263,16 +261,9 @@ public sealed class GpuProcessingService : IDisposable
 
     private SemaphoreSlim ResolveLaneSemaphore(GpuJobFlags flags)
     {
-        if ((flags & GpuJobFlags.TextureProcessing) != 0
-            && (flags & GpuJobFlags.ModelProcessing) == 0)
+        if ((flags & GpuJobFlags.TextureProcessing) != 0)
         {
             return _textureOperationSemaphore;
-        }
-
-        if ((flags & GpuJobFlags.ModelProcessing) != 0
-            && (flags & GpuJobFlags.TextureProcessing) == 0)
-        {
-            return _modelOperationSemaphore;
         }
 
         return _genericOperationSemaphore;

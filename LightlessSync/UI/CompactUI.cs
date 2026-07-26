@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
@@ -13,9 +14,11 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
+using LightlessSync.UI.CommunityBoard;
 using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization;
+using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -44,7 +47,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private const float CompactSidebarRailBorderAlpha = 0.18f;
     private const float CompactSidebarRailHighlightAlpha = 0.10f;
     private const int CompactSidebarDotColumns = 5;
-    private const float CompactSidebarDotSpacing = 8f;
     private const float CompactSidebarDotRadius = 0.8f;
     private const float CompactSidebarDotInset = 6f;
     private const float CompactSidebarDotAlpha = 0.16f;
@@ -60,20 +62,31 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private readonly record struct TagMemberSet(string Name, IReadOnlySet<string> Members);
 
+    private enum CompactMainSection
+    {
+        Pairs,
+        Chat,
+        Lightfinder,
+    }
+
     #region Services
 
     private readonly ApiController _apiController;
     private readonly CharacterAnalyzer _characterAnalyzer;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly PairUiEntryFactory _pairUiEntryFactory;
+    private readonly PairLocationIndicatorRenderer _pairLocationIndicator;
     private readonly PairListFlyoutMenuRenderer _pairListMenus;
     private readonly FileUploadManager _fileTransferManager;
     private readonly IpcManager _ipcManager;
     private readonly LightFinderService _broadcastService;
+    private readonly LightFinderPlayerService _lightFinderPlayerService;
+    private readonly LightFinderSyncshellService _lightFinderSyncshellService;
+    private readonly LightFinderPlayerRowRenderer _lightFinderPlayerRowRenderer;
+    private readonly LightFinderSyncshellRowRenderer _lightFinderSyncshellRowRenderer;
     private readonly ChatConfigService _chatConfigService;
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
-    private readonly LocationShareService _locationShareService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
@@ -82,6 +95,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly IdDisplayHandler _idDisplayHandler;
     private readonly UiSharedService _uiSharedService;
     private readonly ZoneChatUi _zoneChatUi;
+    private readonly LightFinderPanel _lightFinderPanel;
     private readonly OAuth2StatusPanel _oauthPanel;
 
     #endregion
@@ -121,9 +135,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private bool _showModalForUserAddition;
     private float _footerPartHeight;
     private bool _hasFooterPartHeight;
-    private bool _showCompactChat;
+    private CompactMainSection _mainSection;
     private bool _wasOpen;
     private float _windowContentWidth;
+    private string _newFolderName = string.Empty;
     private readonly UiFormattedTextCache _formattedTextCache = new();
     private int _cachedOnlineUsers = -1;
     private string _cachedOnlineUsersText = "0";
@@ -144,6 +159,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         FileUploadManager fileTransferManager,
         TagHandler tagHandler,
         PairUiEntryFactory pairUiEntryFactory,
+        PairLocationIndicatorRenderer pairLocationIndicator,
         PairListFlyoutMenuRenderer pairListMenus,
         IdDisplayHandler idDisplayHandler,
         SelectTagForPairUi selectTagForPairUi,
@@ -159,11 +175,16 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         PlayerPerformanceConfigService playerPerformanceConfig,
         PairRequestService pairRequestService,
         DalamudUtilService dalamudUtilService,
-        LocationShareService locationShareService,
         NotificationService lightlessNotificationService,
         LightFinderScannerService lightFinderScannerService,
         ChatConfigService chatConfigService,
         ZoneChatUi zoneChatUi,
+        LightFinderPanel lightFinderPanel,
+        LightFinderPlayerService lightFinderPlayerService,
+        LightFinderSyncshellService lightFinderSyncshellService,
+        LightFinderPlayerRowRenderer lightFinderPlayerRowRenderer,
+        LightFinderSyncshellRowRenderer lightFinderSyncshellRowRenderer,
+        CommunityBoardPromotionUi communityBoardPromotion,
         TextureProcessingQueue textureProcessingQueue,
         ModelProcessingQueue modelProcessingQueue,
         ITextureProvider textureProvider,
@@ -181,6 +202,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _fileTransferManager = fileTransferManager;
         _tagHandler = tagHandler;
         _pairUiEntryFactory = pairUiEntryFactory;
+        _pairLocationIndicator = pairLocationIndicator;
         _pairListMenus = pairListMenus;
         _idDisplayHandler = idDisplayHandler;
         _selectTagForPairUi = selectTagForPairUi;
@@ -192,8 +214,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _ipcManager = ipcManager;
         _broadcastService = broadcastService;
         _dalamudUtilService = dalamudUtilService;
-        _locationShareService = locationShareService;
         _zoneChatUi = zoneChatUi;
+        _lightFinderPanel = lightFinderPanel;
+        _lightFinderPlayerService = lightFinderPlayerService;
+        _lightFinderSyncshellService = lightFinderSyncshellService;
+        _lightFinderPlayerRowRenderer = lightFinderPlayerRowRenderer;
+        _lightFinderSyncshellRowRenderer = lightFinderSyncshellRowRenderer;
         _oauthPanel = oauthPanel;
         _tabMenu = new TopTabMenu(
             Mediator,
@@ -204,16 +230,20 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             lightFinderScannerService,
             blacklistService,
             chatConfigService,
+            configService,
             textureProvider,
+            communityBoardPromotion,
             ToggleCompactChat,
             IsCompactChatOpen,
+            ToggleCompactLightfinder,
+            IsCompactLightfinderOpen,
             GetCompactSidebarPosition);
         Mediator.Subscribe<PairFocusCharacterMessage>(this, msg => RegisterFocusCharacter(msg.Pair));
 
         WindowBuilder.For(this)
             .AllowPinning(true)
             .AllowClickthrough(false)
-            .SetSizeConstraints(new Vector2(CompactUiWidth, 400), new Vector2(CompactUiWidth, 2000))
+            .SetSizeConstraints(new Vector2(CompactUiWidth, 480), new Vector2(CompactUiWidth, 2000))
             .AddFlags(ImGuiWindowFlags.NoDocking)
             .AddTitleBarButton(FontAwesomeIcon.Cog, "Open Lightless Settings", () => Mediator.Publish(new UiToggleMessage(typeof(SettingsUi))))
             .AddTitleBarButton(FontAwesomeIcon.Book, "Open Lightless Event Viewer", () => Mediator.Publish(new UiToggleMessage(typeof(EventViewerUI))))
@@ -243,8 +273,15 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             }
 
             IsOpen = true;
-            _showCompactChat = true;
+            _mainSection = CompactMainSection.Chat;
             _zoneChatUi.IsOpen = false;
+        });
+        Mediator.Subscribe<OpenCompactLightfinderPanelMessage>(this, _ =>
+        {
+            IsOpen = true;
+            _mainSection = CompactMainSection.Lightfinder;
+            _zoneChatUi.IsOpen = false;
+            _lightFinderPanel.Open();
         });
         Mediator.Subscribe<DownloadStartedMessage>(this, msg =>
         {
@@ -266,9 +303,16 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _currentDownloads.TryRemove(msg.DownloadKey, out _);
         });
         Mediator.Subscribe<RefreshUiMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<PairPerformanceMetricsChangedMessage>(this, _ => InvalidatePairList());
+        Mediator.Subscribe<LocationShareStateChangedMessage>(this, _ => InvalidatePairList());
         Mediator.Subscribe<SoundActivityChangedMessage>(this, _ => InvalidatePairListForSoundActivity());
         Mediator.Subscribe<ConnectedMessage>(this, _ => InvalidatePairList(immediate: true));
+        Mediator.Subscribe<LightfinderNearbyPlayersChangedMessage>(this, _ =>
+            InvalidateLightfinderPairList(_configService.Current.ShowLightfinderPlayersInPairList));
+        Mediator.Subscribe<LightfinderNearbySyncshellsChangedMessage>(this, _ =>
+            InvalidateLightfinderPairList(_configService.Current.ShowLightfinderSyncshellsInPairList));
 
         _characterAnalyzer = characterAnalyzer;
         _playerPerformanceConfig = playerPerformanceConfig;
@@ -300,9 +344,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         PruneInvalidDownloads();
 
         var drawList = ImGui.GetWindowDrawList();
-        var windowPos = ImGui.GetWindowPos();
-        var windowSize = ImGui.GetWindowSize();
-        using var selune = Selune.Begin(_seluneBrush, drawList, windowPos, windowSize);
 
         _windowContentWidth = UiSharedService.GetWindowContentRegionWidth();
         var style = ImGui.GetStyle();
@@ -312,10 +353,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         if (_apiController.ServerState is ServerState.Connected)
         {
             var pairSnapshot = _pairUiService.GetSnapshot();
-            RefreshPairListIfNeeded(pairSnapshot);
 
             _animatedHeader.EnableParticles = _configService.Current.EnableParticleEffects;
             _animatedHeader.EnableBottomGradient = true;
+            _animatedHeader.GradientOpacity = Math.Clamp(_configService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
             _animatedHeader.GradientHeight = 250f;
 
             var startCursorY = ImGui.GetCursorPosY();
@@ -324,10 +365,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             if (!_chatConfigService.Current.UseCompactUiChat)
             {
-                _showCompactChat = false;
+                if (_mainSection == CompactMainSection.Chat)
+                {
+                    _mainSection = CompactMainSection.Pairs;
+                }
             }
 
-            EnsurePairListUpToDate(pairSnapshot);
             Vector2 sidebarRailWindowPos;
             Vector2 sidebarRailWindowSize;
             var bodyHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
@@ -351,7 +394,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 DrawCompactMainColumn(pairSnapshot, drawList, mainColumnWidth, bodyHeight, gradientInset, deltaTime);
             }
 
-            selune.DrawHighlightOnly(deltaTime);
             DrawSidebarRailHighlight(drawList, sidebarRailWindowPos, sidebarRailWindowSize);
             using (ImRaii.PushId("group-pair-popup")) _selectPairsForGroupUi.Draw(pairSnapshot.DirectPairs);
             using (ImRaii.PushId("group-syncshell-popup")) _selectSyncshellForTagUi.Draw(pairSnapshot.Groups);
@@ -362,11 +404,12 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
         else
         {
+            using var selune = Selune.Begin(_seluneBrush, drawList, ImGui.GetWindowPos(), ImGui.GetWindowSize());
             using (ImRaii.PushId("disconnected-state")) DrawCompactDisconnectedStateScreen();
             selune.DrawHighlightOnly(deltaTime);
-            selune.Animate(deltaTime);
         }
 
+        _lightFinderSyncshellRowRenderer.ProcessJoinRequest();
         ProcessFocusTracker();
 
         var lastAddedPair = _pairUiService.GetLastAddedPair();
@@ -450,6 +493,14 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
 
         InvalidatePairList();
+    }
+
+    private void InvalidateLightfinderPairList(bool visible)
+    {
+        if (visible)
+        {
+            InvalidatePairList();
+        }
     }
 
     private void RefreshPairList(PairCollectionView snapshot)
@@ -593,23 +644,36 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             var contentMinY = ImGui.GetWindowPos().Y + ImGui.GetWindowContentRegionMin().Y;
             var gradientTop = MathF.Max(contentMinY, ImGui.GetCursorScreenPos().Y - style.ItemSpacing.Y + gradientInset);
 
-            using (ImRaii.PushId("compact-main-controls"))
-            {
-                _tabMenu.DrawMainControls(_windowContentWidth);
-            }
-
-            if (_showCompactChat)
+            if (_mainSection == CompactMainSection.Chat)
             {
                 ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
                 using (ImRaii.PushId("compact-chat-panel")) DrawCompactChatPanel();
                 var chatBottom = ImGui.GetCursorScreenPos().Y;
                 var gradientBottom = MathF.Max(gradientTop, chatBottom - style.ItemSpacing.Y - gradientInset);
-                mainColumnSelune.DrawGradient(gradientTop, gradientBottom, deltaTime);
+                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
+                _footerPartHeight = 0f;
+                _hasFooterPartHeight = true;
+            }
+            else if (_mainSection == CompactMainSection.Lightfinder)
+            {
+                ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
+                using (ImRaii.PushId("compact-lightfinder-panel")) DrawCompactLightfinderPanel();
+                var panelBottom = ImGui.GetCursorScreenPos().Y;
+                var gradientBottom = MathF.Max(gradientTop, panelBottom - style.ItemSpacing.Y - gradientInset);
+                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
                 _footerPartHeight = 0f;
                 _hasFooterPartHeight = true;
             }
             else
             {
+                RefreshPairListIfNeeded(pairSnapshot);
+                EnsurePairListUpToDate(pairSnapshot);
+
+                using (ImRaii.PushId("compact-main-controls"))
+                {
+                    _tabMenu.DrawMainControls(_windowContentWidth);
+                }
+
                 _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
 
                 ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
@@ -620,13 +684,13 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
                 var footerTop = ImGui.GetCursorScreenPos().Y;
                 var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
-                mainColumnSelune.DrawGradient(gradientTop, gradientBottom, deltaTime);
+                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
                 float pairlistEnd = ImGui.GetCursorPosY();
                 bool drewFooter;
                 using (ImRaii.PushId("optimization-summary"))
                 {
                     var downloadSummary = GetDownloadSummary();
-                    drewFooter = _optimizationSummaryCard.Draw(_currentDownloads.Count, pairSnapshot, downloadSummary);
+                    drewFooter = _optimizationSummaryCard.Draw(pairSnapshot, downloadSummary);
                 }
                 _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
                 _hasFooterPartHeight = true;
@@ -670,7 +734,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         var textPos = new Vector2(
             rectMin.X + ((buttonSize.X - textSize.X) * 0.5f),
             rectMin.Y + ((buttonSize.Y - textSize.Y) * 0.5f));
-        drawList.AddText(textPos, ImGui.GetColorU32(ImGui.GetStyle().Colors[(int)ImGuiCol.Text]), buttonLabel);
+        drawList.AddText(textPos, ImGui.GetColorU32(ImGuiCol.Text), buttonLabel);
 
         if (clicked)
         {
@@ -747,9 +811,77 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         {
             if (list)
             {
+                _compactRowMenuOpenedThisFrame = false;
                 DrawCompactPairList(_pairList);
+
+                if (!_compactRowMenuOpenedThisFrame
+                    && ImGui.IsWindowHovered()
+                    && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                {
+                    ImGui.OpenPopup("create-folder-popup");
+                }
+
+                if (ImGui.BeginPopup("create-folder-popup"))
+                {
+                    DrawCreateFolderPopup();
+                    ImGui.EndPopup();
+                }
             }
         }
+    }
+
+    private void DrawCreateFolderPopup()
+    {
+        ImGui.TextUnformatted("Create folder");
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
+
+        var create = false;
+        if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
+        {
+            create = true;
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(180f * ImGuiHelpers.GlobalScale);
+        if (ImGui.IsWindowAppearing())
+        {
+            ImGui.SetKeyboardFocusHere();
+        }
+
+        if (ImGui.InputTextWithHint("##new-folder-name", "New folder name", ref _newFolderName, 20, ImGuiInputTextFlags.EnterReturnsTrue))
+        {
+            create = true;
+        }
+
+        if (create && TryCreateFolder(_newFolderName))
+        {
+            _newFolderName = string.Empty;
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    private bool TryCreateFolder(string rawName)
+    {
+        var name = rawName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        // Reserved internal tag ids must not be used as folder names.
+        if (name is TagHandler.CustomAllTag
+            or TagHandler.CustomOnlineTag
+            or TagHandler.CustomOfflineTag
+            or TagHandler.CustomOfflineSyncshellTag
+            or TagHandler.CustomUnpairedTag
+            or TagHandler.CustomVisibleTag)
+        {
+            return false;
+        }
+
+        _tagHandler.AddPairTag(name);
+        Mediator.Publish(new RefreshUiMessage());
+        return true;
     }
 
     private void DrawCompactChatPanel()
@@ -763,7 +895,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     }
 
     private bool IsCompactChatOpen()
-        => _showCompactChat;
+        => _mainSection == CompactMainSection.Chat;
 
     private void ToggleCompactChat()
     {
@@ -772,10 +904,35 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        _showCompactChat = !_showCompactChat;
-        if (_showCompactChat)
+        _mainSection = _mainSection == CompactMainSection.Chat ? CompactMainSection.Pairs : CompactMainSection.Chat;
+        if (_mainSection == CompactMainSection.Chat)
         {
             _zoneChatUi.IsOpen = false;
+        }
+    }
+
+    private void DrawCompactLightfinderPanel()
+    {
+        float availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
+        using var panel = ImRaii.Child("compact_lightfinder_content", new Vector2(-1f, availableHeight), false);
+        if (panel)
+        {
+            _lightFinderPanel.Draw();
+        }
+    }
+
+    private bool IsCompactLightfinderOpen()
+        => _mainSection == CompactMainSection.Lightfinder;
+
+    private void ToggleCompactLightfinder()
+    {
+        _mainSection = _mainSection == CompactMainSection.Lightfinder
+            ? CompactMainSection.Pairs
+            : CompactMainSection.Lightfinder;
+        if (_mainSection == CompactMainSection.Lightfinder)
+        {
+            _zoneChatUi.IsOpen = false;
+            _lightFinderPanel.Open();
         }
     }
 
@@ -857,7 +1014,9 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             return;
         }
 
-        var obj = analysisSummary.FirstObjectWithEntries;
+        var obj = analysisSummary.Objects.TryGetValue(ObjectKind.Player, out var playerSummary)
+            ? playerSummary
+            : analysisSummary.FirstObjectWithEntries;
         if (!obj.HasEntries)
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1054,8 +1213,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 ImGui.GetWindowDrawList().AddText(iconPos, ImGui.GetColorU32(UIColors.Get("LightlessGreen")), _uiSharedService.GetIconText(FontAwesomeIcon.Wifi));
 
             nextIconX = rectMax.X + 6f;
-
-            _uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered);
+            var tooltipReady = _uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered);
 
             if (hovered)
             {
@@ -1065,7 +1223,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                     highlightColorOverride: UIColors.Get("LightlessGreen"),
                     highlightAlphaOverride: 0.2f);
 
-                if (_uiSharedService.LightlessTooltipReady("lightfinder_icon_hover", hovered))
+                if (tooltipReady)
                 {
                     UiSharedService.DrawLightlessTooltip(() =>
                     {
@@ -1123,7 +1281,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             }
 
             if (clicked)
-                _lightlessMediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+                ToggleCompactLightfinder();
         }
 
         // Warning threshold icon (next to lightfinder or UID text)
@@ -1593,6 +1751,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _animatedHeader.Dispose();
             _tabMenu.Dispose();
             _sidebarDotRenderer.Dispose();
+            _optimizationSummaryCard.Dispose();
         }
 
         base.Dispose(disposing);

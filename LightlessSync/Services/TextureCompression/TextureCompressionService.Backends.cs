@@ -1,12 +1,10 @@
-using System.Globalization;
-using System.Numerics;
 using Dalamud.Utility;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
-using Penumbra.Api.Enums;
+using System.Numerics;
 
 // 
 // OtterTex made by Ottermandias
@@ -133,6 +131,21 @@ public sealed partial class TextureCompressionService
         ScratchImage? mipChain = null;
         try
         {
+            var requestedMipLevels = GetCompressionMipLevels(preparedSource, includeMipMaps);
+            if (targetFormat is DXGIFormat.BC7UNorm
+                && requestedMipLevels != preparedSource.Meta.MipLevels
+                && TryEncodeBc7MipChainStreaming(
+                    preparedSource,
+                    requestedMipLevels,
+                    FilterFlags.ForceNonWIC | FilterFlags.SeparateAlpha,
+                    outputPath,
+                    token,
+                    ref telemetry))
+            {
+                telemetry.MipLevels = requestedMipLevels;
+                return telemetry;
+            }
+
             var mipStart = TextureProcessingTelemetry.BeginStage();
             mipChain = CreateCompressionMipChain(preparedSource, includeMipMaps, token);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.MipGeneration, mipStart);
@@ -173,7 +186,7 @@ public sealed partial class TextureCompressionService
 
         token.ThrowIfCancellationRequested();
 
-        var requestedMipLevels = CalculateRequestedMipLevels(input.Meta.Width, input.Meta.Height);
+        var requestedMipLevels = GetCompressionMipLevels(input, includeMipMaps);
         if (requestedMipLevels <= 1 || input.Meta.MipLevels == requestedMipLevels)
         {
             return null;
@@ -189,6 +202,11 @@ public sealed partial class TextureCompressionService
 
         return mipChain;
     }
+
+    private static int GetCompressionMipLevels(ScratchImage input, bool includeMipMaps)
+        => includeMipMaps
+            ? CalculateRequestedMipLevels(input.Meta.Width, input.Meta.Height)
+            : input.Meta.MipLevels;
 
     private static int CalculateRequestedMipLevels(int width, int height)
     {
@@ -319,7 +337,7 @@ public sealed partial class TextureCompressionService
                     entry.CompressedSize = null;
                     var hashForAlgo = string.IsNullOrWhiteSpace(entry.ContentHash) ? entry.Hash : entry.ContentHash;
                     entry.ContentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(hashForAlgo));
-                    entry.LastModifiedDateTicks = info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+                    entry.LastModifiedTicks = info.LastWriteTimeUtc.Ticks;
                     _fileCacheManager.RefreshFileMetadata(entry, computeProperties: false);
                 }
                 else

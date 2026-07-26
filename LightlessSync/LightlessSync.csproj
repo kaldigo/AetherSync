@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>3.1.5.0</Version>
+    <Version>3.2.0.0</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -52,6 +52,11 @@
     <PackageReference Include="Glamourer.Api" Version="2.8.0" />
     <PackageReference Include="NReco.Logging.File" Version="1.3.1" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
+    <PackageReference Include="SharpDX" Version="4.2.0" />
+    <PackageReference Include="SharpDX.D3DCompiler" Version="4.2.0" />
+    <PackageReference Include="SharpDX.Direct3D11" Version="4.2.0" />
+    <PackageReference Include="SharpDX.DXGI" Version="4.2.0" />
+    <PackageReference Include="SharpDX.Mathematics" Version="4.2.0" />
     <PackageReference Include="SonarAnalyzer.CSharp" Version="10.25.0.139117">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -99,27 +104,6 @@
     <EmbeddedResource Include="Services\TextureCompression\Shaders\BgraConvert.hlsl">
       <LogicalName>LightlessSync.Services.TextureCompression.Shaders.BgraConvert.hlsl</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\BodyDistance.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.BodyDistance.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\ProtectedSeed.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.ProtectedSeed.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\ProtectedExpand.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.ProtectedExpand.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AttributeBucketBuild.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AttributeBucketBuild.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AttributeProtection.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AttributeProtection.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AverageEdgeLength.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLength.hlsl</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Services\ModelDecimation\Shaders\AverageEdgeLengthReduce.hlsl">
-      <LogicalName>LightlessSync.Services.ModelDecimation.Shaders.AverageEdgeLengthReduce.hlsl</LogicalName>
-    </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup>
@@ -136,7 +120,6 @@
     <ProjectReference Include="..\Penumbra.Api\Penumbra.Api.csproj" />
     <ProjectReference Include="..\Penumbra.GameData\Penumbra.GameData.csproj" />
     <ProjectReference Include="..\Penumbra.String\Penumbra.String.csproj" />
-    <ProjectReference Include="..\ffxiv_pictomancy\Pictomancy\Pictomancy.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -155,9 +138,9 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>bc7f.dll</TargetPath>
     </None>
-    <None Include="lib\xuastc_ldr.dll">
+    <None Include="lib\xubc7_ldr.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <TargetPath>xuastc_ldr.dll</TargetPath>
+      <TargetPath>xubc7_ldr.dll</TargetPath>
     </None>
   </ItemGroup>
 
@@ -178,8 +161,8 @@
     <Copy SourceFiles="lib\bc7f.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\bc7f.dll')" />
   </Target>
 
-  <Target Name="CopyXuastcLdr" AfterTargets="Build">
-    <Copy SourceFiles="lib\xuastc_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xuastc_ldr.dll')" />
+  <Target Name="CopyXubc7Ldr" AfterTargets="Build">
+    <Copy SourceFiles="lib\xubc7_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xubc7_ldr.dll')" />
   </Target>
 	
 </Project>

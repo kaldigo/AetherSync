@@ -22,6 +22,7 @@ public sealed class DiagnosticsSettingsTab
         "Diagnostics Tools",
         "Storage Operations",
         "Network Operations",
+        "Incompatible Plugins",
     ];
 
     private static readonly InfoCalloutStyle _settingsCardInfoCalloutStyle = new()
@@ -47,9 +48,6 @@ public sealed class DiagnosticsSettingsTab
     private Task<string?>? _doctorTask = null;
     private string? _doctorResult = null;
     private string? _doctorStatus = null;
-
-    private string _diagnosticsOpenTreeTarget;
-    private string _diagnosticsScrollTarget;
 
     public DiagnosticsSettingsTab(SettingsContext ctx)
     {
@@ -157,6 +155,9 @@ public sealed class DiagnosticsSettingsTab
             case "Network Operations":
                 DrawNetworkOperationsSection();
                 break;
+            case "Incompatible Plugins":
+                DrawIncompatiblePluginsSection();
+                break;
         }
     }
 
@@ -172,6 +173,7 @@ public sealed class DiagnosticsSettingsTab
             "Diagnostics Tools" => UIColors.Get("LightlessPurple"),
             "Storage Operations" => UIColors.Get("LightlessYellow"),
             "Network Operations" => UIColors.Get("LightlessGreen"),
+            "Incompatible Plugins" => UIColors.Get("DimRed"),
             _ => UIColors.Get("LightlessPurple")
         };
 
@@ -254,6 +256,42 @@ public sealed class DiagnosticsSettingsTab
 
         SetCardContentStart(layout.ContentStartX);
         DrawDiagnosticsSpeedTest(layout.ContentStartX);
+
+        EndSettingsCard(title, accent, layout);
+    }
+
+    private void DrawIncompatiblePluginsSection()
+    {
+        const string title = "Incompatible Plugins";
+        var accent = UIColors.Get("DimRed");
+        var style = new SettingsCardStyle
+        {
+            BackgroundColor = new Vector4(0.13f, 0.07f, 0.08f, 0.97f),
+            HeaderBackgroundColor = new Vector4(0.42f, 0.10f, 0.13f, 0.98f),
+            BorderColor = new Vector4(0.92f, 0.31f, 0.34f, 1.0f),
+            HeaderDividerColor = new Vector4(0.76f, 0.24f, 0.26f, 1.0f),
+        };
+        var layout = BeginSettingsCard(title, style);
+
+        SetCardContentStart(layout.ContentStartX);
+        UiSharedService.TextWrapped(
+            "These plugins are known to be incompatible with syncing. Having one active suspends synced appearances.");
+        ImGuiHelpers.ScaledDummy(6);
+
+        var names = _ctx.IncompatiblePluginService.CurrentIncompatiblePluginNames;
+        if (names.Count == 0)
+        {
+            SetCardContentStart(layout.ContentStartX);
+            UiSharedService.ColorTextWrapped("No incompatible plugins are currently listed.", UIColors.Get("LightlessGreen"));
+        }
+        else
+        {
+            foreach (var name in names)
+            {
+                SetCardContentStart(layout.ContentStartX);
+                ImGui.BulletText(name);
+            }
+        }
 
         EndSettingsCard(title, accent, layout);
     }
@@ -1062,8 +1100,8 @@ public sealed class DiagnosticsSettingsTab
                 var rebuildResult = await _ctx.FileCacheManager.RebuildFromCacheFolderAsync(rebuildProgress).ConfigureAwait(false);
 
                 sb.AppendLine("--- Before Deletion ---");
-                sb.AppendLine($"FileCache.csv Size: {UiSharedService.ByteToString(rebuildResult.OldFileSize)} ({rebuildResult.OldFileSize} bytes)");
-                sb.AppendLine($"FileCache.csv Entries: {rebuildResult.OldEntryCount}");
+                sb.AppendLine($"FileCache.db Size: {UiSharedService.ByteToString(rebuildResult.OldFileSize)} ({rebuildResult.OldFileSize} bytes)");
+                sb.AppendLine($"FileCache.db Entries: {rebuildResult.OldEntryCount}");
                 sb.AppendLine();
 
                 if (rebuildResult.Success)
@@ -1192,19 +1230,5 @@ public sealed class DiagnosticsSettingsTab
     {
         AddSettingsCardSectionSpacing(contentStartX);
         InfoCallout.Draw("INFO", sections, UIColors.Get("LightlessPurpleActive"), contentWidth, _settingsCardInfoCalloutStyle);
-    }
-
-    private static void DrawNestedToggleRow(float contentStartX, string id, string label, ref bool value, Action<bool> onChanged)
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        ImGui.SetCursorPosX(contentStartX);
-        if (UiSharedService.ToggleSwitch(id, ref value))
-        {
-            onChanged(value);
-        }
-
-        ImGui.SameLine(0f, 10f * scale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
     }
 }

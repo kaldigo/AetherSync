@@ -22,6 +22,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private long _currentFileProgress = 0;
     private CancellationTokenSource _scanCancellationTokenSource = new();
     private readonly Lock _scanGate = new();
+    private Task? _scanTask;
     private bool _scanWorkerRunning;
     private bool _scanRerunPending;
     private bool _scanRequestedBeforeCacheReady;
@@ -32,6 +33,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private readonly WatcherChangeQueue _penumbraChanges = new();
     private readonly WatcherChangeQueue _lightlessChanges = new();
     private bool _startupInitialized;
+    private int _disposeState;
     private static readonly TimeSpan ScanDuplicateSuppressWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan StartupDuplicateSuppressDuration = TimeSpan.FromSeconds(10);
     public static readonly IImmutableList<string> AllowedFileExtensions = [".mdl", ".tex", ".mtrl", ".tmb", ".pap", ".avfx", ".atex", ".sklb", ".eid", ".phyb", ".pbd", ".scd", ".skp", ".shpk", ".kdb"];
@@ -81,10 +83,11 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _ = cancellationToken;
         StopMonitoring();
-        return Task.CompletedTask;
+        await StopScanAsync().ConfigureAwait(false);
     }
 
     public long CurrentFileProgress => _currentFileProgress;
@@ -102,6 +105,11 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         bool runPendingScan;
         lock (_scanGate)
         {
+            if (_disposeState != 0)
+            {
+                return;
+            }
+
             runPendingScan = _scanRequestedBeforeCacheReady;
             _scanRequestedBeforeCacheReady = false;
         }
@@ -461,7 +469,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             }
 
             if (anyCsvChange)
-                _fileDbManager.RequestCsvCheckpoint();
+                _fileDbManager.RequestCheckpoint();
         }
     }
 
@@ -505,7 +513,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             if (rewritten.Equals(normalized, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            entity.ResolvedFilepath = rewritten;
+            entity.SetResolvedFilePath(rewritten);
             _fileDbManager.RefreshFileMetadata(entity);
             updated++;
         }
@@ -564,6 +572,11 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         lock (_scanGate)
         {
+            if (_disposeState != 0)
+            {
+                return;
+            }
+
             var now = DateTime.UtcNow;
             if (_scanWorkerRunning)
             {
@@ -583,9 +596,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             _scanWorkerRunning = true;
             _scanRerunPending = false;
             _scanStartedUtc = now;
+            _scanTask = Task.Run(RunQueuedScansAsync);
         }
-
-        _ = Task.Run(RunQueuedScansAsync);
     }
 
     private async Task RunQueuedScansAsync()
@@ -594,8 +606,19 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         {
             while (true)
             {
-                _scanCancellationTokenSource = _scanCancellationTokenSource?.CancelRecreate() ?? new CancellationTokenSource();
-                await RunSingleFullScanAsync(_scanCancellationTokenSource.Token).ConfigureAwait(false);
+                CancellationToken token;
+                lock (_scanGate)
+                {
+                    if (_disposeState != 0)
+                    {
+                        return;
+                    }
+
+                    _scanCancellationTokenSource = _scanCancellationTokenSource.CancelRecreate();
+                    token = _scanCancellationTokenSource.Token;
+                }
+
+                await RunSingleFullScanAsync(token).ConfigureAwait(false);
 
                 lock (_scanGate)
                 {
@@ -655,7 +678,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         scanThread.Start();
         while (scanThread.IsAlive)
         {
-            await Task.Delay(250, token).ConfigureAwait(false);
+            await Task.Delay(250).ConfigureAwait(false);
         }
 
         TotalFiles = 0;
@@ -670,20 +693,49 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         HaltScanLocks.Clear();
     }
 
+    private async Task StopScanAsync()
+    {
+        Task? scanTask;
+        lock (_scanGate)
+        {
+            _scanRerunPending = false;
+            _scanCancellationTokenSource.Cancel();
+            scanTask = _scanTask;
+        }
+
+        if (scanTask is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await scanTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping cache scan
+        }
+    }
+
     protected override void Dispose(bool disposing)
     {
+        if (!disposing || Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            base.Dispose(disposing);
+            return;
+        }
+
         base.Dispose(disposing);
         // Disposing of file system watchers
         PenumbraWatcher?.Dispose();
         LightlessWatcher?.Dispose();
 
         // Disposing of cancellation token sources
-        _scanCancellationTokenSource?.CancelDispose();
-        _scanCancellationTokenSource?.Dispose();
+        StopScanAsync().GetAwaiter().GetResult();
+        _scanCancellationTokenSource.Dispose();
         _penumbraFswCts?.CancelDispose();
-        _penumbraFswCts?.Dispose();
         _lightlessFswCts?.CancelDispose();
-        _lightlessFswCts?.Dispose();
     }
 
     private void FullFileScan(CancellationToken ct)
@@ -869,7 +921,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 _fileDbManager.RemoveHashedFile(entity.Hash, entity.PrefixedFilePath);
             }
 
-            _fileDbManager.RequestCsvCheckpoint();
+            _fileDbManager.RequestCheckpoint();
         }
 
         Logger.LogTrace("Scanner validated existing db files");

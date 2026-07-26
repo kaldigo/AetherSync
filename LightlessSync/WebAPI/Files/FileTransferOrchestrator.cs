@@ -1,6 +1,6 @@
-﻿using LightlessSync.LightlessConfiguration;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Routes;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
@@ -10,7 +10,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
-using System.Reflection;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -21,13 +20,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _lightlessConfig;
     private readonly List<FileTransfer> _forbiddenTransfers = [];
     private readonly Lock _forbiddenTransfersLock = new();
-    private readonly Lock _semaphoreModificationLock = new();
     private readonly TokenProvider _tokenProvider;
 
-    private int _availableDownloadSlots;
-    private SemaphoreSlim _downloadSemaphore;
+    private readonly DownloadTransferScheduler _downloadScheduler;
 
-    private int CurrentlyUsedDownloadSlots => _availableDownloadSlots - _downloadSemaphore.CurrentCount;
+    private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
     public FileTransferOrchestrator(
         ILogger<FileTransferOrchestrator> logger,
@@ -42,8 +39,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
-        _availableDownloadSlots = Math.Max(1, lightlessConfig.Current.ParallelDownloads);
-        _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
+        _downloadScheduler = new DownloadTransferScheduler(Math.Max(1, lightlessConfig.Current.ParallelDownloads));
 
         Mediator.Subscribe<ConnectedMessage>(this, msg =>
         {
@@ -69,10 +65,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool SupportsAscfChunkUpload => FileTransfers.SupportsAscfChunkUpload;
     public int AscfUploadChunkSizeBytes => FileTransfers.AscfUploadChunkSizeBytes;
     public long MaxUploadSizeBytes => FileTransfers.MaxUploadSizeBytes;
-    public bool SupportsXuastcDerivedDownload => FileTransfers.SupportsXuastcDerivedDownload;
-    public string XuastcDerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.XuastcDerivedProfile)
-        ? LightlessFiles.DerivedXuastcDefaultProfile
-        : FileTransfers.XuastcDerivedProfile;
+    public bool SupportsXubc7DerivedDownload => FileTransfers.SupportsXubc7DerivedDownload;
+    public string Xubc7DerivedProfile => string.IsNullOrWhiteSpace(FileTransfers.Xubc7DerivedProfile)
+        ? LightlessFiles.DerivedXubc7DefaultProfile
+        : FileTransfers.Xubc7DerivedProfile;
 
     public int ForbiddenTransferCount
     {
@@ -111,8 +107,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             ["supportsAscfChunkUpload"] = SupportsAscfChunkUpload,
             ["ascfUploadChunkSizeBytes"] = AscfUploadChunkSizeBytes,
             ["maxUploadSizeBytes"] = MaxUploadSizeBytes,
-            ["supportsXuastcDerivedDownload"] = SupportsXuastcDerivedDownload,
-            ["xuastcDerivedProfile"] = XuastcDerivedProfile,
+            ["supportsXubc7DerivedDownload"] = SupportsXubc7DerivedDownload,
+            ["xubc7DerivedProfile"] = Xubc7DerivedProfile,
             ["downloadLimitPerSlotBytesPerSecond"] = DownloadLimitPerSlot(),
         };
     }
@@ -202,41 +198,20 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// </summary>
     public void ReleaseDownloadSlot()
     {
-        try
-        {
-            _downloadSemaphore.Release();
-            Mediator.Publish(new DownloadLimitChangedMessage());
-        }
-        catch (SemaphoreFullException)
-        {
-            // ignore
-        }
+        _downloadScheduler.Release();
+        Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
-    /// <summary>
-    /// Wait for an available download slot asyncronously
-    /// </summary>
-    /// <param name="token">Cancellation Token</param>
-    /// <returns>Task of the slot</returns>
-    public async Task WaitForDownloadSlotAsync(CancellationToken token)
+    /// <summary> waits for a download slot with priority and fair session scheduling </summary>
+    /// <param name="sessionId">stable identifier for the active download session</param>
+    /// <param name="priority">priority assigned to the transfer</param>
+    /// <param name="token">cancellation token</param>
+    public async Task WaitForDownloadSlotAsync(Guid sessionId, DownloadPriority priority, CancellationToken token)
     {
-        lock (_semaphoreModificationLock)
-        {
-            var desired = Math.Max(1, _lightlessConfig.Current.ParallelDownloads);
+        _downloadScheduler.SetMaxSlots(Math.Max(1, _lightlessConfig.Current.ParallelDownloads));
 
-            if (_availableDownloadSlots != desired &&
-                _availableDownloadSlots == _downloadSemaphore.CurrentCount)
-            {
-                _availableDownloadSlots = desired;
+        await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
 
-                var old = _downloadSemaphore;
-                _downloadSemaphore = new SemaphoreSlim(_availableDownloadSlots, _availableDownloadSlots);
-
-                try { old.Dispose(); } catch { /* ignore */ }
-            }
-        }
-
-        await _downloadSemaphore.WaitAsync(token).ConfigureAwait(false);
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
@@ -264,7 +239,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             Logger.LogWarning(
                 "Calculated Bandwidth Limit is negative, returning Infinity: {value}, usedSlots={usedSlots}, limit={limit}, avail={avail}, currentCount={count}",
-                divided, usedSlots, limit, _availableDownloadSlots, _downloadSemaphore.CurrentCount);
+                divided, usedSlots, limit, _downloadScheduler.MaxSlots, _downloadScheduler.AvailableSlots);
             return long.MaxValue;
         }
 
@@ -389,15 +364,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             }
 
-            if (requestMessage.Content is JsonContent jsonContent)
+            if (Logger.IsEnabled(LogLevel.Debug))
             {
-                // log content for debugging
-                var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
-                Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
-            }
-            else
-            {
-                Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri);
+                if (requestMessage.Content is JsonContent jsonContent)
+                {
+                    var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
+                    Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri, content);
+                }
+                else
+                {
+                    Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri);
+                }
             }
 
             try
@@ -448,5 +425,19 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             current = current.InnerException;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Dispose the orchestrator and release resources
+    /// </summary>
+    /// <param name="disposing"></param>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _downloadScheduler.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }

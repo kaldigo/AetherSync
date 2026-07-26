@@ -17,6 +17,7 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     private readonly CancellationTokenSource _cleanupCts = new();
     private readonly Lock _stateLock = new();
     private readonly HashSet<Guid> _activeCollections = [];
+    private Task? _cleanupTask;
     private readonly int _hostProcessId = Environment.ProcessId;
     private readonly DateTime _hostProcessStartedAtUtc = GetHostProcessStartedAtUtc();
     private int _cleanupStarted;
@@ -44,10 +45,16 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
     }
 
     public Task StopAsync(CancellationToken cancellationToken)
+        => StopCleanupAsync(cancellationToken);
+
+    private async Task StopCleanupAsync(CancellationToken cancellationToken)
     {
         TouchActiveCurrentProcessEntries();
-        _cleanupCts.Cancel();
-        return Task.CompletedTask;
+        await _cleanupCts.CancelAsync().ConfigureAwait(false);
+        if (_cleanupTask is not null)
+        {
+            await _cleanupTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public void Register(Guid id)
@@ -110,27 +117,29 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         if (Interlocked.Exchange(ref _cleanupStarted, 1) == 1)
             return;
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(StartupPruneDelay, _cleanupCts.Token).ConfigureAwait(false);
-                PrunePreviousHostEntries();
+        _cleanupTask = RunCleanupLoopAsync(_cleanupCts.Token);
+    }
 
-                while (!_cleanupCts.IsCancellationRequested)
-                {
-                    await Task.Delay(CleanupDelay, _cleanupCts.Token).ConfigureAwait(false);
-                    await RunPeriodicCleanupAsync(_cleanupCts.Token).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException)
+    private async Task RunCleanupLoopAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(StartupPruneDelay, token).ConfigureAwait(false);
+            PrunePreviousHostEntries();
+
+            while (!token.IsCancellationRequested)
             {
+                await Task.Delay(CleanupDelay, token).ConfigureAwait(false);
+                await RunPeriodicCleanupAsync(token).ConfigureAwait(false);
             }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Error cleaning orphaned temp collections");
-            }
-        });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Error cleaning orphaned temp collections");
+        }
     }
 
     private async Task RunPeriodicCleanupAsync(CancellationToken token)
@@ -353,13 +362,14 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (!disposing)
         {
-            TouchActiveCurrentProcessEntries();
-            _cleanupCts.Cancel();
-            _cleanupCts.Dispose();
+            base.Dispose(disposing);
+            return;
         }
 
+        StopCleanupAsync(CancellationToken.None).GetAwaiter().GetResult();
+        _cleanupCts.Dispose();
         base.Dispose(disposing);
     }
 

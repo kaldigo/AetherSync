@@ -1,5 +1,5 @@
-using Dalamud.Game.ClientState.Objects.Types;
 using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto;
 using LightlessSync.API.Dto.Chat;
@@ -19,12 +19,12 @@ public partial class ApiController
         CharacterData data,
         List<UserData> visibleCharacters)
     {
-        if (!IsConnected) return false;
+        var recipients = new List<UserData>(visibleCharacters);
+        if (!IsConnected || !_runtimeCompatibility.FilterRecipients(recipients)) return false;
 
         try
         {
-            await PushCharacterDataInternal(data, [.. visibleCharacters]).ConfigureAwait(false);
-            return true;
+            return await PushCharacterDataInternal(data, recipients).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -97,6 +97,12 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<IReadOnlyList<UserBlacklistDto>>(nameof(UserGetBlacklistedUsers)).ConfigureAwait(false);
     }
 
+    public async Task<SignedIncompatiblePluginListDto> GetIncompatiblePlugins(string nonce)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<SignedIncompatiblePluginListDto>(nameof(GetIncompatiblePlugins), nonce).ConfigureAwait(false);
+    }
+
     public async Task TryUserBlacklistByHashedCid(string targetHashedCid)
     {
         if (!IsConnected || _lightlessHub is null) return;
@@ -138,6 +144,30 @@ public partial class ApiController
         return await _lightlessHub!.InvokeAsync<List<UserFullPairDto>>(nameof(UserGetPairedClients)).ConfigureAwait(false);
     }
 
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(TemporarySyncClaimDto dto)
+        => TemporarySyncUpdateClaims(dto, CancellationToken.None);
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncUpdateClaims(
+        TemporarySyncClaimDto dto,
+        CancellationToken cancellationToken)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncUpdateClaims), dto, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(TemporarySyncSource source)
+        => TemporarySyncClearClaims(source, CancellationToken.None);
+
+    public async Task<IReadOnlyList<TemporarySyncPairDto>> TemporarySyncClearClaims(
+        TemporarySyncSource source,
+        CancellationToken cancellationToken)
+    {
+        CheckConnection();
+        return await _lightlessHub!.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
+            nameof(TemporarySyncClearClaims), source, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<UserProfileDto> UserGetProfile(UserDto dto)
     {
         if (!IsConnected) return new UserProfileDto(dto.User, Disabled: false, IsNSFW: null, ProfilePictureBase64: null, Description: null, BannerPictureBase64: null, Tags: null);
@@ -151,37 +181,26 @@ public partial class ApiController
     }
 
     public async Task UserPushData(UserCharaDataMessageDto dto)
-    {
-        try
-        {
-            await _lightlessHub!.InvokeAsync(nameof(UserPushData), dto).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Failed to Push character data");
-        }
-    }
+        => _ = await TryUserPushDataAsync(dto).ConfigureAwait(false);
 
     public async Task PairPushVisualDelta(PairOutboundDto<PairVisualDeltaDto> dto)
-    {
-        await _lightlessHub!.InvokeAsync(nameof(PairPushVisualDelta), dto).ConfigureAwait(false);
-    }
+        => _ = await TryPushPairSyncPayloadAsync(nameof(PairPushVisualDelta), dto.Recipients, dto).ConfigureAwait(false);
 
     public async Task PairPushVisualSingle(PairOutboundDto<PairVisualDeltaDto> dto)
-    {
-        await _lightlessHub!.InvokeAsync(nameof(PairPushVisualSingle), dto).ConfigureAwait(false);
-    }
+        => _ = await TryPushPairSyncPayloadAsync(nameof(PairPushVisualSingle), dto.Recipients, dto).ConfigureAwait(false);
 
     public async Task PairPushModDelta(UserModDataMessageDto dto)
-    {
-        await _lightlessHub!.InvokeAsync(nameof(PairPushModDelta), dto).ConfigureAwait(false);
-    }
+        => _ = await TryPushPairSyncPayloadAsync(nameof(PairPushModDelta), dto.Recipients, dto).ConfigureAwait(false);
 
     public async Task<bool> TryPairPushVisualSingle(PairOutboundDto<PairVisualDeltaDto> dto)
     {
         try
         {
-            await PairPushVisualSingle(dto).ConfigureAwait(false);
+            if (!await TryPushPairSyncPayloadAsync(nameof(PairPushVisualSingle), dto.Recipients, dto).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             if (dto.Payload.TryGetSingleEntry(out var entry) && entry is not null)
             {
                 Logger.LogInformation(
@@ -216,7 +235,11 @@ public partial class ApiController
     {
         try
         {
-            await PairPushVisualDelta(dto).ConfigureAwait(false);
+            if (!await TryPushPairSyncPayloadAsync(nameof(PairPushVisualDelta), dto.Recipients, dto).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             Logger.LogInformation(
                 "Pushing pair visual batch with {entries} entries to {count} users",
                 dto.Payload.Entries.Count,
@@ -239,7 +262,11 @@ public partial class ApiController
     {
         try
         {
-            await PairPushModDelta(dto).ConfigureAwait(false);
+            if (!await TryPushPairSyncPayloadAsync(nameof(PairPushModDelta), dto.Recipients, dto).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             var replacementCount = 0;
             foreach (var replacements in dto.ModData.FileReplacements.Values)
             {
@@ -395,7 +422,7 @@ public partial class ApiController
         await _lightlessHub!.InvokeAsync(nameof(UserUpdateDefaultPermissions), defaultPermissionsDto).ConfigureAwait(false);
     }
 
-    private async Task PushCharacterDataInternal(
+    private async Task<bool> PushCharacterDataInternal(
         CharacterData character,
         List<UserData> visibleCharacters)
     {
@@ -419,7 +446,32 @@ public partial class ApiController
             Logger.LogDebug("Attaching Census Data: {data}", censusDto);
         }
 
-        await UserPushData(new UserCharaDataMessageDto(visibleCharacters, character, censusDto)).ConfigureAwait(false);
+        return await TryUserPushDataAsync(new UserCharaDataMessageDto(visibleCharacters, character, censusDto)).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryUserPushDataAsync(UserCharaDataMessageDto dto)
+    {
+        try
+        {
+            return await TryPushPairSyncPayloadAsync(nameof(UserPushData), dto.Recipients, dto).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to Push character data");
+            return false;
+        }
+    }
+
+    private async Task<bool> TryPushPairSyncPayloadAsync<T>(string method, List<UserData> recipients, T payload)
+        where T : notnull
+    {
+        if (!_runtimeCompatibility.FilterRecipients(recipients))
+        {
+            return false;
+        }
+
+        await _lightlessHub!.InvokeAsync(method, payload).ConfigureAwait(false);
+        return true;
     }
 
     private static bool IsMissingHubRoute(Exception ex)

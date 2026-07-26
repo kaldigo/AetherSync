@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging;
 using LightlessSync.UI.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -1559,7 +1560,7 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
             List<ChatMessageEntry> restoredMessages = new(persistedMessages.Count);
             foreach (PersistedChatMessage persistedMessage in persistedMessages)
             {
-                if (!TryBuildRestoredMessage(entry.Key, persistedMessage, out ChatMessageEntry restoredMessage))
+                if (!TryBuildRestoredMessage(entry.Key, persistedMessage, out ChatMessageEntry? restoredMessage))
                 {
                     continue;
                 }
@@ -1683,9 +1684,9 @@ public sealed class ZoneChatService : DisposableMediatorSubscriberBase, IHostedS
         }
     }
 
-    private static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage persistedMessage, out ChatMessageEntry restoredMessage)
+    private static bool TryBuildRestoredMessage(string channelKey, PersistedChatMessage persistedMessage, [NotNullWhen(true)] out ChatMessageEntry? restoredMessage)
     {
-        restoredMessage = default;
+        restoredMessage = null;
         string messageText = persistedMessage.Message;
         DateTime sentAtUtc = persistedMessage.SentAtUtc;
         if (string.IsNullOrWhiteSpace(messageText) && persistedMessage.LegacyPayload is { } legacy)

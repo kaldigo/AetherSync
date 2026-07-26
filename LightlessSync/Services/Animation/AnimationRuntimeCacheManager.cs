@@ -260,8 +260,9 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
             try
             {
+                using var stream = OpenSnapshotReadStream(_snapshotPath);
                 var snapshot = JsonSerializer.Deserialize<AnimationRuntimeCacheSnapshot>(
-                    File.ReadAllText(_snapshotPath),
+                    stream,
                     AnimationCacheUtility.ReadJsonSerializerOptions);
                 if (snapshot != null && snapshot.Version == SnapshotVersion)
                     return AnimationCacheUtility.NormalizeSnapshot(snapshot);
@@ -278,8 +279,9 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
             try
             {
+                using var stream = OpenSnapshotReadStream(_snapshotBakPath);
                 var backupSnapshot = JsonSerializer.Deserialize<AnimationRuntimeCacheSnapshot>(
-                    File.ReadAllText(_snapshotBakPath),
+                    stream,
                     AnimationCacheUtility.ReadJsonSerializerOptions);
                 if (backupSnapshot != null && backupSnapshot.Version == SnapshotVersion)
                     return AnimationCacheUtility.NormalizeSnapshot(backupSnapshot);
@@ -372,8 +374,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                     StringComparer.OrdinalIgnoreCase),
             };
 
-            var json = JsonSerializer.Serialize(snapshot, AnimationCacheUtility.SnapshotWriteJsonSerializerOptions);
-
             lock (_snapshotLock)
             {
                 var directory = Path.GetDirectoryName(_snapshotPath);
@@ -381,7 +381,19 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                     Directory.CreateDirectory(directory);
 
                 var tempPath = _snapshotPath + ".tmp";
-                File.WriteAllText(tempPath, json);
+                using (var stream = new FileStream(
+                           tempPath,
+                           FileMode.Create,
+                           FileAccess.Write,
+                           FileShare.None,
+                           64 * 1024,
+                           FileOptions.SequentialScan))
+                {
+                    JsonSerializer.Serialize(
+                        stream,
+                        snapshot,
+                        AnimationCacheUtility.SnapshotWriteJsonSerializerOptions);
+                }
 
                 if (File.Exists(_snapshotPath))
                     File.Copy(_snapshotPath, _snapshotBakPath, overwrite: true);
@@ -463,21 +475,22 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     private static CachedPapMetadataCacheEntry NormalizePapMetadataEntry(CachedPapMetadataCacheEntry entry)
     {
-        var clone = ClonePapMetadataEntry(entry);
-        if (clone.LastSeenUtc == default)
-            clone.LastSeenUtc = DateTime.UtcNow;
+        if (entry.LastSeenUtc == default)
+            entry.LastSeenUtc = DateTime.UtcNow;
 
-        return clone;
+        return entry;
     }
 
     private static CachedSkeletonCapabilityCacheEntry NormalizeSkeletonCapabilityEntry(CachedSkeletonCapabilityCacheEntry entry)
     {
-        var clone = CloneSkeletonCapabilityEntry(entry);
-        if (clone.LastSeenUtc == default)
-            clone.LastSeenUtc = DateTime.UtcNow;
+        if (entry.LastSeenUtc == default)
+            entry.LastSeenUtc = DateTime.UtcNow;
 
-        return clone;
+        return entry;
     }
+
+    private static FileStream OpenSnapshotReadStream(string path)
+        => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
 
     private static CachedPapMetadataCacheEntry ClonePapMetadataEntry(CachedPapMetadataCacheEntry entry)
         => new()

@@ -1,4 +1,3 @@
-using System.Buffers;
 using Microsoft.Extensions.Logging;
 using OtterTex;
 using LightlessSync.Services.GpuProcessing;
@@ -76,6 +75,9 @@ public sealed partial class TextureDownscaleService
             headerInfo = TryReadTexHeader(sourcePath, out var header)
                 ? header
                 : (TexHeaderInfo?)null;
+            await using var memoryLease = await _memoryLimiter
+                .AcquireAsync(EstimateTextureWorkingSetBytes(sourcePath, headerInfo), cancellationToken)
+                .ConfigureAwait(false);
             var performanceConfig = _playerPerformanceConfigService.Current;
             targetMaxDimension = ResolveTargetMaxDimension();
             onlyDownscaleUncompressed = performanceConfig.OnlyDownscaleUncompressedTextures;
@@ -280,37 +282,17 @@ public sealed partial class TextureDownscaleService
                     var usedDirectCpuSource = false;
                     if (TextureDirectColorHelper.IsDirect32BitFormat(sourceFormat))
                     {
-                        const int bytesPerPixel = 4;
-                        var requiredLength = checked(width * height * bytesPerPixel);
-                        var directOwner = ArrayPool<byte>.Shared.Rent(requiredLength);
-                        try
-                        {
-                            var directBuffer = directOwner.AsSpan(0, requiredLength);
-                            var sourceImage = sourceScratch.GetImage(0, 0, 0);
-                            if (!TextureDirectColorHelper.TryCopyToContiguousRgbaBytes(
-                                    sourceImage.Pixels,
-                                    sourceImage.RowPitch,
-                                    width,
-                                    height,
-                                    sourceFormat,
-                                    directBuffer))
-                            {
-                                throw new InvalidOperationException($"Failed to read direct 32 bit index source format {sourceFormat}.");
-                            }
-
-                            resizedScratch = IndexDownscaler.DownscaleToScratch(
-                                directBuffer,
-                                width,
-                                height,
-                                targetSize.width,
-                                targetSize.height,
-                                BlockMultiple);
-                            usedDirectCpuSource = true;
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(directOwner);
-                        }
+                        var sourceImage = sourceScratch.GetImage(0, 0, 0);
+                        resizedScratch = IndexDownscaler.DownscaleToScratch(
+                            sourceImage.Pixels,
+                            sourceImage.RowPitch,
+                            sourceFormat,
+                            width,
+                            height,
+                            targetSize.width,
+                            targetSize.height,
+                            BlockMultiple);
+                        usedDirectCpuSource = true;
                     }
                     else
                     {
@@ -428,5 +410,26 @@ public sealed partial class TextureDownscaleService
     {
         await using var compressionLease = await _compressionLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
         return await action().ConfigureAwait(false);
+    }
+
+    private static long EstimateTextureWorkingSetBytes(string sourcePath, TexHeaderInfo? header)
+    {
+        long sourceBytes;
+        try
+        {
+            sourceBytes = new FileInfo(sourcePath).Length;
+        }
+        catch
+        {
+            sourceBytes = 0;
+        }
+
+        return header is { } info
+            ? TextureProcessingMemory.EstimateWorkingSetBytes(
+                info.Width,
+                info.Height,
+                Math.Max(1, (int)info.Depth),
+                sourceBytes)
+            : Math.Clamp(sourceBytes, 1, TextureProcessingMemory.BudgetBytes);
     }
 }

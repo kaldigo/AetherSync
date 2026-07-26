@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility;
 using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Services;
@@ -20,19 +21,19 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly UiSharedService _uiSharedService;
+    private readonly ImageAssetService _imageAssets;
     private Vector2 _lastMainPos = Vector2.Zero;
     private Vector2 _lastMainSize = Vector2.Zero;
-    private byte[] _lastProfilePicture = [];
-    private byte[] _lastSupporterPicture = [];
     private Pair? _pair;
-    private IDalamudTextureWrap? _supporterTextureWrap;
-    private IDalamudTextureWrap? _textureWrap;
 
     public PopoutProfileUi(ILogger<PopoutProfileUi> logger, LightlessMediator mediator, UiSharedService uiBuilder,
         ServerConfigurationManager serverManager, LightlessConfigService lightlessConfigService,
-        LightlessProfileManager lightlessProfileManager, PairUiService pairUiService, PerformanceCollectorService performanceCollectorService) : base(logger, mediator, "###LightlessSyncPopoutProfileUI", performanceCollectorService)
+        LightlessProfileManager lightlessProfileManager, PairUiService pairUiService,
+        PerformanceCollectorService performanceCollectorService, ImageAssetService imageAssets)
+        : base(logger, mediator, "###LightlessSyncPopoutProfileUI", performanceCollectorService)
     {
         _uiSharedService = uiBuilder;
+        _imageAssets = imageAssets;
         _serverManager = serverManager;
         _lightlessProfileManager = lightlessProfileManager;
         _pairUiService = pairUiService;
@@ -42,12 +43,6 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
         {
             IsOpen = msg.Pair != null;
             _pair = msg.Pair;
-            _lastProfilePicture = [];
-            _lastSupporterPicture = [];
-            _textureWrap?.Dispose();
-            _textureWrap = null;
-            _supporterTextureWrap?.Dispose();
-            _supporterTextureWrap = null;
         });
 
         Mediator.Subscribe<CompactUiChange>(this, (msg) =>
@@ -88,23 +83,10 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
 
             var lightlessProfile = _lightlessProfileManager.GetLightlessUserProfile(_pair.UserData);
 
-            if (_textureWrap == null || !lightlessProfile.ImageData.Value.SequenceEqual(_lastProfilePicture))
-            {
-                _textureWrap?.Dispose();
-                _lastProfilePicture = lightlessProfile.ImageData.Value;
-                _textureWrap = _uiSharedService.LoadImage(_lastProfilePicture);
-            }
-
-            if (_supporterTextureWrap == null || !lightlessProfile.SupporterImageData.Value.SequenceEqual(_lastSupporterPicture))
-            {
-                _supporterTextureWrap?.Dispose();
-                _supporterTextureWrap = null;
-                if (!string.IsNullOrEmpty(lightlessProfile.Base64SupporterPicture))
-                {
-                    _lastSupporterPicture = lightlessProfile.SupporterImageData.Value;
-                    _supporterTextureWrap = _uiSharedService.LoadImage(_lastSupporterPicture);
-                }
-            }
+            IDalamudTextureWrap? texture = _imageAssets.GetTexture(lightlessProfile.ProfileImage);
+            IDalamudTextureWrap? supporterTexture = _imageAssets.GetTexture(lightlessProfile.SupporterImage);
+            if (texture is null)
+                return;
 
             var drawList = ImGui.GetWindowDrawList();
             var rectMin = drawList.GetClipRectMin();
@@ -161,7 +143,7 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
             }
 
             ImGui.Separator();
-            var font = _uiSharedService.GameFont.Push();
+            using var font = _uiSharedService.GameFont.Push();
             var remaining = ImGui.GetWindowContentRegionMax().Y - ImGui.GetCursorPosY();
             var descText = lightlessProfile.Description;
             var textSize = ImGui.CalcTextSize(descText, wrapWidth: 256f * ImGuiHelpers.GlobalScale);
@@ -172,21 +154,19 @@ public class PopoutProfileUi : WindowMediatorSubscriberBase
                 textSize = ImGui.CalcTextSize(descText + $"...{Environment.NewLine}[Open Full Profile for complete description]", wrapWidth: 256f * ImGuiHelpers.GlobalScale);
             }
             UiSharedService.TextWrapped(trimmed ? descText + $"...{Environment.NewLine}[Open Full Profile for complete description]" : lightlessProfile.Description);
-            font.Dispose();
-
             var padding = ImGui.GetStyle().WindowPadding.X / 2;
-            bool tallerThanWide = _textureWrap.Height >= _textureWrap.Width;
-            var stretchFactor = tallerThanWide ? 256f * ImGuiHelpers.GlobalScale / _textureWrap.Height : 256f * ImGuiHelpers.GlobalScale / _textureWrap.Width;
-            var newWidth = _textureWrap.Width * stretchFactor;
-            var newHeight = _textureWrap.Height * stretchFactor;
+            bool tallerThanWide = texture.Height >= texture.Width;
+            var stretchFactor = tallerThanWide ? 256f * ImGuiHelpers.GlobalScale / texture.Height : 256f * ImGuiHelpers.GlobalScale / texture.Width;
+            var newWidth = texture.Width * stretchFactor;
+            var newHeight = texture.Height * stretchFactor;
             var remainingWidth = (256f * ImGuiHelpers.GlobalScale - newWidth) / 2f;
             var remainingHeight = (256f * ImGuiHelpers.GlobalScale - newHeight) / 2f;
-            drawList.AddImage(_textureWrap.Handle, new Vector2(rectMin.X + padding + remainingWidth, rectMin.Y + spacing.Y + imagePos.Y + remainingHeight),
+            drawList.AddImage(texture.Handle, new Vector2(rectMin.X + padding + remainingWidth, rectMin.Y + spacing.Y + imagePos.Y + remainingHeight),
                 new Vector2(rectMin.X + padding + remainingWidth + newWidth, rectMin.Y + spacing.Y + imagePos.Y + remainingHeight + newHeight));
-            if (_supporterTextureWrap != null)
+            if (supporterTexture != null)
             {
                 const float iconSize = 38;
-                drawList.AddImage(_supporterTextureWrap.Handle,
+                drawList.AddImage(supporterTexture.Handle,
                     new Vector2(rectMax.X - iconSize - spacing.X, rectMin.Y + (textPos / 2) - (iconSize / 2)),
                     new Vector2(rectMax.X - spacing.X, rectMin.Y + iconSize + (textPos / 2) - (iconSize / 2)));
             }

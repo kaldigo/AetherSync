@@ -10,15 +10,16 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Channels;
 
 namespace LightlessSync.WebAPI;
@@ -70,11 +71,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
     private readonly PairManager _pairManager;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly PairPauseService _pauseService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
     private readonly LightlessConfigService _lightlessConfigService;
-    private readonly HttpClient _httpClient;
     private readonly Channel<InboundDispatchItem> _inboundDispatchChannel = Channel.CreateUnbounded<InboundDispatchItem>(new UnboundedChannelOptions()
     {
         SingleReader = true,
@@ -82,12 +83,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     });
     private readonly InboundShard[] _pairInboundShards = [.. Enumerable.Range(0, PairInboundShardCount).Select(static _ => new InboundShard())];
     private readonly InboundShard[] _groupInboundShards = [.. Enumerable.Range(0, GroupInboundShardCount).Select(static _ => new InboundShard())];
+    private readonly InboundShard[] _inboundShards;
     private readonly ConcurrentDictionary<string, long> _groupDeleteSequenceByGid = new(StringComparer.Ordinal);
     private readonly Lock _inboundDispatchLock = new();
     private readonly ReaderWriterLockSlim _inboundExecutionLock = new(LockRecursionPolicy.NoRecursion);
     private readonly Lock _pendingShardedInboundWorkLock = new();
     private readonly SortedDictionary<long, InboundDispatchItem> _pendingDispatchItems = new();
     private readonly CancellationTokenSource _inboundWorkCts = new();
+    private readonly Task[] _inboundWorkerTasks;
+    private readonly ManualResetEventSlim _inboundDispatchEnabled = new(initialState: true);
     private readonly ManualResetEventSlim _pendingShardedInboundWorkIdle = new(initialState: true);
     private CancellationTokenSource _connectionCancellationTokenSource;
     private ConnectionDto? _connectionDto;
@@ -102,25 +106,28 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private int _pendingShardedInboundWorkCount;
     private int _pendingShardedInboundWorkGeneration;
     private int _inboundQueueGeneration;
+    private int _pairReseedRequested;
+    private int _pairReseedRunning;
     private CensusUpdateMessage? _lastCensus;
     private IReadOnlyList<ZoneChatChannelInfoDto> _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();
     private IReadOnlyList<GroupChatChannelInfoDto> _groupChatChannels = Array.Empty<GroupChatChannelInfoDto>();
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
-        TokenProvider tokenProvider, LightlessConfigService lightlessConfigService, NotificationService lightlessNotificationService,
-        HttpClient httpClient) : base(logger, mediator)
+        PairManager pairManager, RuntimeCompatibilityService runtimeCompatibility, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
+        NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
         _pairManager = pairManager;
+        _runtimeCompatibility = runtimeCompatibility;
         _pauseService = pauseService;
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
         _lightlessConfigService = lightlessConfigService;
-        _httpClient = httpClient;
         _connectionCancellationTokenSource = new CancellationTokenSource();
+        _inboundShards = [.. _pairInboundShards, .. _groupInboundShards];
 
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) => DalamudUtilOnLogIn());
         Mediator.Subscribe<DalamudLogoutMessage>(this, (_) => DalamudUtilOnLogOut());
@@ -135,16 +142,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         Mediator.Subscribe<LightlessConfigurationSavedMessage>(this, (_) => OnLightlessConfigurationSaved());
 
         ServerState = ServerState.Offline;
-        _ = Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token);
-        foreach (var shard in _pairInboundShards)
+        List<Task> inboundWorkerTasks = new(_inboundShards.Length + 1)
         {
-            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
-        }
-
-        foreach (var shard in _groupInboundShards)
+            Task.Run(() => ProcessInboundDispatchAsync(_inboundWorkCts.Token), _inboundWorkCts.Token)
+        };
+        foreach (var shard in _inboundShards)
         {
-            _ = Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token);
+            inboundWorkerTasks.Add(Task.Run(() => ProcessInboundShardAsync(shard, _inboundWorkCts.Token), _inboundWorkCts.Token));
         }
+        _inboundWorkerTasks = [.. inboundWorkerTasks];
 
         if (_dalamudUtil.IsLoggedIn)
         {
@@ -305,30 +311,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return channels;
     }
 
-    public async Task<byte[]> GetProfileImageBytesAsync(string imageUrl, CancellationToken ct = default)
-    {
-        var imageUri = BuildProfileImageUri(imageUrl);
-        using var request = new HttpRequestMessage(HttpMethod.Get, imageUri);
-        var token = await _tokenProvider.GetOrUpdateToken(ct).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(token))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-
-        using var response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-    }
-
-    private Uri BuildProfileImageUri(string imageUrl)
-    {
-        if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
-            return absoluteUri;
-
-        if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(_serverManager.CurrentApiUrl, out var baseUri))
-            throw new InvalidOperationException("Current server URI is invalid");
-
-        return new Uri(baseUri, imageUrl);
-    }
-
     Task<IReadOnlyList<ZoneChatChannelInfoDto>> ILightlessHub.GetZoneChatChannels()
         => _lightlessHub!.InvokeAsync<IReadOnlyList<ZoneChatChannelInfoDto>>("GetZoneChatChannels");
 
@@ -337,12 +319,24 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     public async Task CreateConnectionsAsync()
     {
+        if (_inboundWorkCts.IsCancellationRequested)
+        {
+            return;
+        }
+
         if (!_serverManager.ShownCensusPopup)
         {
             Mediator.Publish(new OpenCensusPopupMessage());
-            while (!_serverManager.ShownCensusPopup)
+            try
             {
-                await Task.Delay(500).ConfigureAwait(false);
+                while (!_serverManager.ShownCensusPopup)
+                {
+                    await Task.Delay(500, _inboundWorkCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_inboundWorkCts.IsCancellationRequested)
+            {
+                return;
             }
         }
 
@@ -495,14 +489,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 _lightlessHub = _hubFactory.GetOrCreate(token);
                 InitializeApiHooks();
+                BeginInboundBootstrap();
 
                 await _lightlessHub.StartAsync(token).ConfigureAwait(false);
 
                 _connectionDto = await GetConnectionDto().ConfigureAwait(false);
-
-                ClearFailureRecord();
-                ServerState = ServerState.Connected;
-                OnConnected?.Invoke();
 
                 var currentClientVer = Assembly.GetExecutingAssembly().GetName().Version!;
 
@@ -519,6 +510,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     await StopConnectionAsync(ServerState.VersionMisMatch).ConfigureAwait(false);
                     return;
                 }
+
+                ClearFailureRecord();
+                ServerState = ServerState.Connected;
+                OnConnected?.Invoke();
 
                 if (_connectionDto.CurrentClientVersion > currentClientVer)
                 {
@@ -559,7 +554,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                     _naggedAboutLod = false;
                 }
 
-                await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                try
+                {
+                    await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                    Mediator.Publish(new ConnectedMessage(_connectionDto));
+                }
+                finally
+                {
+                    _inboundDispatchEnabled.Set();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -681,17 +684,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         await UserSetPairPermissions(new UserPermissionsDto(userData, permissions)).ConfigureAwait(false);
     }
 
-    public Task<ConnectionDto> GetConnectionDto() => GetConnectionDtoAsync(true);
+    public Task<ConnectionDto> GetConnectionDto()
+        => _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto));
 
     public Task ShutdownAsync(ServerState state = ServerState.Disconnected)
         => StopConnectionAsync(state);
-
-    public async Task<ConnectionDto> GetConnectionDtoAsync(bool publishConnected)
-    {
-        var dto = await _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto)).ConfigureAwait(false);
-        if (publishConnected) Mediator.Publish(new ConnectedMessage(dto));
-        return dto;
-    }
 
     protected override void Dispose(bool disposing)
     {
@@ -699,8 +696,28 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         ResetInboundWork();
         _inboundDispatchChannel.Writer.TryComplete();
-        _inboundWorkCts.CancelDispose();
+        foreach (var shard in _inboundShards)
+        {
+            shard.Channel.Writer.TryComplete();
+        }
+
+        _inboundWorkCts.Cancel();
+        try
+        {
+            Task.WhenAll(_inboundWorkerTasks).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping inbound workers
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Inbound worker failed during ApiController dispose");
+        }
+
+        _inboundWorkCts.Dispose();
         _pendingShardedInboundWorkIdle.Dispose();
+        _inboundDispatchEnabled.Dispose();
         _inboundExecutionLock.Dispose();
         _healthCheckTokenSource?.Cancel();
         if (_lightlessHub != null && ServerState is not ServerState.Disconnected and not ServerState.Offline)
@@ -720,21 +737,28 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private async Task ClientHealthCheckAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            if (_lightlessHub is null)
+            while (!ct.IsCancellationRequested)
             {
-                break;
+                if (_lightlessHub is null)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                Logger.LogDebug("Checking Client Health State");
+
+                bool requireReconnect = await RefreshTokenAsync(ct).ConfigureAwait(false);
+
+                if (requireReconnect) break;
+
+                _ = await CheckClientHealth().ConfigureAwait(false);
             }
-
-            await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-            Logger.LogDebug("Checking Client Health State");
-
-            bool requireReconnect = await RefreshTokenAsync(ct).ConfigureAwait(false);
-
-            if (requireReconnect) break;
-
-            _ = await CheckClientHealth().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // normal connection shutdown
         }
     }
 
@@ -769,7 +793,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private sealed record AuthSignature(
         int CurrentServerIndex,
         bool UseOAuth2,
-        int OAuthTokenLength,
+        string CredentialFingerprint,
         string Uid,
         OAuthMisconfigReason MisconfigReason);
 
@@ -789,13 +813,21 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         var server = _serverManager.CurrentServer;
         var oauth = _serverManager.GetOAuth2(out _, out var reason);
+        var credential = server.UseOAuth2
+            ? server.OAuthToken
+            : _serverManager.GetSecretKey(out _);
         return new AuthSignature(
             CurrentServerIndex: _serverManager.CurrentServerIndex,
             UseOAuth2: server.UseOAuth2,
-            OAuthTokenLength: server.OAuthToken?.Length ?? 0,
+            CredentialFingerprint: ComputeCredentialFingerprint(credential),
             Uid: oauth?.UID ?? string.Empty,
             MisconfigReason: reason);
     }
+
+    private static string ComputeCredentialFingerprint(string? credential)
+        => string.IsNullOrEmpty(credential)
+            ? string.Empty
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(credential)));
 
     private void InitializeApiHooks()
     {
@@ -809,6 +841,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
         OnUserSendOffline((dto) => _ = Client_UserSendOffline(dto));
         OnUserAddClientPair((dto) => _ = Client_UserAddClientPair(dto));
+        OnTemporarySyncPairChanged((dto) => _ = Client_TemporarySyncPairChanged(dto));
         OnUserReceiveCharacterData((dto) => _ = Client_UserReceiveCharacterData(dto));
         OnPairReceiveVisualSingle((dto) => _ = Client_PairReceiveVisualSingle(dto));
         OnPairReceiveVisualDelta((dto) => _ = Client_PairReceiveVisualDelta(dto));
@@ -901,6 +934,45 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
+    internal void RequestPairInboundFullReseed(string reason)
+    {
+        Interlocked.Exchange(ref _pairReseedRequested, 1);
+        if (Interlocked.CompareExchange(ref _pairReseedRunning, 1, 0) == 0)
+        {
+            _ = ProcessPairInboundFullReseedRequestsAsync(reason);
+        }
+    }
+
+    private async Task ProcessPairInboundFullReseedRequestsAsync(string reason)
+    {
+        try
+        {
+            while (Interlocked.Exchange(ref _pairReseedRequested, 0) != 0)
+            {
+                if (!IsConnected || _runtimeCompatibility.IsSyncSuspended)
+                {
+                    continue;
+                }
+
+                Logger.LogDebug("Requesting fresh pair state after {reason}", reason);
+                // querying online pairs also announces this client, prompting peers to resend full state
+                await UserGetOnlinePairs(BuildOnlinePairsCensusData()).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed requesting fresh pair state after {reason}", reason);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pairReseedRunning, 0);
+            if (Volatile.Read(ref _pairReseedRequested) != 0)
+            {
+                RequestPairInboundFullReseed(reason);
+            }
+        }
+    }
+
     private CensusDataDto? BuildOnlinePairsCensusData()
     {
         if (!_serverManager.SendCensusData || _lastCensus == null)
@@ -961,7 +1033,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         try
         {
             InitializeApiHooks();
-            _connectionDto = await GetConnectionDtoAsync(publishConnected: false).ConfigureAwait(false);
+            _connectionDto = await GetConnectionDto().ConfigureAwait(false);
             if (_connectionDto.ServerVersion != ILightlessHub.ApiVersion)
             {
                 await StopConnectionAsync(ServerState.VersionMisMatch).ConfigureAwait(false);
@@ -970,8 +1042,15 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             ClearFailureRecord();
             ServerState = ServerState.Connected;
             OnConnected?.Invoke();
-            await LoadBootstrapPairsAsync().ConfigureAwait(false);
-            Mediator.Publish(new ConnectedMessage(_connectionDto));
+            try
+            {
+                await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                Mediator.Publish(new ConnectedMessage(_connectionDto));
+            }
+            finally
+            {
+                _inboundDispatchEnabled.Set();
+            }
         }
         catch (Exception ex)
         {
@@ -986,6 +1065,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         _doNotNotifyOnNextInfo = true;
         _healthCheckTokenSource?.Cancel();
+        BeginInboundBootstrap();
         ServerState = ServerState.Reconnecting;
         Logger.LogWarning(arg, "Connection closed... Reconnecting");
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Warning,
@@ -1059,6 +1139,22 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private void DispatchPairInboundWork(string userUid, string description, Action action)
     {
         DispatchPairInboundWork(userUid, description, _ => action());
+    }
+
+    private void DispatchPairSyncDataWork(string userUid, string description, Action action)
+    {
+        if (!_runtimeCompatibility.CanSync(userUid))
+        {
+            return;
+        }
+
+        DispatchPairInboundWork(userUid, description, () =>
+        {
+            if (_runtimeCompatibility.CanSync(userUid))
+            {
+                action();
+            }
+        });
     }
 
     private void DispatchPairInboundWork(string userUid, string description, Action<long> action)
@@ -1174,6 +1270,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private void DispatchInboundWork(InboundDispatchItem workItem, CancellationToken token)
     {
+        _inboundDispatchEnabled.Wait(token);
+
         if (workItem.Generation != Volatile.Read(ref _inboundQueueGeneration))
         {
             return;
@@ -1262,7 +1360,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return readyWorkItems;
     }
 
-    private void ResetInboundWork()
+    private void BeginInboundBootstrap()
+    {
+        _inboundDispatchEnabled.Reset();
+        ResetInboundWork(resumeDispatch: false);
+    }
+
+    private void ResetInboundWork(bool resumeDispatch = true)
     {
         _inboundExecutionLock.EnterWriteLock();
         try
@@ -1286,6 +1390,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         finally
         {
             _inboundExecutionLock.ExitWriteLock();
+            if (resumeDispatch)
+            {
+                _inboundDispatchEnabled.Set();
+            }
         }
     }
 

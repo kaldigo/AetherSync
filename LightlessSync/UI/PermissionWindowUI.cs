@@ -161,11 +161,12 @@ public class PermissionWindowUI : WindowMediatorSubscriberBase
         if (_uiSharedService.IconTextButton(Dalamud.Interface.FontAwesomeIcon.ArrowsSpin, "Reset to Default"))
         {
             var defaultPermissions = _apiController.DefaultPermissions!;
+            var useIndividualDefaults = Pair.IsDirectlyPaired || Pair.IsTemporaryOnly;
             _ownPermissions.SetSticky(Pair.IsDirectlyPaired || defaultPermissions.IndividualIsSticky);
             _ownPermissions.SetPaused(false);
-            _ownPermissions.SetDisableVFX(Pair.IsDirectlyPaired ? defaultPermissions.DisableIndividualVFX : defaultPermissions.DisableGroupVFX);
-            _ownPermissions.SetDisableSounds(Pair.IsDirectlyPaired ? defaultPermissions.DisableIndividualSounds : defaultPermissions.DisableGroupSounds);
-            _ownPermissions.SetDisableAnimations(Pair.IsDirectlyPaired ? defaultPermissions.DisableIndividualAnimations : defaultPermissions.DisableGroupAnimations);
+            _ownPermissions.SetDisableVFX(useIndividualDefaults ? defaultPermissions.DisableIndividualVFX : defaultPermissions.DisableGroupVFX);
+            _ownPermissions.SetDisableSounds(useIndividualDefaults ? defaultPermissions.DisableIndividualSounds : defaultPermissions.DisableGroupSounds);
+            _ownPermissions.SetDisableAnimations(useIndividualDefaults ? defaultPermissions.DisableIndividualAnimations : defaultPermissions.DisableGroupAnimations);
             _ = _apiController.SetBulkPermissions(new(
                 new(StringComparer.Ordinal)
                 {

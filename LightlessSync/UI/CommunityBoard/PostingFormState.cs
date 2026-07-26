@@ -145,7 +145,7 @@ internal sealed class PostingFormState
             case 0:
                 state.LocationKind = PostingLocationKind.House;
                 state.HouseLocked = loc.IsHouseLocked;
-                state.HouseDistrict = DistrictFromTerritoryId(loc.TerritoryId);
+                state.HouseDistrict = ProfileHousingAddress.GetDistrict(loc.TerritoryId);
                 state.HouseWard = Math.Clamp((int)Math.Max(1u, loc.WardId), 1, 30);
                 if (loc.HouseId == 100)
                 {
@@ -204,7 +204,7 @@ internal sealed class PostingFormState
 
     private PostingLocationDto BuildHouseLocation()
     {
-        var territory = TerritoryIdForDistrict(HouseDistrict);
+        var territory = ProfileHousingAddress.GetTerritoryId(HouseDistrict);
         var ward = (uint)Math.Clamp(HouseWard, 1, 30);
 
         if (HouseKind == PostingHouseKind.Apartment)
@@ -235,26 +235,6 @@ internal sealed class PostingFormState
             IsHouseLocked = HouseLocked,
         };
     }
-
-    public static uint TerritoryIdForDistrict(ProfileHousingDistrict district) => district switch
-    {
-        ProfileHousingDistrict.Mist => 339u,
-        ProfileHousingDistrict.LavenderBeds => 340u,
-        ProfileHousingDistrict.Goblet => 341u,
-        ProfileHousingDistrict.Shirogane => 641u,
-        ProfileHousingDistrict.Empyreum => 979u,
-        _ => 339u,
-    };
-
-    public static ProfileHousingDistrict DistrictFromTerritoryId(uint territoryId) => territoryId switch
-    {
-        339u => ProfileHousingDistrict.Mist,
-        340u => ProfileHousingDistrict.LavenderBeds,
-        341u => ProfileHousingDistrict.Goblet,
-        641u => ProfileHousingDistrict.Shirogane,
-        979u => ProfileHousingDistrict.Empyreum,
-        _ => ProfileHousingDistrict.Mist,
-    };
 
     public string? BuildImageBase64()
     {

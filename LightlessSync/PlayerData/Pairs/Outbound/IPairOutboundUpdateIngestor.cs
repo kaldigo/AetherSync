@@ -1,6 +1,7 @@
 using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
+
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> captures outbound update state and visible user snapshots </summary>
@@ -18,6 +19,8 @@ internal interface IPairOutboundUpdateIngestor
 
     bool TryCaptureDispatchSnapshot(out PairOutboundDispatchSnapshot snapshot);
 
+    bool IsDispatchCurrent(PairOutboundDispatchSnapshot dispatchSnapshot);
+
     bool TryPrepareDispatch(
         PairOutboundDispatchSnapshot dispatchSnapshot,
         bool includeFullData,
@@ -30,7 +33,7 @@ internal interface IPairOutboundUpdateIngestor
 
     void ReseedCurrentState(CharacterData characterData, IReadOnlyCollection<ObjectKind> fullRefreshObjectKinds, bool markPendingFullRefresh = true);
 
-    void MarkDispatchCommitted(PairOutboundDispatchCommit dispatchCommit);
+    bool TryCommitDispatch(PairOutboundDispatchCommit dispatchCommit);
 
     void ResetSession();
 }

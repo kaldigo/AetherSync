@@ -4,7 +4,7 @@ using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.Text;
 using Dalamud.Interface;
-using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
@@ -19,7 +19,6 @@ using LightlessSync.Utils;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Pictomancy;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Numerics;
@@ -29,9 +28,7 @@ using Task = System.Threading.Tasks.Task;
 
 namespace LightlessSync.Services.LightFinder;
 
-/// <summary>
-/// The new lightfinder nameplate handler using ImGUI (pictomancy) for rendering the icon/labels.
-/// </summary>
+/// <summary> renders Lightfinder nameplate labels through ImGui </summary>
 public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscriber
 {
     private readonly ILogger<LightFinderPlateHandler> _logger;
@@ -41,7 +38,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private readonly LightlessConfigService _configService;
     private readonly PairUiService _pairUiService;
     private readonly LightlessMediator _mediator;
-    private readonly PictomancyService _pictomancyService;
 
     public LightlessMediator Mediator => _mediator;
 
@@ -61,16 +57,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private static readonly Vector2 _defaultPivot = new(0.5f, 1f);
     private uint _lastNamePlateDrawFrame;
 
-    // / Overlay window flags
-    private const ImGuiWindowFlags _overlayFlags =
-        ImGuiWindowFlags.NoDecoration |
-        ImGuiWindowFlags.NoBackground |
-        ImGuiWindowFlags.NoMove |
-        ImGuiWindowFlags.NoSavedSettings |
-        ImGuiWindowFlags.NoNav |
-        ImGuiWindowFlags.NoInputs |
-        ImGuiWindowFlags.NoFocusOnAppearing;
-
     private readonly List<RectF> _uiRects = new(128);
     private ImmutableHashSet<string> _activeBroadcastingCids = [];
 
@@ -80,8 +66,8 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     // Debug counters (read-only from UI)
 #endif
 
-    private bool IsPictomancyRenderer
-        => _pictomancyService.IsAvailable && _configService.Current.LightfinderLabelRenderer == LightfinderLabelRenderer.Pictomancy;
+    private bool IsOverlayRenderer
+        => _configService.Current.LightfinderLabelRenderer == LightfinderLabelRenderer.ImGuiOverlay;
 
     public LightFinderPlateHandler(
         ILogger<LightFinderPlateHandler> logger,
@@ -91,8 +77,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         LightlessConfigService configService,
         LightlessMediator mediator,
         PairUiService pairUiService,
-        IDalamudPluginInterface pluginInterface,
-        PictomancyService pictomancyService)
+        IDalamudPluginInterface pluginInterface)
     {
         _logger = logger;
         _addonLifecycle = addonLifecycle;
@@ -101,7 +86,6 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         _configService = configService;
         _mediator = mediator;
         _pairUiService = pairUiService;
-        _pictomancyService = pictomancyService ?? throw new ArgumentNullException(nameof(pictomancyService));
         _uiBuilder = pluginInterface.UiBuilder ?? throw new ArgumentNullException(nameof(pluginInterface));
         _lastRenderer = _configService.Current.LightfinderLabelRenderer;
     }
@@ -114,7 +98,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
 
         _lastRenderer = renderer;
 
-        if (renderer == LightfinderLabelRenderer.Pictomancy)
+        if (renderer == LightfinderLabelRenderer.ImGuiOverlay)
         {
             FlagRefresh();
         }
@@ -197,7 +181,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private void NameplateDrawDetour(AddonEvent type, AddonArgs args)
     {
         RefreshRendererState();
-        if (!IsPictomancyRenderer)
+        if (!IsOverlayRenderer)
         {
             ClearLabelBuffer();
             _lastNamePlateDrawFrame = 0;
@@ -550,7 +534,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
     private void OnUiBuilderDraw()
     {
         RefreshRendererState();
-        if (!IsPictomancyRenderer)
+        if (!IsOverlayRenderer)
             return;
 
         if (!_mEnabled)
@@ -653,20 +637,9 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
             _uiRects.Clear();
         }
 
-        // Needed for imgui overlay viewport for the multi window view.
         var vp = ImGui.GetMainViewport();
         var vpPos = vp.Pos;
-
-        ImGuiHelpers.ForceNextWindowMainViewport();
-        ImGui.SetNextWindowPos(vp.Pos);
-        ImGui.SetNextWindowSize(vp.Size);
-
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0);
-
-        ImGui.Begin("##LightFinderOverlay", _overlayFlags);
-
-        ImGui.PopStyleVar(2);
+        var drawList = ImGui.GetBackgroundDrawList();
 
         // Debug flags
         bool dbgEnabled = false;
@@ -682,96 +655,77 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
 
         int occludedThisFrame = 0;
 
-        try
+        var useViewportOffset = ImGui.GetIO().ConfigFlags.HasFlag(ImGuiConfigFlags.ViewportsEnable);
+        for (int i = 0; i < copyCount; ++i)
         {
-            using var drawList = PctService.Draw();
-            if (drawList == null)
-                return;
+            ref var info = ref _buffers.LabelCopy[i];
 
-            // Debug drawing uses the window drawlist (so it always draws in the correct viewport).
-            var dbgDl = ImGui.GetWindowDrawList();
-            var useViewportOffset = ImGui.GetIO().ConfigFlags.HasFlag(ImGuiConfigFlags.ViewportsEnable);
-
-            for (int i = 0; i < copyCount; ++i)
+            var drawPos = info.ScreenPosition;
+            if (useViewportOffset)
             {
-                ref var info = ref _buffers.LabelCopy[i];
-
-                // final draw position with viewport offset (only when viewports are enabled)
-                var drawPos = info.ScreenPosition;
-                if (useViewportOffset)
-                    drawPos += vpPos;
-
-                var font = default(ImFontPtr);
-                if (info.UseIcon)
-                {
-                    var ioFonts = ImGui.GetIO().Fonts;
-                    font = ioFonts.Fonts.Size > 1 ? new ImFontPtr(ioFonts.Fonts[1]) : ImGui.GetFont();
-                }
-                else
-                {
-                    font = ImGui.GetFont();
-                }
-
-                if (!font.IsNull)
-                    ImGui.PushFont(font);
-
-                // calculate size for occlusion checking
-                var baseSize = ImGui.CalcTextSize(info.Text);
-                var baseFontSize = ImGui.GetFontSize();
-
-                if (!font.IsNull)
-                    ImGui.PopFont();
-
-                // scale size based on font size
-                var scale = baseFontSize > 0 ? (info.FontSize / baseFontSize) : 1f;
-                var size = baseSize * scale;
-
-                var topLeft = info.ScreenPosition - new Vector2(size.X * info.Pivot.X, size.Y * info.Pivot.Y);
-                var labelRect = new RectF(topLeft.X, topLeft.Y, topLeft.X + size.X, topLeft.Y + size.Y);
-
-                bool wouldOcclude = IsOccludedByAnyUi(labelRect);
-                if (wouldOcclude)
-                    occludedThisFrame++;
-
-                // Debug: draw label rects
-                if (dbgEnabled && dbgDrawLabelRects)
-                {
-                    var tl = new Vector2(labelRect.L, labelRect.T);
-                    var br = new Vector2(labelRect.R, labelRect.B);
-
-                    if (useViewportOffset) { tl += vpPos; br += vpPos; }
-
-                    // green = visible, red = would be occluded (even if forced)
-                    var col = wouldOcclude
-                        ? ImGui.GetColorU32(new Vector4(1f, 0f, 0f, 0.6f))
-                        : ImGui.GetColorU32(new Vector4(0f, 1f, 0f, 0.6f));
-
-                    dbgDl.AddRect(tl, br, col);
-                }
-
-                // occlusion check (allow debug to disable)
-                if (!dbgDisableOcc && wouldOcclude)
-                    continue;
-
-                drawList.AddScreenText(drawPos, info.Text, info.TextColor, info.FontSize, info.Pivot, info.EdgeColor, font);
+                drawPos += vpPos;
             }
 
-            // Debug: draw UI rects if any
-            if (dbgEnabled && dbgDrawUiRects && _uiRects.Count > 0)
+            var font = ImGui.GetFont();
+            if (info.UseIcon)
             {
-                var useOff = useViewportOffset ? vpPos : Vector2.Zero;
-                var col = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.35f));
-
-                for (int i = 0; i < _uiRects.Count; i++)
-                {
-                    var r = _uiRects[i];
-                    dbgDl.AddRect(new Vector2(r.L, r.T) + useOff, new Vector2(r.R, r.B) + useOff, col);
-                }
+                var fonts = ImGui.GetIO().Fonts.Fonts;
+                font = fonts.Size > 1 ? new ImFontPtr(fonts[1]) : font;
             }
+
+            if (font.IsNull)
+            {
+                continue;
+            }
+
+            Vector2 baseSize;
+            float baseFontSize;
+            using (ImRaii.PushFont(font))
+            {
+                baseSize = ImGui.CalcTextSize(info.Text);
+                baseFontSize = ImGui.GetFontSize();
+            }
+
+            var scale = baseFontSize > 0 ? info.FontSize / baseFontSize : 1f;
+            var size = baseSize * scale;
+
+            var topLeft = info.ScreenPosition - new Vector2(size.X * info.Pivot.X, size.Y * info.Pivot.Y);
+            var labelRect = new RectF(topLeft.X, topLeft.Y, topLeft.X + size.X, topLeft.Y + size.Y);
+
+            bool wouldOcclude = IsOccludedByAnyUi(labelRect);
+            if (wouldOcclude)
+                occludedThisFrame++;
+
+            if (dbgEnabled && dbgDrawLabelRects)
+            {
+                var tl = new Vector2(labelRect.L, labelRect.T);
+                var br = new Vector2(labelRect.R, labelRect.B);
+
+                if (useViewportOffset) { tl += vpPos; br += vpPos; }
+
+                var col = wouldOcclude
+                    ? ImGui.GetColorU32(new Vector4(1f, 0f, 0f, 0.6f))
+                    : ImGui.GetColorU32(new Vector4(0f, 1f, 0f, 0.6f));
+
+                drawList.AddRect(tl, br, col);
+            }
+
+            if (!dbgDisableOcc && wouldOcclude)
+                continue;
+
+            var textPosition = drawPos - size * info.Pivot;
+            drawList.AddOutlinedText(textPosition, info.Text, info.TextColor, info.FontSize, info.EdgeColor, font);
         }
-        finally
+
+        if (dbgEnabled && dbgDrawUiRects && _uiRects.Count > 0)
         {
-            ImGui.End();
+            var offset = useViewportOffset ? vpPos : Vector2.Zero;
+            var color = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.35f));
+            for (int i = 0; i < _uiRects.Count; i++)
+            {
+                var rect = _uiRects[i];
+                drawList.AddRect(new Vector2(rect.L, rect.T) + offset, new Vector2(rect.R, rect.B) + offset, color);
+            }
         }
 
 #if DEBUG
@@ -974,7 +928,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
         float rr = rl + rw;
         float rb = rt + rh;
 
-        // If root is basically fullscreen, it’s not a useful occluder for our purpose.
+        // If root is basically fullscreen, it's not a useful occluder for our purpose.
         if (rw >= screen.X * 0.98f && rh >= screen.Y * 0.98f)
             return false;
 
@@ -1268,7 +1222,7 @@ public unsafe class LightFinderPlateHandler : IHostedService, IMediatorSubscribe
 
     public void OnTick(PriorityFrameworkUpdateMessage _)
     {
-        if (!IsPictomancyRenderer)
+        if (!IsOverlayRenderer)
         {
             _needsLabelRefresh = false;
             return;

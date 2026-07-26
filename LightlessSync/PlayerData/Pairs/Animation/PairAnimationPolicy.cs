@@ -36,7 +36,16 @@ internal sealed partial class PairAnimationPolicy : IPairAnimationPolicy, IDispo
     public bool IsBlockedPapHash(string? hash)
         => !string.IsNullOrWhiteSpace(hash) && IsBlockedPapHashInternal(hash);
 
+    public void ClearRetainedState()
+    {
+        _lastSnapshotBuilder = null;
+        ClearIncomingPapRebuildCache(deleteRebuiltFiles: false);
+    }
+
     public void Dispose()
-        => DisposeIncomingPapRebuildCache();
+    {
+        _lastSnapshotBuilder = null;
+        DisposeIncomingPapRebuildCache();
+    }
 
 }

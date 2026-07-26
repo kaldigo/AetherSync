@@ -12,7 +12,7 @@ using ApiCharacterData = LightlessSync.API.Data.CharacterData;
 namespace LightlessSync.PlayerData.Pairs;
 
 internal readonly record struct PairRedrawQueueResult(
-    bool QueuedModFileRedraw,
+    bool RequiresRedrawBeforeCommit,
     bool QueuedSoftReapply,
     bool QueuedHardRedraw);
 
@@ -23,12 +23,17 @@ internal sealed class PairRedrawManager(
     DalamudUtilService dalamudUtil,
     PairRedrawEventTracker redrawEventTracker)
 {
+    private readonly record struct QueuedRedraws(
+        PairRedrawDecision PlayerDecision,
+        bool MinionOrMount,
+        bool Pet,
+        bool Companion,
+        bool FashionAccessory);
+
     private const int DeferredTextureReapplyFrames = 5;
     private readonly Lock _lock = new();
+    private readonly PairPlayerRedrawState _playerState = new();
     private PairRedrawEventBaseline? _hardRedrawBaseline;
-    private int _playerQueuedRedrawDepth;
-    private PairRedrawDecision _nextApplyPlayerRedraw = PairRedrawDecision.None;
-    private PairRedrawDecision _queuedPlayerRedraw = PairRedrawDecision.None;
     private bool _queuedMinionOrMountRedraw;
     private bool _queuedPetRedraw;
     private bool _queuedCompanionRedraw;
@@ -40,7 +45,7 @@ internal sealed class PairRedrawManager(
         {
             lock (_lock)
             {
-                return _nextApplyPlayerRedraw != PairRedrawDecision.None;
+                return _playerState.HasPendingNextApply;
             }
         }
     }
@@ -49,13 +54,8 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            _nextApplyPlayerRedraw = PairRedrawDecision.None;
-            _playerQueuedRedrawDepth = 0;
-            _queuedPlayerRedraw = PairRedrawDecision.None;
-            _queuedMinionOrMountRedraw = false;
-            _queuedPetRedraw = false;
-            _queuedCompanionRedraw = false;
-            _queuedFashionAccessoryRedraw = false;
+            _playerState.Reset();
+            ClearQueuedOwnedRedrawsUnsafe();
             ClearHardRedrawBaselineUnsafe();
         }
     }
@@ -64,20 +64,27 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            if (_playerQueuedRedrawDepth == 0)
+            if (_playerState.BeginScope())
             {
                 ClearHardRedrawBaselineUnsafe();
             }
-
-            _playerQueuedRedrawDepth++;
         }
     }
 
-    public void CaptureHardRedrawBaselineIfQueued(GameObjectHandler handler)
+    public void CaptureHardRedrawBaselineBeforePenumbraIfQueued(GameObjectHandler handler)
+        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforePenumbra);
+
+    public void CaptureHardRedrawBaselineBeforeCustomizationIfQueued(GameObjectHandler handler)
+        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeCustomization);
+
+    public void CaptureHardRedrawBaselineBeforeManipulationIfQueued(GameObjectHandler handler)
+        => CaptureHardRedrawBaselineIfQueued(handler, PairHardRedrawBaselinePhase.BeforeManipulation);
+
+    private void CaptureHardRedrawBaselineIfQueued(GameObjectHandler handler, PairHardRedrawBaselinePhase phase)
     {
         lock (_lock)
         {
-            if (_queuedPlayerRedraw != PairRedrawDecision.HardRedraw)
+            if (!_playerState.ShouldCaptureBaseline(phase))
             {
                 return;
             }
@@ -86,7 +93,7 @@ internal sealed class PairRedrawManager(
         var baseline = redrawEventTracker.CaptureBaseline(handler);
         lock (_lock)
         {
-            if (_queuedPlayerRedraw == PairRedrawDecision.HardRedraw)
+            if (_playerState.ShouldCaptureBaseline(phase))
             {
                 _hardRedrawBaseline = baseline.IsValid ? baseline : null;
             }
@@ -97,21 +104,13 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            if (_playerQueuedRedrawDepth > 0)
-            {
-                _playerQueuedRedrawDepth--;
-            }
-
-            if (_playerQueuedRedrawDepth > 0)
+            var completion = _playerState.PrepareCompletion(succeeded: false);
+            if (!completion.IsFinal)
             {
                 return;
             }
 
-            _queuedPlayerRedraw = PairRedrawDecision.None;
-            _queuedMinionOrMountRedraw = false;
-            _queuedPetRedraw = false;
-            _queuedCompanionRedraw = false;
-            _queuedFashionAccessoryRedraw = false;
+            ClearQueuedOwnedRedrawsUnsafe();
             ClearHardRedrawBaselineUnsafe();
         }
     }
@@ -125,10 +124,7 @@ internal sealed class PairRedrawManager(
 
         lock (_lock)
         {
-            if (decision > _nextApplyPlayerRedraw)
-            {
-                _nextApplyPlayerRedraw = decision;
-            }
+            _playerState.QueueNextApply(decision);
         }
     }
 
@@ -136,16 +132,12 @@ internal sealed class PairRedrawManager(
     {
         lock (_lock)
         {
-            if (_nextApplyPlayerRedraw == PairRedrawDecision.None
-                || !changeSet.UpdatedData.TryGetValue(ObjectKind.Player, out _))
+            if (!changeSet.UpdatedData.TryGetValue(ObjectKind.Player, out var playerChanges))
             {
                 return PairRedrawDecision.None;
             }
 
-            var decision = _nextApplyPlayerRedraw;
-            _nextApplyPlayerRedraw = PairRedrawDecision.None;
-            QueuePlayerDeferredRedrawUnsafe(decision);
-            return decision;
+            return _playerState.QueuePending(playerChanges);
         }
     }
 
@@ -156,7 +148,7 @@ internal sealed class PairRedrawManager(
     {
         var queuedSoftReapply = false;
         var queuedHardRedraw = false;
-        var queuedModFileRedraw = false;
+        var requiresRedrawBeforeCommit = false;
 
         foreach (var entry in changeSet.UpdatedData)
         {
@@ -166,7 +158,7 @@ internal sealed class PairRedrawManager(
                 redrawDecision = ResolveModRedrawDecision(previousData, realization, entry.ObjectKind);
                 if (redrawDecision != PairRedrawDecision.None)
                 {
-                    queuedModFileRedraw = true;
+                    requiresRedrawBeforeCommit = true;
                 }
             }
 
@@ -189,6 +181,7 @@ internal sealed class PairRedrawManager(
             if (redrawDecision != PairRedrawDecision.HardRedraw && entry.Changes.Has(PlayerChanges.ModManip))
             {
                 redrawDecision = PairRedrawDecision.HardRedraw;
+                requiresRedrawBeforeCommit = true;
             }
 
             if (redrawDecision == PairRedrawDecision.None)
@@ -198,7 +191,7 @@ internal sealed class PairRedrawManager(
 
             lock (_lock)
             {
-                QueuePlayerDeferredRedrawUnsafe(redrawDecision);
+                _playerState.QueueModChange(redrawDecision, entry.Changes);
             }
 
             if (redrawDecision == PairRedrawDecision.HardRedraw)
@@ -211,7 +204,12 @@ internal sealed class PairRedrawManager(
             }
         }
 
-        return new PairRedrawQueueResult(queuedModFileRedraw, queuedSoftReapply, queuedHardRedraw);
+        lock (_lock)
+        {
+            requiresRedrawBeforeCommit |= _playerState.HasQueuedRedraw;
+        }
+
+        return new PairRedrawQueueResult(requiresRedrawBeforeCommit, queuedSoftReapply, queuedHardRedraw);
     }
 
     public async Task<PairRedrawDecision> CompletePlayerScopeAsync(
@@ -221,54 +219,58 @@ internal sealed class PairRedrawManager(
         bool applyCompletedSuccessfully,
         CancellationToken token)
     {
-        if (!TryTakeQueuedRedraws(
-                applyCompletedSuccessfully,
-                out var playerDecision,
-                out var redrawMinionOrMount,
-                out var redrawPet,
-                out var redrawCompanion,
-                out var redrawFashionAccessory))
+        if (!TryPrepareQueuedRedraws(applyCompletedSuccessfully, out var redraws))
         {
             return PairRedrawDecision.None;
         }
 
-        if (playerDecision != PairRedrawDecision.None)
+        try
         {
-            using (OperationTimingProfile.MeasureCurrent("redraw.player"))
+            if (redraws.PlayerDecision != PairRedrawDecision.None)
             {
-                await ExecutePlayerRedrawAsync(handler, playerDecision, applicationId, token).ConfigureAwait(false);
+                using (OperationTimingProfile.MeasureCurrent("redraw.player"))
+                {
+                    await ExecutePlayerRedrawAsync(handler, redraws.PlayerDecision, applicationId, token).ConfigureAwait(false);
+                }
             }
+            else
+            {
+                ClearHardRedrawBaseline();
+            }
+
+            using (OperationTimingProfile.MeasureCurrent("redraw.owned"))
+            {
+                if (redraws.MinionOrMount)
+                {
+                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.MinionOrMount, applicationId, token).ConfigureAwait(false);
+                }
+
+                if (redraws.Pet)
+                {
+                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Pet, applicationId, token).ConfigureAwait(false);
+                }
+
+                if (redraws.Companion)
+                {
+                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Companion, applicationId, token).ConfigureAwait(false);
+                }
+
+                if (redraws.FashionAccessory)
+                {
+                    await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.FashionAccessory, applicationId, token).ConfigureAwait(false);
+                }
+            }
+
+            CommitPreparedRedraws();
+            return redraws.PlayerDecision;
         }
-        else
+        catch
         {
-            ClearHardRedrawBaseline();
+            AbortPreparedRedraws();
+            throw;
         }
-
-        using (OperationTimingProfile.MeasureCurrent("redraw.owned"))
-        {
-            if (redrawMinionOrMount)
-            {
-                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.MinionOrMount, applicationId, token).ConfigureAwait(false);
-            }
-
-            if (redrawPet)
-            {
-                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Pet, applicationId, token).ConfigureAwait(false);
-            }
-
-            if (redrawCompanion)
-            {
-                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.Companion, applicationId, token).ConfigureAwait(false);
-            }
-
-            if (redrawFashionAccessory)
-            {
-                await ExecuteOwnedRedrawAsync(ownedObjectSyncCoordinator, ObjectKind.FashionAccessory, applicationId, token).ConfigureAwait(false);
-            }
-        }
-
-        return playerDecision;
     }
+
     private static PairRedrawDecision ResolveModRedrawDecision(
         ApiCharacterData previousData,
         PlayerRealizationRequest realization,
@@ -305,14 +307,6 @@ internal sealed class PairRedrawManager(
         return previous.Except(current, comparer).Concat(current.Except(previous, comparer));
     }
 
-    private void QueuePlayerDeferredRedrawUnsafe(PairRedrawDecision decision)
-    {
-        if (decision > _queuedPlayerRedraw)
-        {
-            _queuedPlayerRedraw = decision;
-        }
-    }
-
     private void QueueOwnedDeferredRedrawUnsafe(ObjectKind objectKind)
     {
         switch (objectKind)
@@ -332,68 +326,67 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    private bool TryTakeQueuedRedraws(
-        bool applyCompletedSuccessfully,
-        out PairRedrawDecision playerDecision,
-        out bool redrawMinionOrMount,
-        out bool redrawPet,
-        out bool redrawCompanion,
-        out bool redrawFashionAccessory)
+    private bool TryPrepareQueuedRedraws(bool applyCompletedSuccessfully, out QueuedRedraws redraws)
     {
         lock (_lock)
         {
-            if (_playerQueuedRedrawDepth > 0)
+            var completion = _playerState.PrepareCompletion(applyCompletedSuccessfully);
+            if (!completion.IsFinal)
             {
-                _playerQueuedRedrawDepth--;
-            }
-
-            if (_playerQueuedRedrawDepth > 0)
-            {
-                playerDecision = PairRedrawDecision.None;
-                redrawMinionOrMount = false;
-                redrawPet = false;
-                redrawCompanion = false;
-                redrawFashionAccessory = false;
+                redraws = default;
                 return false;
             }
 
-            if (!applyCompletedSuccessfully)
+            if (!completion.Succeeded)
             {
-                _queuedPlayerRedraw = PairRedrawDecision.None;
-                _queuedMinionOrMountRedraw = false;
-                _queuedPetRedraw = false;
-                _queuedCompanionRedraw = false;
-                _queuedFashionAccessoryRedraw = false;
+                ClearQueuedOwnedRedrawsUnsafe();
                 ClearHardRedrawBaselineUnsafe();
-                playerDecision = PairRedrawDecision.None;
-                redrawMinionOrMount = false;
-                redrawPet = false;
-                redrawCompanion = false;
-                redrawFashionAccessory = false;
+                redraws = default;
                 return false;
             }
 
-            playerDecision = _queuedPlayerRedraw;
-            redrawMinionOrMount = _queuedMinionOrMountRedraw;
-            redrawPet = _queuedPetRedraw;
-            redrawCompanion = _queuedCompanionRedraw;
-            redrawFashionAccessory = _queuedFashionAccessoryRedraw;
-            _queuedPlayerRedraw = PairRedrawDecision.None;
-            _queuedMinionOrMountRedraw = false;
-            _queuedPetRedraw = false;
-            _queuedCompanionRedraw = false;
-            _queuedFashionAccessoryRedraw = false;
-            if (playerDecision != PairRedrawDecision.HardRedraw)
+            redraws = new QueuedRedraws(
+                completion.Decision,
+                _queuedMinionOrMountRedraw,
+                _queuedPetRedraw,
+                _queuedCompanionRedraw,
+                _queuedFashionAccessoryRedraw);
+
+            if (redraws.PlayerDecision != PairRedrawDecision.HardRedraw)
             {
                 ClearHardRedrawBaselineUnsafe();
             }
 
-            return playerDecision != PairRedrawDecision.None
-                || redrawMinionOrMount
-                || redrawPet
-                || redrawCompanion
-                || redrawFashionAccessory;
+            return true;
         }
+    }
+
+    private void CommitPreparedRedraws()
+    {
+        lock (_lock)
+        {
+            _playerState.CommitCompletion();
+            ClearQueuedOwnedRedrawsUnsafe();
+            ClearHardRedrawBaselineUnsafe();
+        }
+    }
+
+    private void AbortPreparedRedraws()
+    {
+        lock (_lock)
+        {
+            _playerState.AbortCompletion();
+            ClearQueuedOwnedRedrawsUnsafe();
+            ClearHardRedrawBaselineUnsafe();
+        }
+    }
+
+    private void ClearQueuedOwnedRedrawsUnsafe()
+    {
+        _queuedMinionOrMountRedraw = false;
+        _queuedPetRedraw = false;
+        _queuedCompanionRedraw = false;
+        _queuedFashionAccessoryRedraw = false;
     }
 
     private async Task ExecutePlayerRedrawAsync(
@@ -415,7 +408,10 @@ internal sealed class PairRedrawManager(
                 {
                     using (OperationTimingProfile.MeasureCurrent("redraw.penumbra_direct"))
                     {
-                        await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                        if (!await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false))
+                        {
+                            throw new InvalidOperationException("Penumbra could not redraw the pair actor.");
+                        }
                     }
                 }
                 else
@@ -428,16 +424,14 @@ internal sealed class PairRedrawManager(
                 {
                     await dalamudUtil.WaitForFrameworkFramesAsync(DeferredTextureReapplyFrames, token).ConfigureAwait(false);
                 }
-
-                using (OperationTimingProfile.MeasureCurrent("redraw.glamourer_reapply"))
-                {
-                    await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
-                }
-                break;
+                goto case PairRedrawDecision.SoftReapply;
             case PairRedrawDecision.SoftReapply:
                 using (OperationTimingProfile.MeasureCurrent("redraw.glamourer_reapply"))
                 {
-                    await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+                    if (!await ipcManager.Glamourer.ReapplyDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false))
+                    {
+                        throw new InvalidOperationException("Glamourer could not reapply the pair actor.");
+                    }
                 }
                 break;
         }

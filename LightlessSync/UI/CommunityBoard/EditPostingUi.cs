@@ -11,7 +11,6 @@ using LightlessSync.Services.CommunityBoard;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
@@ -157,7 +156,7 @@ public class EditPostingUi : WindowMediatorSubscriberBase
                     .ToList();
                 var originallyAttached = _original is not null
                     && (_original.HasTempGroup || !string.IsNullOrEmpty(_original.GroupGID));
-                PostingFormWidgets.GroupAttachSection(_uiSharedService, _state, owned, editMode: true, originallyAttached: originallyAttached);
+                PostingFormWidgets.GroupAttachSection(_state, owned, editMode: true, originallyAttached: originallyAttached);
             });
 
             PostingFormWidgets.Section("Image", () =>
@@ -242,10 +241,9 @@ public class EditPostingUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            _manager.InvalidateImage(_original.Guid);
-            var world = ResolvePlayerWorld();
-            if (world != null)
-                await _manager.RefreshAsync(world.Value, force: true).ConfigureAwait(false);
+            _manager.InvalidateImages(_original);
+            if (_dalamudUtilService.TryGetCurrentWorld(out World world))
+                await _manager.RefreshAsync(world, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
             IsOpen = false;
         }
@@ -257,20 +255,6 @@ public class EditPostingUi : WindowMediatorSubscriberBase
         finally
         {
             _state.IsSubmitting = false;
-        }
-    }
-
-    private World? ResolvePlayerWorld()
-    {
-        try
-        {
-            var id = _dalamudUtilService.GetWorldId();
-            if (id == 0) return null;
-            return (World)(int)id;
-        }
-        catch
-        {
-            return null;
         }
     }
 

@@ -17,6 +17,9 @@ internal sealed class PairOwnedObjectSyncCoordinator(
     public void Reset()
         => ForEachHandler(static handler => handler.Reset());
 
+    public void ClearRetainedState()
+        => ForEachHandler(static handler => handler.ClearRetainedState());
+
     public void AppendCleanupKinds(HashSet<LightlessObjectKind> kinds)
         => ForEachHandler(handler => handler.AppendCleanupKinds(kinds));
 

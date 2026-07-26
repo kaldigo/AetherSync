@@ -1,16 +1,18 @@
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.Profiles;
 using LightlessSync.UI.Models;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
-
 using System.Numerics;
-using Dalamud.Bindings.ImGui;
 
 namespace LightlessSync.UI;
 
@@ -29,18 +31,30 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private const float _borderAlpha = 0.55f;
     private const float _actionButtonSpacing = 6f;
     private const float _bottomPadding = 2f;
+    private const float _avatarSize = 54f;
+    private const float _avatarGap = 10f;
+    private const float _glassBlurStrength = 2.5f;
+    private const float _glassNoiseOpacity = 0.12f;
+    private const float _glassBackgroundOpacity = 185f / 255f;
+    private const float _solidBackgroundOpacity = 0.95f;
 
     private readonly List<LightlessNotification> _notifications = [];
     private readonly Lock _notificationLock = new();
     private readonly LightlessConfigService _configService;
+    private readonly LightlessProfileManager _lightlessProfileManager;
+    private readonly ImageAssetService _imageAssets;
     private readonly Dictionary<string, float> _notificationYOffsets = [];
     private readonly Dictionary<string, float> _notificationTargetYOffsets = [];
     private readonly Dictionary<string, Vector4> _notificationBackgrounds = [];
 
-    public LightlessNotificationUi(ILogger<LightlessNotificationUi> logger, LightlessMediator mediator, PerformanceCollectorService performanceCollector, LightlessConfigService configService) 
+    public LightlessNotificationUi(ILogger<LightlessNotificationUi> logger, LightlessMediator mediator, PerformanceCollectorService performanceCollector,
+        LightlessConfigService configService, LightlessProfileManager lightlessProfileManager,
+        ImageAssetService imageAssets)
         : base(logger, mediator, "Lightless Notifications##LightlessNotifications", performanceCollector)
     {
         _configService = configService;
+        _lightlessProfileManager = lightlessProfileManager;
+        _imageAssets = imageAssets;
         Flags = ImGuiWindowFlags.NoDecoration |
                 ImGuiWindowFlags.NoMove | 
                 ImGuiWindowFlags.NoResize | 
@@ -350,6 +364,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var cornerFlags = GetEdgeAwareCornerFlags();
 
         HandleClickToDismiss(notification);
+        DrawGlassBackdrop(drawList, windowPos, windowSize, alpha);
         DrawBackground(drawList, windowPos, windowSize, bgColor, cornerFlags);
         DrawDurationProgressBar(notification, alpha, windowPos, windowSize, drawList, accentColorWithAlpha);
         
@@ -361,12 +376,58 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         
         // Draw border last so it's always on top
         DrawBorder(drawList, windowPos, windowSize, accentColor, alpha, cornerFlags);
+        DrawAvatar(notification, drawList, windowPos, windowSize, alpha, accentColor);
         DrawNotificationText(notification, alpha, accentColorWithAlpha);
+    }
+
+    private static bool HasAvatar(LightlessNotification notification) => notification.ProfileUser is not null;
+
+    private static float ContentLeftPad(LightlessNotification notification)
+        => _contentPaddingX + (HasAvatar(notification) ? _avatarSize + _avatarGap : 0f);
+
+    private static float ContentWidthFor(LightlessNotification notification, float windowWidth)
+        => windowWidth - ContentLeftPad(notification) - _contentPaddingX;
+
+    private void DrawAvatar(LightlessNotification notification, ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, float alpha, Vector4 accentColor)
+    {
+        if (!HasAvatar(notification))
+        {
+            return;
+        }
+
+        var texture = GetAvatarTexture(notification);
+        if (texture is null)
+        {
+            return;
+        }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var avatarY = (windowSize.Y - _avatarSize) * 0.5f;
+        var min = windowPos + new Vector2(_contentPaddingX, avatarY);
+        var max = min + new Vector2(_avatarSize, _avatarSize);
+        var radius = _avatarSize * 0.5f;
+        var center = min + new Vector2(radius);
+        var tint = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, alpha));
+
+        drawList.AddImageRounded(texture.Handle, min, max, Vector2.Zero, Vector2.One, tint, radius);
+        var ringColor = new Vector4(accentColor.X, accentColor.Y, accentColor.Z, 0.82f * alpha);
+        drawList.AddCircle(center, radius, ImGui.ColorConvertFloat4ToU32(ringColor), 32, 1.5f * scale);
+    }
+
+    private IDalamudTextureWrap? GetAvatarTexture(LightlessNotification notification)
+    {
+        if (notification.ProfileUser is null)
+        {
+            return null;
+        }
+
+        var profile = _lightlessProfileManager.GetLightlessUserProfile(notification.ProfileUser);
+        return profile.ProfileImage.IsEmpty ? null : _imageAssets.GetTexture(profile.ProfileImage);
     }
     
     private Vector4 CalculateBackgroundColor(LightlessNotification notification, float alpha, bool isHovered, Vector4 accentColor)
     {
-        var baseOpacity = _configService.Current.NotificationOpacity;
+        var baseOpacity = MainStyle.ShouldUseTheme ? _glassBackgroundOpacity : _solidBackgroundOpacity;
         var finalOpacity = baseOpacity * alpha;
         
         float boost = Luminance.ComputeHighlight(null, accentColor);
@@ -417,6 +478,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         }
     }
     
+    private static void DrawGlassBackdrop(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, float alpha)
+    {
+        if (!MainStyle.ShouldUseTheme
+            || ImGui.GetWindowViewport().ID != ImGui.GetMainViewport().ID)
+        {
+            return;
+        }
+
+        var rounding = _notificationRounding * ImGuiHelpers.GlobalScale;
+        ImGuiHelpers.PrependBlurBehind(
+            drawList,
+            windowPos,
+            windowPos + windowSize,
+            _glassBlurStrength * alpha,
+            rounding,
+            noiseOpacity: _glassNoiseOpacity * alpha);
+    }
+
     private static void DrawBackground(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 bgColor, ImDrawFlags cornerFlags)
     {
         var scale = ImGuiHelpers.GlobalScale;
@@ -531,23 +610,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private void DrawNotificationText(LightlessNotification notification, float alpha, Vector4 accentColor)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var contentPos = new Vector2(_contentPaddingX, _contentPaddingY);
+        var leftPad = ContentLeftPad(notification);
+        var contentPos = new Vector2(leftPad, _contentPaddingY);
         var windowSize = ImGui.GetWindowSize();
-        var contentWidth = CalculateContentWidth(windowSize.X);
-        
+        var contentWidth = ContentWidthFor(notification, windowSize.X);
+
         using var _ = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 6f) * scale);
-        
+
         ImGui.SetCursorPos(contentPos);
-        
+
         var titleHeight = DrawTitle(notification, contentWidth, alpha);
-        
+
         DrawTitleSeparator(contentPos, contentWidth, titleHeight, accentColor);
-        
+
         DrawMessage(notification, contentPos, contentWidth, titleHeight, alpha);
-        
+
         if (HasActions(notification))
         {
-            PositionActionsAtBottom(windowSize.Y);
+            PositionActionsAtBottom(windowSize.Y, leftPad);
             DrawNotificationActions(notification, contentWidth, alpha);
         }
     }
@@ -567,18 +647,15 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         );
     }
     
-    private static float CalculateContentWidth(float windowWidth) => 
-        windowWidth - (_contentPaddingX * 2);
-    
-    private static bool HasActions(LightlessNotification notification) => 
+    private static bool HasActions(LightlessNotification notification) =>
         notification.Actions.Count > 0;
-    
-    private static void PositionActionsAtBottom(float windowHeight)
+
+    private static void PositionActionsAtBottom(float windowHeight, float leftPad)
     {
         var actionHeight = ImGui.GetFrameHeight();
         var bottomY = windowHeight - _contentPaddingY - actionHeight;
         ImGui.SetCursorPosY(bottomY);
-        ImGui.SetCursorPosX(_contentPaddingX);
+        ImGui.SetCursorPosX(leftPad);
     }
     
     private float DrawTitle(LightlessNotification notification, float contentWidth, float alpha)
@@ -700,7 +777,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                     action.OnClick(notification);
                     //_logger.LogTrace("Action executed successfully: {ActionId}", action.Id);
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
                     //_logger.LogError(ex, "Error executing notification action: {ActionId}", action.Id);
                 }
@@ -758,7 +835,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
     private float CalculateNotificationHeight(LightlessNotification notification)
     {
-        var contentWidth = CalculateContentWidth(_configService.Current.NotificationWidth);
+        var contentWidth = ContentWidthFor(notification, _configService.Current.NotificationWidth);
         var scale = ImGuiHelpers.GlobalScale;
         var height = _contentPaddingY;
         
@@ -781,7 +858,10 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         {
             height += _bottomPadding;
         }
-        
+
+        if (HasAvatar(notification))
+            height = MathF.Max(height, _contentPaddingY + _avatarSize + _bottomPadding);
+
         return Math.Clamp(height, _notificationMinHeight, _notificationMaxHeight);
     }
     
@@ -823,13 +903,5 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         return corner == NotificationCorner.Left
             ? ImDrawFlags.RoundCornersRight
             : ImDrawFlags.RoundCornersLeft;
-    }
-    
-    private ImDrawFlags GetEdgeAwareBottomCornerFlags()
-    {
-        var corner = _configService.Current.NotificationCorner;
-        return corner == NotificationCorner.Left
-            ? ImDrawFlags.RoundCornersBottomRight
-            : ImDrawFlags.RoundCornersBottomLeft;
     }
 }

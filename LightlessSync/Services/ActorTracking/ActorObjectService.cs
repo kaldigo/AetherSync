@@ -5,6 +5,7 @@ using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -56,6 +57,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
     private readonly ICondition _condition;
     private readonly LightlessMediator _mediator;
     private readonly DrawObjectTrackingService _drawObjectTracking;
+    private readonly LightlessConfigService _configService;
     private readonly bool _isWine;
 
     private readonly ConcurrentDictionary<nint, ActorDescriptor> _trackedActors = new();
@@ -86,7 +88,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         IClientState clientState,
         ICondition condition,
         LightlessMediator mediator,
-        DrawObjectTrackingService drawObjectTracking)
+        DrawObjectTrackingService drawObjectTracking,
+        LightlessConfigService configService)
     {
         _logger = logger;
         _framework = framework;
@@ -95,6 +98,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         _condition = condition;
         _mediator = mediator;
         _drawObjectTracking = drawObjectTracking;
+        _configService = configService;
         _isWine = Dalamud.Utility.Util.IsWine();
 
         _mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearTrackingState());
@@ -206,6 +210,40 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
             return false;
 
         return VisiblePlayersByHash.TryGetValue(hash, out descriptor);
+    }
+
+    internal unsafe bool TryGetVisiblePlayerByObjectIndex(ushort objectIndex, out ActorDescriptor descriptor)
+    {
+        var players = Snapshot.PlayerDescriptors;
+        for (var i = 0; i < players.Count; i++)
+        {
+            var candidate = players[i];
+            if (candidate.ObjectIndex != objectIndex
+                || candidate.IsInGpose && !_clientState.IsGPosing)
+            {
+                continue;
+            }
+
+            if (_framework.IsInFrameworkUpdateThread)
+            {
+                if (!TryGetGameObjectByDescriptor(candidate, out _))
+                {
+                    continue;
+                }
+
+                if (TryGetHashedCidFromDescriptor(candidate, out var liveHash)
+                    && !string.Equals(candidate.HashedContentId, liveHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = candidate with { HashedContentId = liveHash };
+                }
+            }
+
+            descriptor = candidate;
+            return true;
+        }
+
+        descriptor = default;
+        return false;
     }
 
     public bool TryGetValidatedActorByHash(string hash, out ActorDescriptor descriptor)
@@ -892,7 +930,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace(
                 "Actor tracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind} local={Local} gpose={Gpose}",
@@ -960,7 +998,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         plan.Removed.Add(descriptor);
         CommitMutation(plan);
 
-        if (_logger.IsEnabled(LogLevel.Trace))
+        if (_configService.Current.VerboseDiagnosticLogging)
         {
             _logger.LogTrace(
                 "Actor untracked: {Name} addr={Address:X} idx={Index} owned={OwnedKind}",
@@ -1285,7 +1323,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private void PublishSnapshots()
     {
-        var descriptors = _trackedActors.Values.ToArray();
+        var descriptors = _trackedActors.SnapshotValues();
 
         var playerCount = 0;
         var ownedCount = 0;
@@ -1339,7 +1377,7 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         var renderedPlayers = new nint[renderedPlayerCount];
         var renderedCompanions = new nint[renderedCompanionCount];
 
-        var descriptorsByAddress = new Dictionary<nint, ActorDescriptor>(descriptors.Length);
+        var descriptorsByAddress = new Dictionary<nint, ActorDescriptor>(descriptors.Count);
         var playersByHash = new Dictionary<string, ActorDescriptor>(StringComparer.OrdinalIgnoreCase);
         var descriptorsByOwnerEntity = new Dictionary<uint, List<ActorDescriptor>>();
 
@@ -1819,7 +1857,8 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
 
     private void ClearGposeTrackingInternal()
     {
-        var staleDescriptors = _trackedActors.Values
+        var staleDescriptors = _trackedActors
+            .SnapshotValues()
             .Where(descriptor => descriptor.IsInGpose || descriptor.ObjectIndex >= GposeIndexUtils.GposeCameraIndex)
             .ToArray();
 

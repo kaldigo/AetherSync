@@ -1,7 +1,6 @@
+using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services;
-using LightlessSync.Services.ActorTracking;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -11,7 +10,11 @@ internal sealed partial class PairHandler
     /// <summary> handles disposal time teardown and best effort external state revert </summary>
     private sealed class PairCleanupService(PairHandler owner)
     {
-        private readonly record struct DisposalCleanupSnapshot(
+        private readonly Lock _preservedCleanupLock = new();
+        private CleanupSnapshot? _preservedCleanup;
+        private int _retainedDataCleared;
+
+        private readonly record struct CleanupSnapshot(
             string? Name,
             nint Address,
             ushort ObjectIndex,
@@ -66,6 +69,11 @@ internal sealed partial class PairHandler
                     owner.Mediator.Publish(new EventMessage(new Event(name, user, nameof(PairHandler), EventSeverity.Informational, "Disposing User")));
                 }
 
+                if (Volatile.Read(ref _retainedDataCleared) != 0)
+                {
+                    return;
+                }
+
                 if (owner.IsGameFrameworkDestroying())
                 {
                     owner.Logger.LogWarning("Framework is unloading, skipping disposal for {name} ({user})", name, alias);
@@ -75,7 +83,7 @@ internal sealed partial class PairHandler
                 if (owner._lifetime.ApplicationStopping.IsCancellationRequested)
                 {
                     // app shutdown path runs revert detached so dispose can finish quickly
-                    ScheduleSafeRevertOnDisposal(applicationId, CaptureDisposalCleanupSnapshot(name));
+                    ScheduleCleanupSnapshotRevert(applicationId, CaptureCleanupSnapshot(name));
                     return;
                 }
 
@@ -104,15 +112,110 @@ internal sealed partial class PairHandler
             }
         }
 
+        private void PreserveCleanupState()
+        {
+            var cleanup = CaptureCurrentCleanupSnapshot(owner.PlayerName);
+            if (!cleanup.HasWork)
+            {
+                return;
+            }
+
+            lock (_preservedCleanupLock)
+            {
+                _preservedCleanup ??= cleanup;
+            }
+        }
+
+        public async Task ClearRetainedCharacterDataAsync(string reason)
+        {
+            PreserveCleanupState();
+            owner.CancelRetirementRevert();
+            await owner.SetPaused(paused: true).ConfigureAwait(false);
+            await RevertPreservedStateAsync().ConfigureAwait(false);
+            ClearRetainedCharacterData(reason);
+
+            var handler = owner._charaHandler;
+            if (handler is not null
+                && handler.Address != nint.Zero
+                && owner._ipcManager.Penumbra.APIAvailable)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                await TryRedrawVisibleActorAsync(
+                    Guid.NewGuid(),
+                    owner.PlayerName ?? owner._lastKnownName ?? owner.GetPrimaryAliasOrUidSafe(),
+                    owner.GetPrimaryAliasOrUidSafe(),
+                    "after temp collection removal",
+                    cts.Token).ConfigureAwait(false);
+            }
+
+            lock (_preservedCleanupLock)
+            {
+                _preservedCleanup = null;
+            }
+
+            Volatile.Write(ref _retainedDataCleared, 1);
+        }
+
+        private Task RevertPreservedStateAsync()
+            => TryGetPreservedCleanup(out var cleanup)
+                ? RevertCleanupSnapshotAsync(Guid.NewGuid(), cleanup)
+                : Task.CompletedTask;
+
+        private void ClearRetainedCharacterData(string reason)
+        {
+            owner.CancelRuntimeOperations(reason);
+            owner.ClearDownloadState();
+            owner._visibleReplayCoordinator.ClearReplay();
+            owner._playerDesiredState.Clear();
+            owner._playerApplyState.Clear();
+            owner._dataReceivedInDowntime = null;
+            owner._lastInboundUpdateType = PairInboundUpdateType.Full;
+            owner._lastInboundDeltaHints = Array.Empty<PairInboundDeltaHint>();
+            owner._lastAnimationValidationSnapshot = null;
+            owner._pendingSnapshotBuilder = null;
+            owner._animationPolicy.ClearRetainedState();
+            owner.ResetMoodlesSnapshot();
+            owner._playerCustomizeId.Clear();
+            owner._ownedObjectSyncCoordinator.ClearRetainedState();
+            lock (owner._persistentPetModLock)
+            {
+                owner._persistentPetFileReplacements.Clear();
+            }
+
+            lock (owner._collectionGate)
+            {
+                owner._lastAppliedManipulationCollection = Guid.Empty;
+                owner._lastAppliedManipulationData = string.Empty;
+                owner._lastAppliedModCollection = Guid.Empty;
+                owner._lastAppliedModPaths = null;
+            }
+
+            owner.ResetApplyState();
+            owner.ResetMissingModCounts();
+            owner.LastAppliedDataBytes = -1;
+            owner.LastAppliedDataTris = -1;
+            owner.LastAppliedApproximateEffectiveTris = -1;
+            owner.LastAppliedApproximateVRAMBytes = -1;
+            owner.LastAppliedApproximateEffectiveVRAMBytes = -1;
+            owner._performanceMetricsCache.Clear(owner.Ident);
+            owner.ResetPenumbraCollection();
+        }
+
         private void ScheduleDisposalRevertAsync(Guid applicationId, bool wasVisible, string name, string alias)
         {
+            var usePreservedCleanup = TryGetPreservedCleanup(out var cleanup);
+            if (!usePreservedCleanup)
+            {
+                cleanup = CaptureCurrentCleanupSnapshot(name);
+            }
+
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    if (!wasVisible)
+                    if (!wasVisible || usePreservedCleanup)
                     {
-                        await SafeRevertOnDisposalAsync(applicationId, CaptureDisposalCleanupSnapshot(name)).ConfigureAwait(false);
+                        await RevertCleanupSnapshotAsync(applicationId, cleanup).ConfigureAwait(false);
                     }
                     else
                     {
@@ -123,7 +226,12 @@ internal sealed partial class PairHandler
 
                         if (owner._ipcManager.Penumbra.APIAvailable)
                         {
-                            var redrawOk = await TryRedrawVisibleActorBeforeCollectionReleaseAsync(applicationId, name, alias, cts.Token).ConfigureAwait(false);
+                            var redrawOk = await TryRedrawVisibleActorAsync(
+                                applicationId,
+                                name,
+                                alias,
+                                "before temp collection removal",
+                                cts.Token).ConfigureAwait(false);
                             if (!redrawOk)
                             {
                                 return;
@@ -140,12 +248,22 @@ internal sealed partial class PairHandler
             });
         }
 
-        private async Task<bool> TryRedrawVisibleActorBeforeCollectionReleaseAsync(Guid applicationId,  string name, string alias, CancellationToken token)
+        private async Task<bool> TryRedrawVisibleActorAsync(
+            Guid applicationId,
+            string name,
+            string alias,
+            string reason,
+            CancellationToken token)
         {
             var handler = owner._charaHandler;
             if (handler is null || handler.Address == nint.Zero)
             {
-                owner.Logger.LogWarning("[{applicationId}] Cannot redraw {name} ({user}) before temp collection removal: handler unavailable", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    "[{applicationId}] Cannot redraw {name} ({user}) {reason}: handler unavailable",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
 
@@ -162,26 +280,47 @@ internal sealed partial class PairHandler
                     .ConfigureAwait(false);
                 if (!drawCompleted)
                 {
-                    owner.Logger.LogWarning("[{applicationId}] Redraw safety draw wait did not complete for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                    owner.Logger.LogWarning(
+                        "[{applicationId}] Redraw did not complete for {name} ({user}) {reason}",
+                        applicationId,
+                        name,
+                        alias,
+                        reason);
                     return false;
                 }
                 return true;
             }
             catch (OperationCanceledException)
             {
-                owner.Logger.LogWarning("[{applicationId}] Redraw safety step canceled for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    "[{applicationId}] Redraw was canceled for {name} ({user}) {reason}",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
             catch (Exception ex)
             {
-                owner.Logger.LogWarning(ex, "[{applicationId}] Redraw safety step failed for {name} ({user}), skipping temp collection removal", applicationId, name, alias);
+                owner.Logger.LogWarning(
+                    ex,
+                    "[{applicationId}] Redraw failed for {name} ({user}) {reason}",
+                    applicationId,
+                    name,
+                    alias,
+                    reason);
                 return false;
             }
         }
 
-        private DisposalCleanupSnapshot CaptureDisposalCleanupSnapshot(string? currentName)
+        private CleanupSnapshot CaptureCleanupSnapshot(string? currentName)
+            => TryGetPreservedCleanup(out var cleanup)
+                ? cleanup
+                : CaptureCurrentCleanupSnapshot(currentName);
+
+        private CleanupSnapshot CaptureCurrentCleanupSnapshot(string? currentName)
         {
-            // snapshot cleanup inputs now so async revert does not depend on disposed handler state
+            // snapshot cleanup inputs now so async revert does not depend on mutable runtime state
             string? cleanupName;
             nint cleanupAddress;
             ushort cleanupObjectIndex;
@@ -205,7 +344,7 @@ internal sealed partial class PairHandler
 
             customizeIds = customizeIds.Distinct().ToList();
 
-            return new DisposalCleanupSnapshot(
+            return new CleanupSnapshot(
                 cleanupName,
                 cleanupAddress,
                 cleanupObjectIndex,
@@ -214,105 +353,149 @@ internal sealed partial class PairHandler
                 ownedCleanupSnapshots);
         }
 
-        private void ScheduleSafeRevertOnDisposal(Guid applicationId, DisposalCleanupSnapshot cleanup)
+        private bool TryGetPreservedCleanup(out CleanupSnapshot cleanup)
+        {
+            lock (_preservedCleanupLock)
+            {
+                if (_preservedCleanup is not { } preserved)
+                {
+                    cleanup = default;
+                    return false;
+                }
+
+                cleanup = preserved;
+                return true;
+            }
+        }
+
+        private void ScheduleCleanupSnapshotRevert(Guid applicationId, CleanupSnapshot cleanup)
         {
             if (!cleanup.HasWork)
             {
                 return;
             }
 
-            _ = Task.Run(() => SafeRevertOnDisposalAsync(
+            _ = Task.Run(() => RevertCleanupSnapshotAsync(
                 applicationId,
                 cleanup));
         }
 
-        private async Task SafeRevertOnDisposalAsync(
+        private async Task RevertCleanupSnapshotAsync(
             Guid applicationId,
-            DisposalCleanupSnapshot cleanup)
+            CleanupSnapshot cleanup)
         {
-            // shutdown revert is best effort and should never throw back into dispose
+            if (owner.IsGameFrameworkDestroying())
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(cleanup.Name) && owner._ipcManager.Glamourer.APIAvailable)
+            {
+                await TryCleanupStepAsync("player Glamourer state", () =>
+                    owner._ipcManager.Glamourer.RevertByNameAsync(owner.Logger, cleanup.Name, applicationId)).ConfigureAwait(false);
+            }
+
+            if (owner._ipcManager.Glamourer.APIAvailable)
+            {
+                foreach (var ownedSnapshot in cleanup.OwnedCleanupSnapshots)
+                {
+                    if (!ownedSnapshot.HasGlamourerData || string.IsNullOrWhiteSpace(ownedSnapshot.LastKnownName))
+                    {
+                        continue;
+                    }
+
+                    await TryCleanupStepAsync($"{ownedSnapshot.ObjectKind} Glamourer state", () =>
+                        owner._ipcManager.Glamourer
+                            .RevertByNameAsync(owner.Logger, ownedSnapshot.LastKnownName, applicationId)).ConfigureAwait(false);
+                }
+            }
+
+            if (owner._ipcManager.CustomizePlus.APIAvailable)
+            {
+                foreach (var customizeId in cleanup.CustomizeIds)
+                {
+                    await TryCleanupStepAsync("Customize+ state", () =>
+                        owner._ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
+                }
+            }
+
+            var address = await ResolveCleanupAddressAsync(cleanup).ConfigureAwait(false);
+            if (address == nint.Zero)
+            {
+                return;
+            }
+
+            if (owner._ipcManager.CustomizePlus.APIAvailable)
+            {
+                await TryCleanupStepAsync("player Customize+ state", () =>
+                    owner._ipcManager.CustomizePlus.RevertAsync(address)).ConfigureAwait(false);
+            }
+
+            if (owner._ipcManager.Heels.APIAvailable)
+            {
+                await TryCleanupStepAsync("heels offset", () =>
+                    owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address)).ConfigureAwait(false);
+            }
+
+            if (owner._ipcManager.Honorific.APIAvailable)
+            {
+                await TryCleanupStepAsync("title state", () =>
+                    owner._ipcManager.Honorific.ClearTitleAsync(address)).ConfigureAwait(false);
+            }
+
+            if (owner._ipcManager.Moodles.APIAvailable)
+            {
+                await TryCleanupStepAsync("Moodles state", () =>
+                    owner.RevertMoodlesAsync(address)).ConfigureAwait(false);
+            }
+
+            if (owner._ipcManager.PetNames.APIAvailable)
+            {
+                await TryCleanupStepAsync("pet name state", () =>
+                    owner._ipcManager.PetNames.ClearPlayerData(address)).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<nint> ResolveCleanupAddressAsync(CleanupSnapshot cleanup)
+        {
             try
             {
-                if (owner.IsGameFrameworkDestroying())
+                return await owner._dalamudUtil.RunOnFrameworkThread(() =>
                 {
-                    return;
-                }
-
-                if (!string.IsNullOrEmpty(cleanup.Name) && owner._ipcManager.Glamourer.APIAvailable)
-                {
-                    await owner._ipcManager.Glamourer.RevertByNameAsync(owner.Logger, cleanup.Name, applicationId).ConfigureAwait(false);
-                }
-
-                if (owner._ipcManager.Glamourer.APIAvailable)
-                {
-                    foreach (var ownedSnapshot in cleanup.OwnedCleanupSnapshots)
+                    if (cleanup.Address != nint.Zero
+                        && owner._dalamudUtil.TryGetHashedCIDFromAddress(cleanup.Address, out var addressHash)
+                        && owner.IsIdentHash(addressHash))
                     {
-                        if (!ownedSnapshot.HasGlamourerData || string.IsNullOrWhiteSpace(ownedSnapshot.LastKnownName))
-                        {
-                            continue;
-                        }
-
-                        await owner._ipcManager.Glamourer
-                            .RevertByNameAsync(owner.Logger, ownedSnapshot.LastKnownName, applicationId)
-                            .ConfigureAwait(false);
+                        return cleanup.Address;
                     }
-                }
 
-                if (owner._ipcManager.CustomizePlus.APIAvailable && cleanup.CustomizeIds.Count > 0)
-                {
-                    foreach (var customizeId in cleanup.CustomizeIds)
+                    if (cleanup.ObjectIndex != ushort.MaxValue
+                        && owner._dalamudUtil.TryGetCharacterAddressByObjectIndex(cleanup.ObjectIndex, out var indexedAddress)
+                        && owner._dalamudUtil.TryGetHashedCIDFromAddress(indexedAddress, out var indexHash)
+                        && owner.IsIdentHash(indexHash))
                     {
-                        await owner._ipcManager.CustomizePlus.RevertByIdAsync(customizeId).ConfigureAwait(false);
+                        return indexedAddress;
                     }
-                }
 
-                var address = cleanup.Address;
-                if (address == nint.Zero && cleanup.ObjectIndex != ushort.MaxValue)
-                {
-                    address = await owner._dalamudUtil.RunOnFrameworkThread(() =>
-                    {
-                        if (!owner._dalamudUtil.TryGetCharacterAddressByObjectIndex(cleanup.ObjectIndex, out var candidateAddress)
-                            || !owner._dalamudUtil.TryGetHashedCIDFromAddress(candidateAddress, out var hash)
-                            || !owner.IsIdentHash(hash))
-                            return nint.Zero;
-
-                        return candidateAddress;
-                    }).ConfigureAwait(false);
-                }
-
-                if (address == nint.Zero)
-                {
-                    return;
-                }
-
-                if (owner._ipcManager.CustomizePlus.APIAvailable)
-                {
-                    await owner._ipcManager.CustomizePlus.RevertAsync(address).ConfigureAwait(false);
-                }
-
-                if (owner._ipcManager.Heels.APIAvailable)
-                {
-                    await owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address).ConfigureAwait(false);
-                }
-
-                if (owner._ipcManager.Honorific.APIAvailable)
-                {
-                    await owner._ipcManager.Honorific.ClearTitleAsync(address).ConfigureAwait(false);
-                }
-
-                if (owner._ipcManager.Moodles.APIAvailable)
-                {
-                    await owner.RevertMoodlesAsync(address).ConfigureAwait(false);
-                }
-
-                if (owner._ipcManager.PetNames.APIAvailable)
-                {
-                    await owner._ipcManager.PetNames.ClearPlayerData(address).ConfigureAwait(false);
-                }
+                    return nint.Zero;
+                }).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                owner.Logger.LogDebug(ex, "Failed detached cleanup for {name}", cleanup.Name ?? cleanup.Ident);
+                owner.Logger.LogDebug(ex, "Failed resolving cleanup target for {name}", cleanup.Name ?? cleanup.Ident);
+                return nint.Zero;
+            }
+        }
+
+        private async Task TryCleanupStepAsync(string step, Func<Task> action)
+        {
+            try
+            {
+                await action().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                owner.Logger.LogDebug(ex, "Failed cleanup step {step} for {handler}", step, owner.GetLogIdentifier());
             }
         }
     }

@@ -1,5 +1,4 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -8,6 +7,7 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.Group;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.Profiles;
@@ -27,21 +27,17 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly PairUiService _pairUiService;
     private readonly ServerConfigurationManager _serverManager;
-    private readonly ProfileTagService _profileTagService;
     private readonly ApiController _apiController;
     private readonly UiSharedService _uiSharedService;
+    private readonly ImageAssetService _imageAssets;
     private UserData? _userData;
     private readonly GroupData? _groupData;
     private readonly bool _isGroupProfile;
     private readonly bool _isLightfinderContext;
     private readonly string? _lightfinderCid;
-    private byte[] _lastProfilePicture = [];
-    private byte[] _lastSupporterPicture = [];
-    private byte[] _lastBannerPicture = [];
     private IDalamudTextureWrap? _supporterTextureWrap;
     private IDalamudTextureWrap? _textureWrap;
     private IDalamudTextureWrap? _bannerTextureWrap;
-    private bool _bannerTextureLoaded;
     private Vector4 _tagBackgroundColor = new(0.18f, 0.18f, 0.18f, 0.95f);
     private Vector4 _tagBorderColor = new(0.35f, 0.35f, 0.35f, 0.4f);
     private readonly List<SeStringUtils.SeStringSegment> _seResolvedSegments = new();
@@ -57,8 +53,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
     private bool _presenceTextColorsInitialized;
     private const float MaxHeightMultiplier = 2.5f;
     private const float DescriptionMaxVisibleLines = 12f;
-    private const int WorldInfoIconId = 88;
-    private const int TimeInfoIconId = 104;
     private const float TimeDayBadgeSize = 18f;
     private static readonly string[] TimeDayShortLabels = { "M", "T", "W", "T", "F", "S", "S" };
     private static readonly string[] TimeDayFullLabels = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
@@ -73,7 +67,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         LightlessMediator mediator,
         UiSharedService uiBuilder,
         ServerConfigurationManager serverManager,
-        ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
         LightlessProfileManager lightlessProfileManager,
         PairUiService pairUiService,
@@ -83,7 +76,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         bool isLightfinderContext,
         string? lightfinderCid,
         PerformanceCollectorService performanceCollector,
-        ApiController apiController)
+        ApiController apiController,
+        ImageAssetService imageAssets)
         : base(logger, mediator, BuildWindowTitle(
             userData,
             groupData,
@@ -92,8 +86,8 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             performanceCollector)
     {
         _uiSharedService = uiBuilder;
+        _imageAssets = imageAssets;
         _serverManager = serverManager;
-        _profileTagService = profileTagService;
         _lightlessProfileManager = lightlessProfileManager;
         Pair = pair;
         _pairUiService = pairUiService;
@@ -230,14 +224,11 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
 
         var profile = _lightlessProfileManager.GetLightlessProfile(userData);
-        IReadOnlyList<ProfileTagDefinition> profileTags = profile.Tags.Count > 0
-            ? ProfileTagService.ResolveTags(profile.Tags)
-            : [];
-        var (customBackgroundColor, customAccentColor) = GetProfileColors(
-            profile.Colors?.BackgroundColorHex,
-            profile.Colors?.AccentColorHex);
+        IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
+        Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
+        Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
 
-        UpdateUserTextures(profile);
+        UpdateTextures(profile.ProfileImage, profile.BannerImage, profile.SupporterImage);
 
         string? noteText = null;
         var isSelfProfile = !_isLightfinderContext
@@ -359,17 +350,17 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         if (profile.WorldInfo is { } worldInfo)
         {
-            var worldLine = FormatWorldInfo(worldInfo);
+            var worldLine = _uiSharedService.FormatProfileWorld(worldInfo);
             if (!string.IsNullOrWhiteSpace(worldLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, WorldInfoIconId));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, ProfileLocationText.WorldIconId));
         }
 
         if (!_isLightfinderContext && profile.HousingAddress is { } housing)
         {
-            var housingLine = FormatHousingAddress(housing);
+            var housingLine = ProfileLocationText.FormatHousing(housing);
             if (!string.IsNullOrWhiteSpace(housingLine))
             {
-                var housingTooltip = FormatHousingIconTooltip(housing);
+                var housingTooltip = ProfileLocationText.FormatHousingTooltip(housing);
                 secondaryHeaderLines.Add(new ProfileHeaderLine(housingLine, false, true, housing.IconId, IconTooltip: housingTooltip));
             }
         }
@@ -378,7 +369,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         {
             var timeLine = FormatTimeInfo(timeInfo);
             if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, TimeInfoIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: false)));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: false)));
 
             if (timeInfo.HasDayAvailability)
             {
@@ -387,7 +378,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             }
         }
 
-        var bannerTexture = GetBannerTexture(_lastBannerPicture) ?? _textureWrap ?? _supporterTextureWrap;
+        var bannerTexture = _bannerTextureWrap ?? _textureWrap ?? _supporterTextureWrap;
 
         var context = new ProfileRenderContext(
             BackgroundColor: customBackgroundColor,
@@ -453,63 +444,11 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return new ProfileWindowLayout(scale, baseWidth, minHeight, maxAllowedHeight);
     }
 
-    private void UpdateUserTextures(LightlessProfileData profile)
+    private void UpdateTextures(ImageAsset profile, ImageAsset banner, ImageAsset supporter = default)
     {
-        if (_textureWrap == null || !profile.ImageData.Value.SequenceEqual(_lastProfilePicture))
-        {
-            _textureWrap?.Dispose();
-            _textureWrap = null;
-            _lastProfilePicture = profile.ImageData.Value;
-            ResetBannerTexture();
-            if (_lastProfilePicture.Length > 0)
-                _textureWrap = _uiSharedService.LoadImage(_lastProfilePicture);
-        }
-
-        if (_supporterTextureWrap == null || !profile.SupporterImageData.Value.SequenceEqual(_lastSupporterPicture))
-        {
-            _supporterTextureWrap?.Dispose();
-            _supporterTextureWrap = null;
-            if (!string.IsNullOrEmpty(profile.Base64SupporterPicture))
-            {
-                _lastSupporterPicture = profile.SupporterImageData.Value;
-                if (_lastSupporterPicture.Length > 0)
-                    _supporterTextureWrap = _uiSharedService.LoadImage(_lastSupporterPicture);
-            }
-        }
-
-        var bannerBytes = profile.BannerImageData.Value;
-        if (!_lastBannerPicture.SequenceEqual(bannerBytes))
-        {
-            ResetBannerTexture();
-            _lastBannerPicture = bannerBytes;
-        }
-    }
-
-    private void UpdateGroupTextures(LightlessGroupProfileData profile)
-    {
-        if (_textureWrap == null || !profile.ProfileImageData.Value.SequenceEqual(_lastProfilePicture))
-        {
-            _textureWrap?.Dispose();
-            _textureWrap = null;
-            _lastProfilePicture = profile.ProfileImageData.Value;
-            ResetBannerTexture();
-            if (_lastProfilePicture.Length > 0)
-                _textureWrap = _uiSharedService.LoadImage(_lastProfilePicture);
-        }
-
-        if (_supporterTextureWrap != null)
-        {
-            _supporterTextureWrap.Dispose();
-            _supporterTextureWrap = null;
-        }
-        _lastSupporterPicture = Array.Empty<byte>();
-
-        var bannerBytes = profile.BannerImageData.Value;
-        if (!_lastBannerPicture.SequenceEqual(bannerBytes))
-        {
-            ResetBannerTexture();
-            _lastBannerPicture = bannerBytes;
-        }
+        _textureWrap = _imageAssets.GetTexture(profile);
+        _supporterTextureWrap = _imageAssets.GetTexture(supporter);
+        _bannerTextureWrap = _imageAssets.GetTexture(banner);
     }
 
     private void RenderProfileWindow(ProfileRenderContext context, ProfileWindowLayout layout)
@@ -845,35 +784,12 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             ImGui.PopStyleColor(pushedStyles);
     }
 
-    private IDalamudTextureWrap? GetIconWrap(uint iconId)
-    {
-        try
-        {
-            if (_uiSharedService.TryGetIcon(iconId, out var wrap) && wrap != null)
-                return wrap;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Failed to resolve icon {IconId} for profile tags", iconId);
-        }
-
-        return null;
-    }
-
     private bool DrawInlineIcon(uint iconId, float scale, string? tooltip)
     {
-        var wrap = GetIconWrap(iconId);
-        if (wrap is null)
-            return false;
-
-        var iconSize = SeStringUtils.GetIconSize(wrap, scale);
         var lineHeight = ImGui.GetTextLineHeight();
         var cursor = ImGui.GetCursorScreenPos();
-        var drawList = ImGui.GetWindowDrawList();
-        var yOffset = MathF.Max(0f, (lineHeight - iconSize.Y) * 0.5f);
-        var min = cursor + new Vector2(0f, yOffset);
-        var max = min + iconSize;
-        drawList.AddImage(wrap.Handle, min, max);
+        if (!_uiSharedService.DrawGameIconAt(iconId, ImGui.GetWindowDrawList(), cursor, scale, out Vector2 iconSize))
+            return false;
 
         ImGui.InvisibleButton($"##inlineIcon_{iconId}", new Vector2(iconSize.X, lineHeight));
         if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
@@ -889,52 +805,16 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             return;
 
         var iconMacro = $"<icon({line.MacroIconId.Value})>";
-        var font = ImGui.GetFont();
-        var baseFontSize = ImGui.GetFontSize();
         var lineHeight = ImGui.GetTextLineHeight();
         var startLocal = ImGui.GetCursorPos();
         var startScreen = ImGui.GetCursorScreenPos();
         var spacing = style.ItemSpacing.X * 0.5f;
-
-        Vector2 MeasureIcon(float fontSize)
-        {
-            var measureParams = new SeStringDrawParams
-            {
-                Font = font,
-                FontSize = fontSize,
-                Color = 0xFFFFFFFF,
-                WrapWidth = float.MaxValue
-            };
-
-            var result = ImGuiHelpers.CompileSeStringWrapped(iconMacro, measureParams);
-            var size = result.Size;
-            if (size.X <= 0f || float.IsNaN(size.X) || float.IsInfinity(size.X))
-                size.X = lineHeight;
-            if (size.Y <= 0f || float.IsNaN(size.Y) || float.IsInfinity(size.Y))
-                size.Y = lineHeight;
-            return size;
-        }
-
-        var iconFontSize = baseFontSize;
-        var iconSize = MeasureIcon(iconFontSize);
-        if (iconSize.Y > lineHeight && iconSize.Y > 0f)
-        {
-            iconFontSize = baseFontSize * (lineHeight / iconSize.Y);
-            iconSize = MeasureIcon(iconFontSize);
-        }
-
-        var iconOffsetY = MathF.Max(0f, (lineHeight - iconSize.Y) * 0.5f);
-        var drawList = ImGui.GetWindowDrawList();
-        var iconParams = new SeStringDrawParams
-        {
-            Font = font,
-            FontSize = iconFontSize,
-            Color = 0xFFFFFFFF,
-            WrapWidth = float.MaxValue,
-            TargetDrawList = drawList,
-            ScreenOffset = startScreen + new Vector2(0f, iconOffsetY)
-        };
-        ImGuiHelpers.CompileSeStringWrapped(iconMacro, iconParams);
+        Vector2 iconSize = SeStringUtils.DrawMacroAt(
+            iconMacro,
+            ImGui.GetWindowDrawList(),
+            startScreen,
+            uint.MaxValue,
+            lineHeight);
 
         if (!string.IsNullOrWhiteSpace(line.IconTooltip))
         {
@@ -1083,7 +963,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             return;
         }
 
-        var drawList = ImGui.GetWindowDrawList();
         var style = ImGui.GetStyle();
         var baseTextColor = _profileBaseTextColorInitialized
             ? _profileBaseTextColor
@@ -1096,49 +975,18 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         }
 
         var tagTextColor = ResolveAccentTextColor(tagBackgroundColor, baseTextColor, ref _profileTagTextColor);
-        var tagTextColorU32 = ImGui.ColorConvertFloat4ToU32(tagTextColor);
-
-        var startLocal = ImGui.GetCursorPos();
         var startScreen = ImGui.GetCursorScreenPos();
-        float availableWidth = ImGui.GetContentRegionAvail().X;
-        if (availableWidth <= 0f)
-            availableWidth = 1f;
-
-        float cursorX = startScreen.X;
-        float cursorY = startScreen.Y;
-        float rowHeight = 0f;
-
-        for (int i = 0; i < tags.Count; i++)
-        {
-            var tag = tags[i];
-            if (!tag.HasContent)
-                continue;
-
-            var tagSize = ProfileTagRenderer.MeasureTag(tag, scale, style, tagBackgroundColor, tagBorderColor, tagTextColor, tagTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
-            var tagWidth = tagSize.X;
-            var tagHeight = tagSize.Y;
-
-            if (cursorX > startScreen.X && cursorX + tagWidth > startScreen.X + availableWidth)
-            {
-                cursorX = startScreen.X;
-                cursorY += rowHeight + style.ItemSpacing.Y;
-                rowHeight = 0f;
-            }
-
-            var tagPos = new Vector2(cursorX, cursorY);
-            ImGui.SetCursorScreenPos(tagPos);
-            ImGui.InvisibleButton($"##profileTag_{i}", tagSize);
-            ProfileTagRenderer.RenderTag(tag, tagPos, scale, drawList, style, tagBackgroundColor, tagBorderColor, tagTextColor, tagTextColorU32, _seResolvedSegments, GetIconWrap, _logger);
-
-            cursorX += tagWidth + style.ItemSpacing.X;
-            rowHeight = MathF.Max(rowHeight, tagHeight);
-        }
-
-        var totalHeight = (cursorY + rowHeight) - startScreen.Y;
-        if (totalHeight < 0f)
-            totalHeight = 0f;
-
-        ImGui.SetCursorPos(new Vector2(startLocal.X, startLocal.Y + totalHeight));
+        var context = new ProfileTagRenderContext(
+            scale,
+            ImGui.GetWindowDrawList(),
+            style,
+            tagBackgroundColor,
+            tagBorderColor,
+            tagTextColor,
+            _seResolvedSegments,
+            _uiSharedService.GetIconOrNull,
+            _logger);
+        ImGui.Dummy(ProfileTagRenderer.RenderWrapped(tags, startScreen, ImGui.GetContentRegionAvail().X, context));
     }
 
     private void DrawGroupProfileWindow()
@@ -1153,14 +1001,11 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         var layout = ApplyProfileLayout(linked, viewport.WorkPos, scale);
 
         var profile = _lightlessProfileManager.GetLightlessGroupProfile(_groupData);
-        IReadOnlyList<ProfileTagDefinition> profileTags = profile.Tags.Count > 0
-            ? ProfileTagService.ResolveTags(profile.Tags)
-            : Array.Empty<ProfileTagDefinition>();
-        var (customBackgroundColor, customAccentColor) = GetProfileColors(
-            profile.Colors?.BackgroundColorHex,
-            profile.Colors?.AccentColorHex);
+        IReadOnlyList<ProfileTagDefinition> profileTags = ProfileTagService.ResolveTags(profile.Tags);
+        Vector4? customBackgroundColor = UIColors.HexToRgbaOrNull(profile.Colors?.BackgroundColorHex);
+        Vector4? customAccentColor = UIColors.HexToRgbaOrNull(profile.Colors?.AccentColorHex);
 
-        UpdateGroupTextures(profile);
+        UpdateTextures(profile.ProfileImage, profile.BannerImage);
 
         var noteText = _serverManager.GetNoteForGid(_groupData.GID);
 
@@ -1214,17 +1059,17 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
         if (profile.WorldInfo is { } worldInfo)
         {
-            var worldLine = FormatWorldInfo(worldInfo);
+            var worldLine = _uiSharedService.FormatProfileWorld(worldInfo);
             if (!string.IsNullOrWhiteSpace(worldLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, WorldInfoIconId));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(worldLine, false, true, null, ProfileLocationText.WorldIconId));
         }
 
         if (profile.HousingAddress is { } housing)
         {
-            var housingLine = FormatHousingAddress(housing);
+            var housingLine = ProfileLocationText.FormatHousing(housing);
             if (!string.IsNullOrWhiteSpace(housingLine))
             {
-                var housingTooltip = FormatHousingIconTooltip(housing);
+                var housingTooltip = ProfileLocationText.FormatHousingTooltip(housing);
                 secondaryHeaderLines.Add(new ProfileHeaderLine(housingLine, false, true, housing.IconId, IconTooltip: housingTooltip));
             }
         }
@@ -1233,7 +1078,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         {
             var timeLine = FormatTimeInfo(timeInfo);
             if (!string.IsNullOrWhiteSpace(timeLine))
-                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, TimeInfoIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: true)));
+                secondaryHeaderLines.Add(new ProfileHeaderLine(timeLine, false, true, null, ProfileLocationText.TimeIconId, IconTooltip: FormatTimeIconTooltip(timeInfo, isGroup: true)));
 
             if (timeInfo.HasDayAvailability)
             {
@@ -1243,7 +1088,7 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         }
 
         float descriptionExtraOffsetFactor = groupInfo?.Owner is not null ? 0.6f : 0f;
-        var bannerTexture = GetBannerTexture(_lastBannerPicture) ?? _textureWrap;
+        var bannerTexture = _bannerTextureWrap ?? _textureWrap;
 
         var context = new ProfileRenderContext(
             BackgroundColor: customBackgroundColor,
@@ -1270,28 +1115,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
             DrawSupporterIcon: false);
 
         RenderProfileWindow(context, layout);
-    }
-
-    private IDalamudTextureWrap? GetBannerTexture(byte[] bannerBytes)
-    {
-        if (_bannerTextureLoaded)
-            return _bannerTextureWrap;
-
-        _bannerTextureLoaded = true;
-
-        if (bannerBytes.Length == 0)
-            return null;
-
-        _bannerTextureWrap = _uiSharedService.LoadImage(bannerBytes);
-        return _bannerTextureWrap;
-    }
-
-    private void ResetBannerTexture()
-    {
-        _bannerTextureWrap?.Dispose();
-        _bannerTextureWrap = null;
-        _lastBannerPicture = [];
-        _bannerTextureLoaded = false;
     }
 
     private static bool IsWindowBeingDragged()
@@ -1338,26 +1161,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         }
 
         return resolved;
-    }
-
-    private string FormatWorldInfo(ProfileWorldInfo info)
-    {
-        if (!info.IsValid)
-            return string.Empty;
-
-        _uiSharedService.DataCenterData.TryGetValue(info.DataCenterId, out var dataCenterName);
-        _uiSharedService.WorldData.TryGetValue(info.WorldId, out var worldName);
-
-        if (string.IsNullOrWhiteSpace(dataCenterName) && string.IsNullOrWhiteSpace(worldName))
-            return string.Empty;
-
-        if (string.IsNullOrWhiteSpace(dataCenterName))
-            return string.IsNullOrWhiteSpace(worldName) ? string.Empty : worldName;
-
-        if (string.IsNullOrWhiteSpace(worldName))
-            return dataCenterName;
-
-        return $"{dataCenterName} @ {worldName}";
     }
 
     private static string FormatTimeInfo(ProfileTimeInfo info)
@@ -1455,56 +1258,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
         return $"{hour12}:{minutes:00} {period}";
     }
 
-    private static string FormatHousingAddress(ProfileHousingAddress address)
-    {
-        if (!address.IsValid)
-            return string.Empty;
-
-        var district = address.District switch
-        {
-            ProfileHousingDistrict.Empyreum => "Empyreum",
-            ProfileHousingDistrict.Shirogane => "Shirogane",
-            ProfileHousingDistrict.LavenderBeds => "Lavender Beds",
-            ProfileHousingDistrict.Goblet => "The Goblet",
-            _ => "Mist"
-        };
-
-        return $"{district} - Ward {address.Ward}, Plot {address.Plot}";
-    }
-
-    private static string FormatHousingIconTooltip(ProfileHousingAddress address)
-    {
-        var sizeLabel = address.Size switch
-        {
-            ProfileHousingSize.Large => "Large",
-            ProfileHousingSize.Medium => "Medium",
-            _ => "Small"
-        };
-
-        var stateLabel = address.IsLocked ? "Locked" : "Unlocked";
-        return $"{sizeLabel}\n{stateLabel}";
-    }
-
-    private static bool TryParseProfileColor(string? hex, out Vector4 color)
-    {
-        if (string.IsNullOrWhiteSpace(hex))
-        {
-            color = default;
-            return false;
-        }
-
-        try
-        {
-            color = UIColors.HexToRgba(hex);
-            return true;
-        }
-        catch (Exception)
-        {
-            color = default;
-            return false;
-        }
-    }
-
     private static Vector4 ResolveContrastText(Vector4 backgroundColor, Vector4 baseTextColor)
     {
         float bgBrightness = Brightness(backgroundColor);
@@ -1530,13 +1283,6 @@ public class StandaloneProfileUi : WindowMediatorSubscriberBase
 
     private static float Brightness(Vector4 color)
         => MathF.Max(color.X, MathF.Max(color.Y, color.Z));
-
-    private static (Vector4? Background, Vector4? Accent) GetProfileColors(string? backgroundHex, string? accentHex)
-    {
-        var background = TryParseProfileColor(backgroundHex, out var backgroundColor) ? backgroundColor : (Vector4?)null;
-        var accent = TryParseProfileColor(accentHex, out var accentColor) ? accentColor : (Vector4?)null;
-        return (background, accent);
-    }
 
     internal static Vector4 BlendTint(Vector4 baseColor, Vector4 accentColor, float t)
     {

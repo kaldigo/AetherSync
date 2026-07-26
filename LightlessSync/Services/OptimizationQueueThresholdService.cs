@@ -4,25 +4,19 @@ namespace LightlessSync.Services;
 
 public readonly record struct OptimizationQueueThresholds(
     int TextureQueueWorkerCount,
-    int ModelQueueWorkerCount,
     int TextureDownscaleConcurrency,
-    int TextureCompressionConcurrency,
-    int ModelDecimationConcurrency)
+    int TextureCompressionConcurrency)
 {
     public static OptimizationQueueThresholds Defaults { get; } = new(
         TextureQueueWorkerCount: 3,
-        ModelQueueWorkerCount: 2,
         TextureDownscaleConcurrency: 4,
-        TextureCompressionConcurrency: 2,
-        ModelDecimationConcurrency: 2);
+        TextureCompressionConcurrency: 2);
 
     public OptimizationQueueThresholds Sanitize()
         => new(
             TextureQueueWorkerCount: Math.Max(1, TextureQueueWorkerCount),
-            ModelQueueWorkerCount: Math.Max(1, ModelQueueWorkerCount),
             TextureDownscaleConcurrency: Math.Max(1, TextureDownscaleConcurrency),
-            TextureCompressionConcurrency: Math.Max(1, TextureCompressionConcurrency),
-            ModelDecimationConcurrency: Math.Max(1, ModelDecimationConcurrency));
+            TextureCompressionConcurrency: Math.Max(1, TextureCompressionConcurrency));
 }
 
 public sealed class OptimizationQueueThresholdService : IDisposable
@@ -30,7 +24,9 @@ public sealed class OptimizationQueueThresholdService : IDisposable
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly Lock _stateLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Task _watchTask;
     private OptimizationQueueThresholds _thresholds;
+    private int _disposeState;
 
     public event Action<OptimizationQueueThresholds>? ThresholdsChanged;
 
@@ -39,7 +35,7 @@ public sealed class OptimizationQueueThresholdService : IDisposable
         _performanceConfigService = performanceConfigService;
         _thresholds = ReadCurrentThresholds();
         _performanceConfigService.ConfigSave += HandleConfigSave;
-        _ = Task.Run(WatchThresholdChangesAsync, _disposeCts.Token);
+        _watchTask = Task.Run(WatchThresholdChangesAsync, _disposeCts.Token);
     }
 
     public OptimizationQueueThresholds Current
@@ -56,8 +52,22 @@ public sealed class OptimizationQueueThresholdService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
         _performanceConfigService.ConfigSave -= HandleConfigSave;
         _disposeCts.Cancel();
+
+        try
+        {
+            _watchTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+        }
+
         _disposeCts.Dispose();
     }
 
@@ -106,9 +116,7 @@ public sealed class OptimizationQueueThresholdService : IDisposable
         var config = _performanceConfigService.Current;
         return new OptimizationQueueThresholds(
             TextureQueueWorkerCount: config.TextureQueueWorkerCount,
-            ModelQueueWorkerCount: config.ModelQueueWorkerCount,
             TextureDownscaleConcurrency: config.TextureDownscaleConcurrency,
-            TextureCompressionConcurrency: config.TextureCompressionConcurrency,
-            ModelDecimationConcurrency: config.ModelDecimationConcurrency).Sanitize();
+            TextureCompressionConcurrency: config.TextureCompressionConcurrency).Sanitize();
     }
 }

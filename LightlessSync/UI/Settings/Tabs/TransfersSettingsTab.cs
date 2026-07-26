@@ -56,7 +56,7 @@ public sealed class TransfersSettingsTab
     internal static string GetSearchSectionKeywords(string sectionKey)
         => sectionKey switch
         {
-            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer xuastc texture",
+            "Transfer Settings" => "upload download bandwidth limit lightspeed parallel limiter alternative transfer xubc7 texture",
             "Transfer UI" => "download upload transfer window progress ui",
             "Speed Test" => "speed test server download upload",
             "Current Transfers" => "current active uploads downloads transfers queue",
@@ -70,8 +70,9 @@ public sealed class TransfersSettingsTab
             "Transfer Settings" =>
             [
                 SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
-                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xuastc texture"),
+                SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xubc7 texture"),
                 SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
+                SettingsSearchTarget.Create("Parallel transfer limits", "prioritize direct & preferred pairs"),
                 SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
                 SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
             ],
@@ -222,7 +223,7 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
         var enableDirectDownloads = cfg.UseDirectDownloads;
-        var preferXuastcTextureDownloads = cfg.PreferXuastcTextureDownloads;
+        var preferXubc7TextureDownloads = cfg.PreferXubc7TextureDownloads;
 
         if (UiSharedService.ToggleSwitch("##transfer-enable-direct-downloads", ref enableDirectDownloads))
         {
@@ -240,12 +241,12 @@ public sealed class TransfersSettingsTab
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         DrawNestedToggleRow(
             layout.ContentStartX,
-            "##transfer-prefer-xuastc-textures",
-            "Prefer XUASTC texture downloads",
-            ref preferXuastcTextureDownloads,
+            "##transfer-prefer-xubc7-textures",
+            "Prefer XUBC7 texture downloads",
+            ref preferXubc7TextureDownloads,
             value =>
             {
-                cfg.PreferXuastcTextureDownloads = value;
+                cfg.PreferXubc7TextureDownloads = value;
                 _ctx.ConfigService.Save();
             });
 
@@ -267,6 +268,7 @@ public sealed class TransfersSettingsTab
         var maxParallelDownloads = cfg.ParallelDownloads;
         var downloadDecompressionConcurrency = TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(cfg.DownloadDecompressionConcurrency);
         var maxParallelUploads = cfg.ParallelUploads;
+        var prioritizeDirectAndPreferredPairs = cfg.PrioritizeDirectAndPreferredPairDownloads;
 
         SetCardContentStart(layout.ContentStartX);
         if (UiSharedService.SliderInt("Maximum Parallel Downloads##transfer", ref maxParallelDownloads, 1, 10))
@@ -280,6 +282,23 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Controls how many download slots can be active at once.");
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        DrawNestedToggleRow(
+            layout.ContentStartX,
+            "##transfer-prioritize-direct-preferred",
+            "Prioritize direct & preferred pairs",
+            ref prioritizeDirectAndPreferredPairs,
+            value =>
+            {
+                cfg.PrioritizeDirectAndPreferredPairDownloads = value;
+                _ctx.ConfigService.Save();
+            });
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            "When download slots are contended, direct pairs and pairs with preferred permissions get slots first.");
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);

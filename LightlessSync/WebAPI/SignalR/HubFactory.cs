@@ -18,12 +18,14 @@ public class HubFactory : MediatorSubscriberBase
     private readonly ILoggerProvider _loggingProvider;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly TokenProvider _tokenProvider;
+    private readonly Lock _instanceLock = new();
     private HubConnection? _instance;
     private bool _isDisposed = false;
 
     private static readonly ClientCapabilitiesDto _clientCapabilities = new(
         ClientVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown",
-        DeltaUpdates: true
+        DeltaUpdates: true,
+        TemporarySync: true
     );
 
     public HubFactory(ILogger<HubFactory> logger, LightlessMediator mediator,
@@ -37,29 +39,42 @@ public class HubFactory : MediatorSubscriberBase
 
     public async Task DisposeHubAsync()
     {
-        if (_instance == null || _isDisposed) return;
+        HubConnection instance;
+        lock (_instanceLock)
+        {
+            if (_instance == null || _isDisposed) return;
+
+            _isDisposed = true;
+            instance = _instance;
+            _instance = null;
+        }
 
         Logger.LogDebug("Disposing current HubConnection");
 
-        _isDisposed = true;
+        instance.Closed -= HubOnClosed;
+        instance.Reconnecting -= HubOnReconnecting;
+        instance.Reconnected -= HubOnReconnected;
 
-        _instance.Closed -= HubOnClosed;
-        _instance.Reconnecting -= HubOnReconnecting;
-        _instance.Reconnected -= HubOnReconnected;
-
-        await _instance.StopAsync().ConfigureAwait(false);
-        await _instance.DisposeAsync().ConfigureAwait(false);
-
-        _instance = null;
+        try
+        {
+            await instance.StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await instance.DisposeAsync().ConfigureAwait(false);
+        }
 
         Logger.LogDebug("Current HubConnection disposed");
     }
 
     public HubConnection GetOrCreate(CancellationToken ct)
     {
-        if (!_isDisposed && _instance != null) return _instance;
+        lock (_instanceLock)
+        {
+            if (!_isDisposed && _instance != null) return _instance;
 
-        return BuildHubConnection(ct);
+            return BuildHubConnection(ct);
+        }
     }
 
     private HubConnection BuildHubConnection(CancellationToken ct)

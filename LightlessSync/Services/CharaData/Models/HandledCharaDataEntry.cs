@@ -1,6 +1,7 @@
 ﻿namespace LightlessSync.Services.CharaData.Models;
 
-public sealed record HandledCharaDataEntry(string Name, bool IsSelf, Guid? CustomizePlus, CharaDataMetaInfoExtendedDto MetaInfo)
+internal sealed record HandledCharaDataEntry(ActorIdentity Actor, bool IsSelf, Guid? CustomizePlus,
+    Guid PenumbraCollection, CharaDataMetaInfoExtendedDto MetaInfo, bool SpawnedByLightless)
 {
     public CharaDataMetaInfoExtendedDto MetaInfo { get; set; } = MetaInfo;
 }

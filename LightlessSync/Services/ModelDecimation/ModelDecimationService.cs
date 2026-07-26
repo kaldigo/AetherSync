@@ -1,17 +1,14 @@
 using LightlessSync.FileCache;
-using LightlessSync.Services.GpuProcessing;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Globalization;
-using System.Diagnostics;
 
 namespace LightlessSync.Services.ModelDecimation;
 
-public sealed class ModelDecimationService : IDisposable
+public sealed class ModelDecimationService
 {
     private const double MinTargetRatio = 0.01;
     private const double MaxTargetRatio = 0.99;
@@ -23,17 +20,16 @@ public sealed class ModelDecimationService : IDisposable
     private readonly XivDataStorageService             _xivDataStorageService;
     private readonly XivDataAnalyzer                   _xivDataAnalyzer;
     private readonly LightlessMediator                 _mediator;
-    private readonly GpuProcessingService              _gpuProcessingService;
+    private readonly MdlDecimationPipeline             _pipeline;
     private readonly ModelProcessingQueue              _processingQueue;
     private readonly AssetReadinessService             _assetReadinessService;
-    private readonly OptimizationQueueThresholdService _optimizationQueueThresholdService;
-    private readonly AdjustableConcurrencyLimiter      _decimationLimiter;
 
     private readonly TaskRegistry<string> _decimationDeduplicator = new();
-    private readonly ProcessedAssetPathTracker _decimatedPaths = new("decimated");
+    private readonly ProcessedAssetPathTracker _decimatedPaths = new(ModelDecimationCache.FolderName);
     private readonly ConcurrentDictionary<string, byte> _failedHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, bool> _decimationRoundTripSupportByHash = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, MdlDecimationSupport> _decimationSupportByHash = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _unsafeOutputCleanupHashes = new(StringComparer.OrdinalIgnoreCase);
 
     public ModelDecimationService(
@@ -44,10 +40,9 @@ public sealed class ModelDecimationService : IDisposable
         XivDataStorageService xivDataStorageService,
         XivDataAnalyzer xivDataAnalyzer,
         LightlessMediator mediator,
-        GpuProcessingService gpuProcessingService,
+        MdlDecimationPipeline pipeline,
         ModelProcessingQueue processingQueue,
-        AssetReadinessService assetReadinessService,
-        OptimizationQueueThresholdService optimizationQueueThresholdService)
+        AssetReadinessService assetReadinessService)
     {
         _logger                            = logger;
         _configService                     = configService;
@@ -56,74 +51,66 @@ public sealed class ModelDecimationService : IDisposable
         _xivDataStorageService             = xivDataStorageService;
         _xivDataAnalyzer                   = xivDataAnalyzer;
         _mediator                          = mediator;
-        _gpuProcessingService              = gpuProcessingService;
+        _pipeline                          = pipeline;
         _processingQueue                   = processingQueue;
         _assetReadinessService             = assetReadinessService;
-        _optimizationQueueThresholdService = optimizationQueueThresholdService;
-
-        var thresholds = optimizationQueueThresholdService.Current;
-        _decimationLimiter = new AdjustableConcurrencyLimiter(_logger, "ModelDecimation", thresholds.ModelDecimationConcurrency);
-        _optimizationQueueThresholdService.ThresholdsChanged += HandleThresholdsChanged;
     }
 
-    public void Dispose()
-    {
-        _optimizationQueueThresholdService.ThresholdsChanged -= HandleThresholdsChanged;
-        _decimationLimiter.Dispose();
-    }
-
-    public void ScheduleDecimation(
+    public bool TryScheduleDecimation(
         string hash,
         string filePath,
         string? gamePath = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
         => ScheduleDecimationInternal(
             hash,
             filePath,
             gamePath,
             preserveOriginal: _performanceConfigService.Current.KeepOriginalModelFiles,
+            priority,
             cancellationToken);
 
-    public void ScheduleDecimationPreserveOriginal(
+    public bool TryScheduleDecimationPreserveOriginal(
         string hash,
         string filePath,
         string? gamePath = null,
-        CancellationToken cancellationToken = default)
-        => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
+        => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, priority, cancellationToken);
 
-    private void ScheduleDecimationInternal(
+    private bool ScheduleDecimationInternal(
         string hash,
         string filePath,
         string? gamePath,
         bool preserveOriginal,
+        AssetProcessingPriority priority,
         CancellationToken cancellationToken)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl"))
         {
             _logger.LogDebug("Skipping model decimation for {Hash}, source path is outside cache folder: {Path}", hash, filePath);
-            return;
+            return false;
         }
 
-        if (!ShouldScheduleDecimation(hash, filePath, gamePath))
+        if (_suppressedHashes.ContainsKey(hash) || cancellationToken.IsCancellationRequested)
         {
-            return;
+            return false;
+        }
+
+        if (_decimationDeduplicator.TryGetExisting(hash, out _))
+        {
+            return true;
         }
 
         _decimatedPaths.TryGetLiveTrackedPath(hash, out _);
-
-        if (_suppressedHashes.ContainsKey(hash))
+        if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash))
         {
-            return;
+            return false;
         }
 
-        if (cancellationToken.IsCancellationRequested)
+        if (!ShouldScheduleDecimationCore(hash, filePath, gamePath))
         {
-            return;
-        }
-
-        if (_decimatedPaths.Contains(hash) || _failedHashes.ContainsKey(hash) || _decimationDeduplicator.TryGetExisting(hash, out _))
-        {
-            return;
+            return false;
         }
 
         _logger.LogDebug("Queued model decimation for {Hash}", hash);
@@ -131,10 +118,11 @@ public sealed class ModelDecimationService : IDisposable
         _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
             hash,
             "Model decimation",
-            "Model decimation failed for {Hash}",
             ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
             cancellationToken,
-            $"Decimate {hash}"));
+            $"Decimate {hash}",
+            priority));
+        return true;
     }
 
     public void ScheduleBatchDecimation(
@@ -154,20 +142,19 @@ public sealed class ModelDecimationService : IDisposable
             return;
         }
 
-        _failedHashes.TryRemove(hash, out _);
-        _decimatedPaths.Remove(hash);
-
         if (cancellationToken.IsCancellationRequested)
         {
             return;
         }
+
+        _failedHashes.TryRemove(hash, out _);
+        _decimatedPaths.Remove(hash);
 
         _logger.LogInformation("Queued batch model decimation for {Hash}", hash);
 
         _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
             hash,
             "Batch model decimation",
-            "Batch model decimation failed for {Hash}",
             ct => DecimateInternalAsync(
                 hash,
                 filePath,
@@ -179,46 +166,38 @@ public sealed class ModelDecimationService : IDisposable
                 allowPenumbraMutation: allowPenumbraMutation,
                 cancellationToken: ct),
             cancellationToken,
-            $"BatchDecimate {hash}"));
+            $"BatchDecimate {hash}",
+            AssetProcessingPriority.Background));
     }
 
     private async Task StartScheduledDecimationAsync(
         string hash,
-        string waitLabel,
-        string failureMessage,
+        string operation,
         Func<CancellationToken, Task> work,
         CancellationToken token,
-        string queueLabel)
+        string queueLabel,
+        AssetProcessingPriority priority)
     {
         token.ThrowIfCancellationRequested();
         var readinessResult = await _assetReadinessService.WaitForReadyAsync(hash, "mdl", token).ConfigureAwait(false);
         if (!readinessResult)
         {
-            _logger.LogDebug("{WaitLabel} readiness completed with failed ownership for {Hash}; continuing with current file state.", waitLabel, hash);
+            _logger.LogDebug("{Operation} readiness completed with failed ownership for {Hash}; continuing with current file state.", operation, hash);
         }
 
         await _processingQueue.Enqueue(
-            queuedToken => ExecuteScheduledDecimationAsync(hash, waitLabel, failureMessage, work, queuedToken),
+            queuedToken => ExecuteScheduledDecimationAsync(hash, operation, work, queuedToken),
             token,
-            queueLabel).ConfigureAwait(false);
+            queueLabel,
+            priority).ConfigureAwait(false);
     }
 
     private async Task ExecuteScheduledDecimationAsync(
         string hash,
-        string waitLabel,
-        string failureMessage,
+        string operation,
         Func<CancellationToken, Task> work,
         CancellationToken token)
     {
-        _logger.LogDebug("{WaitLabel} semaphore wait START for {Hash}", waitLabel, hash);
-        var waitStopwatch = Stopwatch.StartNew();
-        await using var decimationLease = await _decimationLimiter.AcquireAsync(token).ConfigureAwait(false);
-        waitStopwatch.Stop();
-        _logger.LogDebug(
-            "{WaitLabel} semaphore wait END for {Hash} after {WaitMs:0.###}ms",
-            waitLabel,
-            hash,
-            waitStopwatch.Elapsed.TotalMilliseconds);
         try
         {
             token.ThrowIfCancellationRequested();
@@ -234,27 +213,22 @@ public sealed class ModelDecimationService : IDisposable
         catch (Exception ex)
         {
             _failedHashes[hash] = 1;
-            _logger.LogWarning(ex, failureMessage, hash);
+            _logger.LogWarning(ex, "{Operation} failed for {Hash}", operation, hash);
         }
     }
 
-    public bool ShouldScheduleDecimation(string hash, string filePath, string? gamePath = null)
+    private bool ShouldScheduleDecimationCore(string hash, string filePath, string? gamePath)
     {
         var threshold = Math.Max(0, _performanceConfigService.Current.ModelDecimationTriangleThreshold);
         return IsDecimationEnabled()
-            && ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl")
+            && !ModelDecimationCache.IsDerivedPath(filePath)
             && IsDecimationAllowed(gamePath)
-            && CanUseDecimationSource(hash, filePath)
+            && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
             && !ShouldSkipByTriangleCache(hash, threshold);
     }
 
     public void SetDecimationSuppressed(IEnumerable<string> hashes, bool suppressed)
     {
-        if (hashes is null)
-        {
-            return;
-        }
-
         foreach (var hash in hashes)
         {
             if (string.IsNullOrWhiteSpace(hash))
@@ -286,9 +260,13 @@ public sealed class ModelDecimationService : IDisposable
             return originalPath;
         }
 
-        if (!CanUseDecimationSource(hash, originalPath))
+        var support = GetDecimationSupport(hash, originalPath);
+        if (support != MdlDecimationSupport.Supported)
         {
-            ClearUnsafeDecimatedModel(hash);
+            if (support == MdlDecimationSupport.Unsupported)
+            {
+                ClearUnsafeDecimatedModel(hash);
+            }
             return originalPath;
         }
 
@@ -304,6 +282,9 @@ public sealed class ModelDecimationService : IDisposable
 
         return GetPreferredPath(hash, originalPath);
     }
+
+    internal long GetOutputVersion(string hash)
+        => _outputVersions.TryGetValue(hash, out var version) ? version : 0;
 
     public bool IsDecimationAllowedForPath(string? gamePath)
         => IsDecimationAllowed(gamePath);
@@ -353,26 +334,30 @@ public sealed class ModelDecimationService : IDisposable
     public bool HasFailed(string hash)
         => !string.IsNullOrWhiteSpace(hash) && _failedHashes.ContainsKey(hash);
 
-    private bool CanUseDecimationSource(string hash, string sourcePath)
+    private MdlDecimationSupport GetDecimationSupport(string hash, string sourcePath)
     {
         if (string.IsNullOrWhiteSpace(hash))
         {
-            return MdlDecimator.SupportsDecimationRoundTrip(sourcePath, _logger);
+            return MdlCompatibilityInspector.Inspect(sourcePath, _logger);
         }
 
-        if (_decimationRoundTripSupportByHash.TryGetValue(hash, out var supported))
+        if (_decimationSupportByHash.TryGetValue(hash, out var cached))
         {
-            return supported;
+            return cached;
         }
 
-        supported = MdlDecimator.SupportsDecimationRoundTrip(sourcePath, _logger);
-        _decimationRoundTripSupportByHash[hash] = supported;
-        if (!supported)
+        var support = MdlCompatibilityInspector.Inspect(sourcePath, _logger);
+        if (support != MdlDecimationSupport.Unknown)
+        {
+            _decimationSupportByHash[hash] = support;
+        }
+
+        if (support == MdlDecimationSupport.Unsupported)
         {
             _logger.LogDebug("Skipping model decimation for {Hash}; source model uses neck morph data not preserved by the current writer.", hash);
         }
 
-        return supported;
+        return support;
     }
 
     private void ClearUnsafeDecimatedModel(string hash)
@@ -384,9 +369,6 @@ public sealed class ModelDecimationService : IDisposable
 
         TryClearDecimatedModel(hash);
     }
-
-    private void HandleThresholdsChanged(OptimizationQueueThresholds thresholds)
-        => _decimationLimiter.UpdateLimit(thresholds.ModelDecimationConcurrency);
 
     private async Task DecimateInternalAsync(
         string hash,
@@ -471,7 +453,7 @@ public sealed class ModelDecimationService : IDisposable
             normalized.TargetRatio,
             normalized.AvoidBodyIntersection);
 
-        var destination = destinationOverride ?? Path.Combine(GetDecimatedDirectory(), $"{hash}.mdl");
+        var destination = destinationOverride ?? ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
         var inPlace = string.Equals(destination, sourcePath, StringComparison.OrdinalIgnoreCase);
         if (!inPlace && File.Exists(destination))
         {
@@ -489,19 +471,15 @@ public sealed class ModelDecimationService : IDisposable
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        var performanceConfig = _performanceConfigService.Current;
-        var enableGpuAssist = performanceConfig.EnableGpuModelProcessing;
-        if (!await MdlDecimator.TryDecimateAsync(
+        var result = await _pipeline.DecimateAsync(
                 sourcePath,
                 destination,
                 normalized,
-                _logger,
-                _gpuProcessingService,
-                enableGpuAssist,
-                cancellationToken).ConfigureAwait(false))
+                cancellationToken).ConfigureAwait(false);
+        if (!result.Written)
         {
             _failedHashes[hash] = 1;
-            _logger.LogDebug("Model decimation skipped for {Hash}", hash);
+            _logger.LogDebug("Model decimation skipped for {Hash}: {Reason}", hash, result.Reason);
             return;
         }
 
@@ -511,13 +489,13 @@ public sealed class ModelDecimationService : IDisposable
         }
         _logger.LogDebug("Decimated model {Hash} -> {Path}", hash, destination);
         _mediator.Publish(new ModelDecimationCompletedMessage(hash, sourcePath));
-        return;
     }
 
     private void RegisterDecimatedModel(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
         _decimatedPaths.Track(hash, destination);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
+        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
         CaptureOriginalTriangleCount(hash, sourcePath);
 
         if (preserveOriginal)
@@ -551,7 +529,7 @@ public sealed class ModelDecimationService : IDisposable
             var cacheEntry = _fileCacheManager.GetFileCacheByHash(hash);
             if (cacheEntry is null || !cacheEntry.IsCacheEntry)
             {
-                return File.Exists(sourcePath) ? false : true;
+                return !File.Exists(sourcePath);
             }
 
             var cacheFolder = _configService.Current.CacheFolder;
@@ -590,7 +568,7 @@ public sealed class ModelDecimationService : IDisposable
             var replacement = new FileCacheEntity(
                 hash,
                 prefixed,
-                info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                info.LastWriteTimeUtc.Ticks,
                 originalSize,
                 cacheEntry.CompressedSize,
                 contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
@@ -603,7 +581,7 @@ public sealed class ModelDecimationService : IDisposable
 
             _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
             _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
-            _fileCacheManager.RequestCsvCheckpoint();
+            _fileCacheManager.RequestCheckpoint();
 
             _logger.LogTrace("Replaced cache entry for model {Hash} to decimated path {Path}", hash, destination);
             return true;
@@ -651,8 +629,7 @@ public sealed class ModelDecimationService : IDisposable
             return false;
         }
 
-        var threshold = Math.Max(0, triangleThreshold);
-        return threshold > 0 && cachedTris < threshold;
+        return triangleThreshold > 0 && cachedTris < triangleThreshold;
     }
 
     private bool IsDecimationAllowed(string? gamePath)
@@ -698,24 +675,17 @@ public sealed class ModelDecimationService : IDisposable
 
     private bool TryGetDecimationSettings(out ModelDecimationSettings settings)
     {
-        settings = new ModelDecimationSettings(
-            ModelDecimationDefaults.TriangleThreshold,
-            ModelDecimationDefaults.TargetRatio,
-            ModelDecimationDefaults.AvoidBodyIntersection,
-            new ModelDecimationAdvancedSettings());
-
         var config = _performanceConfigService.Current;
         if (!config.EnableModelDecimation)
         {
+            settings = default;
             return false;
         }
 
-        var advanced = NormalizeAdvancedSettings(config.ModelDecimationAdvanced);
         settings = new ModelDecimationSettings(
             Math.Max(0, config.ModelDecimationTriangleThreshold),
             config.ModelDecimationTargetRatio,
-            config.ModelDecimationAvoidBodyIntersection,
-            advanced);
+            config.ModelDecimationAvoidBodyIntersection);
 
         return TryNormalizeSettings(settings, out settings);
     }
@@ -723,59 +693,18 @@ public sealed class ModelDecimationService : IDisposable
     private static bool TryNormalizeSettings(ModelDecimationSettings settings, out ModelDecimationSettings normalized)
     {
         var ratio = settings.TargetRatio;
-        if (double.IsNaN(ratio) || double.IsInfinity(ratio))
+        if (!double.IsFinite(ratio))
         {
             normalized = default;
             return false;
         }
 
         ratio = Math.Clamp(ratio, MinTargetRatio, MaxTargetRatio);
-        var advanced = NormalizeAdvancedSettings(settings.Advanced);
         normalized = new ModelDecimationSettings(
             Math.Max(0, settings.TriangleThreshold),
             ratio,
-            settings.AvoidBodyIntersection,
-            advanced);
+            settings.AvoidBodyIntersection);
         return true;
-    }
-
-    private static ModelDecimationAdvancedSettings NormalizeAdvancedSettings(ModelDecimationAdvancedSettings? settings)
-    {
-        var source = settings ?? new ModelDecimationAdvancedSettings();
-        return new ModelDecimationAdvancedSettings
-        {
-            MinComponentTriangles = Math.Clamp(source.MinComponentTriangles, 0, 1000),
-            MaxCollapseEdgeLengthFactor = ClampFloat(source.MaxCollapseEdgeLengthFactor, 0.1f, 10f, ModelDecimationAdvancedSettings.DefaultMaxCollapseEdgeLengthFactor),
-            NormalSimilarityThresholdDegrees = ClampFloat(source.NormalSimilarityThresholdDegrees, 0f, 180f, ModelDecimationAdvancedSettings.DefaultNormalSimilarityThresholdDegrees),
-            BoneWeightSimilarityThreshold = ClampFloat(source.BoneWeightSimilarityThreshold, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBoneWeightSimilarityThreshold),
-            UvSimilarityThreshold = ClampFloat(source.UvSimilarityThreshold, 0f, 1f, ModelDecimationAdvancedSettings.DefaultUvSimilarityThreshold),
-            UvSeamAngleCos = ClampFloat(source.UvSeamAngleCos, -1f, 1f, ModelDecimationAdvancedSettings.DefaultUvSeamAngleCos),
-            BlockUvSeamVertices = source.BlockUvSeamVertices,
-            AllowBoundaryCollapses = source.AllowBoundaryCollapses,
-            BodyCollisionDistanceFactor = ClampFloat(source.BodyCollisionDistanceFactor, 0f, 10f, ModelDecimationAdvancedSettings.DefaultBodyCollisionDistanceFactor),
-            BodyCollisionNoOpDistanceFactor = ClampFloat(source.BodyCollisionNoOpDistanceFactor, 0f, 10f, ModelDecimationAdvancedSettings.DefaultBodyCollisionNoOpDistanceFactor),
-            BodyCollisionAdaptiveRelaxFactor = ClampFloat(source.BodyCollisionAdaptiveRelaxFactor, 0f, 10f, ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveRelaxFactor),
-            BodyCollisionAdaptiveNearRatio = ClampFloat(source.BodyCollisionAdaptiveNearRatio, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveNearRatio),
-            BodyCollisionAdaptiveUvThreshold = ClampFloat(source.BodyCollisionAdaptiveUvThreshold, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionAdaptiveUvThreshold),
-            BodyCollisionNoOpUvSeamAngleCos = ClampFloat(source.BodyCollisionNoOpUvSeamAngleCos, -1f, 1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionNoOpUvSeamAngleCos),
-            BodyCollisionProtectionFactor = ClampFloat(source.BodyCollisionProtectionFactor, 0f, 10f, ModelDecimationAdvancedSettings.DefaultBodyCollisionProtectionFactor),
-            BodyProxyTargetRatioMin = ClampFloat(source.BodyProxyTargetRatioMin, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBodyProxyTargetRatioMin),
-            BodyCollisionProxyInflate = ClampFloat(source.BodyCollisionProxyInflate, 0f, 0.1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionProxyInflate),
-            BodyCollisionPenetrationFactor = ClampFloat(source.BodyCollisionPenetrationFactor, 0f, 1f, ModelDecimationAdvancedSettings.DefaultBodyCollisionPenetrationFactor),
-            MinBodyCollisionDistance = ClampFloat(source.MinBodyCollisionDistance, 1e-6f, 1f, ModelDecimationAdvancedSettings.DefaultMinBodyCollisionDistance),
-            MinBodyCollisionCellSize = ClampFloat(source.MinBodyCollisionCellSize, 1e-6f, 1f, ModelDecimationAdvancedSettings.DefaultMinBodyCollisionCellSize),
-            EnableOutputOptimization = source.EnableOutputOptimization,
-        };
-    }
-
-    private static float ClampFloat(float value, float min, float max, float fallback)
-    {
-        if (float.IsNaN(value) || float.IsInfinity(value))
-        {
-            return fallback;
-        }
-
-        return Math.Clamp(value, min, max);
     }
 
     private bool ShouldScheduleBatchDecimation(string hash, string filePath, ModelDecimationSettings settings, bool allowPenumbraMutation)
@@ -790,32 +719,15 @@ public sealed class ModelDecimationService : IDisposable
             return false;
         }
 
-        return CanUseDecimationSource(hash, filePath)
+        return !ModelDecimationCache.IsDerivedPath(filePath)
+            && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
             && TryNormalizeSettings(settings, out _);
     }
 
     private string? GetExistingDecimatedPath(string hash)
     {
-        var candidate = Path.Combine(GetDecimatedDirectory(), $"{hash}.mdl");
+        var candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
         return File.Exists(candidate) ? candidate : null;
-    }
-
-    private string GetDecimatedDirectory()
-    {
-        var directory = Path.Combine(_configService.Current.CacheFolder, "decimated");
-        if (!Directory.Exists(directory))
-        {
-            try
-            {
-                Directory.CreateDirectory(directory);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogTrace(ex, "Failed to create decimated directory {Directory}", directory);
-            }
-        }
-
-        return directory;
     }
 
     private void TryDelete(string? path)

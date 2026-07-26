@@ -1,5 +1,3 @@
-using System;
-
 namespace LightlessSync.UI.FreyjaUI;
 
 internal static class InfoCalloutScope
@@ -15,11 +13,14 @@ internal static class InfoCalloutScope
         return new Scope();
     }
 
+    private static void Pop()
+    {
+        _depth = Math.Max(0, _depth - 1);
+    }
+
+    // This struct is used to ensure that the depth is decremented when the scope is disposed.
     private readonly struct Scope : IDisposable
     {
-        public void Dispose()
-        {
-            _depth = Math.Max(0, _depth - 1);
-        }
+        public void Dispose() => Pop();
     }
 }

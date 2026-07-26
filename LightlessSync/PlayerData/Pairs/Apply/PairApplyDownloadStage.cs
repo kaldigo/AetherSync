@@ -1,9 +1,9 @@
 using LightlessSync.API.Data;
 using LightlessSync.PlayerData.Handlers;
+using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
@@ -32,6 +32,7 @@ internal sealed class PairApplyDownloadStage(
         Func<string?> GetPlayerName,
         Func<UserData> GetPrimaryUserData,
         Func<string?> GetDownloadOwnerKey,
+        Func<DownloadPriority> GetDownloadPriority,
         Func<bool> ShouldSkipDownscale,
         Func<bool> ShouldSkipDecimation,
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
@@ -45,6 +46,7 @@ internal sealed class PairApplyDownloadStage(
         Action<bool> RestoreApplyIntent,
         Func<GameObjectHandler?> GetCharaHandler,
         Action ClearDownload,
+        Func<CharacterData, bool, bool, CancellationToken, PairAssetOptimizationScheduleResult> ScheduleAssetOptimization,
         Func<bool> ShouldOptimizeTexturesBeforeApply,
         Func<IEnumerable<string>, CancellationToken, Task> WaitForTextureJobs,
         Action<IEnumerable<string>> InvalidateEffectiveTextureSizes);
@@ -63,12 +65,12 @@ internal sealed class PairApplyDownloadStage(
         {
             runtime.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
             runtime.RestoreApplyIntent(consumedForceApplyMods);
-            return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+            return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
         }
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
-            return new PairApplyDownloadStageResult(true, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+            return new PairApplyDownloadStageResult(true, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
         }
 
         if (modApplyState is null)
@@ -77,11 +79,11 @@ internal sealed class PairApplyDownloadStage(
                 applicationBase,
                 runtime.GetLogIdentifier());
             runtime.CacheApplyState(consumedForceApplyMods, "Mod apply state missing for download stage", "ModApplyStateMissing");
-            return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+            return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
         }
 
-        var skipDownscaleForPair = runtime.ShouldSkipDownscale();
-        var skipDecimationForPair = runtime.ShouldSkipDecimation();
+        var optimizeTextures = !runtime.ShouldSkipDownscale();
+        var optimizeModels = !runtime.ShouldSkipDecimation();
         var ownerKey = runtime.GetDownloadOwnerKey();
         var user = runtime.GetPrimaryUserData();
         var flowSession = new PairDownloadRealizationSession(ownerKey, runtime.CreateResolutionSession(applicationBase, modApplyState));
@@ -169,7 +171,7 @@ internal sealed class PairApplyDownloadStage(
                                 runtime.RecordFailure("Auto pause triggered by VRAM usage thresholds", "VRAMThreshold");
                                 runtime.ClearDownload();
                                 runtime.RestoreApplyIntent(consumedForceApplyMods);
-                                return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+                                return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
                             }
 
                             flowState = DownloadFlowState.ExecuteDownload;
@@ -214,9 +216,10 @@ internal sealed class PairApplyDownloadStage(
                         flowSession.PendingReplacements,
                         flowSession.PendingTransfers,
                         downloadToken,
-                        skipDownscaleForPair,
-                        skipDecimationForPair,
-                        ownerUid: ownerKey);
+                        skipDownscale: true,
+                        skipDecimation: true,
+                        ownerUid: ownerKey,
+                        priority: runtime.GetDownloadPriority());
 
                     using (OperationTimingProfile.MeasureCurrent("download.execute"))
                     {
@@ -227,38 +230,7 @@ internal sealed class PairApplyDownloadStage(
                     {
                         logger.LogTrace("[BASE-{appBase}] Detected cancellation", applicationBase);
                         runtime.CacheApplyState(consumedForceApplyMods, null, null);
-                        return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
-                    }
-
-                    TrackDownloadedOptimizationHashes(
-                        flowSession.PendingReplacements,
-                        skipDownscaleForPair,
-                        skipDecimationForPair,
-                        flowSession.DownloadedTextureHashes,
-                        flowSession.DownloadedModelHashes);
-
-                    if (flowSession.DownloadedTextureHashes.Count > 0
-                        && runtime.ShouldOptimizeTexturesBeforeApply())
-                    {
-                        logger.LogDebug(
-                            "[BASE-{appBase}] Optimizing {count} downloaded textures before apply for {handler}",
-                            applicationBase,
-                            flowSession.DownloadedTextureHashes.Count,
-                            runtime.GetLogIdentifier());
-
-                        var realizeTimer = OperationTimingProfile.StartStopwatch();
-                        using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
-                        {
-                            await runtime.WaitForTextureJobs(flowSession.DownloadedTextureHashes, downloadToken).ConfigureAwait(false);
-                        }
-                        runtime.InvalidateEffectiveTextureSizes(flowSession.DownloadedTextureHashes);
-
-                        logger.LogDebug(
-                            "[BASE-{appBase}] Optimized {count} downloaded textures for {handler} in {elapsedMs}ms",
-                            applicationBase,
-                            flowSession.DownloadedTextureHashes.Count,
-                            runtime.GetLogIdentifier(),
-                            realizeTimer.ElapsedMilliseconds);
+                        return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
                     }
 
                     flowSession.RecordProgress();
@@ -267,6 +239,35 @@ internal sealed class PairApplyDownloadStage(
                 }
                 case DownloadFlowState.Complete:
                     moddedPaths = flowSession.ModdedPaths;
+                    var scheduled = runtime.ScheduleAssetOptimization(
+                        realization.DesiredData,
+                        optimizeTextures,
+                        optimizeModels,
+                        downloadToken);
+                    if (scheduled.TextureHashes.Count > 0
+                        && runtime.ShouldOptimizeTexturesBeforeApply())
+                    {
+                        logger.LogDebug(
+                            "[BASE-{appBase}] Optimizing {count} pair textures before apply for {handler}",
+                            applicationBase,
+                            scheduled.TextureHashes.Count,
+                            runtime.GetLogIdentifier());
+
+                        var realizeTimer = OperationTimingProfile.StartStopwatch();
+                        using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
+                        {
+                            await runtime.WaitForTextureJobs(scheduled.TextureHashes, downloadToken).ConfigureAwait(false);
+                        }
+                        runtime.InvalidateEffectiveTextureSizes(scheduled.TextureHashes);
+
+                        logger.LogDebug(
+                            "[BASE-{appBase}] Optimized {count} pair textures for {handler} in {elapsedMs}ms",
+                            applicationBase,
+                            scheduled.TextureHashes.Count,
+                            runtime.GetLogIdentifier(),
+                            realizeTimer.ElapsedMilliseconds);
+                    }
+
                     if (flowSession.PendingReplacements.Count > 0)
                     {
                         logger.LogDebug(
@@ -285,49 +286,23 @@ internal sealed class PairApplyDownloadStage(
                     {
                         runtime.RecordFailure("Auto pause triggered by performance thresholds", "PerformanceThreshold");
                         runtime.RestoreApplyIntent(consumedForceApplyMods);
-                        return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+                        return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
                     }
 
                     return new PairApplyDownloadStageResult(
                         true,
                         moddedPaths,
-                        flowSession.DownloadedTextureHashes.ToArray(),
-                        flowSession.DownloadedModelHashes.ToArray());
+                        scheduled);
                 case DownloadFlowState.Fail:
                     runtime.CacheApplyState(consumedForceApplyMods, flowSession.FailureReason, flowSession.FailureCondition);
-                    return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+                    return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
                 default:
                     throw new InvalidOperationException($"Unsupported download flow state: {flowState}");
             }
         }
 
         runtime.CacheApplyState(consumedForceApplyMods, null, null);
-        return new PairApplyDownloadStageResult(false, moddedPaths, Array.Empty<string>(), Array.Empty<string>());
+        return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
     }
 
-    private static void TrackDownloadedOptimizationHashes(
-        IEnumerable<FileReplacementData> replacements,
-        bool skipDownscaleForPair,
-        bool skipDecimationForPair,
-        HashSet<string> downloadedTextureHashes,
-        HashSet<string> downloadedModelHashes)
-    {
-        foreach (var replacement in replacements)
-        {
-            if (string.IsNullOrWhiteSpace(replacement.Hash))
-            {
-                continue;
-            }
-
-            if (!skipDownscaleForPair && replacement.GamePaths.Any(AssetPathClassifier.IsTexturePath))
-            {
-                downloadedTextureHashes.Add(replacement.Hash);
-            }
-
-            if (!skipDecimationForPair && replacement.GamePaths.Any(AssetPathClassifier.IsModelPath))
-            {
-                downloadedModelHashes.Add(replacement.Hash);
-            }
-        }
-    }
 }

@@ -34,9 +34,4 @@ public sealed partial class TextureCompressionService
         TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
         return new CompressionInputLease(converted, converted);
     }
-
-    private static bool CanUseCompressionInputDirectly(DXGIFormat format)
-        => format is DXGIFormat.R8G8B8A8UNorm
-            or DXGIFormat.B8G8R8A8UNorm
-            or DXGIFormat.B8G8R8X8UNorm;
 }

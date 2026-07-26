@@ -29,6 +29,8 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
     private bool _scrollToTop;
     private bool _hasInitializedCollapsingHeaders;
     private readonly AnimatedHeader _animatedHeader = new();
+    private readonly Task<(ChangelogFile Changelog, CreditsFile Credits)> _contentLoadTask;
+    private bool _contentLoaded;
 
     public UpdateNotesUi(ILogger<UpdateNotesUi> logger,
         LightlessMediator mediator,
@@ -37,9 +39,9 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Lightless Sync — Update Notes", performanceCollectorService)
     {
-        logger.LogInformation("UpdateNotesUi constructor called");
         _uiShared = uiShared;
         _configService = configService;
+        _contentLoadTask = Task.Run(LoadEmbeddedResources);
 
         RespectCloseHotkey = true;
         ShowCloseButton = true;
@@ -56,8 +58,6 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
             .SetFixedSize(new Vector2(800, 700))
             .Apply();
 
-        LoadEmbeddedResources();
-        logger.LogInformation("UpdateNotesUi constructor completed successfully");
     }
 
     public override void OnOpen()
@@ -81,6 +81,7 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        ApplyLoadedContent();
         CenterWindow();
         DrawHeader();
         ImGuiHelpers.ScaledDummy(6);
@@ -367,7 +368,18 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPosY(backgroundMax.Y - startPos.Y + ImGui.GetCursorPosY());
     }
 
-    private void LoadEmbeddedResources()
+    private void ApplyLoadedContent()
+    {
+        if (_contentLoaded || !_contentLoadTask.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        (_changelog, _credits) = _contentLoadTask.Result;
+        _contentLoaded = true;
+    }
+
+    private static (ChangelogFile Changelog, CreditsFile Credits) LoadEmbeddedResources()
     {
         try
         {
@@ -377,27 +389,29 @@ public class UpdateNotesUi : WindowMediatorSubscriberBase
                 .IgnoreUnmatchedProperties()
                 .Build();
 
-            // Load changelog
+            ChangelogFile changelog = new();
             using var changelogStream = assembly.GetManifestResourceStream("LightlessSync.Changelog.changelog.yaml");
             if (changelogStream != null)
             {
                 using var reader = new StreamReader(changelogStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 128);
                 var yaml = reader.ReadToEnd();
-                _changelog = deserializer.Deserialize<ChangelogFile>(yaml) ?? new();
+                changelog = deserializer.Deserialize<ChangelogFile>(yaml) ?? new();
             }
 
-            // Load credits
+            CreditsFile credits = new();
             using var creditsStream = assembly.GetManifestResourceStream("LightlessSync.Changelog.credits.yaml");
             if (creditsStream != null)
             {
                 using var reader = new StreamReader(creditsStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 128);
                 var yaml = reader.ReadToEnd();
-                _credits = deserializer.Deserialize<CreditsFile>(yaml) ?? new();
+                credits = deserializer.Deserialize<CreditsFile>(yaml) ?? new();
             }
+
+            return (changelog, credits);
         }
         catch
         {
-            // Ignore - window will gracefully render with defaults
+            return (new(), new());
         }
     }
 }

@@ -13,10 +13,9 @@ public readonly record struct PenumbraTemporaryCollectionState(
     Guid CollectionId,
     int ObjectIndex,
     bool AssignCollection,
-    Dictionary<string, string>? ModPaths,
-    bool UpdateModPaths,
-    string? ManipulationData,
-    bool UpdateManipulationData);
+    Dictionary<string, string> ModPaths,
+    string ManipulationData,
+    bool UpdateState);
 
 public sealed class PenumbraCollections : PenumbraBase
 {
@@ -89,6 +88,22 @@ public sealed class PenumbraCollections : PenumbraBase
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
         {
+            if (state.UpdateState)
+            {
+                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
+                {
+                    if (!ApplyTemporaryState(
+                        logger,
+                        applicationId,
+                        state.CollectionId,
+                        state.ModPaths,
+                        state.ManipulationData))
+                    {
+                        return false;
+                    }
+                }
+            }
+
             if (state.AssignCollection)
             {
                 PenumbraApiEc assignResult;
@@ -97,40 +112,16 @@ public sealed class PenumbraCollections : PenumbraBase
                     assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, forceAssignment: true);
                 }
 
-                logger.LogTrace("[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}",
+                logger.Log(
+                    assignResult == PenumbraApiEc.Success ? LogLevel.Trace : LogLevel.Warning,
+                    "[{ApplicationId}] Assign collection {CollectionId} to {ObjectIndex}: {Result}",
                     applicationId,
                     state.CollectionId,
                     state.ObjectIndex,
                     assignResult);
-            }
-
-            if (state.UpdateModPaths)
-            {
-                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_files_inner"))
+                if (assignResult != PenumbraApiEc.Success)
                 {
-                    ApplyTemporaryMod(
-                        logger,
-                        applicationId,
-                        state.CollectionId,
-                        "LightlessChara_Files",
-                        state.ModPaths ?? [],
-                        string.Empty,
-                        "files");
-                }
-            }
-
-            if (state.UpdateManipulationData)
-            {
-                using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_meta_inner"))
-                {
-                    ApplyTemporaryMod(
-                        logger,
-                        applicationId,
-                        state.CollectionId,
-                        "LightlessChara_Meta",
-                        [],
-                        state.ManipulationData ?? string.Empty,
-                        "meta");
+                    return false;
                 }
             }
 
@@ -152,30 +143,28 @@ public sealed class PenumbraCollections : PenumbraBase
         }).ConfigureAwait(false);
     }
 
-    private void ApplyTemporaryMod(
+    private bool ApplyTemporaryState(
         ILogger logger,
         Guid applicationId,
         Guid collectionId,
-        string modName,
         Dictionary<string, string> modPaths,
-        string manipulationData,
-        string label)
+        string manipulationData)
     {
         var stopwatch = OperationTimingProfile.StartStopwatch();
-        var result = _addTemporaryMod.Invoke(modName, collectionId, modPaths, manipulationData, 0);
+        var result = _addTemporaryMod.Invoke("LightlessChara", collectionId, modPaths, manipulationData, 0);
 
-        var logLevel = stopwatch.Elapsed >= TemporaryModApplyWarningThreshold
+        var logLevel = result != PenumbraApiEc.Success || stopwatch.Elapsed >= TemporaryModApplyWarningThreshold
             ? LogLevel.Warning
             : LogLevel.Trace;
         logger.Log(
             logLevel,
-            "[{ApplicationId}] Setting temp {Label} mod for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Success: {Result}",
+            "[{ApplicationId}] Setting temp state for {CollectionId} took {ElapsedMs:0.###}ms for {PathCount} paths, Result: {Result}",
             applicationId,
-            label,
             collectionId,
             stopwatch.Elapsed.TotalMilliseconds,
             modPaths.Count,
             result);
+        return result == PenumbraApiEc.Success;
     }
 
     protected override void HandleStateChange(IpcConnectionState previous, IpcConnectionState current)

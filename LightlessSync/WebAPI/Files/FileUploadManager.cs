@@ -22,8 +22,19 @@ using System.Text.Json;
 
 namespace LightlessSync.WebAPI.Files;
 
+internal sealed class MissingLocalUploadFilesException(IReadOnlyCollection<string> hashes)
+    : IOException($"Upload requires {hashes.Count} files that are missing from the local cache")
+{
+    public IReadOnlyCollection<string> Hashes { get; } = hashes;
+}
+
 public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 {
+    internal readonly record struct UploadMetrics(int TotalUploads, int DoneUploads, long TransferredBytes, long TotalBytes)
+    {
+        public bool HasUploads => TotalUploads > 0 || TotalBytes > 0;
+    }
+
     private const string _binaryContentType = "application/octet-stream";
     private const int _minAscfUploadChunkSize = 256 * 1024;
     private const int _defaultAscfUploadChunkSize = 4 * 1024 * 1024;
@@ -44,7 +55,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     private readonly Lock _uploadThrottleLock = new();
     private UploadThrottle? _uploadThrottle;
     private readonly Dictionary<string, FileTransfer> _currentUploadsByHash = new(StringComparer.Ordinal);
-    private CancellationTokenSource? _uploadCancellationTokenSource = new();
+    private CancellationTokenSource? _uploadCancellationTokenSource;
     private int _uploadBatchId;
 
     public FileUploadManager(ILogger<FileUploadManager> logger, LightlessMediator mediator,
@@ -74,7 +85,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             lock (_currentUploadsLock)
             {
-                return CurrentUploads.Count > 0;
+                return _uploadCancellationTokenSource != null;
             }
         }
     }
@@ -117,23 +128,90 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
     }
 
+    internal UploadMetrics GetCurrentUploadMetrics()
+    {
+        lock (_currentUploadsLock)
+        {
+            int doneUploads = 0;
+            long transferredBytes = 0;
+            long totalBytes = 0;
+
+            foreach (FileTransfer upload in CurrentUploads)
+            {
+                if (upload.IsTransferred)
+                {
+                    doneUploads++;
+                }
+
+                transferredBytes += upload.Transferred;
+                totalBytes += upload.Total;
+            }
+
+            return new UploadMetrics(CurrentUploads.Count, doneUploads, transferredBytes, totalBytes);
+        }
+    }
+
     public bool CancelUpload()
     {
-        if (IsUploading)
+        CancellationTokenSource? cancellationTokenSource;
+        lock (_currentUploadsLock)
         {
-            Logger.LogDebug("Cancelling current upload");
-            _uploadCancellationTokenSource?.Cancel();
-            _uploadCancellationTokenSource?.Dispose();
+            cancellationTokenSource = _uploadCancellationTokenSource;
             _uploadCancellationTokenSource = null;
-            lock (_currentUploadsLock)
-            {
-                CurrentUploads.Clear();
-                _currentUploadsByHash.Clear();
-            }
-            return true;
+            CurrentUploads.Clear();
+            _currentUploadsByHash.Clear();
         }
 
-        return false;
+        if (cancellationTokenSource == null)
+        {
+            return false;
+        }
+
+        Logger.LogDebug("Cancelling current upload");
+        cancellationTokenSource.Cancel();
+        cancellationTokenSource.Dispose();
+        return true;
+    }
+
+    private (CancellationTokenSource CancellationTokenSource, CancellationToken Token, int BatchId) StartUploadBatch()
+    {
+        var cancellationTokenSource = new CancellationTokenSource();
+        var token = cancellationTokenSource.Token;
+        CancellationTokenSource? previous;
+        int batchId;
+
+        lock (_currentUploadsLock)
+        {
+            previous = _uploadCancellationTokenSource;
+            _uploadCancellationTokenSource = cancellationTokenSource;
+            CurrentUploads.Clear();
+            _currentUploadsByHash.Clear();
+            batchId = Interlocked.Increment(ref _uploadBatchId);
+        }
+
+        if (previous != null)
+        {
+            Logger.LogDebug("Cancelling superseded upload");
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        return (cancellationTokenSource, token, batchId);
+    }
+
+    private void FinishUploadBatch(CancellationTokenSource cancellationTokenSource)
+    {
+        lock (_currentUploadsLock)
+        {
+            if (!ReferenceEquals(_uploadCancellationTokenSource, cancellationTokenSource))
+            {
+                return;
+            }
+
+            _uploadCancellationTokenSource = null;
+        }
+
+        cancellationTokenSource.Dispose();
     }
 
     public async Task DeleteAllFiles()
@@ -207,51 +285,55 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     public async Task<CharacterData> UploadFiles(CharacterData data, List<UserData> visiblePlayers)
     {
-        CancelUpload();
-
-        _uploadCancellationTokenSource = new CancellationTokenSource();
-        var uploadToken = _uploadCancellationTokenSource.Token;
-        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
-        Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
-
-        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
-        if (unverifiedUploads.Any())
+        var (uploadCancellationTokenSource, uploadToken, uploadBatchId) = StartUploadBatch();
+        try
         {
-            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
-            Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
-        }
+            Logger.LogDebug("Sending Character data {hash} to service {url}", data.DataHash.Value, _serverManager.CurrentApiUrl);
 
-        var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
-        foreach (var kvp in data.FileReplacements)
+            HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+            if (unverifiedUploads.Any())
+            {
+                await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
+                Logger.LogInformation("Upload complete for {hash}", data.DataHash.Value);
+            }
+
+            var forbiddenHashes = _orchestrator.GetForbiddenTransferHashes();
+            foreach (var kvp in data.FileReplacements)
+            {
+                data.FileReplacements[kvp.Key].RemoveAll(i => forbiddenHashes.Contains(i.Hash));
+            }
+
+            return data;
+        }
+        finally
         {
-            data.FileReplacements[kvp.Key].RemoveAll(i => forbiddenHashes.Contains(i.Hash));
+            FinishUploadBatch(uploadCancellationTokenSource);
         }
-
-        return data;
     }
 
     public async Task<PairModDeltaDto> UploadModFiles(PairModDeltaDto data, List<UserData> visiblePlayers)
     {
-        CancelUpload();
-
-        _uploadCancellationTokenSource = new CancellationTokenSource();
-        var uploadToken = _uploadCancellationTokenSource.Token;
-        var uploadBatchId = Interlocked.Increment(ref _uploadBatchId);
-        Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
-
-        HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
-        EnsureLocalUploadSourcesAvailable(unverifiedUploads);
-        if (unverifiedUploads.Any())
+        var (uploadCancellationTokenSource, uploadToken, uploadBatchId) = StartUploadBatch();
+        try
         {
-            await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
-            Logger.LogInformation("Mod delta upload complete for {count} object kinds", data.FileReplacements.Count);
+            Logger.LogDebug("Sending mod delta for {count} object kinds to service {url}", data.FileReplacements.Count, _serverManager.CurrentApiUrl);
+
+            HashSet<string> unverifiedUploads = GetUnverifiedFiles(data.FileReplacements);
+            if (unverifiedUploads.Any())
+            {
+                await UploadUnverifiedFiles(unverifiedUploads, visiblePlayers, uploadToken, uploadBatchId).ConfigureAwait(false);
+                Logger.LogInformation("Mod delta upload complete for {count} object kinds", data.FileReplacements.Count);
+            }
+
+            return new PairModDeltaDto
+            {
+                FileReplacements = CreateAllowedFileReplacementPayload(data.FileReplacements)
+            };
         }
-
-        return new PairModDeltaDto
+        finally
         {
-            FileReplacements = CreateAllowedFileReplacementPayload(data.FileReplacements)
-        };
+            FinishUploadBatch(uploadCancellationTokenSource);
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -360,24 +442,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
 
         return unverifiedUploadHashes;
-    }
-
-    private void EnsureLocalUploadSourcesAvailable(IEnumerable<string> hashes)
-    {
-        var missingLocalHashes = hashes
-            .Where(hash => _fileDbManager.GetFileCacheByHash(hash) == null)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        if (missingLocalHashes.Count == 0)
-        {
-            return;
-        }
-
-        Logger.LogWarning(
-            "Upload payload references {count} hashes that are missing from local cache: {hashes}",
-            missingLocalHashes.Count,
-            string.Join(',', missingLocalHashes));
-        throw new FileNotFoundException("Upload payload references hashes that are missing from local cache");
     }
 
     private Dictionary<ObjectKind, List<FileReplacementData>> CreateAllowedFileReplacementPayload(IReadOnlyDictionary<ObjectKind, List<FileReplacementData>> fileReplacements)
@@ -622,14 +686,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private void Reset()
     {
-        _uploadCancellationTokenSource?.Cancel();
-        _uploadCancellationTokenSource?.Dispose();
-        _uploadCancellationTokenSource = null;
-        lock (_currentUploadsLock)
-        {
-            CurrentUploads.Clear();
-            _currentUploadsByHash.Clear();
-        }
+        CancelUpload();
         _verifiedUploadedHashes.Clear();
     }
 
@@ -1123,8 +1180,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
     private async Task UploadUnverifiedFiles(HashSet<string> unverifiedUploadHashes, List<UserData> visiblePlayers, CancellationToken uploadToken, int uploadBatchId)
     {
-        unverifiedUploadHashes = unverifiedUploadHashes.Where(h => _fileDbManager.GetFileCacheByHash(h) != null).ToHashSet(StringComparer.Ordinal);
-
         Logger.LogDebug("Verifying {count} files", unverifiedUploadHashes.Count);
         var filesToUpload = await FilesSend([.. unverifiedUploadHashes], visiblePlayers.Select(p => p.UID).ToList(), uploadToken).ConfigureAwait(false);
         var requestedUploadDtos = filesToUpload
@@ -1141,7 +1196,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 "FilesSend requested {count} uploads that are no longer present locally: {hashes}",
                 missingRequestedLocalHashes.Count,
                 string.Join(',', missingRequestedLocalHashes));
-            throw new FileNotFoundException("FilesSend requested uploads that are no longer present locally");
+            throw new MissingLocalUploadFilesException(missingRequestedLocalHashes);
         }
 
         var requestedUploadHashes = filesToUpload
@@ -1157,7 +1212,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             var cacheEntry = _fileDbManager.GetFileCacheByHash(file.Hash);
             if (cacheEntry == null)
             {
-                throw new FileNotFoundException($"Upload requested for missing local hash {file.Hash}");
+                throw new MissingLocalUploadFilesException([file.Hash]);
             }
 
             try

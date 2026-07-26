@@ -21,6 +21,7 @@ internal sealed class PairApplyResultApplier(
         Func<bool, bool> ShouldRecomputePerformanceMetrics,
         Action MarkPerformanceMetricsClean,
         Action<CharacterData> StorePerformanceMetrics,
+        Action NotifyPerformanceMetricsChanged,
         Action<DateTime> SetLastSuccessfulApplyAt,
         Action ClearFailureState,
         Action<string, string> RecordFailure);
@@ -60,6 +61,11 @@ internal sealed class PairApplyResultApplier(
         }
 
         runtime.StorePerformanceMetrics(charaData);
+        if (shouldRecomputeMetrics)
+        {
+            runtime.NotifyPerformanceMetricsChanged();
+        }
+
         runtime.SetLastSuccessfulApplyAt(DateTime.UtcNow);
         runtime.ClearFailureState();
         logger.LogDebug("[{applicationId}] Application finished", applicationId);

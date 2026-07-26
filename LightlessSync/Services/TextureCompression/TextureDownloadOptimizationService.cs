@@ -25,8 +25,11 @@ public sealed class TextureDownloadOptimizationService
         _downscaleService = downscaleService;
     }
 
-    public TextureDownloadOptimizationSession CreateSession(IEnumerable<FileReplacementData> replacements, bool scheduleTextures)
-        => new(this, scheduleTextures ? BuildTextureLookup(replacements) : []);
+    public TextureDownloadOptimizationSession CreateSession(
+        IEnumerable<FileReplacementData> replacements,
+        bool scheduleTextures,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
+        => new(this, scheduleTextures ? BuildTextureLookup(replacements) : [], priority);
 
     internal bool HasEnabledTextureProcessing
         => _downscaleService.HasEnabledTextureProcessing;
@@ -34,14 +37,43 @@ public sealed class TextureDownloadOptimizationService
     internal IReadOnlyList<string> TrackStoredMaterial(string gamePath, string filePath)
         => _downscaleService.TrackStoredMaterial(gamePath, filePath);
 
-    internal void ScheduleTexture(string hash, string filePath, string gamePath, CancellationToken token, string source)
-        => ScheduleTexture(hash, filePath, gamePath, mapKindOverride: null, token, source);
+    internal bool ScheduleTexture(
+        string hash,
+        string filePath,
+        IReadOnlyCollection<string> gamePaths,
+        bool preserveOriginal,
+        AssetProcessingPriority priority,
+        CancellationToken token,
+        string source)
+    {
+        PendingTextureReference? pending = null;
+        foreach (var gamePath in gamePaths)
+        {
+            if (!AssetPathClassifier.IsTexturePath(gamePath))
+                continue;
+
+            pending = pending?.Add(filePath, gamePath, source)
+                ?? PendingTextureReference.Create(hash, filePath, gamePath, source);
+        }
+
+        if (pending is null)
+            return false;
+
+        var (selectedGamePath, mapKind) = ResolvePendingMapKind(pending.Value, filePath);
+        var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, selectedGamePath, mapKind);
+        if (!decision.ShouldSchedule)
+            return false;
+
+        _downscaleService.ScheduleDownscale(hash, filePath, selectedGamePath, decision.MapKind, preserveOriginal, token, priority);
+        return true;
+    }
 
     private void ScheduleTexture(
         string hash,
         string filePath,
         string gamePath,
         TextureMapKind? mapKindOverride,
+        AssetProcessingPriority priority,
         CancellationToken token,
         string source)
     {
@@ -51,7 +83,13 @@ public sealed class TextureDownloadOptimizationService
         var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, gamePath, mapKindOverride);
         if (decision.ShouldSchedule)
         {
-            _downscaleService.ScheduleDownscale(hash, filePath, gamePath, decision.MapKind, token);
+            _downscaleService.ScheduleDownscale(
+                hash,
+                filePath,
+                gamePath,
+                decision.MapKind,
+                token,
+                priority);
             return;
         }
 
@@ -136,13 +174,16 @@ public sealed class TextureDownloadOptimizationService
         return lookup;
     }
 
-    internal void SchedulePendingTexture(PendingTextureReference pending, CancellationToken token)
+    internal void SchedulePendingTexture(
+        PendingTextureReference pending,
+        AssetProcessingPriority priority,
+        CancellationToken token)
     {
         var sourcePath = TryResolveTextureSourcePath(pending.Hash, out var resolvedPath)
             ? resolvedPath
             : pending.FilePath;
         var (gamePath, mapKind) = ResolvePendingMapKind(pending, sourcePath);
-        ScheduleTexture(pending.Hash, sourcePath, gamePath, mapKind, token, pending.Source);
+        ScheduleTexture(pending.Hash, sourcePath, gamePath, mapKind, priority, token, pending.Source);
     }
 
     private (string GamePath, TextureMapKind MapKind) ResolvePendingMapKind(PendingTextureReference pending, string sourcePath)
@@ -215,14 +256,17 @@ public sealed class TextureDownloadOptimizationSession
 {
     private readonly TextureDownloadOptimizationService _service;
     private readonly IReadOnlyDictionary<string, List<TextureDownloadOptimizationService.TextureReference>> _textureLookup;
+    private readonly AssetProcessingPriority _priority;
     private readonly ConcurrentDictionary<string, TextureDownloadOptimizationService.PendingTextureReference> _pendingTextures = new(StringComparer.OrdinalIgnoreCase);
 
     internal TextureDownloadOptimizationSession(
         TextureDownloadOptimizationService service,
-        IReadOnlyDictionary<string, List<TextureDownloadOptimizationService.TextureReference>> textureLookup)
+        IReadOnlyDictionary<string, List<TextureDownloadOptimizationService.TextureReference>> textureLookup,
+        AssetProcessingPriority priority)
     {
         _service = service;
         _textureLookup = textureLookup;
+        _priority = priority;
     }
 
     private bool IsActive => _textureLookup.Count > 0;
@@ -249,7 +293,7 @@ public sealed class TextureDownloadOptimizationSession
         if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing || _pendingTextures.Count == 0)
             return;
 
-        foreach (var hash in _pendingTextures.Keys.ToArray())
+        foreach (var hash in _pendingTextures.SnapshotKeys())
         {
             if (token.IsCancellationRequested)
                 return;
@@ -257,7 +301,7 @@ public sealed class TextureDownloadOptimizationSession
             if (!_pendingTextures.TryRemove(hash, out var pending))
                 continue;
 
-            _service.SchedulePendingTexture(pending, token);
+            _service.SchedulePendingTexture(pending, _priority, token);
         }
     }
 

@@ -42,16 +42,19 @@ internal static class SettingsPageChromeScope
     public static Vector4 ResolveAccent(Vector4 fallbackAccent)
         => _hasAccent ? _lastAccent : fallbackAccent;
 
+    private static void Pop()
+    {
+        _depth = Math.Max(0, _depth - 1);
+        if (_depth == 0)
+        {
+            _hasAccent = false;
+            _lastAccent = default;
+        }
+    }
+
+    // This struct is used to ensure that the depth is decremented when the scope is disposed.
     private readonly struct Scope : IDisposable
     {
-        public void Dispose()
-        {
-            _depth = Math.Max(0, _depth - 1);
-            if (_depth == 0)
-            {
-                _hasAccent = false;
-                _lastAccent = default;
-            }
-        }
+        public void Dispose() => Pop();
     }
 }

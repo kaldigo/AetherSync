@@ -8,7 +8,6 @@ public enum GpuJobFlags
 {
     None = 0,
     TextureProcessing = 1 << 0,
-    ModelProcessing = 1 << 1,
 }
 
 internal sealed class GpuJobContext : IDisposable

@@ -3,10 +3,8 @@ using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Factories;
-using LightlessSync.Services;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using PlayerCharacterDataFragment = LightlessSync.PlayerData.Data.CharacterDataFragmentPlayer;
 
@@ -99,7 +97,7 @@ internal sealed partial class PairAnimationPolicy
             var localSkeletonSignature = AnimationSkeletonUtility.BuildSkeletonDefinitionSignature(playerSkeletons);
             var targetSkeletons = AnimationSkeletonUtility.BuildTargetSkeletonDefinitionSet(playerSkeletons);
 
-            if (logger.IsEnabled(LogLevel.Debug))
+            if (configService.Current.VerboseDiagnosticLogging)
             {
                 logger.LogDebug("SEND active skeletons: {skeletons}",
                     string.Join(", ", playerSkeletons.Select(static skeleton => $"{skeleton.NormalizedName}(bones={skeleton.BoneCount})")));

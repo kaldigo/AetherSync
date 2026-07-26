@@ -20,12 +20,13 @@ public enum OptimizationPanelSection
     Model,
 }
 
-public sealed class OptimizationSettingsPanel
+public sealed class OptimizationSettingsPanel : IDisposable
 {
     private readonly UiSharedService _uiSharedService;
     private readonly PlayerPerformanceConfigService _performanceConfigService;
     private readonly PairUiService _pairUiService;
 
+    private ImDrawListSplitter _drawListSplitter;
     private SettingsContext? _settingsContext;
 
     private const ImGuiTableFlags SettingsTableFlags = ImGuiTableFlags.SizingStretchProp
@@ -77,10 +78,9 @@ public sealed class OptimizationSettingsPanel
                 SettingsSearchTarget.Create("Enable model decimation", "generate decimated model copy download"),
                 SettingsSearchTarget.Create("Decimate above (triangles)", "triangle threshold model decimation"),
                 SettingsSearchTarget.Create("Target triangle ratio", "ratio original triangle count percent"),
-                SettingsSearchTarget.Create("Behavior & Exceptions", "model behavior exceptions gpu keep original preferred direct pairs"),
-                SettingsSearchTarget.Create("Model behavior", "body intersection gpu processing original model files preferred pairs"),
+                SettingsSearchTarget.Create("Behavior & Exceptions", "model behavior exceptions keep original preferred direct pairs"),
+                SettingsSearchTarget.Create("Model behavior", "body intersection original model files preferred pairs"),
                 SettingsSearchTarget.Create("Avoid body intersection", "body materials collision guard clothing clipping"),
-                SettingsSearchTarget.Create("Use GPU model processing", "gpu model processing decimation"),
                 SettingsSearchTarget.Create("Keep original model files", "keep original model decimated copy"),
                 SettingsSearchTarget.Create("Skip preferred/direct pairs", "preferred direct pair skip model decimation"),
                 SettingsSearchTarget.Create("Decimation Targets", "body face head tails ears clothing accessories hair target"),
@@ -778,7 +778,6 @@ public sealed class OptimizationSettingsPanel
         var bg = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.12f);
         var border = new Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.32f);
         const string avoidBodyDesc = "Uses body materials as a collision guard to reduce clothing clipping. Slower and may reduce decimation.";
-        const string gpuProcessingDesc = "Uses the GPU for model processing during decimation. May improve processing speed and reduce the performance loss during it.";
         const string keepOriginalDesc = "Keeps the original model alongside the decimated copy.";
         const string skipPreferredDesc = "Leaves models untouched for preferred/direct pairs.";
 
@@ -810,27 +809,6 @@ public sealed class OptimizationSettingsPanel
                     }
                     UiSharedService.AttachToolTip($"{avoidBodyDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.AvoidBodyIntersection ? "On" : "Off")}).");
                 }, avoidBodyDesc, searchAccent: baseColor);
-
-                DrawInlineDescriptionRow("Use GPU model processing", () =>
-                {
-                    var gpuAssist = performanceConfig.EnableGpuModelProcessing;
-                    if (UiSharedService.CheckboxWithBorder("##model-gpu-assist", ref gpuAssist, baseColor))
-                    {
-                        performanceConfig.EnableGpuModelProcessing = gpuAssist;
-                        _performanceConfigService.Save();
-                    }
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-                    {
-                        performanceConfig.EnableGpuModelProcessing = ModelDecimationDefaults.EnableGpuProcessing;
-                        _performanceConfigService.Save();
-                    }
-                    UiSharedService.AttachToolTip($"{gpuProcessingDesc}\nRight-click to reset to default ({(ModelDecimationDefaults.EnableGpuProcessing ? "On" : "Off")}).");
-                }, gpuProcessingDesc, drawLabelSuffix: () =>
-                {
-                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, UIColors.Get("LightlessYellow"));
-                    UiSharedService.AttachToolTip("Experimental.");
-                },
-                searchAccent: baseColor);
 
                 DrawInlineDescriptionRow("Keep original model files", () =>
                 {
@@ -1002,53 +980,59 @@ public sealed class OptimizationSettingsPanel
         var controlY = contentTop + (contentHeight - controlHeight) * 0.5f;
         var descY = contentTop + (contentHeight - descriptionHeight) * 0.5f - descOffset;
 
-        drawList.ChannelsSplit(2);
-        drawList.ChannelsSetCurrent(1);
-
-        ImGui.TableSetColumnIndex(0);
-        ImGui.SetCursorScreenPos(new Vector2(col0Start.X, labelY));
-        using (ImRaii.PushColor(ImGuiCol.Text, labelColor ?? Vector4.Zero, labelColor.HasValue))
+        _drawListSplitter.Split(drawList, 2);
+        try
         {
-            ImGui.TextUnformatted(label);
-            if (drawLabelSuffix != null)
+            _drawListSplitter.SetCurrentChannel(drawList, 1);
+
+            ImGui.TableSetColumnIndex(0);
+            ImGui.SetCursorScreenPos(new Vector2(col0Start.X, labelY));
+            using (ImRaii.PushColor(ImGuiCol.Text, labelColor ?? Vector4.Zero, labelColor.HasValue))
             {
-                ImGui.SameLine(0f, 4f * scale);
-                drawLabelSuffix();
+                ImGui.TextUnformatted(label);
+                if (drawLabelSuffix != null)
+                {
+                    ImGui.SameLine(0f, 4f * scale);
+                    drawLabelSuffix();
+                }
             }
+
+            ImGui.TableSetColumnIndex(1);
+            ImGui.SetCursorScreenPos(new Vector2(col1Start.X, controlY));
+            drawControl();
+
+            ImGui.TableSetColumnIndex(2);
+            ImGui.SetCursorScreenPos(new Vector2(col2Start.X, descY));
+            using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey")))
+            {
+                ImGui.PushTextWrapPos(ImGui.GetCursorPos().X + col2Width);
+                ImGui.TextUnformatted(description);
+                ImGui.PopTextWrapPos();
+            }
+
+            var rectMin = new Vector2(col0Start.X - padX, cardTop);
+            var rectMax = new Vector2(col2Start.X + col2Width + padX, cardTop + cardHeight);
+            _settingsContext?.RegisterSearchHighlight(label, searchAccent ?? accent, rectMin, rectMax);
+
+            var fill = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
+            var border = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
+            var rounding = MathF.Max(5f, ImGui.GetStyle().FrameRounding) * scale;
+            var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+            var clipMin = drawList.GetClipRectMin();
+            var clipMax = drawList.GetClipRectMax();
+            clipMin.X = MathF.Min(clipMin.X, rectMin.X);
+            clipMax.X = MathF.Max(clipMax.X, rectMax.X);
+
+            _drawListSplitter.SetCurrentChannel(drawList, 0);
+            drawList.PushClipRect(clipMin, clipMax, false);
+            drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(fill), rounding);
+            drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
+            drawList.PopClipRect();
         }
-
-        ImGui.TableSetColumnIndex(1);
-        ImGui.SetCursorScreenPos(new Vector2(col1Start.X, controlY));
-        drawControl();
-
-        ImGui.TableSetColumnIndex(2);
-        ImGui.SetCursorScreenPos(new Vector2(col2Start.X, descY));
-        using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessGrey")))
+        finally
         {
-            ImGui.PushTextWrapPos(ImGui.GetCursorPos().X + col2Width);
-            ImGui.TextUnformatted(description);
-            ImGui.PopTextWrapPos();
+            _drawListSplitter.Merge(drawList);
         }
-
-        var rectMin = new Vector2(col0Start.X - padX, cardTop);
-        var rectMax = new Vector2(col2Start.X + col2Width + padX, cardTop + cardHeight);
-        _settingsContext?.RegisterSearchHighlight(label, searchAccent ?? accent, rectMin, rectMax);
-
-        var fill = new Vector4(accent.X, accent.Y, accent.Z, 0.07f);
-        var border = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
-        var rounding = MathF.Max(5f, ImGui.GetStyle().FrameRounding) * scale;
-        var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
-        var clipMin = drawList.GetClipRectMin();
-        var clipMax = drawList.GetClipRectMax();
-        clipMin.X = MathF.Min(clipMin.X, rectMin.X);
-        clipMax.X = MathF.Max(clipMax.X, rectMax.X);
-
-        drawList.ChannelsSetCurrent(0);
-        drawList.PushClipRect(clipMin, clipMax, false);
-        drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(fill), rounding);
-        drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
-        drawList.PopClipRect();
-        drawList.ChannelsMerge();
 
         ImGui.TableSetColumnIndex(2);
         ImGui.SetCursorScreenPos(new Vector2(col2Start.X, cardTop + cardHeight));
@@ -1076,32 +1060,40 @@ public sealed class OptimizationSettingsPanel
             var availableWidth = ImGui.GetContentRegionAvail().X;
             var drawList = ImGui.GetWindowDrawList();
 
-            drawList.ChannelsSplit(2);
-            drawList.ChannelsSetCurrent(1);
-
-            using (ImRaii.Group())
+            _drawListSplitter.Split(drawList, 2);
+            try
             {
-                ImGui.Dummy(new Vector2(0f, padding.Y));
-                ImGui.Indent(padding.X);
-                content();
-                ImGui.Unindent(padding.X);
-                ImGui.Dummy(new Vector2(0f, padding.Y));
-            }
+                _drawListSplitter.SetCurrentChannel(drawList, 1);
 
-            var rectMin = startPos;
-            var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
-            var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
-            if (!string.IsNullOrEmpty(searchTargetKey) && searchAccent.HasValue)
+                using (ImRaii.Group())
+                {
+                    ImGui.Dummy(new Vector2(0f, padding.Y));
+                    ImGui.Indent(padding.X);
+                    content();
+                    ImGui.Unindent(padding.X);
+                    ImGui.Dummy(new Vector2(0f, padding.Y));
+                }
+
+                var rectMin = startPos;
+                var rectMax = new Vector2(startPos.X + availableWidth, ImGui.GetItemRectMax().Y);
+                var borderThickness = MathF.Max(1f, ImGui.GetStyle().ChildBorderSize);
+                if (!string.IsNullOrEmpty(searchTargetKey) && searchAccent.HasValue)
+                {
+                    _settingsContext?.RegisterSearchHighlight(searchTargetKey, searchAccent.Value, rectMin, rectMax);
+                }
+
+                _drawListSplitter.SetCurrentChannel(drawList, 0);
+                drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);
+                drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
+            }
+            finally
             {
-                _settingsContext?.RegisterSearchHighlight(searchTargetKey, searchAccent.Value, rectMin, rectMax);
+                _drawListSplitter.Merge(drawList);
             }
-
-            drawList.ChannelsSetCurrent(0);
-            drawList.AddRectFilled(rectMin, rectMax, UiSharedService.Color(background), rounding);
-            drawList.AddRect(rectMin, rectMax, UiSharedService.Color(border), rounding, ImDrawFlags.None, borderThickness);
-            drawList.ChannelsMerge();
         }
     }
+
+    public void Dispose() => _drawListSplitter.ClearFreeMemory();
 
     private void DrawTextureDownscaleCounters()
     {

@@ -10,6 +10,7 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.UI.Components;
@@ -38,6 +39,7 @@ public sealed class SettingsContext
     public required LightlessConfigService ConfigService { get; init; }
     public required UiThemeConfigService ThemeConfigService { get; init; }
     public required ApiController ApiController { get; init; }
+    public required IncompatiblePluginService IncompatiblePluginService { get; init; }
     public required PairUiService PairUiService { get; init; }
     public required BlacklistService BlacklistService { get; init; }
     public required ServerConfigurationManager ServerConfigurationManager { get; init; }

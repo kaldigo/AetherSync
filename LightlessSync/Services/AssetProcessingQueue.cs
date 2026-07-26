@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 
@@ -6,14 +5,18 @@ namespace LightlessSync.Services;
 
 public sealed class AssetProcessingQueue : IDisposable
 {
+    private const int ForegroundBurstLimit = 8;
     private const int LogThresholdMs = 500;
     private const int WarnThresholdMs = 5000;
     private static readonly TimeSpan WorkerRestartDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan WorkerJoinTimeout = TimeSpan.FromSeconds(2);
 
-    private readonly BlockingCollection<WorkItem> _queue = new();
+    private readonly Queue<WorkItem> _foregroundQueue = [];
+    private readonly Queue<WorkItem> _backgroundQueue = [];
+    private readonly SemaphoreSlim _workAvailable = new(0);
     private readonly ILogger _logger;
     private readonly string _name;
+    private readonly Lock _queueGate = new();
     private readonly Lock _workerGate = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Dictionary<int, WorkerRegistration> _workers = [];
@@ -28,7 +31,11 @@ public sealed class AssetProcessingQueue : IDisposable
         UpdateWorkerCount(workerCount);
     }
 
-    public Task Enqueue(Func<CancellationToken, Task> work, CancellationToken token = default, string? label = null)
+    public Task Enqueue(
+        Func<CancellationToken, Task> work,
+        CancellationToken token = default,
+        string? label = null,
+        AssetProcessingPriority priority = AssetProcessingPriority.Background)
     {
         if (work is null) throw new ArgumentNullException(nameof(work));
 
@@ -41,30 +48,30 @@ public sealed class AssetProcessingQueue : IDisposable
             return completion.Task;
         }
 
-        if (_queue.IsAddingCompleted || Volatile.Read(ref _disposeState) != 0)
+        lock (_queueGate)
         {
-            completion.TrySetException(new ObjectDisposedException(nameof(AssetProcessingQueue)));
-            return completion.Task;
-        }
+            if (Volatile.Read(ref _disposeState) != 0)
+            {
+                completion.TrySetException(new ObjectDisposedException(nameof(AssetProcessingQueue)));
+                return completion.Task;
+            }
 
-        try
-        {
-            _queue.Add(new WorkItem(work, token, completion, label ?? "<unnamed>", Stopwatch.GetTimestamp()));
-        }
-        catch (ObjectDisposedException ex)
-        {
-            completion.TrySetException(new ObjectDisposedException(nameof(AssetProcessingQueue), ex.Message));
-        }
-        catch (InvalidOperationException ex)
-        {
-            completion.TrySetException(new ObjectDisposedException(nameof(AssetProcessingQueue), ex.Message));
+            var item = new WorkItem(work, token, completion, label ?? "<unnamed>", Stopwatch.GetTimestamp());
+            GetQueue(priority).Enqueue(item);
+            _workAvailable.Release();
         }
 
         return completion.Task;
     }
 
     public AssetProcessingQueueMetrics GetMetrics()
-        => new(_queue.Count, Volatile.Read(ref _activeWorkers), GetConfiguredWorkerCount());
+    {
+        int pendingCount;
+        lock (_queueGate)
+            pendingCount = _foregroundQueue.Count + _backgroundQueue.Count;
+
+        return new(pendingCount, Volatile.Read(ref _activeWorkers), GetConfiguredWorkerCount());
+    }
 
     public void UpdateWorkerCount(int workerCount)
     {
@@ -166,10 +173,15 @@ public sealed class AssetProcessingQueue : IDisposable
 
     private Task RunWorkerAsync(CancellationToken token)
     {
+        var foregroundBurst = 0;
         try
         {
-            foreach (var item in _queue.GetConsumingEnumerable(token))
+            while (true)
             {
+                _workAvailable.Wait(token);
+                if (!TryDequeue(ref foregroundBurst, out var item))
+                    continue;
+
                 if (item.Token.IsCancellationRequested)
                 {
                     item.Completion.TrySetCanceled(item.Token);
@@ -220,39 +232,59 @@ public sealed class AssetProcessingQueue : IDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested || ShouldStopWorkers())
         {
-            // stop the q
-        }
-        catch (ObjectDisposedException) when (ShouldStopWorkers())
-        {
-            // stop the q
-        }
-        catch (InvalidOperationException) when (ShouldStopWorkers())
-        {
-            // stop the q
         }
 
         return Task.CompletedTask;
     }
 
     private bool ShouldStopWorkers()
-        => Volatile.Read(ref _disposeState) != 0 || _queue.IsAddingCompleted;
+        => Volatile.Read(ref _disposeState) != 0;
+
+    private Queue<WorkItem> GetQueue(AssetProcessingPriority priority)
+        => priority == AssetProcessingPriority.Foreground ? _foregroundQueue : _backgroundQueue;
+
+    private bool TryDequeue(ref int foregroundBurst, out WorkItem item)
+    {
+        lock (_queueGate)
+        {
+            if (foregroundBurst >= ForegroundBurstLimit && _backgroundQueue.TryDequeue(out item))
+            {
+                foregroundBurst = 0;
+                return true;
+            }
+
+            if (_foregroundQueue.TryDequeue(out item))
+            {
+                foregroundBurst++;
+                return true;
+            }
+
+            if (_backgroundQueue.TryDequeue(out item))
+            {
+                foregroundBurst = 0;
+                return true;
+            }
+
+            return false;
+        }
+    }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        List<WorkItem> pending;
+        lock (_queueGate)
         {
-            return; 
+            if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+                return;
+
+            pending = [.. _foregroundQueue, .. _backgroundQueue];
+            _foregroundQueue.Clear();
+            _backgroundQueue.Clear();
         }
 
         _disposeCts.Cancel();
-        try
-        {
-            _queue.CompleteAdding();
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
+        foreach (var item in pending)
+            item.Completion.TrySetCanceled(_disposeCts.Token);
 
         List<Thread> workers;
         lock (_workerGate)
@@ -277,7 +309,7 @@ public sealed class AssetProcessingQueue : IDisposable
             return;
 
         _disposeCts.Dispose();
-        _queue.Dispose();
+        _workAvailable.Dispose();
     }
 
     private readonly record struct WorkerRegistration(
@@ -291,6 +323,12 @@ public sealed class AssetProcessingQueue : IDisposable
         TaskCompletionSource<object?> Completion,
         string Label,
         long EnqueuedAt);
+}
+
+public enum AssetProcessingPriority
+{
+    Background,
+    Foreground,
 }
 
 public readonly record struct AssetProcessingQueueMetrics(

@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.UI.Style;
 using System.Numerics;
@@ -16,15 +17,17 @@ public sealed class TitleScreenUi : Window
     };
 
     private readonly LightlessConfigService _configService;
+    private readonly IClientState _clientState;
     private bool _needsCenter = true;
 
     private const float WindowWidth = 400f;
     private const float WindowHeight = 165f;
 
-    public TitleScreenUi(LightlessConfigService configService)
+    public TitleScreenUi(LightlessConfigService configService, IClientState clientState)
         : base("Lightless Sync###LightlessTitleScreen")
     {
         _configService = configService;
+        _clientState = clientState;
 
         IsOpen = false;
         SizeConstraints = new WindowSizeConstraints
@@ -34,6 +37,15 @@ public sealed class TitleScreenUi : Window
         };
         Flags = ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoDocking | ImGuiWindowFlags.NoTitleBar
               | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+    }
+
+    public override void PreOpenCheck()
+    {
+        base.PreOpenCheck();
+        if (_clientState.IsLoggedIn)
+        {
+            IsOpen = false;
+        }
     }
 
     public override void PreDraw()

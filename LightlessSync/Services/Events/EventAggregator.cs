@@ -8,6 +8,8 @@ namespace LightlessSync.Services.Events;
 
 public class EventAggregator : MediatorSubscriberBase, IHostedService
 {
+    private const int RetainedLogCount = 10;
+
     private readonly RollingList<Event> _events = new(500);
     private readonly Lock _eventsLock = new();
     private readonly Channel<Event> _writeQueue = Channel.CreateUnbounded<Event>(new UnboundedChannelOptions
@@ -17,19 +19,20 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         AllowSynchronousContinuations = true,
     });
     private readonly CancellationTokenSource _writeCts = new();
-    private readonly Task _writeTask;
+    private Task? _writerTask;
     private readonly string _configDirectory;
     private readonly ILogger<EventAggregator> _logger;
 
     public Lazy<List<Event>> EventList { get; private set; }
     public bool NewEventsAvailable => !EventList.IsValueCreated;
     public string EventLogFolder => Path.Combine(_configDirectory, "eventlog");
-    private string CurrentLogName => $"{DateTime.Now:yyyy-MM-dd}-events.log";
     private DateTime _currentTime;
 
     public EventAggregator(string configDirectory, ILogger<EventAggregator> logger, LightlessMediator lightlessMediator) : base(logger, lightlessMediator)
     {
-        _writeTask = Task.Run(() => WriteLoopAsync(_writeCts.Token));
+        _configDirectory = configDirectory;
+        _logger = logger;
+        _currentTime = DateTime.Now - TimeSpan.FromDays(1);
 
         Mediator.Subscribe<EventMessage>(this, (msg) =>
         {
@@ -45,9 +48,6 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         });
 
         EventList = CreateEventLazy();
-        _configDirectory = configDirectory;
-        _logger = logger;
-        _currentTime = DateTime.Now - TimeSpan.FromDays(1);
     }
 
     private void RecreateLazy()
@@ -63,7 +63,7 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
         {
             lock (_eventsLock)
             {
-                return [.. _events];
+                return _events.Snapshot();
             }
         });
     }
@@ -99,38 +99,40 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
 
     private void WriteToFile(Event receivedEvent)
     {
-        if (DateTime.Now.Day != _currentTime.Day)
-        {
-            try
-            {
-                _currentTime = DateTime.Now;
-                var filesInDirectory = Directory.EnumerateFiles(EventLogFolder, "*.log");
-                if (filesInDirectory.Skip(10).Any())
-                {
-                    File.Delete(filesInDirectory.OrderBy(f => new FileInfo(f).LastWriteTimeUtc).First());
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not delete last events");
-            }
-        }
+        var now = DateTime.Now;
+        var pruneLogs = now.Date != _currentTime.Date;
+        _currentTime = now;
 
-        var eventLogFile = Path.Combine(EventLogFolder, CurrentLogName);
+        Directory.CreateDirectory(EventLogFolder);
+        File.AppendAllLines(Path.Combine(EventLogFolder, $"{now:yyyy-MM-dd}-events.log"), [receivedEvent.ToString()]);
+
+        if (pruneLogs)
+        {
+            PruneEventLogs();
+        }
+    }
+
+    private void PruneEventLogs()
+    {
         try
         {
-            if (!Directory.Exists(EventLogFolder)) Directory.CreateDirectory(EventLogFolder);
-            File.AppendAllLines(eventLogFile, [receivedEvent.ToString()]);
+            foreach (var file in Directory.EnumerateFiles(EventLogFolder, "*.log")
+                         .OrderByDescending(File.GetLastWriteTimeUtc)
+                         .Skip(RetainedLogCount))
+            {
+                File.Delete(file);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, $"Could not write to event file {eventLogFile}");
+            _logger.LogWarning(ex, "Could not prune event logs");
         }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
         Logger.LogInformation("Starting EventAggregatorService");
+        _writerTask = WriteLoopAsync(_writeCts.Token);
         Logger.LogInformation("Started EventAggregatorService");
         return Task.CompletedTask;
     }
@@ -139,13 +141,19 @@ public class EventAggregator : MediatorSubscriberBase, IHostedService
     {
         _writeQueue.Writer.TryComplete();
 
-        try
+        if (_writerTask is not null)
         {
-            await _writeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _writerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await _writeCts.CancelAsync().ConfigureAwait(false);
+                await _writerTask.ConfigureAwait(false);
+            }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            _writeCts.Cancel();
-        }
+
+        _writeCts.Dispose();
     }
 }

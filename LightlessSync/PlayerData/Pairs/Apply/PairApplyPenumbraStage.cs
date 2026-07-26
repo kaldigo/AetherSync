@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
@@ -20,7 +21,9 @@ internal sealed class PairApplyPenumbraStage(
         Action<bool, string?, string?> CacheApplyState,
         PairPapMappingSplit SplitPapMappings,
         Func<Guid, IReadOnlyDictionary<string, string>, bool> IsModStateAlreadyApplied,
-        Action<Guid, IReadOnlyDictionary<string, string>> StoreAppliedModState);
+        Action<Guid, IReadOnlyDictionary<string, string>> StoreAppliedModState,
+        Func<Guid, string, bool> IsManipulationAlreadyApplied,
+        Action<Guid, string> StoreAppliedManipulation);
 
     public async Task<PairApplyPenumbraStageResult> ExecuteAsync(PairApplyPenumbraStageRequest request)
     {
@@ -103,12 +106,15 @@ internal sealed class PairApplyPenumbraStage(
             }
         }
 
+        var manipulationData = realization.GetSharedValue(PairChangeType.Manipulation);
         var modStateAlreadyApplied = runtime.IsModStateAlreadyApplied(penumbraCollection, appliedModdedPaths);
+        var manipulationAlreadyApplied = runtime.IsManipulationAlreadyApplied(penumbraCollection, manipulationData);
+        var updateState = !modStateAlreadyApplied || !manipulationAlreadyApplied;
 
         token.ThrowIfCancellationRequested();
         logger.LogTrace("[{applicationId}] Applying penumbra state for {handler}", applicationId, logIdentifier);
         bool applied;
-        using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_files"))
+        using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state"))
         {
             applied = await ipcManager.Penumbra.ApplyTemporaryCollectionStateAsync(
                 logger,
@@ -118,27 +124,35 @@ internal sealed class PairApplyPenumbraStage(
                     objectIndex.Value,
                     AssignCollection: true,
                     ModPaths: appliedModdedPaths,
-                    UpdateModPaths: !modStateAlreadyApplied,
-                    ManipulationData: null,
-                    UpdateManipulationData: false)).ConfigureAwait(false);
+                    ManipulationData: manipulationData,
+                    UpdateState: updateState)).ConfigureAwait(false);
         }
 
         if (!applied)
         {
-            runtime.CacheApplyState(consumedForceApplyMods, "Penumbra collection unavailable during temp file apply", "PenumbraUnavailable");
+            runtime.CacheApplyState(consumedForceApplyMods, "Penumbra temporary state apply failed", "PenumbraApplyFailed");
             return new PairApplyPenumbraStageResult(false, null);
         }
 
-        if (modStateAlreadyApplied)
+        if (!modStateAlreadyApplied)
+        {
+            runtime.StoreAppliedModState(penumbraCollection, appliedModdedPaths);
+        }
+
+        if (!manipulationAlreadyApplied)
+        {
+            runtime.StoreAppliedManipulation(penumbraCollection, manipulationData);
+        }
+
+        if (!updateState)
         {
             logger.LogTrace(
-                "[{applicationId}] Skipping temp files rewrite for {handler}: mod state already applied",
+                "[{applicationId}] Skipping temp state rewrite for {handler}: collection state already applied",
                 applicationId,
                 logIdentifier);
             return new PairApplyPenumbraStageResult(true, objectIndex.Value);
         }
 
-        runtime.StoreAppliedModState(penumbraCollection, appliedModdedPaths);
         token.ThrowIfCancellationRequested();
         logger.LogTrace("[BASE-{appBase}] Penumbra state applied for {handler}", applicationBase, logIdentifier);
         return new PairApplyPenumbraStageResult(true, objectIndex.Value);

@@ -1,5 +1,4 @@
 ﻿using Brio.API;
-using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Interop.Ipc.Framework;
@@ -22,6 +21,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
 
     private readonly SpawnActor _spawnActor;
     private readonly DespawnActor _despawnActor;
+    private readonly GetAllActors _getAllActors;
     private readonly SetModelTransform _setModelTransform;
     private readonly GetModelTransform _getModelTransform;
 
@@ -40,6 +40,7 @@ public sealed class IpcCallerBrio : IpcServiceBase
         _apiVersion = new ApiVersion(dalamudPluginInterface);
         _spawnActor = new SpawnActor(dalamudPluginInterface);
         _despawnActor = new DespawnActor(dalamudPluginInterface);
+        _getAllActors = new GetAllActors(dalamudPluginInterface);
 
         _setModelTransform = new SetModelTransform(dalamudPluginInterface);
         _getModelTransform = new GetModelTransform(dalamudPluginInterface);
@@ -53,84 +54,131 @@ public sealed class IpcCallerBrio : IpcServiceBase
         CheckAPI();
     }
 
-    public async Task<IGameObject?> SpawnActorAsync()
+    public Task<nint> SpawnActorAsync()
     {
-        if (!APIAvailable) return null;
+        if (!APIAvailable) return Task.FromResult(nint.Zero);
         _logger.LogDebug("Spawning Brio Actor");
-        return await _dalamudUtilService.RunOnFrameworkThread(() => _spawnActor.Invoke(Brio.API.Enums.SpawnFlags.Default, true)).ConfigureAwait(false);
+        return _dalamudUtilService.RunOnFrameworkThread(() =>
+            _spawnActor.Invoke(Brio.API.Enums.SpawnFlags.Default, true)?.Address ?? nint.Zero);
     }
 
-    public async Task<bool> DespawnActorAsync(nint address)
+    public Task<bool> DespawnActorAsync(nint address)
     {
-        if (!APIAvailable) return false;
-        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
-        if (gameObject == null) return false;
-        _logger.LogDebug("Despawning Brio Actor {actor}", gameObject.Name.TextValue);
-        return await _dalamudUtilService.RunOnFrameworkThread(() => _despawnActor.Invoke(gameObject)).ConfigureAwait(false);
-    }
-
-    public async Task<bool> ApplyTransformAsync(nint address, WorldData data)
-    {
-        if (!APIAvailable) return false;
-        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
-        if (gameObject == null) return false;
-        _logger.LogDebug("Applying Transform to Actor {actor}", gameObject.Name.TextValue);
-
-        return await _dalamudUtilService.RunOnFrameworkThread(() => _setModelTransform.Invoke(gameObject,
-            new Vector3(data.PositionX, data.PositionY, data.PositionZ),
-            new Quaternion(data.RotationX, data.RotationY, data.RotationZ, data.RotationW),
-            new Vector3(data.ScaleX, data.ScaleY, data.ScaleZ), false)).ConfigureAwait(false);
-    }
-
-    public async Task<WorldData> GetTransformAsync(nint address)
-    {
-        if (!APIAvailable) return default;
-        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
-        if (gameObject == null) return default;
-        var data = await _dalamudUtilService.RunOnFrameworkThread(() => _getModelTransform.Invoke(gameObject)).ConfigureAwait(false);
-
-        return new WorldData()
+        if (!APIAvailable) return Task.FromResult(false);
+        return _dalamudUtilService.RunOnFrameworkThread(() =>
         {
-            PositionX = data.Item1.Value.X,
-            PositionY = data.Item1.Value.Y,
-            PositionZ = data.Item1.Value.Z,
-            RotationX = data.Item2.Value.X,
-            RotationY = data.Item2.Value.Y,
-            RotationZ = data.Item2.Value.Z,
-            RotationW = data.Item2.Value.W,
-            ScaleX = data.Item3.Value.X,
-            ScaleY = data.Item3.Value.Y,
-            ScaleZ = data.Item3.Value.Z
-        };
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            if (gameObject == null) return false;
+            _logger.LogDebug("Despawning Brio Actor {actor}", gameObject.Name.TextValue);
+            return _despawnActor.Invoke(gameObject);
+        });
     }
 
-    public async Task<string?> GetPoseAsync(nint address)
+    public IReadOnlyList<nint> GetActorAddresses()
     {
-        if (!APIAvailable) return null;
-        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
-        if (gameObject == null) return null;
-        _logger.LogDebug("Getting Pose from Actor {actor}", gameObject.Name.TextValue);
+        if (!APIAvailable) return [];
+        _dalamudUtilService.EnsureIsOnFramework();
 
-        return await _dalamudUtilService.RunOnFrameworkThread(() => _getPoseAsJson.Invoke(gameObject)).ConfigureAwait(false);
+        try
+        {
+            var actors = _getAllActors.Invoke();
+            if (actors == null || actors.Length == 0) return [];
+
+            var addresses = new List<nint>(actors.Length);
+            foreach (var actor in actors)
+                addresses.Add(actor.Address);
+            return addresses;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to query Brio actors");
+            return [];
+        }
+    }
+
+    public Task<bool> ApplyTransformAsync(nint address, WorldData data)
+    {
+        if (!APIAvailable) return Task.FromResult(false);
+        return _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            if (gameObject == null) return false;
+            _logger.LogDebug("Applying Transform to Actor {actor}", gameObject.Name.TextValue);
+            return _setModelTransform.Invoke(gameObject,
+                new Vector3(data.PositionX, data.PositionY, data.PositionZ),
+                new Quaternion(data.RotationX, data.RotationY, data.RotationZ, data.RotationW),
+                new Vector3(data.ScaleX, data.ScaleY, data.ScaleZ), false);
+        });
+    }
+
+    public Task<WorldData> GetTransformAsync(nint address)
+    {
+        if (!APIAvailable) return Task.FromResult(default(WorldData));
+        return _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            if (gameObject == null) return default;
+
+            var data = _getModelTransform.Invoke(gameObject);
+            if (data is not { Item1: { } position, Item2: { } rotation, Item3: { } scale })
+                return default;
+
+            return new WorldData
+            {
+                PositionX = position.X,
+                PositionY = position.Y,
+                PositionZ = position.Z,
+                RotationX = rotation.X,
+                RotationY = rotation.Y,
+                RotationZ = rotation.Z,
+                RotationW = rotation.W,
+                ScaleX = scale.X,
+                ScaleY = scale.Y,
+                ScaleZ = scale.Z
+            };
+        });
+    }
+
+    public Task<string?> GetPoseAsync(nint address)
+    {
+        if (!APIAvailable) return Task.FromResult<string?>(null);
+        return _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            if (gameObject == null) return null;
+            _logger.LogDebug("Getting Pose from Actor {actor}", gameObject.Name.TextValue);
+            return _getPoseAsJson.Invoke(gameObject);
+        });
     }
 
     public async Task<bool> SetPoseAsync(nint address, string pose)
     {
         if (!APIAvailable) return false;
-        var gameObject = await IpcTargetResolver.GetGameObjectAsync(_dalamudUtilService, address).ConfigureAwait(false);
-        if (gameObject == null) return false;
-        _logger.LogDebug("Setting Pose to Actor {actor}", gameObject.Name.TextValue);
 
-        var applicablePose = JsonNode.Parse(pose)!;
-        var currentPose = await _dalamudUtilService.RunOnFrameworkThread(() => _getPoseAsJson.Invoke(gameObject)).ConfigureAwait(false);
-        applicablePose["ModelDifference"] = JsonNode.Parse(JsonNode.Parse(currentPose)!["ModelDifference"]!.ToJsonString());
+        var applicablePose = JsonNode.Parse(pose);
+        if (applicablePose == null) return false;
 
-        await _dalamudUtilService.RunOnFrameworkThread(() =>
+        var currentPoseJson = await _dalamudUtilService.RunOnFrameworkThread(() =>
         {
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            return gameObject == null ? null : _getPoseAsJson.Invoke(gameObject);
+        }).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(currentPoseJson)) return false;
+
+        var modelDifference = JsonNode.Parse(currentPoseJson)?["ModelDifference"];
+        if (modelDifference == null) return false;
+        applicablePose["ModelDifference"] = modelDifference.DeepClone();
+        var applicablePoseJson = applicablePose.ToJsonString();
+
+        return await _dalamudUtilService.RunOnFrameworkThread(() =>
+        {
+            var gameObject = _dalamudUtilService.CreateGposeGameObject(address);
+            if (gameObject == null) return false;
+            _logger.LogDebug("Setting Pose to Actor {actor}", gameObject.Name.TextValue);
             _freezeActor.Invoke(gameObject);
             _freezePhysics.Invoke();
+            return _setPoseFromJson.Invoke(gameObject, applicablePoseJson, false);
         }).ConfigureAwait(false);
-        return await _dalamudUtilService.RunOnFrameworkThread(() => _setPoseFromJson.Invoke(gameObject, applicablePose.ToJsonString(), false)).ConfigureAwait(false);
     }
 
     protected override IpcConnectionState EvaluateState()

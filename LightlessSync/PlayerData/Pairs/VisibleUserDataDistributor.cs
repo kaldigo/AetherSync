@@ -40,7 +40,9 @@ internal sealed class VisibleUserDataDistributor : DisposableMediatorSubscriberB
         Mediator.Subscribe<PairOutboundLiveStateDeltaMessage>(this, _pushPump.HandlePairOutboundLiveStateDelta);
         Mediator.Subscribe<PairOutboundLiveStateReseedMessage>(this, _pushPump.HandlePairOutboundLiveStateReseed);
         Mediator.Subscribe<PairOutboundRetryRequestedMessage>(this, message => _pushPump.ScheduleQueuedRecipientRetry(message.Delay));
-        Mediator.Subscribe<PairOutboundStateSeedRequestedMessage>(this, message => _pushPump.RequestOutboundStateSeedForQueuedRecipients(message.Delay, message.Reason));
+        Mediator.Subscribe<PairOutboundStateSeedRequestedMessage>(
+            this,
+            message => _pushPump.RequestOutboundStateSeedForQueuedRecipients(message.Delay, message.Reason, message.ForceRefresh));
 
         Mediator.Subscribe<ConnectedMessage>(this, _ => HandleConnected());
         Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnected());

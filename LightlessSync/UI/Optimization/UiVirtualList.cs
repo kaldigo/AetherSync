@@ -17,23 +17,84 @@ internal readonly record struct UiVirtualListOptions(float ItemHeight)
         };
 }
 
+internal readonly record struct UiVirtualListRange(int First, int Last, float LeadingHeight, float TrailingHeight);
+
+internal sealed class UiVariableListLayout
+{
+    private float[] _offsets = [0f];
+
+    public int Count => _offsets.Length - 1;
+
+    public void Rebuild(int count, Func<int, float> getItemHeight)
+    {
+        if (_offsets.Length != count + 1)
+            _offsets = new float[count + 1];
+
+        _offsets[0] = 0f;
+        for (var index = 0; index < count; ++index)
+            _offsets[index + 1] = _offsets[index] + MathF.Max(1f, getItemHeight(index));
+    }
+
+    public UiVirtualListRange GetVisibleRange(float clipMin, float clipMax)
+    {
+        if (Count == 0)
+            return default;
+
+        var bottomSearch = Array.BinarySearch(_offsets, 1, Count, clipMin);
+        var first = Math.Clamp((bottomSearch >= 0 ? bottomSearch : ~bottomSearch) - 1, 0, Count);
+        var topSearch = Array.BinarySearch(_offsets, 0, Count, clipMax);
+        var last = Math.Clamp(topSearch >= 0 ? topSearch + 1 : ~topSearch, first, Count);
+        return new UiVirtualListRange(
+            first,
+            last,
+            _offsets[first],
+            _offsets[Count] - _offsets[last]);
+    }
+}
+
 internal static class UiVirtualList
 {
+    public static void DrawVariable<TItem>(
+        IReadOnlyList<TItem> items,
+        UiVariableListLayout layout,
+        Action<TItem, int> drawItem)
+    {
+        if (items.Count == 0)
+            return;
+
+        var originY = ImGui.GetCursorScreenPos().Y;
+        var drawList = ImGui.GetWindowDrawList();
+        var range = layout.GetVisibleRange(
+            drawList.GetClipRectMin().Y - originY,
+            drawList.GetClipRectMax().Y - originY);
+
+        AddVerticalSpace(range.LeadingHeight);
+        for (var index = range.First; index < range.Last; ++index)
+            drawItem(items[index], index);
+        AddVerticalSpace(range.TrailingHeight);
+    }
+
+    private static void AddVerticalSpace(float height)
+    {
+        if (height <= 0f)
+            return;
+
+        Vector2 start = ImGui.GetCursorScreenPos();
+        ImGui.Dummy(new Vector2(0f, height));
+        ImGui.SetCursorScreenPos(start with { Y = start.Y + height });
+    }
+
     public static void Draw<TItem>(
         IReadOnlyList<TItem> items,
         UiVirtualListOptions options,
         Action<TItem, int> drawItem)
-        => Draw(items.Count, options, index => drawItem(items[index], index));
+        => DrawItems(items, options, drawItem, drawTableRows: false);
 
     public static void DrawTableRows<TItem>(
         IReadOnlyList<TItem> items,
         UiVirtualListOptions options,
         Action<TItem, int> drawColumns)
-        => Draw(items.Count, options, index =>
-        {
-            ImGui.TableNextRow(ImGuiTableRowFlags.None, options.ItemHeight);
-            drawColumns(items[index], index);
-        });
+        => DrawItems(items, options, drawColumns, drawTableRows: true);
 
     public static void DrawWithFrameStyle<TItem>(
         IReadOnlyList<TItem> items,
@@ -103,6 +164,41 @@ internal static class UiVirtualList
             for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
             {
                 drawItem(index);
+                if (itemSpacingY > 0f && (options.DrawTrailingSpacing || index + 1 < count))
+                {
+                    ImGui.Dummy(new Vector2(0f, itemSpacingY));
+                }
+            }
+        }
+    }
+
+    private static void DrawItems<TItem>(
+        IReadOnlyList<TItem> items,
+        UiVirtualListOptions options,
+        Action<TItem, int> drawItem,
+        bool drawTableRows)
+    {
+        var count = items.Count;
+        if (count <= 0)
+        {
+            return;
+        }
+
+        var itemSpacingY = MathF.Max(0f, options.ItemSpacingY);
+        using var zeroItemSpacing = itemSpacingY > 0f
+            ? ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f))
+            : default;
+        using var clipper = new Im.ListClipper(count, MathF.Max(1f, options.ItemHeight + itemSpacingY));
+        while (clipper.Step())
+        {
+            for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+            {
+                if (drawTableRows)
+                {
+                    ImGui.TableNextRow(ImGuiTableRowFlags.None, options.ItemHeight);
+                }
+
+                drawItem(items[index], index);
                 if (itemSpacingY > 0f && (options.DrawTrailingSpacing || index + 1 < count))
                 {
                     ImGui.Dummy(new Vector2(0f, itemSpacingY));

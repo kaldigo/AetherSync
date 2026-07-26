@@ -43,6 +43,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool InitialScanComplete { get; set; } = false;
     public LogLevel LogLevel { get; set; } = LogLevel.Information;
     public bool LogPerformance { get; set; } = false;
+    public bool VerboseDiagnosticLogging { get; set; } = false;
     public double MaxLocalCacheInGiB { get; set; } = 20;
     public bool OpenGposeImportOnGposeStart { get; set; } = false;
     public bool OpenPopupOnAdd { get; set; } = true;
@@ -68,24 +69,34 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowCharacterNameInsteadOfNotesForVisible { get; set; } = false;
     public bool ShowOfflineUsersSeparately { get; set; } = true;
     public bool ShowSyncshellOfflineUsersSeparately { get; set; } = true;
+    public bool ShowOfflineInCustomFolders { get; set; } = true;
     public bool ShowGroupedSyncshellsInAll { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
+    public bool PartySyncEnabled { get; set; } = false;
+    public bool ShowLightfinderPlayersInPairList { get; set; } = true;
+    public bool ShowLightfinderSyncshellsInPairList { get; set; } = true;
+    public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;
+    public bool ShowCommunityBoardBadge { get; set; } = true;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
+    public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
     public bool ShowOnlineNotifications { get; set; } = false;
     public bool ShowOnlineNotificationsOnlyForIndividualPairs { get; set; } = true;
     public bool ShowOnlineNotificationsOnlyForNamedPairs { get; set; } = false;
+    public bool ShowProfileImageInOnlineNotifications { get; set; } = true;
     public bool ShowVisiblePairsGreenEye { get; set; } = false;
     public bool ShowTransferBars { get; set; } = true;
     public bool ShowTransferWindow { get; set; } = false;
     public bool ShowPlayerLinesTransferWindow { get; set; } = true;
     public bool ShowPlayerSpeedBarsTransferWindow { get; set; } = true;
-    public bool PreferXuastcTextureDownloads { get; set; } = false;
+    public bool PreferXubc7TextureDownloads { get; set; } = false;
     public bool UseNotificationsForDownloads { get; set; } = true;
     public bool ShowUploading { get; set; } = true;
     public bool ShowUploadingBigText { get; set; } = true;
     public bool ShowVisibleUsersSeparately { get; set; } = true;
+    public float MainWindowHeaderGradientOpacity { get; set; } = 0.80f;
     public CompactUiSidebarPosition CompactUiSidebarPosition { get; set; } = CompactUiSidebarPosition.Left;
     public bool UseDirectDownloads { get; set; } = true;
+    public bool PrioritizeDirectAndPreferredPairDownloads { get; set; } = true;
     public int TimeSpanBetweenScansInSeconds { get; set; } = 30;
     public int TransferBarsHeight { get; set; } = 12;
     public bool TransferBarsShowText { get; set; } = true;
@@ -109,7 +120,6 @@ public class LightlessConfig : ILightlessConfiguration
     public NotificationLocation LightlessPerformanceNotification { get; set; } = NotificationLocation.LightlessUi;
 
     // Basic Settings
-    public float NotificationOpacity { get; set; } = 0.95f;
     public int MaxSimultaneousNotifications { get; set; } = 5;
     public bool AutoDismissOnAction { get; set; } = true;
     public bool DismissNotificationOnClick { get; set; } = false;
@@ -153,7 +163,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool BroadcastEnabled { get; set; } = false;
     public bool LightfinderAutoEnableOnConnect { get; set; } = false;
     public bool LightfinderAutoRefresh { get; set; } = true;
-    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.Pictomancy;
+    public LightfinderLabelRenderer LightfinderLabelRenderer { get; set; } = LightfinderLabelRenderer.ImGuiOverlay;
     public short LightfinderLabelOffsetX { get; set; } = 0;
     public short LightfinderLabelOffsetY { get; set; } = 0;
     public bool LightfinderLabelUseIcon { get; set; } = false;

@@ -6,8 +6,8 @@ using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
-using LightlessSync.Services.Animation;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Animation;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
@@ -30,6 +30,7 @@ internal class PlayerDataFactory
     private readonly DrawObjectTrackingService _drawObjectTracking;
     private readonly ActorDrawReadinessService _actorDrawReadiness;
     private readonly IPairAnimationPolicy _animationPolicy;
+    private readonly LightlessConfigService _configService;
 
     // Transient resolved entries threshold
     private const int _maxTransientResolvedEntries = 1000;
@@ -66,6 +67,7 @@ internal class PlayerDataFactory
         _fileCacheManager = fileReplacementFactory;
         _performanceCollector = performanceCollector;
         _papAnimationService = papAnimationService;
+        _configService = configService;
         _animationPolicy = new PairAnimationPolicy(
             logger,
             fileReplacementFactory,
@@ -294,6 +296,7 @@ internal class PlayerDataFactory
         CharacterDataFragment fragment = objectKind == ObjectKind.Player ? new CharacterDataFragmentPlayer() : new();
 
         var logDebug = _logger.IsEnabled(LogLevel.Debug);
+        var verboseDiagnostics = _configService.Current.VerboseDiagnosticLogging;
 
         _logger.LogDebug("Building character data for {obj}", playerRelatedObject);
 
@@ -344,7 +347,7 @@ internal class PlayerDataFactory
 
         fragment.FileReplacements = BuildStaticReplacements(resolvedPaths);
 
-        if (logDebug)
+        if (verboseDiagnostics)
         {
             _logger.LogDebug("== Static Replacements ==");
             foreach (var replacement in fragment.FileReplacements
@@ -368,7 +371,7 @@ internal class PlayerDataFactory
         if (clearedForPet != null)
             fragment.FileReplacements.Clear();
 
-        if (logDebug)
+        if (verboseDiagnostics)
         {
             _logger.LogDebug("== Transient Replacements ==");
             foreach (var replacement in resolvedTransientPaths
@@ -381,8 +384,8 @@ internal class PlayerDataFactory
         }
         else
         {
-            foreach (var replacement in resolvedTransientPaths.Select(c => new FileReplacement([.. c.Value], c.Key)))
-                fragment.FileReplacements.Add(replacement);
+            foreach (var replacement in resolvedTransientPaths)
+                fragment.FileReplacements.Add(new FileReplacement([.. replacement.Value], replacement.Key));
         }
 
         _transientResourceManager.CleanUpSemiTransientResources(objectKind, fragment.FileReplacements.ToList());
@@ -399,6 +402,9 @@ internal class PlayerDataFactory
         Task<string> getGlamourerData = _ipcManager.Glamourer.GetCharacterCustomizationAsync(playerRelatedObject.Address);
         Task<string?> getCustomizeData = _ipcManager.CustomizePlus.GetScaleAsync(playerRelatedObject.Address);
         Task<string> getHonorificTitle = _ipcManager.Honorific.GetTitle();
+        Task<string?>? getMoodlesData = objectKind == ObjectKind.Player
+            ? _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address)
+            : null;
 
         fragment.GlamourerString = await getGlamourerData.ConfigureAwait(false);
         var customizeScale = await getCustomizeData.ConfigureAwait(false);
@@ -413,7 +419,7 @@ internal class PlayerDataFactory
 
             playerFragment.HeelsData = await getHeelsOffset.ConfigureAwait(false);
 
-            playerFragment.MoodlesData = await _ipcManager.Moodles.GetStatusAsync(playerRelatedObject.Address).ConfigureAwait(false) ?? string.Empty;
+            playerFragment.MoodlesData = await getMoodlesData!.ConfigureAwait(false) ?? string.Empty;
 
             playerFragment.PetNamesData = _ipcManager.PetNames.GetLocalNames();
         }
@@ -457,11 +463,6 @@ internal class PlayerDataFactory
 
             try
             {
-#if DEBUG
-                if (hasPapFiles && activeSkeletons != null)
-                    _papAnimationService.DumpLocalSkeletonIndices(playerRelatedObject);
-#endif
-
                 if (hasPapFiles)
                 {
                     await _animationPolicy.VerifyOutgoingPlayerAnimationBonesAsync(activeSkeletons, (CharacterDataFragmentPlayer)fragment, ct)
@@ -576,38 +577,44 @@ internal class PlayerDataFactory
         var reversePaths = reverseResolve.ToArray();
         if (forwardPaths.Length == 0 && reversePaths.Length == 0)
         {
-            return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase).AsReadOnly();
+            return new Dictionary<string, string[]>(StringComparer.Ordinal).AsReadOnly();
         }
 
-        var reversePathsLower = reversePaths.Length == 0 ? [] : reversePaths.Select(p => p.ToLowerInvariant()).ToArray();
-
-        Dictionary<string, List<string>> resolvedPaths = new(forwardPaths.Length + reversePaths.Length, StringComparer.Ordinal);
         var (forward, reverse) = await _ipcManager.Penumbra.ResolvePathsAsync(forwardPaths, reversePaths).ConfigureAwait(false);
+        return BuildResolvedPathMap(forwardPaths, reversePaths, forward, reverse);
+    }
 
+    internal static IReadOnlyDictionary<string, string[]> BuildResolvedPathMap(
+        string[] forwardPaths,
+        string[] reversePaths,
+        string[] forward,
+        string[][] reverse)
+    {
+        Dictionary<string, HashSet<string>> resolvedPaths = new(forwardPaths.Length + reversePaths.Length, StringComparer.Ordinal);
         for (int i = 0; i < forwardPaths.Length; i++)
         {
-            var filePath = forward[i].ToLowerInvariant();
-            if (resolvedPaths.TryGetValue(filePath, out var list))
-                list.Add(forwardPaths[i].ToLowerInvariant());
-            else
-                resolvedPaths[filePath] = [forwardPaths[i].ToLowerInvariant()];
+            AddResolvedPath(forward[i], forwardPaths[i]);
         }
 
         for (int i = 0; i < reversePaths.Length; i++)
         {
-            var filePath = reversePathsLower[i];
-            var reverseResolvedLower = new string[reverse[i].Length];
-            for (var j = 0; j < reverseResolvedLower.Length; j++)
+            foreach (string gamePath in reverse[i])
             {
-                reverseResolvedLower[j] = reverse[i][j].ToLowerInvariant();
+                AddResolvedPath(reversePaths[i], gamePath);
             }
-            if (resolvedPaths.TryGetValue(filePath, out var list))
-                list.AddRange(reverse[i].Select(c => c.ToLowerInvariant()));
-            else
-                resolvedPaths[filePath] = [.. reverse[i].Select(c => c.ToLowerInvariant()).ToList()];
         }
 
-        return resolvedPaths.ToDictionary(k => k.Key, k => k.Value.ToArray(), StringComparer.OrdinalIgnoreCase).AsReadOnly();
+        return resolvedPaths.ToDictionary(static entry => entry.Key, static entry => entry.Value.ToArray(), StringComparer.Ordinal);
+
+        void AddResolvedPath(string filePath, string gamePath)
+        {
+            if (!resolvedPaths.TryGetValue(filePath, out HashSet<string>? gamePaths))
+            {
+                resolvedPaths[filePath] = gamePaths = new(StringComparer.Ordinal);
+            }
+
+            gamePaths.Add(FileReplacement.NormalizeGamePath(gamePath));
+        }
     }
 
     private HashSet<string> ManageSemiTransientData(ObjectKind objectKind)

@@ -1,10 +1,9 @@
-using System.Buffers.Binary;
-using System.Globalization;
+using LightlessSync.FileCache;
+using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Extensions.Logging;
 using OtterTex;
-using LightlessSync.FileCache;
-using LightlessSync.Utils;
+using System.Buffers.Binary;
 
 // 
 // OtterTex made by Ottermandias
@@ -169,6 +168,7 @@ public sealed partial class TextureDownscaleService
     {
         _downscaledPaths.Track(hash, destination);
         _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
+        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
         _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
 
         if (preserveOriginal)
@@ -241,7 +241,7 @@ public sealed partial class TextureDownscaleService
             var replacement = new FileCacheEntity(
                 hash,
                 prefixed,
-                info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                info.LastWriteTimeUtc.Ticks,
                 originalSize,
                 cacheEntry.CompressedSize,
                 contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
@@ -254,7 +254,7 @@ public sealed partial class TextureDownscaleService
 
             _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
             _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
-            _fileCacheManager.RequestCsvCheckpoint();
+            _fileCacheManager.RequestCheckpoint();
 
             _logger.LogTrace("Replaced cache entry for texture {Hash} to downscaled path {Path}", hash, destination);
             return true;

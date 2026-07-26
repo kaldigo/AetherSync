@@ -22,6 +22,7 @@ internal sealed class PairRuntimeController
         public volatile bool Initializing;
         public volatile bool Retiring;
         public volatile bool PreparingOfflineRetirement;
+        public long RetirementGeneration;
     }
 
     private readonly ILogger<PairRuntimeController> _logger;
@@ -55,6 +56,11 @@ internal sealed class PairRuntimeController
     {
         get
         {
+            if (!_pair.CanSync)
+            {
+                return false;
+            }
+
             var slot = Volatile.Read(ref _currentSlot);
             return slot is { Ready: true, Retiring: false };
         }
@@ -166,6 +172,12 @@ internal sealed class PairRuntimeController
 
     public bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
     {
+        if (!_pair.CanSync)
+        {
+            lease = default;
+            return false;
+        }
+
         var slot = Volatile.Read(ref _currentSlot);
         if (slot is not { Ready: true, Retiring: false } || slot.Initializing)
         {
@@ -180,7 +192,9 @@ internal sealed class PairRuntimeController
 
         // Interlocked.Increment is a full fence. If the slot got retired between the
         // first check and the increment, that should be visible now, so check it.
-        if (slot.Retiring || !ReferenceEquals(Volatile.Read(ref _currentSlot), slot))
+        if (!_pair.CanSync
+            || slot.Retiring
+            || !ReferenceEquals(Volatile.Read(ref _currentSlot), slot))
         {
             // If it was retired, we need to undo the increment we did above.
             if (Interlocked.Decrement(ref slot.LeaseCount) == 0)
@@ -215,11 +229,52 @@ internal sealed class PairRuntimeController
         ScheduleDetachedSlotDisposal(DetachCurrentSlot(clearOnlineState: false));
     }
 
+    public async Task ClearCachedPlayerAsync(string reason)
+    {
+        var (currentSlot, retiredSlot) = DetachSlotsForCleanup();
+        await CleanupDetachedSlotAsync(currentSlot, reason).ConfigureAwait(false);
+        await CleanupDetachedSlotAsync(retiredSlot, reason).ConfigureAwait(false);
+    }
+
+    private async Task CleanupDetachedSlotAsync(PairRuntimeSlot? slot, string reason)
+    {
+        if (slot is null)
+        {
+            return;
+        }
+
+        await Task.Run(slot.Idle.Wait).ConfigureAwait(false);
+        try
+        {
+            Task cleanupTask;
+            lock (slot.LifecycleLock)
+            {
+                cleanupTask = slot.Handler.ClearRetainedCharacterDataAsync(reason);
+            }
+
+            await cleanupTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed cleaning up retained pair data for {uid} during {reason}", _pair.UserData.UID, reason);
+        }
+
+        await _runtimeDisposalService.ScheduleDetachedDisposalAsync(
+            _pair.UserData.UID,
+            slot.Handler.Ident,
+            () => DisposeDetachedSlot(slot)).ConfigureAwait(false);
+    }
+
     public bool EnsureCachedPlayer()
     {
         PairRuntimeSlot? slot;
         lock (_lock)
         {
+            if (!_pair.CanSync)
+            {
+                return false;
+            }
+
             if (_currentSlot is { Ready: true, Retiring: false })
             {
                 return true;
@@ -260,12 +315,12 @@ internal sealed class PairRuntimeController
         try
         {
             initialized = InitializeCachedPlayer(slot);
-            return initialized;
         }
         finally
         {
             lock (_lock)
             {
+                initialized &= _pair.CanSync;
                 slot.Initializing = false;
                 if (ReferenceEquals(_currentSlot, slot))
                 {
@@ -281,6 +336,8 @@ internal sealed class PairRuntimeController
 
             ScheduleDetachedSlotDisposal(disposeSlot);
         }
+
+        return initialized;
     }
 
     public void MarkOffline()
@@ -294,6 +351,7 @@ internal sealed class PairRuntimeController
             {
                 replacedRetiredSlot = _retiredOfflineSlot;
                 _retiredOfflineSlot = detachedSlot;
+                detachedSlot.RetirementGeneration++;
                 detachedSlot.Handler.ScheduledForDeletion = true;
             }
         }
@@ -385,10 +443,11 @@ internal sealed class PairRuntimeController
 
     private void ScheduleOfflineRetirement(PairRuntimeSlot detachedSlot)
     {
+        long retirementGeneration = detachedSlot.RetirementGeneration;
         _runtimeDisposalService.ScheduleOfflineRetirement(
             _pair.UserData.UID,
             detachedSlot.Handler.Ident,
-            () => TryFinalizeRetiredOfflineSlot(detachedSlot));
+            () => TryFinalizeRetiredOfflineSlot(detachedSlot, retirementGeneration));
     }
 
     private OnlineUserIdentDto? GetOnlineState()
@@ -413,7 +472,7 @@ internal sealed class PairRuntimeController
         {
             lock (_lock)
             {
-                if (!ReferenceEquals(_currentSlot, slot))
+                if (!ReferenceEquals(_currentSlot, slot) || !_pair.CanSync)
                 {
                     return false;
                 }
@@ -448,6 +507,17 @@ internal sealed class PairRuntimeController
         }
     }
 
+    private (PairRuntimeSlot? Current, PairRuntimeSlot? Retired) DetachSlotsForCleanup()
+    {
+        lock (_lock)
+        {
+            var currentSlot = DetachCurrentSlotUnsafe(clearOnlineState: false);
+            var retiredSlot = _retiredOfflineSlot;
+            _retiredOfflineSlot = null;
+            return (currentSlot, retiredSlot);
+        }
+    }
+
     private PairRuntimeSlot? DetachCurrentSlotUnsafe(bool clearOnlineState)
     {
         var slot = _currentSlot;
@@ -479,6 +549,7 @@ internal sealed class PairRuntimeController
             }
 
             _retiredOfflineSlot = null;
+            retiredSlot.RetirementGeneration++;
             retiredSlot.Retiring = false;
             retiredSlot.PreparingOfflineRetirement = false;
             retiredSlot.Handler.CancelDetachedDisposal();
@@ -490,12 +561,13 @@ internal sealed class PairRuntimeController
         return false;
     }
 
-    private void TryFinalizeRetiredOfflineSlot(PairRuntimeSlot retiredSlot)
+    private void TryFinalizeRetiredOfflineSlot(PairRuntimeSlot retiredSlot, long retirementGeneration)
     {
         PairRuntimeSlot? slotToDispose = null;
         lock (_lock)
         {
-            if (ReferenceEquals(_retiredOfflineSlot, retiredSlot))
+            if (ReferenceEquals(_retiredOfflineSlot, retiredSlot)
+                && retiredSlot.RetirementGeneration == retirementGeneration)
             {
                 _retiredOfflineSlot = null;
                 slotToDispose = retiredSlot;

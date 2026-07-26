@@ -1,13 +1,16 @@
-﻿using LightlessSync.Services.ServerConfiguration;
+﻿using Dalamud.Interface;
+using LightlessSync.Services.ServerConfiguration;
 
 namespace LightlessSync.UI.Handlers;
 
 public class TagHandler
 {
     public const string CustomAllTag = "Lightless_All";
+    public const string CustomAllSyncshellsTag = "Lightless_AllSyncshells";
     public const string CustomOfflineTag = "Lightless_Offline";
     public const string CustomOfflineSyncshellTag = "Lightless_OfflineSyncshell";
     public const string CustomOnlineTag = "Lightless_Online";
+    public const string CustomTemporaryTag = "Lightless_Temporary";
     public const string CustomUnpairedTag = "Lightless_Unpaired";
     public const string CustomVisibleTag = "Lightless_Visible";
     private readonly ServerConfigurationManager _serverConfigurationManager;
@@ -66,6 +69,68 @@ public class TagHandler
     /// </summary>
     /// <param name="name">Name of the tag</param>
     public HashSet<string> GetOtherUidsForTag(string tag) => _serverConfigurationManager.GetUidsForPairTag(tag);
+
+    /// <summary>
+    /// Gets the custom display color for a pair folder, or null if unset.
+    /// </summary>
+    /// <param name="tag">Name of the tag/folder</param>
+    public uint? GetPairTagColor(string tag) => _serverConfigurationManager.GetPairTagColor(tag);
+
+    /// <summary>
+    /// Sets the custom display color for a pair folder.
+    /// </summary>
+    /// <param name="tag">Name of the tag/ folder</param>
+    /// <param name="color">Packed RGBA U32 color, or null to reset to default</param>
+    /// <param name="save">Whether to persist to disk now (false for live drag updates)</param>
+    public void SetPairTagColor(string tag, uint? color, bool save = true) => _serverConfigurationManager.SetPairTagColor(tag, color, save);
+
+    /// <summary> Gets the custom display color (packed RGBA U32) for a syncshell folder, or null if unset. </summary>
+    public uint? GetSyncshellColor(string gid) => _serverConfigurationManager.GetSyncshellColor(gid);
+
+    /// <summary> Sets (or clears, when null) the custom display color for a syncshell folder. </summary>
+    public void SetSyncshellColor(string gid, uint? color, bool save = true) => _serverConfigurationManager.SetSyncshellColor(gid, color, save);
+
+    /// <summary> Gets the custom display color (packed RGBA U32) for a syncshell group folder, or null if unset. </summary>
+    public uint? GetSyncshellTagColor(string tag) => _serverConfigurationManager.GetSyncshellTagColor(tag);
+
+    /// <summary> Sets (or clears, when null) the custom display color for a syncshell group folder. </summary>
+    public void SetSyncshellTagColor(string tag, uint? color, bool save = true) => _serverConfigurationManager.SetSyncshellTagColor(tag, color, save);
+
+    /// <summary> Gets the custom icon for a pair folder, or null when the default icon should be used. </summary>
+    public FontAwesomeIcon? GetPairTagIcon(string tag) => ToIcon(_serverConfigurationManager.GetPairTagIcon(tag));
+
+    /// <summary> Sets (or clears, when null) the custom icon for a pair folder. </summary>
+    public void SetPairTagIcon(string tag, FontAwesomeIcon? icon, bool save = true) => _serverConfigurationManager.SetPairTagIcon(tag, (int?)icon, save);
+
+    /// <summary> Gets the custom icon for a syncshell folder, or null when the default icon should be used. </summary>
+    public FontAwesomeIcon? GetSyncshellIcon(string gid) => ToIcon(_serverConfigurationManager.GetSyncshellIcon(gid));
+
+    /// <summary> Sets (or clears, when null) the custom icon for a syncshell folder. </summary>
+    public void SetSyncshellIcon(string gid, FontAwesomeIcon? icon, bool save = true) => _serverConfigurationManager.SetSyncshellIcon(gid, (int?)icon, save);
+
+    /// <summary> Gets the custom icon for a syncshell group folder, or null when the default icon should be used. </summary>
+    public FontAwesomeIcon? GetSyncshellTagIcon(string tag) => ToIcon(_serverConfigurationManager.GetSyncshellTagIcon(tag));
+
+    /// <summary> Sets (or clears, when null) the custom icon for a syncshell group folder. </summary>
+    public void SetSyncshellTagIcon(string tag, FontAwesomeIcon? icon, bool save = true) => _serverConfigurationManager.SetSyncshellTagIcon(tag, (int?)icon, save);
+
+    private static FontAwesomeIcon? ToIcon(int? stored)
+        => stored is { } value && Enum.IsDefined(typeof(FontAwesomeIcon), value) ? (FontAwesomeIcon)value : null;
+
+    /// <summary> Ensures the unified folder order contains every current top-level folder key (new ones appended, the defaulttop key goes to the front on first appearance). </summary>
+    public void EnsureFolderOrder(IReadOnlyList<string> keysInDefaultOrder, string? defaultTopKey = null) => _serverConfigurationManager.EnsureFolderOrder(keysInDefaultOrder, defaultTopKey);
+
+    /// <summary> Display-order index of a top-level folder (int.MaxValue if unknown). </summary>
+    public int GetFolderOrderIndex(string key) => _serverConfigurationManager.GetFolderOrderIndex(key);
+
+    /// <summary> Whether the folder can move one step up/down (false at the list boundary). </summary>
+    public bool CanMoveFolder(string key, bool up) => _serverConfigurationManager.CanMoveFolder(key, up);
+
+    /// <summary> Moves a top-level folder one position up or down in the unified display order. </summary>
+    public void MoveFolder(string key, bool up) => _serverConfigurationManager.MoveFolder(key, up);
+
+    /// <summary> Moves a top-level folder to the very top or bottom of the unified display order.</summary>
+    public void MoveFolderToEdge(string key, bool top) => _serverConfigurationManager.MoveFolderToEdge(key, top);
 
     /// <summary>
     /// Get all syncshells bound to an given tag

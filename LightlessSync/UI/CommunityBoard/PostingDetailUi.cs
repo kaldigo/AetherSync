@@ -15,6 +15,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services;
 using LightlessSync.Services.CommunityBoard;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Profiles;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.Services;
@@ -34,18 +35,12 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
     private readonly UiSharedService _uiSharedService;
     private readonly LightlessConfigService _configService;
     private readonly CommunityBoardManager _manager;
+    private readonly ImageAssetService _imageAssets;
     private readonly PairUiService _pairUiService;
     private readonly IpcCallerLifestream _lifestreamIpc;
     private readonly AnimatedHeader _animatedHeader = new();
 
     private PostingDto _posting;
-    private byte[] _lastBytes = Array.Empty<byte>();
-    private byte[] _lastBannerBytes = Array.Empty<byte>();
-    private IDalamudTextureWrap? _textureWrap;
-    private IDalamudTextureWrap? _bannerTextureWrap;
-    private bool _imageFetchInFlight;
-    private bool _bannerFetchInFlight;
-
     private string _passwordInput = string.Empty;
     private string _joinError = string.Empty;
     private bool _isJoining;
@@ -74,6 +69,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         LightlessConfigService configService,
         ApiController apiController,
         CommunityBoardManager manager,
+        ImageAssetService imageAssets,
         PairUiService pairUiService,
         IpcCallerLifestream lifestreamIpc,
         PostingDto posting,
@@ -86,6 +82,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         _uiSharedService = uiSharedService;
         _configService = configService;
         _manager = manager;
+        _imageAssets = imageAssets;
         _pairUiService = pairUiService;
         _lifestreamIpc = lifestreamIpc;
         _posting = posting;
@@ -125,28 +122,18 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         base.OnClose();
     }
 
-    protected override void Dispose(bool disposing)
-    {
-        base.Dispose(disposing);
-        if (!disposing) return;
-        _textureWrap?.Dispose();
-        _textureWrap = null;
-        _bannerTextureWrap?.Dispose();
-        _bannerTextureWrap = null;
-    }
-
     private static string TrimTitle(string title)
         => string.IsNullOrEmpty(title) ? "Untitled" : (title.Length <= 40 ? title : title[..40] + "…");
 
     protected override void DrawInternal()
     {
-        EnsureTexture();
-        EnsureBannerTexture();
+        IDalamudTextureWrap? texture = _imageAssets.GetTexture(_manager.GetImage(_posting));
+        IDalamudTextureWrap? bannerTexture = _imageAssets.GetTexture(_manager.GetBanner(_posting));
 
         var contentWidth = ImGui.GetContentRegionAvail().X;
-        if (_bannerTextureWrap != null)
+        if (bannerTexture != null)
         {
-            DrawBanner(contentWidth);
+            DrawBanner(contentWidth, bannerTexture);
         }
         else
         {
@@ -178,7 +165,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         {
             if (body)
             {
-                DrawHeroRow();
+                DrawHeroRow(texture);
                 ImGuiHelpers.ScaledDummy(20f);
 
                 if (_posting.Tags is { Length: > 0 })
@@ -238,85 +225,16 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private bool IsOwn => string.Equals(_posting.UserUID, _apiController.UID, StringComparison.Ordinal);
 
-    private void EnsureTexture()
+    private static void DrawBanner(float contentWidth, IDalamudTextureWrap bannerTexture)
     {
-        if (string.IsNullOrEmpty(_posting.ImageUrl))
-        {
-            var defaultBytes = _manager.DefaultImageBytes;
-            if (!_lastBytes.SequenceEqual(defaultBytes))
-            {
-                _textureWrap?.Dispose();
-                _lastBytes = defaultBytes;
-                _textureWrap = _uiSharedService.LoadImage(defaultBytes);
-            }
-            return;
-        }
-
-        if (_manager.TryGetImageBytes(_posting, out var bytes))
-        {
-            if (!_lastBytes.SequenceEqual(bytes))
-            {
-                _textureWrap?.Dispose();
-                _lastBytes = bytes;
-                _textureWrap = _uiSharedService.LoadImage(bytes);
-            }
-            return;
-        }
-
-        if (_imageFetchInFlight) return;
-        _imageFetchInFlight = true;
-        _ = Task.Run(async () =>
-        {
-            try { await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false); }
-            finally { _imageFetchInFlight = false; }
-        });
-    }
-
-    private void EnsureBannerTexture()
-    {
-        if (string.IsNullOrEmpty(_posting.BannerImageUrl))
-        {
-            var defaultBytes = _manager.DefaultBannerBytes;
-            if (!_lastBannerBytes.SequenceEqual(defaultBytes))
-            {
-                _bannerTextureWrap?.Dispose();
-                _lastBannerBytes = defaultBytes;
-                _bannerTextureWrap = _uiSharedService.LoadImage(defaultBytes);
-            }
-            return;
-        }
-
-        if (_manager.TryGetBannerBytes(_posting, out var bytes))
-        {
-            if (!_lastBannerBytes.SequenceEqual(bytes))
-            {
-                _bannerTextureWrap?.Dispose();
-                _lastBannerBytes = bytes;
-                _bannerTextureWrap = _uiSharedService.LoadImage(bytes);
-            }
-            return;
-        }
-
-        if (_bannerFetchInFlight) return;
-        _bannerFetchInFlight = true;
-        _ = Task.Run(async () =>
-        {
-            try { await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false); }
-            finally { _bannerFetchInFlight = false; }
-        });
-    }
-
-    private void DrawBanner(float contentWidth)
-    {
-        if (_bannerTextureWrap is null) return;
-        var aspect = _bannerTextureWrap.Size.Y / _bannerTextureWrap.Size.X;
+        var aspect = bannerTexture.Size.Y / bannerTexture.Size.X;
         var height = MathF.Min(contentWidth * aspect, 220f * ImGuiHelpers.GlobalScale);
-        ImGui.Image(_bannerTextureWrap.Handle, new Vector2(contentWidth, height));
+        ImGui.Image(bannerTexture.Handle, new Vector2(contentWidth, height));
     }
 
     private void DrawByline()
     {
-        var primary = $"{_posting.ServerId}   •   {PostingCard.FormatTimeRange(_posting)}";
+        var primary = $"{_posting.ServerId}   •   {CommunityBoardPresentation.FormatTimeRange(_posting)}";
 
         var locMin = Vector2.Zero;
         var locMax = Vector2.Zero;
@@ -328,7 +246,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
             if (_posting.Location is { } loc)
             {
-                var locText = FormatLocation(loc);
+                var locText = CommunityBoardPresentation.FormatLocation(loc);
                 if (!string.IsNullOrEmpty(locText))
                 {
                     if (locText.Length > 80)
@@ -378,16 +296,16 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             OnLocationClicked(loc);
     }
 
-    private void DrawHeroRow()
+    private void DrawHeroRow(IDalamudTextureWrap? texture)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var imgSize = 180f * scale;
         var descHeight = 280f * scale;
         var gap = 20f * scale;
 
-        if (_textureWrap != null)
+        if (texture != null)
         {
-            ImGui.Image(_textureWrap.Handle, new Vector2(imgSize, imgSize));
+            ImGui.Image(texture.Handle, new Vector2(imgSize, imgSize));
         }
         else
         {
@@ -520,7 +438,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
             if (_posting.Location is { } loc)
             {
-                var locText = FormatLocation(loc);
+                var locText = CommunityBoardPresentation.FormatLocation(loc);
                 if (!string.IsNullOrEmpty(locText))
                 {
                     ImGui.TableNextRow();
@@ -528,38 +446,6 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                     DrawLabelValue("Location", locText);
                 }
             }
-        }
-    }
-
-    private static string FormatLocation(API.Dto.CommunityBoard.PostingLocationDto loc)
-    {
-        switch (loc.Type)
-        {
-            case 0:
-                {
-                    var district = PostingFormState.DistrictFromTerritoryId(loc.TerritoryId);
-                    var districtName = district switch
-                    {
-                        ProfileHousingDistrict.LavenderBeds => "Lavender Beds",
-                        _ => district.ToString(),
-                    };
-                    var ward = loc.WardId == 0 ? 1u : loc.WardId;
-                    var sub = loc.IsSubDivision || loc.Division == 2 ? " (subdivision)" : string.Empty;
-                    var locked = loc.IsHouseLocked ? " - locked" : string.Empty;
-                    if (loc.HouseId == 100)
-                        return $"{districtName} Ward {ward} apartment, room {loc.RoomId}{sub}{locked}";
-                    return $"{districtName} Ward {ward} plot {loc.PlotId}{sub}{locked}";
-                }
-            case 1:
-                {
-                    if (loc.AetheryteId == 0) return string.Empty;
-                    var display = PostingAetheryteCatalog.DisplayFor(loc.AetheryteId) ?? $"Aetheryte #{loc.AetheryteId}";
-                    return loc.InstanceId > 1 ? $"{display} (Instance {loc.InstanceId})" : display;
-                }
-            case 2:
-                return loc.CustomString ?? string.Empty;
-            default:
-                return string.Empty;
         }
     }
 
@@ -623,7 +509,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
 
     private AddressBookEntryTuple? BuildHousingAddress(PostingLocationDto loc)
     {
-        var city = ResidentialKindForTerritory(loc.TerritoryId);
+        var city = ProfileHousingAddress.GetResidentialAetheryteKind(loc.TerritoryId);
         if (city == ResidentialAetheryteKind.None) return null;
 
         var world = (int)_posting.ServerId;
@@ -661,16 +547,6 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
             AliasEnabled: false,
             Alias: string.Empty);
     }
-
-    private static ResidentialAetheryteKind ResidentialKindForTerritory(uint territoryId) => territoryId switch
-    {
-        339 => ResidentialAetheryteKind.Limsa,
-        340 => ResidentialAetheryteKind.Gridania,
-        341 => ResidentialAetheryteKind.Uldah,
-        641 => ResidentialAetheryteKind.Kugane,
-        979 => ResidentialAetheryteKind.Foundation,
-        _ => ResidentialAetheryteKind.None,
-    };
 
     private void DrawTeleportWarnPopup()
     {
@@ -962,16 +838,8 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
                 {
                     var template = PostingTemplate.FromPosting(_posting);
 
-                    byte[]? imgBytes = null, bannerBytes = null;
-                    if (_manager.TryGetImageBytes(_posting, out var img) && img.Length > 0)
-                        imgBytes = img;
-                    else if (!string.IsNullOrEmpty(_posting.ImageUrl))
-                        imgBytes = await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false);
-
-                    if (_manager.TryGetBannerBytes(_posting, out var banner) && banner.Length > 0)
-                        bannerBytes = banner;
-                    else if (!string.IsNullOrEmpty(_posting.BannerImageUrl))
-                        bannerBytes = await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false);
+                    byte[]? imgBytes = await _manager.GetImageBytesAsync(_posting).ConfigureAwait(false);
+                    byte[]? bannerBytes = await _manager.GetBannerBytesAsync(_posting).ConfigureAwait(false);
 
                     await PostingTemplate.SaveAsync(file, template, imgBytes, bannerBytes).ConfigureAwait(false);
                     Mediator.Publish(new NotificationMessage(
@@ -1055,7 +923,7 @@ public class PostingDetailUi : WindowMediatorSubscriberBase
         var profileText = "Open syncshell profile";
         var adminDeleteText = _isDeleting ? "Deleting…" : "Admin Delete";
 
-        var posterUid = _posting.UserUID;
+        var posterUid = _posting.UserUID ?? string.Empty;
         var showPosterUid = showAdminDelete && !string.IsNullOrEmpty(posterUid);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(16f, 8f) * scale))

@@ -49,12 +49,12 @@ public sealed class CommandManagerService : IDisposable
                 "\t /light gpose - Opens the Lightless Character Data Hub window" + Environment.NewLine +
                 "\t /light analyze - Opens the Lightless Character Data Analysis window" + Environment.NewLine +
                 "\t /light settings - Opens the Lightless Settings window" + Environment.NewLine +
-                "\t /light finder - Opens the Lightfinder window" + Environment.NewLine +
+                "\t /light finder - Opens Lightfinder in the main window" + Environment.NewLine +
                 "\t /light chat - Opens the Lightless Chat window" + Environment.NewLine +
                 "\t /light diag - Opens the Lightless Diagnostics settings window"
         });
     }
-
+    
     public void Dispose()
     {
         _commandManager.RemoveHandler(_longName);
@@ -133,7 +133,8 @@ public sealed class CommandManagerService : IDisposable
         {
             _mediator.PrintSubscriberInfo();
         }
-        else if (string.Equals(splitArgs[0], "analyze", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(splitArgs[0], "analyze", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(splitArgs[0], "analysis", StringComparison.OrdinalIgnoreCase))
         {
             _mediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi)));
         }
@@ -147,7 +148,7 @@ public sealed class CommandManagerService : IDisposable
         }
         else if (string.Equals(splitArgs[0], "finder", StringComparison.OrdinalIgnoreCase))
         {
-            _mediator.Publish(new UiToggleMessage(typeof(LightFinderUI)));
+            _mediator.Publish(new OpenCompactLightfinderPanelMessage());
         }
         else if (string.Equals(splitArgs[0], "chat", StringComparison.OrdinalIgnoreCase))
         {

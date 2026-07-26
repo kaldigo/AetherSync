@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
@@ -8,6 +9,7 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UI.Components;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
@@ -17,22 +19,24 @@ using System.Numerics;
 
 namespace LightlessSync.UI;
 
-internal class JoinSyncshellUI : WindowMediatorSubscriberBase
+public class JoinSyncshellUI : WindowMediatorSubscriberBase
 {
-    private readonly ApiController _apiController;
-    private readonly UiSharedService _uiSharedService;
-    private readonly PairUiService _pairUiService;
-    private readonly LightlessConfigService _configService;
-    private readonly AnimatedHeader _animatedHeader = new();
+    private readonly ApiController             _apiController;
+    private readonly UiSharedService           _uiSharedService;
+    private readonly PairUiService             _pairUiService;
+    private readonly LightlessConfigService    _configService;
+    private readonly SyncshellJoinConfirmation _joinConfirmation;
+    private readonly AnimatedHeader            _animatedHeader = new();
 
     private string _desiredSyncshellToJoin = string.Empty;
     private string _syncshellPassword = string.Empty;
-    private string _previousPassword = string.Empty;
 
-    private GroupJoinInfoDto? _groupJoinInfo;
-    private DefaultPermissionsDto _ownPermissions = null!;
+    private SyncshellJoinConfirmationRequest? _confirmation;
+    private SyncshellJoinConfirmationRequest? _queuedConfirmation;
 
     private bool _isJoining;
+    private bool _isFinalizing;
+    private bool _joinLookupFailed;
 
     public JoinSyncshellUI(
         ILogger<JoinSyncshellUI> logger,
@@ -48,6 +52,7 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         _apiController = apiController;
         _configService = configService;
         _pairUiService = pairUiService;
+        _joinConfirmation = new SyncshellJoinConfirmation(uiSharedService);
 
         ApplySizeConstraints();
 
@@ -58,12 +63,12 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
 
         Flags = ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize;
 
-        Mediator.Subscribe<DisconnectedMessage>(this, (_) => IsOpen = false);
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => IsOpen = false);
     }
 
     private void ApplySizeConstraints()
     {
-        var baseSize = new Vector2(400, 400) * ImGuiHelpers.GlobalScale;
+        Vector2 baseSize = new Vector2(400f, 400f) * ImGuiHelpers.GlobalScale;
         SizeConstraints = new()
         {
             MinimumSize = baseSize,
@@ -74,40 +79,59 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
     public override void OnOpen()
     {
         ApplySizeConstraints();
+        Reset(Interlocked.Exchange(ref _queuedConfirmation, null));
+    }
 
+    internal bool IsActive
+        => IsOpen || Volatile.Read(ref _queuedConfirmation) is not null;
+
+    internal void OpenConfirmation(SyncshellJoinConfirmationRequest confirmation)
+    {
+        if (IsOpen)
+        {
+            Reset(confirmation);
+            return;
+        }
+
+        Interlocked.Exchange(ref _queuedConfirmation, confirmation);
+        IsOpen = true;
+    }
+
+    private void Reset(SyncshellJoinConfirmationRequest? confirmation)
+    {
         _desiredSyncshellToJoin = string.Empty;
         _syncshellPassword = string.Empty;
-        _previousPassword = string.Empty;
-        _groupJoinInfo = null;
-        _ownPermissions = _apiController.DefaultPermissions.DeepClone()!;
+        _confirmation = confirmation;
         _isJoining = false;
+        _isFinalizing = false;
+        _joinLookupFailed = false;
     }
 
     protected override void DrawInternal()
     {
         DrawHeader();
 
-        if (!HasValidJoinInfo())
-            DrawJoinForm();
-        else
+        if (HasValidJoinInfo())
             DrawFinalizeView();
+        else
+            DrawJoinForm();
     }
 
     private bool HasValidJoinInfo()
-        => _groupJoinInfo?.Success == true;
+        => _confirmation is not null;
 
     private void DrawHeader()
     {
-        var contentWidth = ImGui.GetContentRegionAvail().X;
+        float contentWidth = ImGui.GetContentRegionAvail().X;
         _animatedHeader.Draw(contentWidth, (_, _) => { });
 
-        var title = HasValidJoinInfo()
-            ? $"Finalize join - {_groupJoinInfo!.GroupAliasOrGID}"
+        string title = HasValidJoinInfo()
+            ? $"Finalize join - {_confirmation!.Info.GroupAliasOrGID}"
             : "Join Syncshell";
 
         using (_uiSharedService.UidFont.Push())
         {
-            var textSize = ImGui.CalcTextSize(title);
+            Vector2 textSize = ImGui.CalcTextSize(title);
             ImGui.SetCursorPosX((contentWidth - textSize.X) * 0.5f);
             ImGui.TextUnformatted(title);
         }
@@ -117,49 +141,41 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
 
     private void DrawJoinForm()
     {
-        var contentWidth = ImGui.GetContentRegionAvail().X;
-        var formWidth = MathF.Max(200f, contentWidth - (40f * ImGuiHelpers.GlobalScale));
+        float contentWidth = ImGui.GetContentRegionAvail().X;
+        float formWidth = MathF.Max(200f, contentWidth - (40f * ImGuiHelpers.GlobalScale));
 
         ImGuiHelpers.ScaledDummy(5f);
-        var amountSyncshells = _pairUiService.GetSnapshot().Groups.Count;
-
-        var descText = $"You are currently in {amountSyncshells} syncshell(s). You can join up to {_apiController.ServerInfo.MaxGroupsJoinedByUser}.\n" +
-                       "Joining will pair you with all users automatically.\n" +
-                       "Permissions will follow your preferred defaults.";
+        int syncshellCount = _pairUiService.GetSnapshot().Groups.Count;
+        string description = $"You are currently in {syncshellCount} syncshell(s). You can join up to {_apiController.ServerInfo.MaxGroupsJoinedByUser}.\n"
+                             + "Joining will pair you with all users automatically.\n"
+                             + "Permissions will follow your preferred defaults.";
 
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 0.7f))
         {
-            var textSize = ImGui.CalcTextSize(descText);
+            Vector2 textSize = ImGui.CalcTextSize(description);
             ImGui.SetCursorPosX((contentWidth - textSize.X) * 0.5f);
-            ImGui.TextUnformatted(descText);
+            ImGui.TextUnformatted(description);
         }
 
         ImGuiHelpers.ScaledDummy(15f);
+        float formStartX = (contentWidth - formWidth) * 0.5f;
 
-        var formStartX = (contentWidth - formWidth) * 0.5f;
-
-        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10, 8)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10f, 8f)))
         {
             InputField("Syncshell ID", "##syncshellId", "Enter Syncshell ID", ref _desiredSyncshellToJoin, false, formStartX, formWidth);
             InputField("Password (if required)", "##syncshellpw", "Leave empty if none", ref _syncshellPassword, true, formStartX, formWidth);
         }
 
         ImGuiHelpers.ScaledDummy(8f);
+        string buttonText = _isJoining ? "Joining..." : "Join Syncshell";
+        FontAwesomeIcon buttonIcon = _isJoining ? FontAwesomeIcon.Spinner : FontAwesomeIcon.Plus;
+        float buttonWidth = ImGui.CalcTextSize(buttonText).X + 35f;
+        ImGui.SetCursorPosX(formStartX + ((formWidth - buttonWidth) * 0.5f));
 
-        var btnText = _isJoining ? "Joining..." : "Join Syncshell";
-        var btnIcon = _isJoining ? Dalamud.Interface.FontAwesomeIcon.Spinner : Dalamud.Interface.FontAwesomeIcon.Plus;
-        var btnWidth = ImGui.CalcTextSize(btnText).X + 35f;
-
-        ImGui.SetCursorPosX(formStartX + (formWidth - btnWidth) * 0.5f);
-
-        using (ImRaii.Disabled(
-                   _isJoining ||
-                   string.IsNullOrEmpty(_desiredSyncshellToJoin)))
+        using (ImRaii.Disabled(_isJoining || string.IsNullOrEmpty(_desiredSyncshellToJoin)))
         {
-            if (_uiSharedService.IconTextButton(btnIcon, btnText))
-            {
+            if (_uiSharedService.IconTextButton(buttonIcon, buttonText))
                 _ = ExecuteJoinAsync();
-            }
         }
 
         DrawJoinError(formStartX, formWidth);
@@ -170,19 +186,23 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
         try
         {
             _isJoining = true;
-
-            var result = await _apiController.GroupJoin(
-                new GroupPasswordDto(
-                    new API.Data.GroupData(_desiredSyncshellToJoin),
-                    _syncshellPassword));
-
-            _groupJoinInfo = result;
-            _previousPassword = _syncshellPassword;
+            GroupJoinInfoDto result = await _apiController.GroupJoin(new GroupPasswordDto(
+                new API.Data.GroupData(_desiredSyncshellToJoin),
+                _syncshellPassword));
+            _joinLookupFailed = !result.Success;
+            if (result.Success)
+            {
+                string password = _syncshellPassword;
+                _confirmation = new SyncshellJoinConfirmationRequest(
+                    result,
+                    _apiController.DefaultPermissions.DeepClone()!,
+                    permissions => FinalizeNormalJoinAsync(result, password, permissions));
+            }
             _syncshellPassword = string.Empty;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to join syncshell");
+            _logger.LogError(ex, "Failed to join Syncshell");
         }
         finally
         {
@@ -192,233 +212,96 @@ internal class JoinSyncshellUI : WindowMediatorSubscriberBase
 
     private void DrawJoinError(float formStartX, float formWidth)
     {
-        if (_groupJoinInfo == null || _groupJoinInfo.Success) return;
+        if (!_joinLookupFailed)
+            return;
 
         ImGui.SetCursorPosX(formStartX);
-
-        var errorText = "Failed to join Syncshell:\n" +
-                        "• Invalid ID or password\n" +
-                        "• Already joined or banned\n" +
-                        "• Syncshell full or syncshell locked";
-
-        var boxHeight = ImGui.CalcTextSize(errorText).Y + (ImGui.GetStyle().WindowPadding.Y);
+        const string ErrorText = "Failed to join Syncshell:\n"
+                                 + "• Invalid ID or password\n"
+                                 + "• Already joined or banned\n"
+                                 + "• Syncshell full or syncshell locked";
+        float boxHeight = ImGui.CalcTextSize(ErrorText).Y + ImGui.GetStyle().WindowPadding.Y;
 
         using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.3f, 0.1f, 0.1f, 0.3f)))
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10, 10)))
-        using (ImRaii.Child("##joinErrorBox", new Vector2(formWidth, boxHeight), false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f, 10f)))
+        using (var child = ImRaii.Child("##joinErrorBox", new Vector2(formWidth, boxHeight), false,
+                   ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
         {
-            UiSharedService.ColorTextWrapped(errorText, UIColors.Get("LightlessYellow"));
+            if (child)
+                UiSharedService.ColorTextWrapped(ErrorText, UIColors.Get("LightlessYellow"));
         }
     }
 
-    private async Task FinalizeJoinAsync(GroupJoinInfoDto info)
+    private async Task<bool> FinalizeNormalJoinAsync(
+        GroupJoinInfoDto info,
+        string password,
+        DefaultPermissionsDto ownPermissions)
     {
-        try
-        {
-            var perms = GroupUserPreferredPermissions.NoneSet;
-            perms.SetDisableSounds(_ownPermissions.DisableGroupSounds);
-            perms.SetDisableAnimations(_ownPermissions.DisableGroupAnimations);
-            perms.SetDisableVFX(_ownPermissions.DisableGroupVFX);
+        GroupUserPreferredPermissions permissions = GroupUserPreferredPermissions.NoneSet;
+        permissions.SetDisableSounds(ownPermissions.DisableGroupSounds);
+        permissions.SetDisableAnimations(ownPermissions.DisableGroupAnimations);
+        permissions.SetDisableVFX(ownPermissions.DisableGroupVFX);
 
-            await _apiController.GroupJoinFinalize(
-                new GroupJoinDto(info.Group, _previousPassword, perms));
-
+        bool joined = await _apiController.GroupJoinFinalize(new GroupJoinDto(info.Group, password, permissions));
+        if (joined)
             Mediator.Publish(new UserJoinedSyncshell(info.Group.GID));
-            IsOpen = false;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to finalize syncshell join");
-        }
+        return joined;
     }
 
     private void DrawFinalizeView()
     {
-        var info = _groupJoinInfo!;
-
+        SyncshellJoinConfirmationRequest confirmation = _confirmation!;
+        GroupJoinInfoDto info = confirmation.Info;
         ImGuiHelpers.ScaledDummy(5f);
+        _joinConfirmation.DrawDetails(info, confirmation.Permissions);
 
-        ImGui.TextUnformatted("Joining");
-        ImGui.SameLine();
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), info.GroupAliasOrGID);
-        ImGui.SameLine();
-        ImGui.TextUnformatted($"owned by ");
-        ImGui.SameLine();
-        ImGui.TextColored(UIColors.Get("LightlessPurple"), info.OwnerAliasOrUID);
-
-        ImGuiHelpers.ScaledDummy(10f);
-
-        SectionLabel("Suggested Permissions");
-        DrawPermissionChips(info);
-
-        ImGuiHelpers.ScaledDummy(10f);
-
-        if (HasPermissionMismatch(info))
-            DrawPermissionDifferences(info);
-        else
-            DrawPermissionMatchNote();
-
-        var footerHeight = ImGui.GetFrameHeightWithSpacing()
-                           + ImGui.GetStyle().ItemSpacing.Y
-                           + (6f * ImGuiHelpers.GlobalScale);
-        var pinnedY = ImGui.GetWindowSize().Y - footerHeight - ImGui.GetStyle().WindowPadding.Y;
+        float footerHeight = ImGui.GetFrameHeightWithSpacing()
+                             + ImGui.GetStyle().ItemSpacing.Y
+                             + (6f * ImGuiHelpers.GlobalScale);
+        float pinnedY = ImGui.GetWindowSize().Y - footerHeight - ImGui.GetStyle().WindowPadding.Y;
         ImGui.SetCursorPosY(MathF.Max(ImGui.GetCursorPosY(), pinnedY));
-
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(6f);
 
-        var btnText = $"Finalize and join {info.GroupAliasOrGID}";
+        if (_joinConfirmation.DrawAction($"Finalize and join {info.GroupAliasOrGID}"))
+            _ = FinalizeJoinWithStateAsync(confirmation);
+    }
 
-        var btnWidth = ImGui.CalcTextSize(btnText).X + (35f * ImGuiHelpers.GlobalScale);
+    private async Task FinalizeJoinWithStateAsync(SyncshellJoinConfirmationRequest confirmation)
+    {
+        if (_isFinalizing)
+            return;
 
-        ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - btnWidth);
-
-        if (_uiSharedService.IconTextButton(Dalamud.Interface.FontAwesomeIcon.Check, btnText))
+        _isFinalizing = true;
+        try
         {
-            _ = FinalizeJoinAsync(info);
+            bool joined = await confirmation.FinalizeAsync(confirmation.Permissions);
+            if (joined)
+                IsOpen = false;
         }
-    }
-
-    private static void DrawPermissionChips(GroupJoinInfoDto info)
-    {
-        DrawPermChip("Sounds", !info.GroupPermissions.IsPreferDisableSounds());
-        ImGui.SameLine();
-        DrawPermChip("Animations", !info.GroupPermissions.IsPreferDisableAnimations());
-        ImGui.SameLine();
-        DrawPermChip("VFX", !info.GroupPermissions.IsPreferDisableVFX());
-    }
-
-    private static void DrawPermChip(string label, bool enabled)
-    {
-        var bg = enabled ? new Vector4(0.17f, 0.47f, 0.27f, 0.25f) : new Vector4(0.55f, 0.18f, 0.18f, 0.20f);
-        var border = enabled ? new Vector4(0.24f, 0.63f, 0.35f, 0.45f) : new Vector4(0.70f, 0.24f, 0.24f, 0.40f);
-
-        using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(1f, 1f, 1f, 1f)))
-        using (ImRaii.PushColor(ImGuiCol.Button, bg))
-        using (ImRaii.PushColor(ImGuiCol.ButtonHovered, bg))
-        using (ImRaii.PushColor(ImGuiCol.ButtonActive, bg))
-        using (ImRaii.PushColor(ImGuiCol.Border, border))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f))
+        catch (Exception ex)
         {
-            ImGui.SmallButton($"  {label}  ");
+            _logger.LogError(ex, "Failed to finalize Syncshell join");
         }
-    }
-
-    private void DrawPermissionDifferences(GroupJoinInfoDto info)
-    {
-        var lineHeight = ImGui.GetTextLineHeightWithSpacing();
-        var height = (lineHeight * 5) + 60f;
-
-        using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.18f, 0.14f, 0.04f, 0.35f)))
-        using (ImRaii.PushColor(ImGuiCol.Border, new Vector4(0.55f, 0.40f, 0.08f, 0.40f)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, 1f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10, 10)))
-        using (ImRaii.Child("##diffbox", new Vector2(-1, height), true, ImGuiWindowFlags.NoScrollbar))
+        finally
         {
-            UiSharedService.ColorText("Your defaults differ from suggested permissions", UIColors.Get("LightlessYellow"));
-            ImGui.Separator();
-            ImGuiHelpers.ScaledDummy(4f);
-
-            using (var table = ImRaii.Table("##diffTable", 4, ImGuiTableFlags.PadOuterX))
-            {
-                if (table)
-                {
-                    ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthFixed, 85f);
-                    ImGui.TableSetupColumn("Current", ImGuiTableColumnFlags.WidthStretch, 1.0f);
-                    ImGui.TableSetupColumn("Suggested", ImGuiTableColumnFlags.WidthStretch, 1.2f);
-                    ImGui.TableSetupColumn("Action", ImGuiTableColumnFlags.WidthFixed, 80f);
-
-                    DrawPermissionDiffRow("Sounds", !_ownPermissions.DisableGroupSounds,
-                        !info.GroupPermissions.IsPreferDisableSounds(),
-                        v => _ownPermissions.DisableGroupSounds = !v, "sounds");
-
-                    DrawPermissionDiffRow("Animations", !_ownPermissions.DisableGroupAnimations,
-                        !info.GroupPermissions.IsPreferDisableAnimations(),
-                        v => _ownPermissions.DisableGroupAnimations = !v, "anims");
-
-                    DrawPermissionDiffRow("VFX", !_ownPermissions.DisableGroupVFX,
-                        !info.GroupPermissions.IsPreferDisableVFX(),
-                        v => _ownPermissions.DisableGroupVFX = !v, "vfx");
-                }
-            }
+            _isFinalizing = false;
         }
-    }
-
-    private void DrawPermissionDiffRow(string label, bool current, bool suggested, Action<bool> apply, string id)
-    {
-        if (current == suggested) return;
-
-        ImGui.TableNextRow();
-
-        ImGui.TableNextColumn();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-
-        ImGui.TableNextColumn();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextDisabled(" ");
-        ImGui.SameLine();
-        _uiSharedService.BooleanToColoredIcon(current);
-        ImGui.SameLine();
-        ImGui.TextDisabled(current ? "enabled" : "disabled");
-
-        ImGui.TableNextColumn();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextDisabled("→");
-        ImGui.SameLine();
-        _uiSharedService.BooleanToColoredIcon(suggested);
-        ImGui.SameLine();
-        ImGui.TextDisabled(suggested ? "enabled" : "disabled");
-
-        ImGui.TableNextColumn();
-        using var _ = ImRaii.PushId(id);
-
-        var btnWidth = ImGui.CalcTextSize("Apply").X + 35f;
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.GetColumnWidth() - btnWidth);
-
-        if (_uiSharedService.IconTextButton(Dalamud.Interface.FontAwesomeIcon.ArrowRight, "Apply"))
-            apply(suggested);
-    }
-
-    private static void DrawPermissionMatchNote()
-    {
-        using (ImRaii.PushColor(ImGuiCol.ChildBg, new Vector4(0.1f, 0.1f, 0.1f, 0.5f)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 4f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10, 10)))
-        using (ImRaii.Child("##matchnote", new Vector2(-1, 40f), false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.AlwaysUseWindowPadding))
-        {
-            ImGui.TextDisabled("Your defaults already match the suggested permissions.");
-        }
-    }
-
-    private bool HasPermissionMismatch(GroupJoinInfoDto info) => 
-            info.GroupPermissions.IsPreferDisableSounds() != _ownPermissions.DisableGroupSounds
-            || info.GroupPermissions.IsPreferDisableAnimations() != _ownPermissions.DisableGroupAnimations
-            || info.GroupPermissions.IsPreferDisableVFX() != _ownPermissions.DisableGroupVFX;
-
-    private static void SectionLabel(string text)
-    {
-        ImGui.TextDisabled(text.ToUpperInvariant());
-        ImGuiHelpers.ScaledDummy(2f);
     }
 
     private static void InputField(string label, string id, string hint, ref string value, bool password, float startX, float width)
     {
         ImGui.SetCursorPosX(startX);
         ImGui.TextDisabled(label);
-
         ImGui.SetCursorPosX(startX);
         ImGui.SetNextItemWidth(width);
-
         ImGui.InputTextWithHint(
             id,
             hint,
             ref value,
             50,
             password ? ImGuiInputTextFlags.Password : ImGuiInputTextFlags.None);
-
         ImGuiHelpers.ScaledDummy(6f);
     }
 }

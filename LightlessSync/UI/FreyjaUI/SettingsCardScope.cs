@@ -127,18 +127,21 @@ internal static class SettingsCardScope
         _hasPendingCard = false;
     }
 
+    private static void Pop()
+    {
+        _depth = Math.Max(0, _depth - 1);
+        if (_depth == 0)
+        {
+            FlushPendingCardWithoutHelp();
+            _hasPendingCard = false;
+            _pendingCard = default;
+            _drawList.ChannelsMerge();
+        }
+    }
+
+    // This struct is used to ensure that the depth is decremented when the scope is disposed.
     private readonly struct Scope : IDisposable
     {
-        public void Dispose()
-        {
-            _depth = Math.Max(0, _depth - 1);
-            if (_depth == 0)
-            {
-                FlushPendingCardWithoutHelp();
-                _hasPendingCard = false;
-                _pendingCard = default;
-                _drawList.ChannelsMerge();
-            }
-        }
+        public void Dispose() => Pop();
     }
 }

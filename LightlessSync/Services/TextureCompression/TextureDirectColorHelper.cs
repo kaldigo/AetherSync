@@ -44,62 +44,6 @@ internal static class TextureDirectColorHelper
         return PackToRgbaWords(sourcePixels, layout);
     }
 
-    public static unsafe bool TryCopyToContiguousRgbaBytes(
-        nint sourcePixels,
-        int sourceRowPitch,
-        int width,
-        int height,
-        DXGIFormat format,
-        Span<byte> destination)
-    {
-        if (!TryGetDirect32BitLayout(format, out var layout))
-        {
-            return false;
-        }
-
-        const int bytesPerPixel = 4;
-        if (sourcePixels == nint.Zero
-            || sourceRowPitch < width * bytesPerPixel
-            || width <= 0
-            || height <= 0)
-        {
-            return false;
-        }
-
-        var requiredLength = checked(width * height * bytesPerPixel);
-        if (destination.Length < requiredLength)
-        {
-            return false;
-        }
-
-        var sourceBase = (byte*)sourcePixels;
-        for (var y = 0; y < height; y++)
-        {
-            var sourceRow = new ReadOnlySpan<byte>(sourceBase + (y * sourceRowPitch), width * bytesPerPixel);
-            var destinationRow = destination.Slice(y * width * bytesPerPixel, width * bytesPerPixel);
-
-            if (layout == TextureDirectColorLayout.Rgba32)
-            {
-                sourceRow.CopyTo(destinationRow);
-                continue;
-            }
-
-            for (var x = 0; x < width; x++)
-            {
-                var sourceOffset = x * bytesPerPixel;
-                var destinationOffset = sourceOffset;
-                destinationRow[destinationOffset] = sourceRow[sourceOffset + 2];
-                destinationRow[destinationOffset + 1] = sourceRow[sourceOffset + 1];
-                destinationRow[destinationOffset + 2] = sourceRow[sourceOffset];
-                destinationRow[destinationOffset + 3] = layout == TextureDirectColorLayout.Bgrx32
-                    ? byte.MaxValue
-                    : sourceRow[sourceOffset + 3];
-            }
-        }
-
-        return true;
-    }
-
     private static uint[] PackToRgbaWords(ReadOnlySpan<byte> sourcePixels, TextureDirectColorLayout layout)
     {
         const int bytesPerPixel = 4;

@@ -84,9 +84,8 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
     {
         PostingFormWidgets.RerollTitleHint();
         _state = new PostingFormState();
-        var playerWorld = ResolvePlayerWorld();
-        if (playerWorld != null)
-            _state.SelectedWorld = playerWorld.Value;
+        if (_dalamudUtilService.TryGetCurrentWorld(out World playerWorld))
+            _state.SelectedWorld = playerWorld;
         _confirmOpen = false;
         _templateStatus = string.Empty;
         _templateStatusIsError = false;
@@ -166,15 +165,14 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
             PostingFormWidgets.Section("World", () =>
             {
-                var playerWorld = ResolvePlayerWorld();
-                if (playerWorld == null)
+                if (!_dalamudUtilService.TryGetCurrentWorld(out World playerWorld))
                 {
                     using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
                         ImGui.TextWrapped("Could not detect your current world. Log in to choose a world.");
                     return;
                 }
 
-                var visible = FfxivTravelMap.GetVisibleWorlds(playerWorld.Value);
+                IReadOnlyList<World> visible = FfxivTravelMap.GetVisibleWorlds(playerWorld);
                 if (visible.Count == 0)
                 {
                     using (ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("LightlessYellow")))
@@ -183,7 +181,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 }
 
                 if (!visible.Contains(_state.SelectedWorld))
-                    _state.SelectedWorld = playerWorld.Value;
+                    _state.SelectedWorld = playerWorld;
 
                 ImGui.TextUnformatted("Posting world");
                 ImGui.SameLine();
@@ -220,7 +218,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 var owned = _pairUiService.GetSnapshot().Groups
                     .Where(g => string.Equals(g.Owner.UID, _apiController.UID, StringComparison.Ordinal))
                     .ToList();
-                PostingFormWidgets.GroupAttachSection(_uiSharedService, _state, owned, editMode: false);
+                PostingFormWidgets.GroupAttachSection(_state, owned, editMode: false);
             });
 
             PostingFormWidgets.Section("Image", () =>
@@ -574,14 +572,13 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
 
         try
         {
-            var callerWorld = ResolvePlayerWorld();
-            if (callerWorld == null)
+            if (!_dalamudUtilService.TryGetCurrentWorld(out World callerWorld))
             {
                 _state.SubmitError = "Could not detect your current world. Log in and try again.";
                 return;
             }
 
-            var visible = FfxivTravelMap.GetVisibleWorlds(callerWorld.Value);
+            IReadOnlyList<World> visible = FfxivTravelMap.GetVisibleWorlds(callerWorld);
             if (!visible.Contains(_state.SelectedWorld))
             {
                 _state.SubmitError = "Select a valid world for this posting.";
@@ -622,7 +619,7 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            await _manager.RefreshAsync(callerWorld.Value, force: true).ConfigureAwait(false);
+            await _manager.RefreshAsync(callerWorld, force: true).ConfigureAwait(false);
             Mediator.Publish(new CommunityBoardUpdatedMessage());
             IsOpen = false;
         }
@@ -635,20 +632,6 @@ public class CreatePostingUi : WindowMediatorSubscriberBase
         {
             _state.IsSubmitting = false;
             _confirmOpen = false;
-        }
-    }
-
-    private World? ResolvePlayerWorld()
-    {
-        try
-        {
-            var id = _dalamudUtilService.GetWorldId();
-            if (id == 0) return null;
-            return (World)(int)id;
-        }
-        catch
-        {
-            return null;
         }
     }
 

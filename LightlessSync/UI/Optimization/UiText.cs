@@ -12,6 +12,21 @@ internal static class UiText
     public static string ClipToWidth(string text, float width)
         => ClipToWidth(text, width, static value => ImGui.CalcTextSize(value).X);
 
+    public static float DrawClipped(ImDrawListPtr draw, string text, Vector2 position, float right, uint color)
+    {
+        string rendered = ClipToWidth(text, MathF.Max(1f, right - position.X));
+        draw.AddText(position, color, rendered);
+        return position.X + ImGui.CalcTextSize(rendered).X;
+    }
+
+    public static float DrawMacro(ImDrawListPtr draw, string payload, Vector2 position, uint color, float spacing)
+        => position.X + SeStringUtils.DrawMacroAt(
+            payload,
+            draw,
+            position,
+            color,
+            ImGui.GetTextLineHeight()).X + spacing;
+
     public static void DrawWithHitbox(
         UiFormattedText formattedText,
         Vector2 position,

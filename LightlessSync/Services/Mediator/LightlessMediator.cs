@@ -13,7 +13,7 @@ public sealed class LightlessMediator : IHostedService
     private readonly Lock _addRemoveLock = new();
     private readonly ConcurrentDictionary<object, DateTime> _lastErrorTime = [];
     private readonly ILogger<LightlessMediator> _logger;
-    private readonly CancellationTokenSource _loopCts = new();
+    private readonly CancellationTokenSource _queueCts = new();
     private readonly Channel<MessageBase> _messageChannel = Channel.CreateUnbounded<MessageBase>(new UnboundedChannelOptions()
     {
         SingleReader = true,
@@ -25,6 +25,7 @@ public sealed class LightlessMediator : IHostedService
     private readonly ConcurrentDictionary<Type, SubscriberAction[]> _subscriberCache = [];
     private readonly TaskCompletionSource _processQueueStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<Type, Action<IReadOnlyList<SubscriberAction>, MessageBase>> _executeDelegates = new();
+    private Task? _queueTask;
     public LightlessMediator(ILogger<LightlessMediator> logger, PerformanceCollectorService performanceCollector, LightlessConfigService lightlessConfigService)
     {
         _logger = logger;
@@ -66,42 +67,47 @@ public sealed class LightlessMediator : IHostedService
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting LightlessMediator");
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _processQueueStarted.Task.WaitAsync(_loopCts.Token).ConfigureAwait(false);
-
-                var reader = _messageChannel.Reader;
-                while (await reader.WaitToReadAsync(_loopCts.Token).ConfigureAwait(false))
-                {
-                    HashSet<MessageBase> processedMessages = [];
-                    while (reader.TryRead(out var message))
-                    {
-                        if (!processedMessages.Add(message)) { continue; }
-
-                        ExecuteMessage(message);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogInformation("LightlessMediator stopped");
-            }
-        }, cancellationToken);
+        _queueTask = RunQueueAsync(_queueCts.Token);
 
         _logger.LogInformation("Started LightlessMediator");
 
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _messageChannel.Writer.TryComplete();
-        _loopCts.Cancel();
-        _loopCts.Dispose();
-        return Task.CompletedTask;
+        await _queueCts.CancelAsync().ConfigureAwait(false);
+        if (_queueTask is not null)
+        {
+            await _queueTask.ConfigureAwait(false);
+        }
+
+        _queueCts.Dispose();
+    }
+
+    private async Task RunQueueAsync(CancellationToken token)
+    {
+        try
+        {
+            await _processQueueStarted.Task.WaitAsync(token).ConfigureAwait(false);
+
+            var reader = _messageChannel.Reader;
+            while (await reader.WaitToReadAsync(token).ConfigureAwait(false))
+            {
+                HashSet<MessageBase> processedMessages = [];
+                while (reader.TryRead(out var message))
+                {
+                    if (!processedMessages.Add(message)) { continue; }
+
+                    ExecuteMessage(message);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            _logger.LogInformation("LightlessMediator stopped");
+        }
     }
 
     public void Subscribe<T>(IMediatorSubscriber subscriber, Action<T> action) where T : MessageBase

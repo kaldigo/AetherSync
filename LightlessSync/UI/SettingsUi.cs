@@ -16,6 +16,7 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
+using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
@@ -33,6 +34,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
+using Environment = System.Environment;
 
 namespace LightlessSync.UI;
 
@@ -182,6 +184,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("Diagnostics Tools", "Diagnostics Tools"),
             new("Storage Operations", "Storage Operations"),
             new("Network Operations", "Network Operations"),
+            new("Incompatible Plugins", "Incompatible Plugins"),
         ]),
         new(MainSettingsTab.Debug, "Debug", FontAwesomeIcon.Bug, "LightlessYellow",
         [
@@ -229,6 +232,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ActorObjectService actorObjectService,
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
         XivDataAnalyzer xivDataAnalyzer,
+        IncompatiblePluginService incompatiblePluginService,
         OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
         performanceCollector)
     {
@@ -249,6 +253,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             ConfigService = configService,
             ThemeConfigService = themeConfigService,
             ApiController = apiController,
+            IncompatiblePluginService = incompatiblePluginService,
             PairUiService = pairUiService,
             BlacklistService = blacklistService,
             ServerConfigurationManager = serverConfigurationManager,
@@ -679,14 +684,14 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         var currentServerName = _serverConfigurationManager.CurrentServer?.ServerName ?? "No service selected";
         var serviceLead = isConnected
             ? $"{_apiController.OnlineUsers.ToString(CultureInfo.InvariantCulture)} online"
-            : "unavailable";
+            : "Unavailable";
 
         DrawInfoLead(serviceLead, serviceAccent, 1.14f);
         DrawInfoLine(currentServerName, UIColors.Get("LightlessGrey"), FontAwesomeIcon.Server);
         ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
         StatusPill.Draw(
             "settings-service-status",
-            isConnected ? "connected" : "disconnected",
+            isConnected ? "Connected" : "Disconnected",
             serviceAccent,
             active: isConnected);
     }
@@ -1158,6 +1163,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             _sidebarDotBackdropRenderer.Dispose();
             _infoColumnDotBackdropRenderer.Dispose();
             _settingsMainDotBackdropRenderer.Dispose();
+            _optimizationSettingsPanel.Dispose();
         }
         base.Dispose(disposing);
     }

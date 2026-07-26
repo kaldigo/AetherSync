@@ -30,6 +30,7 @@ using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using GameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
 using LightlessObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
+using LightlessWorld = LightlessSync.API.Data.Enum.World;
 using Map = Lumina.Excel.Sheets.Map;
 using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
@@ -347,19 +348,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         set => TargetSystem.Instance()->GPoseTarget = value;
     }
 
-    public async Task<IGameObject?> GetGposeTargetGameObjectAsync()
-    {
-        return await _framework.RunOnFrameworkThread(GetGposeTargetGameObject).ConfigureAwait(false);
-    }
-
-    private unsafe IGameObject? GetGposeTargetGameObject()
-    {
-        var target = GposeTarget;
-        if (target == null)
-            return null;
-
-        return _objectTable.CreateObjectReference((nint)target);
-    }
     public bool IsInCutscene { get; private set; } = false;
     public bool IsInGpose { get; private set; } = false;
     public bool IsGameUiHidden => _gameGui.GameUiHidden;
@@ -424,6 +412,34 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         return await RunOnFrameworkThread(() => CreateGameObject(reference)).ConfigureAwait(false);
     }
 
+    public unsafe IGameObject? CreateGposeGameObject(IntPtr reference)
+    {
+        EnsureIsOnFramework();
+        if (!IsInGpose || reference == IntPtr.Zero)
+            return null;
+
+        var manager = GameObjectManager.Instance();
+        if (manager == null)
+            return null;
+
+        var objects = manager->Objects.IndexSorted;
+        for (var i = GposeIndexUtils.GposeCameraIndex;
+             i < Math.Min(GposeIndexUtils.ClientObjectIndexEndExclusive, objects.Length);
+             i++)
+        {
+            var gameObject = objects[i].Value;
+            if ((nint)gameObject != reference
+                || gameObject->ObjectKind != FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc)
+            {
+                continue;
+            }
+
+            return _objectTable.CreateObjectReference(reference);
+        }
+
+        return null;
+    }
+
     public void EnsureIsOnFramework()
     {
         if (!_framework.IsInFrameworkUpdateThread) throw new InvalidOperationException("Can only be run on Framework");
@@ -479,79 +495,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public async Task<IntPtr> GetCompanionAsync(IntPtr? playerPointer = null)
     {
         return await RunOnFrameworkThread(() => GetCompanionPtr(playerPointer)).ConfigureAwait(false);
-    }
-
-    public async Task<ICharacter?> GetGposeCharacterFromObjectTableByNameAsync(string name, bool onlyGposeCharacters = false)
-    {
-        return await RunOnFrameworkThread(() => GetGposeCharacterFromObjectTableByName(name, onlyGposeCharacters)).ConfigureAwait(false);
-    }
-
-    public unsafe ICharacter? GetGposeCharacterFromObjectTableByName(string name, bool onlyGposeCharacters = false)
-    {
-        EnsureIsOnFramework();
-        return TryGetGposeCharacterAddressByName(name, onlyGposeCharacters, out var address)
-            ? _objectTable.CreateObjectReference(address) as ICharacter
-            : null;
-    }
-
-    public unsafe bool TryGetGposeCharacterAddressByName(string name, bool onlyGposeCharacters, out nint address)
-    {
-        EnsureIsOnFramework();
-        address = nint.Zero;
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return false;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var gameObject = objects[i].Value;
-            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
-                continue;
-
-            if ((DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-                continue;
-
-            if (onlyGposeCharacters && !GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex))
-                continue;
-
-            if (!string.Equals(gameObject->NameString ?? string.Empty, name, StringComparison.Ordinal))
-                continue;
-
-            address = (nint)gameObject;
-            return true;
-        }
-
-        return false;
-    }
-
-    public unsafe IEnumerable<ICharacter?> GetGposeCharactersFromObjectTable()
-    {
-        EnsureIsOnFramework();
-        var characters = new List<ICharacter?>();
-        var manager = GameObjectManager.Instance();
-        if (manager == null)
-            return characters;
-
-        var objects = manager->Objects.IndexSorted;
-        for (var i = 0; i < objects.Length; i++)
-        {
-            var gameObject = objects[i].Value;
-            if (!NativeGameObjectUtils.IsValidObjectTableEntry(gameObject, i))
-                continue;
-
-            if (!GposeIndexUtils.IsGposePlayerIndex(gameObject->ObjectIndex)
-                || (DalamudObjectKind)gameObject->ObjectKind != DalamudObjectKind.Pc)
-            {
-                continue;
-            }
-
-            var character = _objectTable.CreateObjectReference((nint)gameObject) as ICharacter;
-            if (character != null)
-                characters.Add(character);
-        }
-
-        return characters;
     }
 
     public unsafe bool GetIsPlayerPresent()
@@ -886,6 +829,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public uint GetWorldId()
     {
         return _playerState.CurrentWorld.RowId;
+    }
+
+    public bool TryGetCurrentWorld(out LightlessWorld world)
+    {
+        try
+        {
+            uint worldId = GetWorldId();
+            world = (LightlessWorld)(int)worldId;
+            return worldId != 0;
+        }
+        catch
+        {
+            world = default;
+            return false;
+        }
     }
 
     public unsafe LocationInfo GetMapData()
@@ -1280,6 +1238,12 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private void FrameworkOnUpdate(IFramework framework)
     {
+        if (!_performanceCollector.IsLoggingEnabled)
+        {
+            FrameworkOnUpdateInternal();
+            return;
+        }
+
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
     }
 
@@ -1296,196 +1260,205 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.Add(DelayedFrameworkUpdateInterval);
         var clientLoggedIn = _clientState.IsLoggedIn;
 
-        _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}", () =>
+        if (!_performanceCollector.IsLoggingEnabled)
         {
-            if (!isNormalFrameworkUpdate)
-            {
-                if (_gameConfig != null
-                    && _gameConfig.TryGet(Dalamud.Game.Config.SystemConfigOption.LodType_DX11, out bool lodEnabled))
-                {
-                    IsLodEnabled = lodEnabled;
-                }
+            FrameworkOnUpdateCore(localPlayer, isNormalFrameworkUpdate, clientLoggedIn);
+            return;
+        }
 
-                if (IsInCombat || IsPerforming || IsInInstance)
-                    _performanceCollector.LogPerformance(this, $"Delayed>FrameworkUpdatePublish",
-                        () => Mediator.Publish(new FrameworkUpdateMessage()));
-
-                _performanceCollector.LogPerformance(this, $"Delayed>DelayedFrameworkUpdatePublish",
-                    () => Mediator.Publish(new DelayedFrameworkUpdateMessage()));
-
-                _delayedFrameworkUpdateCheck = DateTime.UtcNow;
-            }
-
-            if (!clientLoggedIn)
-            {
-                return;
-            }
-
-            // Checks on conditions
-            var shouldBeInGpose = _clientState.IsGPosing;
-            var shouldBeInCombat = _condition[ConditionFlag.InCombat] && !IsInInstance && _playerPerformanceConfigService.Current.PauseInCombat;
-            var shouldBePerforming = _condition[ConditionFlag.Performing] && _playerPerformanceConfigService.Current.PauseWhilePerforming;
-            var shouldBeInInstance = _condition[ConditionFlag.BoundByDuty] && _playerPerformanceConfigService.Current.PauseInInstanceDuty;
-            var shouldBeInCutscene = _condition[ConditionFlag.OccupiedInCutSceneEvent]
-                || _condition[ConditionFlag.WatchingCutscene78]
-                || _condition[ConditionFlag.WatchingCutscene];
-
-            // Gpose
-            HandleStateTransition(() => IsInGpose, v => IsInGpose = v, shouldBeInGpose, "Gpose",
-                onEnter: () =>
-                {
-                    Mediator.Publish(new GposeStartMessage());
-                },
-                onExit: () =>
-                {
-                    Mediator.Publish(new GposeEndMessage());
-                });
-
-            // Combat
-            HandleStateTransition(() => IsInCombat, v => IsInCombat = v, shouldBeInCombat, "Combat",
-                onEnter: () =>
-                {
-                    Mediator.Publish(new CombatStartMessage());
-                    Mediator.Publish(new HaltScanMessage(nameof(IsInCombat)));
-                },
-                onExit: () =>
-                {
-                    Mediator.Publish(new CombatEndMessage());
-                    Mediator.Publish(new ResumeScanMessage(nameof(IsInCombat)));
-                });
-
-            // Performance
-            HandleStateTransition(() => IsPerforming, v => IsPerforming = v, shouldBePerforming, "Performance",
-                onEnter: () =>
-                {
-                    Mediator.Publish(new PerformanceStartMessage());
-                    Mediator.Publish(new HaltScanMessage(nameof(IsPerforming)));
-                },
-                onExit: () =>
-                {
-                    Mediator.Publish(new PerformanceEndMessage());
-                    Mediator.Publish(new ResumeScanMessage(nameof(IsPerforming)));
-                });
-
-            // Instance / Duty
-            HandleStateTransition(() => IsInInstance, v => IsInInstance = v, shouldBeInInstance, "Instance",
-                onEnter: () =>
-                {
-                    Mediator.Publish(new InstanceOrDutyStartMessage());
-                    Mediator.Publish(new HaltScanMessage(nameof(IsInInstance)));
-                },
-                onExit: () =>
-                {
-                    Mediator.Publish(new InstanceOrDutyEndMessage());
-                    Mediator.Publish(new ResumeScanMessage(nameof(IsInInstance)));
-                });
-
-            // Cutscene
-            HandleStateTransition(() => IsInCutscene, v => IsInCutscene = v, shouldBeInCutscene, "Cutscene",
-                onEnter: () =>
-                {
-                    Mediator.Publish(new CutsceneStartMessage());
-                    Mediator.Publish(new HaltScanMessage(nameof(IsInCutscene)));
-                },
-                onExit: () =>
-                {
-                    Mediator.Publish(new CutsceneEndMessage());
-                    Mediator.Publish(new ResumeScanMessage(nameof(IsInCutscene)));
-                });
-
-            if (IsInCutscene)
-            {
-                Mediator.Publish(new CutsceneFrameworkUpdateMessage());
-                return;
-            }
-
-            if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51])
-            {
-                var zone = _clientState.TerritoryType;
-                if (_lastZone != zone)
-                {
-                    _lastZone = zone;
-                    if (!_sentBetweenAreas)
-                    {
-                        _logger.LogDebug("Zone switch start");
-                        _sentBetweenAreas = true;
-                        Mediator.Publish(new ZoneSwitchStartMessage());
-                        Mediator.Publish(new HaltScanMessage(nameof(ConditionFlag.BetweenAreas)));
-                    }
-                }
-
-                return;
-            }
-
-            if (_sentBetweenAreas)
-            {
-                _logger.LogDebug("Zone switch end");
-                _sentBetweenAreas = false;
-                Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
-                Mediator.Publish(new ZoneSwitchEndMessage());
-                Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
-            }
-
-            //Map
-            if (!_sentBetweenAreas)
-            {
-                var mapid = _clientState.MapId;
-                if (mapid != _lastMapId)
-                {
-                    _lastMapId = mapid;
-                    Mediator.Publish(new MapChangedMessage(mapid));
-                }
-            }
-
-
-            if (localPlayer != null)
-            {
-                _classJobId = localPlayer->CharacterData.ClassJob;
-
-                var currentWorldId = localPlayer->CurrentWorld;
-                if (currentWorldId != _lastWorldId)
-                {
-                    var previousWorldId = _lastWorldId;
-                    _lastWorldId = currentWorldId;
-                    Mediator.Publish(new WorldChangedMessage(previousWorldId, currentWorldId));
-                }
-            }
-            else if (_lastWorldId != 0)
-            {
-                _lastWorldId = 0;
-            }
-
-            if (!IsInCombat && !IsPerforming && !IsInInstance)
-                Mediator.Publish(new FrameworkUpdateMessage());
-
-            Mediator.Publish(new PriorityFrameworkUpdateMessage());
-        });
+        _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}",
+            () => FrameworkOnUpdateCore(localPlayer, isNormalFrameworkUpdate, clientLoggedIn));
     }
 
-    /// <summary>
-    /// Handler for the transition of different states of game
-    /// </summary>
-    /// <param name="getState">Get state of condition</param>
-    /// <param name="setState">Set state of condition</param>
-    /// <param name="shouldBeActive">Correction of the state of the condition</param>
-    /// <param name="stateName">Condition name</param>
-    /// <param name="onEnter">Function for on entering the state</param>
-    /// <param name="onExit">Function for on leaving the state</param>
-    private void HandleStateTransition(Func<bool> getState, Action<bool> setState, bool shouldBeActive, string stateName, System.Action onEnter, System.Action onExit)
+    private unsafe void FrameworkOnUpdateCore(Character* localPlayer, bool isNormalFrameworkUpdate, bool clientLoggedIn)
     {
-        var isActive = getState();
+        if (!isNormalFrameworkUpdate)
+        {
+            if (_gameConfig != null
+                && _gameConfig.TryGet(Dalamud.Game.Config.SystemConfigOption.LodType_DX11, out bool lodEnabled))
+            {
+                IsLodEnabled = lodEnabled;
+            }
 
-        if (shouldBeActive && !isActive)
-        {
-            _logger.LogDebug("{stateName} start", stateName);
-            setState(true);
-            onEnter();
+            if (IsInCombat || IsPerforming || IsInInstance)
+                _performanceCollector.LogPerformance(this, $"Delayed>FrameworkUpdatePublish",
+                    () => Mediator.Publish(new FrameworkUpdateMessage()));
+
+            _performanceCollector.LogPerformance(this, $"Delayed>DelayedFrameworkUpdatePublish",
+                () => Mediator.Publish(new DelayedFrameworkUpdateMessage()));
+
+            _delayedFrameworkUpdateCheck = DateTime.UtcNow;
         }
-        else if (!shouldBeActive && isActive)
+
+        if (!clientLoggedIn)
         {
-            _logger.LogDebug("{stateName} end", stateName);
-            setState(false);
-            onExit();
+            return;
         }
+
+        // Checks on conditions
+        var performanceConfig = _playerPerformanceConfigService.Current;
+        var shouldBeInGpose = _clientState.IsGPosing;
+        var shouldBeInCombat = _condition[ConditionFlag.InCombat] && !IsInInstance && performanceConfig.PauseInCombat;
+        var shouldBePerforming = _condition[ConditionFlag.Performing] && performanceConfig.PauseWhilePerforming;
+        var shouldBeInInstance = _condition[ConditionFlag.BoundByDuty] && performanceConfig.PauseInInstanceDuty;
+        var shouldBeInCutscene = _condition[ConditionFlag.OccupiedInCutSceneEvent]
+            || _condition[ConditionFlag.WatchingCutscene78]
+            || _condition[ConditionFlag.WatchingCutscene];
+
+        // Gpose
+        if (HasStateChanged(IsInGpose, shouldBeInGpose, "Gpose"))
+        {
+            IsInGpose = shouldBeInGpose;
+            if (shouldBeInGpose)
+            {
+                Mediator.Publish(new GposeStartMessage());
+            }
+            else
+            {
+                Mediator.Publish(new GposeEndMessage());
+            }
+        }
+
+        // Combat
+        if (HasStateChanged(IsInCombat, shouldBeInCombat, "Combat"))
+        {
+            IsInCombat = shouldBeInCombat;
+            if (shouldBeInCombat)
+            {
+                Mediator.Publish(new CombatStartMessage());
+                Mediator.Publish(new HaltScanMessage(nameof(IsInCombat)));
+            }
+            else
+            {
+                Mediator.Publish(new CombatEndMessage());
+                Mediator.Publish(new ResumeScanMessage(nameof(IsInCombat)));
+            }
+        }
+
+        // Performance
+        if (HasStateChanged(IsPerforming, shouldBePerforming, "Performance"))
+        {
+            IsPerforming = shouldBePerforming;
+            if (shouldBePerforming)
+            {
+                Mediator.Publish(new PerformanceStartMessage());
+                Mediator.Publish(new HaltScanMessage(nameof(IsPerforming)));
+            }
+            else
+            {
+                Mediator.Publish(new PerformanceEndMessage());
+                Mediator.Publish(new ResumeScanMessage(nameof(IsPerforming)));
+            }
+        }
+
+        // Instance / Duty
+        if (HasStateChanged(IsInInstance, shouldBeInInstance, "Instance"))
+        {
+            IsInInstance = shouldBeInInstance;
+            if (shouldBeInInstance)
+            {
+                Mediator.Publish(new InstanceOrDutyStartMessage());
+                Mediator.Publish(new HaltScanMessage(nameof(IsInInstance)));
+            }
+            else
+            {
+                Mediator.Publish(new InstanceOrDutyEndMessage());
+                Mediator.Publish(new ResumeScanMessage(nameof(IsInInstance)));
+            }
+        }
+
+        // Cutscene
+        if (HasStateChanged(IsInCutscene, shouldBeInCutscene, "Cutscene"))
+        {
+            IsInCutscene = shouldBeInCutscene;
+            if (shouldBeInCutscene)
+            {
+                Mediator.Publish(new CutsceneStartMessage());
+                Mediator.Publish(new HaltScanMessage(nameof(IsInCutscene)));
+            }
+            else
+            {
+                Mediator.Publish(new CutsceneEndMessage());
+                Mediator.Publish(new ResumeScanMessage(nameof(IsInCutscene)));
+            }
+        }
+
+        if (IsInCutscene)
+        {
+            Mediator.Publish(new CutsceneFrameworkUpdateMessage());
+            return;
+        }
+
+        if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51])
+        {
+            var zone = _clientState.TerritoryType;
+            if (_lastZone != zone)
+            {
+                _lastZone = zone;
+                if (!_sentBetweenAreas)
+                {
+                    _logger.LogDebug("Zone switch start");
+                    _sentBetweenAreas = true;
+                    Mediator.Publish(new ZoneSwitchStartMessage());
+                    Mediator.Publish(new HaltScanMessage(nameof(ConditionFlag.BetweenAreas)));
+                }
+            }
+
+            return;
+        }
+
+        if (_sentBetweenAreas)
+        {
+            _logger.LogDebug("Zone switch end");
+            _sentBetweenAreas = false;
+            Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
+            Mediator.Publish(new ZoneSwitchEndMessage());
+            Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
+        }
+
+        //Map
+        if (!_sentBetweenAreas)
+        {
+            var mapid = _clientState.MapId;
+            if (mapid != _lastMapId)
+            {
+                _lastMapId = mapid;
+                Mediator.Publish(new MapChangedMessage(mapid));
+            }
+        }
+
+
+        if (localPlayer != null)
+        {
+            _classJobId = localPlayer->CharacterData.ClassJob;
+
+            var currentWorldId = localPlayer->CurrentWorld;
+            if (currentWorldId != _lastWorldId)
+            {
+                var previousWorldId = _lastWorldId;
+                _lastWorldId = currentWorldId;
+                Mediator.Publish(new WorldChangedMessage(previousWorldId, currentWorldId));
+            }
+        }
+        else if (_lastWorldId != 0)
+        {
+            _lastWorldId = 0;
+        }
+
+        if (!IsInCombat && !IsPerforming && !IsInInstance)
+            Mediator.Publish(new FrameworkUpdateMessage());
+
+        Mediator.Publish(new PriorityFrameworkUpdateMessage());
+    }
+
+    private bool HasStateChanged(bool isActive, bool shouldBeActive, string stateName)
+    {
+        if (isActive == shouldBeActive)
+        {
+            return false;
+        }
+
+        _logger.LogDebug("{stateName} {state}", stateName, shouldBeActive ? "start" : "end");
+        return true;
     }
 }

@@ -13,27 +13,33 @@ namespace LightlessSync.UI.PairList;
 public sealed class PairUiEntryFactory
 {
     private readonly ILogger<PairUiEntryFactory> _logger;
+    private readonly LocationShareService _locationShareService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
 
     internal PairUiEntryFactory(
         ILogger<PairUiEntryFactory> logger,
+        LocationShareService locationShareService,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         PlayerPerformanceService playerPerformanceService,
         ServerConfigurationManager serverConfigurationManager)
     {
         _logger = logger;
+        _locationShareService = locationShareService;
         _playerPerformanceConfigService = playerPerformanceConfigService;
         _playerPerformanceService = playerPerformanceService;
         _serverConfigurationManager = serverConfigurationManager;
     }
 
-    internal IReadOnlyList<PairUiEntry> GetAllEntries(PairCollectionView snapshot, PairUiEntryBuildOptions options)
+    internal IReadOnlyList<PairUiEntry> GetEntries(
+        PairCollectionView snapshot,
+        PairUiEntryBuildOptions options,
+        Func<Pair, bool>? include = null)
     {
         try
         {
-            return BuildEntries(snapshot, options);
+            return BuildEntries(snapshot, options, include);
         }
         catch (Exception ex)
         {
@@ -42,15 +48,29 @@ public sealed class PairUiEntryFactory
         }
     }
 
-    private IReadOnlyList<PairUiEntry> BuildEntries(PairCollectionView snapshot, PairUiEntryBuildOptions options)
+    private IReadOnlyList<PairUiEntry> BuildEntries(
+        PairCollectionView snapshot,
+        PairUiEntryBuildOptions options,
+        Func<Pair, bool>? include)
     {
-        var notes = _serverConfigurationManager.GetCurrentUidNotes();
-        var performanceConfig = _playerPerformanceConfigService.Current;
+        IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
+            ? _serverConfigurationManager.GetCurrentUidNotes()
+            : null;
+        PlayerPerformanceConfig? performanceConfig = options.IncludeThresholdWarnings
+            ? _playerPerformanceConfigService.Current
+            : null;
 
-        var entries = new List<PairUiEntry>(snapshot.PairsByUid.Count);
+        var entries = include is null
+            ? new List<PairUiEntry>(snapshot.PairsByUid.Count)
+            : [];
         foreach (var pair in snapshot.PairsByUid.Values)
         {
-            var groups = snapshot.PairsWithGroups.TryGetValue(pair, out var value)
+            if (include is not null && !include(pair))
+            {
+                continue;
+            }
+
+            var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
                 ? value
                 : Array.Empty<GroupFullInfoDto>();
             entries.Add(BuildUiEntry(pair, groups, notes, performanceConfig, options));
@@ -62,8 +82,8 @@ public sealed class PairUiEntryFactory
     private PairUiEntry BuildUiEntry(
         Pair pair,
         IReadOnlyList<GroupFullInfoDto> groups,
-        IReadOnlyDictionary<string, string> notes,
-        PlayerPerformanceConfig performanceConfig,
+        IReadOnlyDictionary<string, string>? notes,
+        PlayerPerformanceConfig? performanceConfig,
         PairUiEntryBuildOptions options)
     {
         var entry = new PairDisplayEntry(pair, groups);
@@ -71,6 +91,9 @@ public sealed class PairUiEntryFactory
         var userData = pair.UserData;
         var uid = userData.UID;
         var runtimeState = pair.GetDisplayRuntimeState(options.IncludePerformanceMetrics, options.IncludeSoundActivity);
+        var location = options.IncludePairContext
+            ? PairUiLocation.From(_locationShareService.GetSnapshot(uid))
+            : null;
 
         var alias = userData.AliasOrUID;
         if (string.IsNullOrWhiteSpace(alias))
@@ -82,7 +105,9 @@ public sealed class PairUiEntryFactory
             ? runtimeState.PlayerName
             : alias;
 
-        var note = notes.TryGetValue(uid, out var configuredNote) && !string.IsNullOrEmpty(configuredNote)
+        var note = notes is not null
+            && notes.TryGetValue(uid, out var configuredNote)
+            && !string.IsNullOrEmpty(configuredNote)
             ? configuredNote
             : string.Empty;
         var ownPermissions = userPair.OwnPermissions;
@@ -95,7 +120,7 @@ public sealed class PairUiEntryFactory
         var isVisible = runtimeState.IsVisible && !maskAsOffline;
 
         var thresholdWarning = options.IncludeThresholdWarnings
-            ? CreateThresholdWarning(uid, alias, ownPermissions.IsSticky(), runtimeState, performanceConfig)
+            ? CreateThresholdWarning(uid, alias, ownPermissions.IsSticky(), runtimeState, performanceConfig!)
             : null;
 
         return new PairUiEntry(
@@ -106,6 +131,7 @@ public sealed class PairUiEntryFactory
             isVisible,
             isOnline,
             pair.IsDirectlyPaired,
+            pair.IsTemporaryOnly,
             pair.IsOneSidedPair,
             pair.HasAnyConnection(),
             isPaused,
@@ -120,7 +146,8 @@ public sealed class PairUiEntryFactory
             thresholdWarning,
             runtimeState.RecentSoundActivity is { } soundActivity
                 ? PairUiSoundActivity.From(soundActivity, uid, alias)
-                : null);
+                : null,
+            location);
     }
 
     private PairUiThresholdWarning? CreateThresholdWarning(
@@ -148,4 +175,5 @@ public sealed class PairUiEntryFactory
 internal readonly record struct PairUiEntryBuildOptions(
     bool IncludePerformanceMetrics,
     bool IncludeSoundActivity,
-    bool IncludeThresholdWarnings);
+    bool IncludeThresholdWarnings,
+    bool IncludePairContext = true);

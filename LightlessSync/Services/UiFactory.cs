@@ -5,6 +5,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.CommunityBoard;
+using LightlessSync.Services.Images;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
@@ -26,11 +27,11 @@ public class UiFactory
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly LightlessProfileManager _lightlessProfileManager;
     private readonly PerformanceCollectorService _performanceCollectorService;
-    private readonly ProfileTagService _profileTagService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly CommunityBoardManager _communityBoardManager;
     private readonly LightlessConfigService _configService;
     private readonly IpcCallerLifestream _lifestreamIpc;
+    private readonly ImageAssetService _imageAssets;
 
     public UiFactory(
         ILoggerFactory loggerFactory,
@@ -41,11 +42,11 @@ public class UiFactory
         ServerConfigurationManager serverConfigManager,
         LightlessProfileManager lightlessProfileManager,
         PerformanceCollectorService performanceCollectorService,
-        ProfileTagService profileTagService,
         DalamudUtilService dalamudUtilService,
         CommunityBoardManager communityBoardManager,
         LightlessConfigService configService,
-        IpcCallerLifestream lifestreamIpc)
+        IpcCallerLifestream lifestreamIpc,
+        ImageAssetService imageAssets)
     {
         _loggerFactory = loggerFactory;
         _lightlessMediator = lightlessMediator;
@@ -55,11 +56,11 @@ public class UiFactory
         _serverConfigManager = serverConfigManager;
         _lightlessProfileManager = lightlessProfileManager;
         _performanceCollectorService = performanceCollectorService;
-        _profileTagService = profileTagService;
         _dalamudUtilService = dalamudUtilService;
         _communityBoardManager = communityBoardManager;
         _configService = configService;
         _lifestreamIpc = lifestreamIpc;
+        _imageAssets = imageAssets;
     }
 
     public PostingDetailUi CreatePostingDetailUi(PostingDto posting)
@@ -71,6 +72,7 @@ public class UiFactory
             _configService,
             _apiController,
             _communityBoardManager,
+            _imageAssets,
             _pairUiService,
             _lifestreamIpc,
             posting,
@@ -125,7 +127,6 @@ public class UiFactory
             _lightlessMediator,
             _uiSharedService,
             _serverConfigManager,
-            _profileTagService,
             dalamudUtilService: _dalamudUtilService,
             lightlessProfileManager: _lightlessProfileManager,
             pairUiService: _pairUiService,
@@ -135,6 +136,7 @@ public class UiFactory
             isLightfinderContext: isLightfinderContext,
             lightfinderCid: lightfinderCid,
             performanceCollector: _performanceCollectorService,
-            _apiController);
+            _apiController,
+            _imageAssets);
     }
 }

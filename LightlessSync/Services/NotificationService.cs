@@ -67,9 +67,10 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     public void ShowNotification(string title, string message, NotificationType type = NotificationType.Info,
-        TimeSpan? duration = null, List<LightlessNotificationAction>? actions = null, uint? soundEffectId = null)
+        TimeSpan? duration = null, List<LightlessNotificationAction>? actions = null, uint? soundEffectId = null,
+        UserData? profileUser = null)
     {
-        var notification = CreateNotification(title, message, type, duration, actions, soundEffectId);
+        var notification = CreateNotification(title, message, type, duration, actions, soundEffectId, profileUser);
 
         if (_configService.Current.AutoDismissOnAction && notification.Actions.Count != 0)
         {
@@ -91,7 +92,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     private LightlessNotification CreateNotification(string title, string message, NotificationType type,
-        TimeSpan? duration, List<LightlessNotificationAction>? actions, uint? soundEffectId)
+        TimeSpan? duration, List<LightlessNotificationAction>? actions, uint? soundEffectId, UserData? profileUser = null)
     {
         return new LightlessNotification
         {
@@ -99,10 +100,11 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             Message = message,
             Type = type,
             Duration = duration ?? GetDefaultDurationForType(type),
-            Actions = actions ?? new List<LightlessNotificationAction>(),
+            Actions = actions ?? [],
             SoundEffectId = GetSoundEffectId(type, soundEffectId),
             ShowProgress = _configService.Current.ShowNotificationProgress,
-            CreatedAt = DateTime.UtcNow
+            CreatedAt = DateTime.UtcNow,
+            ProfileUser = profileUser
         };
     }
 
@@ -213,7 +215,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             {
                 _logger.LogInformation("Pair request blacklisted: {SenderName} ({SenderId})", senderName, senderId);
 
-                using var _ = _blacklistService.TryBlockCIDAsync(senderId);
+                _ = _blacklistService.TryBlockCIDAsync(senderId);
 
                 onDecline();
 
@@ -434,13 +436,6 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             _logger.LogWarning(ex, "Failed to play notification sound effect {SoundId}", soundEffectId);
         }
     }
-    private Pair? ResolvePair(UserData userData)
-    {
-        var snapshot = _pairUiService.GetSnapshot();
-        return snapshot.PairsByUid.TryGetValue(userData.UID, out var pair)
-            ? pair
-            : null;
-    }
 
     private void HandleNotificationMessage(NotificationMessage msg)
     {
@@ -511,7 +506,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     private void ShowLightlessNotification(NotificationMessage msg)
     {
         var duration = msg.TimeShownOnScreen ?? GetDefaultDurationForType(msg.Type);
-        ShowNotification(msg.Title ?? "Lightless Sync", msg.Message ?? string.Empty, msg.Type, duration, msg.Actions, null);
+        ShowNotification(msg.Title ?? "Lightless Sync", msg.Message ?? string.Empty, msg.Type, duration, msg.Actions, null, msg.ProfileUser);
     }
 
     private void ShowToast(NotificationMessage msg)

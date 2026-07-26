@@ -1,16 +1,15 @@
-﻿using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
-using LightlessSync.API.Data.Enum;
+﻿using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto.User;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Data;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
-using LightlessSync.PlayerData;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
+using ApiFileReplacementData = LightlessSync.API.Data.FileReplacementData;
 
 namespace LightlessSync.PlayerData.Services;
 
@@ -37,8 +36,10 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     private static readonly TimeSpan CacheDebounceDelay = TimeSpan.FromMilliseconds(150);
     private readonly Lock _cacheCreateLock = new();
+    private readonly Lock _workerLock = new();
     private readonly SemaphoreSlim _directUpdateLock = new(1, 1);
     private readonly HashSet<ObjectKind> _cachesToCreate = [];
+    private readonly HashSet<Task> _workers = [];
     private readonly PlayerDataFactory _characterDataFactory;
     private readonly IpcManager _ipcManager;
     private readonly LocalPairModStateCache _localPairModStateCache;
@@ -49,7 +50,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private readonly CharacterData _playerData = new();
     private readonly Dictionary<ObjectKind, GameObjectHandler> _playerRelatedObjects = [];
     private readonly CancellationTokenSource _runtimeCts = new();
-    private CancellationTokenSource _creationCts = new();
+    private CancellationTokenSource? _creationCts;
     private DateTimeOffset? _cacheCreateDueAt;
     private int _disposeState;
     private int _frameworkUpdateSubscribed;
@@ -138,14 +139,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         ApplyObjectKinds(batch.ClearCacheKinds, HandleClearCacheForObjectKind);
         ApplyObjectKinds(batch.ClassJobKinds, HandleClassJobChanged);
 
-        if (batch.HasPenumbraModdedPathChange)
+        if (batch.HasPenumbraStateChange)
         {
-            HandlePenumbraModStateChanged();
-        }
-
-        if (batch.HasPenumbraManipulationChange)
-        {
-            HandlePenumbraManipulationChanged();
+            HandlePenumbraStateChanged();
         }
 
         ApplyAddresses(batch.TransientResourceAddresses, HandleTransientResourceChanged);
@@ -413,30 +409,12 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             objectKind);
     }
 
-    private void HandlePenumbraModStateChanged()
+    private void HandlePenumbraStateChanged()
     {
-        Logger.LogDebug("Received Penumbra mod state change, rebuilding outbound mod fragments");
+        Logger.LogDebug("Received Penumbra state change, rebuilding outbound paths and manipulations");
         RequestImmediateStateUpdate(
-            "penumbra mod state change",
-            RefreshPenumbraModdedPathFragmentsAsync);
-    }
-
-    private void HandlePenumbraManipulationChanged()
-    {
-        Logger.LogDebug("Received Penumbra manipulation change, rebuilding outbound manipulation fragment");
-        RequestImmediateStateUpdate(
-            "penumbra manipulation change",
-            _ =>
-            {
-                var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
-                if (string.Equals(_playerData.ManipulationString, nextManipulationData, StringComparison.Ordinal))
-                {
-                    return Task.FromResult<PairOutboundLiveDelta?>(null);
-                }
-
-                _playerData.ManipulationString = nextManipulationData;
-                return Task.FromResult<PairOutboundLiveDelta?>(CreateVisualLiveDelta(ObjectKind.Player, PairChangeType.Manipulation, nextManipulationData));
-            });
+            "penumbra state change",
+            RefreshPenumbraStateAsync);
     }
 
     private void HandleFrameworkUpdate()
@@ -481,18 +459,39 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
-
         if (!disposing || Interlocked.Exchange(ref _disposeState, 1) != 0)
         {
+            base.Dispose(disposing);
             return;
         }
 
+        base.Dispose(disposing);
         _runtimeCts.Cancel();
-        _creationCts.Cancel();
-        _playerRelatedObjects.Values.ToList().ForEach(p => p.Dispose());
+        Task[] workers;
+        lock (_workerLock)
+        {
+            _creationCts?.Cancel();
+            workers = [.. _workers];
+        }
+
+        try
+        {
+            Task.WhenAll(workers).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_runtimeCts.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Source update worker failed during cache creation shutdown");
+        }
+
+        foreach (var handler in _playerRelatedObjects.Values)
+        {
+            handler.Dispose();
+        }
+        _directUpdateLock.Dispose();
         _runtimeCts.Dispose();
-        _creationCts.Dispose();
     }
 
     private void AddCacheToCreate(ObjectKind kind = ObjectKind.Player)
@@ -538,10 +537,6 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             return true;
         }
 
-        _creationCts.Cancel();
-        _creationCts.Dispose();
-        _creationCts = new();
-        var creationCts = _creationCts;
         List<ObjectKind> objectKindsToCreate;
         long buildTargetGeneration;
         lock (_cacheCreateLock)
@@ -557,19 +552,17 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             buildTargetGeneration = Volatile.Read(ref _latestRequestedGeneration);
         }
 
-        BeginSourceUpdateWorker();
-        _ = Task.Run(async () =>
+        StartCreationWorker(async creationToken =>
         {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(creationCts.Token, _runtimeCts.Token);
             var lockAcquired = false;
 
             Logger.LogDebug("Creating Caches for {objectKinds}", string.Join(", ", objectKindsToCreate));
 
             try
             {
-                await _directUpdateLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                await _directUpdateLock.WaitAsync(creationToken).ConfigureAwait(false);
                 lockAcquired = true;
-                var apiData = await RebuildFullOutboundCharacterDataAsync(objectKindsToCreate, linkedCts.Token).ConfigureAwait(false);
+                var apiData = await RebuildFullOutboundCharacterDataAsync(objectKindsToCreate, creationToken).ConfigureAwait(false);
                 var localFileReplacements = _playerData.BuildLocalFileReplacementMap();
 
                 var latestRequestedGeneration = Volatile.Read(ref _latestRequestedGeneration);
@@ -610,7 +603,6 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                     ReleaseDirectUpdateLock();
                 }
                 Logger.LogDebug("Cache Creation complete");
-                EndSourceUpdateWorker();
             }
         });
 
@@ -667,8 +659,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         }
 
         var buildTargetGeneration = Interlocked.Increment(ref _latestRequestedGeneration);
-        BeginSourceUpdateWorker();
-        _ = Task.Run(async () =>
+        StartOwnedWorker(async () =>
         {
             var lockAcquired = false;
             try
@@ -708,10 +699,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 {
                     ReleaseDirectUpdateLock();
                 }
-
-                EndSourceUpdateWorker();
             }
-        });
+        }, countAsSourceUpdate: true);
     }
 
     private void RequestImmediateStateReseed(IEnumerable<ObjectKind> objectKinds, string reason)
@@ -770,7 +759,118 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
 
         if (startWorker)
         {
-            _ = Task.Run(StartImmediateStateReseedWorkerAsync, _runtimeCts.Token);
+            StartOwnedWorker(StartImmediateStateReseedWorkerAsync);
+        }
+    }
+
+    private void StartCreationWorker(Func<CancellationToken, Task> worker)
+    {
+        Task task;
+        lock (_workerLock)
+        {
+            if (IsDisposed)
+                return;
+
+            _creationCts?.Cancel();
+            var creationCts = CancellationTokenSource.CreateLinkedTokenSource(_runtimeCts.Token);
+            _creationCts = creationCts;
+            BeginSourceUpdateWorker();
+            task = Task.Run(() => RunCreationWorkerAsync(creationCts, worker));
+            _workers.Add(task);
+        }
+
+        _ = RemoveWorkerWhenCompleteAsync(task);
+    }
+
+    private void StartOwnedWorker(Func<Task> worker, bool countAsSourceUpdate = false)
+    {
+        Task task;
+        lock (_workerLock)
+        {
+            if (IsDisposed)
+                return;
+
+            if (countAsSourceUpdate)
+            {
+                BeginSourceUpdateWorker();
+            }
+
+            task = Task.Run(async () =>
+            {
+                try
+                {
+                    await worker().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (countAsSourceUpdate)
+                    {
+                        EndSourceUpdateWorker();
+                    }
+                }
+            });
+            _workers.Add(task);
+        }
+
+        _ = RemoveWorkerWhenCompleteAsync(task);
+    }
+
+    private Task<T> StartOwnedWorker<T>(Func<Task<T>> worker)
+    {
+        Task<T> task;
+        lock (_workerLock)
+        {
+            if (IsDisposed)
+                throw new OperationCanceledException("cache creation service is disposed");
+
+            task = Task.Run(worker);
+            _workers.Add(task);
+        }
+
+        _ = RemoveWorkerWhenCompleteAsync(task);
+        return task;
+    }
+
+    private async Task RunCreationWorkerAsync(CancellationTokenSource creationCts, Func<CancellationToken, Task> worker)
+    {
+        try
+        {
+            await worker(creationCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndSourceUpdateWorker();
+            lock (_workerLock)
+            {
+                if (ReferenceEquals(_creationCts, creationCts))
+                {
+                    _creationCts = null;
+                }
+
+                creationCts.Dispose();
+            }
+        }
+    }
+
+    private async Task RemoveWorkerWhenCompleteAsync(Task task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Source update worker failed");
+        }
+        finally
+        {
+            lock (_workerLock)
+            {
+                _workers.Remove(task);
+            }
         }
     }
 
@@ -882,17 +982,21 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         string reason,
         CancellationToken cancellationToken = default)
     {
-        if (IsDisposed)
-        {
-            throw new OperationCanceledException("cache creation service is disposed", cancellationToken);
-        }
-
         var refreshKinds = objectKinds.Distinct().ToArray();
         if (refreshKinds.Length == 0)
         {
             throw new ArgumentException("At least one object kind is required", nameof(objectKinds));
         }
 
+        return await StartOwnedWorker(
+            () => BuildFullOutboundSnapshotCoreAsync(refreshKinds, reason, cancellationToken)).ConfigureAwait(false);
+    }
+
+    private async Task<FullOutboundSnapshot> BuildFullOutboundSnapshotCoreAsync(
+        ObjectKind[] refreshKinds,
+        string reason,
+        CancellationToken cancellationToken)
+    {
         var generation = Interlocked.Increment(ref _latestRequestedGeneration);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _runtimeCts.Token);
 
@@ -915,8 +1019,9 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task<PairOutboundLiveDelta?> RefreshPenumbraModdedPathFragmentsAsync(CancellationToken token)
+    private async Task<PairOutboundLiveDelta?> RefreshPenumbraStateAsync(CancellationToken token)
     {
+        Dictionary<ObjectKind, HashSet<FileReplacement>> nextFileReplacements = [];
         Dictionary<ObjectKind, List<ApiFileReplacementData>> modChanges = [];
         Dictionary<ObjectKind, List<LocalFileReplacementData>> localFileReplacements = [];
 
@@ -928,7 +1033,12 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            HashSet<FileReplacement> nextReplacements = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
+            nextFileReplacements[objectKind] = await _characterDataFactory.BuildCurrentFileReplacementsAsync(handler, token).ConfigureAwait(false);
+        }
+
+        var nextManipulationData = _ipcManager.Penumbra.GetMetaManipulations();
+        foreach (var (objectKind, nextReplacements) in nextFileReplacements)
+        {
             if (!ApplyCurrentFileReplacementState(objectKind, nextReplacements, out var apiReplacements))
             {
                 continue;
@@ -938,13 +1048,24 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
             localFileReplacements[objectKind] = CharacterData.BuildLocalFileReplacementList(nextReplacements);
         }
 
-        if (modChanges.Count == 0)
+        var manipulationChanged = !string.Equals(_playerData.ManipulationString, nextManipulationData, StringComparison.Ordinal);
+        if (!manipulationChanged && modChanges.Count == 0)
         {
             return null;
         }
 
+        var visualDelta = new PairVisualDeltaDto();
+        if (manipulationChanged)
+        {
+            _playerData.ManipulationString = nextManipulationData;
+            visualDelta = new PairVisualDeltaDto(
+            [
+                new PairVisualDeltaEntryDto(ObjectKind.Player, PairChangeType.Manipulation, nextManipulationData),
+            ]);
+        }
+
         return new PairOutboundLiveDelta(
-            new PairVisualDeltaDto(),
+            visualDelta,
             new PairModDeltaDto
             {
                 FileReplacements = modChanges,
@@ -1193,7 +1314,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
     private static FileReplacementStateKey BuildFileReplacementStateKey(FileReplacement replacement)
         => new(
             replacement.Hash.ToLowerInvariant(),
-            replacement.ResolvedPath.ToLowerInvariant(),
+            replacement.ResolvedPath,
             replacement.IsFileSwap,
             string.Join("\n", replacement.GamePaths.OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)));
 

@@ -26,6 +26,9 @@ public record SwitchToIntroUiMessage : MessageBase;
 public record SwitchToMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
+public record LightfinderBroadcastCacheChangedMessage : MessageBase;
+public record LightfinderNearbyPlayersChangedMessage : MessageBase;
+public record LightfinderNearbySyncshellsChangedMessage : MessageBase;
 public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section) : MessageBase;
 public record OpenDiagnosticSettingsMessage() : MessageBase;
 public record DalamudLoginMessage : MessageBase;
@@ -78,7 +81,8 @@ public record GposeStartMessage : SameThreadMessage;
 public record GposeEndMessage : MessageBase;
 public record CutsceneEndMessage : SameThreadMessage;
 public record CutsceneFrameworkUpdateMessage : SameThreadMessage;
-public record ConnectedMessage(ConnectionDto Connection) : MessageBase;
+public record GlobalModFilterChangedMessage : MessageBase;
+public record ConnectedMessage(ConnectionDto Connection) : SameThreadMessage;
 public record DisconnectedMessage : SameThreadMessage;
 public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
 public record PenumbraInitializedMessage : MessageBase;
@@ -95,12 +99,13 @@ public record MoodlesReadyMessage : MessageBase;
 public record PetNamesReadyMessage : MessageBase;
 public record PetNamesMessage(string PetNicknamesData) : MessageBase;
 public record TrackedModResourceObservedMessage(ObjectKind ObjectKind, string GamePath, string FilePath, bool IsTransientManaged) : MessageBase;
+internal sealed record RuntimeCompatibilityChangedMessage(bool IsSuspended) : SameThreadMessage;
 public record HonorificReadyMessage : MessageBase;
 public record TransientResourceChangedMessage(IntPtr Address) : MessageBase;
 public record HaltScanMessage(string Source) : SameThreadMessage;
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null,
-     List<LightlessNotificationAction>? Actions = null) : MessageBase;
+     List<LightlessNotificationAction>? Actions = null, UserData? ProfileUser = null) : MessageBase;
 public record PerformanceNotificationMessage
     (string Title, string Message, UserData UserData, bool IsPaused, string PlayerName) : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
@@ -117,7 +122,7 @@ public record PairOutboundLiveStateReseedMessage(
     PairOutboundRefreshOrigin Origin,
     IReadOnlyDictionary<ObjectKind, List<LocalFileReplacementData>> LocalFileReplacements) : SameThreadMessage;
 public record PairOutboundRetryRequestedMessage(TimeSpan Delay) : MessageBase;
-public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason) : MessageBase;
+public record PairOutboundStateSeedRequestedMessage(TimeSpan Delay, string Reason, bool ForceRefresh = false) : MessageBase;
 public record LocalModdedPathRefreshRequestedMessage : MessageBase;
 public record LocalCharacterDataSnapshotUpdatedMessage(
     IReadOnlyCollection<ObjectKind> ChangedObjectKinds,
@@ -150,6 +155,7 @@ public record DownloadFinishedMessage(
 public record DownloadClearedMessage(string? DownloadKey = null, GameObjectHandler? Handler = null, string? OwnerKey = null) : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
 public record OpenCompactChatPanelMessage : MessageBase;
+public record OpenCompactLightfinderPanelMessage : MessageBase;
 public record PlayerUploadingMessage(string UploadKey, GameObjectHandler? Handler, bool IsUploading, string? OwnerKey = null) : MessageBase;
 public record ClearProfileUserDataMessage(UserData? UserData = null) : MessageBase;
 public record ClearProfileGroupDataMessage(GroupData? GroupData = null) : MessageBase;
@@ -170,6 +176,7 @@ public record CloseSelfProfilePreviewMessage(UserData User) : MessageBase;
 public record OpenLightfinderProfileMessage(UserData User, LightlessProfileData ProfileData, string HashedCid) : MessageBase;
 public record RemoveWindowMessage(WindowMediatorSubscriberBase Window) : MessageBase;
 public record RefreshUiMessage : MessageBase;
+public record PairListFolderStyleChangedMessage : MessageBase;
 public record OpenBanUserPopupMessage(Pair PairToBan, GroupFullInfoDto GroupFullInfoDto) : MessageBase;
 public record OpenBanGroupUserPopupMessage(UserData User, GroupFullInfoDto GroupFullInfo) : MessageBase;
 public record OpenCensusPopupMessage() : MessageBase;
@@ -178,6 +185,7 @@ public record OpenPermissionWindow(Pair Pair) : MessageBase;
 public record DownloadLimitChangedMessage() : SameThreadMessage;
 public record PairProcessingLimitChangedMessage : SameThreadMessage;
 public record PairDataChangedMessage : MessageBase;
+public record PairPerformanceMetricsChangedMessage : MessageBase;
 public record SoundActivityChangedMessage : MessageBase;
 public record CensusUpdateMessage(byte Gender, byte RaceId, byte TribeId) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;
@@ -216,6 +224,7 @@ public record ChatChannelMessageAdded(string ChannelKey, ChatMessageEntry Messag
 public record GroupCollectionChangedMessage : MessageBase;
 public record OpenUserProfileMessage(UserData User) : MessageBase;
 public record LocationSharingMessage(UserData User, LocationInfo LocationInfo, DateTimeOffset ExpireAt) : MessageBase;
+public record LocationShareStateChangedMessage : MessageBase;
 public record MapChangedMessage(uint MapId) : MessageBase;
 public record BlacklistChangedMessage(string Uid, bool IsBlacklisted) : MessageBase;
 public record ApplyMoodlesMessage(UserData source, string data) : MessageBase;

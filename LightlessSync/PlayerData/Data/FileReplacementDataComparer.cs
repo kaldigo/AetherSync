@@ -1,7 +1,4 @@
 using LightlessSync.API.Data;
-using System;
-using System.Collections.Generic;
-using System.Linq;
 
 namespace LightlessSync.PlayerData.Data;
 
@@ -33,8 +30,21 @@ public class FileReplacementDataComparer : IEqualityComparer<FileReplacementData
 
         var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Hash ?? string.Empty);
         hash = HashCode.Combine(hash, GetSetHashCode(obj.GamePaths));
-        hash = HashCode.Combine(hash, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileSwapPath ?? string.Empty));
+        hash = HashCode.Combine(hash, StringComparer.Ordinal.GetHashCode(obj.FileSwapPath ?? string.Empty));
         return hash;
+    }
+
+    public bool SetEquals(
+        IEnumerable<FileReplacementData>? first,
+        IEnumerable<FileReplacementData>? second)
+    {
+        if (ReferenceEquals(first, second))
+        {
+            return true;
+        }
+
+        var left = new HashSet<FileReplacementData>(first ?? [], this);
+        return left.SetEquals(second ?? []);
     }
 
     private static bool ComparePathSets(IEnumerable<string> first, IEnumerable<string> second)
@@ -47,7 +57,8 @@ public class FileReplacementDataComparer : IEqualityComparer<FileReplacementData
     private static int GetSetHashCode(IEnumerable<string> paths)
     {
         int hash = 0;
-        foreach (var element in paths ?? Enumerable.Empty<string>())
+        var uniquePaths = new HashSet<string>(paths ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var element in uniquePaths)
         {
             hash = unchecked(hash + StringComparer.OrdinalIgnoreCase.GetHashCode(element));
         }

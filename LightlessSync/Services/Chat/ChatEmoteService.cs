@@ -1,6 +1,7 @@
 using Dalamud.Interface.Textures.TextureWraps;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.UI;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -26,9 +27,13 @@ public sealed class ChatEmoteService : IDisposable
     private readonly ChatConfigService _chatConfigService;
     private readonly ConcurrentDictionary<string, EmoteEntry> _emotes = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _downloadGate = new(3, 3);
+    private readonly CancellationTokenSource _lifetimeCts = new();
 
     private readonly Lock _loadLock = new();
+    private readonly Lock _downloadLock = new();
+    private readonly HashSet<Task> _downloadTasks = [];
     private Task? _loadTask;
+    private int _disposeState;
 
     public ChatEmoteService(ILogger<ChatEmoteService> logger, HttpClient httpClient, UiSharedService uiSharedService, ChatConfigService chatConfigService)
     {
@@ -42,6 +47,11 @@ public sealed class ChatEmoteService : IDisposable
     {
         lock (_loadLock)
         {
+            if (_disposeState != 0)
+            {
+                return;
+            }
+
             if (_loadTask is not null && !_loadTask.IsCompleted)
             {
                 return;
@@ -52,21 +62,26 @@ public sealed class ChatEmoteService : IDisposable
                 return;
             }
 
-            _loadTask = Task.Run(LoadGlobalEmotesAsync);
+            _loadTask = LoadGlobalEmotesAsync(_lifetimeCts.Token);
         }
     }
 
     public IReadOnlyList<string> GetEmoteNames()
     {
         EnsureGlobalEmotesLoaded();
-        var names = _emotes.Keys.ToArray();
-        Array.Sort(names, StringComparer.OrdinalIgnoreCase);
+        var names = _emotes.SnapshotKeys();
+        names.Sort(StringComparer.OrdinalIgnoreCase);
         return names;
     }
 
     public bool TryGetEmote(string code, out IDalamudTextureWrap? texture)
     {
         texture = null;
+        if (_disposeState != 0)
+        {
+            return false;
+        }
+
         EnsureGlobalEmotesLoaded();
 
         if (!_emotes.TryGetValue(code, out var entry))
@@ -90,20 +105,29 @@ public sealed class ChatEmoteService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
+        _lifetimeCts.Cancel();
+        WaitForOwnedTasks();
+
         foreach (var entry in _emotes.Values)
         {
             entry.Dispose();
         }
 
         _downloadGate.Dispose();
+        _lifetimeCts.Dispose();
     }
 
-    private async Task LoadGlobalEmotesAsync()
+    private async Task LoadGlobalEmotesAsync(CancellationToken cancellationToken)
     {
         try
         {
-            using var stream = await _httpClient.GetStreamAsync(GlobalEmoteSetUrl).ConfigureAwait(false);
-            using var document = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
+            using var stream = await _httpClient.GetStreamAsync(GlobalEmoteSetUrl, cancellationToken).ConfigureAwait(false);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (!document.RootElement.TryGetProperty("emotes", out var emotes))
             {
@@ -113,6 +137,8 @@ public sealed class ChatEmoteService : IDisposable
 
             foreach (var emoteElement in emotes.EnumerateArray())
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (!emoteElement.TryGetProperty("name", out var nameElement))
                 {
                     continue;
@@ -132,6 +158,9 @@ public sealed class ChatEmoteService : IDisposable
 
                 _emotes.TryAdd(name, new EmoteEntry(name, source.Value));
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -348,59 +377,64 @@ public sealed class ChatEmoteService : IDisposable
 
     private void QueueEmoteDownload(EmoteEntry entry, bool allowAnimation)
     {
-        _ = Task.Run(async () =>
+        Task task;
+        lock (_downloadLock)
         {
-            await _downloadGate.WaitAsync().ConfigureAwait(false);
-            try
+            if (_disposeState != 0)
             {
-                if (allowAnimation)
-                {
-                    if (entry.HasAnimatedSource)
-                    {
-                        entry.MarkAnimationAttempted();
-                        if (await TryLoadAnimatedEmoteAsync(entry).ConfigureAwait(false))
-                        {
-                            return;
-                        }
-                    }
-
-                    if (entry.HasStaticSource && !entry.HasStaticTexture && await TryLoadStaticEmoteAsync(entry).ConfigureAwait(false))
-                    {
-                        return;
-                    }
-                }
-                else
-                {
-                    if (entry.HasStaticSource && await TryLoadStaticEmoteAsync(entry).ConfigureAwait(false))
-                    {
-                        return;
-                    }
-
-                    if (entry.HasAnimatedSource)
-                    {
-                        entry.MarkAnimationAttempted();
-                        if (await TryLoadAnimatedEmoteAsync(entry).ConfigureAwait(false))
-                        {
-                            return;
-                        }
-                    }
-                }
-
-                entry.MarkFailed();
+                return;
             }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Failed to load 7TV emote {Emote}", entry.Code);
+
+            task = DownloadEmoteAsync(entry, allowAnimation, _lifetimeCts.Token);
+            _downloadTasks.Add(task);
+        }
+
+        _ = RemoveDownloadWhenCompleteAsync(task);
+    }
+
+    private async Task DownloadEmoteAsync(EmoteEntry entry, bool allowAnimation, CancellationToken cancellationToken)
+    {
+        var enteredGate = false;
+        try
+        {
+            await _downloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            enteredGate = true;
+
+            var loaded = allowAnimation
+                ? await TryLoadAnimationAsync(entry, cancellationToken).ConfigureAwait(false)
+                    || (!entry.HasStaticTexture && await TryLoadStaticEmoteAsync(entry, cancellationToken).ConfigureAwait(false))
+                : await TryLoadStaticEmoteAsync(entry, cancellationToken).ConfigureAwait(false)
+                    || await TryLoadAnimationAsync(entry, cancellationToken).ConfigureAwait(false);
+            if (!loaded)
                 entry.MarkFailed();
-            }
-            finally
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to load 7TV emote {Emote}", entry.Code);
+            entry.MarkFailed();
+        }
+        finally
+        {
+            if (enteredGate)
             {
                 _downloadGate.Release();
             }
-        });
+        }
     }
 
-    private async Task<bool> TryLoadAnimatedEmoteAsync(EmoteEntry entry)
+    private async Task<bool> TryLoadAnimationAsync(EmoteEntry entry, CancellationToken cancellationToken)
+    {
+        if (!entry.HasAnimatedSource)
+            return false;
+
+        entry.MarkAnimationAttempted();
+        return await TryLoadAnimatedEmoteAsync(entry, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryLoadAnimatedEmoteAsync(EmoteEntry entry, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(entry.AnimatedUrl))
         {
@@ -409,15 +443,25 @@ public sealed class ChatEmoteService : IDisposable
 
         try
         {
-            var data = await _httpClient.GetByteArrayAsync(entry.AnimatedUrl).ConfigureAwait(false);
+            var data = await _httpClient.GetByteArrayAsync(entry.AnimatedUrl, cancellationToken).ConfigureAwait(false);
             var isWebp = entry.AnimatedUrl.EndsWith(".webp", StringComparison.OrdinalIgnoreCase);
             if (!TryDecodeAnimation(data, isWebp, out var animation))
             {
                 return false;
             }
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                animation.Dispose();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             entry.SetAnimation(animation);
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -426,7 +470,7 @@ public sealed class ChatEmoteService : IDisposable
         }
     }
 
-    private async Task<bool> TryLoadStaticEmoteAsync(EmoteEntry entry)
+    private async Task<bool> TryLoadStaticEmoteAsync(EmoteEntry entry, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(entry.StaticUrl))
         {
@@ -435,10 +479,21 @@ public sealed class ChatEmoteService : IDisposable
 
         try
         {
-            var data = await _httpClient.GetByteArrayAsync(entry.StaticUrl).ConfigureAwait(false);
+            var data = await _httpClient.GetByteArrayAsync(entry.StaticUrl, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             var texture = _uiSharedService.LoadImage(data);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                texture.Dispose();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             entry.SetStaticTexture(texture);
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -447,9 +502,48 @@ public sealed class ChatEmoteService : IDisposable
         }
     }
 
-    private bool TryDecodeAnimation(byte[] data, bool isWebp, out EmoteAnimation? animation)
+    private async Task RemoveDownloadWhenCompleteAsync(Task task)
     {
-        animation = null;
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_downloadLock)
+            {
+                _downloadTasks.Remove(task);
+            }
+        }
+    }
+
+    private void WaitForOwnedTasks()
+    {
+        Task? loadTask;
+        lock (_loadLock)
+        {
+            loadTask = _loadTask;
+        }
+
+        Task[] downloadTasks;
+        lock (_downloadLock)
+        {
+            downloadTasks = [.. _downloadTasks];
+        }
+
+        try
+        {
+            var tasks = loadTask is null ? downloadTasks : [loadTask, .. downloadTasks];
+            Task.WhenAll(tasks).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+        {
+        }
+    }
+
+    private bool TryDecodeAnimation(byte[] data, bool isWebp, out EmoteAnimation animation)
+    {
+        animation = null!;
         List<EmoteFrame>? frames = null;
 
         try
@@ -685,11 +779,10 @@ public sealed class ChatEmoteService : IDisposable
         public string Code { get; }
         public string? StaticUrl { get; }
         public string? AnimatedUrl { get; }
-        public bool HasStaticSource => !string.IsNullOrWhiteSpace(StaticUrl);
         public bool HasAnimatedSource => !string.IsNullOrWhiteSpace(AnimatedUrl);
-        public bool HasStaticTexture => _staticTexture is not null;
+        public bool HasStaticTexture => Volatile.Read(ref _staticTexture) is not null;
         public bool HasAttemptedAnimation => Interlocked.CompareExchange(ref _animationAttempted, 0, 0) != 0;
-        public bool NeedsAnimationLoad => _animation is null && HasAnimatedSource;
+        public bool NeedsAnimationLoad => Volatile.Read(ref _animation) is null && HasAnimatedSource;
 
         public void MarkAnimationAttempted()
         {
@@ -698,21 +791,24 @@ public sealed class ChatEmoteService : IDisposable
 
         public bool TryGetTexture(bool allowAnimation, out IDalamudTextureWrap? texture)
         {
-            if (allowAnimation && _animation is not null)
+            var animation = Volatile.Read(ref _animation);
+            var staticTexture = Volatile.Read(ref _staticTexture);
+
+            if (allowAnimation && animation is not null)
             {
-                texture = _animation.GetCurrentFrame();
+                texture = animation.GetCurrentFrame();
                 return true;
             }
 
-            if (_staticTexture is not null)
+            if (staticTexture is not null)
             {
-                texture = _staticTexture;
+                texture = staticTexture;
                 return true;
             }
 
-            if (!allowAnimation && _animation is not null)
+            if (!allowAnimation && animation is not null)
             {
-                texture = _animation.GetStaticFrame();
+                texture = animation.GetStaticFrame();
                 return true;
             }
 
@@ -722,12 +818,12 @@ public sealed class ChatEmoteService : IDisposable
 
         public void EnsureLoading(bool allowAnimation, Action<EmoteEntry, bool> queueDownload, bool allowWhenStaticLoaded = false)
         {
-            if (_animation is not null)
+            if (Volatile.Read(ref _animation) is not null)
             {
                 return;
             }
 
-            if (!allowWhenStaticLoaded && _staticTexture is not null)
+            if (!allowWhenStaticLoaded && Volatile.Read(ref _staticTexture) is not null)
             {
                 return;
             }
@@ -742,17 +838,21 @@ public sealed class ChatEmoteService : IDisposable
 
         public void SetAnimation(EmoteAnimation animation)
         {
-            _staticTexture?.Dispose();
-            _staticTexture = null;
-            _animation?.Dispose();
-            _animation = animation;
+            if (Interlocked.CompareExchange(ref _animation, animation, null) is not null)
+            {
+                animation.Dispose();
+            }
+
             Interlocked.Exchange(ref _loadingState, 0);
         }
 
         public void SetStaticTexture(IDalamudTextureWrap texture)
         {
-            _staticTexture?.Dispose();
-            _staticTexture = texture;
+            if (Interlocked.CompareExchange(ref _staticTexture, texture, null) is not null)
+            {
+                texture.Dispose();
+            }
+
             Interlocked.Exchange(ref _loadingState, 0);
         }
 

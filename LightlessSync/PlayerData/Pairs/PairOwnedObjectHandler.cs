@@ -195,6 +195,21 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         SetRenderedBinding(nint.Zero, 0);
     }
 
+    public void ClearRetainedState()
+    {
+        _disposeCts.Cancel();
+        Reset();
+        lock (_stateLock)
+        {
+            _glamourerState = PairOwnedObjectLaneState.Unset;
+            _glamourerData = string.Empty;
+            _customizePlusState = PairOwnedObjectLaneState.Unset;
+            _customizePlusData = string.Empty;
+            _lastKnownName = string.Empty;
+            _customizeId = null;
+        }
+    }
+
     public void AppendCleanupKinds(HashSet<ObjectKind> kinds)
     {
         lock (_stateLock)

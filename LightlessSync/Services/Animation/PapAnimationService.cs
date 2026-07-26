@@ -1,6 +1,7 @@
 ﻿using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.LightlessConfiguration;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
@@ -12,6 +13,7 @@ internal sealed class PapAnimationService
     private readonly ILogger<PapAnimationService> _logger;
     private readonly PapHavokRuntimeService _papHavokRuntimeService;
     private readonly AnimationRuntimeCacheManager _animationRuntimeCacheManager;
+    private readonly LightlessConfigService _configService;
     private readonly ConcurrentDictionary<string, AnimationInflightOperation<ParsedPapMetadataEntry?>> _papMetadataInflight = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedPapMetadataEntry> _papMetadataCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CachedPapParseArtifactEntry> _papParseArtifactCache = new(StringComparer.OrdinalIgnoreCase);
@@ -42,15 +44,17 @@ internal sealed class PapAnimationService
     public PapAnimationService(
         ILogger<PapAnimationService> logger,
         PapHavokRuntimeService papHavokRuntimeService,
-        AnimationRuntimeCacheManager animationRuntimeCacheManager)
+        AnimationRuntimeCacheManager animationRuntimeCacheManager,
+        LightlessConfigService configService)
     {
         _logger                       = logger;
         _papHavokRuntimeService       = papHavokRuntimeService;
         _animationRuntimeCacheManager = animationRuntimeCacheManager;
+        _configService                = configService;
     }
 
     public IReadOnlyList<SkeletonDefinition>? GetActiveSkeletonDefinitions(GameObjectHandler handler)
-        => AnimationSkeletonUtility.GetActiveSkeletonDefinitions(handler, _logger);
+        => AnimationSkeletonUtility.GetActiveSkeletonDefinitions(handler, _logger, _configService.Current.VerboseDiagnosticLogging);
 
     public void DumpLocalSkeletonIndices(GameObjectHandler handler, string? filter = null)
         => AnimationSkeletonUtility.DumpLocalSkeletonIndices(handler, _logger, filter);

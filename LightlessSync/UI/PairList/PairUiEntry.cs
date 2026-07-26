@@ -13,6 +13,7 @@ public sealed record PairUiEntry(
     bool IsVisible,
     bool IsOnline,
     bool IsDirectlyPaired,
+    bool IsTemporaryOnly,
     bool IsOneSided,
     bool HasAnyConnection,
     bool IsPaused,
@@ -25,9 +26,20 @@ public sealed record PairUiEntry(
     long LastAppliedApproximateVramBytes,
     long LastAppliedApproximateEffectiveVramBytes,
     PairUiThresholdWarning? ThresholdWarning,
-    PairUiSoundActivity? RecentSoundActivity)
+    PairUiSoundActivity? RecentSoundActivity,
+    PairUiLocation? Location)
 {
     public PairUniqueIdentifier Ident => DisplayEntry.Ident;
     public IReadOnlyList<GroupFullInfoDto> Groups => DisplayEntry.Groups;
     public DateTime? LastSoundActivityAt => RecentSoundActivity?.LastObservedAtUtc;
+
+    public long GetVramBytes(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveVramBytes >= 0
+            ? LastAppliedApproximateEffectiveVramBytes
+            : LastAppliedApproximateVramBytes;
+
+    public long GetTriangleCount(bool preferEffective)
+        => preferEffective && LastAppliedApproximateEffectiveTris >= 0
+            ? LastAppliedApproximateEffectiveTris
+            : LastAppliedDataTris;
 }

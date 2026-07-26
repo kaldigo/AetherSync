@@ -63,8 +63,7 @@ public partial class CommunityBoardUi
     private void DrawWorldFilterCombo()
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var visible = ResolveVisibleWorlds();
-        var visibleSet = visible.ToHashSet();
+        IReadOnlySet<World> visible = _manager.VisibleWorlds;
 
         var preview = _worldFilters.Count switch
         {
@@ -83,7 +82,7 @@ public partial class CommunityBoardUi
 
         foreach (var (datacenter, dcWorlds) in FfxivTravelMap.WorldsByDatacenter)
         {
-            var worldsHere = dcWorlds.Where(visibleSet.Contains).ToList();
+            var worldsHere = dcWorlds.Where(visible.Contains).ToList();
             if (worldsHere.Count == 0)
                 continue;
 
@@ -177,10 +176,4 @@ public partial class CommunityBoardUi
         }
     }
 
-    private IReadOnlyList<World> ResolveVisibleWorlds()
-    {
-        var player = ResolvePlayerWorld();
-        if (player is null) return Array.Empty<World>();
-        return FfxivTravelMap.GetVisibleWorlds(player.Value);
-    }
 }

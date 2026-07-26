@@ -63,7 +63,7 @@ public sealed class GeneralSettingsTab
     // Lightfinder state
     private string _lightfinderIconInput = string.Empty;
     private bool _showLightfinderRendererWarning = false;
-    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.Pictomancy;
+    private LightfinderLabelRenderer _pendingLightfinderRenderer = LightfinderLabelRenderer.ImGuiOverlay;
     private bool _lightfinderIconInputInitialized = false;
     private int _lightfinderIconPresetIndex = -1;
     private static readonly (string Label, SeIconChar Icon)[] LightfinderIconPresets =
@@ -84,7 +84,6 @@ public sealed class GeneralSettingsTab
     private bool _overwriteExistingLabels = false;
 
     private string? _scrollTarget = null;
-    private string? _openHeaderTarget = null;
 
     public GeneralSettingsTab(SettingsContext ctx)
     {
@@ -134,6 +133,8 @@ public sealed class GeneralSettingsTab
             "Lightfinder" =>
             [
                 SettingsSearchTarget.ForSection("Lightfinder", "Auto-enable Lightfinder on server connection", "auto enable lightfinder reconnect server connection"),
+                SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder players in the main pair list", "nearby players main pair list folder"),
+                SettingsSearchTarget.ForSection("Lightfinder", "Show nearby Lightfinder Syncshells in the main pair list", "nearby syncshells main pair list folder"),
                 SettingsSearchTarget.ForSection("Lightfinder", "Lightfinder Nameplate Colors", "nameplate text outline color lightfinder"),
                 SettingsSearchTarget.Create("Show Lightfinder status in Server info bar", "dtr nearby pending pair requests lightfinder status"),
                 SettingsSearchTarget.Create("Color-code the Lightfinder info bar according to status", "dtr colors enabled disabled cooldown unavailable status"),
@@ -172,6 +173,7 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Colors", "UI Theme Colors", "theme primary secondary color"),
                 SettingsSearchTarget.ForSection("Colors", "Reset All Theme Colors", "reset theme colors defaults"),
                 SettingsSearchTarget.Create("Use the redesign of the UI for Lightless client", "redesign theme ui colors"),
+                SettingsSearchTarget.ForSection("Colors", "Main window header gradient opacity", "main window header gradient opacity transparency"),
                 SettingsSearchTarget.Create("Toggle the colored UID's in pair list", "colored uid vanity pair list colors"),
                 SettingsSearchTarget.ForSection("Colors", "Lightless Theme Overrides", "theme overrides spacing padding radius colors"),
             ],
@@ -201,7 +203,6 @@ public sealed class GeneralSettingsTab
     public void FocusSection(string label)
     {
         _scrollTarget = label;
-        _openHeaderTarget = label;
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)
@@ -367,6 +368,7 @@ public sealed class GeneralSettingsTab
         var enableParticleEffects = _ctx.ConfigService.Current.EnableParticleEffects;
         var enableRightClickMenu = _ctx.ConfigService.Current.EnableRightClickMenus;
         var showSettingsSidebarPanel = _ctx.ConfigService.Current.ShowSettingsSidebarPanel;
+        var showCommunityBoardBadge = _ctx.ConfigService.Current.ShowCommunityBoardBadge;
 
         using var behaviorSection = BeginGeneralSection("Behavior", unifiedSection);
         if (behaviorSection.Visible)
@@ -410,6 +412,14 @@ public sealed class GeneralSettingsTab
             }
 
             _ctx.UiShared.DrawHelpText("Draws a panel behind the settings window's navigation list so the dotted background is muted, making the section labels easier to read.");
+
+            if (UiSharedService.ToggleSwitch("Show community board badge", ref showCommunityBoardBadge))
+            {
+                _ctx.ConfigService.Current.ShowCommunityBoardBadge = showCommunityBoardBadge;
+                _ctx.ConfigService.Save();
+            }
+
+            _ctx.UiShared.DrawHelpText("Shows a badge and highlight on the Community Board button when there are new postings you haven't seen yet.");
 
             behaviorSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }
@@ -485,6 +495,8 @@ public sealed class GeneralSettingsTab
         {
             bool autoEnable = _ctx.ConfigService.Current.LightfinderAutoEnableOnConnect;
             bool autoRefresh = _ctx.ConfigService.Current.LightfinderAutoRefresh;
+            bool showPlayersInPairList = _ctx.ConfigService.Current.ShowLightfinderPlayersInPairList;
+            bool showSyncshellsInPairList = _ctx.ConfigService.Current.ShowLightfinderSyncshellsInPairList;
             var autoAlign = _ctx.ConfigService.Current.LightfinderAutoAlign;
             var offsetX = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetX;
             var offsetY = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetY;
@@ -509,6 +521,22 @@ public sealed class GeneralSettingsTab
                 _ctx.ConfigService.Save();
             }
             _ctx.UiShared.DrawHelpText("When enabled, the client will automatically refresh Lightfinder, keeping it enabled until turned off.");
+
+            if (UiSharedService.ToggleSwitch("Show nearby Lightfinder players in the main pair list", ref showPlayersInPairList))
+            {
+                _ctx.ConfigService.Current.ShowLightfinderPlayersInPairList = showPlayersInPairList;
+                _ctx.ConfigService.Save();
+                _ctx.Mediator.Publish(new RefreshUiMessage());
+            }
+            _ctx.UiShared.DrawHelpText("Adds a Lightfinder Players folder to the main pair list.");
+
+            if (UiSharedService.ToggleSwitch("Show nearby Lightfinder Syncshells in the main pair list", ref showSyncshellsInPairList))
+            {
+                _ctx.ConfigService.Current.ShowLightfinderSyncshellsInPairList = showSyncshellsInPairList;
+                _ctx.ConfigService.Save();
+                _ctx.Mediator.Publish(new RefreshUiMessage());
+            }
+            _ctx.UiShared.DrawHelpText("Adds a Lightfinder Syncshells folder to the main pair list.");
 
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
@@ -1395,6 +1423,20 @@ public sealed class GeneralSettingsTab
                     _ctx.ConfigService.Save();
                     _ctx.Mediator.Publish(new RefreshUiMessage());
                 });
+
+            var showOfflineInCustomFolders = _ctx.ConfigService.Current.ShowOfflineInCustomFolders;
+            AddSettingsCardSectionSpacing(layout.ContentStartX);
+            DrawNestedToggleRow(
+                layout.ContentStartX,
+                "##pair-list-show-offline-in-custom-folders",
+                "Show offline members inside custom folders",
+                ref showOfflineInCustomFolders,
+                value =>
+                {
+                    _ctx.ConfigService.Current.ShowOfflineInCustomFolders = value;
+                    _ctx.ConfigService.Save();
+                    _ctx.Mediator.Publish(new RefreshUiMessage());
+                });
         }
 
         EndSettingsCard(title, accent, layout);
@@ -1766,6 +1808,8 @@ public sealed class GeneralSettingsTab
                     _ctx.ConfigService.Save();
                 });
 
+            DrawMainWindowHeaderGradientOpacityCard();
+
             var usePairColoredUIDs = _ctx.ConfigService.Current.useColoredUIDs;
 
             DrawColoredUidToggleCard(ref usePairColoredUIDs);
@@ -1774,6 +1818,32 @@ public sealed class GeneralSettingsTab
 
             colorsSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }
+    }
+
+    private void DrawMainWindowHeaderGradientOpacityCard()
+    {
+        const string title = "Main window header gradient opacity";
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
+        var opacity = Math.Clamp(_ctx.ConfigService.Current.MainWindowHeaderGradientOpacity, 0f, 1f);
+
+        ImGui.SetNextItemWidth(MathF.Min(layout.ContentWidth, 260f * layout.Scale));
+        if (UiSharedService.SliderFloat("##main-window-header-gradient-opacity", ref opacity, 0f, 1f, "%.2f"))
+        {
+            _ctx.ConfigService.Current.MainWindowHeaderGradientOpacity = opacity;
+            _ctx.ConfigService.Save();
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            _ctx.ConfigService.Current.MainWindowHeaderGradientOpacity = _defaultConfig.MainWindowHeaderGradientOpacity;
+            _ctx.ConfigService.Save();
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip($"Right click to reset to default ({_defaultConfig.MainWindowHeaderGradientOpacity:F2}).");
+
+        EndSettingsCard(title, accent, layout);
     }
 
     private void DrawColoredUidToggleCard(ref bool usePairColoredUIDs)

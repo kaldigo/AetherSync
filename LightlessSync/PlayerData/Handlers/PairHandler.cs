@@ -43,7 +43,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private sealed record DowntimeData(Guid ApplicationId, PairInboundUpdate InboundUpdate, IReadOnlyList<PairInboundDeltaHint> DeltaHints);
-    private readonly record struct RevertActorSnapshot(ushort ObjectIndex, string Name);
+    private readonly record struct RevertActorSnapshot(nint Address, ushort ObjectIndex, string Name);
 
     /// <summary> tracks the active player customize id for cleanup and revert </summary>
     private sealed class PlayerCustomizeIdState
@@ -109,6 +109,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly BlacklistService                 _blacklist;
     private readonly SoundActivityMonitor             _soundActivityMonitor;
     private readonly PlayerPerformanceConfigService   _playerPerformanceConfigService;
+    private readonly LightlessConfigService           _lightlessConfigService;
     private readonly PlayerPerformanceService         _playerPerformanceService;
     private readonly PairProcessingLimiter            _pairProcessingLimiter;
     private readonly ServerConfigurationManager       _serverConfigManager;
@@ -116,6 +117,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly TextureDownscaleService          _textureDownscaleService;
     private readonly TextureDerivedCacheService       _textureDerivedCacheService;
     private readonly ModelDecimationService           _modelDecimationService;
+    private readonly PairAssetOptimizationScheduler   _assetOptimizationScheduler;
     private readonly PairPerformanceMetricsCache      _performanceMetricsCache;
     private readonly PapAnimationService              _papAnimationService;
     private readonly PenumbraTempCollectionJanitor    _tempCollectionJanitor;
@@ -142,6 +144,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairApplyReplayScheduler         _applyReplayScheduler;
     private readonly PairVisibleReplayCoordinator     _visibleReplayCoordinator;
     private readonly PairOwnedObjectSyncCoordinator   _ownedObjectSyncCoordinator;
+    private readonly PairInboundFilterPolicy          _inboundFilterPolicy;
     private readonly IReadOnlyDictionary<ObjectKind, PairOwnedObjectHandler> _ownedObjectHandlers;
     private readonly PairFrameworkCustomizationApplicator                    _frameworkCustomizationApplicator;
 
@@ -332,12 +335,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache performanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
         PapAnimationService papAnimationService,
         LightlessConfigService configService,
         BlacklistService blacklist,
         SoundActivityMonitor soundActivityMonitor,
+        PairInboundFilterPolicy inboundFilterPolicy,
         PairRedrawEventTracker redrawEventTracker) : base(logger, mediator)
     {
         // core services
@@ -355,17 +360,20 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _lifetime                         = lifetime;
         _fileDbManager                    = fileDbManager;
         _playerPerformanceConfigService   = playerPerformanceConfigService;
+        _lightlessConfigService           = configService;
         _playerPerformanceService         = playerPerformanceService;
         _pairProcessingLimiter            = pairProcessingLimiter;
         _serverConfigManager              = serverConfigManager;
         _textureDownscaleService          = textureDownscaleService;
         _textureDerivedCacheService       = textureDerivedCacheService;
         _modelDecimationService           = modelDecimationService;
+        _assetOptimizationScheduler       = assetOptimizationScheduler;
         _performanceMetricsCache          = performanceMetricsCache;
         _tempCollectionJanitor            = tempCollectionJanitor;
         _papAnimationService              = papAnimationService;
         _blacklist                        = blacklist;
         _soundActivityMonitor             = soundActivityMonitor;
+        _inboundFilterPolicy              = inboundFilterPolicy;
 
         // pair runtime
         _playerDesiredState       = new PairPlayerDesiredState();
@@ -617,6 +625,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 ShouldRecomputePerformanceMetrics,
                 MarkPerformanceMetricsClean,
                 StorePerformanceMetrics,
+                NotifyPerformanceMetricsChanged,
                 timestamp => _lastSuccessfulApplyAt = timestamp,
                 ClearFailureState,
                 (reason, condition) => RecordFailure(reason, condition)));
@@ -643,6 +652,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 () => PlayerName,
                 GetPrimaryUserData,
                 GetDownloadOwnerKey,
+                GetDownloadPriority,
                 ShouldSkipTextureDownscaleForPreferredPair,
                 ShouldSkipModelDecimationForPreferredPair,
                 CreateApplyAssetResolutionSession,
@@ -656,9 +666,34 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 RestoreApplyIntent,
                 () => _charaHandler,
                 ClearDownloadState,
+                SchedulePairAssetOptimization,
                 () => _playerPerformanceConfigService.Current.OptimizeTexturesBeforeApply,
                 (hashes, token) => _textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
                 _playerPerformanceService.InvalidateEffectiveTextureSizes));
+    }
+
+    private PairAssetOptimizationScheduleResult SchedulePairAssetOptimization(
+        CharacterData data,
+        bool optimizeTextures,
+        bool optimizeModels,
+        CancellationToken cancellationToken)
+    {
+        var config = _playerPerformanceConfigService.Current;
+        optimizeTextures &= PairOptimizationService.IsTextureOptimizationEnabled(config);
+        optimizeModels &= config.EnableModelDecimation;
+        if (!optimizeTextures && !optimizeModels)
+            return PairAssetOptimizationScheduleResult.Empty;
+
+        var targets = _assetOptimizationScheduler.CollectTargets(data, optimizeTextures, optimizeModels);
+        return _assetOptimizationScheduler.Schedule(
+            targets,
+            optimizeTextures,
+            optimizeModels,
+            forceRebuild: false,
+            _pair.ShouldUseOriginalTexture,
+            _pair.ShouldUseOriginalModel,
+            priority: AssetProcessingPriority.Foreground,
+            cancellationToken: cancellationToken);
     }
 
     private PairApplyPenumbraStage CreateApplyPenumbraStage()
@@ -673,7 +708,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 CacheApplyState,
                 SplitPapMappings,
                 IsModStateAlreadyApplied,
-                StoreAppliedModState));
+                StoreAppliedModState,
+                IsManipulationAlreadyApplied,
+                StoreAppliedManipulation));
     }
 
     private PairFrameworkCustomizationApplicator CreateFrameworkCustomizationApplicator()
@@ -707,6 +744,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _playerCustomizeId.Set(customizeId.Value);
         else
             _playerCustomizeId.Clear();
+    }
+
+    private DownloadPriority GetDownloadPriority()
+    {
+        if (!_lightlessConfigService.Current.PrioritizeDirectAndPreferredPairDownloads)
+            return DownloadPriority.Normal;
+
+        return _pair.IsDirectlyPaired || _pair.UserPair.OwnPermissions.IsSticky()
+            ? DownloadPriority.High
+            : DownloadPriority.Normal;
     }
 
     private bool ShouldSkipTextureDownscaleForPreferredPair()
@@ -886,10 +933,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
                 _tempCollectionJanitor.Register(collection);
                 _penumbraCollection = collection;
-                _lastAppliedManipulationCollection = Guid.Empty;
+                _lastAppliedManipulationCollection = collection;
                 _lastAppliedManipulationData = string.Empty;
-                _lastAppliedModCollection = Guid.Empty;
-                _lastAppliedModPaths = null;
+                _lastAppliedModCollection = collection;
+                _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
                 return _penumbraCollection;
             }
             catch (Exception ex)
@@ -975,6 +1022,20 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
+    private bool TryGetAppliedModPaths(Guid penumbraCollection, out Dictionary<string, string> modPaths)
+    {
+        lock (_collectionGate)
+        {
+            if (_lastAppliedModCollection != penumbraCollection || _lastAppliedModPaths == null)
+            {
+                modPaths = [];
+                return false;
+            }
+
+            modPaths = new Dictionary<string, string>(_lastAppliedModPaths, StringComparer.Ordinal);
+            return true;
+        }
+    }
 
     bool IPairPerformanceSubject.IsPaused => IsPaused();
 
@@ -1163,7 +1224,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private bool IsPaused()
     {
-        return _isPaused;
+        return _isPaused || !_pair.CanSync;
     }
 
     private bool IsPauseBlockingRuntimeWork()
@@ -1272,6 +1333,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             StorePerformanceMetrics(sanitized);
+            NotifyPerformanceMetricsChanged();
             _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
         }
         finally
@@ -1288,11 +1350,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return null;
         }
 
-        var sanitized = RemoveNotSyncedFiles(CloneCharacterData(LastReceivedCharacterData));
-        if (sanitized is null)
-        {
-            return null;
-        }
+        var sanitized = CloneCharacterData(LastReceivedCharacterData);
+        _inboundFilterPolicy.Apply(sanitized, GetCombinedPermissions(), PlayerCharacterId);
 
         dataHash = GetDataHashSafe(sanitized);
         return sanitized;
@@ -1384,6 +1443,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         ApplyCachedMetrics(metrics);
+        NotifyPerformanceMetricsChanged();
         return true;
     }
 
@@ -1418,144 +1478,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             new PairPerformanceMetrics(LastAppliedDataTris, LastAppliedApproximateVRAMBytes, LastAppliedApproximateEffectiveVRAMBytes, LastAppliedApproximateEffectiveTris));
     }
 
+    private void NotifyPerformanceMetricsChanged()
+        => Mediator.Publish(new PairPerformanceMetricsChangedMessage());
+
     private static CharacterData CloneCharacterData(CharacterData data)
     {
         var clone = new PairLiveState();
         clone.ReplaceWith(data);
         return clone.CreateCharacterDataSnapshot();
-    }
-
-    private CharacterData? RemoveNotSyncedFiles(CharacterData? data)
-    {
-        if (data is null)
-        {
-            return null;
-        }
-
-        var permissions = GetCombinedPermissions();
-        bool disableAnimations = permissions.IsDisableAnimations();
-        bool disableVfx = permissions.IsDisableVFX();
-        bool disableSounds = permissions.IsDisableSounds();
-
-        if (!(disableAnimations || disableVfx || disableSounds))
-        {
-            return data;
-        }
-
-        List<KeyValuePair<ObjectKind, List<FileReplacementData>>>? filteredReplacements = null;
-        foreach (var (objectKind, replacements) in data.FileReplacements)
-        {
-            var filtered = FilterFileReplacementsIfNeeded(replacements, disableAnimations, disableVfx, disableSounds);
-            if (filtered is null)
-            {
-                continue;
-            }
-
-            filteredReplacements ??= [];
-            filteredReplacements.Add(new KeyValuePair<ObjectKind, List<FileReplacementData>>(objectKind, filtered));
-        }
-
-        if (filteredReplacements is null)
-        {
-            return data;
-        }
-
-        foreach (var (objectKind, filtered) in filteredReplacements)
-        {
-            data.FileReplacements[objectKind] = filtered;
-        }
-
-        return data;
-    }
-
-    private void SanitizeDeltaState(PairInboundDeltaState deltaState)
-    {
-        var permissions = GetCombinedPermissions();
-        bool disableAnimations = permissions.IsDisableAnimations();
-        bool disableVfx = permissions.IsDisableVFX();
-        bool disableSounds = permissions.IsDisableSounds();
-
-        if (!(disableAnimations || disableVfx || disableSounds))
-        {
-            return;
-        }
-
-        List<KeyValuePair<ObjectKind, List<FileReplacementData>>>? filteredReplacements = null;
-        foreach (var (objectKind, replacements) in deltaState.FileReplacements)
-        {
-            var filtered = FilterFileReplacementsIfNeeded(replacements, disableAnimations, disableVfx, disableSounds);
-            if (filtered is null)
-            {
-                continue;
-            }
-
-            filteredReplacements ??= [];
-            filteredReplacements.Add(new KeyValuePair<ObjectKind, List<FileReplacementData>>(objectKind, filtered));
-        }
-
-        if (filteredReplacements is null)
-        {
-            return;
-        }
-
-        foreach (var (objectKind, filtered) in filteredReplacements)
-        {
-            deltaState.FileReplacements[objectKind] = filtered;
-        }
-    }
-
-    private static bool ShouldFilterPath(string path, bool disableAnimations, bool disableVfx, bool disableSounds)
-    {
-        if (disableSounds && path.EndsWith("scd", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (disableAnimations && (path.EndsWith("tmb", StringComparison.OrdinalIgnoreCase) || path.EndsWith("pap", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        if (disableVfx && (path.EndsWith("atex", StringComparison.OrdinalIgnoreCase) || path.EndsWith("avfx", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        return false;
-    }
-
-    private static List<FileReplacementData>? FilterFileReplacementsIfNeeded(
-        IReadOnlyList<FileReplacementData> replacements,
-        bool disableAnimations,
-        bool disableVfx,
-        bool disableSounds)
-    {
-        List<FileReplacementData>? filtered = null;
-        for (var i = 0; i < replacements.Count; i++)
-        {
-            var replacement = replacements[i];
-            var shouldFilter = false;
-            foreach (var path in replacement.GamePaths)
-            {
-                if (!ShouldFilterPath(path, disableAnimations, disableVfx, disableSounds))
-                {
-                    continue;
-                }
-
-                shouldFilter = true;
-                break;
-            }
-
-            if (!shouldFilter)
-            {
-                filtered?.Add(replacement);
-                continue;
-            }
-
-            if (filtered is not null)
-            {
-                continue;
-            }
-
-            filtered = new List<FileReplacementData>(replacements.Count - 1);
-            for (var existingIndex = 0; existingIndex < i; existingIndex++)
-            {
-                filtered.Add(replacements[existingIndex]);
-            }
-        }
-
-        return filtered;
     }
 
     private CharacterData GetCharacterDataForDiff(CharacterData data, bool clone = true)
@@ -1674,6 +1604,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private bool CanApplyNow()
     {
         return !_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen
+               && _pair.CanSync
                && !_dalamudUtil.IsInCombat
                && !_dalamudUtil.IsPerforming
                && !_dalamudUtil.IsInCutscene
@@ -1778,7 +1709,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             : null;
 
         token.ThrowIfCancellationRequested();
-        await ApplyPlayerCustomizationBatchAsync(
+        return await ApplyPlayerCustomizationBatchAsync(
             handler,
             changes.ObjectKind,
             changes.Changes,
@@ -1786,11 +1717,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             applicationId,
             token,
             penumbraAssignedObjectIndex).ConfigureAwait(false);
-
-        return true;
     }
 
-    private async Task ApplyPlayerCustomizationBatchAsync(
+    private async Task<bool> ApplyPlayerCustomizationBatchAsync(
         GameObjectHandler handler,
         ObjectKind objectKind,
         PairApplyObjectChanges customizationChanges,
@@ -1801,7 +1730,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         if (customizationChanges.Has(PlayerChanges.ModManip))
         {
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            var glamourerApplied = await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1810,15 +1739,23 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 token,
                 penumbraAssignedObjectIndex,
                 PairFrameworkCustomizationApplicator.Pass.BeforeManipulation).ConfigureAwait(false);
+            if (!glamourerApplied)
+            {
+                return false;
+            }
 
-            await ApplyCustomizationLaneManipulationAsync(
+            _pairRedrawManager.CaptureHardRedrawBaselineBeforeManipulationIfQueued(handler);
+            if (!await ApplyCustomizationLaneManipulationAsync(
                 handler,
                 realization,
                 applicationId,
                 token,
-                penumbraAssignedObjectIndex).ConfigureAwait(false);
+                penumbraAssignedObjectIndex).ConfigureAwait(false))
+            {
+                return false;
+            }
 
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            return await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1830,7 +1767,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
         else
         {
-            await _frameworkCustomizationApplicator.ApplyAsync(
+            return await _frameworkCustomizationApplicator.ApplyAsync(
                 handler,
                 objectKind,
                 customizationChanges,
@@ -1839,8 +1776,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 token,
                 penumbraAssignedObjectIndex).ConfigureAwait(false);
         }
-
-        token.ThrowIfCancellationRequested();
     }
 
     private bool TryApplyMoodlesOnFrameworkThread(nint address, string moodlesData)
@@ -1889,7 +1824,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             .ConfigureAwait(false);
     }
 
-    private async Task ApplyCustomizationLaneManipulationAsync(
+    private async Task<bool> ApplyCustomizationLaneManipulationAsync(
         GameObjectHandler handler,
         PlayerRealizationRequest realization,
         Guid applicationId,
@@ -1904,7 +1839,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: temp collection unavailable",
                 applicationId,
                 GetLogIdentifier());
-            return;
+            return false;
         }
 
         var manipulationData = realization.GetSharedValue(PairChangeType.Manipulation);
@@ -1914,6 +1849,19 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             Logger.LogTrace("[{applicationId}] Skipping manipulation data rewrite for {handler}: data already applied to current temp collection",
                 applicationId,
                 GetLogIdentifier());
+            if (penumbraAssignedObjectIndex.HasValue)
+            {
+                return true;
+            }
+        }
+
+        Dictionary<string, string> appliedModPaths = [];
+        if (updateManipulationData && !TryGetAppliedModPaths(penumbraCollection, out appliedModPaths))
+        {
+            Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: current temp file state unavailable",
+                applicationId,
+                GetLogIdentifier());
+            return false;
         }
 
         int? objectIndex = penumbraAssignedObjectIndex;
@@ -1927,7 +1875,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: game object unavailable",
                     applicationId,
                     handler);
-                return;
+                return false;
             }
         }
 
@@ -1942,21 +1890,22 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     penumbraCollection,
                     objectIndex.Value,
                     AssignCollection: !penumbraAssignedObjectIndex.HasValue,
-                    ModPaths: null,
-                    UpdateModPaths: false,
+                    ModPaths: appliedModPaths,
                     ManipulationData: manipulationData,
-                    UpdateManipulationData: updateManipulationData)).ConfigureAwait(false);
+                    UpdateState: updateManipulationData)).ConfigureAwait(false);
         }
 
         if (!applied)
         {
-            return;
+            return false;
         }
 
         if (updateManipulationData)
         {
             StoreAppliedManipulation(penumbraCollection, manipulationData);
         }
+
+        return true;
     }
 
     private async Task RevertMoodlesAsync(nint address)
@@ -2025,14 +1974,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private async Task<bool> RevertCustomizationDataAsync(ObjectKind objectKind, string? name, Guid applicationId, CancellationToken cancelToken)
+    private async Task<bool> RevertCustomizationDataAsync(
+        ObjectKind objectKind,
+        RevertActorSnapshot? actor,
+        Guid applicationId,
+        CancellationToken cancelToken)
     {
         switch (objectKind)
         {
             case ObjectKind.Player:
                 _ = _playerCustomizeId.TryGet(out var customizeId);
-                return !string.IsNullOrEmpty(name)
-                    ? await RevertPlayerCustomizationAsync(name, customizeId, applicationId, cancelToken).ConfigureAwait(false)
+                return actor.HasValue
+                    ? await RevertPlayerCustomizationAsync(actor.Value, customizeId, applicationId, cancelToken).ConfigureAwait(false)
                     : await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             case ObjectKind.MinionOrMount:
             case ObjectKind.Pet:
@@ -2046,48 +1999,41 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private async Task<bool> RevertPlayerCustomizationAsync(
-        string name,
+        RevertActorSnapshot actor,
         Guid? customizeId,
         Guid applicationId,
         CancellationToken cancelToken)
     {
         var reverted = false;
-        var address = GetValidatedActorAddress();
-        if (address == nint.Zero)
-        {
-            Logger.LogTrace("[{applicationId}] skipping player revert for {handler} because the actor is no longer alive", applicationId, GetLogIdentifier());
-            return await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-        }
-
-        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => address, isPlayerRelated: false).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "before Glamourer revert"))
+        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => actor.Address, isPlayerRelated: false).ConfigureAwait(false);
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "before Glamourer revert"))
             return await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
 
         await PairVisualApplyHelper
             .ApplyGlamourerOrRevertAsync(Logger, _ipcManager, tempHandler, null, applicationId, cancelToken)
             .ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after Glamourer revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Glamourer revert"))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
-        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(address).ConfigureAwait(false);
+        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address).ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after Heels revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Heels revert"))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
         reverted |= await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, name, applicationId, "after C+ revert"))
+        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after C+ revert"))
             return reverted;
 
-        await _ipcManager.Honorific.ClearTitleAsync(address).ConfigureAwait(false);
-        await RevertMoodlesAsync(address).ConfigureAwait(false);
-        await _ipcManager.PetNames.ClearPlayerData(address).ConfigureAwait(false);
+        await _ipcManager.Honorific.ClearTitleAsync(actor.Address).ConfigureAwait(false);
+        await RevertMoodlesAsync(actor.Address).ConfigureAwait(false);
+        await _ipcManager.PetNames.ClearPlayerData(actor.Address).ConfigureAwait(false);
         return true;
     }
 
@@ -2112,7 +2058,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         if (!string.Equals(handler.Name, expectedName, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Player name not equal to requested name");
+            Logger.LogTrace("[{applicationId}] Stopping player revert for {handler} at {step} because the actor changed", applicationId, GetLogIdentifier(), step);
+            return false;
         }
 
         return true;
@@ -2694,12 +2641,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        Logger.LogDebug("[BASE-{appBase}] Apply gate {stage} for {handler}: visible={visible} paused={paused} applying={applying} downloading={downloading} hasCached={cached} charaHandlerNull={charaNull} playerPtrZero={ptrZero} canApplyNow={canApplyNow} combat={combat} performing={performing} instance={instance} cutscene={cutscene} gpose={gpose} zoning={zoning} penumbra={penumbra} glamourer={glamourer} hooks={hooks} tracked=0x{tracked:X} lastKnown=0x{lastKnown:X}",
+        Logger.LogDebug("[BASE-{appBase}] Apply gate {stage} for {handler}: visible={visible} paused={paused} runtimeSuspended={runtimeSuspended} applying={applying} downloading={downloading} hasCached={cached} charaHandlerNull={charaNull} playerPtrZero={ptrZero} canApplyNow={canApplyNow} combat={combat} performing={performing} instance={instance} cutscene={cutscene} gpose={gpose} zoning={zoning} penumbra={penumbra} glamourer={glamourer} hooks={hooks} tracked=0x{tracked:X} lastKnown=0x{lastKnown:X}",
             applicationBase,
             stage,
             GetLogIdentifier(),
             IsVisible,
             IsPaused(),
+            !_pair.CanSync,
             IsApplying,
             IsDownloading,
             _playerDesiredState.HasState,
@@ -2802,6 +2750,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     public void LoadCachedCharacterData(CharacterData data)
     {
+        if (!_pair.CanSync)
+        {
+            return;
+        }
+
         _applyQueue.LoadCachedCharacterData(data);
     }
 
@@ -2830,7 +2783,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (deltaHints is { Count: > 0 })
         {
             var deltaState = _pair.CreateReceivedDeltaSnapshot(deltaHints);
-            SanitizeDeltaState(deltaState);
+            _inboundFilterPolicy.Apply(deltaState, GetCombinedPermissions(), PlayerCharacterId);
             if (!deltaState.IsEmpty)
             {
                 return new PairInboundUpdate(inboundType, null, deltaState, intent);
@@ -3007,6 +2960,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _applyQueue.ApplyLastReceivedData(_lastInboundUpdateType, PairApplyIntent.FromForcedReplay(forced), _lastInboundDeltaHints);
     }
 
+    public Task ClearRetainedCharacterDataAsync(string reason)
+        => _cleanupService.ClearRetainedCharacterDataAsync(reason);
+
     public void PrepareForDetachedDisposal()
     {
         var startImmediateRevert = IsVisible && _charaHandler is { Address: not 0 };
@@ -3037,8 +2993,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         ApplyContext ApplyContext,
         GameObjectHandler HandlerForApply,
         Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-        IReadOnlyCollection<string> DownloadedTextureHashes,
-        IReadOnlyCollection<string> DownloadedModelHashes);
+        PairAssetOptimizationScheduleResult Optimization);
 
     /// <summary> per object customization batch used after heavy download </summary>
     private readonly record struct CustomizationApplyContext(
@@ -3204,8 +3159,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     applyStageContext,
                     handlerForApply,
                     moddedPaths,
-                    downloadStageResult.DownloadedTextureHashes,
-                    downloadStageResult.DownloadedModelHashes);
+                    downloadStageResult.Optimization);
                 _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
                 dispatchedApplicationTask = _applicationTask;
                 applyTaskDispatched = true;
@@ -3335,7 +3289,11 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private void ScheduleOptimizationCompletionReapply(Guid applicationBase, CharacterData charaData, IReadOnlyCollection<string> textureHashes, IReadOnlyCollection<string> modelHashes, CancellationToken cancellationToken)
+    private void ScheduleOptimizationCompletionReapply(
+        Guid applicationBase,
+        CharacterData charaData,
+        PairAssetOptimizationScheduleResult optimization,
+        CancellationToken cancellationToken)
     {
         var config = _playerPerformanceConfigService.Current;
 
@@ -3343,39 +3301,30 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             && !config.OptimizeTexturesBeforeApply; // skip reapply if we optimize before apply
         var modelOptimizationEnabled = config.EnableModelDecimation;
 
-        if (!textureOptimizationEnabled && !modelOptimizationEnabled)
+        var textureWork = textureOptimizationEnabled ? optimization.TextureWork : [];
+        var modelWork = modelOptimizationEnabled ? optimization.ModelWork : [];
+        if (textureWork.Count == 0 && modelWork.Count == 0)
         {
             return;
         }
-
-        var safeTextureHashes = textureOptimizationEnabled
-            ? textureHashes.Where(static hash => !string.IsNullOrWhiteSpace(hash)).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var safeModelHashes = modelOptimizationEnabled
-            ? modelHashes.Where(static hash => !string.IsNullOrWhiteSpace(hash)).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (safeTextureHashes.Count == 0 && safeModelHashes.Count == 0)
-        {
-            return;
-        }
-
-        CollectOptimizationHashesFromCharacterData(charaData, safeTextureHashes, safeModelHashes, collectTextureHashes: textureOptimizationEnabled);
 
         var dataHash = charaData.DataHash.Value;
-        _ = WaitForOptimizationAndReapplyAsync(applicationBase, safeTextureHashes, safeModelHashes, dataHash, cancellationToken);
+        _ = WaitForOptimizationAndReapplyAsync(applicationBase, textureWork, modelWork, dataHash, cancellationToken);
     }
 
     private async Task WaitForOptimizationAndReapplyAsync(
         Guid applicationBase,
-        IReadOnlyCollection<string> textureHashes,
-        IReadOnlyCollection<string> modelHashes,
+        IReadOnlyList<PairAssetOptimizationWork> textureWork,
+        IReadOnlyList<PairAssetOptimizationWork> modelWork,
         string dataHash,
         CancellationToken token)
     {
         try
         {
-            await WaitForOptimizationStabilizationAsync(textureHashes, modelHashes, token).ConfigureAwait(false);
+            await Task.WhenAll(
+                    _textureDownscaleService.WaitForPendingJobsAsync(textureWork.Select(static work => work.Hash), token),
+                    _modelDecimationService.WaitForPendingJobsAsync(modelWork.Select(static work => work.Hash), token))
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -3387,14 +3336,27 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        if (textureHashes.Count > 0)
+        var completedTextureHashes = textureWork
+            .Where(work => _textureDownscaleService.GetOutputVersion(work.Hash) > work.OutputVersion)
+            .Select(static work => work.Hash)
+            .ToArray();
+        var completedModelHashes = modelWork
+            .Where(work => _modelDecimationService.GetOutputVersion(work.Hash) > work.OutputVersion)
+            .Select(static work => work.Hash)
+            .ToArray();
+        if (completedTextureHashes.Length == 0 && completedModelHashes.Length == 0)
         {
-            _playerPerformanceService.InvalidateEffectiveTextureSizes(textureHashes);
+            return;
         }
 
-        if (modelHashes.Count > 0)
+        if (completedTextureHashes.Length > 0)
         {
-            _playerPerformanceService.InvalidateEffectiveModelMetrics(modelHashes);
+            _playerPerformanceService.InvalidateEffectiveTextureSizes(completedTextureHashes);
+        }
+
+        if (completedModelHashes.Length > 0)
+        {
+            _playerPerformanceService.InvalidateEffectiveModelMetrics(completedModelHashes);
         }
 
         MarkPerformanceMetricsDirty();
@@ -3416,83 +3378,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             GetLogIdentifier(),
             dataHash);
         ApplyLastReceivedData(forced: true);
-    }
-
-    private static void CollectOptimizationHashesFromCharacterData(
-        CharacterData charaData,
-        HashSet<string> textureHashes,
-        HashSet<string> modelHashes,
-        bool collectTextureHashes)
-    {
-        foreach (var replacements in charaData.FileReplacements.Values)
-        {
-            foreach (var replacement in replacements)
-            {
-                if (string.IsNullOrWhiteSpace(replacement.Hash))
-                {
-                    continue;
-                }
-
-                var hasTexturePath = false;
-                var hasModelPath = false;
-                foreach (var gamePath in replacement.GamePaths)
-                {
-                    if (!hasTexturePath && AssetPathClassifier.IsTexturePath(gamePath))
-                    {
-                        hasTexturePath = true;
-                    }
-
-                    if (!hasModelPath && AssetPathClassifier.IsModelPath(gamePath))
-                    {
-                        hasModelPath = true;
-                    }
-
-                    if (hasTexturePath && hasModelPath)
-                    {
-                        break;
-                    }
-                }
-
-                if (hasTexturePath && collectTextureHashes)
-                {
-                    textureHashes.Add(replacement.Hash);
-                }
-
-                if (hasModelPath)
-                {
-                    modelHashes.Add(replacement.Hash);
-                }
-            }
-        }
-    }
-
-    private async Task WaitForOptimizationStabilizationAsync(
-        IReadOnlyCollection<string> textureHashes,
-        IReadOnlyCollection<string> modelHashes,
-        CancellationToken token)
-    {
-        const int stabilizationPasses = 3;
-        var stabilizationDelay = TimeSpan.FromMilliseconds(150);
-
-        for (var pass = 0; pass < stabilizationPasses; pass++)
-        {
-            if (textureHashes.Count > 0)
-            {
-                await _textureDownscaleService.WaitForPendingJobsAsync(textureHashes, token).ConfigureAwait(false);
-            }
-
-            if (modelHashes.Count > 0)
-            {
-                await _modelDecimationService.WaitForPendingJobsAsync(modelHashes, token).ConfigureAwait(false);
-            }
-
-            if (pass + 1 >= stabilizationPasses)
-            {
-                break;
-            }
-
-            await Task.Delay(stabilizationDelay, token).ConfigureAwait(false);
-        }
     }
 
     private void CacheApplyState(
@@ -3522,8 +3407,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var handlerForApply = executionContext.HandlerForApply;
         var changeSet = realization.ChangeSet;
         var moddedPaths = executionContext.ModdedPaths;
-        var downloadedTextureHashes = executionContext.DownloadedTextureHashes;
-        var downloadedModelHashes = executionContext.DownloadedModelHashes;
+        var optimization = executionContext.Optimization;
         var token = applyContext.Token;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         var requiresPenumbraState = changeSet.RequiresModdedPathUpdate;
@@ -3569,8 +3453,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 _applyMetricsTracker.RecordDrop(lane, "mod changes queued as player reapply", applicationBase);
             }
 
-            deferCommitUntilAfterRedraw = redrawQueueResult.QueuedModFileRedraw;
-            _pairRedrawManager.CaptureHardRedrawBaselineIfQueued(handlerForApply);
+            deferCommitUntilAfterRedraw = redrawQueueResult.RequiresRedrawBeforeCommit;
+            _pairRedrawManager.CaptureHardRedrawBaselineBeforePenumbraIfQueued(handlerForApply);
 
             // Install Penumbra mods before customization, so that Glamourer picks up the
             // correct mods. The other order has an issue: if Glamourer does a race swap
@@ -3596,6 +3480,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (changeSet.HasCustomizationChanges)
             {
+                _pairRedrawManager.CaptureHardRedrawBaselineBeforeCustomizationIfQueued(handlerForApply);
                 PairApplyCustomizationStageResult customizationStageResult;
                 using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Customization))
                 {
@@ -3689,13 +3574,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                         }
                     }
 
-                    if (committedData is not null && (downloadedTextureHashes.Count > 0 || downloadedModelHashes.Count > 0))
+                    if (committedData is not null && (optimization.TextureWork.Count > 0 || optimization.ModelWork.Count > 0))
                     {
                         ScheduleOptimizationCompletionReapply(
                             applicationBase,
                             committedData,
-                            downloadedTextureHashes,
-                            downloadedModelHashes,
+                            optimization,
                             token);
                     }
                 }
@@ -3742,6 +3626,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 Logger.LogTrace("[BASE-{applicationId}] Timed out waiting for {handler} to fully load, caching data for later application",
                     applicationBase, GetLogIdentifier());
                 CacheApplyState(consumedForceApplyMods, "Actor not fully loaded within timeout", "FullyLoadedTimeout");
+                _visibleReplayCoordinator.RequestReplay();
                 return new PairApplyTargetPreparationResult(false, Guid.Empty, default);
             }
 
@@ -4131,7 +4016,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
                 return string.IsNullOrEmpty(characterName)
                     ? null
-                    : new RevertActorSnapshot(character.ObjectIndex, characterName);
+                    : new RevertActorSnapshot(character.Address, character.ObjectIndex, characterName);
             }).ConfigureAwait(false);
             if (!actorSnapshot.HasValue)
             {
@@ -4159,9 +4044,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                             actorSnapshot.Value.ObjectIndex,
                             AssignCollection: true,
                             ModPaths: emptyModPaths,
-                            UpdateModPaths: true,
                             ManipulationData: string.Empty,
-                            UpdateManipulationData: true)).ConfigureAwait(false);
+                            UpdateState: true)).ConfigureAwait(false);
                     if (cleared)
                     {
                         StoreAppliedModState(penumbraCollection, emptyModPaths);
@@ -4175,7 +4059,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             foreach (var kind in kinds)
             {
                 cancelToken.ThrowIfCancellationRequested();
-                reverted |= await RevertCustomizationDataAsync(kind, actorSnapshot.Value.Name, applicationId, cancelToken).ConfigureAwait(false);
+                reverted |= await RevertCustomizationDataAsync(kind, actorSnapshot, applicationId, cancelToken).ConfigureAwait(false);
             }
 
             if (clearedOwnedPenumbraState)

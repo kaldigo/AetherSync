@@ -3,6 +3,7 @@ using Dalamud.Plugin;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.RuntimeCompatibility;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -13,17 +14,20 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     private readonly ILogger<IpcProvider> _logger;
     private readonly IDalamudPluginInterface _pi;
     private readonly CharaDataManager _charaDataManager;
+    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly List<IpcRegister> _ipcRegisters = [];
     private readonly List<GameObjectHandler> _activeGameObjectHandlers = [];
 
     public LightlessMediator Mediator { get; init; }
 
     internal IpcProvider(ILogger<IpcProvider> logger, IDalamudPluginInterface pi,
-        CharaDataManager charaDataManager, LightlessMediator lightlessMediator)
+        CharaDataManager charaDataManager, LightlessMediator lightlessMediator,
+        RuntimeCompatibilityService runtimeCompatibility)
     {
         _logger = logger;
         _pi = pi;
         _charaDataManager = charaDataManager;
+        _runtimeCompatibility = runtimeCompatibility;
         Mediator = lightlessMediator;
 
         Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
@@ -78,11 +82,16 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     {
         _charaDataManager.LoadMcdf(path);
         await (_charaDataManager.LoadedMcdfHeader ?? Task.CompletedTask).ConfigureAwait(false);
-        _charaDataManager.McdfApplyToTarget(target.Name.TextValue);
+        await _charaDataManager.McdfApplyToTargetAsync(target.Address).ConfigureAwait(false);
     }
 
     private List<nint> GetHandledAddresses()
     {
+        if (_runtimeCompatibility.IsSyncSuspended)
+        {
+            return [];
+        }
+
         return _activeGameObjectHandlers.Where(g => g.Address != nint.Zero).Select(g => g.Address).Distinct().ToList();
     }
 

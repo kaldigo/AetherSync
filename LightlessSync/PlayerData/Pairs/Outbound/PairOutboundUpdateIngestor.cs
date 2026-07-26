@@ -206,13 +206,7 @@ internal sealed class PairOutboundUpdateIngestor : IPairOutboundUpdateIngestor
     {
         lock (_stateLock)
         {
-            if (dispatchSnapshot.SessionVersion != Volatile.Read(ref _sessionVersion))
-            {
-                preparedDispatch = default;
-                return false;
-            }
-
-            if (dispatchSnapshot.StateVersion != _stateVersion || !_hasCurrentState)
+            if (!IsDispatchCurrentUnsafe(dispatchSnapshot))
             {
                 preparedDispatch = default;
                 return false;
@@ -278,14 +272,22 @@ internal sealed class PairOutboundUpdateIngestor : IPairOutboundUpdateIngestor
         }
     }
 
-    public void MarkDispatchCommitted(PairOutboundDispatchCommit dispatchCommit)
+    public bool IsDispatchCurrent(PairOutboundDispatchSnapshot dispatchSnapshot)
+    {
+        lock (_stateLock)
+        {
+            return IsDispatchCurrentUnsafe(dispatchSnapshot);
+        }
+    }
+
+    public bool TryCommitDispatch(PairOutboundDispatchCommit dispatchCommit)
     {
         lock (_stateLock)
         {
             var dispatchSnapshot = dispatchCommit.DispatchSnapshot;
-            if (dispatchSnapshot.SessionVersion != Volatile.Read(ref _sessionVersion))
+            if (!IsDispatchCurrentUnsafe(dispatchSnapshot))
             {
-                return;
+                return false;
             }
 
             var touchedDispatchedState = false;
@@ -336,6 +338,8 @@ internal sealed class PairOutboundUpdateIngestor : IPairOutboundUpdateIngestor
             {
                 TouchStateUnsafe();
             }
+
+            return true;
         }
     }
 
@@ -413,6 +417,11 @@ internal sealed class PairOutboundUpdateIngestor : IPairOutboundUpdateIngestor
 
     private void TouchStateUnsafe()
         => _stateVersion++;
+
+    private bool IsDispatchCurrentUnsafe(PairOutboundDispatchSnapshot dispatchSnapshot)
+        => _hasCurrentState
+            && dispatchSnapshot.SessionVersion == Volatile.Read(ref _sessionVersion)
+            && dispatchSnapshot.StateVersion == _stateVersion;
 
     private bool HasPendingChangesUnsafe()
         => _pendingUpdates.Count > 0 || (_hasCurrentState && !_hasDispatchedState);

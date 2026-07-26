@@ -441,7 +441,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
         return result;
     }
 
-    public async void ToggleBroadcast()
+    public async Task ToggleBroadcastAsync()
     {
 
         if (!IsLightFinderAvailable)
@@ -454,7 +454,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
             return;
         }
 
-        await RequireConnectionAsync(nameof(ToggleBroadcast), async () =>
+        await RequireConnectionAsync(nameof(ToggleBroadcastAsync), async () =>
         {
             var cooldown = RemainingCooldown;
             if (!_config.Current.BroadcastEnabled && cooldown is { } cd && cd > TimeSpan.Zero)
@@ -467,7 +467,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                 return;
             }
 
-            var hashedCid = GetLocalHashedCid(nameof(ToggleBroadcast));
+            var hashedCid = GetLocalHashedCid(nameof(ToggleBroadcastAsync));
             if (string.IsNullOrEmpty(hashedCid))
             {
                 _logger.LogWarning("ToggleBroadcast - unable to resolve CID.");
@@ -622,7 +622,7 @@ public class LightFinderService : IHostedService, IMediatorSubscriber
                     OnClick = (n) =>
                     {
                         _logger.LogInformation("Re-enabling broadcast from notification");
-                        ToggleBroadcast();
+                        _ = ToggleBroadcastAsync();
                         n.IsDismissed = true;
                         n.IsAnimatingOut = true;
                     }
