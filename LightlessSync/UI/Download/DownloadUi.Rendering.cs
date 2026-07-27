@@ -121,7 +121,7 @@ internal partial class DownloadUi
 
             _downloadUiState.SetSmoothedPosition(transfer.DownloadKey, screenPos);
 
-            var maxDlText = $"{UiSharedService.ByteToString(transfer.TotalBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.TotalBytes)}";
+            var maxDlText = $"{UiSharedService.ByteToString(transfer.Metrics.TotalBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.Metrics.TotalBytes)}";
             var textSize = frame.TransferBarsShowText
                 ? ImGui.CalcTextSize(maxDlText)
                 : new Vector2(10, 10);
@@ -161,10 +161,9 @@ internal partial class DownloadUi
                 rounding
             );
 
-            if (transfer.HasValidSize && (transfer.TransferredBytes > 0 || transfer.IsAllComplete))
+            if (transfer.HasValidSize && (transfer.Metrics.TransferredBytes > 0 || transfer.IsAllComplete))
             {
-                var fillPercent = Math.Clamp(transfer.Progress, 0f, 1f);
-                var progressEndX = dlBarStart.X + fillPercent * dlBarWidth;
+                var progressEndX = dlBarStart.X + transfer.Progress * dlBarWidth;
                 var progressEnd = new Vector2(progressEndX, dlBarEnd.Y);
 
                 frame.DrawList.AddRectFilled(
@@ -180,13 +179,9 @@ internal partial class DownloadUi
                 continue;
             }
 
-            var downloadText = transfer.DlProg > 0 && transfer.HasValidSize
-                ? $"{transfer.StatusText} {UiSharedService.ByteToString(transfer.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.TotalBytes)}"
-                : transfer.DlDecomp > 0
-                    ? "Decompressing"
-                    : transfer.IsAllComplete
-                        ? "Completed"
-                        : transfer.StatusText;
+            var downloadText = transfer.Metrics.Downloading > 0 && transfer.HasValidSize
+                ? $"{transfer.StatusText} {UiSharedService.ByteToString(transfer.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.Metrics.TotalBytes)}"
+                : transfer.StatusText;
 
             var actualTextSize = ImGui.CalcTextSize(downloadText);
             UiSharedService.DrawOutlinedFont(
@@ -206,7 +201,8 @@ internal partial class DownloadUi
 
     private void DrawDownloadSummaryBox(DownloadUiFrameContext frame, DownloadUiTransferSnapshot snapshot)
     {
-        if (!snapshot.HasEntries || snapshot.TotalFiles == 0 || snapshot.TotalBytes == 0)
+        var metrics = snapshot.Metrics;
+        if (!snapshot.HasEntries || metrics.TotalFiles == 0 || metrics.TotalBytes == 0)
         {
             return;
         }
@@ -215,10 +211,12 @@ internal partial class DownloadUi
         const float spacingY = 2f;
         const float minBoxWidth = 320f;
 
-        var headerText =
-            $"Downloading {snapshot.TransferredFiles}/{snapshot.TotalFiles} files [W:{snapshot.TotalDlSlot}/B:{snapshot.TotalDlServer}/Q:{snapshot.TotalDlQueue}/P:{snapshot.TotalDlProg}/D:{snapshot.TotalDlDecomp}/C:{snapshot.TotalDlComplete}]";
+        var stageText = metrics.UsesProcessingProgress
+            ? $"Decompressing {metrics.ProcessedFiles}/{metrics.ProcessingTotalFiles} files"
+            : $"Downloading {metrics.TransferredFiles}/{metrics.TotalFiles} files";
+        var headerText = $"{stageText} {metrics.CounterText}";
         var bytesText =
-            $"{UiSharedService.ByteToString(snapshot.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(snapshot.TotalBytes)}";
+            $"{UiSharedService.ByteToString(metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(metrics.TotalBytes)}";
         var speedText = snapshot.TotalSpeedBytesPerSecond > 0
             ? $"{UiSharedService.ByteToString((long)snapshot.TotalSpeedBytesPerSecond)}/s"
             : "Calculating in lightspeed...";
@@ -231,11 +229,12 @@ internal partial class DownloadUi
         DownloadUiTransferEntry[] orderedEntries = [];
         if (frame.ShowPlayerLinesTransferWindow)
         {
-            orderedEntries = [.. snapshot.Entries.OrderByDescending(entry => entry.TotalBytes)];
+            orderedEntries = snapshot.Entries.ToArray();
+            Array.Sort(orderedEntries, static (left, right) => right.Metrics.TotalBytes.CompareTo(left.Metrics.TotalBytes));
             foreach (var entry in orderedEntries)
             {
                 var line =
-                    $"{entry.Name} [W:{entry.DlSlot}/B:{entry.DlServer}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
+                    $"{entry.Name} {entry.Metrics.CounterText} {entry.Metrics.TransferredFiles}/{entry.Metrics.TotalFiles}";
                 var lineSize = ImGui.CalcTextSize(line);
                 if (lineSize.X > contentWidth)
                 {
@@ -259,7 +258,7 @@ internal partial class DownloadUi
             {
                 boxHeight += frame.LineHeight + spacingY;
 
-                var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.TransferredBytes > 0;
+                var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.Metrics.TransferredBytes > 0;
                 if (showBar)
                 {
                     boxHeight += perPlayerBarHeight + spacingY;
@@ -282,7 +281,7 @@ internal partial class DownloadUi
         frame.DrawList.AddRectFilled(barMin, barMax, UiSharedService.Color(40, 40, 40, _transferBoxTransparency), 3f);
         frame.DrawList.AddRectFilled(
             barMin,
-            new Vector2(barMin.X + (barMax.X - barMin.X) * Math.Clamp(snapshot.Progress, 0f, 1f), barMax.Y),
+            new Vector2(barMin.X + (barMax.X - barMin.X) * metrics.Progress, barMax.Y),
             UiSharedService.Color(UIColors.Get("LightlessPurple")),
             3f
         );
@@ -330,9 +329,9 @@ internal partial class DownloadUi
             var playerSpeedText = hasSpeed
                 ? $"{UiSharedService.ByteToString((long)entry.SpeedBytesPerSecond)}/s"
                 : "-";
-            var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.TransferredBytes > 0;
+            var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.Metrics.TransferredBytes > 0;
             var labelLine =
-                $"{entry.Name} [W:{entry.DlSlot}/B:{entry.DlServer}/Q:{entry.DlQueue}/P:{entry.DlProg}/D:{entry.DlDecomp}/C:{entry.DlComplete}] {entry.TransferredFiles}/{entry.TotalFiles}";
+                $"{entry.Name} {entry.Metrics.CounterText} {entry.Metrics.TransferredFiles}/{entry.Metrics.TotalFiles}";
 
             UiSharedService.DrawOutlinedFont(
                 frame.DrawList,
@@ -358,9 +357,7 @@ internal partial class DownloadUi
                 3f
             );
 
-            var ratio = entry.TotalBytes > 0
-                ? Math.Clamp((float)(entry.TransferredBytes / (double)entry.TotalBytes), 0f, 1f)
-                : 0f;
+            var ratio = entry.Progress;
             var fillX = barBgMin.X + (barBgMax.X - barBgMin.X) * ratio;
             frame.DrawList.AddRectFilled(
                 barBgMin,
@@ -370,9 +367,9 @@ internal partial class DownloadUi
             );
 
             string barText;
-            if (entry.DlDecomp > 0)
+            if (entry.Metrics.Decompressing > 0)
             {
-                barText = "Decompressing...";
+                barText = entry.StatusText;
             }
             else if (entry.IsAllComplete)
             {
@@ -381,7 +378,7 @@ internal partial class DownloadUi
             else
             {
                 var bytesInside =
-                    $"{UiSharedService.ByteToString(entry.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(entry.TotalBytes)}";
+                    $"{UiSharedService.ByteToString(entry.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(entry.Metrics.TotalBytes)}";
                 barText = hasSpeed
                     ? $"{bytesInside} @ {playerSpeedText}"
                     : bytesInside;
@@ -419,7 +416,7 @@ internal partial class DownloadUi
 
         foreach (var upload in _downloadUiState.EnumerateUploadingPlayers())
         {
-            var handler = ResolveCurrentHandler(upload.OwnerKey, upload.Handler);
+            var handler = _downloadUiState.ResolveCurrentHandler(upload.OwnerKey, upload.Handler);
             if (handler is null)
             {
                 _downloadUiState.RemoveUploadingPlayer(upload.UploadKey);
@@ -458,13 +455,4 @@ internal partial class DownloadUi
         }
     }
 
-    private GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
-    {
-        if (!string.IsNullOrWhiteSpace(ownerKey))
-        {
-            return _pairManager.GetActiveGameObjectHandler(ownerKey) ?? fallback;
-        }
-
-        return fallback;
-    }
 }

@@ -25,6 +25,18 @@ public static class DownloadBackoff
         return delay > cap ? cap : delay;
     }
 
+    internal static TimeSpan ForRetry(
+        RetryConditionHeaderValue? retryAfter,
+        int attempt,
+        TimeSpan baseDelay,
+        TimeSpan cap)
+    {
+        var floor = RetryAfter(retryAfter, cap);
+        return floor is { } value
+            ? JitteredFloor(value, cap)
+            : FullJitter(attempt, baseDelay, cap);
+    }
+
     /// <summary>
     /// Jitter between [Retry-After, Retry-After * 2].
     /// </summary>

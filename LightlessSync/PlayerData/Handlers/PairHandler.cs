@@ -1225,9 +1225,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private bool IsPaused()
-    {
-        return _isPaused || !_pair.CanSync;
-    }
+        => _isPaused;
 
     private bool IsPauseBlockingRuntimeWork()
     {
@@ -1606,7 +1604,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private bool CanApplyNow()
     {
         return !_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen
-               && _pair.CanSync
                && !_dalamudUtil.IsInCombat
                && !_dalamudUtil.IsPerforming
                && !_dalamudUtil.IsInCutscene
@@ -2643,13 +2640,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        Logger.LogDebug("[BASE-{appBase}] Apply gate {stage} for {handler}: visible={visible} paused={paused} runtimeSuspended={runtimeSuspended} applying={applying} downloading={downloading} hasCached={cached} charaHandlerNull={charaNull} playerPtrZero={ptrZero} canApplyNow={canApplyNow} combat={combat} performing={performing} instance={instance} cutscene={cutscene} gpose={gpose} zoning={zoning} penumbra={penumbra} glamourer={glamourer} hooks={hooks} tracked=0x{tracked:X} lastKnown=0x{lastKnown:X}",
+        Logger.LogDebug("[BASE-{appBase}] Apply gate {stage} for {handler}: visible={visible} paused={paused} applying={applying} downloading={downloading} hasCached={cached} charaHandlerNull={charaNull} playerPtrZero={ptrZero} canApplyNow={canApplyNow} combat={combat} performing={performing} instance={instance} cutscene={cutscene} gpose={gpose} zoning={zoning} penumbra={penumbra} glamourer={glamourer} hooks={hooks} tracked=0x{tracked:X} lastKnown=0x{lastKnown:X}",
             applicationBase,
             stage,
             GetLogIdentifier(),
             IsVisible,
             IsPaused(),
-            !_pair.CanSync,
             IsApplying,
             IsDownloading,
             _playerDesiredState.HasState,
@@ -2751,14 +2747,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     public void LoadCachedCharacterData(CharacterData data)
-    {
-        if (!_pair.CanSync)
-        {
-            return;
-        }
-
-        _applyQueue.LoadCachedCharacterData(data);
-    }
+        => _applyQueue.LoadCachedCharacterData(data);
 
     private PairInboundUpdate? BuildLastReceivedInboundUpdate(
         PairInboundUpdateType inboundType,

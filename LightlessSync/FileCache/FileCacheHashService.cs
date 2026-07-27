@@ -9,6 +9,36 @@ namespace LightlessSync.FileCache;
 public sealed class FileCacheHashService
 {
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
+    internal readonly record struct RawFileHashSnapshot(string Hash, long LastModifiedTicks, long Length);
+
+    internal static bool TryComputeStableRawFileHash(
+        string filePath,
+        Crypto.HashAlgo algorithm,
+        out RawFileHashSnapshot snapshot)
+        => TryComputeStableRawFileHash(filePath, path => Crypto.ComputeFileHash(path, algorithm), out snapshot);
+
+    internal static bool TryComputeStableRawFileHash(
+        string filePath,
+        Func<string, string> computeHash,
+        out RawFileHashSnapshot snapshot)
+    {
+        const int attempts = 2;
+
+        for (var attempt = 0; attempt < attempts; attempt++)
+        {
+            var before = ReadFileStamp(filePath);
+            var hash = computeHash(filePath);
+            var after = ReadFileStamp(filePath);
+            if (before == after)
+            {
+                snapshot = new(hash, after.LastModifiedTicks, after.Length);
+                return true;
+            }
+        }
+
+        snapshot = default;
+        return false;
+    }
 
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>
     public bool TryValidateWrappedLz4Bytes(string expectedHash, byte[] compressed, out string computedHash, out Exception? error)
@@ -84,4 +114,16 @@ public sealed class FileCacheHashService
     /// <summary> compute the hash for raw file content bytes </summary>
     public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
         => FileContentHash.ComputeBufferHash(data, algo);
+
+    private static (long LastModifiedTicks, long Length) ReadFileStamp(string filePath)
+    {
+        var fileInfo = new FileInfo(filePath);
+        fileInfo.Refresh();
+        if (!fileInfo.Exists)
+        {
+            throw new FileNotFoundException("File was removed while computing its hash.", filePath);
+        }
+
+        return (fileInfo.LastWriteTimeUtc.Ticks, fileInfo.Length);
+    }
 }

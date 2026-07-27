@@ -10,7 +10,6 @@ namespace LightlessSync.UI;
 internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
 {
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (int TotalFiles, long TotalBytes)> _downloadInitialTotals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DownloadSpeedTracker> _downloadSpeeds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Vector2> _smoothed = new(StringComparer.Ordinal);
     private readonly DownloadUiNotificationController _notificationController;
@@ -48,10 +47,7 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
         PruneInvalidUploads();
     }
 
-    public bool TryGetInitialTotals(string downloadKey, out (int TotalFiles, long TotalBytes) totals)
-        => _downloadInitialTotals.TryGetValue(downloadKey, out totals);
-
-    public double UpdateSpeed(string downloadKey, double now, long transferredBytes, long totalBytes)
+    public double UpdateSpeed(string downloadKey, double now, long networkBytes, long totalBytes)
     {
         if (totalBytes <= 0)
         {
@@ -64,7 +60,7 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
             _downloadSpeeds[downloadKey] = tracker;
         }
 
-        return tracker.Update(now, transferredBytes);
+        return tracker.Update(now, networkBytes);
     }
 
     public void CleanupStaleSpeedTrackers(HashSet<string> activeDownloadKeys)
@@ -88,7 +84,6 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     public void RemoveTransferTracking(string downloadKey)
     {
         _currentDownloads.TryRemove(downloadKey, out _);
-        _downloadInitialTotals.TryRemove(downloadKey, out _);
         _downloadSpeeds.TryRemove(downloadKey, out _);
         _smoothed.TryRemove(downloadKey, out _);
     }
@@ -105,12 +100,16 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     public void ClearSmoothedPosition(string downloadKey)
         => _smoothed.TryRemove(downloadKey, out _);
 
+    public GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
+        => !string.IsNullOrWhiteSpace(ownerKey)
+            ? _pairManager.GetActiveGameObjectHandler(ownerKey) ?? fallback
+            : fallback;
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             _currentDownloads.Clear();
-            _downloadInitialTotals.Clear();
             _downloadSpeeds.Clear();
             _smoothed.Clear();
             _uploadingPlayers.Clear();
@@ -122,22 +121,6 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     private void OnDownloadStarted(DownloadStartedMessage msg)
     {
         _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus);
-
-        var totalFiles = 0;
-        long totalBytes = 0;
-        foreach (var entry in msg.DownloadStatus)
-        {
-            var fileStatus = entry.Value;
-            if (fileStatus == null)
-            {
-                continue;
-            }
-
-            totalFiles += fileStatus.TotalFiles;
-            totalBytes += fileStatus.TotalBytes;
-        }
-
-        _downloadInitialTotals[msg.DownloadKey] = (totalFiles, totalBytes);
         _notificationController.MarkPending();
     }
 
@@ -156,7 +139,6 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
         if (string.IsNullOrWhiteSpace(message.DownloadKey))
         {
             _currentDownloads.Clear();
-            _downloadInitialTotals.Clear();
             _downloadSpeeds.Clear();
             _smoothed.Clear();
             _notificationController.DismissIfNeeded();

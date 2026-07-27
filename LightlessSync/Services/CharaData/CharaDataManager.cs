@@ -14,6 +14,7 @@ using LightlessSync.UI.Services;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
 using System.Collections.Concurrent;
 using System.Text;
 
@@ -449,16 +450,17 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         var target = await _gposeActors.FindActorAsync(address).ConfigureAwait(false);
         if (target is { } actor)
-            McdfApplyToTarget(actor);
+            await McdfApplyToTarget(actor).ConfigureAwait(false);
     }
 
-    private void McdfApplyToTarget(ActorIdentity target, bool spawnedByLightless = false)
+    private Task McdfApplyToTarget(ActorIdentity target, bool spawnedByLightless = false)
     {
-        if (LoadedMcdfHeader == null || !LoadedMcdfHeader.IsCompletedSuccessfully) return;
+        if (LoadedMcdfHeader == null || !LoadedMcdfHeader.IsCompletedSuccessfully)
+            return Task.CompletedTask;
 
         List<string> actuallyExtractedFiles = [];
 
-        UiBlockingComputation = McdfApplicationTask = Task.Run(async () =>
+        return UiBlockingComputation = McdfApplicationTask = Task.Run(async () =>
         {
             Guid applicationId = Guid.NewGuid();
             try
@@ -489,7 +491,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 await ApplyDataAsync(applicationId, target, tempHandler, isSelf, false,
                     spawnedByLightless, extended,
                     extractedFiles, charaFile.CharaFileData.ManipulationData, charaFile.CharaFileData.GlamourerData,
-                    charaFile.CharaFileData.CustomizePlusData, CancellationToken.None).ConfigureAwait(false);
+                    charaFile.CharaFileData.CustomizePlusData, CancellationToken.None,
+                    _configService.Current.ReleaseMcdfCollectionAfterApply).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -511,7 +514,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
     {
         var target = await _gposeActors.GetTargetAsync().ConfigureAwait(false);
         if (target is { } actor)
-            McdfApplyToTarget(actor);
+            await McdfApplyToTarget(actor).ConfigureAwait(false);
     }
 
     public void SaveLightlessCharaFile(string description, string filePath)
@@ -734,9 +737,9 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
         });
     }
 
-    internal void McdfSpawnApplyToGposeTarget()
+    internal Task McdfSpawnApplyToGposeTarget()
     {
-        UiBlockingComputation = Task.Run(async () =>
+        return UiBlockingComputation = Task.Run(async () =>
         {
             var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
             if (newActor == nint.Zero) return;
@@ -744,7 +747,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             if (actor is not { } target) return;
             await _dalamudUtilService.RunOnFrameworkThread(() => _gposeActors.SetTarget(target)).ConfigureAwait(false);
 
-            McdfApplyToTarget(target, spawnedByLightless: true);
+            await McdfApplyToTarget(target, spawnedByLightless: true).ConfigureAwait(false);
         });
     }
 
@@ -816,7 +819,8 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
     private async Task ApplyDataAsync(Guid applicationId, ActorIdentity actor, GameObjectHandler tempHandler,
         bool isSelf, bool autoRevert, bool spawnedByLightless,
-        CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData, CancellationToken token)
+        CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData,
+        CancellationToken token, bool releasePenumbraCollectionAfterApply = false)
     {
         Guid? cPlusId = null;
         Guid penumbraCollection = Guid.Empty;
@@ -865,6 +869,27 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                     ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
                     token)
                 .ConfigureAwait(false);
+
+            if (releasePenumbraCollectionAfterApply)
+            {
+                DataApplicationProgress = "Restoring actor Penumbra collection";
+                Logger.LogTrace("[{appId}] Releasing MCDF temporary collection", applicationId);
+                var removeResult = await _ipcManager.Penumbra
+                    .RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection, token)
+                    .ConfigureAwait(false);
+                if (removeResult is PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing)
+                {
+                    penumbraCollection = Guid.Empty;
+                }
+                else
+                {
+                    Logger.LogWarning(
+                        "[{appId}] Could not release MCDF temporary collection after apply: {result}",
+                        applicationId,
+                        removeResult);
+                }
+            }
+
             DataApplicationProgress = "Applying Customize+ data";
             Logger.LogTrace("[{appId}] Appplying C+ data", applicationId);
 

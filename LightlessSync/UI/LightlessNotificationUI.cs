@@ -33,9 +33,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private const float _bottomPadding = 2f;
     private const float _avatarSize = 54f;
     private const float _avatarGap = 10f;
-    private const float _glassBlurStrength = 2.5f;
-    private const float _glassNoiseOpacity = 0.12f;
-    private const float _glassBackgroundOpacity = 185f / 255f;
+    private const float _themedBackgroundOpacity = 185f / 255f;
     private const float _solidBackgroundOpacity = 0.95f;
 
     private readonly List<LightlessNotification> _notifications = [];
@@ -56,8 +54,8 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         _lightlessProfileManager = lightlessProfileManager;
         _imageAssets = imageAssets;
         Flags = ImGuiWindowFlags.NoDecoration |
-                ImGuiWindowFlags.NoMove | 
-                ImGuiWindowFlags.NoResize | 
+                ImGuiWindowFlags.NoMove |
+                ImGuiWindowFlags.NoResize |
                 ImGuiWindowFlags.NoSavedSettings |
                 ImGuiWindowFlags.NoFocusOnAppearing |
                 ImGuiWindowFlags.NoNav |
@@ -66,15 +64,15 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 ImGuiWindowFlags.NoTitleBar |
                 ImGuiWindowFlags.NoScrollbar |
                 ImGuiWindowFlags.NoFocusOnAppearing |
-                ImGuiWindowFlags.AlwaysAutoResize; 
-                
-                
+                ImGuiWindowFlags.AlwaysAutoResize;
+
+
         PositionCondition = ImGuiCond.Always;
         SizeCondition = ImGuiCond.FirstUseEver;
         IsOpen = false;
         RespectCloseHotkey = false;
         DisableWindowSounds = true;
-        
+
         Mediator.Subscribe<LightlessNotificationMessage>(this, HandleNotificationMessage);
         Mediator.Subscribe<LightlessNotificationDismissMessage>(this, HandleNotificationDismissMessage);
         Mediator.Subscribe<ClearAllNotificationsMessage>(this, HandleClearAllNotifications);
@@ -97,24 +95,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 _notifications.Add(notification);
                 _logger.LogTrace("Added new notification: {Title}", notification.Title);
             }
-            
+
             if (!IsOpen) IsOpen = true;
         }
     }
-    
+
     private void UpdateExistingNotification(LightlessNotification existing, LightlessNotification updated)
     {
         existing.Message = updated.Message;
         existing.Progress = updated.Progress;
         existing.ShowProgress = updated.ShowProgress;
         existing.Title = updated.Title;
-        
+
         // Reset the duration timer on every update for download notifications
         if (updated.Type == NotificationType.Download)
         {
             existing.CreatedAt = DateTime.UtcNow;
         }
-        
+
         _logger.LogTrace("Updated existing notification: {Title}", updated.Title);
     }
 
@@ -129,7 +127,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             }
         }
     }
-    
+
     public void ClearAllNotifications()
     {
         lock (_notificationLock)
@@ -140,13 +138,13 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             }
         }
     }
-    
+
     private static void StartOutAnimation(LightlessNotification notification)
     {
         notification.IsAnimatingOut = true;
         notification.IsAnimatingIn = false;
     }
-    
+
     private static bool ShouldRemoveNotification(LightlessNotification notification) =>
         notification.IsAnimatingOut && notification.AnimationProgress <= 0.01f;
 
@@ -166,17 +164,17 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             }
 
             var viewport = ImGui.GetMainViewport();
-            
+
             // Window auto-resizes based on content (AlwaysAutoResize flag)
             Position = CalculateWindowPosition(viewport);
             PositionCondition = ImGuiCond.Always;
-            
+
             DrawAllNotifications();
         }
 
         ImGui.PopStyleVar();
     }
-    
+
     private Vector2 CalculateWindowPosition(ImGuiViewportPtr viewport)
     {
         var corner = _configService.Current.NotificationCorner;
@@ -192,7 +190,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
         return new Vector2(posX, posY);
     }
-    
+
     private void DrawAllNotifications()
     {
         var startY = ImGui.GetCursorPosY();
@@ -214,7 +212,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         EnforceMaxNotificationLimit();
         UpdateAnimationsAndRemoveExpired(deltaTime);
     }
-    
+
     private void EnforceMaxNotificationLimit()
     {
         var maxNotifications = _configService.Current.MaxSimultaneousNotifications;
@@ -224,24 +222,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 .Where(n => !n.IsAnimatingOut)
                 .OrderBy(n => n.CreatedAt)
                 .FirstOrDefault();
-            
+
             if (oldestNotification != null)
             {
                 StartOutAnimation(oldestNotification);
             }
         }
     }
-    
+
     private void UpdateAnimationsAndRemoveExpired(float deltaTime)
     {
         UpdateTargetYPositions();
-        
+
         for (int i = _notifications.Count - 1; i >= 0; i--)
         {
             var notification = _notifications[i];
             UpdateNotificationAnimation(notification, deltaTime);
             UpdateNotificationYOffset(notification, deltaTime);
-            
+
             if (ShouldRemoveNotification(notification))
             {
                 _notifications.RemoveAt(i);
@@ -251,15 +249,15 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             }
         }
     }
-    
+
     private void UpdateTargetYPositions()
     {
         float currentY = 0f;
-        
+
         for (int i = 0; i < _notifications.Count; i++)
         {
             var notification = _notifications[i];
-            
+
             if (!_notificationTargetYOffsets.ContainsKey(notification.Id))
             {
                 _notificationTargetYOffsets[notification.Id] = currentY;
@@ -269,20 +267,20 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             {
                 _notificationTargetYOffsets[notification.Id] = currentY;
             }
-            
+
             currentY += CalculateNotificationHeight(notification) + _configService.Current.NotificationSpacing;
         }
     }
-    
+
     private void UpdateNotificationYOffset(LightlessNotification notification, float deltaTime)
     {
         if (!_notificationYOffsets.ContainsKey(notification.Id) || !_notificationTargetYOffsets.ContainsKey(notification.Id))
             return;
-        
+
         var current = _notificationYOffsets[notification.Id];
         var target = _notificationTargetYOffsets[notification.Id];
         var diff = target - current;
-        
+
         if (Math.Abs(diff) < 0.5f)
         {
             _notificationYOffsets[notification.Id] = target;
@@ -293,30 +291,30 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             _notificationYOffsets[notification.Id] = current + (diff * deltaTime * speed);
         }
     }
-    
+
     private void UpdateNotificationAnimation(LightlessNotification notification, float deltaTime)
     {
         if (notification.IsAnimatingIn && notification.AnimationProgress < 1f)
         {
-            notification.AnimationProgress = Math.Min(1f, 
+            notification.AnimationProgress = Math.Min(1f,
                 notification.AnimationProgress + deltaTime * _configService.Current.NotificationAnimationSpeed);
         }
         else if (notification.IsAnimatingOut && notification.AnimationProgress > 0f)
         {
-            notification.AnimationProgress = Math.Max(0f, 
+            notification.AnimationProgress = Math.Max(0f,
                 notification.AnimationProgress - deltaTime * _configService.Current.NotificationAnimationSpeed * _outAnimationSpeedMultiplier);
         }
         else if (!notification.IsAnimatingOut && !notification.IsDismissed)
         {
             notification.IsAnimatingIn = false;
-            
+
             if (notification.IsExpired)
             {
                 StartOutAnimation(notification);
             }
         }
     }
-    
+
     private Vector2 CalculateSlideOffset(float alpha)
     {
         var distance = (1f - alpha) * _slideAnimationDistance;
@@ -335,18 +333,18 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
         var notificationHeight = CalculateNotificationHeight(notification);
         var notificationWidth = _configService.Current.NotificationWidth;
-        
+
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        
-        using var child = ImRaii.Child($"notification_{notification.Id}", 
-            new Vector2(notificationWidth, notificationHeight), 
+
+        using var child = ImRaii.Child($"notification_{notification.Id}",
+            new Vector2(notificationWidth, notificationHeight),
             false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoBackground);
-            
+
         if (child.Success)
         {
             DrawNotificationContent(notification, alpha);
         }
-        
+
         ImGui.PopStyleVar();
     }
 
@@ -355,25 +353,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var drawList = ImGui.GetWindowDrawList();
         var windowPos = ImGui.GetWindowPos();
         var windowSize = ImGui.GetWindowSize();
-        
+
         var accentColor = GetNotificationAccentColor(notification.Type);
         var bgColor = CalculateBackgroundColor(notification, alpha, ImGui.IsWindowHovered(), accentColor);
         var accentColorWithAlpha = accentColor;
         accentColorWithAlpha.W *= alpha;
-        
+
         var cornerFlags = GetEdgeAwareCornerFlags();
 
         HandleClickToDismiss(notification);
-        DrawGlassBackdrop(drawList, windowPos, windowSize, alpha);
         DrawBackground(drawList, windowPos, windowSize, bgColor, cornerFlags);
         DrawDurationProgressBar(notification, alpha, windowPos, windowSize, drawList, accentColorWithAlpha);
-        
+
         // Draw download progress bar above duration bar for download notifications
         if (notification.Type == NotificationType.Download && notification.ShowProgress)
         {
             DrawDownloadProgressBar(notification, alpha, windowPos, windowSize, drawList);
         }
-        
+
         // Draw border last so it's always on top
         DrawBorder(drawList, windowPos, windowSize, accentColor, alpha, cornerFlags);
         DrawAvatar(notification, drawList, windowPos, windowSize, alpha, accentColor);
@@ -424,30 +421,30 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var profile = _lightlessProfileManager.GetLightlessUserProfile(notification.ProfileUser);
         return profile.ProfileImage.IsEmpty ? null : _imageAssets.GetTexture(profile.ProfileImage);
     }
-    
+
     private Vector4 CalculateBackgroundColor(LightlessNotification notification, float alpha, bool isHovered, Vector4 accentColor)
     {
-        var baseOpacity = MainStyle.ShouldUseTheme ? _glassBackgroundOpacity : _solidBackgroundOpacity;
+        var baseOpacity = MainStyle.ShouldUseTheme ? _themedBackgroundOpacity : _solidBackgroundOpacity;
         var finalOpacity = baseOpacity * alpha;
-        
+
         float boost = Luminance.ComputeHighlight(null, accentColor);
-        
+
         var baseBg = new Vector4(
-            30f/255f + boost,
-            30f/255f + boost,
-            30f/255f + boost,
+            30f / 255f + boost,
+            30f / 255f + boost,
+            30f / 255f + boost,
             finalOpacity
         );
-        
+
         if (!_notificationBackgrounds.ContainsKey(notification.Id))
         {
             _notificationBackgrounds[notification.Id] = baseBg;
         }
-        
+
         var currentBg = _notificationBackgrounds[notification.Id];
         var bgColor = Luminance.BackgroundContrast(null, accentColor, baseBg, ref currentBg);
         _notificationBackgrounds[notification.Id] = currentBg;
-        
+
         bgColor.W = finalOpacity;
         if (isHovered)
         {
@@ -458,42 +455,24 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
                 Math.Min(bgColor.W, 0.98f)
             );
         }
-        
+
         return bgColor;
     }
-    
+
     private void HandleClickToDismiss(LightlessNotification notification)
     {
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
         bool hovered = ImGui.IsMouseHoveringRect(pos, new Vector2(pos.X + size.X, pos.Y + size.Y));
 
-        if ((hovered || ImGui.IsWindowHovered()) && 
-            _configService.Current.DismissNotificationOnClick && 
-            notification.Actions.Count == 0 && 
+        if ((hovered || ImGui.IsWindowHovered()) &&
+            _configService.Current.DismissNotificationOnClick &&
+            notification.Actions.Count == 0 &&
             ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             notification.IsDismissed = true;
             StartOutAnimation(notification);
         }
-    }
-    
-    private static void DrawGlassBackdrop(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, float alpha)
-    {
-        if (!MainStyle.ShouldUseTheme
-            || ImGui.GetWindowViewport().ID != ImGui.GetMainViewport().ID)
-        {
-            return;
-        }
-
-        var rounding = _notificationRounding * ImGuiHelpers.GlobalScale;
-        ImGuiHelpers.PrependBlurBehind(
-            drawList,
-            windowPos,
-            windowPos + windowSize,
-            _glassBlurStrength * alpha,
-            rounding,
-            noiseOpacity: _glassNoiseOpacity * alpha);
     }
 
     private static void DrawBackground(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 bgColor, ImDrawFlags cornerFlags)
@@ -508,7 +487,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             cornerFlags
         );
     }
-    
+
     private static void DrawBorder(ImDrawListPtr drawList, Vector2 windowPos, Vector2 windowSize, Vector4 accentColor, float alpha, ImDrawFlags cornerFlags)
     {
         var scale = ImGuiHelpers.GlobalScale;
@@ -524,16 +503,16 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             borderThickness
         );
     }
-    
+
     private void DrawDurationProgressBar(LightlessNotification notification, float alpha, Vector2 windowPos, Vector2 windowSize, ImDrawListPtr drawList, Vector4 accentColor)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var progress = CalculateDurationProgress(notification);
         var progressWidth = _configService.Current.NotificationDurationBarWidth * scale;
-        
+
         var corner = _configService.Current.NotificationCorner;
         var isLeft = corner == NotificationCorner.Left;
-        
+
         // Vertical bar on the edge side (non-rounded side)
         float barX = isLeft ? windowPos.X : windowPos.X + windowSize.X - progressWidth;
         float progressHeight = windowSize.Y * (1f - progress);
@@ -546,13 +525,13 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             new Vector2(barX + progressWidth, windowPos.Y + windowSize.Y),
             ImGui.ColorConvertFloat4ToU32(bgColor)
         );
-        
+
         // Draw remaining duration (fills from bottom to top as time passes)
         if (progress < 1f)
         {
             var progressColor = accentColor;
             progressColor.W *= alpha;
-            
+
             drawList.AddRectFilled(
                 new Vector2(barX, windowPos.Y + progressHeight),
                 new Vector2(barX + progressWidth, windowPos.Y + windowSize.Y),
@@ -560,7 +539,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             );
         }
     }
-    
+
     private static void DrawDownloadProgressBar(LightlessNotification notification, float alpha, Vector2 windowPos, Vector2 windowSize, ImDrawListPtr drawList)
     {
         var scale = ImGuiHelpers.GlobalScale;
@@ -571,20 +550,20 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var progressWidth = windowSize.X * progress;
 
         DrawProgressBackground(drawList, windowPos, progressY, progressHeight, windowSize.X, progressBarColor, alpha);
-        
+
         if (progress > 0)
         {
             DrawProgressForeground(drawList, windowPos, progressY, progressHeight, progressWidth, progressBarColor, alpha);
         }
     }
-    
+
     private static float CalculateDurationProgress(LightlessNotification notification)
     {
         // Calculate duration timer progress
         var elapsed = DateTime.UtcNow - notification.CreatedAt;
         return Math.Min(1.0f, (float)(elapsed.TotalSeconds / notification.Duration.TotalSeconds));
     }
-    
+
     private static void DrawProgressBackground(ImDrawListPtr drawList, Vector2 windowPos, float progressY, float progressHeight, float windowWidth, Vector4 progressBarColor, float alpha)
     {
         var bgProgressColor = new Vector4(progressBarColor.X * 0.3f, progressBarColor.Y * 0.3f, progressBarColor.Z * 0.3f, 0.3f * alpha);
@@ -594,12 +573,12 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             ImGui.ColorConvertFloat4ToU32(bgProgressColor)
         );
     }
-    
+
     private static void DrawProgressForeground(ImDrawListPtr drawList, Vector2 windowPos, float progressY, float progressHeight, float progressWidth, Vector4 progressBarColor, float alpha)
     {
         var progressColor = progressBarColor;
         progressColor.W *= alpha;
-        
+
         drawList.AddRectFilled(
             new Vector2(windowPos.X, progressY),
             new Vector2(windowPos.X + progressWidth, progressY + progressHeight),
@@ -631,7 +610,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             DrawNotificationActions(notification, contentWidth, alpha);
         }
     }
-    
+
     private static void DrawTitleSeparator(Vector2 contentPos, float contentWidth, float titleHeight, Vector4 accentColor)
     {
         var drawList = ImGui.GetWindowDrawList();
@@ -639,14 +618,14 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var scale = ImGuiHelpers.GlobalScale;
         var separatorY = windowPos.Y + contentPos.Y + titleHeight + (2f * scale);
         var separatorHeight = 2f * scale;
-        
+
         drawList.AddRectFilled(
             new Vector2(windowPos.X + contentPos.X, separatorY),
             new Vector2(windowPos.X + contentPos.X + contentWidth, separatorY + separatorHeight),
             ImGui.ColorConvertFloat4ToU32(accentColor)
         );
     }
-    
+
     private static bool HasActions(LightlessNotification notification) =>
         notification.Actions.Count > 0;
 
@@ -657,27 +636,27 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPosY(bottomY);
         ImGui.SetCursorPosX(leftPad);
     }
-    
+
     private float DrawTitle(LightlessNotification notification, float contentWidth, float alpha)
     {
         var titleColor = new Vector4(1f, 1f, 1f, alpha);
         var titleText = FormatTitleText(notification);
-        
+
         using (ImRaii.PushColor(ImGuiCol.Text, titleColor))
         {
             return DrawWrappedText(titleText, contentWidth);
         }
     }
-    
+
     private string FormatTitleText(LightlessNotification notification)
     {
         if (!_configService.Current.ShowNotificationTimestamp)
             return notification.Title;
-            
+
         var timestamp = notification.CreatedAt.ToLocalTime().ToString("HH:mm:ss");
         return $"[{timestamp}] {notification.Title}";
     }
-    
+
     private static float DrawWrappedText(string text, float wrapWidth)
     {
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + wrapWidth);
@@ -687,16 +666,16 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         ImGui.PopTextWrapPos();
         return height;
     }
-    
+
     private static void DrawMessage(LightlessNotification notification, Vector2 contentPos, float contentWidth, float titleHeight, float alpha)
     {
         if (string.IsNullOrEmpty(notification.Message)) return;
-        
+
         var messagePos = contentPos + new Vector2(0f, titleHeight + _titleMessageSpacing);
         var messageColor = new Vector4(0.9f, 0.9f, 0.9f, alpha);
-        
+
         ImGui.SetCursorPos(messagePos);
-        
+
         using (ImRaii.PushColor(ImGuiCol.Text, messageColor))
         {
             DrawWrappedText(notification.Message, contentWidth);
@@ -706,12 +685,12 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private void DrawNotificationActions(LightlessNotification notification, float availableWidth, float alpha)
     {
         var buttonWidth = CalculateActionButtonWidth(notification.Actions.Count, availableWidth);
-        
+
         //_logger.LogTrace("Drawing {ActionCount} notification actions, buttonWidth: {ButtonWidth}, availableWidth: {AvailableWidth}", 
         //    notification.Actions.Count, buttonWidth, availableWidth);
-        
+
         var startX = ImGui.GetCursorPosX();
-        
+
         for (int i = 0; i < notification.Actions.Count; i++)
         {
             if (i > 0)
@@ -722,13 +701,13 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             DrawActionButton(notification.Actions[i], notification, alpha, buttonWidth);
         }
     }
-    
+
     private static float CalculateActionButtonWidth(int actionCount, float availableWidth)
     {
         var totalSpacing = (actionCount - 1) * _actionButtonSpacing;
         return (availableWidth - totalSpacing) / actionCount;
     }
-    
+
     private static void PositionActionButton(int index, float startX, float buttonWidth)
     {
         var xPosition = startX + index * (buttonWidth + _actionButtonSpacing);
@@ -738,23 +717,23 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
     private void DrawActionButton(LightlessNotificationAction action, LightlessNotification notification, float alpha, float buttonWidth)
     {
         //_logger.LogTrace("Drawing action button: {ActionId} - {ActionLabel}, width: {ButtonWidth}", action.Id, action.Label, buttonWidth);
-        
+
         var buttonColor = action.Color;
         buttonColor.W *= alpha;
-        
+
         var hoveredColor = buttonColor * 1.1f;
         hoveredColor.W = buttonColor.W;
-        
+
         var activeColor = buttonColor * 0.9f;
         activeColor.W = buttonColor.W;
-        
+
         using (ImRaii.PushColor(ImGuiCol.Button, buttonColor))
         using (ImRaii.PushColor(ImGuiCol.ButtonHovered, hoveredColor))
         using (ImRaii.PushColor(ImGuiCol.ButtonActive, activeColor))
         using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(1f, 1f, 1f, alpha)))
         {
             var buttonPressed = false;
-            
+
             if (action.Icon != FontAwesomeIcon.None)
             {
                 buttonPressed = DrawIconTextButton(action.Icon, action.Label, buttonWidth);
@@ -763,7 +742,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             {
                 buttonPressed = ImGui.Button(action.Label, new Vector2(buttonWidth, 0));
             }
-            
+
             if (!string.IsNullOrEmpty(action.Tooltip) && ImGui.IsItemHovered())
             {
                 ImGui.SetTooltip(action.Tooltip);
@@ -784,52 +763,52 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             }
         }
     }
-    
+
     private static bool DrawIconTextButton(FontAwesomeIcon icon, string text, float width)
     {
         var drawList = ImGui.GetWindowDrawList();
         ImGui.GetCursorScreenPos();
         var frameHeight = ImGui.GetFrameHeight();
-        
+
         Vector2 iconSize;
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             iconSize = ImGui.CalcTextSize(icon.ToIconString());
         }
-        
+
         var textSize = ImGui.CalcTextSize(text);
         var spacing = 3f * ImGuiHelpers.GlobalScale;
         var totalTextWidth = iconSize.X + spacing + textSize.X;
-        
+
         var buttonPressed = ImGui.InvisibleButton($"btn_{icon}_{text}", new Vector2(width, frameHeight));
-        
+
         var buttonMin = ImGui.GetItemRectMin();
         var buttonMax = ImGui.GetItemRectMax();
         var buttonSize = buttonMax - buttonMin;
-        
+
         var buttonColor = ImGui.GetColorU32(ImGuiCol.Button);
         if (ImGui.IsItemHovered())
             buttonColor = ImGui.GetColorU32(ImGuiCol.ButtonHovered);
         if (ImGui.IsItemActive())
             buttonColor = ImGui.GetColorU32(ImGuiCol.ButtonActive);
-        
+
         var scale = ImGuiHelpers.GlobalScale;
         drawList.AddRectFilled(buttonMin, buttonMax, buttonColor, _notificationRounding * scale * 0.5f);
-        
+
         var iconPos = buttonMin + new Vector2((buttonSize.X - totalTextWidth) / 2f, (buttonSize.Y - iconSize.Y) / 2f);
         var textPos = iconPos + new Vector2(iconSize.X + spacing, (iconSize.Y - textSize.Y) / 2f);
-        
+
         var textColor = ImGui.GetColorU32(ImGuiCol.Text);
-        
+
         // Draw icon
         using (ImRaii.PushFont(UiBuilder.IconFont))
         {
             drawList.AddText(iconPos, textColor, icon.ToIconString());
         }
-        
+
         // Draw text
         drawList.AddText(textPos, textColor, text);
-        
+
         return buttonPressed;
     }
 
@@ -838,16 +817,16 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
         var contentWidth = ContentWidthFor(notification, _configService.Current.NotificationWidth);
         var scale = ImGuiHelpers.GlobalScale;
         var height = _contentPaddingY;
-        
+
         height += CalculateTitleHeight(notification, contentWidth);
         height += _titleMessageSpacing;
         height += CalculateMessageHeight(notification, contentWidth);
-        
+
         if (notification.ShowProgress)
         {
             height += 12f;
         }
-        
+
         if (notification.Actions.Count > 0)
         {
             height += 8f * scale;
@@ -864,20 +843,20 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
 
         return Math.Clamp(height, _notificationMinHeight, _notificationMaxHeight);
     }
-    
+
     private float CalculateTitleHeight(LightlessNotification notification, float contentWidth)
     {
         var titleText = _configService.Current.ShowNotificationTimestamp
             ? $"[{notification.CreatedAt.ToLocalTime():HH:mm:ss}] {notification.Title}"
             : notification.Title;
-        
+
         return ImGui.CalcTextSize(titleText, true, contentWidth).Y;
     }
-    
+
     private static float CalculateMessageHeight(LightlessNotification notification, float contentWidth)
     {
         if (string.IsNullOrEmpty(notification.Message)) return 0f;
-        
+
         var messageHeight = ImGui.CalcTextSize(notification.Message, true, contentWidth).Y;
         return 4f + messageHeight;
     }
@@ -896,7 +875,7 @@ public class LightlessNotificationUi : WindowMediatorSubscriberBase
             _ => UIColors.Get("LightlessPurple")
         };
     }
-    
+
     private ImDrawFlags GetEdgeAwareCornerFlags()
     {
         var corner = _configService.Current.NotificationCorner;

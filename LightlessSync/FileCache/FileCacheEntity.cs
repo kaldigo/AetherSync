@@ -8,6 +8,7 @@ public class FileCacheEntity
 {
     private const long NullSize = long.MinValue;
     private long _compressedSize = NullSize;
+    private int _contentHashVerified;
     private long _lastModifiedDateTicks;
     private string _resolvedFilepath;
     private string _resolvedPathRoot;
@@ -83,6 +84,7 @@ public class FileCacheEntity
         get => _lastModifiedDateTicks;
         set => _lastModifiedDateTicks = value;
     }
+    internal bool ContentHashVerified => Volatile.Read(ref _contentHashVerified) != 0;
     public string PrefixedFilePath { get; init; }
     public string ResolvedFilepath
     {
@@ -125,4 +127,9 @@ public class FileCacheEntity
         Volatile.Write(ref _resolvedFilepath, null);
     }
 
+    internal void MarkContentHashVerified()
+        => Volatile.Write(ref _contentHashVerified, 1);
+
+    internal void ResetContentHashVerification()
+        => Volatile.Write(ref _contentHashVerified, 0);
 }

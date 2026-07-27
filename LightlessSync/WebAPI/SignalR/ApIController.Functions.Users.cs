@@ -20,7 +20,7 @@ public partial class ApiController
         List<UserData> visibleCharacters)
     {
         var recipients = new List<UserData>(visibleCharacters);
-        if (!IsConnected || !_runtimeCompatibility.FilterRecipients(recipients)) return false;
+        if (!IsConnected || recipients.Count == 0) return false;
 
         try
         {
@@ -465,7 +465,7 @@ public partial class ApiController
     private async Task<bool> TryPushPairSyncPayloadAsync<T>(string method, List<UserData> recipients, T payload)
         where T : notnull
     {
-        if (!_runtimeCompatibility.FilterRecipients(recipients))
+        if (recipients.Count == 0)
         {
             return false;
         }

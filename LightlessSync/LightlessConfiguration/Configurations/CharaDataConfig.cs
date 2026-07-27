@@ -6,6 +6,7 @@ public class CharaDataConfig : ILightlessConfiguration
 {
     public bool OpenLightlessHubOnGposeStart { get; set; } = false;
     public string LastSavedCharaDataLocation { get; set; } = string.Empty;
+    public bool ReleaseMcdfCollectionAfterApply { get; set; } = true;
     public Dictionary<string, CharaDataFavorite> FavoriteCodes { get; set; } = [];
     public bool DownloadMcdDataOnConnection { get; set; } = true;
     public int Version { get; set; } = 0;
