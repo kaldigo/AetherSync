@@ -62,7 +62,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private static readonly TimeSpan CheckpointDownloadIdleDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ManagedWatcherSuppressionLifetime = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ValidatedLookupCacheLifetime = TimeSpan.FromSeconds(4);
-    
+
     public string CacheFolder => _configService.Current.CacheFolder;
 
     private const string _compressedCacheExtension = ".llz4";
@@ -236,12 +236,14 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     [Flags]
     private enum FileCachePathResolveMode
     {
-        LookupOnly       = 0,
+        None = 0,
         ValidateExisting = 1 << 0,
-        CreateMissing    = 1 << 1,
+        CreateMissing = 1 << 1,
+        RefreshExisting = 1 << 2,
     }
 
-    public readonly record struct ValidationFailure(FileCacheEntity Entity, ValidationFailure.Reason FailureReason) {
+    public readonly record struct ValidationFailure(FileCacheEntity Entity, ValidationFailure.Reason FailureReason)
+    {
         public enum Reason { Missing, HashMismatch, Error }
     }
 
@@ -1017,7 +1019,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return output;
     }
 
-    public async Task<List<FileCacheEntity>> GetAllFileCachesByHashAsync(string hash, bool ignoreCacheEntries = false, bool validate = true,CancellationToken token = default)
+    public async Task<List<FileCacheEntity>> GetAllFileCachesByHashAsync(string hash, bool ignoreCacheEntries = false, bool validate = true, CancellationToken token = default)
     {
         hash = NormalizeHash(hash);
         var output = new List<FileCacheEntity>();
@@ -1477,6 +1479,37 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         _preferredMutableManagedPathsByHash.TryRemove(hash, out _);
     }
 
+    internal void InvalidateFileCachePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        var prefixedPath = NormalizeToPrefixedPath(path);
+        if (string.IsNullOrEmpty(prefixedPath)
+            || !_fileCacheIndex.TryGetByPath(prefixedPath, out var entry))
+        {
+            return;
+        }
+
+        entry.ResetContentHashVerification();
+        InvalidatePreferredEntryHints(entry.Hash);
+    }
+
+    internal void InvalidateExternalFileCacheVerification()
+    {
+        foreach (var entry in GetAllFileCaches())
+        {
+            if (!entry.IsCacheEntry)
+            {
+                entry.ResetContentHashVerification();
+            }
+        }
+
+        _validatedGeneralEntriesByHash.Clear();
+    }
+
     private ConcurrentDictionary<string, string> GetPreferredEntryHintDictionary(bool cacheOnly)
         => cacheOnly ? _preferredCacheEntriesByHash : _preferredGeneralEntriesByHash;
 
@@ -1543,13 +1576,16 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     }
 
     public Dictionary<string, FileCacheEntity?> LookupFileCachesByPaths(string[] paths)
-        => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.LookupOnly);
+        => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.None);
 
     public Dictionary<string, FileCacheEntity?> GetValidatedFileCachesByPaths(string[] paths)
         => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.ValidateExisting);
 
     public Dictionary<string, FileCacheEntity?> SyncFileCachesByPaths(string[] paths)
         => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.ValidateExisting | FileCachePathResolveMode.CreateMissing);
+
+    public Dictionary<string, FileCacheEntity?> RefreshFileCachesByPaths(string[] paths)
+        => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.CreateMissing | FileCachePathResolveMode.RefreshExisting);
 
     public Dictionary<string, FileCacheEntity?> GetFileCachesByPaths(string[] paths)
         => SyncFileCachesByPaths(paths);
@@ -1560,6 +1596,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         var seenNormalized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var validateExisting = mode.HasFlag(FileCachePathResolveMode.ValidateExisting);
         var createMissing = mode.HasFlag(FileCachePathResolveMode.CreateMissing);
+        var refreshExisting = mode.HasFlag(FileCachePathResolveMode.RefreshExisting);
 
         foreach (var originalPath in paths)
         {
@@ -1583,7 +1620,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
             if (_fileCacheIndex.TryGetByPath(normalized, out var existing))
             {
-                result[originalPath] = validateExisting ? GetValidatedFileCache(existing) : existing;
+                result[originalPath] = ResolveExistingFileCache(existing, validateExisting, refreshExisting);
                 continue;
             }
 
@@ -1598,7 +1635,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             {
                 if (_fileCacheIndex.TryGetByPath(normalized, out existing))
                 {
-                    result[originalPath] = validateExisting ? GetValidatedFileCache(existing) : existing;
+                    result[originalPath] = ResolveExistingFileCache(existing, validateExisting, refreshExisting);
                     continue;
                 }
 
@@ -1621,6 +1658,25 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         return result;
+    }
+
+    private FileCacheEntity? ResolveExistingFileCache(FileCacheEntity existing, bool validate, bool refresh)
+    {
+        if (!refresh)
+        {
+            return validate ? GetValidatedFileCache(existing) : existing;
+        }
+
+        if (!File.Exists(existing.ResolvedFilepath))
+        {
+            RemoveHashedFile(existing.Hash, existing.PrefixedFilePath);
+            return null;
+        }
+
+        RefreshFileMetadata(existing);
+        return _fileCacheIndex.TryGetByPath(existing.PrefixedFilePath, out var refreshed)
+            ? GetValidatedFileCache(refreshed)
+            : null;
     }
 
     public Dictionary<string, string> GetFileHashesByPaths(string[] paths)
@@ -1721,6 +1777,57 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
+    internal bool MoveFileCachePath(FileCacheEntity entry, string newPath)
+    {
+        var newPrefixedPath = NormalizeToPrefixedPath(newPath);
+        if (string.IsNullOrEmpty(newPrefixedPath)
+            || string.Equals(entry.PrefixedFilePath, newPrefixedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var replacement = new FileCacheEntity(
+            entry.Hash,
+            newPrefixedPath,
+            entry.LastModifiedTicks,
+            entry.Size,
+            entry.CompressedSize,
+            entry.ContentHash);
+        replacement = ReplacePathPrefixes(replacement);
+        if (entry.ContentHashVerified)
+        {
+            replacement.MarkContentHashVerified();
+        }
+
+        lock (_mutationSync)
+        {
+            if (!_fileCacheIndex.TryGetByPath(entry.PrefixedFilePath, out var current)
+                || !string.Equals(current.Hash, entry.Hash, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (_fileCacheIndex.TryGetByPath(newPrefixedPath, out var existing))
+            {
+                RemoveHashedFileInternal(
+                    existing.Hash,
+                    existing.PrefixedFilePath,
+                    removeDerivedFiles: false,
+                    persistMutation: true);
+            }
+
+            if (!_fileCacheIndex.ReplacePath(entry.PrefixedFilePath, replacement))
+            {
+                return false;
+            }
+
+            InvalidatePreferredEntryHints(entry.Hash);
+            MarkMutation(_mutationPersistenceService.AppendDelete(entry.Hash, entry.PrefixedFilePath));
+            MarkMutation(_mutationPersistenceService.AppendUpsert(replacement));
+            return true;
+        }
+    }
+
     private void RemoveHashedFileInternal(
         string hash,
         string prefixedFilePath,
@@ -1795,46 +1902,63 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     public FileCacheRefreshResult RefreshFileMetadata(FileCacheEntity fileCache, bool computeProperties = true)
     {
+        if (!computeProperties)
+        {
+            PersistFileCacheMetadata(fileCache);
+            return FileCacheRefreshResult.Unchanged;
+        }
+
+        var referenceHash = string.IsNullOrWhiteSpace(fileCache.EffectiveContentHash)
+            ? fileCache.LookupHash
+            : fileCache.EffectiveContentHash;
+        var algorithm = fileCache.PreservesLookupHashOnContentChange
+            ? Crypto.DetectAlgo(referenceHash)
+            : PrimaryFileHashAlgorithm;
+
+        if (!fileCache.IsCacheEntry)
+        {
+            if (!FileCacheHashService.TryComputeStableRawFileHash(fileCache.ResolvedFilepath, algorithm, out var snapshot))
+            {
+                _logger.LogDebug("Deferring file cache refresh while Penumbra file is changing: {Path}", fileCache.ResolvedFilepath);
+                RemoveHashedFile(fileCache.LookupHash, fileCache.PrefixedFilePath, removeDerivedFiles: false);
+                return FileCacheRefreshResult.ContentChangedExternalEntry;
+            }
+
+            return ApplyComputedFileMetadata(fileCache, snapshot);
+        }
+
+        var computedHash = Crypto.ComputeFileHash(fileCache.ResolvedFilepath, algorithm);
+        var fileInfo = new FileInfo(fileCache.ResolvedFilepath);
+        fileInfo.Refresh();
+        return ApplyComputedFileMetadata(
+            fileCache,
+            new(computedHash, fileInfo.LastWriteTimeUtc.Ticks, fileInfo.Length));
+    }
+
+    private FileCacheRefreshResult ApplyComputedFileMetadata(
+        FileCacheEntity fileCache,
+        FileCacheHashService.RawFileHashSnapshot snapshot)
+    {
         var oldHash = fileCache.LookupHash;
         var oldContentHash = fileCache.EffectiveContentHash;
-        var prefixedPath = fileCache.PrefixedFilePath;
-        var refreshedHash = oldHash;
-        var refreshedContentHash = oldContentHash;
-        var refreshedSize = fileCache.Size;
-        var refreshedCompressedSize = fileCache.CompressedSize;
-        var refreshedLastModifiedTicks = fileCache.LastModifiedTicks;
-        var contentChanged = false;
-        if (computeProperties)
-        {
-            var fi = new FileInfo(fileCache.ResolvedFilepath);
-            var referenceHash = string.IsNullOrWhiteSpace(oldContentHash) ? oldHash : oldContentHash;
-            var algo = fileCache.PreservesLookupHashOnContentChange
-                ? Crypto.DetectAlgo(referenceHash)
-                : PrimaryFileHashAlgorithm;
-            var computedHash = Crypto.ComputeFileHash(fileCache.ResolvedFilepath, algo);
-            contentChanged = !string.Equals(oldContentHash, computedHash, StringComparison.OrdinalIgnoreCase);
-            refreshedSize = fi.Length;
-            refreshedCompressedSize = null;
-            refreshedContentHash = computedHash;
-            if (!fileCache.PreservesLookupHashOnContentChange)
-            {
-                refreshedHash = computedHash;
-            }
-            refreshedLastModifiedTicks = fi.LastWriteTimeUtc.Ticks;
-        }
+        var computedHash = NormalizeHash(snapshot.Hash);
+        var contentChanged = !string.Equals(oldContentHash, computedHash, StringComparison.OrdinalIgnoreCase);
+        var refreshedHash = fileCache.PreservesLookupHashOnContentChange ? oldHash : computedHash;
 
         lock (_mutationSync)
         {
             var removeDerivedFiles = !string.Equals(oldHash, refreshedHash, StringComparison.OrdinalIgnoreCase);
-            RemoveHashedFileInternal(oldHash, prefixedPath, removeDerivedFiles, persistMutation: false);
+            RemoveHashedFileInternal(oldHash, fileCache.PrefixedFilePath, removeDerivedFiles, persistMutation: false);
             fileCache.Hash = refreshedHash;
-            fileCache.ContentHash = refreshedContentHash;
-            fileCache.Size = refreshedSize;
-            fileCache.CompressedSize = refreshedCompressedSize;
-            fileCache.LastModifiedTicks = refreshedLastModifiedTicks;
+            fileCache.ContentHash = computedHash;
+            fileCache.Size = snapshot.Length;
+            fileCache.CompressedSize = null;
+            fileCache.LastModifiedTicks = snapshot.LastModifiedTicks;
             AddHashedFileInternal(fileCache, persistMutation: false);
             MarkMutation(_mutationPersistenceService.AppendUpsert(fileCache));
         }
+
+        fileCache.MarkContentHashVerified();
 
         if (!contentChanged)
         {
@@ -1844,6 +1968,20 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return fileCache.PreservesLookupHashOnContentChange
             ? FileCacheRefreshResult.ContentChangedManagedEntry
             : FileCacheRefreshResult.ContentChangedExternalEntry;
+    }
+
+    private void PersistFileCacheMetadata(FileCacheEntity fileCache)
+    {
+        lock (_mutationSync)
+        {
+            RemoveHashedFileInternal(
+                fileCache.LookupHash,
+                fileCache.PrefixedFilePath,
+                removeDerivedFiles: false,
+                persistMutation: false);
+            AddHashedFileInternal(fileCache, persistMutation: false);
+            MarkMutation(_mutationPersistenceService.AppendUpsert(fileCache));
+        }
     }
 
     public (FileState State, FileCacheEntity FileCache) ValidateFileCacheEntity(FileCacheEntity fileCache)
@@ -1856,7 +1994,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return (FileState.RequireDeletion, fileCache);
         }
 
-        bool modifiedOnDisk = fi.LastWriteTimeUtc.Ticks != fileCache.LastModifiedTicks;
+        var modifiedOnDisk = HasFileMetadataChanged(fileCache, fi);
 
         // FileInfo.FullName preserves input case rather than reflecting on-disk case,
         // so we can't rely on it to detect case mismatches. Instead, check if the hash
@@ -2738,19 +2876,42 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     private FileCacheEntity? CreateFileCacheEntity(FileInfo fileInfo, string prefixedPath, string? hash = null, string? contentHash = null)
     {
-        hash = string.IsNullOrWhiteSpace(hash)
-            ? Crypto.ComputeFileHash(fileInfo.FullName, PrimaryFileHashAlgorithm)
-            : NormalizeHash(hash);
+        long lastModifiedTicks;
+        long length;
+        if (string.IsNullOrWhiteSpace(hash)
+            && prefixedPath.StartsWith(PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!FileCacheHashService.TryComputeStableRawFileHash(fileInfo.FullName, PrimaryFileHashAlgorithm, out var snapshot))
+            {
+                _logger.LogDebug("Deferring file cache entry while Penumbra file is changing: {Path}", fileInfo.FullName);
+                return null;
+            }
+
+            hash = NormalizeHash(snapshot.Hash);
+            lastModifiedTicks = snapshot.LastModifiedTicks;
+            length = snapshot.Length;
+        }
+        else
+        {
+            hash = string.IsNullOrWhiteSpace(hash)
+                ? Crypto.ComputeFileHash(fileInfo.FullName, PrimaryFileHashAlgorithm)
+                : NormalizeHash(hash);
+            fileInfo.Refresh();
+            lastModifiedTicks = fileInfo.LastWriteTimeUtc.Ticks;
+            length = fileInfo.Length;
+        }
+
         contentHash = string.IsNullOrWhiteSpace(contentHash) ? hash : NormalizeHash(contentHash);
-        var entity = new FileCacheEntity(hash, prefixedPath, fileInfo.LastWriteTimeUtc.Ticks, fileInfo.Length, contentHash: contentHash);
+        var entity = new FileCacheEntity(hash, prefixedPath, lastModifiedTicks, length, contentHash: contentHash);
+        entity.MarkContentHashVerified();
         entity = ReplacePathPrefixes(entity);
         lock (_mutationSync)
         {
             AddHashedFileInternal(entity, persistMutation: true);
         }
-        
+
         var result = GetFileCacheByPath(fileInfo.FullName);
-        
+
         return result;
     }
 
@@ -2790,7 +2951,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return null;
         }
 
-        if (!File.Exists(fileCache.ResolvedFilepath))
+        var fileInfo = new FileInfo(fileCache.ResolvedFilepath);
+        if (!fileInfo.Exists)
         {
             RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
             return null;
@@ -2801,14 +2963,79 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return null;
         }
 
-        if (File.GetLastWriteTimeUtc(fileCache.ResolvedFilepath).Ticks != fileCache.LastModifiedTicks)
+        if (HasFileMetadataChanged(fileCache, fileInfo))
         {
             var refreshResult = RefreshFileMetadata(fileCache);
             if (refreshResult == FileCacheRefreshResult.ContentChangedExternalEntry)
                 return null;
         }
 
+        if (!fileCache.IsCacheEntry && !fileCache.ContentHashVerified)
+        {
+            return VerifyExternalFileCache(fileCache);
+        }
+
         return fileCache;
+    }
+
+    private static bool HasFileMetadataChanged(FileCacheEntity fileCache, FileInfo fileInfo)
+        => fileInfo.LastWriteTimeUtc.Ticks != fileCache.LastModifiedTicks
+            || fileCache.Size is { } indexedSize && fileInfo.Length != indexedSize;
+
+    private FileCacheEntity? VerifyExternalFileCache(FileCacheEntity fileCache)
+    {
+        var pathLock = GetKeyStripe(_pathLocks, fileCache.PrefixedFilePath);
+        lock (pathLock)
+        {
+            if (!_fileCacheIndex.TryGetByPath(fileCache.PrefixedFilePath, out var current)
+                || !string.Equals(current.Hash, fileCache.Hash, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (current.ContentHashVerified)
+            {
+                return current;
+            }
+
+            try
+            {
+                var algorithm = Crypto.DetectAlgo(current.EffectiveContentHash);
+                if (!FileCacheHashService.TryComputeStableRawFileHash(current.ResolvedFilepath, algorithm, out var snapshot))
+                {
+                    _logger.LogDebug("Deferring file cache verification while Penumbra file is changing: {Path}", current.ResolvedFilepath);
+                    RemoveHashedFile(current.Hash, current.PrefixedFilePath, removeDerivedFiles: false);
+                    return null;
+                }
+
+                if (string.Equals(snapshot.Hash, current.EffectiveContentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (current.LastModifiedTicks != snapshot.LastModifiedTicks
+                        || current.Size != snapshot.Length)
+                    {
+                        ApplyComputedFileMetadata(current, snapshot);
+                    }
+                    else
+                    {
+                        current.MarkContentHashVerified();
+                    }
+
+                    return current;
+                }
+
+                _logger.LogWarning(
+                    "Penumbra file {Path} no longer matches cached hash {Hash}; updating its file cache entry",
+                    current.ResolvedFilepath,
+                    current.Hash);
+                ApplyComputedFileMetadata(current, snapshot);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not verify Penumbra file {Path}", current.ResolvedFilepath);
+                return null;
+            }
+        }
     }
 
     private bool TryRemoveAscfDecodedAsWrappedLz4CacheEntry(FileCacheEntity fileCache)
@@ -3199,24 +3426,24 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             switch (operation.Type)
             {
                 case FileCacheMutationType.Upsert:
-                {
-                    var entity = operation.Entity;
-                    if (entity is null)
                     {
-                        continue;
-                    }
+                        var entity = operation.Entity;
+                        if (entity is null)
+                        {
+                            continue;
+                        }
 
-                    var normalizedPath = NormalizePrefixedPathKey(entity.PrefixedFilePath);
-                    if (_fileCacheIndex.TryGetByPath(normalizedPath, out var existingByPath))
-                    {
-                        RemoveHashedFileInternal(existingByPath.Hash, existingByPath.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false, notificationBatch);
-                    }
+                        var normalizedPath = NormalizePrefixedPathKey(entity.PrefixedFilePath);
+                        if (_fileCacheIndex.TryGetByPath(normalizedPath, out var existingByPath))
+                        {
+                            RemoveHashedFileInternal(existingByPath.Hash, existingByPath.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false, notificationBatch);
+                        }
 
-                    AddHashedFileInternal(ReplacePathPrefixes(entity), persistMutation: false, notificationBatch, invalidateLookupHints: false);
-                    applied++;
-                    notificationBatch.CompleteWithDirty();
-                    break;
-                }
+                        AddHashedFileInternal(ReplacePathPrefixes(entity), persistMutation: false, notificationBatch, invalidateLookupHints: false);
+                        applied++;
+                        notificationBatch.CompleteWithDirty();
+                        break;
+                    }
                 case FileCacheMutationType.Delete:
                     RemoveHashedFileInternal(operation.Hash, operation.PrefixedFilePath, removeDerivedFiles: false, persistMutation: false, notificationBatch);
                     applied++;

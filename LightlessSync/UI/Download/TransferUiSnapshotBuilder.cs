@@ -1,5 +1,3 @@
-using LightlessSync.PlayerData.Handlers;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.UI;
@@ -7,12 +5,10 @@ namespace LightlessSync.UI;
 internal sealed class TransferUiSnapshotBuilder
 {
     private readonly DownloadUiState _downloadUiState;
-    private readonly PairManager _pairManager;
 
-    public TransferUiSnapshotBuilder(DownloadUiState downloadUiState, PairManager pairManager)
+    public TransferUiSnapshotBuilder(DownloadUiState downloadUiState)
     {
         _downloadUiState = downloadUiState;
-        _pairManager = pairManager;
     }
 
     public DownloadUiTransferSnapshot Build(double now)
@@ -25,17 +21,8 @@ internal sealed class TransferUiSnapshotBuilder
 
         var entries = new List<DownloadUiTransferEntry>();
         var activeDownloadKeys = new HashSet<string>(StringComparer.Ordinal);
-        var totalFiles = 0;
-        var transferredFiles = 0;
-        long totalBytes = 0;
-        long transferredBytes = 0;
+        var metrics = new DownloadUiTransferMetrics();
         var totalSpeedBytesPerSecond = 0d;
-        var totalDlSlot = 0;
-        var totalDlQueue = 0;
-        var totalDlProg = 0;
-        var totalDlDecomp = 0;
-        var totalDlComplete = 0;
-        var totalDlServer = 0;
 
         foreach (var transfer in _downloadUiState.EnumerateDownloads())
         {
@@ -47,17 +34,8 @@ internal sealed class TransferUiSnapshotBuilder
 
             entries.Add(entry);
             activeDownloadKeys.Add(entry.DownloadKey);
-            totalFiles += entry.TotalFiles;
-            transferredFiles += entry.TransferredFiles;
-            totalBytes += entry.TotalBytes;
-            transferredBytes += entry.TransferredBytes;
+            metrics.Add(entry.Metrics);
             totalSpeedBytesPerSecond += entry.SpeedBytesPerSecond;
-            totalDlSlot += entry.DlSlot;
-            totalDlQueue += entry.DlQueue;
-            totalDlProg += entry.DlProg;
-            totalDlDecomp += entry.DlDecomp;
-            totalDlComplete += entry.DlComplete;
-            totalDlServer += entry.DlServer;
         }
 
         _downloadUiState.CleanupStaleSpeedTrackers(activeDownloadKeys);
@@ -75,20 +53,7 @@ internal sealed class TransferUiSnapshotBuilder
                 : StringComparer.Ordinal.Compare(left.DownloadKey, right.DownloadKey);
         });
 
-        return new DownloadUiTransferSnapshot(
-            entries,
-            totalFiles,
-            transferredFiles,
-            totalBytes,
-            transferredBytes,
-            totalSpeedBytesPerSecond,
-            totalDlSlot,
-            totalDlQueue,
-            totalDlProg,
-            totalDlDecomp,
-            totalDlComplete,
-            totalDlServer
-        );
+        return new DownloadUiTransferSnapshot(entries, metrics, totalSpeedBytesPerSecond);
     }
 
     private DownloadUiTransferEntry? BuildEntry(
@@ -102,17 +67,8 @@ internal sealed class TransferUiSnapshotBuilder
             return null;
         }
 
-        var dlSlot = 0;
-        var dlQueue = 0;
-        var dlProg = 0;
-        var dlDecomp = 0;
-        var dlComplete = 0;
-        var dlServer = 0;
+        var metrics = new DownloadUiTransferMetrics();
         DateTime? minServerRetryAt = null;
-        long fallbackTotalBytes = 0;
-        var fallbackTotalFiles = 0;
-        long transferredBytes = 0;
-        var transferredFiles = 0;
         var hasStatus = false;
 
         foreach (var entry in transfer.Statuses)
@@ -124,38 +80,12 @@ internal sealed class TransferUiSnapshotBuilder
             }
 
             hasStatus = true;
-
-            switch (fileStatus.DownloadStatus)
+            metrics.Add(fileStatus);
+            if (fileStatus.DownloadStatus == DownloadStatus.WaitingForServer
+                && fileStatus.RetryAtUtc is { } retryAt
+                && (minServerRetryAt is null || retryAt < minServerRetryAt))
             {
-                case DownloadStatus.Initializing:
-                case DownloadStatus.WaitingForQueue:
-                    dlQueue++;
-                    break;
-                case DownloadStatus.WaitingForSlot:
-                    dlSlot++;
-                    break;
-                case DownloadStatus.WaitingForServer:
-                    dlServer++;
-                    if (fileStatus.RetryAtUtc is { } retryAt && (minServerRetryAt is null || retryAt < minServerRetryAt))
-                        minServerRetryAt = retryAt;
-                    break;
-                case DownloadStatus.Downloading:
-                    dlProg++;
-                    break;
-                case DownloadStatus.Decompressing:
-                    dlDecomp++;
-                    break;
-                case DownloadStatus.Completed:
-                    dlComplete++;
-                    break;
-            }
-
-            fallbackTotalBytes += fileStatus.TotalBytes;
-            fallbackTotalFiles += fileStatus.TotalFiles;
-            transferredBytes += fileStatus.TransferredBytes;
-            if (fileStatus.DownloadStatus == DownloadStatus.Decompressing || fileStatus.TransferredBytes >= fileStatus.TotalBytes)
-            {
-                transferredFiles++;
+                minServerRetryAt = retryAt;
             }
         }
 
@@ -165,12 +95,8 @@ internal sealed class TransferUiSnapshotBuilder
             return null;
         }
 
-        var (totalFiles, totalBytes) = _downloadUiState.TryGetInitialTotals(downloadKey, out var totals)
-            ? totals
-            : (fallbackTotalFiles, fallbackTotalBytes);
-
-        var speedBytesPerSecond = _downloadUiState.UpdateSpeed(downloadKey, now, transferredBytes, totalBytes);
-        var handler = ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
+        var speedBytesPerSecond = _downloadUiState.UpdateSpeed(downloadKey, now, metrics.NetworkBytes, metrics.TotalBytes);
+        var handler = _downloadUiState.ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
 
         int? serverRetrySeconds = minServerRetryAt is { } retryDeadline
             ? (int)Math.Ceiling(Math.Max(0d, (retryDeadline - DateTime.UtcNow).TotalSeconds))
@@ -181,28 +107,9 @@ internal sealed class TransferUiSnapshotBuilder
             transfer.OwnerKey,
             handler,
             transfer.Name,
-            totalFiles,
-            transferredFiles,
-            totalBytes,
-            transferredBytes,
+            metrics,
             speedBytesPerSecond,
-            dlSlot,
-            dlQueue,
-            dlProg,
-            dlDecomp,
-            dlComplete,
-            dlServer,
             serverRetrySeconds
         );
-    }
-
-    private GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
-    {
-        if (!string.IsNullOrWhiteSpace(ownerKey))
-        {
-            return _pairManager.GetActiveGameObjectHandler(ownerKey) ?? fallback;
-        }
-
-        return fallback;
     }
 }

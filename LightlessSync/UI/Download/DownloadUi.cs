@@ -1,7 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
@@ -18,7 +17,6 @@ internal partial class DownloadUi : WindowMediatorSubscriberBase
     private readonly DownloadUiNotificationController _notificationController;
     private readonly DownloadUiState _downloadUiState;
     private readonly FileUploadManager _fileTransferManager;
-    private readonly PairManager _pairManager;
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly TransferUiSnapshotBuilder _transferUiSnapshotBuilder;
     private readonly UiSharedService _uiShared;
@@ -30,7 +28,6 @@ internal partial class DownloadUi : WindowMediatorSubscriberBase
         DalamudUtilService dalamudUtilService,
         LightlessConfigService configService,
         PairProcessingLimiter pairProcessingLimiter,
-        PairManager pairManager,
         FileUploadManager fileTransferManager,
         LightlessMediator mediator,
         UiSharedService uiShared,
@@ -43,7 +40,6 @@ internal partial class DownloadUi : WindowMediatorSubscriberBase
         _dalamudUtilService = dalamudUtilService;
         _configService = configService;
         _pairProcessingLimiter = pairProcessingLimiter;
-        _pairManager = pairManager;
         _fileTransferManager = fileTransferManager;
         _uiShared = uiShared;
         _downloadUiState = downloadUiState;

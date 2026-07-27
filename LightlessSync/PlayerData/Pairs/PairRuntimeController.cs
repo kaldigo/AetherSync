@@ -56,11 +56,6 @@ internal sealed class PairRuntimeController
     {
         get
         {
-            if (!_pair.CanSync)
-            {
-                return false;
-            }
-
             var slot = Volatile.Read(ref _currentSlot);
             return slot is { Ready: true, Retiring: false };
         }
@@ -172,12 +167,6 @@ internal sealed class PairRuntimeController
 
     public bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
     {
-        if (!_pair.CanSync)
-        {
-            lease = default;
-            return false;
-        }
-
         var slot = Volatile.Read(ref _currentSlot);
         if (slot is not { Ready: true, Retiring: false } || slot.Initializing)
         {
@@ -192,8 +181,7 @@ internal sealed class PairRuntimeController
 
         // Interlocked.Increment is a full fence. If the slot got retired between the
         // first check and the increment, that should be visible now, so check it.
-        if (!_pair.CanSync
-            || slot.Retiring
+        if (slot.Retiring
             || !ReferenceEquals(Volatile.Read(ref _currentSlot), slot))
         {
             // If it was retired, we need to undo the increment we did above.
@@ -302,11 +290,6 @@ internal sealed class PairRuntimeController
         PairRuntimeSlot? slot;
         lock (_lock)
         {
-            if (!_pair.CanSync)
-            {
-                return false;
-            }
-
             if (_currentSlot is { Ready: true, Retiring: false })
             {
                 return true;
@@ -352,7 +335,6 @@ internal sealed class PairRuntimeController
         {
             lock (_lock)
             {
-                initialized &= _pair.CanSync;
                 slot.Initializing = false;
                 if (ReferenceEquals(_currentSlot, slot))
                 {
@@ -504,7 +486,7 @@ internal sealed class PairRuntimeController
         {
             lock (_lock)
             {
-                if (!ReferenceEquals(_currentSlot, slot) || !_pair.CanSync)
+                if (!ReferenceEquals(_currentSlot, slot))
                 {
                     return false;
                 }

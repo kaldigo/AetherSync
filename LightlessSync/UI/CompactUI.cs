@@ -12,7 +12,6 @@ using LightlessSync.Services;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.CommunityBoard;
@@ -90,7 +89,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly LightlessMediator _lightlessMediator;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfig;
     private readonly PairUiService _pairUiService;
-    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TagHandler _tagHandler;
     private readonly ITextureProvider _textureProvider;
@@ -191,8 +189,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         ModelProcessingQueue modelProcessingQueue,
         ITextureProvider textureProvider,
         OAuth2StatusPanel oauthPanel,
-        OAuth2StateService oauthState,
-        RuntimeCompatibilityService runtimeCompatibility)
+        OAuth2StateService oauthState)
         : base(logger, mediator, "###LightlessSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
@@ -201,7 +198,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _configService = configService;
         _apiController = apiController;
         _pairUiService = pairUiService;
-        _runtimeCompatibility = runtimeCompatibility;
         _serverManager = serverManager;
         _fileTransferManager = fileTransferManager;
         _tagHandler = tagHandler;
@@ -1473,17 +1469,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             drewBanner = true;
         }
 
-        if (TryCreateCompactRuntimeCompatibilityBannerContent(out var compatibilityBanner))
-        {
-            if (drewBanner)
-            {
-                ImGuiHelpers.ScaledDummy(CompactWarningBannerSpacing);
-            }
-
-            DrawCompactWarningBanner(compatibilityBanner);
-            drewBanner = true;
-        }
-
         return drewBanner;
     }
 
@@ -1531,23 +1516,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             "compact-warning-dependencies",
             "MISSING ESSENTIAL PLUGINS",
             $"One or more plugins essential for Lightless operation are unavailable. Enable or update: {missingList}.",
-            UIColors.Get("DimRed"));
-        return true;
-    }
-
-    private bool TryCreateCompactRuntimeCompatibilityBannerContent(out BannerContent content)
-    {
-        var reason = _runtimeCompatibility.SuspensionReason;
-        if (string.IsNullOrWhiteSpace(reason))
-        {
-            content = default;
-            return false;
-        }
-
-        content = new BannerContent(
-            "compact-warning-runtime-compatibility",
-            "SYNCING PAUSED",
-            $"Synced appearances are paused: {reason}.",
             UIColors.Get("DimRed"));
         return true;
     }

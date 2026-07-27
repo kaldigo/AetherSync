@@ -13,7 +13,6 @@ using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -278,7 +277,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly LightlessConfigService _configService;
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly ActorObjectService _actorObjectService;
-    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly IContextMenu _contextMenu;
     private readonly BlacklistService? _blacklist;
     private readonly PairRuntimeRegistry _runtimeRegistry = new();
@@ -318,7 +316,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ActorObjectService actorObjectService,
         IContextMenu contextMenu,
         LightlessMediator mediator,
-        RuntimeCompatibilityService runtimeCompatibility,
         BlacklistService? blacklist = null) : base(logger, mediator)
     {
         _pairFactory = pairFactory;
@@ -326,7 +323,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         _configService = configService;
         _serverConfigurationManager = serverConfigurationManager;
         _actorObjectService = actorObjectService;
-        _runtimeCompatibility = runtimeCompatibility;
         _contextMenu = contextMenu;
         _blacklist = blacklist;
 
@@ -394,21 +390,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         ClearQueuedRuntimeActivations();
         _pendingInboundUpdates.Clear();
-    }
-
-    internal void DeactivatePairRuntime(Pair pair)
-    {
-        var uid = pair.UserData.UID;
-        _pendingInboundUpdates.Remove(uid);
-        _pendingFrameworkRuntimeActivationSet.TryRemove(uid, out _);
-        _runtimeRegistry.ClearRuntime(pair);
-    }
-
-    internal void PublishRuntimeStateChanged()
-    {
-        Mediator.Publish(new VisibilityChange());
-        Mediator.Publish(new RefreshUiMessage());
-        ScheduleCollectionRefreshNotifications();
     }
 
     internal Pair? GetPairByUID(string uid)
@@ -497,29 +478,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     Logger.LogWarning(ex, "Failed cleaning up pair runtime for {uid} during {reason}", pair.UserData.UID, reason);
                 }
             }).ConfigureAwait(false);
-    }
-
-    internal Pair? GetPairForRuntimeCleanup(string uid)
-    {
-        lock (_registryStateLock)
-        {
-            if (_registryState.PairsByUid.TryGetValue(uid, out var pair))
-            {
-                return pair;
-            }
-
-            return _retiredPairsByUid.TryGetValue(uid, out var retired) ? retired.Pair : null;
-        }
-    }
-
-    internal Pair? GetPairForRuntimeCleanupByIdent(string ident)
-    {
-        if (_runtimeRegistry.TryGetOnlinePairByIdent(ident, out var pair))
-        {
-            return pair;
-        }
-
-        return SnapshotPairsForRuntimeCleanup().FirstOrDefault(candidate => candidate.MatchesKnownIdent(ident));
     }
 
     private bool ContainsPair(UserData user)
@@ -1156,12 +1114,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     internal void ReceiveInboundUpdate(PairReceivedUpdate update)
     {
-        if (!_runtimeCompatibility.CanSync(update.User.UID))
-        {
-            _pendingInboundUpdates.Remove(update.User.UID);
-            return;
-        }
-
         if (!TryGetPair(update.User, out var pair))
         {
             _pendingInboundUpdates.Buffer(update.User, update, GetInboundUpdateBufferReason(update.UpdateType));
@@ -1573,14 +1525,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void ReapplyPairData()
     {
-        if (_runtimeCompatibility.IsSyncSuspended)
-        {
-            Logger.LogDebug("Skipping pair reapply while runtime compatibility is suspended");
-            return;
-        }
-
         var activePairs = _runtimeRegistry.ActivePairsSnapshot
-            .Where(pair => pair.HasReceivedState && pair.CanSync)
+            .Where(pair => pair.HasReceivedState)
             .ToArray();
 
         if (activePairs.Length == 0)
@@ -1617,12 +1563,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void FlushPendingInboundUpdates(Pair pair)
     {
-        if (!pair.CanSync)
-        {
-            _pendingInboundUpdates.Remove(pair.UserData.UID);
-            return;
-        }
-
         if (!_pendingInboundUpdates.TryDrain(pair.UserData.UID, out var updates) || updates.Count == 0)
         {
             return;
@@ -2533,11 +2473,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void TryActivatePairRuntimeByHash(string? hashedContentId, nint address)
     {
-        if (_runtimeCompatibility.IsSyncSuspended)
-        {
-            return;
-        }
-
         if (string.IsNullOrWhiteSpace(hashedContentId))
         {
             return;
@@ -2789,11 +2724,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private bool ShouldActivatePairRuntime(Pair pair)
     {
-        if (!pair.CanSync)
-        {
-            return false;
-        }
-
         if (_actorObjectService.DrawHooksActive)
         {
             return _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out var descriptor)
@@ -2807,11 +2737,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private bool TryActivatePairRuntime(Pair pair)
     {
-        if (!pair.CanSync)
-        {
-            return false;
-        }
-
         if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
         {
             return false;
@@ -2829,11 +2754,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private void QueuePairRuntimeActivation(Pair pair)
     {
         var uid = pair.UserData.UID;
-        if (!pair.CanSync)
-        {
-            return;
-        }
-
         if (_pendingFrameworkRuntimeActivationSet.TryAdd(uid, 0))
         {
             _pendingFrameworkRuntimeActivations.Enqueue(uid);
@@ -2842,12 +2762,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void ProcessQueuedRuntimeActivations()
     {
-        if (_runtimeCompatibility.IsSyncSuspended)
-        {
-            ClearQueuedRuntimeActivations();
-            return;
-        }
-
         for (var i = 0; i < RuntimeActivationsPerDelayedUpdate; i++)
         {
             if (!_pendingFrameworkRuntimeActivations.TryDequeue(out var uid))
@@ -2873,8 +2787,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             try
             {
                 if (TryActivatePairRuntime(pair)
-                    && !pair.IsEffectivelyPaused
-                    && pair.CanSync)
+                    && !pair.IsEffectivelyPaused)
                 {
                     pair.ApplyLastReceivedData(forced: true);
                 }

@@ -1,17 +1,21 @@
 ﻿namespace LightlessSync.WebAPI.Files.Models;
 
-public class FileDownloadStatus
+using TransferStatus = LightlessSync.WebAPI.Files.Models.DownloadStatus;
+
+public sealed class FileDownloadStatus
 {
     private int _downloadStatus;
     private long _totalBytes;
     private int _totalFiles;
     private long _transferredBytes;
+    private long _networkBytes;
     private int _transferredFiles;
+    private int _processedFiles;
     private long _retryAtUtcTicks;
 
-    public DownloadStatus DownloadStatus
+    public TransferStatus DownloadStatus
     {
-        get => (DownloadStatus)Volatile.Read(ref _downloadStatus);
+        get => (TransferStatus)Volatile.Read(ref _downloadStatus);
         set => Volatile.Write(ref _downloadStatus, (int)value);
     }
 
@@ -47,13 +51,45 @@ public class FileDownloadStatus
         set => Interlocked.Exchange(ref _transferredBytes, value);
     }
 
+    public long NetworkBytes => Interlocked.Read(ref _networkBytes);
+
     public int TransferredFiles
     {
         get => Volatile.Read(ref _transferredFiles);
         set => Volatile.Write(ref _transferredFiles, value);
     }
 
-    public void AddTransferredBytes(long delta) => Interlocked.Add(ref _transferredBytes, delta);
+    public int ProcessedFiles => Volatile.Read(ref _processedFiles);
 
-    public void SetTransferredFiles(int files) => Volatile.Write(ref _transferredFiles, files);
+    public void BeginTransfer(long transferredBytes, long? totalBytes = null)
+    {
+        if (totalBytes is > 0)
+            TotalBytes = totalBytes.Value;
+
+        TransferredBytes = Math.Max(0, transferredBytes);
+    }
+
+    public void AddTransferredBytes(long delta)
+    {
+        if (delta <= 0)
+            return;
+
+        Interlocked.Add(ref _transferredBytes, delta);
+        Interlocked.Add(ref _networkBytes, delta);
+    }
+
+    public void CompleteTransfer(long totalBytes)
+    {
+        var completedBytes = Math.Max(0, totalBytes);
+        TotalBytes = completedBytes;
+        TransferredBytes = completedBytes;
+    }
+
+    public void BeginProcessing()
+    {
+        Volatile.Write(ref _processedFiles, 0);
+        DownloadStatus = TransferStatus.Decompressing;
+    }
+
+    public void MarkFileProcessed() => Interlocked.Increment(ref _processedFiles);
 }

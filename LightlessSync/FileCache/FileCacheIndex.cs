@@ -273,6 +273,31 @@ internal sealed class FileCacheIndex : IDisposable
         }
     }
 
+    public bool ReplacePath(string oldPath, FileCacheEntity replacement)
+    {
+        _lock.EnterWriteLock();
+        try
+        {
+            if (!_idByPath.TryGetValue(oldPath, out var id)
+                || _entries[id] is not { } existing
+                || !string.Equals(existing.Hash, replacement.Hash, StringComparison.OrdinalIgnoreCase)
+                || _idByPath.ContainsKey(replacement.PrefixedFilePath))
+            {
+                return false;
+            }
+
+            ShareHash(replacement, existing.Hash);
+            _idByPath.Remove(oldPath);
+            _idByPath.Add(replacement.PrefixedFilePath, id);
+            _entries[id] = replacement;
+            return true;
+        }
+        finally
+        {
+            _lock.ExitWriteLock();
+        }
+    }
+
     public void Clear()
         => PrepareForLoad(0);
 

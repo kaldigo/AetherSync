@@ -10,7 +10,6 @@ using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
@@ -71,7 +70,6 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private readonly DalamudUtilService _dalamudUtil;
     private readonly HubFactory _hubFactory;
     private readonly PairManager _pairManager;
-    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly PairPauseService _pauseService;
     private readonly ServerConfigurationManager _serverManager;
     private readonly TokenProvider _tokenProvider;
@@ -114,14 +112,13 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     private event Action<ChatMessageDto>? ChatMessageReceived;
 
     public ApiController(ILogger<ApiController> logger, HubFactory hubFactory, DalamudUtilService dalamudUtil,
-        PairManager pairManager, RuntimeCompatibilityService runtimeCompatibility, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
+        PairManager pairManager, PairPauseService pauseService, ServerConfigurationManager serverManager, LightlessMediator mediator,
         TokenProvider tokenProvider, LightlessConfigService lightlessConfigService,
         NotificationService lightlessNotificationService) : base(logger, mediator)
     {
         _hubFactory = hubFactory;
         _dalamudUtil = dalamudUtil;
         _pairManager = pairManager;
-        _runtimeCompatibility = runtimeCompatibility;
         _pauseService = pauseService;
         _serverManager = serverManager;
         _tokenProvider = tokenProvider;
@@ -949,7 +946,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         {
             while (Interlocked.Exchange(ref _pairReseedRequested, 0) != 0)
             {
-                if (!IsConnected || _runtimeCompatibility.IsSyncSuspended)
+                if (!IsConnected)
                 {
                     continue;
                 }
@@ -1142,20 +1139,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     }
 
     private void DispatchPairSyncDataWork(string userUid, string description, Action action)
-    {
-        if (!_runtimeCompatibility.CanSync(userUid))
-        {
-            return;
-        }
-
-        DispatchPairInboundWork(userUid, description, () =>
-        {
-            if (_runtimeCompatibility.CanSync(userUid))
-            {
-                action();
-            }
-        });
-    }
+        => DispatchPairInboundWork(userUid, description, action);
 
     private void DispatchPairInboundWork(string userUid, string description, Action<long> action)
     {

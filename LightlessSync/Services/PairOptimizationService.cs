@@ -2,7 +2,6 @@ using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -24,7 +23,6 @@ public sealed class PairOptimizationService : IDisposable
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
     private readonly PairManager _pairManager;
-    private readonly RuntimeCompatibilityService _runtimeCompatibility;
     private readonly Channel<PairUniqueIdentifier> _optimizationQueue;
     private readonly ConcurrentDictionary<PairUniqueIdentifier, PairOptimizationAccumulator> _pendingOptimizationWork = new();
     private readonly ConcurrentDictionary<PairUniqueIdentifier, ManualReprocessState> _manualReprocessStates = new();
@@ -38,8 +36,7 @@ public sealed class PairOptimizationService : IDisposable
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
-        PairManager pairManager,
-        RuntimeCompatibilityService runtimeCompatibility)
+        PairManager pairManager)
     {
         _logger = logger;
         _playerPerformanceService = playerPerformanceService;
@@ -47,7 +44,6 @@ public sealed class PairOptimizationService : IDisposable
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _pairManager = pairManager;
-        _runtimeCompatibility = runtimeCompatibility;
 
         _optimizationQueue = Channel.CreateBounded<PairUniqueIdentifier>(new BoundedChannelOptions(OptimizationQueueCapacity)
         {
@@ -76,7 +72,6 @@ public sealed class PairOptimizationService : IDisposable
         bool modelOptimizationsEnabled)
     {
         QueuePairOptimizationOperation(
-            pairIdent,
             "Manual pair reprocess setup",
             () =>
             {
@@ -112,7 +107,7 @@ public sealed class PairOptimizationService : IDisposable
     {
         var manualWorkQueued = false;
         var completionStatus = "completed";
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             CompleteManualReprocess(pairIdent, "canceled");
             return;
@@ -193,7 +188,7 @@ public sealed class PairOptimizationService : IDisposable
 
     private bool EnqueueOptimizationWork(PairOptimizationWorkItem workItem)
     {
-        if (!CanProcessPair(workItem.PairIdent))
+        if (!CanProcessPair())
         {
             return false;
         }
@@ -248,7 +243,7 @@ public sealed class PairOptimizationService : IDisposable
     {
         try
         {
-            if (!CanProcessPair(pairIdent))
+            if (!CanProcessPair())
             {
                 CancelPendingOptimizationWork(pairIdent);
                 return;
@@ -312,7 +307,7 @@ public sealed class PairOptimizationService : IDisposable
             return;
         }
 
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             RetireOptimizationWork(pairIdent, accumulator, "canceled");
             return;
@@ -322,7 +317,7 @@ public sealed class PairOptimizationService : IDisposable
         {
             while (true)
             {
-                if (!CanProcessPair(pairIdent))
+                if (!CanProcessPair())
                 {
                     RetireOptimizationWork(pairIdent, accumulator, "canceled");
                     return;
@@ -398,7 +393,7 @@ public sealed class PairOptimizationService : IDisposable
                     ReapplyPair(pairIdent);
                 }
 
-                if (!CanProcessPair(pairIdent))
+                if (!CanProcessPair())
                 {
                     RetireOptimizationWork(pairIdent, accumulator, "canceled");
                     return;
@@ -509,7 +504,6 @@ public sealed class PairOptimizationService : IDisposable
         bool modelOptimizationsEnabled)
     {
         QueuePairOptimizationOperation(
-            pairIdent,
             "Restore original pair assets setup",
             () =>
             {
@@ -538,7 +532,7 @@ public sealed class PairOptimizationService : IDisposable
         bool textureOptimizationsEnabled,
         bool modelOptimizationsEnabled)
     {
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             return;
         }
@@ -600,7 +594,7 @@ public sealed class PairOptimizationService : IDisposable
 
     private void ReapplyPair(PairUniqueIdentifier pairIdent)
     {
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             return;
         }
@@ -662,9 +656,9 @@ public sealed class PairOptimizationService : IDisposable
         return false;
     }
 
-    private void QueuePairOptimizationOperation(PairUniqueIdentifier pairIdent, string operationName, Action operation)
+    private void QueuePairOptimizationOperation(string operationName, Action operation)
     {
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             return;
         }
@@ -674,7 +668,7 @@ public sealed class PairOptimizationService : IDisposable
             {
                 try
                 {
-                    if (CanProcessPair(pairIdent))
+                    if (CanProcessPair())
                     {
                         operation();
                     }
@@ -691,10 +685,9 @@ public sealed class PairOptimizationService : IDisposable
             _optimizationQueueCts.Token);
     }
 
-    private bool CanProcessPair(PairUniqueIdentifier pairIdent)
+    private bool CanProcessPair()
         => Volatile.Read(ref _disposeState) == 0
-            && !_optimizationQueueCts.IsCancellationRequested
-            && _runtimeCompatibility.CanSync(pairIdent.UserId);
+            && !_optimizationQueueCts.IsCancellationRequested;
 
     private void SetPairOptimizationOverrideState(
         PairUniqueIdentifier pairIdent,
@@ -703,7 +696,7 @@ public sealed class PairOptimizationService : IDisposable
         bool modelOptimizationsEnabled,
         bool useOriginal)
     {
-        if (!CanProcessPair(pairIdent))
+        if (!CanProcessPair())
         {
             return;
         }

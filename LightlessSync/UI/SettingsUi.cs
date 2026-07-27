@@ -16,7 +16,6 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.FreyjaUI;
@@ -184,7 +183,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             new("Diagnostics Tools", "Diagnostics Tools"),
             new("Storage Operations", "Storage Operations"),
             new("Network Operations", "Network Operations"),
-            new("Incompatible Plugins", "Incompatible Plugins"),
         ]),
         new(MainSettingsTab.Debug, "Debug", FontAwesomeIcon.Bug, "LightlessYellow",
         [
@@ -232,7 +230,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         ActorObjectService actorObjectService,
         ILocalCharacterDataSnapshotProvider localCharacterDataSnapshotProvider,
         XivDataAnalyzer xivDataAnalyzer,
-        IncompatiblePluginService incompatiblePluginService,
         OAuth2StatusPanel oauthStatusPanel) : base(logger, mediator, "Lightless Settings",
         performanceCollector)
     {
@@ -253,7 +250,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             ConfigService = configService,
             ThemeConfigService = themeConfigService,
             ApiController = apiController,
-            IncompatiblePluginService = incompatiblePluginService,
             PairUiService = pairUiService,
             BlacklistService = blacklistService,
             ServerConfigurationManager = serverConfigurationManager,

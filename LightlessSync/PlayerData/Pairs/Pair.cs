@@ -5,7 +5,6 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.Services.Mediator;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.Utils;
@@ -22,7 +21,6 @@ public class Pair
     private readonly ILogger<Pair>                      _logger;
     private readonly LightlessMediator                  _mediator;
     private readonly PairRuntimeController              _runtime;
-    private readonly RuntimeCompatibilityService        _runtimeCompatibility;
     private readonly ServerConfigurationManager         _serverConfigurationManager;
     private readonly string                             _pairUid;
     private readonly Lock                               _receivedStateLock = new();
@@ -50,7 +48,6 @@ public class Pair
         PairHandlerFactory cachedPlayerFactory,
         LightlessMediator mediator,
         PairRuntimeDisposalService runtimeDisposalService,
-        RuntimeCompatibilityService runtimeCompatibility,
         ServerConfigurationManager serverConfigurationManager)
     {
         _logger                     = logger;
@@ -59,7 +56,6 @@ public class Pair
         _userPair                   = userPair;
         _relationships              = new(userPair.OwnPermissions, userPair.OtherPermissions);
         _mediator                   = mediator;
-        _runtimeCompatibility       = runtimeCompatibility;
         _runtime                    = new PairRuntimeController(
             loggerFactory.CreateLogger<PairRuntimeController>(),
             this,
@@ -77,7 +73,6 @@ public class Pair
     public bool IsTemporaryOnly => HasTemporaryConnection && !HasPersistentConnection;
     public TemporarySyncSource TemporarySources => _relationships.TemporarySources;
     public bool IsOnline => _runtime.IsOnline;
-    internal bool CanSync => _runtimeCompatibility.CanSync(_pairUid);
     public ClientCapabilitiesDto? Capabilities => _runtime.Capabilities;
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Count != 0 || HasTemporaryConnection;
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();

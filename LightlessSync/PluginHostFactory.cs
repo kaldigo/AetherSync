@@ -25,7 +25,6 @@ using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.PairProcessing;
-using LightlessSync.Services.RuntimeCompatibility;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Services.TemporarySync;
 using LightlessSync.Services.TextureCompression;
@@ -213,7 +212,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<PairHandlerFactory>(),
             sp.GetRequiredService<LightlessMediator>(),
             sp.GetRequiredService<PairRuntimeDisposalService>(),
-            sp.GetRequiredService<RuntimeCompatibilityService>(),
             sp.GetRequiredService<ServerConfigurationManager>()));
 
         services.AddSingleton(sp => new TransientResourceManager(
@@ -276,8 +274,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<ILogger<IpcProvider>>(),
             pluginInterface,
             sp.GetRequiredService<CharaDataManager>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<RuntimeCompatibilityService>()));
+            sp.GetRequiredService<LightlessMediator>()));
 
         // Tag (Groups) UIs
         services.AddSingleton<SelectPairForTagUi>();
@@ -335,24 +332,11 @@ internal static class PluginHostFactory
 
         // Pairing and Dtr integration
         services.AddSingleton<PairManager>();
-        services.AddSingleton<PairRuntimeCompatibilityCoordinator>();
-        services.AddSingleton<RuntimeCompatibilityMonitor>();
         services.AddSingleton<PairPauseService>();
         services.AddSingleton<PairPerformanceMetricsCache>();
         services.AddSingleton<PairRedrawEventTracker>();
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
-        services.AddSingleton(_ => new PluginCompatibilitySource(pluginInterface));
-        services.AddSingleton<IRuntimeCompatibilitySource>(sp => sp.GetRequiredService<PluginCompatibilitySource>());
-        services.AddSingleton(sp => new IncompatiblePluginService(
-            sp.GetRequiredService<ILogger<IncompatiblePluginService>>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<Lazy<ApiController>>(),
-            sp.GetRequiredService<PluginCompatibilitySource>()));
-
-        services.AddSingleton(sp => new RuntimeCompatibilityService(
-            sp.GetRequiredService<ILogger<RuntimeCompatibilityService>>(),
-            sp.GetRequiredService<LightlessMediator>()));
         services.AddSingleton<TextureIconService>();
         services.AddSingleton(sp => new PairHandlerFactory(
             sp.GetRequiredService<ILoggerFactory>(),
@@ -448,21 +432,6 @@ internal static class PluginHostFactory
             );
 
         // IPC callers / manager
-        services.AddSingleton(sp => new PenumbraRuntimeFiles(
-            sp.GetRequiredService<ILogger<PenumbraRuntimeFiles>>()));
-        services.AddSingleton(sp => new PenumbraRuntimePolicy(
-            sp.GetRequiredService<ILogger<PenumbraRuntimePolicy>>(),
-            sp.GetRequiredService<PairRuntimeCompatibilityCoordinator>(),
-            sp.GetRequiredService<PenumbraRuntimeFiles>(),
-            framework));
-        services.AddSingleton<IRuntimeCompatibilitySource>(sp =>
-            sp.GetRequiredService<PenumbraRuntimePolicy>());
-        services.AddSingleton(sp => new PenumbraRuntimeMonitor(
-            sp.GetRequiredService<ILogger<PenumbraRuntimeMonitor>>(),
-            pluginInterface,
-            sp.GetRequiredService<PenumbraRuntimePolicy>(),
-            sp.GetRequiredService<PenumbraRuntimeFiles>()));
-
         services.AddSingleton(sp => new IpcCallerPenumbra(
             sp.GetRequiredService<ILogger<IpcCallerPenumbra>>(),
             pluginInterface,
@@ -781,10 +750,6 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<DtrEntry>());
         services.AddHostedService(sp => sp.GetRequiredService<EventAggregator>());
         services.AddHostedService(sp => sp.GetRequiredService<IpcProvider>());
-        services.AddHostedService(sp => sp.GetRequiredService<PairRuntimeCompatibilityCoordinator>());
-        services.AddHostedService(sp => sp.GetRequiredService<RuntimeCompatibilityMonitor>());
-        services.AddHostedService(sp => sp.GetRequiredService<IncompatiblePluginService>());
-        services.AddHostedService(sp => sp.GetRequiredService<PenumbraRuntimeMonitor>());
         services.AddHostedService(sp => sp.GetRequiredService<PapRebuildTempCleanupService>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());
         services.AddHostedService(sp => sp.GetRequiredService<SkeletonResourceGuardService>());

@@ -8,5 +8,7 @@ public enum DownloadStatus
     WaitingForServer, // server returned 429, we're waiting to retry
     Downloading,
     Decompressing,
-    Completed
+    Completed,
+    Failed,
+    Cancelled
 }

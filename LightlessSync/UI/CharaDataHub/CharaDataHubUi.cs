@@ -928,6 +928,19 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
 
                             ImGuiHelpers.ScaledDummy(5);
 
+                            bool releaseMcdfCollection = _configService.Current.ReleaseMcdfCollectionAfterApply;
+                            if (ImGui.Checkbox("Use actor's Penumbra collection after applying", ref releaseMcdfCollection))
+                            {
+                                _configService.Current.ReleaseMcdfCollectionAfterApply = releaseMcdfCollection;
+                                _configService.Save();
+                            }
+                            UiSharedService.AttachToolTip(
+                                "Allows the actor's assigned Penumbra collection and custom animations to work after the MCDF appearance is loaded."
+                                + UiSharedService.TooltipSeparator
+                                + "A later redraw can remove the loaded MCDF appearance. Disable this to keep Lightless's temporary collection assigned instead.");
+
+                            ImGuiHelpers.ScaledDummy(5);
+
                             using (ImRaii.Disabled(!_hasValidGposeTarget))
                             {
                                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowRight, "Apply"))
@@ -940,7 +953,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase
                                 {
                                     if (_uiSharedService.IconTextButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
                                     {
-                                        _charaDataManager.McdfSpawnApplyToGposeTarget();
+                                        _ = _charaDataManager.McdfSpawnApplyToGposeTarget();
                                     }
                                 }
                             }
