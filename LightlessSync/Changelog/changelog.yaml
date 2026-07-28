@@ -6,7 +6,7 @@ changelog:
     date: "July 26th 2026"
     isCurrent: true
     versions:
-      - number: "Incompatible Plugin Checks"
+      - number: "(3.2.2.0) REMOVED: Incompatible Plugin Checks"
         icon: ""
         items:
           - "We've added compatibility checks to make it harder to casually use tools that export or copy other people's modded appearance. It is a simple check and nothing more, since there is no real way to fully stop someone from grabbing that data anyway. As always, sync only with people you trust."

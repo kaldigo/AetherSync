@@ -552,17 +552,13 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        resolvedPath = candidatePath;
-
-        try
+        var recovered = _fileDbManager.RecoverCacheEntry(candidatePath, hash);
+        if (recovered is null)
         {
-            _fileDbManager.CreateCacheEntryWithKnownHash(candidatePath, hash, hash);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to recreate cache entry for hash {Hash} at {Path}", hash, candidatePath);
+            return false;
         }
 
+        resolvedPath = recovered.ResolvedFilepath;
         return true;
     }
 

@@ -100,7 +100,8 @@ public class FileCacheEntity
                 return string.Empty;
             }
 
-            var resolved = string.Concat(_resolvedPathRoot, PrefixedFilePath.AsSpan(_resolvedPathPrefixLength));
+            var resolved = FileCacheKey.NormalizePath(
+                string.Concat(_resolvedPathRoot, PrefixedFilePath.AsSpan(_resolvedPathPrefixLength)));
             Interlocked.CompareExchange(ref _resolvedFilepath, resolved, null);
             return _resolvedFilepath;
         }
