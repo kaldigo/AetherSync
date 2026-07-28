@@ -956,6 +956,58 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return CreateFileCacheEntity(fi, prefixedPath, hash, contentHash);
     }
 
+    internal FileCacheEntity? RecoverCacheEntry(string path, string expectedHash)
+    {
+        expectedHash = NormalizeHash(expectedHash);
+        var cacheFolder = _configService.Current.CacheFolder;
+        if (!IsSupportedHashLength(expectedHash)
+            || string.IsNullOrEmpty(cacheFolder)
+            || !TryBuildPrefixedPath(path, cacheFolder, CachePrefix, out var prefixedPath, out _))
+        {
+            return null;
+        }
+
+        var pathLock = GetKeyStripe(_pathLocks, prefixedPath);
+        lock (pathLock)
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            try
+            {
+                if (!FileCacheHashService.TryValidateStableRawFileHash(path, expectedHash, out var snapshot, out var matches))
+                {
+                    _logger.LogDebug("Deferring cache recovery while file is changing: {Path}", path);
+                    return null;
+                }
+
+                if (!matches)
+                {
+                    if (_fileCacheIndex.TryGetByPath(prefixedPath, out var existing))
+                    {
+                        RemoveHashedFile(existing.Hash, existing.PrefixedFilePath, removeDerivedFiles: false);
+                    }
+
+                    _logger.LogWarning(
+                        "Discarding cache file {Path} because its content does not match hash {Hash}",
+                        path,
+                        expectedHash);
+                    TryDeleteStaleDownloadArtifact(path, "cache file with an invalid content hash");
+                    return null;
+                }
+
+                return CreateCacheEntryWithKnownHash(path, expectedHash, snapshot.Hash);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not verify cache file {Path} for hash {Hash}", path, expectedHash);
+                return null;
+            }
+        }
+    }
+
     public FileCacheEntity? CreateFileEntry(string path)
     {
         FileInfo fi = new(path);

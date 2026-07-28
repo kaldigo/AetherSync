@@ -17,6 +17,22 @@ public sealed class FileCacheHashService
         out RawFileHashSnapshot snapshot)
         => TryComputeStableRawFileHash(filePath, path => Crypto.ComputeFileHash(path, algorithm), out snapshot);
 
+    internal static bool TryValidateStableRawFileHash(
+        string filePath,
+        string expectedHash,
+        out RawFileHashSnapshot snapshot,
+        out bool matches)
+    {
+        if (!TryComputeStableRawFileHash(filePath, Crypto.DetectAlgo(expectedHash), out snapshot))
+        {
+            matches = false;
+            return false;
+        }
+
+        matches = string.Equals(snapshot.Hash, expectedHash, StringComparison.OrdinalIgnoreCase);
+        return true;
+    }
+
     internal static bool TryComputeStableRawFileHash(
         string filePath,
         Func<string, string> computeHash,
