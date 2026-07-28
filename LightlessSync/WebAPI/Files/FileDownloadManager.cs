@@ -3358,13 +3358,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     }
 
     private static bool IsTextureReplacement((string Extension, string GamePath) replacement)
-    {
-        var extension = replacement.Extension.TrimStart('.');
-        return extension.Equals("tex", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals("atex", StringComparison.OrdinalIgnoreCase)
-            || replacement.GamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-            || replacement.GamePath.EndsWith(".atex", StringComparison.OrdinalIgnoreCase);
-    }
+        => AssetPathClassifier.IsTexturePath(replacement.GamePath)
+            || replacement.Extension.TrimStart('.').Equals("tex", StringComparison.OrdinalIgnoreCase);
 
     private async Task ProcessDirectAsync(
         DownloadSession session,
@@ -3846,13 +3841,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     {
         foreach (var path in replacement.GamePaths ?? [])
         {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                continue;
-            }
-
-            if (path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                || path.EndsWith(".atex", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(path) && AssetPathClassifier.IsTexturePath(path))
             {
                 return true;
             }
@@ -3872,8 +3861,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             }
 
             hasPath = true;
-            if (!path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                && !path.EndsWith(".atex", StringComparison.OrdinalIgnoreCase))
+            if (!AssetPathClassifier.IsTexturePath(path))
             {
                 return false;
             }
