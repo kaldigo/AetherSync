@@ -203,14 +203,14 @@ public partial class CompactUi
             return rows;
         }
 
-        var blocks = new List<(string Key, List<CompactPairListRow> Rows)>();
+        var blocks = new List<(string Key, CompactFolderKind Kind, List<CompactPairListRow> Rows)>();
         List<CompactPairListRow>? current = null;
         foreach (var row in rows)
         {
             if (row.Depth == 0 && row is CompactFolderRow folder)
             {
                 current = new List<CompactPairListRow> { row };
-                blocks.Add((GetFolderOrderKey(folder), current));
+                blocks.Add((GetFolderOrderKey(folder), folder.Kind, current));
             }
             else
             {
@@ -220,8 +220,23 @@ public partial class CompactUi
 
         _tagHandler.EnsureFolderOrder(blocks.Select(b => b.Key).ToList(), "tag:" + TagHandler.CustomVisibleTag);
 
+        var orderedBlocks = blocks
+            .OrderBy(block => _tagHandler.GetFolderOrderIndex(block.Key))
+            .ToList();
+        var firstSyncshell = orderedBlocks.FindIndex(block =>
+            block.Kind is CompactFolderKind.SyncshellBundle or CompactFolderKind.SyncshellGroup);
+        for (var index = firstSyncshell + 1; firstSyncshell >= 0 && index < orderedBlocks.Count; ++index)
+        {
+            if (orderedBlocks[index].Kind is not (CompactFolderKind.LightfinderPlayers or CompactFolderKind.LightfinderSyncshells))
+                continue;
+
+            var lightfinder = orderedBlocks[index];
+            orderedBlocks.RemoveAt(index);
+            orderedBlocks.Insert(firstSyncshell++, lightfinder);
+        }
+
         var ordered = new List<CompactPairListRow>(rows.Count);
-        foreach (var block in blocks.OrderBy(b => _tagHandler.GetFolderOrderIndex(b.Key)))
+        foreach (var block in orderedBlocks)
         {
             ordered.AddRange(block.Rows);
         }
