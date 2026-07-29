@@ -77,6 +77,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowLightfinderSyncshellsInPairList { get; set; } = true;
     public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;
     public bool ShowCommunityBoardBadge { get; set; } = true;
+    public bool ShowCommunityBoardPreview { get; set; } = true;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
     public bool ShowOnlineNotifications { get; set; } = false;

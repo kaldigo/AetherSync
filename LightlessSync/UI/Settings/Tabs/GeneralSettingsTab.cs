@@ -129,6 +129,7 @@ public sealed class GeneralSettingsTab
                 SettingsSearchTarget.ForSection("Behavior", "Enable Particle Effects", "particles effects ui visuals"),
                 SettingsSearchTarget.ForSection("Behavior", "Enable Game Right Click Menu Entries", "context menu right click game ui entries"),
                 SettingsSearchTarget.ForSection("Behavior", "Show settings sidebar background panel", "settings sidebar panel background backdrop readable navigation dots box"),
+                SettingsSearchTarget.ForSection("Behavior", "Show Community Board preview", "community board hover tooltip promotion preview posts"),
             ],
             "Lightfinder" =>
             [
@@ -369,6 +370,7 @@ public sealed class GeneralSettingsTab
         var enableRightClickMenu = _ctx.ConfigService.Current.EnableRightClickMenus;
         var showSettingsSidebarPanel = _ctx.ConfigService.Current.ShowSettingsSidebarPanel;
         var showCommunityBoardBadge = _ctx.ConfigService.Current.ShowCommunityBoardBadge;
+        var showCommunityBoardPreview = _ctx.ConfigService.Current.ShowCommunityBoardPreview;
 
         using var behaviorSection = BeginGeneralSection("Behavior", unifiedSection);
         if (behaviorSection.Visible)
@@ -420,6 +422,14 @@ public sealed class GeneralSettingsTab
             }
 
             _ctx.UiShared.DrawHelpText("Shows a badge and highlight on the Community Board button when there are new postings you haven't seen yet.");
+
+            if (UiSharedService.ToggleSwitch("Show Community Board preview", ref showCommunityBoardPreview))
+            {
+                _ctx.ConfigService.Current.ShowCommunityBoardPreview = showCommunityBoardPreview;
+                _ctx.ConfigService.Save();
+            }
+
+            _ctx.UiShared.DrawHelpText("Shows Community Board posts when hovering over the button.");
 
             behaviorSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }

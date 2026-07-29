@@ -121,6 +121,12 @@ public sealed class CommunityBoardPromotionUi
 
     public void DrawTooltip(string stableId, bool hovered)
     {
+        if (!_configService.Current.ShowCommunityBoardPreview)
+        {
+            DrawButtonTooltip(stableId, hovered);
+            return;
+        }
+
         float wheel = ImGui.GetIO().MouseWheel;
         if (hovered && _advertisements.Length > 1 && MathF.Abs(wheel) > 0.01f)
             SelectRelative(wheel > 0f ? -1 : 1);
@@ -135,6 +141,14 @@ public sealed class CommunityBoardPromotionUi
             windowPaddingOverride: new Vector2(11f, 10f),
             itemSpacingOverride: new Vector2(7f, 8f),
             unscaledFixedWidth: TooltipWidth);
+    }
+
+    private void DrawButtonTooltip(string stableId, bool hovered)
+    {
+        if (!_uiSharedService.LightlessTooltipReady(stableId, hovered, 0.12f))
+            return;
+
+        UiSharedService.DrawLightlessTooltip(() => ImGui.TextUnformatted("Community Board"));
     }
 
     private void RequestRefresh()
