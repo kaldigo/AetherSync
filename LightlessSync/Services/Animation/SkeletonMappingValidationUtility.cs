@@ -60,11 +60,11 @@ internal static class SkeletonMappingValidationUtility
         return samplingPath != AnimationSamplingPath.Unsupported;
     }
 
-    public static bool IsFixedOutputCapacitySafe(int encodedTrackCount, int outputCapacity)
-        => encodedTrackCount >= 0 && encodedTrackCount <= outputCapacity;
-
     public static bool IsSourceSampleCountSafe(int requestedSampleCount, int availableSourceCount)
         => requestedSampleCount >= 0 && requestedSampleCount <= availableSourceCount;
+
+    public static bool IsFixedOutputCapacitySafe(int encodedTrackCount, int outputCapacity)
+        => encodedTrackCount >= 0 && encodedTrackCount <= outputCapacity;
 
     public static int GetTransformScratchWriteCapacity(int logicalCount)
         => GetScratchWriteCapacity(logicalCount, TransformSize);

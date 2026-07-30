@@ -49,6 +49,7 @@ internal static unsafe partial class SkeletonMappingValidator
         int mappedWriteCapacity,
         int unmappedSampleCount,
         int referenceCount,
+        bool fixedOutputUsesMappedSource,
         bool useTrackMap,
         PartitionSampling partitions,
         string trackKind,
@@ -84,6 +85,7 @@ internal static unsafe partial class SkeletonMappingValidator
                 weights,
                 encodedTrackCount,
                 outputCapacity,
+                fixedOutputUsesMappedSource,
                 hasMap,
                 partitions,
                 trackKind,
@@ -110,14 +112,18 @@ internal static unsafe partial class SkeletonMappingValidator
         ReadOnlySpan<byte> weights,
         int encodedTrackCount,
         int outputCapacity,
+        bool usesMappedSource,
         bool hasMap,
         PartitionSampling partitions,
         string trackKind,
         out SkeletonMappingValidationFailure failure)
     {
-        if (!SkeletonMappingValidationUtility.IsFixedOutputCapacitySafe(
-                encodedTrackCount: encodedTrackCount,
-                outputCapacity: outputCapacity))
+        if (usesMappedSource)
+        {
+            if (!SkeletonMappingValidationUtility.IsSourceSampleCountSafe(outputCapacity, encodedTrackCount))
+                return Fail($"{trackKind} source sample count", -1, outputCapacity, encodedTrackCount, out failure);
+        }
+        else if (!SkeletonMappingValidationUtility.IsFixedOutputCapacitySafe(encodedTrackCount, outputCapacity))
         {
             return Fail($"{trackKind} sample capacity", -1, encodedTrackCount, outputCapacity, out failure);
         }
