@@ -1,7 +1,7 @@
 # Lightless Sync Dalamud Plugin
 
-Available at [This dalamud Repo](https://raw.githubusercontent.com/Light-Public-Syncshells/LightlessSync/refs/heads/main/plogonmaster.json)
+Available at [This dalamud Repo](https://repo.lightless-sync.org)
 
-# [Lightless Sync Discord](https://discord.gg/dsbjcXMnhA)
+# [Lightless Sync Discord](https://discord.gg/lightless)
 
 Readme TBD
