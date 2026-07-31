@@ -1,6 +1,7 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
@@ -33,10 +34,9 @@ internal sealed class PluginLifecycle(
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        InitializeNativeModules();
-
         try
         {
+            InitializeNativeModules();
             var traceDirectory = EnsureTraceDirectory();
             await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
 
@@ -111,19 +111,30 @@ internal sealed class PluginLifecycle(
 
         var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName
             ?? throw new InvalidOperationException("plugin assembly directory is unavailable");
+        _nativeModulesInitialized = true;
         NativeDll.Initialize(pluginDirectory);
         Bc7FNativeModule.Initialize(pluginDirectory);
         Xubc7NativeModule.Initialize(pluginDirectory);
-        _nativeModulesInitialized = true;
+#if LIGHTLESS_TRACY
+        TracyNative.Initialize(pluginDirectory);
+#endif
     }
 
     private void UnloadNativeModules()
     {
-        if (_nativeModulesInitialized)
+        if (!_nativeModulesInitialized)
         {
-            Xubc7NativeModule.Unload();
-            Bc7FNativeModule.Unload();
+            return;
         }
+
+        _nativeModulesInitialized = false;
+        Exception? failure = null;
+#if LIGHTLESS_TRACY
+        failure = CaptureFailure(failure, TracyNative.Unload);
+#endif
+        failure = CaptureFailure(failure, Xubc7NativeModule.Unload);
+        failure = CaptureFailure(failure, Bc7FNativeModule.Unload);
+        ThrowIfFailed(failure);
     }
 
     private async Task<Exception?> DisposeFrameworkBoundServicesAsync(Exception? failure)

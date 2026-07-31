@@ -16,7 +16,7 @@ public readonly ref struct LightlessInterpolatedStringHandler
 
     public LightlessInterpolatedStringHandler(int literalLength, int formattedCount, PerformanceCollectorService performanceCollector, out bool shouldAppend)
     {
-        shouldAppend = performanceCollector.IsLoggingEnabled;
+        shouldAppend = performanceCollector.IsCollectionEnabled;
         _logMessageStringbuilder = shouldAppend ? new StringBuilder(literalLength) : null;
     }
 

@@ -1,4 +1,5 @@
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics.Profiling;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -103,6 +104,7 @@ public sealed class FileCacheMutationService : IDisposable
 
     internal List<FileCacheMutationOperation> ReadAll()
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheJournalRead);
         lock (_ioLock)
         {
             CloseAppendStream();
@@ -162,6 +164,7 @@ public sealed class FileCacheMutationService : IDisposable
 
     private void AppendRecord()
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheJournalAppend);
         _recordWriter.Flush();
         if (_recordBuffer.Length is <= 0 or > MaxRecordLength)
         {

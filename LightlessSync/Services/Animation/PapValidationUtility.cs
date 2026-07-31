@@ -129,29 +129,22 @@ public static partial class PapValidationUtility
 
         foreach (var binding in metadata.Bindings)
         {
-            if (!DoesBindingFitAnyTargetSkeletonAsIs(binding, targetSkeletons, out reason))
+            if (!DoesBindingFitSelectedTargetSkeletonAsIs(binding, targetSkeletons, out reason))
                 return false;
         }
 
         return true;
     }
 
-    private static bool DoesBindingFitAnyTargetSkeletonAsIs(
+    private static bool DoesBindingFitSelectedTargetSkeletonAsIs(
         PapBindingMetadata binding,
         TargetSkeletonDefinitionSet targetSkeletons,
         out string reason)
     {
-        reason = string.Empty;
-        string lastReason = string.Empty;
+        if (!TryResolveTargetSkeleton(binding, targetSkeletons, out var targetSkeleton, out reason))
+            return false;
 
-        foreach (var skeleton in targetSkeletons.Ordered)
-        {
-            if (DoesBindingFitTargetSkeletonAsIs(binding, skeleton, out lastReason))
-                return true;
-        }
-
-        reason = $"Binding '{binding.RawSkeletonName}' does not fit any of {targetSkeletons.Ordered.Count} target skeleton(s) as-is: {lastReason}";
-        return false;
+        return DoesBindingFitTargetSkeletonAsIs(binding, targetSkeleton, out reason);
     }
 
     internal static bool TryResolveTargetSkeleton(

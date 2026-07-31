@@ -1,5 +1,6 @@
 using ASCF;
 using Blake3;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,6 +26,12 @@ public static class Crypto
     {
         Blake3,
         Sha1
+    }
+
+    internal readonly record struct FileHashes(string Sha1, string Blake3)
+    {
+        public string Get(HashAlgo algorithm)
+            => algorithm == HashAlgo.Sha1 ? Sha1 : Blake3;
     }
 
     /// <summary>
@@ -92,6 +99,37 @@ public static class Crypto
             HashAlgo.Sha1 => ComputeFileHashSha1(filePath),
             _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
         };
+    }
+
+    internal static FileHashes ComputeFileHashes(string filePath)
+    {
+        using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        using var blake3 = CreateBlake3Hasher();
+        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
+
+        try
+        {
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                var data = buffer.AsSpan(0, bytesRead);
+                sha1.AppendData(data);
+                blake3.Update(data);
+            }
+
+            Span<byte> sha1Hash = stackalloc byte[20];
+            if (!sha1.TryGetHashAndReset(sha1Hash, out var written) || written != sha1Hash.Length)
+            {
+                throw new CryptographicException("Could not compute the SHA-1 file hash.");
+            }
+
+            return new FileHashes(Convert.ToHexString(sha1Hash), blake3.Finalize().ToString());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     /// <summary>

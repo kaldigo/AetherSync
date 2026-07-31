@@ -1,6 +1,7 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -182,6 +183,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private unsafe void CheckAndUpdateObject(bool allowPublish)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.GameObjectUpdate);
         var prevAddr = Address;
         var prevDrawObj = DrawObjectAddress;
 

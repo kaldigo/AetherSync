@@ -1,3 +1,5 @@
+using LightlessSync.Services.Diagnostics.Profiling;
+
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> apply dispatch planning with state callbacks </summary>
@@ -18,6 +20,7 @@ internal sealed class PairApplyDispatchPlanner(
 
     public bool TryPlanDispatch(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, out PairApplyDispatchPlan plan)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairApplyDispatch);
         var intent = inboundUpdate.Intent;
         var effectiveForceApplyCustomization = intent.ForceApplyCustomization || runtime.GetForceApplyCustomization();
         var effectiveForceApplyMods = intent.ForceApplyMods || runtime.GetForceApplyMods() || effectiveForceApplyCustomization;

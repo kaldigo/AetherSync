@@ -18,6 +18,9 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.Chat;
+#if LIGHTLESS_TRACY
+using LightlessSync.Services.Diagnostics.Profiling;
+#endif
 using LightlessSync.Services.Events;
 using LightlessSync.Services.GpuProcessing;
 using LightlessSync.Services.Images;
@@ -131,6 +134,9 @@ internal static class PluginHostFactory
         services.AddSingleton<ProfileTagService>();
         services.AddSingleton<ApiController>();
         services.AddSingleton<PerformanceCollectorService>();
+#if LIGHTLESS_TRACY
+        services.AddSingleton<TracyProfilerService>();
+#endif
         services.AddSingleton<NameplateUpdateHookService>();
         services.AddSingleton<CacheMonitor>();
         services.AddSingleton<HubFactory>();
@@ -732,6 +738,9 @@ internal static class PluginHostFactory
             sp.GetRequiredService<NameplateUpdateHookService>()));
 
         // Hosted services
+#if LIGHTLESS_TRACY
+        services.AddHostedService(sp => sp.GetRequiredService<TracyProfilerService>());
+#endif
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());

@@ -8,14 +8,12 @@ internal static unsafe partial class SkeletonMappingValidator
 {
     private readonly record struct PartitionSampling(bool IsPresent, int TrackCount);
 
-    private static bool TryValidateSamplingSkeleton(
+    private static bool TryValidateTransformSkeleton(
         hkaSkeleton* skeleton,
         out int boneCount,
-        out int floatSlotCount,
         out SkeletonMappingValidationFailure failure)
     {
         boneCount = skeleton->Bones.Length;
-        floatSlotCount = skeleton->FloatSlots.Length;
         failure = default;
         if (!HasValidArrayShape(skeleton->Bones)
          || boneCount is <= 0 or > MaxNativeShortCount)
@@ -29,6 +27,16 @@ internal static unsafe partial class SkeletonMappingValidator
             return Fail("invalid animation reference pose", -1, skeleton->ReferencePose.Length, boneCount, out failure);
         }
 
+        return true;
+    }
+
+    private static bool TryValidateFloatSkeleton(
+        hkaSkeleton* skeleton,
+        out int floatSlotCount,
+        out SkeletonMappingValidationFailure failure)
+    {
+        floatSlotCount = skeleton->FloatSlots.Length;
+        failure = default;
         if (!HasValidArrayShape(skeleton->FloatSlots)
          || floatSlotCount > 0
          && (!HasValidArrayShape(skeleton->ReferenceFloats)
@@ -41,62 +49,62 @@ internal static unsafe partial class SkeletonMappingValidator
     }
 
     private static bool TryValidateTrackSampling(
-        hkaAnimation.AnimationType animationType,
+        SamplingContract sampling,
         hkArray<short> trackMap,
         hkArray<byte> trackWeights,
-        int encodedTrackCount,
+        int bindingTrackCount,
+        int sampleCapacity,
         int outputCapacity,
         int mappedWriteCapacity,
         int unmappedSampleCount,
         int referenceCount,
-        bool fixedOutputUsesMappedSource,
         bool useTrackMap,
         PartitionSampling partitions,
         string trackKind,
+        out int requestedSampleCount,
         out SkeletonMappingValidationFailure failure)
     {
+        requestedSampleCount = 0;
         failure = default;
-        if (encodedTrackCount is < 0 or > MaxNativeShortCount)
-            return Fail($"{trackKind} track count", -1, encodedTrackCount, MaxNativeShortCount, out failure);
+        if (bindingTrackCount is < 0 or > MaxNativeShortCount)
+            return Fail($"{trackKind} track count", -1, bindingTrackCount, MaxNativeShortCount, out failure);
         if (!TryGetSpan(trackMap, out var mappedDestinations))
             return Fail($"invalid {trackKind} track map", -1, trackMap.Length, trackMap.Capacity, out failure);
         if (!TryGetSpan(trackWeights, out var weights))
             return Fail($"invalid {trackKind} track weights", -1, trackWeights.Length, trackWeights.Capacity, out failure);
 
         var hasMap = useTrackMap && !mappedDestinations.IsEmpty;
-        if (hasMap && mappedDestinations.Length > encodedTrackCount)
+        if (hasMap && mappedDestinations.Length > bindingTrackCount)
         {
             return Fail(
                 $"{trackKind} track map count",
                 -1,
                 mappedDestinations.Length,
-                encodedTrackCount,
+                bindingTrackCount,
                 out failure);
         }
 
-        if (!SkeletonMappingValidationUtility.TryGetSamplingPath(animationType, out var samplingPath))
-            return Fail($"unsupported {trackKind} animation type", -1, (int)animationType, 0, out failure);
-
-        // fixed formats sample into runtime output instead of the mapped source buffer below
-        if (samplingPath == AnimationSamplingPath.FixedOutput)
+        if (sampling.Path == AnimationSamplingPath.QuantizedPacked)
         {
-            return TryValidateFixedOutputSampling(
+            return TryValidateQuantizedSampling(
                 mappedDestinations,
                 weights,
-                encodedTrackCount,
                 outputCapacity,
-                fixedOutputUsesMappedSource,
+                mappedWriteCapacity,
+                unmappedSampleCount,
                 hasMap,
                 partitions,
+                sampling.UsesSourcePrefix,
                 trackKind,
+                out requestedSampleCount,
                 out failure);
         }
 
         return TryValidateSourceSampling(
-            samplingPath,
+            sampling.Path,
             mappedDestinations,
             weights,
-            encodedTrackCount,
+            sampleCapacity,
             outputCapacity,
             mappedWriteCapacity,
             unmappedSampleCount,
@@ -104,28 +112,43 @@ internal static unsafe partial class SkeletonMappingValidator
             hasMap,
             partitions,
             trackKind,
+            out requestedSampleCount,
             out failure);
     }
 
-    private static bool TryValidateFixedOutputSampling(
+    private static bool TryValidateQuantizedSampling(
         ReadOnlySpan<short> mappedDestinations,
         ReadOnlySpan<byte> weights,
-        int encodedTrackCount,
         int outputCapacity,
-        bool usesMappedSource,
+        int mappedWriteCapacity,
+        int unmappedSampleCount,
         bool hasMap,
         PartitionSampling partitions,
+        bool usesSourcePrefix,
         string trackKind,
+        out int requestedSampleCount,
         out SkeletonMappingValidationFailure failure)
     {
-        if (usesMappedSource)
+        requestedSampleCount = outputCapacity;
+        if (usesSourcePrefix)
         {
-            if (!SkeletonMappingValidationUtility.IsSourceSampleCountSafe(outputCapacity, encodedTrackCount))
-                return Fail($"{trackKind} source sample count", -1, outputCapacity, encodedTrackCount, out failure);
-        }
-        else if (!SkeletonMappingValidationUtility.IsFixedOutputCapacitySafe(encodedTrackCount, outputCapacity))
-        {
-            return Fail($"{trackKind} sample capacity", -1, encodedTrackCount, outputCapacity, out failure);
+            requestedSampleCount = unmappedSampleCount;
+            if (hasMap
+             && !SkeletonMappingValidationUtility.TryGetMappedSourceSampleCount(
+                    mappedDestinations,
+                    weights,
+                    outputCapacity,
+                    mappedWriteCapacity,
+                    out requestedSampleCount,
+                    out var invalidIndex))
+            {
+                return Fail(
+                    $"{trackKind} mapped destination",
+                    invalidIndex,
+                    mappedDestinations[invalidIndex],
+                    mappedWriteCapacity,
+                    out failure);
+            }
         }
 
         failure = default;
@@ -174,9 +197,10 @@ internal static unsafe partial class SkeletonMappingValidator
         bool hasMap,
         PartitionSampling partitions,
         string trackKind,
+        out int requestedSampleCount,
         out SkeletonMappingValidationFailure failure)
     {
-        var requestedSampleCount = unmappedSampleCount;
+        requestedSampleCount = unmappedSampleCount;
         if (hasMap)
         {
             if (!TryValidateMinimumWeightCount(weights, mappedDestinations.Length, trackKind, out failure))
@@ -199,9 +223,10 @@ internal static unsafe partial class SkeletonMappingValidator
             }
         }
 
-        var availableSourceCount = samplingPath == AnimationSamplingPath.ReferencePose
-            ? referenceCount
-            : encodedTrackCount;
+        var availableSourceCount = samplingPath is AnimationSamplingPath.ReferencePose
+            or AnimationSamplingPath.PredictiveReferencePose
+                ? referenceCount
+                : encodedTrackCount;
         if (!SkeletonMappingValidationUtility.IsSourceSampleCountSafe(
                 requestedSampleCount,
                 availableSourceCount))

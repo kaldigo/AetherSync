@@ -3,6 +3,7 @@ using Dalamud.Plugin.Services;
 using LightlessSync.Interop;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -353,6 +354,7 @@ public sealed class ActorDrawReadinessService(
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.ActorReadinessUpdate);
         var frame = _runtimeStates.AdvanceFrame();
         var scanGlobalDrawBlock = _globalDrawBlock.TryConsumeScan(out var hasGlobalDrawBlockWaiters);
         if (scanGlobalDrawBlock)

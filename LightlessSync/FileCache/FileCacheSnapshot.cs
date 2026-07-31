@@ -1,3 +1,4 @@
+using LightlessSync.Services.Diagnostics.Profiling;
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,38 +16,46 @@ internal static class FileCacheSnapshot
 
     public static void Write(FileStream stream, IReadOnlyList<FileCacheEntity> entries, CancellationToken cancellationToken)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotWrite);
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(entries);
-        if (!stream.CanRead || !stream.CanWrite || !stream.CanSeek)
+        if (!stream.CanWrite || !stream.CanSeek)
         {
-            throw new ArgumentException("The snapshot stream must support reading, writing, and seeking.", nameof(stream));
+            throw new ArgumentException("The snapshot stream must support writing and seeking.", nameof(stream));
         }
 
         stream.SetLength(0);
-        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+        using var hash = SHA256.Create();
+        using (LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotEncode))
         {
-            writer.Write(Magic);
-            writer.Write(Version);
-            writer.Write(entries.Count);
-
-            for (var index = 0; index < entries.Count; index++)
+            using var hashingStream = new CryptoStream(stream, hash, CryptoStreamMode.Write, leaveOpen: true);
+            using (var writer = new BinaryWriter(hashingStream, Encoding.UTF8, leaveOpen: true))
             {
-                if ((index & 1023) == 0)
+                writer.Write(Magic);
+                writer.Write(Version);
+                writer.Write(entries.Count);
+
+                for (var index = 0; index < entries.Count; index++)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    if ((index & 1023) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    FileCacheBinaryCodec.WriteEntry(writer, entries[index]);
                 }
 
-                FileCacheBinaryCodec.WriteEntry(writer, entries[index]);
+                writer.Flush();
             }
+
+            hashingStream.FlushFinalBlock();
         }
 
-        var payloadLength = stream.Position;
-        stream.Position = 0;
-        Span<byte> checksum = stackalloc byte[ChecksumLength];
-        SHA256.HashData(stream, checksum);
-        stream.Position = payloadLength;
-        stream.Write(checksum);
-        stream.Flush(flushToDisk: true);
+        stream.Write(hash.Hash ?? throw new CryptographicException("Could not compute the file cache snapshot checksum."));
+        using (LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotFlush))
+        {
+            stream.Flush(flushToDisk: true);
+        }
     }
 
     public static int Read(
@@ -55,6 +64,7 @@ internal static class FileCacheSnapshot
         Action<FileCacheEntity> add,
         CancellationToken cancellationToken)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotRead);
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(prepare);
         ArgumentNullException.ThrowIfNull(add);

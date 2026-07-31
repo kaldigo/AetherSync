@@ -6,6 +6,7 @@ using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
 using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
@@ -34,6 +35,51 @@ internal static unsafe partial class SkeletonMappingValidator
         [FieldOffset(0x04)] public short StartBoneB;
         [FieldOffset(0x06)] public short EndBoneB;
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 0x40)]
+    private struct NativeMirroredAnimation
+    {
+        [FieldOffset(0x00)] public hkaAnimation Animation;
+        [FieldOffset(0x38)] public hkaAnimation* Child;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 0x58)]
+    private struct NativeQuantizedAnimation
+    {
+        [FieldOffset(0x00)] public hkaAnimation Animation;
+        [FieldOffset(0x38)] public hkArray<byte> Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 0x28)]
+    private struct NativeQuantizedHeader
+    {
+        public ushort HeaderSize;
+        public ushort TransformTrackCount;
+        public ushort FloatTrackCount;
+        public ushort FrameCount;
+        public ushort Unknown08;
+        public ushort Unknown0A;
+        public ushort StaticTranslationCount;
+        public ushort StaticRotationCount;
+        public ushort StaticScaleCount;
+        public ushort StaticFloatCount;
+        public ushort DynamicTranslationCount;
+        public ushort DynamicRotationCount;
+        public ushort DynamicScaleCount;
+        public ushort DynamicFloatCount;
+        public ushort FrameSize;
+        public ushort StaticIndicesOffset;
+        public ushort DynamicIndicesOffset;
+        public ushort StaticValuesOffset;
+        public ushort DynamicOffsetsOffset;
+        public ushort DynamicScalesOffset;
+    }
+
+    private readonly record struct SamplingContract(
+        AnimationSamplingPath Path,
+        int TransformCapacity,
+        int FloatCapacity,
+        bool UsesSourcePrefix);
 
     private const int MaxNativeShortCount = short.MaxValue;
     private const int StackBoneMapLimit = 512;
@@ -80,18 +126,23 @@ internal static unsafe partial class SkeletonMappingValidator
         if (skeleton == null)
             return Fail("missing animation skeleton", out failure);
 
-        if (!TryValidateSamplingSkeleton(skeleton, out var boneCount, out var floatSlotCount, out failure))
+        if (mapper != null && !TryValidateMapping(binding, mapper, out _, out failure))
             return false;
 
-        var mapperShape = default(SkeletonMappingOutputShape);
-        if (mapper != null && !TryValidateMapping(binding, mapper, out mapperShape, out failure))
+        // havok samples direct controls into the active skeleton and mapped controls into mapper SkeletonA before retargeting
+        var transformSkeleton = mapper == null ? skeleton : mapper->Mapping.SkeletonA.ptr;
+        if (transformSkeleton == null
+         || !TryValidateTransformSkeleton(transformSkeleton, out var boneCount, out failure)
+         || !TryValidateFloatSkeleton(skeleton, out var floatSlotCount, out failure)
+         || !TryGetSamplingContract(animation, out var sampledAnimation, out var sampling, out failure))
+        {
             return false;
+        }
 
-        // Havok samples direct controls into the active skeleton and mapped controls into mapper SkeletonA before retargeting
-        var transformSampleCapacity = mapper == null ? boneCount : mapperShape.SourceBoneCount;
+        var transformSampleCapacity = boneCount;
         if (!TryValidatePartitions(
                 binding,
-                skeleton,
+                transformSkeleton,
                 boneCount,
                 transformSampleCapacity,
                 out var partitions,
@@ -103,35 +154,195 @@ internal static unsafe partial class SkeletonMappingValidator
         var transformSampleCount = mapper != null || !partitions.IsPresent
             ? transformSampleCapacity
             : partitions.TrackCount;
-        return TryValidateTrackSampling(
-                animationType: animation->Type,
+        if (!TryValidateTrackSampling(
+                sampling: sampling,
                 trackMap: binding->TransformTrackToBoneIndices,
                 trackWeights: control->TransformTrackWeights,
-                encodedTrackCount: animation->NumberOfTransformTracks,
+                bindingTrackCount: animation->NumberOfTransformTracks,
+                sampleCapacity: sampling.TransformCapacity,
                 outputCapacity: transformSampleCapacity,
                 mappedWriteCapacity: SkeletonMappingValidationUtility.GetTransformScratchWriteCapacity(transformSampleCapacity),
                 unmappedSampleCount: transformSampleCount,
                 referenceCount: boneCount,
-                fixedOutputUsesMappedSource: mapper != null,
                 useTrackMap: !partitions.IsPresent,
                 partitions: partitions,
                 trackKind: "transform",
+                out var transformRequest,
                 out failure)
-            && TryValidateTrackSampling(
-                animationType: animation->Type,
+         || !TryValidateTrackSampling(
+                sampling: sampling,
                 trackMap: binding->FloatTrackToFloatSlotIndices,
                 trackWeights: control->FloatTrackWeights,
-                encodedTrackCount: animation->NumberOfFloatTracks,
+                bindingTrackCount: animation->NumberOfFloatTracks,
+                sampleCapacity: sampling.FloatCapacity,
                 outputCapacity: floatSlotCount,
                 mappedWriteCapacity: SkeletonMappingValidationUtility.GetFloatScratchWriteCapacity(floatSlotCount),
                 unmappedSampleCount: floatSlotCount,
                 referenceCount: floatSlotCount,
-                fixedOutputUsesMappedSource: false,
                 useTrackMap: true,
                 partitions: default,
                 trackKind: "float",
+                out var floatRequest,
+                out failure))
+        {
+            return false;
+        }
+
+        return sampling.Path != AnimationSamplingPath.QuantizedPacked
+            || TryValidateQuantizedData(
+                (NativeQuantizedAnimation*)sampledAnimation,
+                transformRequest,
+                floatRequest,
                 out failure);
     }
+
+    private static bool TryGetSamplingContract(
+        hkaAnimation* animation,
+        out hkaAnimation* sampledAnimation,
+        out SamplingContract contract,
+        out SkeletonMappingValidationFailure failure)
+    {
+        sampledAnimation = animation;
+        contract = default;
+        failure = default;
+        if (!SkeletonMappingValidationUtility.TryGetSamplingPath(animation->Type, out var path))
+            return Fail("unsupported animation type", -1, (int)animation->Type, 0, out failure);
+
+        var usesSourcePrefix = path == AnimationSamplingPath.Mirrored;
+        if (usesSourcePrefix)
+        {
+            sampledAnimation = ((NativeMirroredAnimation*)animation)->Child;
+            if (sampledAnimation == null
+             || !SkeletonMappingValidationUtility.TryGetSamplingPath(sampledAnimation->Type, out path)
+             || path is AnimationSamplingPath.Mirrored or AnimationSamplingPath.Unsupported)
+            {
+                return Fail(
+                    "invalid mirrored animation child",
+                    -1,
+                    sampledAnimation == null ? -1 : (int)sampledAnimation->Type,
+                    0,
+                    out failure);
+            }
+        }
+
+        contract = new SamplingContract(
+            path,
+            sampledAnimation->NumberOfTransformTracks,
+            sampledAnimation->NumberOfFloatTracks,
+            usesSourcePrefix);
+        return true;
+    }
+
+    private static bool TryValidateQuantizedData(
+        NativeQuantizedAnimation* animation,
+        int transformRequest,
+        int floatRequest,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        if (!TryGetSpan(animation->Data, out var data)
+         || data.Length < sizeof(NativeQuantizedHeader))
+        {
+            return Fail(
+                "invalid quantized data",
+                -1,
+                animation->Data.Length,
+                sizeof(NativeQuantizedHeader),
+                out failure);
+        }
+
+        var header = MemoryMarshal.Read<NativeQuantizedHeader>(data);
+        if (transformRequest < 0 || transformRequest > header.TransformTrackCount)
+            return Fail("quantized transform request", -1, transformRequest, header.TransformTrackCount, out failure);
+        if (floatRequest < 0 || floatRequest > header.FloatTrackCount)
+            return Fail("quantized float request", -1, floatRequest, header.FloatTrackCount, out failure);
+
+        var headerSize = header.HeaderSize;
+        var requiredLength = (long)headerSize + (long)header.FrameCount * header.FrameSize;
+        if (headerSize > data.Length || requiredLength > data.Length)
+        {
+            return Fail(
+                "invalid quantized data range",
+                -1,
+                requiredLength > int.MaxValue ? int.MaxValue : (int)requiredLength,
+                data.Length,
+                out failure);
+        }
+
+        var staticTransformCount = (long)header.StaticTranslationCount + header.StaticScaleCount;
+        var dynamicTransformCount = (long)header.DynamicTranslationCount + header.DynamicScaleCount;
+        var staticRotationIndices = (long)header.StaticIndicesOffset + 2 * staticTransformCount;
+        var staticFloatIndices = staticRotationIndices + 2L * header.StaticRotationCount;
+        var staticRotationValues = (long)header.StaticValuesOffset + 4 * staticTransformCount;
+        var staticFloatValues = Align16(staticRotationValues + 6L * header.StaticRotationCount);
+        var dynamicRotationIndices = (long)header.DynamicIndicesOffset + 2 * dynamicTransformCount;
+        var dynamicFloatIndices = dynamicRotationIndices + 2L * header.DynamicRotationCount;
+        var dynamicFloatOffsets = Align16((long)header.DynamicOffsetsOffset + 4 * dynamicTransformCount);
+        var dynamicFloatScales = Align16((long)header.DynamicScalesOffset + 4 * dynamicTransformCount);
+        var frameDataSize = 2 * dynamicTransformCount
+            + 6L * header.DynamicRotationCount
+            + 2L * header.DynamicFloatCount;
+
+        if (!HasRange(sizeof(NativeQuantizedHeader), (long)header.TransformTrackCount + header.FloatTrackCount, headerSize)
+         || !HasRange(header.StaticIndicesOffset, 2 * staticTransformCount, headerSize)
+         || !HasRange(staticRotationIndices, 2L * header.StaticRotationCount, headerSize)
+         || !HasRange(staticFloatIndices, 2L * header.StaticFloatCount, headerSize)
+         || !HasRange(header.StaticValuesOffset, 4 * staticTransformCount, headerSize)
+         || !HasRange(staticRotationValues, 6L * header.StaticRotationCount, headerSize)
+         || !HasRange(staticFloatValues, 4L * header.StaticFloatCount, headerSize)
+         || !HasRange(header.DynamicIndicesOffset, 2 * dynamicTransformCount, headerSize)
+         || !HasRange(dynamicRotationIndices, 2L * header.DynamicRotationCount, headerSize)
+         || !HasRange(dynamicFloatIndices, 2L * header.DynamicFloatCount, headerSize)
+         || !HasRange(header.DynamicOffsetsOffset, 4 * dynamicTransformCount, headerSize)
+         || !HasRange(header.DynamicScalesOffset, 4 * dynamicTransformCount, headerSize)
+         || !HasRange(dynamicFloatOffsets, 4L * header.DynamicFloatCount, headerSize)
+         || !HasRange(dynamicFloatScales, 4L * header.DynamicFloatCount, headerSize)
+         || frameDataSize > header.FrameSize)
+        {
+            return Fail("invalid quantized table range", -1, headerSize, data.Length, out failure);
+        }
+
+        // dynamic scalar channels are the quantized paths that write packed component indices without a native bounds check
+        return TryValidateQuantizedIndices(
+                data,
+                header.DynamicIndicesOffset,
+                dynamicTransformCount,
+                12L * transformRequest,
+                "quantized transform component",
+                out failure)
+            && TryValidateQuantizedIndices(
+                data,
+                dynamicFloatIndices,
+                header.DynamicFloatCount,
+                floatRequest,
+                "quantized float component",
+                out failure);
+    }
+
+    private static bool TryValidateQuantizedIndices(
+        ReadOnlySpan<byte> data,
+        long offset,
+        long count,
+        long limit,
+        string reason,
+        out SkeletonMappingValidationFailure failure)
+    {
+        for (var i = 0L; i < count; i++)
+        {
+            var value = BinaryPrimitives.ReadUInt16LittleEndian(data[(int)(offset + 2 * i)..]);
+            if (value >= limit)
+                return Fail(reason, (int)i, value, (int)Math.Min(limit, int.MaxValue), out failure);
+        }
+
+        failure = default;
+        return true;
+    }
+
+    private static long Align16(long value)
+        => (value + 15) & ~15L;
+
+    private static bool HasRange(long offset, long length, long containerLength)
+        => length == 0 || offset >= 0 && length > 0 && offset <= containerLength - length;
 
     internal static bool TryValidateMapping(
         hkaAnimationBinding* binding,

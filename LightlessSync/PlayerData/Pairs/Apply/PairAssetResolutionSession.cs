@@ -56,6 +56,9 @@ internal sealed class PairAssetHashResolutionState
 
     public string SourcePath { get; private set; } = string.Empty;
 
+    public void BeginResolutionPass()
+        => _preferredResolvedPathsByKey.Clear();
+
     public bool TryGetLiveSourcePath(out string path)
     {
         if (!string.IsNullOrWhiteSpace(SourcePath) && File.Exists(SourcePath))

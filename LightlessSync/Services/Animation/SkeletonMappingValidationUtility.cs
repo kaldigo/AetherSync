@@ -6,9 +6,10 @@ namespace LightlessSync.Services.Animation;
 internal enum AnimationSamplingPath
 {
     Unsupported,
-    FixedOutput,
     SourceTracks,
-    MirroredSourceTracks,
+    Mirrored,
+    QuantizedPacked,
+    PredictiveReferencePose,
     ReferencePose,
 }
 
@@ -51,9 +52,9 @@ internal static class SkeletonMappingValidationUtility
         {
             hkaAnimation.AnimationType.InterleavedAnimation or
             hkaAnimation.AnimationType.SplineCompressedAnimation => AnimationSamplingPath.SourceTracks,
-            hkaAnimation.AnimationType.MirroredAnimation => AnimationSamplingPath.MirroredSourceTracks,
-            hkaAnimation.AnimationType.QuantizedCompressedAnimation or
-            hkaAnimation.AnimationType.PredictiveCompressedAnimation => AnimationSamplingPath.FixedOutput,
+            hkaAnimation.AnimationType.MirroredAnimation => AnimationSamplingPath.Mirrored,
+            hkaAnimation.AnimationType.QuantizedCompressedAnimation => AnimationSamplingPath.QuantizedPacked,
+            hkaAnimation.AnimationType.PredictiveCompressedAnimation => AnimationSamplingPath.PredictiveReferencePose,
             hkaAnimation.AnimationType.ReferencePoseAnimation => AnimationSamplingPath.ReferencePose,
             _ => AnimationSamplingPath.Unsupported,
         };
@@ -62,9 +63,6 @@ internal static class SkeletonMappingValidationUtility
 
     public static bool IsSourceSampleCountSafe(int requestedSampleCount, int availableSourceCount)
         => requestedSampleCount >= 0 && requestedSampleCount <= availableSourceCount;
-
-    public static bool IsFixedOutputCapacitySafe(int encodedTrackCount, int outputCapacity)
-        => encodedTrackCount >= 0 && encodedTrackCount <= outputCapacity;
 
     public static int GetTransformScratchWriteCapacity(int logicalCount)
         => GetScratchWriteCapacity(logicalCount, TransformSize);

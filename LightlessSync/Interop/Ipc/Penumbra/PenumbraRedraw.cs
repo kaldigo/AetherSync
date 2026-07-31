@@ -2,6 +2,7 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
@@ -54,6 +55,7 @@ public sealed class PenumbraRedraw : PenumbraBase
         await _redrawManager.RunWithRedrawSlotAsync(
             redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
             {
+                using var profile = LightlessProfiler.Measure(ProfileZone.PairRedrawRequest);
                 logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedraw", applicationId);
                 _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
             }, redrawToken),
@@ -77,6 +79,7 @@ public sealed class PenumbraRedraw : PenumbraBase
         token.ThrowIfCancellationRequested();
         return await DalamudUtil.RunOnFrameworkThread(() =>
         {
+            using var profile = LightlessProfiler.Measure(ProfileZone.PairDirectRedrawRequest);
             if (!IpcTargetResolver.TryGetCharacter(handler, out var chara))
             {
                 logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);

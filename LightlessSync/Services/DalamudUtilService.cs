@@ -17,6 +17,7 @@ using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Lumina.Excel.Sheets;
@@ -1248,13 +1249,22 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private void FrameworkOnUpdate(IFramework framework)
     {
-        if (!_performanceCollector.IsLoggingEnabled)
+        LightlessProfiler.BeginFrame();
+        using var profile = LightlessProfiler.Measure(ProfileZone.FrameworkUpdate);
+        try
         {
-            FrameworkOnUpdateInternal();
-            return;
-        }
+            if (!_performanceCollector.IsLoggingEnabled)
+            {
+                FrameworkOnUpdateInternal();
+                return;
+            }
 
-        _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
+            _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
+        }
+        finally
+        {
+            LightlessProfiler.EndFrame();
+        }
     }
 
     private unsafe void FrameworkOnUpdateInternal()
@@ -1269,6 +1279,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.Add(DelayedFrameworkUpdateInterval);
         var clientLoggedIn = _clientState.IsLoggedIn;
+        using var profile = LightlessProfiler.Measure(isNormalFrameworkUpdate
+            ? ProfileZone.FrameworkUpdateRegular
+            : ProfileZone.FrameworkUpdateDelayed);
 
         if (!_performanceCollector.IsLoggingEnabled)
         {

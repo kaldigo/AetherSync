@@ -406,12 +406,9 @@ internal sealed class PairRedrawManager(
 
                 if (shouldIssue)
                 {
-                    using (OperationTimingProfile.MeasureCurrent("redraw.penumbra_direct"))
+                    using (OperationTimingProfile.MeasureCurrent("redraw.penumbra"))
                     {
-                        if (!await ipcManager.Penumbra.RedrawDirectAsync(logger, handler, applicationId, token).ConfigureAwait(false))
-                        {
-                            throw new InvalidOperationException("Penumbra could not redraw the pair actor.");
-                        }
+                        await ipcManager.Penumbra.RedrawAsync(logger, handler, applicationId, token).ConfigureAwait(false);
                     }
                 }
                 else

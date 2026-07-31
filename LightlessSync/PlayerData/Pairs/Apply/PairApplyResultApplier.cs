@@ -1,7 +1,6 @@
-using LightlessSync.API.Data;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.WebAPI.Files.Models;
-using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -38,36 +37,51 @@ internal sealed class PairApplyResultApplier(
 
     public async Task CommitApplySuccessAsync(Guid applicationId, CharacterData charaData, bool forceRecomputeMetrics)
     {
-        var shouldRecomputeMetrics = runtime.ShouldRecomputePerformanceMetrics(forceRecomputeMetrics);
+        bool shouldRecomputeMetrics;
+        using (LightlessProfiler.Measure(ProfileZone.PairApplyStateUpdate))
+        {
+            shouldRecomputeMetrics = runtime.ShouldRecomputePerformanceMetrics(forceRecomputeMetrics);
 
-        runtime.SetRealizedData(charaData);
-        runtime.ResetMissingModCounts();
-        runtime.SetForceApplyCustomization(false);
-        runtime.SetForceApplyMods(false);
+            runtime.SetRealizedData(charaData);
+            runtime.ResetMissingModCounts();
+            runtime.SetForceApplyCustomization(false);
+            runtime.SetForceApplyMods(false);
+
+            if (shouldRecomputeMetrics)
+            {
+                playerPerformanceService.CheckHeightUsageThresholds(performanceSubject, charaData);
+                playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, charaData, new List<DownloadFileTransfer>(), commitMetrics: true);
+            }
+            else
+            {
+                logger.LogTrace(
+                    "[{applicationId}] Skipping performance metric recompute for {handler}: unchanged data hash and no optimization updates",
+                    applicationId,
+                    runtime.GetLogIdentifier());
+            }
+        }
 
         if (shouldRecomputeMetrics)
         {
-            playerPerformanceService.CheckHeightUsageThresholds(performanceSubject, charaData);
-            playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, charaData, new List<DownloadFileTransfer>(), commitMetrics: true);
             await playerPerformanceService.CheckTriangleUsageThresholds(performanceSubject, charaData).ConfigureAwait(false);
-            runtime.MarkPerformanceMetricsClean();
-        }
-        else
-        {
-            logger.LogTrace(
-                "[{applicationId}] Skipping performance metric recompute for {handler}: unchanged data hash and no optimization updates",
-                applicationId,
-                runtime.GetLogIdentifier());
         }
 
-        runtime.StorePerformanceMetrics(charaData);
-        if (shouldRecomputeMetrics)
+        using (LightlessProfiler.Measure(ProfileZone.PairApplyFinalize))
         {
-            runtime.NotifyPerformanceMetricsChanged();
-        }
+            if (shouldRecomputeMetrics)
+            {
+                runtime.MarkPerformanceMetricsClean();
+            }
 
-        runtime.SetLastSuccessfulApplyAt(DateTime.UtcNow);
-        runtime.ClearFailureState();
-        logger.LogDebug("[{applicationId}] Application finished", applicationId);
+            runtime.StorePerformanceMetrics(charaData);
+            if (shouldRecomputeMetrics)
+            {
+                runtime.NotifyPerformanceMetricsChanged();
+            }
+
+            runtime.SetLastSuccessfulApplyAt(DateTime.UtcNow);
+            runtime.ClearFailureState();
+            logger.LogDebug("[{applicationId}] Application finished", applicationId);
+        }
     }
 }

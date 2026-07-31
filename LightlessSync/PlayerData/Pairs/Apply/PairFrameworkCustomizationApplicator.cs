@@ -2,6 +2,7 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using Microsoft.Extensions.Logging;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -143,6 +144,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
 
     private BatchResult ApplyOnFrameworkThread(Batch batch)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairFrameworkCustomization);
         dalamudUtil.EnsureIsOnFramework();
 
         var changes = batch.Changes;

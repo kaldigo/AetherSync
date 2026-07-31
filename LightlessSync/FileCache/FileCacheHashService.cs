@@ -10,6 +10,7 @@ public sealed class FileCacheHashService
 {
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
     internal readonly record struct RawFileHashSnapshot(string Hash, long LastModifiedTicks, long Length);
+    internal readonly record struct RawFileHashesSnapshot(Crypto.FileHashes Hashes, long LastModifiedTicks, long Length);
 
     internal static bool TryComputeStableRawFileHash(
         string filePath,
@@ -38,21 +39,50 @@ public sealed class FileCacheHashService
         Func<string, string> computeHash,
         out RawFileHashSnapshot snapshot)
     {
+        if (TryComputeStableFile(filePath, computeHash, out var hash, out var stamp))
+        {
+            snapshot = new(hash, stamp.LastModifiedTicks, stamp.Length);
+            return true;
+        }
+
+        snapshot = default;
+        return false;
+    }
+
+    internal static bool TryComputeStableRawFileHashes(string filePath, out RawFileHashesSnapshot snapshot)
+    {
+        if (TryComputeStableFile(filePath, Crypto.ComputeFileHashes, out var hashes, out var stamp))
+        {
+            snapshot = new(hashes, stamp.LastModifiedTicks, stamp.Length);
+            return true;
+        }
+
+        snapshot = default;
+        return false;
+    }
+
+    private static bool TryComputeStableFile<T>(
+        string filePath,
+        Func<string, T> compute,
+        out T result,
+        out (long LastModifiedTicks, long Length) stamp)
+    {
         const int attempts = 2;
 
         for (var attempt = 0; attempt < attempts; attempt++)
         {
             var before = ReadFileStamp(filePath);
-            var hash = computeHash(filePath);
+            result = compute(filePath);
             var after = ReadFileStamp(filePath);
             if (before == after)
             {
-                snapshot = new(hash, after.LastModifiedTicks, after.Length);
+                stamp = after;
                 return true;
             }
         }
 
-        snapshot = default;
+        result = default!;
+        stamp = default;
         return false;
     }
 

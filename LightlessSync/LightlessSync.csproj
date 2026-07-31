@@ -18,6 +18,13 @@
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockfileAssemblies>true</CopyLocalLockfileAssemblies>
+    <LightlessProfilerEnabled Condition="'$(LightlessProfilerEnabled)' == ''">false</LightlessProfilerEnabled>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(LightlessProfilerEnabled)' == 'true'">
+    <DefineConstants>$(DefineConstants);LIGHTLESS_TRACY</DefineConstants>
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
   </PropertyGroup>
 
   <ItemGroup>
@@ -142,6 +149,11 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>xubc7_ldr.dll</TargetPath>
     </None>
+    <None Include="lib\Tracy.dll"
+          Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>Tracy.dll</TargetPath>
+    </None>
   </ItemGroup>
 
   <ItemGroup>
@@ -163,6 +175,17 @@
 
   <Target Name="CopyXubc7Ldr" AfterTargets="Build">
     <Copy SourceFiles="lib\xubc7_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xubc7_ldr.dll')" />
+  </Target>
+	
+  <Target Name="ValidateLightlessProfiler" BeforeTargets="PrepareForBuild"
+          Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+    <Error Condition="!Exists('lib\Tracy.dll')"
+           Text="Tracy.dll is missing from LightlessSync/lib." />
+  </Target>
+
+  <Target Name="RemoveInactiveLightlessProfiler" BeforeTargets="PrepareForBuild"
+          Condition="'$(LightlessProfilerEnabled)' != 'true'">
+    <Delete Files="$(OutputPath)\Tracy.dll" />
   </Target>
 	
 </Project>

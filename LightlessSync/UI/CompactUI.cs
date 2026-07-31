@@ -9,6 +9,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
@@ -341,6 +342,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.MainUIDraw);
         PruneInvalidDownloads();
 
         var drawList = ImGui.GetWindowDrawList();
