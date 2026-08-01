@@ -156,6 +156,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly Lock         _downloadGate                 = new();
     private readonly Lock         _applyPlanningGate            = new();
     private readonly Lock         _pauseTransitionGate          = new();
+    private readonly Lock         _retirementRevertGate         = new();
     private readonly Lock         _moodlesSnapshotGate          = new();
     private readonly Lock         _persistentPetModLock         = new();
 
@@ -174,6 +175,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private CancellationTokenSource? _applicationCancellationTokenSource;
     private CancellationTokenSource? _retirementRevertCancellationTokenSource;
+    private Task _retirementRevertTask = Task.CompletedTask;
     private Guid _applicationId;
     private Task? _applicationTask;
     private int _applyDispatchPendingCount;
@@ -2112,7 +2114,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             Volatile.Write(ref _disposing, 1);
             _disposeCancellationTokenSource.Cancel();
-            CancelRetirementRevert();
+            _ = CancelRetirementRevert();
         }
 
         _soundActivityMonitor.Unregister(this);
@@ -2250,10 +2252,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _applyReplayScheduler.Clear();
     }
 
-    private void CancelRetirementRevert()
+    private Task CancelRetirementRevert()
     {
-        var revertCts = _retirementRevertCancellationTokenSource;
-        _retirementRevertCancellationTokenSource = null;
+        CancellationTokenSource? revertCts;
+        Task revertTask;
+        lock (_retirementRevertGate)
+        {
+            revertCts = _retirementRevertCancellationTokenSource;
+            _retirementRevertCancellationTokenSource = null;
+            revertTask = _retirementRevertTask;
+        }
 
         try
         {
@@ -2263,6 +2271,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             // already disposed by the revert task
         }
+
+        return revertTask;
     }
 
     private CancellationTokenSource CreateOperationLinkedTokenSource(CancellationToken upstreamToken = default)
@@ -2954,9 +2964,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     public Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         => _cleanupService.ClearRetainedCharacterDataAsync(reason, cancellationToken);
 
-    public void SuppressExternalCleanup()
-        => _cleanupService.SuppressExternalCleanup();
-
     public void PrepareForDetachedDisposal()
     {
         var startImmediateRevert = IsVisible && _charaHandler is { Address: not 0 };
@@ -2970,10 +2977,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         DisableSync("runtime retired");
     }
 
-    public void CancelDetachedDisposal()
+    public Task CancelDetachedDisposal()
     {
         ScheduledForDeletion = false;
-        CancelRetirementRevert();
+        return CancelRetirementRevert();
     }
 
     /// <summary> immutable input for one download or apply attempt </summary>
@@ -3867,35 +3874,41 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        CancelRetirementRevert();
+        _ = CancelRetirementRevert();
         var revertCts = CreateOperationLinkedTokenSource();
-        _retirementRevertCancellationTokenSource = revertCts;
         var applicationId = Guid.NewGuid();
 
-        _ = Task.Run(async () =>
+        lock (_retirementRevertGate)
         {
-            try
+            _retirementRevertCancellationTokenSource = revertCts;
+            _retirementRevertTask = Task.Run(async () =>
             {
-                await RevertToRestoredAsync(applicationId, revertCts.Token, "retirement").ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (IsExpectedOperationCancellation(revertCts.Token))
-            {
-                Logger.LogTrace("[{applicationId}] Retirement revert canceled for {handler}", applicationId, GetLogIdentifier());
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "[{applicationId}] Retirement revert failed for {handler}", applicationId, GetLogIdentifier());
-            }
-            finally
-            {
-                if (ReferenceEquals(_retirementRevertCancellationTokenSource, revertCts))
+                try
                 {
-                    _retirementRevertCancellationTokenSource = null;
+                    await RevertToRestoredAsync(applicationId, revertCts.Token, "retirement").ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (IsExpectedOperationCancellation(revertCts.Token))
+                {
+                    Logger.LogTrace("[{applicationId}] Retirement revert canceled for {handler}", applicationId, GetLogIdentifier());
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogDebug(ex, "[{applicationId}] Retirement revert failed for {handler}", applicationId, GetLogIdentifier());
+                }
+                finally
+                {
+                    lock (_retirementRevertGate)
+                    {
+                        if (ReferenceEquals(_retirementRevertCancellationTokenSource, revertCts))
+                        {
+                            _retirementRevertCancellationTokenSource = null;
+                        }
+                    }
 
-                revertCts.Dispose();
-            }
-        });
+                    revertCts.Dispose();
+                }
+            });
+        }
     }
 
     private async Task PauseInternalAsync()

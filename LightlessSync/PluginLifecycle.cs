@@ -19,7 +19,7 @@ internal sealed class PluginLifecycle(
     private const int TraceFileRetentionCount = 9;
     private const int TraceFileDeleteRetryCount = 5;
     private static readonly TimeSpan TraceFileDeleteRetryDelay = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(30);
 
     private IHost? _host;
     private LightlessPlugin? _lightlessPlugin;

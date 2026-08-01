@@ -458,11 +458,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private void RegisterExpectedManagedCacheCreate(string filePath)
-        => _fileDbManager.RegisterExpectedCacheWatcherChange(
-            filePath,
-            WatcherChangeTypes.Created | WatcherChangeTypes.Changed);
-
     public static void MungeBuffer(Span<byte> buffer)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.DownloadBlockTransform);
@@ -2094,7 +2089,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             .AcquireMutationLeaseAsync(fileHash, replacement.Extension, ct)
             .ConfigureAwait(false);
 
-        RegisterExpectedManagedCacheCreate(filePath);
+        using var cacheWrite = _fileDbManager.BeginManagedCacheWrite(filePath);
         var decoded = await ClientAscfCodec
             .DecodeBlockPayloadToFileAsync(
                 fileBlockStream,
@@ -3482,7 +3477,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         .AcquireMutationLeaseAsync(directDownload.Hash, repl.Extension, token)
                         .ConfigureAwait(false);
 
-                    RegisterExpectedManagedCacheCreate(finalFilename);
+                    using var cacheWrite = _fileDbManager.BeginManagedCacheWrite(finalFilename);
                     var decodedFile = await ClientAscfCodec
                         .DecodeDownloadToFileAsync(tempFilename, finalFilename, directDownload.Hash, token)
                         .ConfigureAwait(false);
@@ -3594,7 +3589,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
             try
             {
-                RegisterExpectedManagedCacheCreate(stagingFilename);
                 var decodedFile = await ClientAscfCodec
                     .DecodeAscfDownloadStreamToFileAsync(encodedStream, stagingFilename, download.Hash, token)
                     .ConfigureAwait(false);
@@ -3605,7 +3599,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     .AcquireMutationLeaseAsync(download.Hash, replacement.Extension, token)
                     .ConfigureAwait(false);
 
-                RegisterExpectedManagedCacheCreate(finalFilename);
+                using var cacheWrite = _fileDbManager.BeginManagedCacheWrite(finalFilename);
                 File.Move(stagingFilename, finalFilename, overwrite: true);
                 await PersistDecodedDirectAsync(
                     session,

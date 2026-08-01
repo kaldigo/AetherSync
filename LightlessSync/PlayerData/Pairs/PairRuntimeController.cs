@@ -23,6 +23,7 @@ internal sealed class PairRuntimeController
         public volatile bool Retiring;
         public volatile bool PreparingOfflineRetirement;
         public long RetirementGeneration;
+        public Task ReclaimReady = Task.CompletedTask;
     }
 
     private readonly ILogger<PairRuntimeController> _logger;
@@ -266,7 +267,6 @@ internal sealed class PairRuntimeController
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            slot.Handler.SuppressExternalCleanup();
             cleanupCanceled = true;
         }
         catch (Exception ex)
@@ -379,6 +379,9 @@ internal sealed class PairRuntimeController
         PrepareAndScheduleOfflineRetirement(detachedSlot);
     }
 
+    public void MarkSessionUnavailable()
+        => Volatile.Write(ref _onlineState, null);
+
     private void PrepareAndScheduleOfflineRetirement(PairRuntimeSlot detachedSlot)
     {
         if (detachedSlot.Handler.TryGetPendingPauseTransition(out var pauseTransition))
@@ -482,6 +485,7 @@ internal sealed class PairRuntimeController
             return false;
         }
 
+        slot.ReclaimReady.GetAwaiter().GetResult();
         lock (slot.LifecycleLock)
         {
             lock (_lock)
@@ -525,7 +529,7 @@ internal sealed class PairRuntimeController
     {
         lock (_lock)
         {
-            var currentSlot = DetachCurrentSlotUnsafe(clearOnlineState: false);
+            var currentSlot = DetachCurrentSlotUnsafe(clearOnlineState: true);
             var retiredSlot = _retiredOfflineSlot;
             _retiredOfflineSlot = null;
             return (currentSlot, retiredSlot);
@@ -566,7 +570,7 @@ internal sealed class PairRuntimeController
             retiredSlot.RetirementGeneration++;
             retiredSlot.Retiring = false;
             retiredSlot.PreparingOfflineRetirement = false;
-            retiredSlot.Handler.CancelDetachedDisposal();
+            retiredSlot.ReclaimReady = retiredSlot.Handler.CancelDetachedDisposal();
             slot = retiredSlot;
             return true;
         }

@@ -54,8 +54,8 @@ internal static unsafe partial class SkeletonMappingValidator
     private struct NativeQuantizedHeader
     {
         public ushort HeaderSize;
-        public ushort TransformTrackCount;
-        public ushort FloatTrackCount;
+        public ushort SerializedTransformMaskCount;
+        public ushort SerializedFloatMaskCount;
         public ushort FrameCount;
         public ushort Unknown08;
         public ushort Unknown0A;
@@ -83,6 +83,7 @@ internal static unsafe partial class SkeletonMappingValidator
 
     private const int MaxNativeShortCount = short.MaxValue;
     private const int StackBoneMapLimit = 512;
+    private const int MinimumDynamicQuantizedFrameCount = 2;
 
     public static bool TryValidateMapper(
         hkaDefaultAnimationControl* control,
@@ -252,14 +253,40 @@ internal static unsafe partial class SkeletonMappingValidator
         }
 
         var header = MemoryMarshal.Read<NativeQuantizedHeader>(data);
-        if (transformRequest < 0 || transformRequest > header.TransformTrackCount)
-            return Fail("quantized transform request", -1, transformRequest, header.TransformTrackCount, out failure);
-        if (floatRequest < 0 || floatRequest > header.FloatTrackCount)
-            return Fail("quantized float request", -1, floatRequest, header.FloatTrackCount, out failure);
+        if (transformRequest < 0)
+            return Fail("invalid quantized transform request", -1, transformRequest, 0, out failure);
+        if (floatRequest < 0)
+            return Fail("invalid quantized float request", -1, floatRequest, 0, out failure);
 
         var headerSize = header.HeaderSize;
+        if (headerSize < sizeof(NativeQuantizedHeader)
+         || headerSize > data.Length)
+        {
+            return Fail(
+                "invalid quantized data range",
+                -1,
+                headerSize,
+                data.Length,
+                out failure);
+        }
+
+        var hasDynamicFrames = header.DynamicTranslationCount != 0
+                            || header.DynamicRotationCount != 0
+                            || header.DynamicScaleCount != 0
+                            || header.DynamicFloatCount != 0;
+        var minimumFrameCount = hasDynamicFrames ? MinimumDynamicQuantizedFrameCount : 1;
+        if (header.FrameCount < minimumFrameCount)
+        {
+            return Fail(
+                "invalid quantized frame count",
+                -1,
+                header.FrameCount,
+                minimumFrameCount,
+                out failure);
+        }
+
         var requiredLength = (long)headerSize + (long)header.FrameCount * header.FrameSize;
-        if (headerSize > data.Length || requiredLength > data.Length)
+        if (requiredLength > data.Length)
         {
             return Fail(
                 "invalid quantized data range",
@@ -267,6 +294,22 @@ internal static unsafe partial class SkeletonMappingValidator
                 requiredLength > int.MaxValue ? int.MaxValue : (int)requiredLength,
                 data.Length,
                 out failure);
+        }
+
+        if (!TryValidateQuantizedMaskRange(
+                "transform",
+                sizeof(NativeQuantizedHeader),
+                transformRequest,
+                data.Length,
+                out failure)
+         || !TryValidateQuantizedMaskRange(
+                "float",
+                sizeof(NativeQuantizedHeader) + (long)transformRequest,
+                floatRequest,
+                data.Length,
+                out failure))
+        {
+            return false;
         }
 
         var staticTransformCount = (long)header.StaticTranslationCount + header.StaticScaleCount;
@@ -283,7 +326,10 @@ internal static unsafe partial class SkeletonMappingValidator
             + 6L * header.DynamicRotationCount
             + 2L * header.DynamicFloatCount;
 
-        if (!HasRange(sizeof(NativeQuantizedHeader), (long)header.TransformTrackCount + header.FloatTrackCount, headerSize)
+        if (!HasRange(
+                sizeof(NativeQuantizedHeader),
+                (long)header.SerializedTransformMaskCount + header.SerializedFloatMaskCount,
+                headerSize)
          || !HasRange(header.StaticIndicesOffset, 2 * staticTransformCount, headerSize)
          || !HasRange(staticRotationIndices, 2L * header.StaticRotationCount, headerSize)
          || !HasRange(staticFloatIndices, 2L * header.StaticFloatCount, headerSize)
@@ -338,8 +384,28 @@ internal static unsafe partial class SkeletonMappingValidator
         return true;
     }
 
+    private static bool TryValidateQuantizedMaskRange(
+        string kind,
+        long offset,
+        int request,
+        int dataLength,
+        out SkeletonMappingValidationFailure failure)
+    {
+        failure = default;
+        var length = Math.Max(sizeof(uint), Align4((long)request));
+        return HasRange(offset, length, dataLength) || Fail(
+            $"invalid quantized {kind} mask range",
+            -1,
+            (int)Math.Min(offset + length, int.MaxValue),
+            dataLength,
+            out failure);
+    }
+
     private static long Align16(long value)
         => (value + 15) & ~15L;
+
+    private static long Align4(long value)
+        => (value + 3) & ~3L;
 
     private static bool HasRange(long offset, long length, long containerLength)
         => length == 0 || offset >= 0 && length > 0 && offset <= containerLength - length;

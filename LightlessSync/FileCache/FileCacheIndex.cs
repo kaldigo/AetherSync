@@ -5,6 +5,7 @@ namespace LightlessSync.FileCache;
 internal sealed class FileCacheIndex : IDisposable
 {
     private Dictionary<string, FileCacheIds> _idsByHash = new(StringComparer.Ordinal);
+    private Dictionary<string, FileCacheEntity[]> _multipleEntriesByHash = new(StringComparer.Ordinal);
     private Dictionary<string, int> _idByPath = new(StringComparer.OrdinalIgnoreCase);
     private FileCacheEntity?[] _entries = [];
     private Stack<int>? _freeIds;
@@ -67,7 +68,9 @@ internal sealed class FileCacheIndex : IDisposable
                 return false;
             }
 
-            entries = CreateEntries(ids);
+            entries = ids.Count == 1
+                ? FileCacheEntries.FromSingle(_entries[ids[0]]!)
+                : FileCacheEntries.FromMultiple(_multipleEntriesByHash[hash]);
             return true;
         }
         finally
@@ -155,6 +158,26 @@ internal sealed class FileCacheIndex : IDisposable
         }
     }
 
+    public FileCacheSnapshotEntry[] GetPersistenceSnapshot()
+    {
+        _lock.EnterReadLock();
+        try
+        {
+            var snapshot = new FileCacheSnapshotEntry[_count];
+            var index = 0;
+            foreach (var id in _idByPath.Values)
+            {
+                snapshot[index++] = FileCacheSnapshotEntry.From(_entries[id]!);
+            }
+
+            return snapshot;
+        }
+        finally
+        {
+            _lock.ExitReadLock();
+        }
+    }
+
     public HashSet<string> GetHashesSnapshot()
     {
         _lock.EnterReadLock();
@@ -176,6 +199,7 @@ internal sealed class FileCacheIndex : IDisposable
         try
         {
             _idsByHash = new Dictionary<string, FileCacheIds>(expectedEntries, StringComparer.Ordinal);
+            _multipleEntriesByHash = new Dictionary<string, FileCacheEntity[]>(StringComparer.Ordinal);
             _idByPath = new Dictionary<string, int>(expectedEntries, StringComparer.OrdinalIgnoreCase);
             _entries = expectedEntries == 0 ? [] : new FileCacheEntity[expectedEntries];
             _freeIds = null;
@@ -205,6 +229,7 @@ internal sealed class FileCacheIndex : IDisposable
 
                 ShareHash(entry, existing.Hash);
                 _entries[existingId] = entry;
+                RefreshMultipleEntries(existing.Hash, _idsByHash[existing.Hash]);
                 return;
             }
 
@@ -216,7 +241,9 @@ internal sealed class FileCacheIndex : IDisposable
             {
                 ShareHash(entry, _entries[ids[0]]!.Hash);
 
-                _idsByHash[hash] = ids.Add(id);
+                ids = ids.Add(id);
+                _idsByHash[hash] = ids;
+                RefreshMultipleEntries(entry.Hash, ids);
             }
             else
             {
@@ -255,10 +282,13 @@ internal sealed class FileCacheIndex : IDisposable
             if (ids.Count == 1)
             {
                 hashRemoved = _idsByHash.Remove(found.Hash);
+                _multipleEntriesByHash.Remove(found.Hash);
             }
             else
             {
-                _idsByHash[found.Hash] = ids.RemoveAt(index);
+                ids = ids.RemoveAt(index);
+                _idsByHash[found.Hash] = ids;
+                RefreshMultipleEntries(found.Hash, ids);
             }
 
             _idByPath.Remove(path);
@@ -290,6 +320,7 @@ internal sealed class FileCacheIndex : IDisposable
             _idByPath.Remove(oldPath);
             _idByPath.Add(replacement.PrefixedFilePath, id);
             _entries[id] = replacement;
+            RefreshMultipleEntries(existing.Hash, _idsByHash[existing.Hash]);
             return true;
         }
         finally
@@ -304,11 +335,12 @@ internal sealed class FileCacheIndex : IDisposable
     public void Dispose()
         => _lock.Dispose();
 
-    private FileCacheEntries CreateEntries(FileCacheIds ids)
+    private void RefreshMultipleEntries(string hash, FileCacheIds ids)
     {
         if (ids.Count == 1)
         {
-            return FileCacheEntries.FromSingle(_entries[ids[0]]!);
+            _multipleEntriesByHash.Remove(hash);
+            return;
         }
 
         var entries = new FileCacheEntity[ids.Count];
@@ -317,7 +349,7 @@ internal sealed class FileCacheIndex : IDisposable
             entries[index] = _entries[ids[index]]!;
         }
 
-        return FileCacheEntries.FromMultiple(entries);
+        _multipleEntriesByHash[hash] = entries;
     }
 
     private static void ShareHash(FileCacheEntity entry, string canonicalHash)

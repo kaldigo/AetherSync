@@ -12,9 +12,12 @@ internal static class FileCacheBinaryCodec
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     public static void WriteEntry(BinaryWriter writer, FileCacheEntity entry)
+        => WriteEntry(writer, FileCacheSnapshotEntry.From(entry));
+
+    public static void WriteEntry(BinaryWriter writer, FileCacheSnapshotEntry entry)
     {
         WriteHash(writer, entry.Hash);
-        var contentHash = entry.EffectiveContentHash;
+        var contentHash = entry.ContentHash;
         if (string.Equals(contentHash, entry.Hash, StringComparison.OrdinalIgnoreCase))
         {
             writer.Write((byte)0);
@@ -25,8 +28,8 @@ internal static class FileCacheBinaryCodec
         }
 
         writer.Write(entry.LastModifiedTicks);
-        writer.Write(entry.Size ?? long.MinValue);
-        writer.Write(entry.CompressedSize ?? long.MinValue);
+        writer.Write(entry.Size);
+        writer.Write(entry.CompressedSize);
         WriteUtf8(writer, entry.PrefixedFilePath);
     }
 

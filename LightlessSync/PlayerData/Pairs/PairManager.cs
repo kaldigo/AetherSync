@@ -15,6 +15,7 @@ using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.Utils;
+using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
@@ -285,6 +286,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly Lock _lastAddedUserLock = new();
     private readonly Lock _snapshotRefreshTaskLock = new();
     private readonly CancellationTokenSource _snapshotRefreshCts = new();
+    private readonly PairSessionCleanupCoordinator _sessionCleanup = new();
     private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
     private readonly ConcurrentDictionary<string, byte> _pendingFrameworkRuntimeActivationSet = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingPresenceState> _pendingPresenceByUid = new(StringComparer.Ordinal);
@@ -304,7 +306,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private static readonly TimeSpan RuntimeUnrenderedIdleTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
     private const int BootstrapPreparationParallelism = 4;
-    private const int DisconnectOfflineParallelism = 4;
+    private const int PairCleanupParallelism = 4;
     private const int RuntimeActivationsPerDelayedUpdate = 2;
     private static readonly int ReapplyParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8);
 
@@ -335,7 +337,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void SubscribeMediatorMessages()
     {
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
+        Mediator.Subscribe<DisconnectedMessage>(this, HandleSessionUnavailable);
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<GlobalModFilterChangedMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
@@ -445,6 +447,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
 
+        await _sessionCleanup.WaitAsync(cancellationToken).ConfigureAwait(false);
+
         ClearPendingSyncWork();
         ClearRuntimeIndexes();
 
@@ -456,18 +460,93 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
+        await CleanupPairRuntimesAsync(
+            pairs,
+            reason,
+            static (pair, cleanupReason, token) => pair.ClearRuntimeDataAsync(cleanupReason, token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal Task WaitForSessionCleanupAsync(CancellationToken cancellationToken)
+        => _sessionCleanup.WaitAsync(cancellationToken);
+
+    private void HandleSessionUnavailable(DisconnectedMessage message)
+    {
+        if (message.Reason == ConnectionDisconnectReason.PluginUnload)
+        {
+            return;
+        }
+
+        var pairs = PreparePairsForSessionCleanup();
+        _sessionCleanup.Start(token => CleanupSessionRuntimesAsync(pairs, token));
+    }
+
+    private Pair[] PreparePairsForSessionCleanup()
+    {
+        ClearRuntimeIndexes();
+        ClearPendingPresenceStates();
+        ClearQueuedRuntimeActivations();
+
+        var pairs = SnapshotPairsForRuntimeCleanup()
+            .DistinctBy(static pair => pair.UserData.UID)
+            .ToArray();
+        foreach (var pair in pairs)
+        {
+            pair.MarkSessionUnavailable();
+            pair.ClearReceivedCharacterData();
+            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
+        }
+
+        ScheduleCollectionRefreshNotifications();
+        return pairs;
+    }
+
+    private async Task CleanupSessionRuntimesAsync(IReadOnlyList<Pair> pairs, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (pairs.Count == 0)
+            {
+                return;
+            }
+
+            await CleanupPairRuntimesAsync(
+                pairs,
+                "service disconnect",
+                static (pair, cleanupReason, token) => pair.ClearRuntimeDataAsync(cleanupReason, token),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed cleaning up pair runtimes after service disconnect");
+        }
+        finally
+        {
+            ScheduleCollectionRefreshNotifications();
+        }
+    }
+
+    private async Task CleanupPairRuntimesAsync(
+        IReadOnlyList<Pair> pairs,
+        string reason,
+        Func<Pair, string, CancellationToken, Task> cleanup,
+        CancellationToken cancellationToken)
+    {
         await Parallel.ForEachAsync(
             pairs,
             new ParallelOptions
             {
-                MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairs.Length),
+                MaxDegreeOfParallelism = Math.Min(PairCleanupParallelism, pairs.Count),
                 CancellationToken = cancellationToken,
             },
             async (pair, token) =>
             {
                 try
                 {
-                    await pair.ClearRuntimeDataAsync(reason, token).ConfigureAwait(false);
+                    await cleanup(pair, reason, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -1053,16 +1132,17 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     public void MarkAllPairsOffline()
     {
         Logger.LogDebug("Marking all pairs offline");
-        var pairs = SnapshotPairs();
-        var pairsToOffline = pairs
+        var activePairs = SnapshotPairs();
+        var pairsToOffline = activePairs
             .Where(static pair => pair.IsOnline || pair.HasCachedPlayer)
             .ToArray();
 
         ClearRuntimeIndexes();
         ClearPendingPresenceStates();
 
-        foreach (var pair in pairs)
+        foreach (var pair in SnapshotPairsForRuntimeCleanup().DistinctBy(static pair => pair.UserData.UID))
         {
+            pair.ClearReceivedCharacterData();
             Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
         }
 
@@ -1074,7 +1154,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             Parallel.ForEach(
                 pairsToOffline,
-                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairsToOffline.Length) },
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(PairCleanupParallelism, pairsToOffline.Length) },
                 pair => pair.MarkOffline());
         }
 
@@ -1482,6 +1562,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         _snapshotRefreshCts.Dispose();
+        _sessionCleanup.Dispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;
         DisposePairs();
         lock (_registryStateLock)

@@ -45,8 +45,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
     void ApplyLastReceivedData(bool forced = false);
     void PrepareForDetachedDisposal();
-    void SuppressExternalCleanup();
-    void CancelDetachedDisposal();
+    Task CancelDetachedDisposal();
     bool TryGetPendingPauseTransition(out Task transitionTask);
     Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
     bool FetchPerformanceMetricsFromCache();

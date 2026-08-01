@@ -178,13 +178,13 @@
   </Target>
 	
   <Target Name="ValidateLightlessProfiler" BeforeTargets="PrepareForBuild"
-          Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
     <Error Condition="!Exists('lib\Tracy.dll')"
            Text="Tracy.dll is missing from LightlessSync/lib." />
   </Target>
 
   <Target Name="RemoveInactiveLightlessProfiler" BeforeTargets="PrepareForBuild"
-          Condition="'$(LightlessProfilerEnabled)' != 'true'">
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' != 'true'">
     <Delete Files="$(OutputPath)\Tracy.dll" />
   </Target>
 	

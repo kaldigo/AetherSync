@@ -37,6 +37,8 @@ public sealed partial class TextureCompressionService
         }
 
         var stagingPath = CreateSiblingStagingPath(outputPath, "compress");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(stagingPath);
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(outputPath);
 
         try
         {
@@ -242,6 +244,7 @@ public sealed partial class TextureCompressionService
                     Directory.CreateDirectory(duplicateDirectory);
                 }
 
+                using var cacheWrite = _fileCacheManager.BeginManagedCacheWrite(duplicate);
                 File.Copy(sourcePath, duplicate, overwrite: true);
             }
             catch (Exception ex)

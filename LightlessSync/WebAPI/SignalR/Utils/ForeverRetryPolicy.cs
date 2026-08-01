@@ -1,5 +1,6 @@
 ﻿using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
+using LightlessSync.UtilsEnum.Enum;
 using Microsoft.AspNetCore.SignalR.Client;
 
 namespace LightlessSync.WebAPI.SignalR.Utils;
@@ -50,7 +51,7 @@ public class ForeverRetryPolicy : IRetryPolicy
             if (!_sentDisconnected)
             {
                 _mediator.Publish(new NotificationMessage("Connection lost", "Connection lost to server", NotificationType.Warning, TimeSpan.FromSeconds(10)));
-                _mediator.Publish(new DisconnectedMessage());
+                _mediator.Publish(new DisconnectedMessage(ConnectionDisconnectReason.ConnectionUnavailable));
             }
             _sentDisconnected = true;
         }

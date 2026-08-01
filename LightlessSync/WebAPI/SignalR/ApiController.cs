@@ -11,6 +11,7 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI.SignalR;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -553,7 +554,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
                 try
                 {
-                    await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                    await LoadBootstrapPairsAsync(token).ConfigureAwait(false);
                     Mediator.Publish(new ConnectedMessage(_connectionDto));
                 }
                 finally
@@ -684,8 +685,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     public Task<ConnectionDto> GetConnectionDto()
         => _lightlessHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto));
 
-    public Task ShutdownAsync(ServerState state = ServerState.Disconnected)
-        => StopConnectionAsync(state);
+    public Task ShutdownAsync(
+        ServerState state = ServerState.Disconnected,
+        ConnectionDisconnectReason reason = ConnectionDisconnectReason.SessionEnded)
+        => StopConnectionAsync(state, reason);
 
     protected override void Dispose(bool disposing)
     {
@@ -901,8 +904,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         }
     }
 
-    private async Task LoadBootstrapPairsAsync()
+    private async Task LoadBootstrapPairsAsync(CancellationToken cancellationToken)
     {
+        await _pairManager.WaitForSessionCleanupAsync(cancellationToken).ConfigureAwait(false);
         _pairManager.BeginBootstrapOnlineBuffering();
         try
         {
@@ -1041,7 +1045,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
             OnConnected?.Invoke();
             try
             {
-                await LoadBootstrapPairsAsync().ConfigureAwait(false);
+                await LoadBootstrapPairsAsync(_connectionCancellationTokenSource.Token).ConfigureAwait(false);
                 Mediator.Publish(new ConnectedMessage(_connectionDto));
             }
             finally
@@ -1102,7 +1106,9 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
         return requireReconnect;
     }
 
-    private async Task StopConnectionAsync(ServerState state)
+    private async Task StopConnectionAsync(
+        ServerState state,
+        ConnectionDisconnectReason reason = ConnectionDisconnectReason.SessionEnded)
     {
         ServerState = ServerState.Disconnecting;
 
@@ -1120,7 +1126,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
                 await _healthCheckTokenSource.CancelAsync().ConfigureAwait(false);
             }
             ResetInboundWork();
-            Mediator.Publish(new DisconnectedMessage());
+            Mediator.Publish(new DisconnectedMessage(reason));
             _lightlessHub = null;
             _connectionDto = null;
             _zoneChatChannels = Array.Empty<ZoneChatChannelInfoDto>();

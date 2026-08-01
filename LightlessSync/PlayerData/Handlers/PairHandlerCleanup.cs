@@ -2,6 +2,7 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -130,52 +131,49 @@ internal sealed partial class PairHandler
         public async Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         {
             PreserveCleanupState();
-            owner.CancelRetirementRevert();
-            Guid collectionId = Guid.Empty;
+            await owner.CancelRetirementRevert().WaitAsync(cancellationToken).ConfigureAwait(false);
             var localStateCleared = false;
+            var cleanupCompleted = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await RevertPreservedStateAsync(cancellationToken).ConfigureAwait(false);
 
-                collectionId = owner.DetachPenumbraCollection();
-                ClearRetainedCharacterData(reason);
-                localStateCleared = true;
-                if (collectionId != Guid.Empty && owner._ipcManager.Penumbra.APIAvailable)
+                var collectionId = owner.PenumbraCollectionId;
+                if (collectionId != Guid.Empty)
                 {
-                    await owner._ipcManager.Penumbra
+                    var result = await owner._ipcManager.Penumbra
                         .RemoveTemporaryCollectionAsync(owner.Logger, Guid.NewGuid(), collectionId, cancellationToken)
                         .ConfigureAwait(false);
+                    if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+                    {
+                        throw new InvalidOperationException($"Penumbra could not remove temporary collection {collectionId}: {result}");
+                    }
                 }
 
-                await RequestCleanupRedrawAsync(cancellationToken).ConfigureAwait(false);
+                owner.DetachPenumbraCollection();
+                ClearRetainedCharacterData(reason);
+                localStateCleared = true;
+                await RequestCleanupRedrawAsync(CancellationToken.None).ConfigureAwait(false);
+                cleanupCompleted = true;
             }
             finally
             {
-                owner.DetachPenumbraCollection();
                 if (!localStateCleared)
                 {
                     ClearRetainedCharacterData(reason);
                 }
 
-                lock (_preservedCleanupLock)
+                if (cleanupCompleted)
                 {
-                    _preservedCleanup = null;
+                    lock (_preservedCleanupLock)
+                    {
+                        _preservedCleanup = null;
+                    }
+
+                    Volatile.Write(ref _retainedDataCleared, 1);
                 }
-
-                Volatile.Write(ref _retainedDataCleared, 1);
             }
-        }
-
-        public void SuppressExternalCleanup()
-        {
-            owner.DetachPenumbraCollection();
-            lock (_preservedCleanupLock)
-            {
-                _preservedCleanup = null;
-            }
-
-            Volatile.Write(ref _retainedDataCleared, 1);
         }
 
         private Task RevertPreservedStateAsync(CancellationToken cancellationToken)

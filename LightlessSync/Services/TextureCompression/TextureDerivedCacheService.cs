@@ -149,7 +149,6 @@ public sealed class TextureDerivedCacheService
 
         try
         {
-            RegisterExpectedCacheWrite(texStagingPath);
             var decodeResult = await _decodePipeline
                 .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
                 .ConfigureAwait(false);
@@ -170,7 +169,6 @@ public sealed class TextureDerivedCacheService
                 return null;
             }
 
-            RegisterExpectedCacheWrite(destinationPath);
             File.Move(texStagingPath, destinationPath, overwrite: true);
             _xubc7Paths.Track(hash, destinationPath);
             _fileCacheManager.ReportCachePathAddedOrUpdated(destinationPath);
@@ -219,9 +217,6 @@ public sealed class TextureDerivedCacheService
 
         return directory;
     }
-
-    private void RegisterExpectedCacheWrite(string path)
-        => _fileCacheManager.RegisterExpectedCacheWatcherChange(path, WatcherChangeTypes.Created | WatcherChangeTypes.Changed);
 
     private static string NormalizeHash(string hash)
         => string.IsNullOrWhiteSpace(hash) ? string.Empty : hash.Trim().ToUpperInvariant();

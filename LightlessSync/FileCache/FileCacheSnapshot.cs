@@ -5,6 +5,24 @@ using System.Text;
 
 namespace LightlessSync.FileCache;
 
+internal readonly record struct FileCacheSnapshotEntry(
+    string Hash,
+    string ContentHash,
+    string PrefixedFilePath,
+    long LastModifiedTicks,
+    long Size,
+    long CompressedSize)
+{
+    public static FileCacheSnapshotEntry From(FileCacheEntity entry)
+        => new(
+            entry.Hash,
+            entry.EffectiveContentHash,
+            entry.PrefixedFilePath,
+            entry.LastModifiedTicks,
+            entry.Size ?? long.MinValue,
+            entry.CompressedSize ?? long.MinValue);
+}
+
 internal static class FileCacheSnapshot
 {
     private const int ChecksumLength = 32;
@@ -14,7 +32,7 @@ internal static class FileCacheSnapshot
 
     private static ReadOnlySpan<byte> Magic => "LLFCACHE"u8;
 
-    public static void Write(FileStream stream, IReadOnlyList<FileCacheEntity> entries, CancellationToken cancellationToken)
+    public static void Write(FileStream stream, IReadOnlyList<FileCacheSnapshotEntry> entries, CancellationToken cancellationToken)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotWrite);
         ArgumentNullException.ThrowIfNull(stream);

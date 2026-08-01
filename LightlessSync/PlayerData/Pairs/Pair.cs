@@ -716,6 +716,9 @@ public class Pair
     public void MarkOffline()
         => _runtime.MarkOffline();
 
+    internal void MarkSessionUnavailable()
+        => _runtime.MarkSessionUnavailable();
+
     public void SetNote(string note)
     {
         _serverConfigurationManager.SetNoteForUid(UserData.UID, note);

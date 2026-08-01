@@ -83,7 +83,7 @@ public record CutsceneEndMessage : SameThreadMessage;
 public record CutsceneFrameworkUpdateMessage : SameThreadMessage;
 public record GlobalModFilterChangedMessage : MessageBase;
 public record ConnectedMessage(ConnectionDto Connection) : SameThreadMessage;
-public record DisconnectedMessage : SameThreadMessage;
+public record DisconnectedMessage(ConnectionDisconnectReason Reason = ConnectionDisconnectReason.SessionEnded) : SameThreadMessage;
 public record PenumbraModSettingChangedMessage(ModSettingChange Change) : MessageBase;
 public record PenumbraInitializedMessage : MessageBase;
 public record PenumbraDisposedMessage : MessageBase;
