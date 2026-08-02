@@ -38,7 +38,7 @@ internal sealed class PairApplyReplayScheduler(
     {
         lock (_lock)
         {
-            _pendingIntent = Merge(_pendingIntent, intent);
+            _pendingIntent = _hasPendingReplay ? Merge(_pendingIntent, intent) : intent;
             _hasPendingReplay = true;
         }
 
@@ -115,5 +115,6 @@ internal sealed class PairApplyReplayScheduler(
     private static PairApplyIntent Merge(PairApplyIntent current, PairApplyIntent next)
         => new(
             current.ForceApplyCustomization || next.ForceApplyCustomization,
-            current.ForceApplyMods || next.ForceApplyMods);
+            current.ForceApplyMods || next.ForceApplyMods,
+            current.IsOptimizationReplay && next.IsOptimizationReplay);
 }

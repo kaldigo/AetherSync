@@ -1,6 +1,7 @@
 using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
 using LightlessSync.FileFormats.Shared;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 
 namespace LightlessSync.FileCache;
@@ -8,6 +9,9 @@ namespace LightlessSync.FileCache;
 /// <summary> computes and validates hashes for cached file content </summary>
 public sealed class FileCacheHashService
 {
+    internal static int MaximumRawFileHashConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    private static readonly SemaphoreSlim _rawFileHashSlots = new(MaximumRawFileHashConcurrency);
+
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
     internal readonly record struct RawFileHashSnapshot(string Hash, long LastModifiedTicks, long Length);
     internal readonly record struct RawFileHashesSnapshot(Crypto.FileHashes Hashes, long LastModifiedTicks, long Length);
@@ -67,23 +71,32 @@ public sealed class FileCacheHashService
         out T result,
         out (long LastModifiedTicks, long Length) stamp)
     {
-        const int attempts = 2;
-
-        for (var attempt = 0; attempt < attempts; attempt++)
+        _rawFileHashSlots.Wait();
+        try
         {
-            var before = ReadFileStamp(filePath);
-            result = compute(filePath);
-            var after = ReadFileStamp(filePath);
-            if (before == after)
-            {
-                stamp = after;
-                return true;
-            }
-        }
+            using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
+            const int attempts = 2;
 
-        result = default!;
-        stamp = default;
-        return false;
+            for (var attempt = 0; attempt < attempts; attempt++)
+            {
+                var before = ReadFileStamp(filePath);
+                result = compute(filePath);
+                var after = ReadFileStamp(filePath);
+                if (before == after)
+                {
+                    stamp = after;
+                    return true;
+                }
+            }
+
+            result = default!;
+            stamp = default;
+            return false;
+        }
+        finally
+        {
+            _rawFileHashSlots.Release();
+        }
     }
 
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>

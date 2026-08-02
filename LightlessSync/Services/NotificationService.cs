@@ -7,7 +7,7 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
-using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
@@ -678,6 +678,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
     private void HandlePerformanceNotification(PerformanceNotificationMessage msg)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceNotification);
         var location = GetNotificationLocation(NotificationType.Performance);
         
         // Show in chat if configured

@@ -34,7 +34,29 @@ public class RedrawManager(
         }
     }
 
-    public async Task PenumbraRedrawInternalAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, Action<ICharacter> action, CancellationToken token)
+    public Task PenumbraRedrawInternalAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Action<ICharacter> action,
+        CancellationToken token)
+        => PenumbraRedrawInternalAsync(
+            logger,
+            handler,
+            applicationId,
+            character =>
+            {
+                action(character);
+                return true;
+            },
+            token);
+
+    public async Task PenumbraRedrawInternalAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<ICharacter, bool> action,
+        CancellationToken token)
     {
         lightlessMediator.Publish(new PenumbraStartRedrawMessage(handler.Address));
 
@@ -43,17 +65,28 @@ public class RedrawManager(
             using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposalCts.Token);
             actionCts.CancelAfter(TimeSpan.FromSeconds(15));
 
+            var actionApplied = false;
             bool invoked;
             using (OperationTimingProfile.MeasureCurrent("redraw.invoke_wait"))
             {
                 invoked = await actorDrawReadiness
-                    .InvokeOnFrameworkWhenNotDrawingAsync(logger, handler, applicationId, action, 15000, actionCts.Token)
+                    .InvokeOnFrameworkWhenNotDrawingAsync(
+                        logger,
+                        handler,
+                        applicationId,
+                        character => actionApplied = action(character),
+                        15000,
+                        actionCts.Token)
                     .ConfigureAwait(false);
             }
 
-            if (!invoked)
+            if (!invoked || !actionApplied)
             {
-                logger.LogDebug("[{applicationId}] Redraw action skipped because target was unavailable or still drawing for {handler}", applicationId, handler);
+                if (!invoked)
+                {
+                    logger.LogDebug("[{applicationId}] Redraw action skipped because target was unavailable or still drawing for {handler}", applicationId, handler);
+                }
+
                 return;
             }
 

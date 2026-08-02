@@ -398,22 +398,32 @@ internal sealed class PairRedrawManager(
         switch (redrawDecision)
         {
             case PairRedrawDecision.HardRedraw:
-                bool shouldIssue;
-                using (OperationTimingProfile.MeasureCurrent("redraw.hard_decision"))
+                var baseline = ConsumeHardRedrawBaseline();
+                if (baseline is not { } captured)
                 {
-                    shouldIssue = ShouldIssueHardRedraw(handler, applicationId);
-                }
-
-                if (shouldIssue)
-                {
+                    logger.LogTrace("[{applicationId}] HardRedraw proceeding: no Penumbra redraw event baseline captured", applicationId);
                     using (OperationTimingProfile.MeasureCurrent("redraw.penumbra"))
                     {
                         await ipcManager.Penumbra.RedrawAsync(logger, handler, applicationId, token).ConfigureAwait(false);
                     }
+
+                    break;
                 }
-                else
+
+                using (OperationTimingProfile.MeasureCurrent("redraw.penumbra"))
                 {
-                    OperationTimingProfile.CountCurrent("redraw.hard_skipped");
+                    await ipcManager.Penumbra.RedrawIfNeededAsync(
+                        logger,
+                        handler,
+                        applicationId,
+                        () =>
+                        {
+                            using (OperationTimingProfile.MeasureCurrent("redraw.hard_decision"))
+                            {
+                                return ShouldIssueHardRedraw(captured, handler, applicationId);
+                            }
+                        },
+                        token).ConfigureAwait(false);
                 }
                 break;
             case PairRedrawDecision.DeferredSoftReapply:
@@ -434,19 +444,16 @@ internal sealed class PairRedrawManager(
         }
     }
 
-    private bool ShouldIssueHardRedraw(GameObjectHandler handler, Guid applicationId)
+    private bool ShouldIssueHardRedraw(
+        PairRedrawEventBaseline baseline,
+        GameObjectHandler handler,
+        Guid applicationId)
     {
-        var baseline = ConsumeHardRedrawBaseline();
-        if (baseline is not { } captured)
-        {
-            logger.LogTrace("[{applicationId}] HardRedraw proceeding: no Penumbra redraw event baseline captured", applicationId);
-            return true;
-        }
-
-        var observation = redrawEventTracker.ObserveRedrawAfter(captured, handler);
+        var observation = redrawEventTracker.ObserveRedrawAfter(baseline, handler);
         if (observation.HasEventAfterBaseline)
         {
             LogHardRedrawSkipped(handler, applicationId, observation, "already recorded");
+            OperationTimingProfile.CountCurrent("redraw.hard_skipped");
             return false;
         }
 
@@ -455,11 +462,11 @@ internal sealed class PairRedrawManager(
             applicationId,
             handler,
             observation.Status,
-            captured.Address,
-            captured.ObjectIndex,
+            baseline.Address,
+            baseline.ObjectIndex,
             observation.CurrentAddress,
             observation.CurrentObjectIndex,
-            captured.Sequence,
+            baseline.Sequence,
             observation.LatestSequence);
         return true;
     }

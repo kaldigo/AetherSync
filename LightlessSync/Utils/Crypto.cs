@@ -103,7 +103,7 @@ public static class Crypto
 
     internal static FileHashes ComputeFileHashes(string filePath)
     {
-        using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var stream = OpenFileForHashing(filePath, asynchronous: false);
         using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         using var blake3 = CreateBlake3Hasher();
         var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
@@ -156,10 +156,24 @@ public static class Crypto
     /// <returns>Hashed file in hex string</returns>
     private static string ComputeFileHashSha1(string filePath)
     {
-        using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var sha1 = SHA1.Create();
-        var hash = sha1.ComputeHash(stream);
-        return Convert.ToHexString(hash);
+        using var stream = OpenFileForHashing(filePath, asynchronous: false);
+        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
+
+        try
+        {
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                sha1.AppendData(buffer, 0, bytesRead);
+            }
+
+            return FinalizeSha1(sha1);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     /// <summary>
@@ -170,20 +184,26 @@ public static class Crypto
     /// <returns>Hashed file in hex string hashed in SHA1</returns>
     private static async Task<string> ComputeFileHashSha1Async(string filePath, CancellationToken cancellationToken)
     {
-        var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: _bufferSize, options: FileOptions.Asynchronous);
+        var stream = OpenFileForHashing(filePath, asynchronous: true);
         await using (stream.ConfigureAwait(false))
         {
-            using var sha1 = SHA1.Create();
+            using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+            var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
 
-            var buffer = new byte[8192];
-            int bytesRead;
-            while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+            try
             {
-                sha1.TransformBlock(buffer, 0, bytesRead, outputBuffer: null, 0);
-            }
+                int bytesRead;
+                while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    sha1.AppendData(buffer, 0, bytesRead);
+                }
 
-            sha1.TransformFinalBlock([], 0, 0);
-            return Convert.ToHexString(sha1.Hash!);
+                return FinalizeSha1(sha1);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
     }
 
@@ -194,18 +214,24 @@ public static class Crypto
     /// <returns>Hashed file in hex string hashed in Blake3</returns>
     private static string ComputeFileHashBlake3(string filePath)
     {
-        using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var stream = OpenFileForHashing(filePath, asynchronous: false);
         using var hasher = CreateBlake3Hasher();
+        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
 
-        var buffer = new byte[_bufferSize];
-        int bytesRead;
-        while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+        try
         {
-            hasher.Update(buffer.AsSpan(0, bytesRead));
-        }
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                hasher.Update(buffer.AsSpan(0, bytesRead));
+            }
 
-        var hash = hasher.Finalize();
-        return hash.ToString();
+            return hasher.Finalize().ToString();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
 
@@ -216,21 +242,47 @@ public static class Crypto
     /// <returns>Hashed file in hex string hashed in Blake3</returns>
     private static async Task<string> ComputeFileHashBlake3Async(string filePath, CancellationToken cancellationToken)
     {
-        var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: _bufferSize, options: FileOptions.Asynchronous);
+        var stream = OpenFileForHashing(filePath, asynchronous: true);
         await using (stream.ConfigureAwait(false))
         {
             using var hasher = CreateBlake3Hasher();
+            var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
 
-            var buffer = new byte[8192];
-            int bytesRead;
-            while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+            try
             {
-                hasher.Update(buffer.AsSpan(0, bytesRead));
-            }
+                int bytesRead;
+                while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    hasher.Update(buffer.AsSpan(0, bytesRead));
+                }
 
-            var hash = hasher.Finalize();
-            return hash.ToString();
+                return hasher.Finalize().ToString();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
+    }
+
+    private static FileStream OpenFileForHashing(string filePath, bool asynchronous)
+        => new(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            _bufferSize,
+            FileOptions.SequentialScan | (asynchronous ? FileOptions.Asynchronous : FileOptions.None));
+
+    private static string FinalizeSha1(IncrementalHash sha1)
+    {
+        Span<byte> hash = stackalloc byte[20];
+        if (!sha1.TryGetHashAndReset(hash, out var written) || written != hash.Length)
+        {
+            throw new CryptographicException("Could not compute the SHA-1 file hash.");
+        }
+
+        return Convert.ToHexString(hash);
     }
     #endregion
 

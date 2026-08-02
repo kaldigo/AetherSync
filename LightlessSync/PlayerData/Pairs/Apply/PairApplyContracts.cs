@@ -50,7 +50,8 @@ internal readonly record struct PairApplyDownloadStageRequest(
 internal readonly record struct PairApplyDownloadStageResult(
     bool ContinueDispatch,
     Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-    PairAssetOptimizationScheduleResult Optimization);
+    PairAssetOptimizationScheduleResult Optimization,
+    bool PerformanceMetricsReady = false);
 
 /// <summary> immutable input for one penumbra stage pass </summary>
 internal readonly record struct PairApplyPenumbraStageRequest(

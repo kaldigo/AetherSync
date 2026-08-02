@@ -88,8 +88,12 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         CancellationToken cancellationToken = default)
         => _collections.RemoveTemporaryCollectionAsync(logger, applicationId, collectionId, cancellationToken);
 
-    public Task<bool> ApplyTemporaryCollectionStateAsync(ILogger logger, Guid applicationId, PenumbraTemporaryCollectionState state)
-        => _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state);
+    public Task<bool> ApplyTemporaryCollectionStateAsync(
+        ILogger logger,
+        Guid applicationId,
+        PenumbraTemporaryCollectionState state,
+        CancellationToken cancellationToken = default)
+        => _collections.ApplyTemporaryCollectionStateAsync(logger, applicationId, state, cancellationToken);
 
     public Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)
         => _collections.GetCollectionForObjectAsync(objectIndex);
@@ -114,6 +118,14 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
 
     public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
         => _redraw.RedrawAsync(logger, handler, applicationId, token);
+
+    internal Task RedrawIfNeededAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<bool> shouldRedraw,
+        CancellationToken token)
+        => _redraw.RedrawIfNeededAsync(logger, handler, applicationId, shouldRedraw, token);
 
     public Task<bool> RedrawDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
         => _redraw.RedrawDirectAsync(logger, handler, applicationId, token);

@@ -130,8 +130,14 @@ internal sealed partial class PairHandler
 
         public async Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         {
-            PreserveCleanupState();
+            if (owner.TryGetPendingPauseTransition(out var pauseTransition))
+            {
+                await pauseTransition.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await owner.CancelRetirementRevert().WaitAsync(cancellationToken).ConfigureAwait(false);
+            await owner.StopRuntimeOperationsAsync(reason, cancellationToken).ConfigureAwait(false);
+            PreserveCleanupState();
             var localStateCleared = false;
             var cleanupCompleted = false;
             try

@@ -3118,19 +3118,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 return completion.Value;
         }
 
-        if (hasCandidates.Count > 0 || pullCandidates.Count > 0)
-        {
-            if (lastFailure != null)
-                throw lastFailure;
-
-            throw new InvalidDataException("All direct download candidates failed.");
-        }
-
+        var hadShardCandidates = hasCandidates.Count > 0 || pullCandidates.Count > 0;
         var directUrlFallback = directDownload.DirectDownloadUrl;
         if (!string.IsNullOrWhiteSpace(directUrlFallback))
         {
             Logger.LogDebug(
-                "{hash}: No shard candidates; falling back to CDN url {url}",
+                hadShardCandidates
+                    ? "{hash}: Shard candidates exhausted; falling back to CDN url {url}"
+                    : "{hash}: No shard candidates; falling back to CDN url {url}",
                 directDownload.Hash,
                 SanitizeDirectUrl(directUrlFallback));
             var avoidHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3209,6 +3204,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
             }
         }
+
+        if (lastFailure != null)
+            throw lastFailure;
 
         throw new InvalidDataException("No direct download candidates were available.");
     }
@@ -4086,20 +4084,33 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     return false;
                 }
 
-                var entry = _fileDbManager.CreateCacheEntryWithKnownHash(filePath, fileHash, computedHash);
+                FileCacheEntity? entry;
+                using (LightlessProfiler.Measure(ProfileZone.DownloadCacheRegistration))
+                {
+                    entry = _fileDbManager.CreateCacheEntryWithKnownHash(filePath, fileHash, computedHash);
+                }
+
                 if (entry != null && string.Equals(entry.Hash, fileHash, StringComparison.OrdinalIgnoreCase))
                 {
                     persisted = true;
-                    textureOptimization.TrackStoredFile(fileHash, filePath, gamePath, cancellationToken);
+                    using (LightlessProfiler.Measure(ProfileZone.DownloadTextureTracking))
+                    {
+                        textureOptimization.TrackStoredFile(fileHash, filePath, gamePath, cancellationToken);
+                    }
                 }
 
                 if (!skipDecimation)
-                    _modelDecimationService.TryScheduleDecimation(
-                        fileHash,
-                        filePath,
-                        gamePath,
-                        cancellationToken,
-                        session.OptimizationPriority);
+                {
+                    using (LightlessProfiler.Measure(ProfileZone.DownloadDecimationScheduling))
+                    {
+                        _modelDecimationService.TryScheduleDecimation(
+                            fileHash,
+                            filePath,
+                            gamePath,
+                            cancellationToken,
+                            session.OptimizationPriority);
+                    }
+                }
             }
         }
         catch (Exception ex)

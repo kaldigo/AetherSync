@@ -3,6 +3,7 @@ using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
@@ -322,6 +323,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         List<DownloadFileTransfer> toDownloadFiles,
         bool commitMetrics = true)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceVram);
         var config = _playerPerformanceConfigService.Current;
 
         if (!TryGetPlayerReplacements(dataView, out var playerReplacements))

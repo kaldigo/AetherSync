@@ -45,7 +45,23 @@ public sealed class PenumbraRedraw : PenumbraBase
         _penumbraRedraw.Invoke(objectIndex, redrawType);
     }
 
-    public async Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+        => RedrawAsync(logger, handler, applicationId, shouldRedraw: null, token);
+
+    internal Task RedrawIfNeededAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<bool> shouldRedraw,
+        CancellationToken token)
+        => RedrawAsync(logger, handler, applicationId, shouldRedraw, token);
+
+    private async Task RedrawAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<bool>? shouldRedraw,
+        CancellationToken token)
     {
         if (!IsAvailable || DalamudUtil.IsZoning)
         {
@@ -55,9 +71,15 @@ public sealed class PenumbraRedraw : PenumbraBase
         await _redrawManager.RunWithRedrawSlotAsync(
             redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
             {
+                if (shouldRedraw is not null && !shouldRedraw())
+                {
+                    return false;
+                }
+
                 using var profile = LightlessProfiler.Measure(ProfileZone.PairRedrawRequest);
                 logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedraw", applicationId);
                 _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
+                return true;
             }, redrawToken),
             token).ConfigureAwait(false);
     }

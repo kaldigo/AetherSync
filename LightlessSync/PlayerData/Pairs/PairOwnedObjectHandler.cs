@@ -77,6 +77,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
     private readonly Lock _stateLock = new();
     private readonly Lock _applyLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource _operationCts = new();
 
     private nint _renderedAddress;
     private ushort _renderedObjectIndex;
@@ -88,6 +89,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
     private Guid? _customizeId;
     private Task? _applyRunnerTask;
     private Task? _bindRunnerTask;
+    private Task? _bindingTransitionTask;
     private bool _applyRequested;
     private bool _bindRequested;
     private bool _resolveCurrentAddressRequested;
@@ -183,22 +185,24 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
 
     public void Reset()
     {
-        lock (_applyLock)
-        {
-            _applyRequested = false;
-            _bindRequested = false;
-            _resolveCurrentAddressRequested = false;
-            _glamourerReapplyRequested = false;
-            _penumbraRedrawRequested = false;
-        }
-
+        RestartOperations();
         SetRenderedBinding(nint.Zero, 0);
+    }
+
+    public async Task StopOperationsAsync(CancellationToken token)
+    {
+        var pending = RestartOperations();
+        if (pending.Count > 0)
+        {
+            await Task.WhenAll(pending).WaitAsync(token).ConfigureAwait(false);
+        }
     }
 
     public void ClearRetainedState()
     {
-        _disposeCts.Cancel();
         Reset();
+        _disposeCts.Cancel();
+        _operationCts.Cancel();
         lock (_stateLock)
         {
             _glamourerState = PairOwnedObjectLaneState.Unset;
@@ -278,7 +282,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         if (customizeId.HasValue)
         {
             await PairVisualApplyHelper
-                .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, customizeId)
+                .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, customizeId, token)
                 .ConfigureAwait(false);
 
             lock (_stateLock)
@@ -297,7 +301,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             if (hasGlamourerState && !string.IsNullOrWhiteSpace(lastKnownName))
             {
                 token.ThrowIfCancellationRequested();
-                await _ipcManager.Glamourer.RevertByNameAsync(Logger, lastKnownName, applicationId).ConfigureAwait(false);
+                await _ipcManager.Glamourer.RevertByNameAsync(Logger, lastKnownName, applicationId, token).ConfigureAwait(false);
             }
 
             return;
@@ -357,18 +361,26 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         nint currentAddress,
         ushort currentObjectIndex)
     {
-        if (previousAddress != nint.Zero)
+        PairOwnedObjectUnrenderRevertRequest? revertRequest = null;
+        if (previousAddress != nint.Zero
+            && TryCreateUnrenderRevertRequest(previousAddress, previousObjectIndex, out var request))
         {
-            TryHandleRenderedBindingLoss(previousAddress, previousObjectIndex);
+            revertRequest = request;
         }
 
-        if (currentAddress == nint.Zero || !CanApply())
-        {
-            return;
-        }
-
+        var pending = RestartOperations();
         SetRenderedBinding(currentAddress, currentObjectIndex);
-        QueueRefreshForCurrentBinding();
+        var transition = RunBindingTransitionAsync(
+            pending,
+            revertRequest,
+            currentAddress,
+            _disposeCts.Token);
+        lock (_applyLock)
+        {
+            _bindingTransitionTask = transition;
+        }
+
+        _ = transition;
     }
 
     private void QueueApply(bool resolveCurrentAddress, bool requestGlamourerReapply, bool requestPenumbraRedraw)
@@ -419,6 +431,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             bool resolveCurrentAddress;
             bool requestGlamourerReapply;
             bool requestPenumbraRedraw;
+            CancellationToken token;
             lock (_applyLock)
             {
                 if (!_applyRequested)
@@ -430,13 +443,14 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
                 resolveCurrentAddress = _resolveCurrentAddressRequested;
                 requestGlamourerReapply = _glamourerReapplyRequested;
                 requestPenumbraRedraw = _penumbraRedrawRequested;
+                token = _operationCts.Token;
                 _applyRequested = false;
                 _resolveCurrentAddressRequested = false;
                 _glamourerReapplyRequested = false;
                 _penumbraRedrawRequested = false;
             }
 
-            await ApplyCurrentStateAsync(resolveCurrentAddress, requestGlamourerReapply, requestPenumbraRedraw).ConfigureAwait(false);
+            await ApplyCurrentStateAsync(resolveCurrentAddress, requestGlamourerReapply, requestPenumbraRedraw, token).ConfigureAwait(false);
         }
     }
 
@@ -444,6 +458,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
     {
         while (true)
         {
+            CancellationToken token;
             lock (_applyLock)
             {
                 if (!_bindRequested)
@@ -453,13 +468,14 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
                 }
 
                 _bindRequested = false;
+                token = _operationCts.Token;
             }
 
-            await BindCurrentAddressAsync().ConfigureAwait(false);
+            await BindCurrentAddressAsync(token).ConfigureAwait(false);
         }
     }
 
-    private async Task BindCurrentAddressAsync()
+    private async Task BindCurrentAddressAsync(CancellationToken token)
     {
         if (!_isVisible() || _isPaused())
         {
@@ -475,10 +491,14 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         try
         {
             var resolvedAddress = await ResolveCurrentOwnedAddressAsync(playerAddress, resolveCurrentAddress: true).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             if (resolvedAddress != nint.Zero)
             {
                 QueueRefreshForCurrentBinding();
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -489,7 +509,11 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task ApplyCurrentStateAsync(bool resolveCurrentAddress, bool requestGlamourerReapply, bool requestPenumbraRedraw)
+    private async Task ApplyCurrentStateAsync(
+        bool resolveCurrentAddress,
+        bool requestGlamourerReapply,
+        bool requestPenumbraRedraw,
+        CancellationToken token)
     {
         var playerAddress = _getPlayerAddress();
         if (!CanApply() || playerAddress == nint.Zero)
@@ -500,6 +524,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         try
         {
             var renderedAddress = await ResolveCurrentOwnedAddressAsync(playerAddress, resolveCurrentAddress).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             if (renderedAddress == nint.Zero)
             {
                 return;
@@ -510,7 +535,10 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
                 return;
             }
 
-            await ExecuteApplyRequestAsync(request).ConfigureAwait(false);
+            await ExecuteApplyRequestAsync(request, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -624,14 +652,34 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         return (false, 0);
     }
 
-    private void TryHandleRenderedBindingLoss(nint address, ushort objectIndex)
+    private async Task RunBindingTransitionAsync(
+        IReadOnlyCollection<Task> pending,
+        PairOwnedObjectUnrenderRevertRequest? revertRequest,
+        nint currentAddress,
+        CancellationToken token)
     {
-        if (!TryCreateUnrenderRevertRequest(address, objectIndex, out var request))
+        try
         {
-            return;
-        }
+            if (pending.Count > 0)
+            {
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            }
 
-        _ = RunUnrenderRevertAsync(request);
+            token.ThrowIfCancellationRequested();
+            if (revertRequest is { } request)
+            {
+                await RunUnrenderRevertAsync(request, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+            }
+
+            if (MatchesRenderedAddress(currentAddress) && CanApply())
+            {
+                QueueRefreshForCurrentBinding();
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
     }
 
     private void SetRenderedBinding(nint address, ushort objectIndex)
@@ -663,7 +711,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task ExecuteApplyRequestAsync(PairOwnedObjectApplyRequest request)
+    private async Task ExecuteApplyRequestAsync(PairOwnedObjectApplyRequest request, CancellationToken token)
     {
         if (!CanApply() || _getPlayerAddress() == nint.Zero)
         {
@@ -680,7 +728,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             return;
         }
 
-        var ready = await WaitUntilValidDrawObjectAsync(request.ApplicationId, _disposeCts.Token).ConfigureAwait(false);
+        var ready = await WaitUntilValidDrawObjectAsync(request.ApplicationId, token).ConfigureAwait(false);
         if (!ready)
         {
             return;
@@ -690,7 +738,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         {
             if (request.VisualChanges != PairApplyObjectChanges.None)
             {
-                await ApplyVisualStateAsync(request.ApplicationId, request.StateSnapshot, request.VisualChanges, _disposeCts.Token).ConfigureAwait(false);
+                await ApplyVisualStateAsync(request.ApplicationId, request.StateSnapshot, request.VisualChanges, token).ConfigureAwait(false);
             }
 
             if (request.NeedsGlamourerReapply)
@@ -698,7 +746,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
                 var (hasObjectIndex, objectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
                 if (hasObjectIndex)
                 {
-                    await RequestOwnedGlamourerReapplyAsync(request.ApplicationId, objectIndex, _disposeCts.Token).ConfigureAwait(false);
+                    await RequestOwnedGlamourerReapplyAsync(request.ApplicationId, objectIndex, token).ConfigureAwait(false);
                 }
             }
 
@@ -707,7 +755,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
                 var (hasObjectIndex, redrawObjectIndex) = await TryGetRenderedObjectIndexAsync().ConfigureAwait(false);
                 if (hasObjectIndex)
                 {
-                    await RequestOwnedPenumbraRedrawAsync(request.ApplicationId, redrawObjectIndex, _disposeCts.Token).ConfigureAwait(false);
+                    await RequestOwnedPenumbraRedrawAsync(request.ApplicationId, redrawObjectIndex, token).ConfigureAwait(false);
                 }
             }
         }
@@ -724,16 +772,17 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task RunUnrenderRevertAsync(PairOwnedObjectUnrenderRevertRequest request)
+    private async Task RunUnrenderRevertAsync(PairOwnedObjectUnrenderRevertRequest request, CancellationToken token)
     {
         try
         {
             if (request.CustomizeId.HasValue)
             {
                 await PairVisualApplyHelper
-                    .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, request.CustomizeId)
+                    .ApplyCustomizeOrRevertAsync(_ipcManager, nint.Zero, null, request.CustomizeId, token)
                     .ConfigureAwait(false);
 
+                token.ThrowIfCancellationRequested();
                 lock (_stateLock)
                 {
                     if (_customizeId == request.CustomizeId)
@@ -746,11 +795,11 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             if (request.HasGlamourerData && !string.IsNullOrWhiteSpace(request.LastKnownName))
             {
                 await _ipcManager.Glamourer
-                    .RevertByNameAsync(Logger, request.LastKnownName, request.ApplicationId)
+                    .RevertByNameAsync(Logger, request.LastKnownName, request.ApplicationId, token)
                     .ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (Exception ex)
@@ -850,7 +899,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
             var customizeData = state.CustomizePlus.State == PairOwnedObjectLaneState.Present
                 ? state.CustomizePlus.Value
                 : null;
-            await ApplyCustomizeOrRevertAsync(renderedAddress, customizeData).ConfigureAwait(false);
+            await ApplyCustomizeOrRevertAsync(renderedAddress, customizeData, token).ConfigureAwait(false);
         }
     }
 
@@ -860,16 +909,15 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
     private Task RequestOwnedPenumbraRedrawAsync(Guid applicationId, ushort objectIndex, CancellationToken token)
         => _dalamudUtil.RunOnFrameworkThread(() =>
         {
-            token.ThrowIfCancellationRequested();
             Logger.LogDebug(
                 "[{applicationId}] Calling on IPC: PenumbraRedrawDirectOwnedBind {objectKind} for {handler}",
                 applicationId,
                 _objectKind,
                 _getLogIdentifier());
             _ipcManager.Penumbra.RequestImmediateRedraw(objectIndex, RedrawType.Redraw);
-        });
+        }, token);
 
-    private async Task ApplyCustomizeOrRevertAsync(nint address, string? customizeData)
+    private async Task ApplyCustomizeOrRevertAsync(nint address, string? customizeData, CancellationToken token)
     {
         Guid? customizeId;
         lock (_stateLock)
@@ -878,8 +926,9 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         }
 
         var nextCustomizeId = await PairVisualApplyHelper
-            .ApplyCustomizeOrRevertAsync(_ipcManager, address, customizeData, customizeId)
+            .ApplyCustomizeOrRevertAsync(_ipcManager, address, customizeData, customizeId, token)
             .ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         lock (_stateLock)
         {
             _customizeId = nextCustomizeId;
@@ -896,6 +945,39 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
 
     private bool CanApply()
         => _isVisible() && !_isPaused() && _canApplyNow();
+
+    private List<Task> RestartOperations()
+    {
+        CancellationTokenSource previous;
+        List<Task> pending = [];
+        lock (_applyLock)
+        {
+            previous = _operationCts;
+            _operationCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+            _applyRequested = false;
+            _bindRequested = false;
+            _resolveCurrentAddressRequested = false;
+            _glamourerReapplyRequested = false;
+            _penumbraRedrawRequested = false;
+            if (_applyRunnerTask is { IsCompleted: false })
+            {
+                pending.Add(_applyRunnerTask);
+            }
+
+            if (_bindRunnerTask is { IsCompleted: false })
+            {
+                pending.Add(_bindRunnerTask);
+            }
+
+            if (_bindingTransitionTask is { IsCompleted: false })
+            {
+                pending.Add(_bindingTransitionTask);
+            }
+        }
+
+        previous.CancelDispose();
+        return pending;
+    }
 
     private PairOwnedObjectLaneMutation CreateFullMutation(CharacterData data)
     {
@@ -1045,6 +1127,7 @@ internal sealed class PairOwnedObjectHandler : DisposableMediatorSubscriberBase
         if (disposing)
         {
             _disposeCts.Cancel();
+            _operationCts.CancelDispose();
             _disposeCts.Dispose();
         }
 

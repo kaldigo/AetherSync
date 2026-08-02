@@ -57,7 +57,9 @@ internal sealed class PairApplyPenumbraStage(
             objectIndex = request.PreparedTarget.Matches(handlerForApply)
                 ? request.PreparedTarget.ObjectIndex
                 : await dalamudUtil
-                    .RunOnFrameworkThread<int?>(() => IpcTargetResolver.TryGetGameObjectIndex(handlerForApply, out var index) ? index : null)
+                    .RunOnFrameworkThread<int?>(
+                        () => IpcTargetResolver.TryGetGameObjectIndex(handlerForApply, out var index) ? index : null,
+                        token)
                     .ConfigureAwait(false);
         }
 
@@ -125,7 +127,8 @@ internal sealed class PairApplyPenumbraStage(
                     AssignCollection: true,
                     ModPaths: appliedModdedPaths,
                     ManipulationData: manipulationData,
-                    UpdateState: updateState)).ConfigureAwait(false);
+                    UpdateState: updateState),
+                token).ConfigureAwait(false);
         }
 
         if (!applied)

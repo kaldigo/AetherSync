@@ -84,7 +84,8 @@ public sealed class PenumbraCollections : PenumbraBase
     public async Task<bool> ApplyTemporaryCollectionStateAsync(
         ILogger logger,
         Guid applicationId,
-        PenumbraTemporaryCollectionState state)
+        PenumbraTemporaryCollectionState state,
+        CancellationToken cancellationToken = default)
     {
         if (!IsAvailable || state.CollectionId == Guid.Empty)
         {
@@ -134,7 +135,7 @@ public sealed class PenumbraCollections : PenumbraBase
             }
 
             return true;
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)

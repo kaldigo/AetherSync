@@ -780,7 +780,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (address == nint.Zero)
             return (false, string.Empty);
 
-        return await _framework.Run(() =>
+        return await _framework.RunOnTick(() =>
         {
             var success = TryGetHashedCIDFromAddressInternal(address, out var resolved);
             return (success, resolved);
@@ -1035,7 +1035,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var queuedAt = OperationTimingProfile.GetTimestamp();
         await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            await _framework.Run(() =>
+            await _framework.RunOnTick(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
@@ -1046,7 +1046,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
                         act);
                 }
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken: cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1065,7 +1065,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var queuedAt = OperationTimingProfile.GetTimestamp();
         await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            await _framework.Run(async () =>
+            await _framework.RunOnTick(async () =>
             {
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
                 using (OperationTimingProfile.MeasureCurrent("framework.work"))
@@ -1097,7 +1097,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var queuedAt = OperationTimingProfile.GetTimestamp();
         return await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            return await _framework.Run(() =>
+            return await _framework.RunOnTick(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
@@ -1108,7 +1108,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
                         func);
                 }
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken: cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 

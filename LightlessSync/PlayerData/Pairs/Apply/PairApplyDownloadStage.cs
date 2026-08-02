@@ -239,11 +239,13 @@ internal sealed class PairApplyDownloadStage(
                 }
                 case DownloadFlowState.Complete:
                     moddedPaths = flowSession.ModdedPaths;
-                    var scheduled = runtime.ScheduleAssetOptimization(
-                        realization.DesiredData,
-                        optimizeTextures,
-                        optimizeModels,
-                        downloadToken);
+                    var scheduled = realization.Intent.IsOptimizationReplay
+                        ? PairAssetOptimizationScheduleResult.Empty
+                        : runtime.ScheduleAssetOptimization(
+                            realization.DesiredData,
+                            optimizeTextures,
+                            optimizeModels,
+                            downloadToken);
                     if (scheduled.TextureHashes.Count > 0
                         && runtime.ShouldOptimizeTexturesBeforeApply())
                     {
@@ -292,7 +294,8 @@ internal sealed class PairApplyDownloadStage(
                     return new PairApplyDownloadStageResult(
                         true,
                         moddedPaths,
-                        scheduled);
+                        scheduled,
+                        PerformanceMetricsReady: true);
                 case DownloadFlowState.Fail:
                     runtime.CacheApplyState(consumedForceApplyMods, flowSession.FailureReason, flowSession.FailureCondition);
                     return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);

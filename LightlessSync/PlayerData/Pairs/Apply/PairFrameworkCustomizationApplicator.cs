@@ -98,7 +98,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
         token.ThrowIfCancellationRequested();
         var batch = CreateBatch(handler, objectKind, changes, realization, applicationId, penumbraAssignedObjectIndex);
         var result = await dalamudUtil
-            .RunOnFrameworkThread(() => ApplyOnFrameworkThread(batch))
+            .RunOnFrameworkThread(() => ApplyOnFrameworkThread(batch), token)
             .ConfigureAwait(false);
 
         StoreResult(applicationId, result);

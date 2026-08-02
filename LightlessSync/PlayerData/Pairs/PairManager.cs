@@ -365,9 +365,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
         Mediator.Subscribe<GposeStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteDisableSync()));
         Mediator.Subscribe<GposeEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
-        Mediator.Subscribe<HonorificReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteHonorificReady()));
-        Mediator.Subscribe<MoodlesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteMoodlesReady()));
-        Mediator.Subscribe<PetNamesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RoutePetNamesReady()));
+        Mediator.Subscribe<HonorificReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
+        Mediator.Subscribe<MoodlesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
+        Mediator.Subscribe<PetNamesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
     }
 
     private void HandleFrameworkUpdate()
@@ -2567,7 +2567,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
         {
-            TryActivatePairRuntime(pair);
+            ActivatePairRuntime(pair);
         }
     }
 
@@ -2816,11 +2816,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                || _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
     }
 
-    private bool TryActivatePairRuntime(Pair pair)
+    private void ActivatePairRuntime(Pair pair)
     {
         if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
         {
-            return false;
+            return;
         }
 
         var wasActive = _runtimeRegistry.SetRuntimeActive(pair, DateTime.UtcNow);
@@ -2828,8 +2828,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             ScheduleCollectionRefreshNotifications();
         }
-
-        return !wasActive;
     }
 
     private void QueuePairRuntimeActivation(Pair pair)
@@ -2867,11 +2865,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             try
             {
-                if (TryActivatePairRuntime(pair)
-                    && !pair.IsEffectivelyPaused)
-                {
-                    pair.ApplyLastReceivedData(forced: true);
-                }
+                ActivatePairRuntime(pair);
             }
             catch (Exception ex)
             {

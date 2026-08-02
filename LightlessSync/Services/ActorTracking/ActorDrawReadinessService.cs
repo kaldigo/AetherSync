@@ -59,14 +59,14 @@ public sealed class ActorDrawReadinessService(
             return false;
 
         var actionAddress = handler.Address;
-        var invoked = await framework.Run(() =>
+        var invoked = await framework.RunOnTick(() =>
         {
             if (handler.GetGameObject() is not ICharacter character)
                 return false;
 
             action(character);
             return true;
-        }, token).ConfigureAwait(false);
+        }, cancellationToken: token).ConfigureAwait(false);
 
         InvalidateRuntimeState(actionAddress);
         return invoked;

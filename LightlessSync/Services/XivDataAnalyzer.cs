@@ -1,5 +1,6 @@
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -154,6 +155,7 @@ public sealed partial class XivDataAnalyzer : IDisposable
         ConcurrentDictionary<string, long> cache,
         ConcurrentDictionary<string, byte> failedSet)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceModelParse);
         if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
             return 0;
 

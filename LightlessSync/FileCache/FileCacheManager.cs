@@ -25,6 +25,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public const string CachePrefix = "{cache}";
     public const string PenumbraPrefix = "{penumbra}";
     private const int KeyLockStripeCount = 512;
+    private const int MinimumParallelHashPathCount = 8;
     private readonly SemaphoreSlim _fileWriteSemaphore = new(1, 1);
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
@@ -1685,6 +1686,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public Dictionary<string, string> GetFileHashesByPaths(string[] paths)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.FileCachePathHashing);
+        VerifyExistingExternalEntries(paths);
         var result = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
         var hashesByNormalizedPath = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
 
@@ -1749,6 +1751,64 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         return result;
+    }
+
+    private void VerifyExistingExternalEntries(string[] paths)
+    {
+        if (paths.Length < MinimumParallelHashPathCount || FileCacheHashService.MaximumRawFileHashConcurrency == 1)
+        {
+            return;
+        }
+
+        var entries = new Dictionary<string, (FileCacheEntity Entity, bool RefreshIdentity)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                continue;
+            }
+
+            var normalized = NormalizeToPrefixedPath(path);
+            if (string.IsNullOrEmpty(normalized)
+                || !_fileCacheIndex.TryGetByPath(normalized, out var entry)
+                || entry.IsCacheEntry)
+            {
+                continue;
+            }
+
+            var refreshIdentity = ShouldRefreshToPrimaryIdentity(entry);
+            if (refreshIdentity || !entry.ContentHashVerified)
+            {
+                entries.TryAdd(normalized, (entry, refreshIdentity));
+            }
+        }
+
+        if (entries.Count < MinimumParallelHashPathCount)
+        {
+            return;
+        }
+
+        Parallel.ForEach(
+            entries.Values,
+            new ParallelOptions { MaxDegreeOfParallelism = FileCacheHashService.MaximumRawFileHashConcurrency },
+            item =>
+            {
+                try
+                {
+                    if (item.RefreshIdentity)
+                    {
+                        TryRefreshExternalFileIdentity(item.Entity, out _);
+                    }
+                    else
+                    {
+                        _ = GetValidatedFileCache(item.Entity);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogTrace(ex, "Could not verify external cache entry {Path} before result collection", item.Entity.ResolvedFilepath);
+                }
+            });
     }
 
     private string GetCurrentIdentityHash(FileCacheEntity existing, string originalPath)
@@ -2932,7 +2992,10 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 notificationBatch);
         }
 
-        _fileCacheIndex.Upsert(fileCache);
+        using (LightlessProfiler.Measure(ProfileZone.FileCacheIndexUpdate))
+        {
+            _fileCacheIndex.Upsert(fileCache);
+        }
 
         if (fileCache.IsCacheEntry)
         {

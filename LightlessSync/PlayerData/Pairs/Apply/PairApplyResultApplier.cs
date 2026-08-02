@@ -37,12 +37,14 @@ internal sealed class PairApplyResultApplier(
         runtime.SetForceApplyMods(true);
     }
 
-    public async Task CommitApplySuccessAsync(Guid applicationId, CharacterData charaData, bool forceRecomputeMetrics)
+    public async Task CommitApplySuccessAsync(Guid applicationId, CharacterData charaData, bool performanceMetricsReady)
     {
         bool shouldRecomputeMetrics;
+        bool metricsChanged;
         using (LightlessProfiler.Measure(ProfileZone.PairApplyStateUpdate))
         {
-            shouldRecomputeMetrics = runtime.ShouldRecomputePerformanceMetrics(forceRecomputeMetrics);
+            shouldRecomputeMetrics = runtime.ShouldRecomputePerformanceMetrics(performanceMetricsReady);
+            metricsChanged = performanceMetricsReady || shouldRecomputeMetrics;
 
             runtime.SetRealizedData(charaData);
             runtime.ResetMissingModCounts();
@@ -53,6 +55,13 @@ internal sealed class PairApplyResultApplier(
             {
                 playerPerformanceService.CheckHeightUsageThresholds(performanceSubject, charaData);
                 playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, charaData, new List<DownloadFileTransfer>(), commitMetrics: true);
+            }
+            else if (performanceMetricsReady)
+            {
+                logger.LogTrace(
+                    "[{applicationId}] Reusing performance metrics calculated before apply for {handler}",
+                    applicationId,
+                    runtime.GetLogIdentifier());
             }
             else
             {
@@ -70,13 +79,13 @@ internal sealed class PairApplyResultApplier(
 
         using (LightlessProfiler.Measure(ProfileZone.PairApplyFinalize))
         {
-            if (shouldRecomputeMetrics)
+            if (metricsChanged)
             {
                 runtime.MarkPerformanceMetricsClean();
             }
 
             runtime.StorePerformanceMetrics(charaData);
-            if (shouldRecomputeMetrics)
+            if (metricsChanged)
             {
                 runtime.NotifyPerformanceMetricsChanged();
             }
