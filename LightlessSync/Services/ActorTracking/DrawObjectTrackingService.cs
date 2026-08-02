@@ -59,6 +59,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         try
         {
             InitializeHooks();
+            _ = _framework.RunOnFrameworkThread(SeedExistingDrawObjectsSafely);
         }
         catch (Exception ex)
         {
@@ -167,8 +168,21 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
 
         HooksActive = true;
         _logger.LogTrace("DrawObjectTrackingService hooks enabled.");
+    }
 
-        _ = _framework.RunOnFrameworkThread(SeedExistingDrawObjects);
+    private void SeedExistingDrawObjectsSafely()
+    {
+        if (!HooksActive)
+            return;
+
+        try
+        {
+            SeedExistingDrawObjects();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to seed draw objects present when DrawObjectTrackingService started.");
+        }
     }
 
     private void DisposeHooks()

@@ -1129,11 +1129,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _clientState.Login += OnClientLogin;
         _clientState.Logout += OnClientLogout;
 
-        if (_clientState.IsLoggedIn)
-        {
-            OnClientLogin();
-        }
-
         _logger.LogInformation("Started DalamudUtilService");
         return Task.CompletedTask;
     }
@@ -1165,23 +1160,25 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (IsLoggedIn)
             return;
 
-        _ = RunOnFrameworkThread(() =>
+        _ = RunOnFrameworkThread(InitializeClientLogin);
+    }
+
+    private unsafe void InitializeClientLogin()
+    {
+        if (IsLoggedIn)
+            return;
+
+        IsLoggedIn = true;
+        _lastZone = _clientState.TerritoryType;
+        if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
         {
-            if (IsLoggedIn)
-                return;
+            _lastWorldId = localPlayer->CurrentWorld;
+            _classJobId = localPlayer->CharacterData.ClassJob;
+            Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+        }
 
-            IsLoggedIn = true;
-            _lastZone = _clientState.TerritoryType;
-            if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
-            {
-                _lastWorldId = localPlayer->CurrentWorld;
-                _classJobId = localPlayer->CharacterData.ClassJob;
-                Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
-            }
-
-            RefreshCachedCid();
-            Mediator.Publish(new DalamudLoginMessage());
-        });
+        RefreshCachedCid();
+        Mediator.Publish(new DalamudLoginMessage());
     }
 
     private void OnClientLogout(int type, int code)
@@ -1272,13 +1269,18 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var localPlayer = NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayerCandidate)
             ? localPlayerCandidate
             : null;
+        var clientLoggedIn = _clientState.IsLoggedIn;
+        if (clientLoggedIn && !IsLoggedIn)
+        {
+            InitializeClientLogin();
+        }
+
         if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
         {
             return;
         }
 
         bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.Add(DelayedFrameworkUpdateInterval);
-        var clientLoggedIn = _clientState.IsLoggedIn;
         using var profile = LightlessProfiler.Measure(isNormalFrameworkUpdate
             ? ProfileZone.FrameworkUpdateRegular
             : ProfileZone.FrameworkUpdateDelayed);
