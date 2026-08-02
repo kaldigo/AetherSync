@@ -47,11 +47,11 @@ public class LightlessConfig : ILightlessConfiguration
     public double MaxLocalCacheInGiB { get; set; } = 20;
     public bool OpenGposeImportOnGposeStart { get; set; } = false;
     public bool OpenPopupOnAdd { get; set; } = true;
-    public int ParallelDownloads { get; set; } = 10;
+    public int ParallelDownloads { get; set; } = TransferConcurrencyLimits.DefaultParallelDownloads;
     public int ParallelUploads { get; set; } = 8;
     public int DownloadDecompressionConcurrency { get; set; } = TransferConcurrencyLimits.DefaultDownloadDecompressionConcurrency;
     public bool EnablePairProcessingLimiter { get; set; } = true;
-    public int MaxConcurrentPairApplications { get; set; } = 3;
+    public int MaxConcurrentPairApplications { get; set; } = TransferConcurrencyLimits.DefaultConcurrentPairApplications;
     public int DownloadSpeedLimitInBytes { get; set; } = 0;
     public int UploadSpeedLimitInBytes { get; set; } = 0;
     public DownloadSpeeds DownloadSpeedType { get; set; } = DownloadSpeeds.MBps;

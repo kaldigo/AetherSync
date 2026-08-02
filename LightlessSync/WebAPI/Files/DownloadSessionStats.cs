@@ -18,6 +18,22 @@ public sealed class DownloadSessionStats
     private readonly RecentItemBuffer<DownloadFailureRecord> _recentFailures = new(50);
     private readonly RecentItemBuffer<MissingFileRecord> _recentMissingFiles = new(50);
 
+    public void Reset()
+    {
+        Interlocked.Exchange(ref _directSuccessCount, 0);
+        Interlocked.Exchange(ref _directFailureCount, 0);
+        Interlocked.Exchange(ref _queuedSuccessCount, 0);
+        Interlocked.Exchange(ref _queuedFailureCount, 0);
+        Interlocked.Exchange(ref _directBytesDownloaded, 0);
+        Interlocked.Exchange(ref _cfCacheHit, 0);
+        Interlocked.Exchange(ref _cfCacheMiss, 0);
+        Interlocked.Exchange(ref _cfCacheExpired, 0);
+        Interlocked.Exchange(ref _cfCacheDynamic, 0);
+        Interlocked.Exchange(ref _cfCacheOther, 0);
+        _recentFailures.Clear();
+        _recentMissingFiles.Clear();
+    }
+
     public void RecordDirectSuccess(long bytes, string? cfCacheStatus)
     {
         Interlocked.Increment(ref _directSuccessCount);
@@ -144,4 +160,6 @@ internal sealed class RecentItemBuffer<T>(int capacity)
     }
 
     public IReadOnlyList<T> Snapshot => [.._queue];
+
+    public void Clear() => _queue.Clear();
 }

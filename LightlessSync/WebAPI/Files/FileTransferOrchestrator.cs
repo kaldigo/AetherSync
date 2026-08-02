@@ -1,11 +1,14 @@
 using LightlessSync.API.Dto;
 using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -21,8 +24,10 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly List<FileTransfer> _forbiddenTransfers = [];
     private readonly Lock _forbiddenTransfersLock = new();
     private readonly TokenProvider _tokenProvider;
+    private readonly ConcurrentDictionary<string, byte> _observedHttpProtocols = new(StringComparer.Ordinal);
 
     private readonly DownloadTransferScheduler _downloadScheduler;
+    private readonly ConcurrencyMetrics _downloadSlotMetrics = new();
 
     private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
@@ -39,7 +44,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
-        _downloadScheduler = new DownloadTransferScheduler(Math.Max(1, lightlessConfig.Current.ParallelDownloads));
+        _downloadScheduler = new DownloadTransferScheduler(ConfiguredParallelDownloads);
 
         Mediator.Subscribe<ConnectedMessage>(this, msg =>
         {
@@ -50,6 +55,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         {
             FilesCdnUri = null;
             FileTransfers = new FileTransferCapabilitiesDto();
+            _observedHttpProtocols.Clear();
+            _downloadSlotMetrics.Reset();
         });
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
     }
@@ -89,16 +96,30 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <summary>
     /// Configured parallel downloads in settings (ParallelDownloads)
     /// </summary>
-    public int ConfiguredParallelDownloads => Math.Max(1, _lightlessConfig.Current.ParallelDownloads);
+    public int ConfiguredParallelDownloads
+        => TransferConcurrencyLimits.ClampParallelDownloads(_lightlessConfig.Current.ParallelDownloads);
 
     public Dictionary<string, object?> GetDiagnosticInfo()
     {
+        var slotMetrics = _downloadSlotMetrics.Snapshot(ConfiguredParallelDownloads);
         return new Dictionary<string, object?>
         {
             ["isInitialized"] = IsInitialized,
             ["filesCdnUri"] = FilesCdnUri?.ToString(),
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
             ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
+            ["downloadSlotMetrics"] = new
+            {
+                metricsSinceUtc = slotMetrics.MetricsSinceUtc.ToString("O"),
+                waiting = slotMetrics.Waiting,
+                peakWaiting = slotMetrics.PeakWaiting,
+                peakUsed = slotMetrics.PeakActive,
+                acquisitionCount = slotMetrics.AcquisitionCount,
+                contendedAcquisitionCount = slotMetrics.ContendedAcquisitionCount,
+                totalWaitMs = slotMetrics.TotalWaitMs,
+                maxWaitMs = slotMetrics.MaxWaitMs,
+            },
+            ["observedHttpProtocols"] = _observedHttpProtocols.Keys.Order(StringComparer.Ordinal).ToArray(),
             ["forbiddenTransferCount"] = ForbiddenTransferCount,
             ["directDownloadsConfigEnabled"] = _lightlessConfig.Current.UseDirectDownloads,
             ["supportsAscfUpload"] = SupportsAscfUpload,
@@ -199,6 +220,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public void ReleaseDownloadSlot()
     {
         _downloadScheduler.Release();
+        _downloadSlotMetrics.Released();
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
 
@@ -208,9 +230,25 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="token">cancellation token</param>
     public async Task WaitForDownloadSlotAsync(Guid sessionId, DownloadPriority priority, CancellationToken token)
     {
-        _downloadScheduler.SetMaxSlots(Math.Max(1, _lightlessConfig.Current.ParallelDownloads));
+        _downloadScheduler.SetMaxSlots(ConfiguredParallelDownloads);
 
-        await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
+        var waitStarted = Stopwatch.GetTimestamp();
+        var wasContended = _downloadScheduler.AvailableSlots == 0;
+        if (wasContended)
+            _downloadSlotMetrics.EnterQueue();
+
+        try
+        {
+            await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (wasContended)
+                _downloadSlotMetrics.LeaveQueue();
+        }
+
+        _downloadSlotMetrics.Acquired(waitStarted);
+        OperationTimingProfile.Current?.RecordElapsed("download.http_slot_wait", waitStarted);
 
         Mediator.Publish(new DownloadLimitChangedMessage());
     }
@@ -357,6 +395,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
             // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
             requestMessage.Version = HttpVersion.Version30;
+            requestMessage.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
 
             if (withToken)
             {
@@ -380,9 +419,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             try
             {
                 // send request
-                return ct != null
+                var response = ct != null
                     ? await _httpClient.SendAsync(requestMessage, httpCompletionOption, ct.Value).ConfigureAwait(false)
                     : await _httpClient.SendAsync(requestMessage, httpCompletionOption).ConfigureAwait(false);
+                RecordNegotiatedProtocol(requestMessage, response);
+                return response;
             }
             catch (TaskCanceledException)
             {
@@ -403,6 +444,21 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 throw new HttpRequestException($"Error during SendRequestInternal for {requestMessage.RequestUri}", ex);
             }
         }
+    }
+
+    private void RecordNegotiatedProtocol(HttpRequestMessage request, HttpResponseMessage response)
+    {
+        var authority = request.RequestUri?.GetLeftPart(UriPartial.Authority) ?? "unknown";
+        var key = $"{authority}|HTTP/{response.Version}";
+        if (!_observedHttpProtocols.TryAdd(key, 0))
+            return;
+
+        Logger.LogInformation(
+            "HTTP protocol negotiated for {authority}: HTTP/{responseVersion} (requested HTTP/{requestVersion}, policy={versionPolicy})",
+            authority,
+            response.Version,
+            request.Version,
+            request.VersionPolicy);
     }
 
     /// <summary>

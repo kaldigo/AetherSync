@@ -158,6 +158,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             Logger.LogDebug("Disconnected from server, clearing in-flight downloads");
             ClearDownload();
+            _decompressionLimiter.ResetMetrics();
+            _sessionStats.Reset();
             _downloadDeduplicator.CompleteAll(false);
             foreach (var entry in _downloadMetadataInFlight.Snapshot())
             {
@@ -180,6 +182,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     public Dictionary<string, object?> GetDiagnosticInfo()
     {
+        var limiter = _decompressionLimiter.GetSnapshot();
+        var recommendation = TransferConcurrencyLimits.Recommended;
         return new Dictionary<string, object?>
         {
             ["isDownloading"] = IsDownloading,
@@ -189,6 +193,31 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             ["preferXubc7TextureDownloads"] = _configService.Current.PreferXubc7TextureDownloads,
             ["requestXubc7DerivedDownloads"] = ShouldRequestXubc7DerivedMetadata(),
             ["downloadDecompressionConcurrency"] = _decompressionLimiter.CurrentLimit,
+            ["transferConcurrency"] = new
+            {
+                logicalProcessorCount = Environment.ProcessorCount,
+                configuredParallelDownloads = TransferConcurrencyLimits.ClampParallelDownloads(
+                    _configService.Current.ParallelDownloads),
+                configuredProcessingWorkers = limiter.Limit,
+                configuredConcurrentPairs = TransferConcurrencyLimits.ClampConcurrentPairApplications(
+                    _configService.Current.MaxConcurrentPairApplications),
+                recommendedParallelDownloads = recommendation.ParallelDownloads,
+                recommendedProcessingWorkers = recommendation.ProcessingWorkers,
+                recommendedConcurrentPairs = recommendation.ConcurrentPairs,
+            },
+            ["downloadDecompressionLimiter"] = new
+            {
+                metricsSinceUtc = limiter.MetricsSinceUtc.ToString("O"),
+                limit = limiter.Limit,
+                active = limiter.Active,
+                waiting = limiter.Waiting,
+                peakActive = limiter.PeakActive,
+                peakWaiting = limiter.PeakWaiting,
+                acquisitionCount = limiter.AcquisitionCount,
+                contendedAcquisitionCount = limiter.ContendedAcquisitionCount,
+                totalWaitMs = limiter.TotalWaitMs,
+                maxWaitMs = limiter.MaxWaitMs,
+            },
             ["sessionStats"] = _sessionStats.GetDiagnosticInfo(),
         };
     }
@@ -1127,7 +1156,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         if (ex is InvalidDataException)
             return false;
 
-        if (ex is OperationCanceledException && ct.IsCancellationRequested)
+        if (!ShouldRecordDirectDownloadFailure(ex, ct))
             return false;
 
         // 429 means origin busy, not shard broken. Don't avoid shards because of it.
@@ -1136,6 +1165,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         return ex is TimeoutException or TaskCanceledException or HttpRequestException;
     }
+
+    internal static bool ShouldRecordDirectDownloadFailure(Exception ex, CancellationToken ct)
+        => ex is not OperationCanceledException || !ct.IsCancellationRequested;
 
     // Log 404/403/429/etc concisely, instead of massive stacktraces
     private static bool IsExpectedDownloadFailure(Exception ex) => ex is InvalidDataException;
@@ -1396,6 +1428,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         bool requestRange = false;
         string? etagPath = null;
         string? resumeEtag = null;
+        TimeSpan responseHeadersDuration = TimeSpan.Zero;
 
         if (allowResume)
         {
@@ -1440,6 +1473,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 _directThrottle.RecordRequest();
 
                 Logger.LogDebug("Attempt {attempt} - Downloading {requestUrl}", retryCount + 1, requestUrl);
+                var responseHeadersStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 response = await _orchestrator.SendRequestAsync(
                         HttpMethod.Get,
                         requestUrl,
@@ -1458,6 +1492,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             }
                 : null)
                     .ConfigureAwait(false);
+                responseHeadersDuration = System.Diagnostics.Stopwatch.GetElapsedTime(responseHeadersStarted);
+                OperationTimingProfile.Current?.RecordElapsed(
+                    "download.http_response_headers",
+                    responseHeadersStarted);
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
                 {
@@ -1665,9 +1703,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 await fileStream.FlushAsync(transferToken).ConfigureAwait(false);
                 progress.CompleteAttempt(fileStream.Position);
                 Logger.LogDebug("{requestUrl} downloaded to {destination}", requestUrl, destinationFilename);
+                var bodyDuration = System.Diagnostics.Stopwatch.GetElapsedTime(transferStarted);
+                OperationTimingProfile.Current?.RecordElapsed("download.http_body", transferStarted);
                 var metrics = new DownloadTransferMetrics(
                     bytesTransferred,
-                    System.Diagnostics.Stopwatch.GetElapsedTime(transferStarted),
+                    bodyDuration,
                     stream.WasBandwidthLimited);
                 var completion = downloadPipeline is null
                     ? Task.CompletedTask
@@ -2659,7 +2699,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
 
         // Chunk per host so we can fill all slots
-        var slots = Math.Max(1, _configService.Current.ParallelDownloads);
+        var slots = TransferConcurrencyLimits.ClampParallelDownloads(_configService.Current.ParallelDownloads);
 
         var batchChunks = batchDownloads
             .GroupBy(f => $"{f.DownloadUri.Host}:{f.DownloadUri.Port}", StringComparer.Ordinal)
@@ -2712,7 +2752,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             Mediator.Publish(new DownloadStartedMessage(session.SessionKey, session.Handler, session.ObjectName, session.Status, session.OwnerUid));
 
         // allow some extra workers so downloads can continue while earlier items decompress.
-        var workerDop = Math.Clamp(slots * 2, 2, 16);
+        var workerDop = Math.Clamp(
+            slots * 2,
+            2,
+            TransferConcurrencyLimits.MaxParallelDownloads);
         var decompressionTasks = new TrackedTaskCollection();
 
         // batch downloads
@@ -3020,6 +3063,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
                 catch (Exception ex)
                 {
+                    if (!ShouldRecordDirectDownloadFailure(ex, ct))
+                        throw;
+
                     lastFailure = ex;
                     RecordHostFailure(candidate.DirectUrl, ex);
                     _sessionStats.RecordDirectFailure(directDownload.Hash, candidate.DirectUrl, ex.GetType().Name, ex.Message);
@@ -3136,6 +3182,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
                 catch (Exception ex)
                 {
+                    if (!ShouldRecordDirectDownloadFailure(ex, ct))
+                        throw;
+
                     RecordHostFailure(directUrlFallback, ex);
                     _sessionStats.RecordDirectFailure(directDownload.Hash, directUrlFallback, ex.GetType().Name, ex.Message);
 
@@ -3221,8 +3270,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             reportServerBackoff: wait => ReportServerBackoff(session, statusKey, wait),
                             streamConsumer: async (encodedStream, token) =>
                             {
+                                var limiterWaitStarted = OperationTimingProfile.GetTimestamp();
                                 await using (await decompressionLimiter.AcquireAsync(token).ConfigureAwait(false))
                                 {
+                                    OperationTimingProfile.Current?.RecordElapsed(
+                                        "download.decode_limiter_wait",
+                                        limiterWaitStarted);
+                                    using var processingProfile =
+                                        OperationTimingProfile.MeasureCurrent("download.xubc7.process");
                                     derivedPath = await _textureDerivedCacheService
                                         .TryPersistDownloadedXubc7Async(
                                             directDownload.Hash,
@@ -3243,7 +3298,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 }
 
                 BeginProcessing(session, statusKey);
-                await transfer.ConsumerCompletion.ConfigureAwait(false);
+                using (OperationTimingProfile.MeasureCurrent("download.xubc7.consumer_completion_wait"))
+                {
+                    await transfer.ConsumerCompletion.ConfigureAwait(false);
+                }
                 if (string.IsNullOrWhiteSpace(derivedPath))
                 {
                     throw new InvalidDataException($"{directDownload.Hash}: XUBC7 derived texture could not be persisted.");
@@ -3262,7 +3320,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 var sizeDeltaPercent = canonicalBytes > 0
                     ? (1.0 - bytes / (double)canonicalBytes) * 100.0
                     : 0.0;
-                Logger.LogInformation(
+                Logger.LogDebug(
                     "{hash}: XUBC7 derived download completed from {host} (wireBytes={wireBytes}, canonicalBytes={canonicalBytes}, sizeDelta={sizeDeltaPercent:F1}%).",
                     directDownload.Hash,
                     requestUri.Host,

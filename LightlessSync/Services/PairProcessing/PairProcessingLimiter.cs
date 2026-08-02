@@ -1,4 +1,5 @@
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 
@@ -6,7 +7,7 @@ namespace LightlessSync.Services.PairProcessing;
 
 public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 {
-    private const int _hardLimit = 32;
+    private const int HardLimit = TransferConcurrencyLimits.MaxConcurrentPairApplications;
     private readonly LightlessConfigService _configService;
     private readonly Lock _limitLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
@@ -25,7 +26,7 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         _configService = configService;
         _currentLimit = CalculateLimit();
         _enabled = _configService.Current.EnablePairProcessingLimiter;
-        _semaphore = new SemaphoreSlim(_currentLimit, _hardLimit);
+        _semaphore = new SemaphoreSlim(_currentLimit, HardLimit);
 
         Mediator.Subscribe<PairProcessingLimitChangedMessage>(this, _ => UpdateSemaphoreLimit());
     }
@@ -39,7 +40,7 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         {
             var waiting = Math.Max(0, Volatile.Read(ref _waiting));
             var inFlight = Math.Max(0, Volatile.Read(ref _inFlight));
-            return new PairProcessingLimiterSnapshot(_enabled, _enabled ? _currentLimit : _hardLimit, inFlight, waiting);
+            return new PairProcessingLimiterSnapshot(_enabled, _enabled ? _currentLimit : HardLimit, inFlight, waiting);
         }
     }
 
@@ -113,7 +114,8 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
 
             var currentConfig = _configService.Current;
             var enabled = currentConfig.EnablePairProcessingLimiter;
-            var desiredLimit = Math.Clamp(currentConfig.MaxConcurrentPairApplications, 1, _hardLimit);
+            var desiredLimit = TransferConcurrencyLimits.ClampConcurrentPairApplications(
+                currentConfig.MaxConcurrentPairApplications);
 
             if (enabled == _enabled && desiredLimit == _currentLimit)
                 return;
@@ -171,7 +173,7 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
     private int CalculateLimit()
     {
         var configured = _configService.Current.MaxConcurrentPairApplications;
-        return Math.Clamp(configured, 1, _hardLimit);
+        return TransferConcurrencyLimits.ClampConcurrentPairApplications(configured);
     }
 
     private void TryReleaseSemaphore(int count = 1)

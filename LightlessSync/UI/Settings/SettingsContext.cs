@@ -47,6 +47,7 @@ public sealed class SettingsContext
     public required PerformanceCollectorService PerformanceCollector { get; init; }
     public required FileUploadManager FileTransferManager { get; init; }
     public required FileTransferOrchestrator FileTransferOrchestrator { get; init; }
+    public required FileDownloadManager FileDownloadManager { get; init; }
     public required ShardHealthTracker ShardHealthTracker { get; init; }
     public required DownloadSessionStats DownloadSessionStats { get; init; }
     public required FileCacheManager FileCacheManager { get; init; }

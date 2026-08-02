@@ -123,6 +123,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
 
         MigrateTempCollectionConfig(tempCollectionConfigService);
         MigrateAnimationSettings(lightlessConfigService);
+        MigrateTransferConcurrencyDefaults(lightlessConfigService);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -189,6 +190,31 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         {
             _logger.LogWarning(ex, "Failed to migrate animation settings");
         }
+    }
+
+    private void MigrateTransferConcurrencyDefaults(LightlessConfigService lightlessConfigService)
+    {
+        var config = lightlessConfigService.Current;
+
+        var configured = new TransferConcurrencyRecommendation(
+            config.ParallelDownloads,
+            config.DownloadDecompressionConcurrency,
+            config.MaxConcurrentPairApplications);
+        if (configured == TransferConcurrencyLimits.LegacyDefaults)
+        {
+            var recommendation = TransferConcurrencyLimits.Recommended;
+            config.ParallelDownloads = recommendation.ParallelDownloads;
+            config.DownloadDecompressionConcurrency = recommendation.ProcessingWorkers;
+            config.MaxConcurrentPairApplications = recommendation.ConcurrentPairs;
+            _logger.LogInformation(
+                "Updated transfer concurrency defaults to downloads={downloads}, processingWorkers={processingWorkers}, pairs={pairs}",
+                recommendation.ParallelDownloads,
+                recommendation.ProcessingWorkers,
+                recommendation.ConcurrentPairs);
+        }
+
+        config.Version = 2;
+        lightlessConfigService.Save();
     }
 
     private void MigrateTempCollectionConfig(TempCollectionConfigService tempCollectionConfigService)

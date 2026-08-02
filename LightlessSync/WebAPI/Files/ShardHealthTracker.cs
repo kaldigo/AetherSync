@@ -67,6 +67,8 @@ public sealed class ShardHealthTracker
                 ? rate
                 : (health.SmoothedBytesPerSecond * 0.7) + (rate * 0.3);
             health.FailureCount = 0;
+            health.LastFailureUtc = default;
+            health.LastFailureReason = null;
         }
     }
 

@@ -840,6 +840,7 @@ public sealed class DiagnosticsSettingsTab
                 ["shardHealth"] = _ctx.ShardHealthTracker.GetDiagnosticInfo(),
                 ["downloadSessionStats"] = _ctx.DownloadSessionStats.GetDiagnosticInfo(),
                 ["downloadState"] = _ctx.FileTransferOrchestrator.GetDiagnosticInfo(),
+                ["downloadProcessingState"] = _ctx.FileDownloadManager.GetDiagnosticInfo(),
                 ["ipcState"] = _ctx.IpcManager.GetDiagnosticInfo(),
                 ["performanceMetrics"] = performanceMetrics,
             };
