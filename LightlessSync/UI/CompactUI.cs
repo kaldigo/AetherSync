@@ -57,6 +57,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private const float CompactSidebarToggleRounding = 6f;
     private const float ConnectButtonHighlightThickness = 14f;
     private const float CompactWarningBannerSpacing = 0f;
+    private const float LightfinderOverlayRounding = 6f;
+    private const float LightfinderOverlayBorderAlpha = 0.72f;
     private static readonly TimeSpan PairListRefreshDelay = TimeSpan.FromMilliseconds(150);
 
     #endregion
@@ -131,6 +133,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private string _lastAddedUserComment = string.Empty;
     private Vector2 _lastPosition = Vector2.One;
     private Vector2 _lastSize = Vector2.One;
+    private Vector2 _lightfinderOverlayMin;
+    private Vector2 _lightfinderOverlayMax;
+    private ImDrawListPtr? _lightfinderOverlayDrawList;
+    private ImDrawListPtr? _lightfinderSidebarButtonDrawList;
     private int _pendingFocusFrame = -1;
     private Pair? _pendingFocusPair;
     private bool _showModalForUserAddition;
@@ -375,6 +381,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
             Vector2 sidebarRailWindowPos;
             Vector2 sidebarRailWindowSize;
+            _lightfinderOverlayMin = Vector2.Zero;
+            _lightfinderOverlayMax = Vector2.Zero;
+            _lightfinderOverlayDrawList = null;
+            _lightfinderSidebarButtonDrawList = null;
             var bodyHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
             var availableBodyWidth = UiSharedService.GetWindowContentRegionWidth();
             var sidebarWidth = _tabMenu.GetSidebarWidth();
@@ -397,6 +407,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             }
 
             DrawSidebarRailHighlight(drawList, sidebarRailWindowPos, sidebarRailWindowSize);
+            DrawLightfinderOverlayChrome();
             using (ImRaii.PushId("group-pair-popup")) _selectPairsForGroupUi.Draw(pairSnapshot.DirectPairs);
             using (ImRaii.PushId("group-syncshell-popup")) _selectSyncshellForTagUi.Draw(pairSnapshot.Groups);
             using (ImRaii.PushId("group-pair-edit")) _renamePairTagUi.Draw();
@@ -602,6 +613,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                     {
                         if (sidebarButtons)
                         {
+                            _lightfinderSidebarButtonDrawList = ImGui.GetWindowDrawList();
                             using (ImRaii.PushId("compact-sidebar-buttons"))
                             {
                                 _tabMenu.DrawSidebar(pairSnapshot);
@@ -656,46 +668,58 @@ public partial class CompactUi : WindowMediatorSubscriberBase
                 _footerPartHeight = 0f;
                 _hasFooterPartHeight = true;
             }
-            else if (_mainSection == CompactMainSection.Lightfinder)
-            {
-                ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
-                using (ImRaii.PushId("compact-lightfinder-panel")) DrawCompactLightfinderPanel();
-                var panelBottom = ImGui.GetCursorScreenPos().Y;
-                var gradientBottom = MathF.Max(gradientTop, panelBottom - style.ItemSpacing.Y - gradientInset);
-                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
-                _footerPartHeight = 0f;
-                _hasFooterPartHeight = true;
-            }
             else
             {
-                RefreshPairListIfNeeded(pairSnapshot);
-                EnsurePairListUpToDate(pairSnapshot);
+                var overlayMin = ImGui.GetCursorScreenPos() + new Vector2(0f, style.ItemSpacing.Y);
+                var overlaySize = new Vector2(
+                    _windowContentWidth,
+                    MathF.Max(1f, ImGui.GetContentRegionAvail().Y - style.ItemSpacing.Y));
+                bool lightfinderOverlayOpen = _mainSection == CompactMainSection.Lightfinder;
+                bool underlayInteractive = !lightfinderOverlayOpen;
 
-                using (ImRaii.PushId("compact-main-controls"))
+                using (ImRaii.PushStyle(
+                        ImGuiStyleVar.DisabledAlpha,
+                        1f,
+                        lightfinderOverlayOpen))
+                using (ImRaii.Disabled(lightfinderOverlayOpen))
                 {
-                    _tabMenu.DrawMainControls(_windowContentWidth);
+                    RefreshPairListIfNeeded(pairSnapshot);
+                    EnsurePairListUpToDate(pairSnapshot);
+
+                    using (ImRaii.PushId("compact-main-controls"))
+                    {
+                        _tabMenu.DrawMainControls(_windowContentWidth);
+                    }
+
+                    _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
+
+                    ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
+                    using (ImRaii.PushId("pairlist"))
+                    {
+                        DrawPairs(underlayInteractive);
+                    }
+
+                    var footerTop = ImGui.GetCursorScreenPos().Y;
+                    var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
+                    mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
+                    float pairlistEnd = ImGui.GetCursorPosY();
+                    bool drewFooter;
+                    using (ImRaii.PushId("optimization-summary"))
+                    {
+                        var downloadSummary = GetDownloadSummary();
+                        drewFooter = _optimizationSummaryCard.Draw(pairSnapshot, downloadSummary);
+                    }
+                    _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
+                    _hasFooterPartHeight = true;
                 }
 
-                _tabMenu.DrawIncomingPairRequestsSection(_windowContentWidth);
-
-                ImGui.Dummy(new Vector2(1f, style.ItemSpacing.Y));
-                using (ImRaii.PushId("pairlist"))
+                if (lightfinderOverlayOpen)
                 {
-                    DrawPairs();
+                    using (ImRaii.PushId("compact-lightfinder-panel"))
+                    {
+                        DrawCompactLightfinderOverlay(overlayMin, overlaySize);
+                    }
                 }
-
-                var footerTop = ImGui.GetCursorScreenPos().Y;
-                var gradientBottom = MathF.Max(gradientTop, footerTop - style.ItemSpacing.Y - gradientInset);
-                mainColumnSelune.DrawBackground(gradientTop, gradientBottom, deltaTime);
-                float pairlistEnd = ImGui.GetCursorPosY();
-                bool drewFooter;
-                using (ImRaii.PushId("optimization-summary"))
-                {
-                    var downloadSummary = GetDownloadSummary();
-                    drewFooter = _optimizationSummaryCard.Draw(pairSnapshot, downloadSummary);
-                }
-                _footerPartHeight = drewFooter ? ImGui.GetCursorPosY() - pairlistEnd : 0f;
-                _hasFooterPartHeight = true;
             }
 
             mainColumnSelune.DrawHighlightOnly(deltaTime);
@@ -801,7 +825,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             MathF.Max(1f, CompactSidebarRailBorderThickness * 0.12f * ImGuiHelpers.GlobalScale));
     }
 
-    private void DrawPairs()
+    private void DrawPairs(bool inputEnabled)
     {
         var footerHeight = _hasFooterPartHeight
             ? _footerPartHeight
@@ -814,9 +838,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             if (list)
             {
                 _compactRowMenuOpenedThisFrame = false;
-                DrawCompactPairList(_pairList);
+                DrawCompactPairList(_pairList, inputEnabled);
 
-                if (!_compactRowMenuOpenedThisFrame
+                if (inputEnabled
+                    && !_compactRowMenuOpenedThisFrame
                     && ImGui.IsWindowHovered()
                     && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
                 {
@@ -825,7 +850,15 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
                 if (ImGui.BeginPopup("create-folder-popup"))
                 {
-                    DrawCreateFolderPopup();
+                    if (inputEnabled)
+                    {
+                        DrawCreateFolderPopup();
+                    }
+                    else
+                    {
+                        ImGui.CloseCurrentPopup();
+                    }
+
                     ImGui.EndPopup();
                 }
             }
@@ -913,14 +946,260 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawCompactLightfinderPanel()
+    private void DrawCompactLightfinderOverlay(Vector2 position, Vector2 size)
     {
-        float availableHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
-        using var panel = ImRaii.Child("compact_lightfinder_content", new Vector2(-1f, availableHeight), false);
-        if (panel)
+        float scale = ImGuiHelpers.GlobalScale;
+        float rounding = LightfinderOverlayRounding * scale;
+        var accent = UIColors.Get("LightlessPurpleActive");
+        var background = Vector4.Lerp(
+            ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg],
+            UIColors.Get("LightlessPurple"),
+            0.08f) with { W = 0.30f };
+
+        ImGui.SetCursorScreenPos(position);
+        using var childRounding = ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, rounding);
+        using var childPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(6f, 5f) * scale);
+        using var childBackground = ImRaii.PushColor(ImGuiCol.ChildBg, background);
+        using var panel = ImRaii.Child(
+            "compact_lightfinder_overlay",
+            size,
+            false,
+            ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!panel)
         {
-            _lightFinderPanel.Draw();
+            return;
         }
+
+        _lightfinderOverlayMin = ImGui.GetWindowPos();
+        _lightfinderOverlayMax = _lightfinderOverlayMin + ImGui.GetWindowSize();
+        _lightfinderOverlayDrawList = ImGui.GetWindowDrawList();
+        ImGuiHelpers.PrependBlurBehind(
+            ImGui.GetWindowDrawList(),
+            _lightfinderOverlayMin,
+            _lightfinderOverlayMax,
+            2.4f,
+            rounding,
+            tintColor: accent.WithAlpha(0.05f),
+            noiseOpacity: 0.10f * ImGui.GetStyle().Alpha);
+
+        _lightFinderPanel.Draw();
+    }
+
+    private void DrawLightfinderOverlayChrome()
+    {
+        if (_mainSection != CompactMainSection.Lightfinder
+            || _lightfinderOverlayDrawList is not { } panelDrawList
+            || _lightfinderOverlayMax.X <= _lightfinderOverlayMin.X
+            || _lightfinderOverlayMax.Y <= _lightfinderOverlayMin.Y)
+        {
+            return;
+        }
+
+        var (buttonMin, buttonMax) = _tabMenu.LightfinderSidebarButtonRect;
+        if (buttonMax.X <= buttonMin.X || buttonMax.Y <= buttonMin.Y)
+        {
+            return;
+        }
+
+        float scale = ImGuiHelpers.GlobalScale;
+        float rounding = LightfinderOverlayRounding * scale;
+        float thickness = MathF.Max(1f, scale) * 1.15f;
+        float centerY = (buttonMin.Y + buttonMax.Y) * 0.5f;
+        float centerX = (buttonMin.X + buttonMax.X) * 0.5f;
+        float buttonRadius = MathF.Min(buttonMax.X - buttonMin.X, buttonMax.Y - buttonMin.Y) * 0.5f;
+        float panelHalfHeight = buttonRadius + 8f * scale;
+        bool sidebarOnRight = IsCompactSidebarOnRight();
+        var connectorDrawList = sidebarOnRight
+            ? _lightfinderSidebarButtonDrawList
+            : panelDrawList;
+        if (connectorDrawList is not { } bridgeDrawList)
+        {
+            return;
+        }
+
+        float horizontalDirection = sidebarOnRight ? -1f : 1f;
+        float overlayEdgeX = sidebarOnRight ? _lightfinderOverlayMax.X : _lightfinderOverlayMin.X;
+        var buttonTop = new Vector2(centerX, centerY - buttonRadius);
+        var buttonBottom = new Vector2(centerX, centerY + buttonRadius);
+        var overlayTop = new Vector2(overlayEdgeX, centerY - panelHalfHeight);
+        var overlayBottom = new Vector2(overlayEdgeX, centerY + panelHalfHeight);
+        float connectorSpan = MathF.Abs(overlayEdgeX - buttonTop.X);
+        float circleTangentLength = MathF.Min(
+            10f * scale,
+            connectorSpan * 0.45f);
+        float borderTangentLength = MathF.Min(
+            4f * scale,
+            connectorSpan * 0.25f);
+        var buttonTopControl = buttonTop + new Vector2(horizontalDirection * circleTangentLength, 0f);
+        var buttonBottomControl = buttonBottom + new Vector2(horizontalDirection * circleTangentLength, 0f);
+        var overlayTopControl = overlayTop + new Vector2(0f, borderTangentLength);
+        var overlayBottomControl = overlayBottom - new Vector2(0f, borderTangentLength);
+        var accent = UIColors.Get("LightlessPurpleActive");
+
+        uint borderColor = ImGui.GetColorU32(accent.WithAlpha(LightfinderOverlayBorderAlpha));
+        DrawLightfinderOverlayBorder(
+            panelDrawList,
+            _lightfinderOverlayMin,
+            _lightfinderOverlayMax,
+            overlayTop,
+            overlayBottom,
+            sidebarOnRight,
+            rounding,
+            borderColor,
+            thickness);
+
+        var viewport = ImGui.GetMainViewport();
+        bridgeDrawList.PushClipRect(viewport.Pos, viewport.Pos + viewport.Size, false);
+        DrawLightfinderConnector(
+            bridgeDrawList,
+            buttonTop,
+            buttonTopControl,
+            overlayTopControl,
+            overlayTop,
+            accent,
+            borderColor,
+            thickness);
+        DrawLightfinderConnector(
+            bridgeDrawList,
+            buttonBottom,
+            buttonBottomControl,
+            overlayBottomControl,
+            overlayBottom,
+            accent,
+            borderColor,
+            thickness);
+        bridgeDrawList.PopClipRect();
+    }
+
+    private static void DrawLightfinderConnector(
+        ImDrawListPtr drawList,
+        Vector2 start,
+        Vector2 startControl,
+        Vector2 endControl,
+        Vector2 end,
+        Vector4 accent,
+        uint borderColor,
+        float thickness)
+    {
+        const int segments = 16;
+        const float fadeEnd = 0.55f;
+        const float startAlpha = 0.12f;
+
+        for (int i = 0; i < segments; i++)
+        {
+            float segmentStart = fadeEnd * i / segments;
+            float segmentEnd = fadeEnd * (i + 1f) / segments;
+            var segment = GetBezierSegment(start, startControl, endControl, end, segmentStart, segmentEnd);
+            float fade = (i + 0.5f) / segments;
+            fade = fade * fade * (3f - 2f * fade);
+            float alpha = startAlpha + (LightfinderOverlayBorderAlpha - startAlpha) * fade;
+            drawList.AddBezierCubic(
+                segment.Start,
+                segment.StartControl,
+                segment.EndControl,
+                segment.End,
+                ImGui.GetColorU32(accent.WithAlpha(alpha)),
+                thickness);
+        }
+
+        var remainder = SplitBezier(start, startControl, endControl, end, fadeEnd).Right;
+        drawList.AddBezierCubic(
+            remainder.Start,
+            remainder.StartControl,
+            remainder.EndControl,
+            remainder.End,
+            borderColor,
+            thickness);
+    }
+
+    private static BezierCurve GetBezierSegment(
+        Vector2 start,
+        Vector2 startControl,
+        Vector2 endControl,
+        Vector2 end,
+        float segmentStart,
+        float segmentEnd)
+    {
+        var prefix = SplitBezier(start, startControl, endControl, end, segmentEnd).Left;
+        if (segmentStart <= 0f)
+        {
+            return prefix;
+        }
+
+        return SplitBezier(
+            prefix.Start,
+            prefix.StartControl,
+            prefix.EndControl,
+            prefix.End,
+            segmentStart / segmentEnd).Right;
+    }
+
+    private static (BezierCurve Left, BezierCurve Right) SplitBezier(
+        Vector2 start,
+        Vector2 startControl,
+        Vector2 endControl,
+        Vector2 end,
+        float amount)
+    {
+        var first = Vector2.Lerp(start, startControl, amount);
+        var second = Vector2.Lerp(startControl, endControl, amount);
+        var third = Vector2.Lerp(endControl, end, amount);
+        var fourth = Vector2.Lerp(first, second, amount);
+        var fifth = Vector2.Lerp(second, third, amount);
+        var split = Vector2.Lerp(fourth, fifth, amount);
+        return (
+            new BezierCurve(start, first, fourth, split),
+            new BezierCurve(split, fifth, third, end));
+    }
+
+    private readonly record struct BezierCurve(
+        Vector2 Start,
+        Vector2 StartControl,
+        Vector2 EndControl,
+        Vector2 End);
+
+    private static void DrawLightfinderOverlayBorder(
+        ImDrawListPtr drawList,
+        Vector2 min,
+        Vector2 max,
+        Vector2 gapTop,
+        Vector2 gapBottom,
+        bool gapOnRight,
+        float rounding,
+        uint color,
+        float thickness)
+    {
+        rounding = Math.Clamp(rounding, 0f, MathF.Min(max.X - min.X, max.Y - min.Y) * 0.5f);
+        drawList.PathClear();
+
+        if (gapOnRight)
+        {
+            drawList.PathLineTo(gapBottom);
+            drawList.PathLineTo(new Vector2(max.X, max.Y - rounding));
+            drawList.PathArcTo(new Vector2(max.X - rounding, max.Y - rounding), rounding, 0f, MathF.PI * 0.5f);
+            drawList.PathLineTo(new Vector2(min.X + rounding, max.Y));
+            drawList.PathArcTo(new Vector2(min.X + rounding, max.Y - rounding), rounding, MathF.PI * 0.5f, MathF.PI);
+            drawList.PathLineTo(new Vector2(min.X, min.Y + rounding));
+            drawList.PathArcTo(new Vector2(min.X + rounding, min.Y + rounding), rounding, MathF.PI, MathF.PI * 1.5f);
+            drawList.PathLineTo(new Vector2(max.X - rounding, min.Y));
+            drawList.PathArcTo(new Vector2(max.X - rounding, min.Y + rounding), rounding, -MathF.PI * 0.5f, 0f);
+            drawList.PathLineTo(gapTop);
+        }
+        else
+        {
+            drawList.PathLineTo(gapTop);
+            drawList.PathLineTo(new Vector2(min.X, min.Y + rounding));
+            drawList.PathArcTo(new Vector2(min.X + rounding, min.Y + rounding), rounding, MathF.PI, MathF.PI * 1.5f);
+            drawList.PathLineTo(new Vector2(max.X - rounding, min.Y));
+            drawList.PathArcTo(new Vector2(max.X - rounding, min.Y + rounding), rounding, -MathF.PI * 0.5f, 0f);
+            drawList.PathLineTo(new Vector2(max.X, max.Y - rounding));
+            drawList.PathArcTo(new Vector2(max.X - rounding, max.Y - rounding), rounding, 0f, MathF.PI * 0.5f);
+            drawList.PathLineTo(new Vector2(min.X + rounding, max.Y));
+            drawList.PathArcTo(new Vector2(min.X + rounding, max.Y - rounding), rounding, MathF.PI * 0.5f, MathF.PI);
+            drawList.PathLineTo(gapBottom);
+        }
+
+        drawList.PathStroke(color, ImDrawFlags.None, thickness);
     }
 
     private bool IsCompactLightfinderOpen()

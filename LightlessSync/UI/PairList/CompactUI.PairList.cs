@@ -39,6 +39,15 @@ public partial class CompactUi
     private const ImGuiHoveredFlags CompactRowInputHoverFlags =
         ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
 
+    private bool IsCompactPairListInputEnabled
+        => _compactPairListDrawState.InputEnabled;
+
+    private ImGuiHoveredFlags CompactPairListInputHoverFlags
+        => IsCompactPairListInputEnabled ? CompactRowInputHoverFlags : ImGuiHoveredFlags.None;
+
+    private bool IsCompactPairListItemHovered(ImGuiHoveredFlags flags = ImGuiHoveredFlags.None)
+        => IsCompactPairListInputEnabled && ImGui.IsItemHovered(flags);
+
     private enum CompactFolderKind
     {
         Tag,
@@ -152,6 +161,7 @@ public partial class CompactUi
         IReadOnlyList<PairUiEntry> AllEntries);
 
     private readonly record struct CompactPairListDrawState(
+        bool InputEnabled,
         bool ShowRecentSoundActivity,
         DateTimeOffset Now,
         bool WindowHovered,
@@ -485,14 +495,14 @@ public partial class CompactUi
         }
     }
 
-    private void DrawCompactPairList(CompactPairList pairList)
+    private void DrawCompactPairList(CompactPairList pairList, bool inputEnabled)
     {
         if (pairList.Rows.Count == 0)
         {
             return;
         }
 
-        CaptureCompactPairListDrawSettings();
+        CaptureCompactPairListDrawSettings(inputEnabled);
         _compactRowClickState.ResetIfIdle();
         Action<CompactPairListRow, int> drawRow = _drawCompactPairListRow ??= DrawCompactPairListRow;
         if (pairList.HasVariableRows)
@@ -510,16 +520,17 @@ public partial class CompactUi
         }
     }
 
-    private void CaptureCompactPairListDrawSettings()
+    private void CaptureCompactPairListDrawSettings(bool inputEnabled)
     {
         var config = _configService.Current;
         var style = ImGui.GetStyle();
         var rowHeight = ImGui.GetFrameHeight();
         var visibleColor = UIColors.Get(config.ShowVisiblePairsGreenEye ? "LightlessGreen" : "LightlessBlue");
         _compactPairListDrawState = new CompactPairListDrawState(
+            inputEnabled,
             config.ShowRecentSoundActivityInPairList,
             DateTimeOffset.UtcNow,
-            ImGui.IsWindowHovered(),
+            inputEnabled && ImGui.IsWindowHovered(),
             rowHeight,
             ImGui.GetFrameHeightWithSpacing() + MathF.Max(1f, ImGuiHelpers.GlobalScale),
             LightFinderSyncshellCardRenderer.GetHeight(),
@@ -669,7 +680,7 @@ public partial class CompactUi
             return;
         }
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderCountTooltipId, hovered, row.CountTooltip, delaySeconds: 0.15f, wrapEms: 40f);
     }
 
@@ -709,7 +720,7 @@ public partial class CompactUi
             return;
         }
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderIconTooltipId, hovered, row.IconTooltip, delaySeconds: 0.15f, wrapEms: 60f);
     }
 
@@ -724,7 +735,7 @@ public partial class CompactUi
         ImGui.AlignTextToFramePadding();
         _uiSharedService.IconText(row.RoleIcon);
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderRoleTooltipId, hovered, row.RoleTooltip, delaySeconds: 0.15f, wrapEms: 60f);
     }
 
@@ -739,7 +750,14 @@ public partial class CompactUi
             using var popup = ImRaii.Popup(CompactFlyoutPopupId);
             if (popup)
             {
-                DrawCompactFolderMenu(row);
+                if (IsCompactPairListInputEnabled)
+                {
+                    DrawCompactFolderMenu(row);
+                }
+                else
+                {
+                    ImGui.CloseCurrentPopup();
+                }
             }
         }
 
@@ -819,7 +837,15 @@ public partial class CompactUi
 
         if (ImGui.BeginPopup("sort"))
         {
-            DrawCompactSortPopup(row.SortButton);
+            if (IsCompactPairListInputEnabled)
+            {
+                DrawCompactSortPopup(row.SortButton);
+            }
+            else
+            {
+                ImGui.CloseCurrentPopup();
+            }
+
             ImGui.EndPopup();
         }
 
@@ -909,7 +935,7 @@ public partial class CompactUi
         ImGui.AlignTextToFramePadding();
         _uiSharedService.IconText(FontAwesomeIcon.UsersCog, mismatched ? _compactPairListDrawState.Yellow : null);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactFolderGroupPermissionTooltipId, hovered))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1040,7 +1066,8 @@ public partial class CompactUi
                 row.Label,
                 labelStart,
                 MathF.Max(rightSide - labelStart, 0f),
-                folderColor);
+                folderColor,
+                allowInput: IsCompactPairListInputEnabled);
             return;
         }
 
@@ -1065,12 +1092,17 @@ public partial class CompactUi
         ImGui.SameLine();
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactPairRight(row, ref suppressRowClick);
-        _idDisplayHandler.DrawPairText(row.Id, row.Entry, labelStart, MathF.Max(rightSide - labelStart, 0f));
+        _idDisplayHandler.DrawPairText(
+            row.Id,
+            row.Entry,
+            labelStart,
+            MathF.Max(rightSide - labelStart, 0f),
+            allowInput: IsCompactPairListInputEnabled);
     }
 
     private void DrawCompactLightfinderRow(CompactLightfinderRow row, UiFlatRowFrame frame, ref bool suppressRowClick)
     {
-        _lightFinderPlayerRowRenderer.Draw(row.Entry, CompactRowInputHoverFlags, ref suppressRowClick);
+        _lightFinderPlayerRowRenderer.Draw(row.Entry, CompactPairListInputHoverFlags, ref suppressRowClick);
 
         UiFlatRow.AttachTooltip(
             _uiSharedService,
@@ -1086,7 +1118,7 @@ public partial class CompactUi
         UiFlatRowFrame frame,
         ref bool suppressRowClick)
     {
-        _lightFinderSyncshellRowRenderer.DrawCard(row.Entry, frame, CompactRowInputHoverFlags, ref suppressRowClick);
+        _lightFinderSyncshellRowRenderer.DrawCard(row.Entry, frame, CompactPairListInputHoverFlags, ref suppressRowClick);
 
         UiFlatRow.AttachTooltip(
             _uiSharedService,
@@ -1118,11 +1150,11 @@ public partial class CompactUi
         else if (entry.IsVisible)
         {
             _uiSharedService.IconText(FontAwesomeIcon.Eye, _compactPairListDrawState.Visible);
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
+            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
             {
                 Mediator.Publish(new PairFocusCharacterMessage(pair));
             }
-            if (ImGui.IsItemClicked())
+            if (IsCompactPairListInputEnabled && ImGui.IsItemClicked())
             {
                 Mediator.Publish(new TargetPairMessage(pair));
             }
@@ -1133,7 +1165,7 @@ public partial class CompactUi
             _uiSharedService.IconText(entry.PairStatus == IndividualPairStatus.Bidirectional ? FontAwesomeIcon.User : FontAwesomeIcon.Users);
         }
 
-        var stateHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var stateHovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStateTooltipId, stateHovered, 0.10f))
         {
             _uiSharedService.DrawLightlessTextTooltip(BuildCompactPairTooltip(entry), wrapEms: 58f);
@@ -1152,7 +1184,7 @@ public partial class CompactUi
 
         ImGui.SameLine();
         _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, _compactPairListDrawState.Yellow);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(warning.TooltipId, hovered, 0.10f))
         {
             _uiSharedService.DrawLightlessTextTooltip(warning.Text, wrapEms: 64f);
@@ -1171,7 +1203,7 @@ public partial class CompactUi
         var roleColor = UIColors.Get(pair.UserData.IsAdmin ? "LightlessAdminText" : "LightlessModeratorText");
         var iconPos = ImGui.GetCursorScreenPos();
         SeStringUtils.RenderIconWithHitbox(iconId, iconPos);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStaffTooltipId, hovered, 0.05f))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1195,7 +1227,14 @@ public partial class CompactUi
         {
             if (popup)
             {
-                _compactPairMenuWidth = _pairListMenus.DrawPairMenu(row.Entry, _compactPairMenuWidth);
+                if (IsCompactPairListInputEnabled)
+                {
+                    _compactPairMenuWidth = _pairListMenus.DrawPairMenu(row.Entry, _compactPairMenuWidth);
+                }
+                else
+                {
+                    ImGui.CloseCurrentPopup();
+                }
             }
         }
 
@@ -1266,7 +1305,7 @@ public partial class CompactUi
         currentRightSide -= _uiSharedService.GetIconSize(icon).X;
         ImGui.SameLine(currentRightSide);
         _uiSharedService.IconText(icon);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         _uiSharedService.AttachLightlessTextTooltip(CompactPairGroupRoleTooltipId, hovered, text, delaySeconds: 0.06f, wrapEms: 52f);
         return currentRightSide - spacingX;
     }
@@ -1291,7 +1330,7 @@ public partial class CompactUi
         using (ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.Yellow, soundsDisabled || animDisabled || vfxDisabled))
             _uiSharedService.IconText(icon);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairPermissionTooltipId, hovered, 0.08f))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1328,13 +1367,13 @@ public partial class CompactUi
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, recentSoundActivity.IsCurrentlyPlaying ? 1.0f : 0.85f))
             _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, _compactPairListDrawState.Green);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(recentSoundActivity.TooltipId, hovered, 0.08f))
         {
             UiSharedService.DrawLightlessTooltip(() => DrawRecentSoundTooltip(recentSoundActivity));
         }
 
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
+        if (IsCompactPairListInputEnabled && ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
         {
             DisableSoundSyncForPair(pair);
         }
@@ -1535,12 +1574,12 @@ public partial class CompactUi
         builder.Append(')');
     }
 
-    private static void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
-        => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactRowInputHoverFlags);
+    private void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
+        => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactPairListInputHoverFlags);
 
     private bool DrawCompactRowIconButton(FontAwesomeIcon icon, float cursorX, ref bool suppressRowClick, out bool ownsInput)
     {
-        var clicked = UiRowActionButton.DrawHighlightedIcon(_uiSharedService, icon, cursorX, CompactRowInputHoverFlags, out ownsInput);
+        var clicked = UiRowActionButton.DrawHighlightedIcon(_uiSharedService, icon, cursorX, CompactPairListInputHoverFlags, out ownsInput);
         suppressRowClick |= clicked || ownsInput;
         return clicked;
     }
