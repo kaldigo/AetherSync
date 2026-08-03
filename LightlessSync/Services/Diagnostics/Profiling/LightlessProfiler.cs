@@ -27,7 +27,6 @@ internal enum ProfileZone : byte
     DownloadDecimationScheduling,
     PairApplyDispatch,
     PairAssetPlan,
-    PairAssetResolution,
     PairAssetResolutionWorker,
     PairAssetSourceLookup,
     PairAssetPreferredPath,

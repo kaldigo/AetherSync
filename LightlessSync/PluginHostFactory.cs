@@ -170,6 +170,7 @@ internal static class PluginHostFactory
         services.AddSingleton<TextureDownloadOptimizationService>();
         services.AddSingleton<MdlDecimationPipeline>();
         services.AddSingleton<ModelDecimationService>();
+        services.AddSingleton<PairAssetResolutionScheduler>();
         services.AddSingleton<PairAssetOptimizationScheduler>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<LocalCharacterDataSnapshotTracker>();
@@ -364,6 +365,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<TextureDownscaleService>(),
             sp.GetRequiredService<TextureDerivedCacheService>(),
             sp.GetRequiredService<ModelDecimationService>(),
+            sp.GetRequiredService<PairAssetResolutionScheduler>(),
             sp.GetRequiredService<PairAssetOptimizationScheduler>(),
             sp.GetRequiredService<PairPerformanceMetricsCache>(),
             sp.GetRequiredService<PenumbraTempCollectionJanitor>(),

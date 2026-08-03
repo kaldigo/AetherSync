@@ -36,7 +36,7 @@ internal sealed class PairApplyDownloadStage(
         Func<bool> ShouldSkipDownscale,
         Func<bool> ShouldSkipDecimation,
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
-        Func<PairAssetResolutionSession, CancellationToken, PairAssetResolutionResult> RealizePendingAssets,
+        Func<PairAssetResolutionSession, CancellationToken, Task<PairAssetResolutionResult>> RealizePendingAssets,
         Action<IEnumerable<DownloadFileTransfer>> PersistDownloadRawSizes,
         Func<CharacterData, bool> CheckHeightThresholds,
         Func<PairModApplyState, List<DownloadFileTransfer>, bool> CheckVramThresholds,
@@ -97,7 +97,7 @@ internal sealed class PairApplyDownloadStage(
                 {
                     using (OperationTimingProfile.MeasureCurrent("download.resolve"))
                     {
-                        var resolution = runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken);
+                        var resolution = await runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken).ConfigureAwait(false);
                         flowSession.PendingReplacements = resolution.MissingFiles;
                         flowSession.ModdedPaths = resolution.ModdedDictionary;
                         moddedPaths = resolution.ModdedDictionary;

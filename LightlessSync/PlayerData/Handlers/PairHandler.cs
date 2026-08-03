@@ -112,6 +112,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly LightlessConfigService           _lightlessConfigService;
     private readonly PlayerPerformanceService         _playerPerformanceService;
     private readonly PairProcessingLimiter            _pairProcessingLimiter;
+    private readonly PairAssetResolutionScheduler     _assetResolutionScheduler;
     private readonly ServerConfigurationManager       _serverConfigManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly TextureDownscaleService          _textureDownscaleService;
@@ -337,6 +338,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetResolutionScheduler assetResolutionScheduler,
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache performanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
@@ -369,6 +371,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _textureDownscaleService          = textureDownscaleService;
         _textureDerivedCacheService       = textureDerivedCacheService;
         _modelDecimationService           = modelDecimationService;
+        _assetResolutionScheduler         = assetResolutionScheduler;
         _assetOptimizationScheduler       = assetOptimizationScheduler;
         _performanceMetricsCache          = performanceMetricsCache;
         _tempCollectionJanitor            = tempCollectionJanitor;
@@ -390,6 +393,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _textureDerivedCacheService,
             _textureDownscaleService,
             _modelDecimationService,
+            _assetResolutionScheduler,
             configService,
             (hash, gamePath) => _pair.ShouldUseOriginalAsset(hash, gamePath));
         _animationPolicy = new PairAnimationPolicy(Logger, _papAnimationService, configService, GetLogIdentifier);
@@ -658,7 +662,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 ShouldSkipTextureDownscaleForPreferredPair,
                 ShouldSkipModelDecimationForPreferredPair,
                 CreateApplyAssetResolutionSession,
-                RealizeApplyAssets,
+                RealizeApplyAssetsAsync,
                 PersistDownloadRawSizes,
                 CheckHeightThresholds,
                 CheckDownloadVramThresholds,
@@ -777,9 +781,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return _assetResolver.CreateResolutionSession(applicationBase, modApplyState);
     }
 
-    private PairAssetResolutionResult RealizeApplyAssets(PairAssetResolutionSession session, CancellationToken token)
+    private async Task<PairAssetResolutionResult> RealizeApplyAssetsAsync(PairAssetResolutionSession session, CancellationToken token)
     {
-        var result = _assetResolver.RealizePending(session, token);
+        var result = await _assetResolver.RealizePendingAsync(session, token).ConfigureAwait(false);
         UpdateMissingModCounts(result);
         return result;
     }

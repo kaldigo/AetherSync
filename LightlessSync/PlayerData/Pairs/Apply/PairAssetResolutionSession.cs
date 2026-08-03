@@ -20,11 +20,6 @@ internal sealed class PairAssetResolutionPassCache
     public ConcurrentDictionary<string, FileCacheEntity> PrimaryFileCacheByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, IReadOnlyList<FileCacheEntity>> AllFileCachesByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, PairAssetHashResolutionState> HashResolutionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public ConcurrentDictionary<string, Lock> HashLocks { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    public Lock GetHashLock(string hash)
-        => HashLocks.GetOrAdd(hash, static _ => new Lock());
-
     public PairAssetHashResolutionState GetHashResolutionState(string hash)
         => HashResolutionStates.GetOrAdd(hash, static _ => new PairAssetHashResolutionState());
 
@@ -52,16 +47,37 @@ internal sealed class PairAssetHashResolutionState
 {
     private readonly Dictionary<string, string> _actualCachePathsByExtension = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _forcedOriginalPathsByGamePath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _pathExistence = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _preferredResolvedPathsByKey = new(StringComparer.OrdinalIgnoreCase);
 
     public string SourcePath { get; private set; } = string.Empty;
 
     public void BeginResolutionPass()
-        => _preferredResolvedPathsByKey.Clear();
+    {
+        _pathExistence.Clear();
+        _preferredResolvedPathsByKey.Clear();
+    }
+
+    public bool PathExists(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        if (_pathExistence.TryGetValue(path, out var exists))
+        {
+            return exists;
+        }
+
+        exists = File.Exists(path);
+        _pathExistence[path] = exists;
+        return exists;
+    }
 
     public bool TryGetLiveSourcePath(out string path)
     {
-        if (!string.IsNullOrWhiteSpace(SourcePath) && File.Exists(SourcePath))
+        if (PathExists(SourcePath))
         {
             path = SourcePath;
             return true;
@@ -89,7 +105,7 @@ internal sealed class PairAssetHashResolutionState
 
     public bool TryGetLivePreferredResolvedPath(string key, out string path)
     {
-        if (_preferredResolvedPathsByKey.TryGetValue(key, out var cached) && File.Exists(cached))
+        if (_preferredResolvedPathsByKey.TryGetValue(key, out var cached) && PathExists(cached))
         {
             path = cached;
             return true;
@@ -110,7 +126,7 @@ internal sealed class PairAssetHashResolutionState
 
     public bool TryGetLiveForcedOriginalPath(string gamePath, out string path)
     {
-        if (_forcedOriginalPathsByGamePath.TryGetValue(gamePath, out var cached) && File.Exists(cached))
+        if (_forcedOriginalPathsByGamePath.TryGetValue(gamePath, out var cached) && PathExists(cached))
         {
             path = cached;
             return true;

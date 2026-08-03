@@ -5,7 +5,6 @@ using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
-using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -22,6 +21,7 @@ internal sealed class PairAssetResolver
     private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly ModelDecimationService _modelDecimationService;
+    private readonly PairAssetResolutionScheduler _scheduler;
     private readonly LightlessConfigService _configService;
     private readonly Func<string, string, bool> _shouldUseOriginalAsset;
 
@@ -32,6 +32,7 @@ internal sealed class PairAssetResolver
         TextureDerivedCacheService textureDerivedCacheService,
         TextureDownscaleService textureDownscaleService,
         ModelDecimationService modelDecimationService,
+        PairAssetResolutionScheduler scheduler,
         LightlessConfigService configService,
         Func<string, string, bool> shouldUseOriginalAsset)
     {
@@ -41,6 +42,7 @@ internal sealed class PairAssetResolver
         _textureDerivedCacheService = textureDerivedCacheService;
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
+        _scheduler = scheduler;
         _configService = configService;
         _shouldUseOriginalAsset = shouldUseOriginalAsset;
     }
@@ -111,15 +113,10 @@ internal sealed class PairAssetResolver
         return session;
     }
 
-    public PairAssetResolutionResult RealizePending(PairAssetResolutionSession session, CancellationToken token)
+    public async Task<PairAssetResolutionResult> RealizePendingAsync(PairAssetResolutionSession session, CancellationToken token)
     {
-        using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetResolution);
         var stopwatch = OperationTimingProfile.StartStopwatch();
-        var invalidatedHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-        var missingHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-        var forbiddenHashes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-        var hasMigrationChanges = 0;
-        var hasInvalidatedHashChanges = 0;
+        var run = new ResolutionRunState();
 
         try
         {
@@ -139,78 +136,11 @@ internal sealed class PairAssetResolver
 
             if (pendingGroups.Count > 0)
             {
-                var parallelOptions = new ParallelOptions
-                {
-                    CancellationToken = token,
-                    MaxDegreeOfParallelism = 4,
-                };
-
-                Parallel.ForEach(pendingGroups, parallelOptions, group =>
-                {
-                    using var workerProfile = LightlessProfiler.Measure(ProfileZone.PairAssetResolutionWorker);
-                    var hash = group[0].Hash;
-                    var hashState = session.PassCache.GetHashResolutionState(hash);
-                    hashState.BeginResolutionPass();
-                    var sourcePath = ResolveGroupSourcePath(
-                        session.PassCache,
-                        hashState,
-                        hash,
-                        group,
-                        ref hasMigrationChanges);
-
-                    foreach (var item in group)
-                    {
-                        if (!item.NeedsResolution)
-                        {
-                            continue;
-                        }
-
-                        token.ThrowIfCancellationRequested();
-
-                        var itemSourcePath = sourcePath;
-                        if (string.IsNullOrWhiteSpace(itemSourcePath))
-                        {
-                            hashState.UpdateSourcePath(string.Empty);
-                            if (!TryResolveDerivedTexturePath(hash, item, out itemSourcePath))
-                            {
-                                if (!TryResolveActualCachePath(hashState, hash, item, out itemSourcePath))
-                                {
-                                    MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
-                                    continue;
-                                }
-
-                                sourcePath = itemSourcePath;
-                                hashState.UpdateSourcePath(itemSourcePath);
-                            }
-                        }
-
-                        string resolvedPath;
-                        bool isMissing;
-                        using (LightlessProfiler.Measure(ProfileZone.PairAssetPreferredPath))
-                        {
-                            resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, itemSourcePath, item, out isMissing);
-                        }
-
-                        if (isMissing && TryResolveActualCachePath(hashState, hash, item, out var fallbackPath))
-                        {
-                            sourcePath = fallbackPath;
-                            hashState.UpdateSourcePath(fallbackPath);
-                            using (LightlessProfiler.Measure(ProfileZone.PairAssetFallbackPath))
-                            {
-                                resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, fallbackPath, item, out isMissing);
-                            }
-                        }
-
-                        if (isMissing)
-                        {
-                            MarkUnresolvedItem(session, item, invalidatedHashes, missingHashes, forbiddenHashes, ref hasInvalidatedHashChanges);
-                            continue;
-                        }
-
-                        TrackMaterialIfNeeded(item, resolvedPath);
-                        session.SetWorkItemState(item, PairAssetResolutionStatus.Resolved, resolvedPath);
-                    }
-                });
+                await _scheduler.RunAsync(
+                    pendingGroups,
+                    static group => group[0].Hash,
+                    group => ResolveGroup(session, group, run, token),
+                    token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -223,19 +153,19 @@ internal sealed class PairAssetResolver
             _logger.LogError(ex, "[BASE-{appBase}] Something went wrong during asset realization", session.ApplicationBase);
         }
 
-        if (hasMigrationChanges != 0 || hasInvalidatedHashChanges != 0)
+        if (run.HasCacheChanges)
         {
             _fileDbManager.RequestCheckpoint();
         }
 
         var result = BuildResolutionSnapshot(session);
-        if (missingHashes.Count > 0 || forbiddenHashes.Count > 0)
+        if (run.MissingHashes.Count > 0 || run.ForbiddenHashes.Count > 0)
         {
             _logger.LogDebug(
                 "[BASE-{appBase}] Unresolved hash summary: missing={missingCount}, forbidden={forbiddenCount}",
                 session.ApplicationBase,
-                missingHashes.Count,
-                forbiddenHashes.Count);
+                run.MissingHashes.Count,
+                run.ForbiddenHashes.Count);
         }
 
         _logger.LogDebug(
@@ -248,15 +178,78 @@ internal sealed class PairAssetResolver
         return result;
     }
 
+    private void ResolveGroup(
+        PairAssetResolutionSession session,
+        List<PairAssetResolutionWorkItem> group,
+        ResolutionRunState run,
+        CancellationToken token)
+    {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetResolutionWorker);
+        var hash = group[0].Hash;
+        var hashState = session.PassCache.GetHashResolutionState(hash);
+        hashState.BeginResolutionPass();
+        var sourcePath = ResolveGroupSourcePath(session.PassCache, hashState, hash, group, run);
+
+        foreach (var item in group)
+        {
+            if (!item.NeedsResolution)
+            {
+                continue;
+            }
+
+            token.ThrowIfCancellationRequested();
+            var itemSourcePath = sourcePath;
+            if (string.IsNullOrWhiteSpace(itemSourcePath))
+            {
+                hashState.UpdateSourcePath(string.Empty);
+                if (!TryResolveDerivedTexturePath(hash, item, out itemSourcePath)
+                    && !TryResolveActualCachePath(hashState, hash, item, out itemSourcePath))
+                {
+                    MarkUnresolvedItem(session, item, run);
+                    continue;
+                }
+
+                sourcePath = itemSourcePath;
+                hashState.UpdateSourcePath(itemSourcePath);
+            }
+
+            string resolvedPath;
+            bool isMissing;
+            using (LightlessProfiler.Measure(ProfileZone.PairAssetPreferredPath))
+            {
+                resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, itemSourcePath, item, out isMissing);
+            }
+
+            if (isMissing && TryResolveActualCachePath(hashState, hash, item, out var fallbackPath))
+            {
+                sourcePath = fallbackPath;
+                hashState.UpdateSourcePath(fallbackPath);
+                using (LightlessProfiler.Measure(ProfileZone.PairAssetFallbackPath))
+                {
+                    resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, fallbackPath, item, out isMissing);
+                }
+            }
+
+            if (isMissing)
+            {
+                MarkUnresolvedItem(session, item, run);
+                continue;
+            }
+
+            TrackMaterialIfNeeded(item, resolvedPath);
+            session.SetWorkItemState(item, PairAssetResolutionStatus.Resolved, resolvedPath);
+        }
+    }
+
     private string ResolveGroupSourcePath(
         PairAssetResolutionPassCache passCache,
         PairAssetHashResolutionState hashState,
         string hash,
         List<PairAssetResolutionWorkItem> group,
-        ref int hasMigrationChanges)
+        ResolutionRunState run)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetSourceLookup);
-        var fileCache = GetCachedFileCacheByHash(passCache, hash);
+        var fileCache = GetCachedFileCacheByHash(passCache, hashState, hash);
         var sourcePath = ResolveSourcePath(hashState, fileCache);
 
         if (!RequiresExtensionMigration(fileCache))
@@ -265,26 +258,15 @@ internal sealed class PairAssetResolver
             return sourcePath;
         }
 
-        lock (passCache.GetHashLock(hash))
-        {
-            fileCache = GetCachedFileCacheByHash(passCache, hash);
-            sourcePath = ResolveSourcePath(hashState, fileCache);
-            if (!RequiresExtensionMigration(fileCache))
-            {
-                hashState.UpdateSourcePath(sourcePath);
-                return sourcePath;
-            }
+        var extension = group.Find(static item => item.NeedsResolution)?.GamePathExtensionWithoutDot
+            ?? string.Empty;
 
-            var extension = group.Find(static item => item.NeedsResolution)?.GamePathExtensionWithoutDot
-                ?? string.Empty;
-
-            Interlocked.Exchange(ref hasMigrationChanges, 1);
-            fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, extension);
-            passCache.UpdatePrimaryFileCache(hash, fileCache);
-            sourcePath = fileCache.ResolvedFilepath;
-            hashState.UpdateSourcePath(sourcePath);
-            return sourcePath;
-        }
+        run.MarkMigrationChange();
+        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, extension);
+        passCache.UpdatePrimaryFileCache(hash, fileCache);
+        sourcePath = fileCache.ResolvedFilepath;
+        hashState.UpdateSourcePath(sourcePath);
+        return sourcePath;
     }
 
     private static string ResolveSourcePath(PairAssetHashResolutionState hashState, FileCacheEntity? fileCache)
@@ -312,24 +294,24 @@ internal sealed class PairAssetResolver
     private void MarkUnresolvedItem(
         PairAssetResolutionSession session,
         PairAssetResolutionWorkItem item,
-        ConcurrentDictionary<string, byte> invalidatedHashes,
-        ConcurrentDictionary<string, byte> missingHashes,
-        ConcurrentDictionary<string, byte> forbiddenHashes,
-        ref int hasInvalidatedHashChanges)
+        ResolutionRunState run)
     {
         if (_downloadManager.IsForbiddenHash(item.Hash))
         {
             session.SetWorkItemState(item, PairAssetResolutionStatus.Forbidden, string.Empty);
-            forbiddenHashes.TryAdd(item.Hash, 1);
+            run.ForbiddenHashes.TryAdd(item.Hash, 1);
             return;
         }
 
-        EnsureHashCanBeRedownloaded(session.PassCache, item.Hash, invalidatedHashes, ref hasInvalidatedHashChanges);
+        EnsureHashCanBeRedownloaded(session.PassCache, item.Hash, run);
         session.SetWorkItemState(item, PairAssetResolutionStatus.Missing, string.Empty);
-        missingHashes.TryAdd(item.Hash, 1);
+        run.MissingHashes.TryAdd(item.Hash, 1);
     }
 
-    private FileCacheEntity? GetCachedFileCacheByHash(PairAssetResolutionPassCache passCache, string hash)
+    private FileCacheEntity? GetCachedFileCacheByHash(
+        PairAssetResolutionPassCache passCache,
+        PairAssetHashResolutionState hashState,
+        string hash)
     {
         if (string.IsNullOrWhiteSpace(hash))
         {
@@ -338,7 +320,7 @@ internal sealed class PairAssetResolver
 
         if (passCache.PrimaryFileCacheByHash.TryGetValue(hash, out var cached))
         {
-            if (!string.IsNullOrWhiteSpace(cached.ResolvedFilepath) && File.Exists(cached.ResolvedFilepath))
+            if (hashState.PathExists(cached.ResolvedFilepath))
             {
                 return cached;
             }
@@ -406,7 +388,7 @@ internal sealed class PairAssetResolver
         {
             var textureSourcePath = _textureDerivedCacheService.GetPreferredPath(hash, originalPath);
             var preferredPath = _textureDownscaleService.GetPreferredPath(hash, textureSourcePath);
-            if (!File.Exists(preferredPath))
+            if (!hashState.PathExists(preferredPath))
             {
                 isMissing = true;
                 return string.Empty;
@@ -419,7 +401,7 @@ internal sealed class PairAssetResolver
         if (item.IsModelPath)
         {
             var preferredPath = _modelDecimationService.GetPreferredPath(hash, originalPath, item.GamePath);
-            if (!File.Exists(preferredPath))
+            if (!hashState.PathExists(preferredPath))
             {
                 isMissing = true;
                 return string.Empty;
@@ -429,7 +411,7 @@ internal sealed class PairAssetResolver
             return preferredPath;
         }
 
-        if (!File.Exists(originalPath))
+        if (!hashState.PathExists(originalPath))
         {
             isMissing = true;
             return string.Empty;
@@ -442,15 +424,14 @@ internal sealed class PairAssetResolver
     private void EnsureHashCanBeRedownloaded(
         PairAssetResolutionPassCache passCache,
         string hash,
-        ConcurrentDictionary<string, byte> invalidatedHashes,
-        ref int hasInvalidatedHashChanges)
+        ResolutionRunState run)
     {
         if (string.IsNullOrWhiteSpace(hash))
         {
             return;
         }
 
-        if (!invalidatedHashes.TryAdd(hash, 1))
+        if (!run.InvalidatedHashes.TryAdd(hash, 1))
         {
             return;
         }
@@ -468,7 +449,7 @@ internal sealed class PairAssetResolver
                 }
 
                 _fileDbManager.RemoveHashedFile(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false);
-                Interlocked.Exchange(ref hasInvalidatedHashChanges, 1);
+                run.MarkInvalidatedHashChange();
             }
         }
         catch (Exception ex)
@@ -497,7 +478,7 @@ internal sealed class PairAssetResolver
     {
         resolvedPath = string.Empty;
 
-        if (TryUseOriginalCandidatePath(originalPath, item.GamePath))
+        if (TryUseOriginalCandidatePath(hashState, originalPath, item.GamePath))
         {
             resolvedPath = originalPath;
             hashState.TrackForcedOriginalPath(item.GamePath, originalPath);
@@ -505,7 +486,7 @@ internal sealed class PairAssetResolver
         }
 
         if (hashState.TryGetLiveForcedOriginalPath(item.GamePath, out var cachedForcedPath)
-            && TryUseOriginalCandidatePath(cachedForcedPath, item.GamePath))
+            && TryUseOriginalCandidatePath(hashState, cachedForcedPath, item.GamePath))
         {
             resolvedPath = cachedForcedPath;
             return true;
@@ -515,7 +496,7 @@ internal sealed class PairAssetResolver
         foreach (var cacheEntry in cachedEntries)
         {
             var candidatePath = cacheEntry.ResolvedFilepath;
-            if (!TryUseOriginalCandidatePath(candidatePath, item.GamePath))
+            if (!TryUseOriginalCandidatePath(hashState, candidatePath, item.GamePath))
             {
                 continue;
             }
@@ -530,7 +511,7 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        if (!TryUseOriginalCandidatePath(fallbackPath, item.GamePath))
+        if (!TryUseOriginalCandidatePath(hashState, fallbackPath, item.GamePath))
         {
             return false;
         }
@@ -556,7 +537,7 @@ internal sealed class PairAssetResolver
             item.GamePathExtensionWithoutDot,
             () => _fileDbManager.ResolveBestCachePathByHash(hash, item.GamePathExtension, includeDerivedCacheEntries: false)
                 ?? _fileDbManager.GetCacheFilePath(hash, item.GamePathExtensionWithoutDot.ToLowerInvariant()));
-        if (!File.Exists(candidatePath))
+        if (!hashState.PathExists(candidatePath))
         {
             return false;
         }
@@ -586,9 +567,9 @@ internal sealed class PairAssetResolver
         return true;
     }
 
-    private static bool TryUseOriginalCandidatePath(string? candidatePath, string gamePath)
+    private static bool TryUseOriginalCandidatePath(PairAssetHashResolutionState hashState, string? candidatePath, string gamePath)
     {
-        if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
+        if (string.IsNullOrWhiteSpace(candidatePath) || !hashState.PathExists(candidatePath))
         {
             return false;
         }
@@ -625,6 +606,23 @@ internal sealed class PairAssetResolver
                 : item.IsModelPath
                     ? $"model|{item.GamePath}"
                     : $"other|{item.GamePath}";
+
+    private sealed class ResolutionRunState
+    {
+        private int _hasMigrationChanges;
+        private int _hasInvalidatedHashChanges;
+
+        public ConcurrentDictionary<string, byte> InvalidatedHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, byte> MissingHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, byte> ForbiddenHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool HasCacheChanges => _hasMigrationChanges != 0 || _hasInvalidatedHashChanges != 0;
+
+        public void MarkMigrationChange()
+            => Interlocked.Exchange(ref _hasMigrationChanges, 1);
+
+        public void MarkInvalidatedHashChange()
+            => Interlocked.Exchange(ref _hasInvalidatedHashChanges, 1);
+    }
 }
 
 /// <summary> immutable result for one modded dictionary resolution pass </summary>
