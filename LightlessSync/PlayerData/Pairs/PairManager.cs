@@ -2567,7 +2567,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
         {
-            ActivatePairRuntime(pair);
+            var uid = pair.UserData.UID;
+            if (_pendingFrameworkRuntimeActivationSet.TryAdd(uid, 0))
+            {
+                StartPairRuntimeActivation(pair, uid);
+            }
         }
     }
 
