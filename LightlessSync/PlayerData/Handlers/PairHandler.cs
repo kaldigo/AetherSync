@@ -3163,10 +3163,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return;
             }
 
-            if (_applyReplayScheduler.HasPendingReplay)
+            if (_applyReplayScheduler.HasPendingReplay && HasPreparedModStateDrifted(realization))
             {
                 RestoreApplyIntent(consumedForceApplyMods);
-                _applyMetricsTracker.RecordDrop(lane, "superseded before live apply", applicationBase);
+                _applyMetricsTracker.RecordDrop(lane, "desired mod state changed before live apply", applicationBase);
                 return;
             }
 
