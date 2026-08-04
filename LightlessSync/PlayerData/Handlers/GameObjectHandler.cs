@@ -151,14 +151,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public void Refresh()
     {
-        if (_dalamudUtil.IsOnFrameworkThread)
-        {
-            CheckAndUpdateObject();
-            return;
-        }
-
-        _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
+        _dalamudUtil.EnsureIsOnFramework();
+        CheckAndUpdateObject();
     }
+
+    public Task RefreshAsync(CancellationToken cancellationToken = default)
+        => _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject, cancellationToken);
 
     public override string ToString()
     {
@@ -609,5 +607,15 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 _zoningCts.Dispose();
             }
         }, _zoningCts.Token);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Mediator.Publish(new GameObjectHandlerDestroyedMessage(this, _isPlayerRelated));
+        }
+
+        base.Dispose(disposing);
     }
 }

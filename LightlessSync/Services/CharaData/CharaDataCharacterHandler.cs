@@ -116,7 +116,7 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
 
     internal async Task<GameObjectHandler?> TryCreateGameObjectHandler(ActorIdentity target)
     {
-        var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
+        var handler = await _gameObjectHandlerFactory.CreateAsync(ObjectKind.Player,
             () => _gposeActors.ResolveAddress(target), false).ConfigureAwait(false);
         if (handler.Address == nint.Zero) return null;
         return handler;

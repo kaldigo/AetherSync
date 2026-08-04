@@ -30,9 +30,6 @@ internal static class IpcTargetResolver
         return true;
     }
 
-    public static Task<IGameObject?> GetGameObjectAsync(DalamudUtilService dalamudUtil, nint address)
-        => dalamudUtil.CreateGameObjectAsync(address);
-
     public static bool TryGetPlayerCharacter(DalamudUtilService dalamudUtil, nint address, out IPlayerCharacter player)
     {
         player = null!;

@@ -59,21 +59,20 @@ public sealed class PenumbraTexture : PenumbraBase
 
         if (requestRedraw && completedJobs > 0 && !token.IsCancellationRequested)
         {
-            await DalamudUtil.RunOnFrameworkThread(async () =>
+            await DalamudUtil.RunOnFrameworkThread(() =>
             {
-                var player = await DalamudUtil.GetPlayerPointerAsync().ConfigureAwait(false);
+                var player = DalamudUtil.GetPlayerPtr();
                 if (player == nint.Zero)
                 {
                     return;
                 }
 
-                var gameObject = await IpcTargetResolver.GetGameObjectAsync(DalamudUtil, player).ConfigureAwait(false);
-                if (gameObject == null)
+                if (!IpcTargetResolver.TryGetGameObjectIndex(DalamudUtil, player, out var objectIndex))
                 {
                     return;
                 }
 
-                _redrawFeature.RequestImmediateRedraw(gameObject.ObjectIndex, RedrawType.Redraw);
+                _redrawFeature.RequestImmediateRedraw(objectIndex, RedrawType.Redraw);
             }).ConfigureAwait(false);
         }
     }

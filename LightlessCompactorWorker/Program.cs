@@ -2,83 +2,67 @@ using LightlessSync.FileCache;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
-
-internal sealed class WorkerCompactorContext : ICompactorContext
-{
-    public WorkerCompactorContext(string cacheFolder, bool isWine)
-    {
-        CacheFolder = cacheFolder;
-        IsWine = isWine;
-    }
-
-    public bool UseCompactor => true;
-    public string CacheFolder { get; }
-    public bool IsWine { get; }
-    public IAssetMutationLeaseCoordinator? MutationLeaseCoordinator => null;
-}
 
 internal sealed class WorkerOptions
 {
-    public string? FilePath { get; init; }
+    public string FilePath { get; init; } = string.Empty;
     public bool IsWine { get; init; }
-    public string CacheFolder { get; init; } = string.Empty;
     public LogLevel LogLevel { get; init; } = LogLevel.Information;
-    public string PipeName { get; init; } = "LightlessCompactor";
+    public string PipeName { get; init; } = string.Empty;
     public int? ParentProcessId { get; init; }
 }
 
 internal static class Program
 {
+    private static readonly Encoding _pipeEncoding = new UTF8Encoding(false);
+
     public static async Task<int> Main(string[] args)
     {
-        var options = ParseOptions(args, out var error);
+        WorkerOptions? options = ParseOptions(args, out string? error);
         if (options is null)
         {
             Console.Error.WriteLine(error ?? "Invalid arguments.");
-            Console.Error.WriteLine("Usage: LightlessCompactorWorker --file <path> [--wine] [--cache-folder <path>] [--verbose]");
+            Console.Error.WriteLine("Usage: LightlessCompactorWorker --file <path> [--wine] [--verbose]");
             Console.Error.WriteLine("   or: LightlessCompactorWorker --pipe <name> [--wine] [--parent <pid>] [--verbose]");
             return 2;
         }
 
         TrySetLowPriority();
 
-        using var loggerFactory = LoggerFactory.Create(builder =>
+        using ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
         {
             builder.SetMinimumLevel(options.LogLevel);
-            builder.AddSimpleConsole(o =>
+            builder.AddSimpleConsole(console =>
             {
-                o.SingleLine = true;
-                o.TimestampFormat = "HH:mm:ss.fff ";
+                console.SingleLine = true;
+                console.TimestampFormat = "HH:mm:ss.fff ";
             });
         });
 
-        var logger = loggerFactory.CreateLogger<FileCompactor>();
-        var context = new WorkerCompactorContext(options.CacheFolder, options.IsWine);
-
-        using var compactor = new FileCompactor(logger, context, new NoopCompactionExecutor());
+        ILogger<WofCompactionEngine> logger = loggerFactory.CreateLogger<WofCompactionEngine>();
+        var engine = new WofCompactionEngine(logger, options.IsWine);
 
         if (!string.IsNullOrWhiteSpace(options.FilePath))
-        {
-            var success = compactor.TryCompactFile(options.FilePath!);
-            return success ? 0 : 1;
-        }
+            return engine.Compact(options.FilePath).Succeeded ? 0 : 1;
 
-        var serverLogger = loggerFactory.CreateLogger("CompactorWorker");
-        return await RunServerAsync(compactor, options, serverLogger).ConfigureAwait(false);
+        ILogger serverLogger = loggerFactory.CreateLogger("CompactorWorker");
+        return await RunServerAsync(engine, options, serverLogger).ConfigureAwait(false);
     }
 
-    private static async Task<int> RunServerAsync(FileCompactor compactor, WorkerOptions options, ILogger serverLogger)
+    private static async Task<int> RunServerAsync(
+        WofCompactionEngine engine,
+        WorkerOptions options,
+        ILogger logger)
     {
-        using var cts = new CancellationTokenSource();
-        var token = cts.Token;
+        using var shutdown = new CancellationTokenSource();
+        CancellationToken token = shutdown.Token;
 
         if (options.ParentProcessId.HasValue)
-        {
-            _ = Task.Run(() => MonitorParent(options.ParentProcessId.Value, cts));
-        }
+            _ = Task.Run(() => MonitorParent(options.ParentProcessId.Value, shutdown));
 
-        serverLogger.LogInformation("Compactor worker listening on pipe {pipe}", options.PipeName);
+        logger.LogInformation("Compactor worker listening on pipe {pipe}", options.PipeName);
 
         try
         {
@@ -101,7 +85,7 @@ internal static class Program
                     throw;
                 }
 
-                _ = Task.Run(() => HandleClientAsync(server, compactor, cts));
+                await HandleClientAsync(server, engine, shutdown).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -110,61 +94,70 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            serverLogger.LogWarning(ex, "Compactor worker terminated unexpectedly.");
+            logger.LogWarning(ex, "Compactor worker terminated unexpectedly");
             return 1;
         }
 
         return 0;
     }
 
-    private static async Task HandleClientAsync(NamedPipeServerStream pipe, FileCompactor compactor, CancellationTokenSource shutdownCts)
+    private static async Task HandleClientAsync(
+        NamedPipeServerStream pipe,
+        WofCompactionEngine engine,
+        CancellationTokenSource shutdown)
     {
         await using var _ = pipe;
-        using var reader = new StreamReader(pipe);
-        using var writer = new StreamWriter(pipe) { AutoFlush = true };
+        using var reader = new StreamReader(pipe, _pipeEncoding, leaveOpen: true);
 
-        var line = await reader.ReadLineAsync().ConfigureAwait(false);
+        string? line = await reader.ReadLineAsync().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(line))
             return;
 
-        CompactorRequest? request = null;
+        CompactionWorkerRequest? request;
         try
         {
-            request = JsonSerializer.Deserialize<CompactorRequest>(line);
+            request = JsonSerializer.Deserialize<CompactionWorkerRequest>(line);
         }
         catch
         {
-            // ignore
+            request = null;
         }
 
-        CompactorResponse response;
+        CompactionWorkerResponse response;
         if (request is null)
         {
-            response = new CompactorResponse { Success = false, Error = "Invalid request." };
+            response = new CompactionWorkerResponse { Error = "Invalid request" };
         }
-        else if (string.Equals(request.Type, "shutdown", StringComparison.OrdinalIgnoreCase))
+        else if (request.Command == CompactionWorkerCommand.Shutdown)
         {
-            shutdownCts.Cancel();
-            response = new CompactorResponse { Success = true };
+            shutdown.Cancel();
+            return;
         }
-        else if (string.Equals(request.Type, "compact", StringComparison.OrdinalIgnoreCase))
+        else if (request.Command == CompactionWorkerCommand.Compact)
         {
-            var success = compactor.TryCompactFile(request.Path ?? string.Empty);
-            response = new CompactorResponse { Success = success };
+            response = string.IsNullOrWhiteSpace(request.Path)
+                ? new CompactionWorkerResponse { Error = "A file path is required" }
+                : new CompactionWorkerResponse
+            {
+                Success = true,
+                Result = engine.Compact(request.Path)
+            };
         }
         else
         {
-            response = new CompactorResponse { Success = false, Error = "Unknown request type." };
+            response = new CompactionWorkerResponse { Error = "Unknown request" };
         }
 
+        using var writer = new StreamWriter(pipe, _pipeEncoding, leaveOpen: true);
         await writer.WriteLineAsync(JsonSerializer.Serialize(response)).ConfigureAwait(false);
+        await writer.FlushAsync().ConfigureAwait(false);
     }
 
-    private static void MonitorParent(int parentPid, CancellationTokenSource shutdownCts)
+    private static void MonitorParent(int parentProcessId, CancellationTokenSource shutdown)
     {
         try
         {
-            var parent = Process.GetProcessById(parentPid);
+            using Process parent = Process.GetProcessById(parentProcessId);
             parent.WaitForExit();
         }
         catch
@@ -173,55 +166,36 @@ internal static class Program
         }
         finally
         {
-            shutdownCts.Cancel();
+            shutdown.Cancel();
         }
     }
 
     private static WorkerOptions? ParseOptions(string[] args, out string? error)
     {
-        string? filePath = null;
+        string filePath = string.Empty;
         bool isWine = false;
-        string cacheFolder = string.Empty;
-        var logLevel = LogLevel.Information;
-        string pipeName = "LightlessCompactor";
-        int? parentPid = null;
+        LogLevel logLevel = LogLevel.Information;
+        string pipeName = string.Empty;
+        int? parentProcessId = null;
 
-        for (int i = 0; i < args.Length; i++)
+        for (int index = 0; index < args.Length; index++)
         {
-            var arg = args[i];
-            switch (arg)
+            switch (args[index])
             {
-                case "--file":
-                    if (i + 1 >= args.Length)
-                    {
-                        error = "Missing value for --file.";
-                        return null;
-                    }
-                    filePath = args[++i];
+                case "--file" when index + 1 < args.Length:
+                    filePath = args[++index];
                     break;
-                case "--cache-folder":
-                    if (i + 1 >= args.Length)
-                    {
-                        error = "Missing value for --cache-folder.";
-                        return null;
-                    }
-                    cacheFolder = args[++i];
+                case "--pipe" when index + 1 < args.Length:
+                    pipeName = args[++index];
                     break;
-                case "--pipe":
-                    if (i + 1 >= args.Length)
+                case "--parent" when index + 1 < args.Length:
+                    if (!int.TryParse(args[++index], out int processId))
                     {
-                        error = "Missing value for --pipe.";
+                        error = "Parent process ID must be an integer";
                         return null;
                     }
-                    pipeName = args[++i];
-                    break;
-                case "--parent":
-                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var pid))
-                    {
-                        error = "Invalid value for --parent.";
-                        return null;
-                    }
-                    parentPid = pid;
+
+                    parentProcessId = processId;
                     break;
                 case "--wine":
                     isWine = true;
@@ -229,7 +203,16 @@ internal static class Program
                 case "--verbose":
                     logLevel = LogLevel.Trace;
                     break;
+                default:
+                    error = $"Invalid argument: {args[index]}";
+                    return null;
             }
+        }
+
+        if (string.IsNullOrWhiteSpace(filePath) == string.IsNullOrWhiteSpace(pipeName))
+        {
+            error = "Specify exactly one file or pipe name";
+            return null;
         }
 
         error = null;
@@ -237,10 +220,9 @@ internal static class Program
         {
             FilePath = filePath,
             IsWine = isWine,
-            CacheFolder = cacheFolder,
             LogLevel = logLevel,
             PipeName = pipeName,
-            ParentProcessId = parentPid
+            ParentProcessId = parentProcessId
         };
     }
 
@@ -253,19 +235,7 @@ internal static class Program
         }
         catch
         {
-            // ignore
+            // priority adjustment is optional
         }
-    }
-
-    private sealed class CompactorRequest
-    {
-        public string Type { get; init; } = "compact";
-        public string? Path { get; init; }
-    }
-
-    private sealed class CompactorResponse
-    {
-        public bool Success { get; init; }
-        public string? Error { get; init; }
     }
 }

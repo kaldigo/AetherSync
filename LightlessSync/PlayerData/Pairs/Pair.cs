@@ -565,8 +565,8 @@ public class Pair
         }
     }
 
-    public bool EnsureCachedPlayer()
-        => _runtime.EnsureCachedPlayer();
+    public Task<bool> EnsureCachedPlayerAsync()
+        => _runtime.EnsureCachedPlayerAsync();
 
     public string? GetNote()
     {

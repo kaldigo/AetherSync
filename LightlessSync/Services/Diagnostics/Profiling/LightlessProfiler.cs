@@ -20,7 +20,6 @@ internal enum ProfileZone : byte
     DownloadResponseParse,
     DownloadBlockTransform,
     DownloadFileMetadata,
-    DownloadMemoryHashing,
     DownloadRegistration,
     DownloadCacheRegistration,
     DownloadTextureTracking,

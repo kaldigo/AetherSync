@@ -2567,11 +2567,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
         {
-            var uid = pair.UserData.UID;
-            if (_pendingFrameworkRuntimeActivationSet.TryAdd(uid, 0))
-            {
-                StartPairRuntimeActivation(pair, uid);
-            }
+            QueuePairRuntimeActivation(pair);
         }
     }
 
@@ -2820,9 +2816,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                || _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
     }
 
-    private void ActivatePairRuntime(Pair pair)
+    private async Task ActivatePairRuntimeAsync(Pair pair)
     {
-        if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
+        if (!pair.IsOnline
+            || (!pair.HasCachedPlayer && !pair.HasReceivedState)
+            || !await pair.EnsureCachedPlayerAsync().ConfigureAwait(false))
         {
             return;
         }
@@ -2865,11 +2863,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void StartPairRuntimeActivation(Pair pair, string uid)
     {
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
-                ActivatePairRuntime(pair);
+                await ActivatePairRuntimeAsync(pair).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

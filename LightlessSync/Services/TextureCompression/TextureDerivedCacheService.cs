@@ -12,6 +12,7 @@ public sealed class TextureDerivedCacheService
     private readonly ILogger<TextureDerivedCacheService> _logger;
     private readonly LightlessConfigService _configService;
     private readonly FileCacheManager _fileCacheManager;
+    private readonly FileCompactor _fileCompactor;
     private readonly Xubc7TextureDecodePipeline _decodePipeline;
     private readonly TaskRegistry<string> _persistTasks = new();
     private readonly ProcessedAssetPathTracker _xubc7Paths = new(Xubc7FolderName);
@@ -21,11 +22,13 @@ public sealed class TextureDerivedCacheService
         ILogger<TextureDerivedCacheService> logger,
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
+        FileCompactor fileCompactor,
         Xubc7TextureDecodePipeline decodePipeline)
     {
         _logger = logger;
         _configService = configService;
         _fileCacheManager = fileCacheManager;
+        _fileCompactor = fileCompactor;
         _decodePipeline = decodePipeline;
     }
 
@@ -169,6 +172,9 @@ public sealed class TextureDerivedCacheService
                 return null;
             }
 
+            await _fileCompactor
+                .CompactWrittenFileAsync(texStagingPath, token)
+                .ConfigureAwait(false);
             File.Move(texStagingPath, destinationPath, overwrite: true);
             _xubc7Paths.Track(hash, destinationPath);
             _fileCacheManager.ReportCachePathAddedOrUpdated(destinationPath);

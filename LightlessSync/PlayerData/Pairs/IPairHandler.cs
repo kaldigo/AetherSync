@@ -41,7 +41,7 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     AnimationValidationSnapshot? LastAnimationValidationSnapshot { get; }
     Task RefreshRenderedSkeletonSnapshotAsync();
 
-    void Initialize();
+    Task InitializeAsync();
     void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
     void ApplyLastReceivedData(bool forced = false);
     void PrepareForDetachedDisposal();

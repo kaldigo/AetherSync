@@ -1050,35 +1050,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }).ConfigureAwait(false);
     }
 
-    public async Task RunOnFrameworkThread(Func<Task> asyncAct, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
-    {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        if (_framework.IsInFrameworkUpdateThread)
-        {
-            using (OperationTimingProfile.MeasureCurrent("framework.work"))
-            {
-                await _performanceCollector.LogPerformanceAsync(this, $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", asyncAct).ConfigureAwait(false);
-            }
-            return;
-        }
-
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-        {
-            await _framework.RunOnTick(async () =>
-            {
-                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                {
-                    await _performanceCollector.LogPerformanceAsync(
-                        this,
-                        $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}",
-                        asyncAct).ConfigureAwait(false);
-                }
-            }).ConfigureAwait(false);
-        }).ConfigureAwait(false);
-    }
-
     public Task<T> RunOnFrameworkThread<T>(Func<T> func, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
         => RunOnFrameworkThread(func, CancellationToken.None, callerMember, callerFilePath, callerLineNumber);
 

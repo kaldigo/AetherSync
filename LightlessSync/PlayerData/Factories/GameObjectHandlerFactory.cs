@@ -8,7 +8,7 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Factories;
 
-public class GameObjectHandlerFactory
+public sealed class GameObjectHandlerFactory
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly ILoggerFactory _loggerFactory;
@@ -27,33 +27,48 @@ public class GameObjectHandlerFactory
         _serviceProvider = serviceProvider;
     }
 
-    public async Task<GameObjectHandler> Create(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false, bool initializeImmediately = true)
+    public GameObjectHandler CreateDeferred(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false)
     {
         var dalamudUtilService = _serviceProvider.GetRequiredService<DalamudUtilService>();
-        var actorObjectService = _serviceProvider.GetRequiredService<ActorObjectService>();
-        if (!initializeImmediately)
-        {
-            return new GameObjectHandler(
-                _loggerFactory.CreateLogger<GameObjectHandler>(),
-                _performanceCollectorService,
-                _lightlessMediator,
-                dalamudUtilService,
-                actorObjectService,
-                objectKind,
-                getAddressFunc,
-                isPlayerRelated,
-                initializeImmediately);
-        }
+        return Create(objectKind, getAddressFunc, isPlayerRelated, dalamudUtilService, initializeImmediately: false);
+    }
 
-        return await dalamudUtilService.RunOnFrameworkThread(() => new GameObjectHandler(
+    public Task<GameObjectHandler> CreateAsync(
+        ObjectKind objectKind,
+        Func<nint> getAddressFunc,
+        bool isPlayerRelated = false,
+        CancellationToken cancellationToken = default)
+    {
+        var dalamudUtilService = _serviceProvider.GetRequiredService<DalamudUtilService>();
+        return dalamudUtilService.RunOnFrameworkThread(
+            () => CreateOnFramework(objectKind, getAddressFunc, isPlayerRelated),
+            cancellationToken);
+    }
+
+    public GameObjectHandler CreateOnFramework(ObjectKind objectKind, Func<nint> getAddressFunc, bool isPlayerRelated = false)
+    {
+        var dalamudUtilService = _serviceProvider.GetRequiredService<DalamudUtilService>();
+        dalamudUtilService.EnsureIsOnFramework();
+
+        return Create(objectKind, getAddressFunc, isPlayerRelated, dalamudUtilService, initializeImmediately: true);
+    }
+
+    private GameObjectHandler Create(
+        ObjectKind objectKind,
+        Func<nint> getAddressFunc,
+        bool isPlayerRelated,
+        DalamudUtilService dalamudUtilService,
+        bool initializeImmediately)
+    {
+        return new GameObjectHandler(
             _loggerFactory.CreateLogger<GameObjectHandler>(),
             _performanceCollectorService,
             _lightlessMediator,
             dalamudUtilService,
-            actorObjectService,
+            _serviceProvider.GetRequiredService<ActorObjectService>(),
             objectKind,
             getAddressFunc,
             isPlayerRelated,
-            initializeImmediately)).ConfigureAwait(false);
+            initializeImmediately);
     }
 }

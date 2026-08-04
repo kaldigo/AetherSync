@@ -163,6 +163,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private readonly SemaphoreSlim            _metricsComputeGate             = new(1, 1);
     private readonly SemaphoreSlim            _applicationDispatchGate        = new(1, 1);
+    private readonly SemaphoreSlim            _collectionMutationGate         = new(1, 1);
     private readonly CancellationTokenSource  _disposeCancellationTokenSource = new();
     private readonly PlayerCustomizeIdState   _playerCustomizeId              = new();
     private readonly Dictionary<string, FileReplacementData> _persistentPetFileReplacements = new(StringComparer.OrdinalIgnoreCase);
@@ -186,6 +187,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private PairLifecycleState _lifecycleState = PairLifecycleState.Online;
     private Guid _penumbraCollection;
+    private long _penumbraCollectionGeneration;
     private Guid _lastAppliedManipulationCollection;
     private Task _pauseTransitionTask = Task.CompletedTask;
     private bool _wasRevertedOnPause;
@@ -467,13 +469,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         // startup
         _soundActivityMonitor.Register(this);
-        Initialize();
+        EnsureInitialized();
     }
 
-    public void Initialize()
+    public async Task InitializeAsync()
     {
         EnsureInitialized();
-        TryBootstrapActorBindingForOnlineInit();
+        await _dalamudUtil.RunOnFrameworkThread(TryBootstrapActorBindingForOnlineInit).ConfigureAwait(false);
     }
 
     private void EnsureInitialized()
@@ -901,98 +903,182 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private Guid EnsurePenumbraCollection()
+    private async Task<Guid> EnsurePenumbraCollectionAsync(CancellationToken token)
     {
-        var user = GetPrimaryUserDataSafe();
-        var blacklistKey = !string.IsNullOrWhiteSpace(user.UID) ? user.UID : Ident;
-        if (_blacklist.IsBlacklisted(blacklistKey) || _blacklist.IsBlacklisted(Ident) || !_ipcManager.Penumbra.APIAvailable)
+        if (!CanCreatePenumbraCollection())
         {
             return Guid.Empty;
         }
 
-        if (_penumbraCollection != Guid.Empty)
+        var current = PenumbraCollectionId;
+        if (current != Guid.Empty)
         {
-            return _penumbraCollection;
+            return current;
         }
 
-        lock (_collectionGate)
+        await _collectionMutationGate.WaitAsync(token).ConfigureAwait(false);
+        try
         {
-            if (_penumbraCollection != Guid.Empty)
+            current = PenumbraCollectionId;
+            if (current != Guid.Empty)
             {
-                return _penumbraCollection;
+                return current;
             }
 
+            if (!CanCreatePenumbraCollection())
+            {
+                return Guid.Empty;
+            }
+
+            long generation;
+            lock (_collectionGate)
+            {
+                generation = _penumbraCollectionGeneration;
+            }
+
+            Guid collection;
             try
             {
                 var currentUser = GetPrimaryUserDataSafe();
                 var uid = !string.IsNullOrEmpty(currentUser.UID) ? currentUser.UID : Ident;
-                var collection = _ipcManager.Penumbra
+                collection = await _ipcManager.Penumbra
                     .CreateTemporaryCollectionAsync(Logger, uid)
-                    .ConfigureAwait(false)
-                    .GetAwaiter()
-                    .GetResult();
+                    .ConfigureAwait(false);
 
                 if (collection == Guid.Empty)
                 {
                     return Guid.Empty;
                 }
-
-                _tempCollectionJanitor.Register(collection);
-                _penumbraCollection = collection;
-                _lastAppliedManipulationCollection = collection;
-                _lastAppliedManipulationData = string.Empty;
-                _lastAppliedModCollection = collection;
-                _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
-                return _penumbraCollection;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 Logger.LogDebug(ex, "Failed to create temporary Penumbra collection for {handler}", GetLogIdentifier());
                 return Guid.Empty;
             }
+
+            _tempCollectionJanitor.Register(collection);
+            lock (_collectionGate)
+            {
+                if (_penumbraCollectionGeneration == generation && _penumbraCollection == Guid.Empty)
+                {
+                    _penumbraCollection = collection;
+                    _lastAppliedManipulationCollection = collection;
+                    _lastAppliedManipulationData = string.Empty;
+                    _lastAppliedModCollection = collection;
+                    _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+                    return collection;
+                }
+            }
+
+            try
+            {
+                if (!await TryRemovePenumbraCollectionAsync(collection, token).ConfigureAwait(false))
+                {
+                    _tempCollectionJanitor.MarkInactive(collection);
+                }
+            }
+            catch
+            {
+                _tempCollectionJanitor.MarkInactive(collection);
+                throw;
+            }
+
+            return Guid.Empty;
+        }
+        finally
+        {
+            _collectionMutationGate.Release();
         }
     }
 
-    private void ResetPenumbraCollection(bool releaseFromPenumbra = true, bool awaitIpc = true)
+    private bool CanCreatePenumbraCollection()
     {
-        var toRelease = DetachPenumbraCollection();
-        if (!releaseFromPenumbra || toRelease == Guid.Empty || !_ipcManager.Penumbra.APIAvailable)
-        {
-            return;
-        }
-
-        var applicationId = Guid.NewGuid();
-        if (awaitIpc)
-        {
-            try
-            {
-                _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
-            }
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
-            }
-        });
+        var user = GetPrimaryUserDataSafe();
+        var blacklistKey = !string.IsNullOrWhiteSpace(user.UID) ? user.UID : Ident;
+        return _ipcManager.Penumbra.APIAvailable
+            && !_blacklist.IsBlacklisted(blacklistKey)
+            && !_blacklist.IsBlacklisted(Ident);
     }
 
-    private Guid DetachPenumbraCollection()
+    private async Task<bool> ReleasePenumbraCollectionAsync(CancellationToken token = default)
+    {
+        await _collectionMutationGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var collection = PenumbraCollectionId;
+            if (collection == Guid.Empty)
+            {
+                return true;
+            }
+
+            if (!await TryRemovePenumbraCollectionAsync(collection, token).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            DetachPenumbraCollection(collection);
+            return true;
+        }
+        finally
+        {
+            _collectionMutationGate.Release();
+        }
+    }
+
+    private async Task<bool> TryRemovePenumbraCollectionAsync(Guid collection, CancellationToken token)
+    {
+        if (collection == Guid.Empty)
+        {
+            return true;
+        }
+
+        if (!_ipcManager.Penumbra.APIAvailable)
+        {
+            return false;
+        }
+
+        try
+        {
+            var result = await _ipcManager.Penumbra
+                .RemoveTemporaryCollectionAsync(Logger, Guid.NewGuid(), collection, token)
+                .ConfigureAwait(false);
+            if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+            {
+                Logger.LogDebug("Failed to remove temporary Penumbra collection {collection} for {handler}: {result}",
+                    collection, GetLogIdentifier(), result);
+                return false;
+            }
+
+            _tempCollectionJanitor.Unregister(collection);
+            return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection {collection} for {handler}",
+                collection, GetLogIdentifier());
+            return false;
+        }
+    }
+
+    private Guid DetachPenumbraCollection(Guid? expectedCollection = null, bool collectionRemoved = true)
     {
         Guid toRelease;
         lock (_collectionGate)
         {
+            if (expectedCollection.HasValue && _penumbraCollection != expectedCollection.Value)
+            {
+                return Guid.Empty;
+            }
+
+            _penumbraCollectionGeneration++;
             toRelease = _penumbraCollection;
             if (toRelease != Guid.Empty)
             {
@@ -1006,7 +1092,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         if (toRelease != Guid.Empty)
         {
-            _tempCollectionJanitor.Unregister(toRelease);
+            if (collectionRemoved)
+            {
+                _tempCollectionJanitor.Unregister(toRelease);
+            }
+            else
+            {
+                _tempCollectionJanitor.MarkInactive(toRelease);
+            }
         }
 
         return toRelease;
@@ -1061,7 +1154,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     public nint PlayerCharacter => _charaHandler?.Address ?? nint.Zero;
     public uint PlayerCharacterId => _charaHandler?.EntityId ?? uint.MaxValue;
     public ulong PlayerObjectId => _charaHandler?.GameObjectId ?? ulong.MaxValue;
-    public Guid PenumbraCollectionId => _penumbraCollection;
+    public Guid PenumbraCollectionId
+    {
+        get
+        {
+            lock (_collectionGate)
+            {
+                return _penumbraCollection;
+            }
+        }
+    }
     public ushort LastKnownObjectIndex => _lastKnownObjectIndex;
     public IReadOnlyDictionary<string, string>? LastAppliedModPaths => _lastAppliedModPaths;
     public string? LastAppliedManipulationData => _lastAppliedManipulationData;
@@ -1840,7 +1942,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         token.ThrowIfCancellationRequested();
 
-        var penumbraCollection = EnsurePenumbraCollection();
+        var penumbraCollection = await EnsurePenumbraCollectionAsync(token).ConfigureAwait(false);
         if (penumbraCollection == Guid.Empty)
         {
             Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: temp collection unavailable",
@@ -2013,15 +2115,17 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         CancellationToken cancelToken)
     {
         var reverted = false;
-        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => actor.Address, isPlayerRelated: false).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "before Glamourer revert"))
+        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory
+            .CreateAsync(ObjectKind.Player, () => actor.Address, isPlayerRelated: false, cancellationToken: cancelToken)
+            .ConfigureAwait(false);
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "before Glamourer revert", cancelToken).ConfigureAwait(false))
             return await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
 
         await PairVisualApplyHelper
             .ApplyGlamourerOrRevertAsync(Logger, _ipcManager, tempHandler, null, applicationId, cancelToken)
             .ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Glamourer revert"))
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after Glamourer revert", cancelToken).ConfigureAwait(false))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
             return reverted || customizeReverted;
@@ -2029,14 +2133,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address, cancelToken).ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Heels revert"))
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after Heels revert", cancelToken).ConfigureAwait(false))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
         reverted |= await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after C+ revert"))
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after C+ revert", cancelToken).ConfigureAwait(false))
             return reverted;
 
         await _ipcManager.Honorific.ClearTitleAsync(actor.Address, cancelToken).ConfigureAwait(false);
@@ -2055,9 +2159,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return true;
     }
 
-    private bool TryValidatePlayerRevertTarget(GameObjectHandler handler, string expectedName, Guid applicationId, string step)
+    private async Task<bool> TryValidatePlayerRevertTargetAsync(
+        GameObjectHandler handler,
+        string expectedName,
+        Guid applicationId,
+        string step,
+        CancellationToken token)
     {
-        handler.Refresh();
+        await handler.RefreshAsync(token).ConfigureAwait(false);
         if (handler.Address == nint.Zero)
         {
             Logger.LogTrace("[{applicationId}] Stopping player revert for {handler} at {step} because the actor disappeared", applicationId, GetLogIdentifier(), step);
@@ -2127,18 +2236,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _soundActivityMonitor.Unregister(this);
         base.Dispose(disposing);
         _cleanupService.RunCleanup();
-
-        if (_penumbraCollection == Guid.Empty)
-        {
-            (_animationPolicy as IDisposable)?.Dispose();
-        }
-
-        _ownedObjectSyncCoordinator.Dispose();
-
-        if (disposing)
-        {
-            _disposeCancellationTokenSource.Dispose();
-        }
     }
 
     private bool IsHandlerDisposing()
@@ -2298,7 +2395,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private void HandlePenumbraInitialized()
     {
-        ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
+        DetachPenumbraCollection();
         if (!IsVisible && _charaHandler is not null)
         {
             PlayerName = string.Empty;
@@ -2412,7 +2509,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         UpdateLastKnownActor(address, name);
         _charaHandler?.Dispose();
         _charaHandler = null;
-        _charaHandler = _gameObjectHandlerFactory.Create(ObjectKind.Player, GetValidatedActorAddress, isPlayerRelated: false).GetAwaiter().GetResult();
+        _charaHandler = _gameObjectHandlerFactory.CreateOnFramework(ObjectKind.Player, GetValidatedActorAddress, isPlayerRelated: false);
         var resolvedName = !string.IsNullOrWhiteSpace(_charaHandler.Name) ? _charaHandler.Name : name;
         UpdateResolvedPlayerName(resolvedName);
         UpdateLastKnownActor(_charaHandler.Address, resolvedName);
@@ -3605,7 +3702,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         Guid penumbraCollection;
         using (OperationTimingProfile.MeasureCurrent("apply.ensure_penumbra"))
         {
-            penumbraCollection = EnsurePenumbraCollection();
+            penumbraCollection = await EnsurePenumbraCollectionAsync(token).ConfigureAwait(false);
         }
         if (penumbraCollection == Guid.Empty)
         {
@@ -4008,7 +4105,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (_ipcManager.Penumbra.APIAvailable)
             {
-                var penumbraCollection = EnsurePenumbraCollection();
+                var penumbraCollection = await EnsurePenumbraCollectionAsync(cancelToken).ConfigureAwait(false);
                 if (penumbraCollection != Guid.Empty)
                 {
                     var emptyModPaths = new Dictionary<string, string>(StringComparer.Ordinal);

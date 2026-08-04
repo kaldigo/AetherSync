@@ -95,7 +95,7 @@ internal sealed class CharaDataFileHandler
         if (actor == null)
             return null;
 
-        using var tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
+        using var tempHandler = await _gameObjectHandlerFactory.CreateAsync(ObjectKind.Player,
             () => _gposeActors.ResolveAddress(actor.Value), isPlayerRelated: false).ConfigureAwait(false);
         PlayerData.Data.CharacterData newCdata = new();
         var fragment = await _playerDataFactory.BuildCharacterData(tempHandler, CancellationToken.None).ConfigureAwait(false);

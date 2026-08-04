@@ -112,6 +112,15 @@ public sealed class PenumbraTempCollectionJanitor : DisposableMediatorSubscriber
         }
     }
 
+    public void MarkInactive(Guid id)
+    {
+        if (id == Guid.Empty) return;
+        lock (_stateLock)
+        {
+            _activeCollections.Remove(id);
+        }
+    }
+
     private void StartCleanupLoop()
     {
         if (Interlocked.Exchange(ref _cleanupStarted, 1) == 1)
