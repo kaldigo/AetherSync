@@ -184,7 +184,7 @@ public partial class CompactUi
     private float _compactPairMenuWidth;
     private float _compactGroupMenuWidth;
     private float _compactTagMenuWidth;
-    private bool _compactRowMenuOpenedThisFrame;
+    private bool _compactRowRightClickHandledThisFrame;
     private readonly UiFlatRowClickState _compactRowClickState = new();
     private readonly UiTextClipCache _compactFolderLabelClipCache = new();
     private Action<CompactPairListRow, int>? _drawCompactPairListRow;
@@ -553,12 +553,13 @@ public partial class CompactUi
         using var id = ImRaii.PushId(row.Id);
         var frame = BeginCompactPairListRow(row, ShouldDrawCompactRowSeparator(row, index));
         var suppressRowClick = false;
+        var suppressRowMenu = false;
 
         switch (row)
         {
             case CompactFolderRow folder:
-                DrawCompactFolderRow(folder, ref suppressRowClick);
-                OpenFlyoutOnRowRightClick(frame, folder.CanMenu);
+                suppressRowMenu = DrawCompactFolderRow(folder, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, folder.CanMenu, suppressRowMenu);
                 if (EndCompactPairListRow(frame, suppressRowClick) && folder.AllowRowToggle)
                 {
                     ToggleCompactFolder(folder);
@@ -566,8 +567,8 @@ public partial class CompactUi
                 return;
 
             case CompactPairRow pair:
-                DrawCompactPairRow(pair, ref suppressRowClick);
-                OpenFlyoutOnRowRightClick(frame, hasMenu: true);
+                suppressRowMenu = DrawCompactPairRow(pair, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, hasMenu: true, suppressRowMenu: suppressRowMenu);
                 break;
 
             case CompactLightfinderRow lightfinder:
@@ -590,12 +591,17 @@ public partial class CompactUi
         EndCompactPairListRow(frame, suppressRowClick);
     }
     
-    private void OpenFlyoutOnRowRightClick(UiFlatRowFrame frame, bool hasMenu)
+    private void OpenFlyoutOnRowRightClick(UiFlatRowFrame frame, bool hasMenu, bool suppressRowMenu)
     {
-        if (hasMenu && frame.Hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        if (!hasMenu || !frame.Hovered || !ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            return;
+        }
+
+        _compactRowRightClickHandledThisFrame = true;
+        if (!suppressRowMenu)
         {
             ImGui.OpenPopup("flyout");
-            _compactRowMenuOpenedThisFrame = true;
         }
     }
 
@@ -644,13 +650,13 @@ public partial class CompactUi
     private static float GetCompactRowIndent(int depth)
         => depth <= 0 ? 0f : depth * 20f;
 
-    private void DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
+    private bool DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
     {
         DrawCompactFolderLeft(row, ref suppressRowClick);
 
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactFolderRight(row, ref suppressRowClick);
-        DrawCompactFolderLabel(row, labelStart, rightSide);
+        return DrawCompactFolderLabel(row, labelStart, rightSide);
     }
 
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
@@ -1054,13 +1060,13 @@ public partial class CompactUi
         return entries.Count > 0;
     }
 
-    private void DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
+    private bool DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
     {
         Vector4? folderColor = row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            _idDisplayHandler.DrawGroupText(
+            return _idDisplayHandler.DrawGroupText(
                 row.Group,
                 row.LabelUsesMonoFont,
                 row.Label,
@@ -1068,7 +1074,6 @@ public partial class CompactUi
                 MathF.Max(rightSide - labelStart, 0f),
                 folderColor,
                 allowInput: IsCompactPairListInputEnabled);
-            return;
         }
 
         ImGui.SameLine(labelStart);
@@ -1082,9 +1087,11 @@ public partial class CompactUi
         {
             ImGui.TextUnformatted(text);
         }
+
+        return false;
     }
 
-    private void DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)
+    private bool DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)
     {
         var pair = row.Entry.DisplayEntry.Pair;
         DrawCompactPairLeft(row.Entry, pair);
@@ -1092,7 +1099,7 @@ public partial class CompactUi
         ImGui.SameLine();
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactPairRight(row, ref suppressRowClick);
-        _idDisplayHandler.DrawPairText(
+        return _idDisplayHandler.DrawPairText(
             row.Id,
             row.Entry,
             labelStart,

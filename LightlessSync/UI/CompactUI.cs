@@ -837,11 +837,11 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         {
             if (list)
             {
-                _compactRowMenuOpenedThisFrame = false;
+                _compactRowRightClickHandledThisFrame = false;
                 DrawCompactPairList(_pairList, inputEnabled);
 
                 if (inputEnabled
-                    && !_compactRowMenuOpenedThisFrame
+                    && !_compactRowRightClickHandledThisFrame
                     && ImGui.IsWindowHovered()
                     && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
                 {
