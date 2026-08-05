@@ -36,6 +36,13 @@ public partial class CompactUi
     private const string CompactPairGroupRoleTooltipId = "pair_group_role_tooltip";
     private const string CompactPairPermissionTooltipId = "pair_permission_tooltip";
     private const string AllSyncshellsFolderId = "__folder_syncshells";
+    private static readonly string[] DefaultFolderOrderPrefix =
+    [
+        PairListFolderOrderKey.PairTag(TagHandler.CustomVisibleTag),
+        PairListFolderOrderKey.LightfinderPlayers,
+        PairListFolderOrderKey.LightfinderSyncshells,
+        PairListFolderOrderKey.AllSyncshells,
+    ];
     private const ImGuiHoveredFlags CompactRowInputHoverFlags =
         ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
 
@@ -67,15 +74,16 @@ public partial class CompactUi
 
     private sealed class CompactPairList
     {
-        public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>());
+        public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>(), Array.Empty<string>());
 
         private readonly UiVariableListLayout _layout = new();
         private float _rowStride;
         private float _syncshellCardStride;
 
-        public CompactPairList(IReadOnlyList<CompactPairListRow> rows)
+        public CompactPairList(IReadOnlyList<CompactPairListRow> rows, IReadOnlyList<string> folderOrderKeys)
         {
             Rows = rows;
+            FolderOrderKeys = folderOrderKeys;
             for (var index = 0; index < rows.Count; ++index)
             {
                 if (rows[index] is CompactLightfinderSyncshellRow)
@@ -87,6 +95,7 @@ public partial class CompactUi
         }
 
         public IReadOnlyList<CompactPairListRow> Rows { get; }
+        public IReadOnlyList<string> FolderOrderKeys { get; }
         public bool HasVariableRows { get; }
 
         public UiVariableListLayout GetLayout(float rowStride, float syncshellCardStride)
@@ -194,9 +203,11 @@ public partial class CompactUi
 
     private static string GetFolderOrderKey(CompactFolderRow row) => row.Kind switch
     {
-        CompactFolderKind.Tag => "tag:" + row.Id,
-        CompactFolderKind.SyncshellGroup => "gid:" + (row.Group?.GID ?? row.Id),
-        CompactFolderKind.SyncshellBundle => IsAllSyncshellsFolder(row) ? "syncshells:all" : "syncshells:" + row.Label,
+        CompactFolderKind.Tag => PairListFolderOrderKey.PairTag(row.Id),
+        CompactFolderKind.SyncshellGroup => PairListFolderOrderKey.Syncshell(row.Group?.GID ?? row.Id),
+        CompactFolderKind.SyncshellBundle => IsAllSyncshellsFolder(row)
+            ? PairListFolderOrderKey.AllSyncshells
+            : PairListFolderOrderKey.SyncshellTag(row.Label),
         _ => row.Id,
     };
 
@@ -206,21 +217,34 @@ public partial class CompactUi
     private static string GetSyncshellBundleStyleKey(string id, string tag)
         => string.Equals(id, AllSyncshellsFolderId, StringComparison.Ordinal) ? TagHandler.CustomAllSyncshellsTag : tag;
 
-    private List<CompactPairListRow> ApplyFolderOrder(List<CompactPairListRow> rows)
+    private static int GetDefaultFolderOrderPriority(string key)
+    {
+        for (var index = 0; index < DefaultFolderOrderPrefix.Length; ++index)
+        {
+            if (string.Equals(DefaultFolderOrderPrefix[index], key, StringComparison.Ordinal))
+            {
+                return index;
+            }
+        }
+
+        return int.MaxValue;
+    }
+
+    private CompactPairList ApplyFolderOrder(List<CompactPairListRow> rows)
     {
         if (rows.Count == 0)
         {
-            return rows;
+            return CompactPairList.Empty;
         }
 
-        var blocks = new List<(string Key, CompactFolderKind Kind, List<CompactPairListRow> Rows)>();
+        var blocks = new List<(string Key, List<CompactPairListRow> Rows)>();
         List<CompactPairListRow>? current = null;
         foreach (var row in rows)
         {
             if (row.Depth == 0 && row is CompactFolderRow folder)
             {
                 current = new List<CompactPairListRow> { row };
-                blocks.Add((GetFolderOrderKey(folder), folder.Kind, current));
+                blocks.Add((GetFolderOrderKey(folder), current));
             }
             else
             {
@@ -228,30 +252,25 @@ public partial class CompactUi
             }
         }
 
-        _tagHandler.EnsureFolderOrder(blocks.Select(b => b.Key).ToList(), "tag:" + TagHandler.CustomVisibleTag);
-
-        var orderedBlocks = blocks
-            .OrderBy(block => _tagHandler.GetFolderOrderIndex(block.Key))
+        var defaultOrderKeys = blocks
+            .OrderBy(block => GetDefaultFolderOrderPriority(block.Key))
+            .Select(block => block.Key)
             .ToList();
-        var firstSyncshell = orderedBlocks.FindIndex(block =>
-            block.Kind is CompactFolderKind.SyncshellBundle or CompactFolderKind.SyncshellGroup);
-        for (var index = firstSyncshell + 1; firstSyncshell >= 0 && index < orderedBlocks.Count; ++index)
-        {
-            if (orderedBlocks[index].Kind is not (CompactFolderKind.LightfinderPlayers or CompactFolderKind.LightfinderSyncshells))
-                continue;
-
-            var lightfinder = orderedBlocks[index];
-            orderedBlocks.RemoveAt(index);
-            orderedBlocks.Insert(firstSyncshell++, lightfinder);
-        }
+        var visibleOrderKeys = _tagHandler.ResolveFolderOrder(defaultOrderKeys, DefaultFolderOrderPrefix);
 
         var ordered = new List<CompactPairListRow>(rows.Count);
-        foreach (var block in orderedBlocks)
+        foreach (var key in visibleOrderKeys)
         {
-            ordered.AddRange(block.Rows);
+            foreach (var block in blocks)
+            {
+                if (string.Equals(block.Key, key, StringComparison.Ordinal))
+                {
+                    ordered.AddRange(block.Rows);
+                }
+            }
         }
 
-        return ordered;
+        return new CompactPairList(ordered, visibleOrderKeys);
     }
 
     private void AddTagFolder(
@@ -283,7 +302,7 @@ public partial class CompactUi
             icon,
             canPause,
             canPause && AreAllPairsPaused(allEntries),
-            isUserTag,
+            true,
             true,
             GetTagSortButton(id),
             isUserTag ? FormatFolderCount(onlineCount) : null,
@@ -308,7 +327,7 @@ public partial class CompactUi
         int count)
         => AddLightfinderFolder(
             rows,
-            "__folder_lightfinder_players",
+            PairListFolderOrderKey.LightfinderPlayers,
             CompactFolderKind.LightfinderPlayers,
             "Lightfinder Players",
             FontAwesomeIcon.User,
@@ -323,7 +342,7 @@ public partial class CompactUi
         int count)
         => AddLightfinderFolder(
             rows,
-            "__folder_lightfinder_syncshells",
+            PairListFolderOrderKey.LightfinderSyncshells,
             CompactFolderKind.LightfinderSyncshells,
             "Lightfinder Syncshells",
             FontAwesomeIcon.UsersRectangle,
@@ -353,7 +372,7 @@ public partial class CompactUi
             icon,
             false,
             false,
-            false,
+            true,
             true,
             CompactSortButtonKind.None,
             FormatFolderCount(count),
@@ -803,21 +822,29 @@ public partial class CompactUi
     {
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, row.AllEntries, _compactGroupMenuWidth);
+            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, row.AllEntries, _compactGroupMenuWidth, _pairList.FolderOrderKeys);
             return;
         }
 
         if (row.Kind is CompactFolderKind.Tag)
         {
-            _compactTagMenuWidth = _pairListMenus.DrawPairTagMenu(row.Id, _compactTagMenuWidth);
+            _compactTagMenuWidth = IsUserPairTag(row.Id)
+                ? _pairListMenus.DrawPairTagMenu(row.Id, _compactTagMenuWidth, _pairList.FolderOrderKeys)
+                : _pairListMenus.DrawFolderOrderMenu(row.Label, GetFolderOrderKey(row), _compactTagMenuWidth, _pairList.FolderOrderKeys);
+            return;
+        }
+
+        if (row.Kind is CompactFolderKind.LightfinderPlayers or CompactFolderKind.LightfinderSyncshells)
+        {
+            _compactTagMenuWidth = _pairListMenus.DrawFolderOrderMenu(row.Label, GetFolderOrderKey(row), _compactTagMenuWidth, _pairList.FolderOrderKeys);
             return;
         }
 
         if (row.Kind is CompactFolderKind.SyncshellBundle && row.CanMenu)
         {
             _compactGroupMenuWidth = IsAllSyncshellsFolder(row)
-                ? _pairListMenus.DrawAllSyncshellsFolderMenu(_compactGroupMenuWidth)
-                : _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth);
+                ? _pairListMenus.DrawAllSyncshellsFolderMenu(_compactGroupMenuWidth, _pairList.FolderOrderKeys)
+                : _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth, _pairList.FolderOrderKeys);
         }
     }
 
@@ -1637,7 +1664,7 @@ public partial class CompactUi
             }
 
             AddRows(rows, source, next, source.Count);
-            _pairList = new CompactPairList(rows);
+            _pairList = new CompactPairList(rows, _pairList.FolderOrderKeys);
             return true;
         }
 

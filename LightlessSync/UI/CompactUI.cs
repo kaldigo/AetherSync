@@ -72,6 +72,14 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         Lightfinder,
     }
 
+    private enum CreateFolderType
+    {
+        Pair,
+        Syncshell,
+    }
+
+    private static readonly string[] CreateFolderTypeLabels = ["Pair folder", "Syncshell folder"];
+
     #region Services
 
     private readonly ApiController _apiController;
@@ -146,6 +154,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private bool _wasOpen;
     private float _windowContentWidth;
     private string _newFolderName = string.Empty;
+    private CreateFolderType _createFolderType;
     private readonly UiFormattedTextCache _formattedTextCache = new();
     private int _cachedOnlineUsers = -1;
     private string _cachedOnlineUsersText = "0";
@@ -870,6 +879,19 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         ImGui.TextUnformatted("Create folder");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
 
+        var typeSpacing = ImGui.GetStyle().ItemSpacing.X;
+        var typeButtonWidth = MathF.Max((ImGui.GetContentRegionAvail().X - typeSpacing) * 0.5f, 1f);
+        if (DrawCreateFolderTypeButton(CreateFolderType.Pair, CreateFolderTypeLabels[0], typeButtonWidth))
+        {
+            _createFolderType = CreateFolderType.Pair;
+        }
+
+        ImGui.SameLine();
+        if (DrawCreateFolderTypeButton(CreateFolderType.Syncshell, CreateFolderTypeLabels[1], typeButtonWidth))
+        {
+            _createFolderType = CreateFolderType.Syncshell;
+        }
+
         var create = false;
         if (_uiSharedService.IconButton(FontAwesomeIcon.Plus))
         {
@@ -888,14 +910,23 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             create = true;
         }
 
-        if (create && TryCreateFolder(_newFolderName))
+        if (create && TryCreateFolder(_newFolderName, _createFolderType))
         {
             _newFolderName = string.Empty;
             ImGui.CloseCurrentPopup();
         }
     }
 
-    private bool TryCreateFolder(string rawName)
+    private bool DrawCreateFolderTypeButton(CreateFolderType type, string label, float width)
+    {
+        var selected = _createFolderType == type;
+        using var selectedColor = selected
+            ? ImRaii.PushColor(ImGuiCol.Button, ImGui.GetStyle().Colors[(int)ImGuiCol.ButtonActive])
+            : null;
+        return ImGui.Button(label + "##create-folder-type-" + type, new Vector2(width, 0f));
+    }
+
+    private bool TryCreateFolder(string rawName, CreateFolderType folderType)
     {
         var name = rawName?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(name))
@@ -908,13 +939,28 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             or TagHandler.CustomOnlineTag
             or TagHandler.CustomOfflineTag
             or TagHandler.CustomOfflineSyncshellTag
+            or TagHandler.CustomTemporaryTag
             or TagHandler.CustomUnpairedTag
             or TagHandler.CustomVisibleTag)
         {
             return false;
         }
 
-        _tagHandler.AddPairTag(name);
+        if (folderType == CreateFolderType.Syncshell
+            && string.Equals(name, TagHandler.CustomAllSyncshellsTag, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (folderType == CreateFolderType.Pair)
+        {
+            _tagHandler.AddPairTag(name);
+        }
+        else
+        {
+            _tagHandler.AddSyncshellTag(name);
+        }
+
         Mediator.Publish(new RefreshUiMessage());
         return true;
     }

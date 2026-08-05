@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.OAuth;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.Extensions.Logging;
@@ -18,6 +19,7 @@ namespace LightlessSync.Services.ServerConfiguration;
 public class ServerConfigurationManager
 {
     internal const string ServiceUriValidationMessage = "Service URI must be an absolute ws:// or wss:// root address without a path, query, or fragment.";
+    private const int CurrentFolderOrderVersion = 1;
 
     private readonly ServerConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
@@ -674,65 +676,94 @@ public class ServerConfigurationManager
         }
     }
 
-    internal void EnsureFolderOrder(IReadOnlyList<string> keysInDefaultOrder, string? defaultTopKey = null)
+    internal IReadOnlyList<string> ResolveFolderOrder(IReadOnlyList<string> keysInDefaultOrder, IReadOnlyList<string> defaultTopKeys)
     {
         var storage = CurrentPairTagStorage();
-        var newOrder = new List<string>(storage.FolderOrder);
-        var known = new HashSet<string>(newOrder, StringComparer.Ordinal);
-        var changed = false;
-        foreach (var key in keysInDefaultOrder)
+        var currentKeys = keysInDefaultOrder.Distinct(StringComparer.Ordinal).ToList();
+
+        var newOrder = new List<string>(storage.FolderOrder.Count + currentKeys.Count);
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in storage.FolderOrder)
         {
             if (known.Add(key))
             {
-                if (defaultTopKey != null && string.Equals(key, defaultTopKey, StringComparison.Ordinal))
-                {
-                    newOrder.Insert(0, key);
-                }
-                else
-                {
-                    newOrder.Add(key);
-                }
-
-                changed = true;
+                newOrder.Add(key);
             }
         }
 
-        if (changed)
+        foreach (var key in currentKeys)
+        {
+            if (known.Add(key))
+            {
+                newOrder.Add(key);
+            }
+        }
+
+        var versionChanged = storage.FolderOrderVersion < CurrentFolderOrderVersion;
+        if (versionChanged)
+        {
+            var migratedOrder = new List<string>(newOrder.Count + defaultTopKeys.Count);
+            var migratedKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var key in defaultTopKeys)
+            {
+                if (migratedKeys.Add(key))
+                {
+                    migratedOrder.Add(key);
+                }
+            }
+
+            foreach (var key in newOrder)
+            {
+                if (migratedKeys.Add(key))
+                {
+                    migratedOrder.Add(key);
+                }
+            }
+
+            newOrder = migratedOrder;
+            storage.FolderOrderVersion = CurrentFolderOrderVersion;
+        }
+
+        if (versionChanged || !storage.FolderOrder.SequenceEqual(newOrder, StringComparer.Ordinal))
         {
             storage.FolderOrder = newOrder;
             _pairTagConfig.Save();
         }
+
+        var currentKeySet = new HashSet<string>(currentKeys, StringComparer.Ordinal);
+        return newOrder.Where(currentKeySet.Contains).ToList();
     }
 
-    internal int GetFolderOrderIndex(string key)
+    internal bool CanMoveFolder(string key, bool up, IReadOnlyList<string> visibleOrderKeys)
     {
-        var idx = CurrentPairTagStorage().FolderOrder.IndexOf(key);
-        return idx < 0 ? int.MaxValue : idx;
-    }
-
-    internal bool CanMoveFolder(string key, bool up)
-    {
-        var list = CurrentPairTagStorage().FolderOrder;
-        var idx = list.IndexOf(key);
+        var idx = IndexOfFolderKey(visibleOrderKeys, key);
         if (idx < 0)
         {
             return false;
         }
 
-        return up ? idx > 0 : idx < list.Count - 1;
+        return up ? idx > 0 : idx < visibleOrderKeys.Count - 1;
     }
 
-    internal void MoveFolder(string key, bool up)
+    internal void MoveFolder(string key, bool up, IReadOnlyList<string> visibleOrderKeys)
     {
         var list = CurrentPairTagStorage().FolderOrder;
-        var idx = list.IndexOf(key);
-        if (idx < 0)
+        var visibleIndex = IndexOfFolderKey(visibleOrderKeys, key);
+        if (visibleIndex < 0)
         {
             return;
         }
 
-        var swap = up ? idx - 1 : idx + 1;
-        if (swap < 0 || swap >= list.Count)
+        var swapIndex = up ? visibleIndex - 1 : visibleIndex + 1;
+        if (swapIndex < 0 || swapIndex >= visibleOrderKeys.Count)
+        {
+            return;
+        }
+
+        var swapKey = visibleOrderKeys[swapIndex];
+        var idx = list.IndexOf(key);
+        var swap = list.IndexOf(swapKey);
+        if (idx < 0 || swap < 0)
         {
             return;
         }
@@ -742,11 +773,17 @@ public class ServerConfigurationManager
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
 
-    internal void MoveFolderToEdge(string key, bool top)
+    internal void MoveFolderToEdge(string key, bool top, IReadOnlyList<string> visibleOrderKeys)
     {
         var list = CurrentPairTagStorage().FolderOrder;
+        var visibleIndex = IndexOfFolderKey(visibleOrderKeys, key);
+        if (visibleIndex < 0 || (top && visibleIndex == 0) || (!top && visibleIndex == visibleOrderKeys.Count - 1))
+        {
+            return;
+        }
+
         var idx = list.IndexOf(key);
-        if (idx < 0 || (top && idx == 0) || (!top && idx == list.Count - 1))
+        if (idx < 0)
         {
             return;
         }
@@ -758,11 +795,35 @@ public class ServerConfigurationManager
         }
         else
         {
-            list.Add(key);
+            var visibleKeySet = new HashSet<string>(visibleOrderKeys, StringComparer.Ordinal);
+            var insertIndex = list.Count;
+            for (var index = list.Count - 1; index >= 0; --index)
+            {
+                if (visibleKeySet.Contains(list[index]))
+                {
+                    insertIndex = index + 1;
+                    break;
+                }
+            }
+
+            list.Insert(insertIndex, key);
         }
 
         _pairTagConfig.Save();
         _lightlessMediator.Publish(new RefreshUiMessage());
+    }
+
+    private static int IndexOfFolderKey(IReadOnlyList<string> keys, string key)
+    {
+        for (var index = 0; index < keys.Count; ++index)
+        {
+            if (string.Equals(keys[index], key, StringComparison.Ordinal))
+            {
+                return index;
+            }
+        }
+
+        return -1;
     }
 
     internal HashSet<string> GetServerAvailableSyncshellTags() => CurrentSyncshellTagStorage().ServerAvailableSyncshellTags;
@@ -793,6 +854,7 @@ public class ServerConfigurationManager
     internal void RemovePairTag(string tag)
     {
         RemoveTag(CurrentPairTagStorage().ServerAvailablePairTags, tag);
+        RemoveFolderOrderKey(PairListFolderOrderKey.PairTag(tag));
         CurrentPairTagStorage().PairTagColors.Remove(tag);
         CurrentPairTagStorage().PairTagIcons.Remove(tag);
         _pairTagConfig.Save();
@@ -802,9 +864,15 @@ public class ServerConfigurationManager
     internal void RemoveSyncshellTag(string tag)
     {
         RemoveTag(CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, tag, true);
+        var orderChanged = RemoveFolderOrderKey(PairListFolderOrderKey.SyncshellTag(tag));
         CurrentSyncshellTagStorage().SyncshellTagColors.Remove(tag);
         CurrentSyncshellTagStorage().SyncshellTagIcons.Remove(tag);
         _syncshellTagConfig.Save();
+        if (orderChanged)
+        {
+            _pairTagConfig.Save();
+        }
+
         _lightlessMediator.Publish(new RefreshUiMessage());
     }
 
@@ -859,6 +927,10 @@ public class ServerConfigurationManager
     {
         MoveFolderStyle(CurrentPairTagStorage().PairTagColors, oldName, newName);
         MoveFolderStyle(CurrentPairTagStorage().PairTagIcons, oldName, newName);
+        if (newName.Length <= _maxCharactersFolder)
+        {
+            RenameFolderOrderKey(PairListFolderOrderKey.PairTag(oldName), PairListFolderOrderKey.PairTag(newName));
+        }
 
         RenameTag(CurrentPairTagStorage().UidServerPairedUserTags, CurrentPairTagStorage().ServerAvailablePairTags, oldName, newName, () => _pairTagConfig.Save());
     }
@@ -867,8 +939,43 @@ public class ServerConfigurationManager
     {
         MoveFolderStyle(CurrentSyncshellTagStorage().SyncshellTagColors, oldName, newName);
         MoveFolderStyle(CurrentSyncshellTagStorage().SyncshellTagIcons, oldName, newName);
+        var orderChanged = newName.Length <= _maxCharactersFolder
+            && RenameFolderOrderKey(PairListFolderOrderKey.SyncshellTag(oldName), PairListFolderOrderKey.SyncshellTag(newName));
 
         RenameTag(CurrentSyncshellTagStorage().SyncshellPairedTags, CurrentSyncshellTagStorage().ServerAvailableSyncshellTags, oldName, newName, () => _syncshellTagConfig.Save());
+        if (orderChanged)
+        {
+            _pairTagConfig.Save();
+        }
+    }
+
+    private bool RemoveFolderOrderKey(string key)
+        => CurrentPairTagStorage().FolderOrder.Remove(key);
+
+    private bool RenameFolderOrderKey(string oldKey, string newKey)
+    {
+        if (string.Equals(oldKey, newKey, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var order = CurrentPairTagStorage().FolderOrder;
+        var oldIndex = order.IndexOf(oldKey);
+        if (oldIndex < 0)
+        {
+            return false;
+        }
+
+        if (order.Contains(newKey, StringComparer.Ordinal))
+        {
+            order.RemoveAt(oldIndex);
+        }
+        else
+        {
+            order[oldIndex] = newKey;
+        }
+
+        return true;
     }
 
     private void MoveFolderStyle<T>(Dictionary<string, T> styles, string oldName, string newName)

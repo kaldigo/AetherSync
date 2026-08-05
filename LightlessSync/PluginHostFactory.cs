@@ -180,6 +180,7 @@ internal static class PluginHostFactory
         services.AddSingleton<FileDownloadDeduplicator>();
         services.AddSingleton<ShardHealthTracker>();
         services.AddSingleton<DownloadSessionStats>();
+        services.AddSingleton<DownloadDecodeLimiter>();
         services.AddSingleton<FileDownloadManager>();
         services.AddSingleton<PairProcessingLimiter>();
         services.AddSingleton<PapRebuildTempCleanupService>();

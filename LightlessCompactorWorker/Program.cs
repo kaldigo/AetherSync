@@ -16,6 +16,8 @@ internal sealed class WorkerOptions
 
 internal static class Program
 {
+    private const int CompactionConcurrency = 2;
+    private const int PipeListenerCount = CompactionConcurrency + 1;
     private static readonly Encoding _pipeEncoding = new UTF8Encoding(false);
 
     public static async Task<int> Main(string[] args)
@@ -57,6 +59,7 @@ internal static class Program
         ILogger logger)
     {
         using var shutdown = new CancellationTokenSource();
+        using var compactionSlots = new SemaphoreSlim(CompactionConcurrency, CompactionConcurrency);
         CancellationToken token = shutdown.Token;
 
         if (options.ParentProcessId.HasValue)
@@ -66,27 +69,10 @@ internal static class Program
 
         try
         {
-            while (!token.IsCancellationRequested)
-            {
-                var server = new NamedPipeServerStream(
-                    options.PipeName,
-                    PipeDirection.InOut,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
-
-                try
-                {
-                    await server.WaitForConnectionAsync(token).ConfigureAwait(false);
-                }
-                catch
-                {
-                    server.Dispose();
-                    throw;
-                }
-
-                await HandleClientAsync(server, engine, shutdown).ConfigureAwait(false);
-            }
+            Task[] listeners = Enumerable.Range(0, PipeListenerCount)
+                .Select(_ => RunListenerAsync(options.PipeName, engine, compactionSlots, shutdown, logger))
+                .ToArray();
+            await Task.WhenAll(listeners).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -101,12 +87,45 @@ internal static class Program
         return 0;
     }
 
+    private static async Task RunListenerAsync(
+        string pipeName,
+        WofCompactionEngine engine,
+        SemaphoreSlim compactionSlots,
+        CancellationTokenSource shutdown,
+        ILogger logger)
+    {
+        CancellationToken token = shutdown.Token;
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await using var server = new NamedPipeServerStream(
+                    pipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous);
+
+                await server.WaitForConnectionAsync(token).ConfigureAwait(false);
+                await HandleClientAsync(server, engine, compactionSlots, shutdown).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Compactor pipe request failed");
+            }
+        }
+    }
+
     private static async Task HandleClientAsync(
         NamedPipeServerStream pipe,
         WofCompactionEngine engine,
+        SemaphoreSlim compactionSlots,
         CancellationTokenSource shutdown)
     {
-        await using var _ = pipe;
         using var reader = new StreamReader(pipe, _pipeEncoding, leaveOpen: true);
 
         string? line = await reader.ReadLineAsync().ConfigureAwait(false);
@@ -135,13 +154,26 @@ internal static class Program
         }
         else if (request.Command == CompactionWorkerCommand.Compact)
         {
-            response = string.IsNullOrWhiteSpace(request.Path)
-                ? new CompactionWorkerResponse { Error = "A file path is required" }
-                : new CompactionWorkerResponse
+            if (string.IsNullOrWhiteSpace(request.Path))
             {
-                Success = true,
-                Result = engine.Compact(request.Path)
-            };
+                response = new CompactionWorkerResponse { Error = "A file path is required" };
+            }
+            else
+            {
+                await compactionSlots.WaitAsync(shutdown.Token).ConfigureAwait(false);
+                try
+                {
+                    response = new CompactionWorkerResponse
+                    {
+                        Success = true,
+                        Result = engine.Compact(request.Path)
+                    };
+                }
+                finally
+                {
+                    compactionSlots.Release();
+                }
+            }
         }
         else
         {

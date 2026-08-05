@@ -21,6 +21,7 @@ public sealed class FileCompactor : IDisposable
 
     private const int Sha1HashStringLength = 40;
     private const int Blake3HashStringLength = 64;
+    private const int CompactionConcurrency = 2;
 
     private readonly ConcurrentDictionary<string, CompactionWorkItem> _pendingCompactions =
         new(StringComparer.OrdinalIgnoreCase);
@@ -30,9 +31,9 @@ public sealed class FileCompactor : IDisposable
     private readonly WofCompactionEngine _wofEngine;
     private readonly Channel<CompactionWorkItem> _compactionQueue;
     private readonly CancellationTokenSource _compactionCts = new();
-    private readonly SemaphoreSlim _compactionLock = new(1, 1);
+    private readonly SemaphoreSlim _compactionSlots = new(CompactionConcurrency, CompactionConcurrency);
     private readonly Lock _lifecycleLock = new();
-    private readonly Task _worker;
+    private readonly Task[] _workers;
     private Task _massCompaction = Task.CompletedTask;
     private int _disposeState;
     private int _massCompactState;
@@ -50,10 +51,12 @@ public sealed class FileCompactor : IDisposable
         _wofEngine = new WofCompactionEngine(logger, context.IsWine);
         _compactionQueue = Channel.CreateUnbounded<CompactionWorkItem>(new UnboundedChannelOptions
         {
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false
         });
-        _worker = Task.Run(() => ProcessQueueAsync(_compactionCts.Token));
+        _workers = Enumerable.Range(0, CompactionConcurrency)
+            .Select(_ => Task.Run(() => ProcessQueueAsync(_compactionCts.Token)))
+            .ToArray();
 
         _logger.LogInformation("File Compactor started");
     }
@@ -86,12 +89,12 @@ public sealed class FileCompactor : IDisposable
             foreach (string file in files)
             {
                 _compactionCts.Token.ThrowIfCancellationRequested();
-                _compactionLock.Wait(_compactionCts.Token);
+                _compactionSlots.Wait(_compactionCts.Token);
 
                 var workItem = new CompactionWorkItem(file);
                 if (!_pendingCompactions.TryAdd(file, workItem))
                 {
-                    _compactionLock.Release();
+                    _compactionSlots.Release();
                     SetProgress($"{++done}/{total}");
                     continue;
                 }
@@ -120,7 +123,7 @@ public sealed class FileCompactor : IDisposable
                 {
                     SetProgress($"{++done}/{total}");
                     CompleteWorkItem(file, workItem);
-                    _compactionLock.Release();
+                    _compactionSlots.Release();
                 }
             }
         }
@@ -178,7 +181,7 @@ public sealed class FileCompactor : IDisposable
             {
                 try
                 {
-                    await _compactionLock.WaitAsync(token).ConfigureAwait(false);
+                    await _compactionSlots.WaitAsync(token).ConfigureAwait(false);
                     try
                     {
                         if (_context.UseCompactor && File.Exists(workItem.FilePath))
@@ -186,7 +189,7 @@ public sealed class FileCompactor : IDisposable
                     }
                     finally
                     {
-                        _compactionLock.Release();
+                        _compactionSlots.Release();
                     }
                 }
                 catch (OperationCanceledException)
@@ -319,7 +322,7 @@ public sealed class FileCompactor : IDisposable
         _compactionQueue.Writer.TryComplete();
         _compactionCts.Cancel();
 
-        Task shutdown = Task.WhenAll(_worker, massCompaction);
+        Task shutdown = Task.WhenAll(_workers.Append(massCompaction));
         bool stopped = false;
         try
         {
@@ -373,7 +376,7 @@ public sealed class FileCompactor : IDisposable
         if (Interlocked.Exchange(ref _resourceDisposeState, 1) != 0)
             return;
 
-        _compactionLock.Dispose();
+        _compactionSlots.Dispose();
         _compactionCts.Dispose();
     }
 }

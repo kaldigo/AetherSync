@@ -13,6 +13,7 @@ public sealed class TextureDerivedCacheService
     private readonly LightlessConfigService _configService;
     private readonly FileCacheManager _fileCacheManager;
     private readonly FileCompactor _fileCompactor;
+    private readonly DownloadDecodeLimiter _downloadDecodeLimiter;
     private readonly Xubc7TextureDecodePipeline _decodePipeline;
     private readonly TaskRegistry<string> _persistTasks = new();
     private readonly ProcessedAssetPathTracker _xubc7Paths = new(Xubc7FolderName);
@@ -23,12 +24,14 @@ public sealed class TextureDerivedCacheService
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
         FileCompactor fileCompactor,
+        DownloadDecodeLimiter downloadDecodeLimiter,
         Xubc7TextureDecodePipeline decodePipeline)
     {
         _logger = logger;
         _configService = configService;
         _fileCacheManager = fileCacheManager;
         _fileCompactor = fileCompactor;
+        _downloadDecodeLimiter = downloadDecodeLimiter;
         _decodePipeline = decodePipeline;
     }
 
@@ -152,9 +155,13 @@ public sealed class TextureDerivedCacheService
 
         try
         {
-            var decodeResult = await _decodePipeline
-                .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
-                .ConfigureAwait(false);
+            Xubc7TextureDecodeResult decodeResult;
+            await using (await _downloadDecodeLimiter.AcquireAsync(token).ConfigureAwait(false))
+            {
+                decodeResult = await _decodePipeline
+                    .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
+                    .ConfigureAwait(false);
+            }
 
             if (!decodeResult.Succeeded)
             {

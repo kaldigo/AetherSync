@@ -117,20 +117,17 @@ public class TagHandler
     private static FontAwesomeIcon? ToIcon(int? stored)
         => stored is { } value && Enum.IsDefined(typeof(FontAwesomeIcon), value) ? (FontAwesomeIcon)value : null;
 
-    /// <summary> Ensures the unified folder order contains every current top-level folder key (new ones appended, the defaulttop key goes to the front on first appearance). </summary>
-    public void EnsureFolderOrder(IReadOnlyList<string> keysInDefaultOrder, string? defaultTopKey = null) => _serverConfigurationManager.EnsureFolderOrder(keysInDefaultOrder, defaultTopKey);
-
-    /// <summary> Display-order index of a top-level folder (int.MaxValue if unknown). </summary>
-    public int GetFolderOrderIndex(string key) => _serverConfigurationManager.GetFolderOrderIndex(key);
+    /// <summary> Resolves the current top-level folders through the saved order and applies the default prefix once. </summary>
+    public IReadOnlyList<string> ResolveFolderOrder(IReadOnlyList<string> keysInDefaultOrder, IReadOnlyList<string> defaultTopKeys) => _serverConfigurationManager.ResolveFolderOrder(keysInDefaultOrder, defaultTopKeys);
 
     /// <summary> Whether the folder can move one step up/down (false at the list boundary). </summary>
-    public bool CanMoveFolder(string key, bool up) => _serverConfigurationManager.CanMoveFolder(key, up);
+    public bool CanMoveFolder(string key, bool up, IReadOnlyList<string> visibleOrderKeys) => _serverConfigurationManager.CanMoveFolder(key, up, visibleOrderKeys);
 
     /// <summary> Moves a top-level folder one position up or down in the unified display order. </summary>
-    public void MoveFolder(string key, bool up) => _serverConfigurationManager.MoveFolder(key, up);
+    public void MoveFolder(string key, bool up, IReadOnlyList<string> visibleOrderKeys) => _serverConfigurationManager.MoveFolder(key, up, visibleOrderKeys);
 
     /// <summary> Moves a top-level folder to the very top or bottom of the unified display order.</summary>
-    public void MoveFolderToEdge(string key, bool top) => _serverConfigurationManager.MoveFolderToEdge(key, top);
+    public void MoveFolderToEdge(string key, bool top, IReadOnlyList<string> visibleOrderKeys) => _serverConfigurationManager.MoveFolderToEdge(key, top, visibleOrderKeys);
 
     /// <summary>
     /// Get all syncshells bound to an given tag

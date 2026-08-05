@@ -9,4 +9,5 @@ public class PairTagStorage
     public Dictionary<string, uint> PairTagColors { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> PairTagIcons { get; set; } = new(StringComparer.Ordinal);
     public List<string> FolderOrder { get; set; } = [];
+    public int FolderOrderVersion { get; set; }
 }
