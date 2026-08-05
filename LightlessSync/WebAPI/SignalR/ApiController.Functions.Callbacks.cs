@@ -219,22 +219,43 @@ public partial class ApiController
                 return;
             }
 
-            var pair = _pairManager.GetPairByUID(dto.User.User.UID);
-            if (pair is not null && !pair.HasPersistentConnection)
-            {
-                var permissions = _pauseService.ReconcileSelfPermissionUpdate(
-                    dto.User.User.UID,
-                    dto.OwnPermissions,
-                    pair.UserPair.OwnPermissions);
-                if (permissions != dto.OwnPermissions)
-                {
-                    dto = dto with { OwnPermissions = permissions };
-                }
-            }
-
-            _pairManager.UpdateTemporaryPair(dto);
+            _pairManager.UpdateTemporaryPair(ReconcileTemporaryPairPermissions(dto));
         });
         return Task.CompletedTask;
+    }
+
+    internal void ReconcileTemporarySyncPairs(
+        IReadOnlyList<TemporarySyncPairDto> pairs,
+        Func<bool> isCurrent)
+    {
+        ArgumentNullException.ThrowIfNull(pairs);
+        ArgumentNullException.ThrowIfNull(isCurrent);
+
+        DispatchExclusiveInboundWork("temporary pair snapshot", () =>
+        {
+            if (isCurrent())
+            {
+                _pairManager.ReconcileTemporaryPairs(
+                    pairs.Select(ReconcileTemporaryPairPermissions).ToArray());
+            }
+        });
+    }
+
+    private TemporarySyncPairDto ReconcileTemporaryPairPermissions(TemporarySyncPairDto dto)
+    {
+        var pair = _pairManager.GetPairByUID(dto.User.User.UID);
+        if (pair is null || pair.HasPersistentConnection)
+        {
+            return dto;
+        }
+
+        UserPermissions permissions = _pauseService.ReconcileSelfPermissionUpdate(
+            dto.User.User.UID,
+            dto.OwnPermissions,
+            pair.UserPair.OwnPermissions);
+        return permissions == dto.OwnPermissions
+            ? dto
+            : dto with { OwnPermissions = permissions };
     }
 
     public Task Client_PairReceiveVisualSingle(PairInboundDto<PairVisualDeltaDto> dataDto)

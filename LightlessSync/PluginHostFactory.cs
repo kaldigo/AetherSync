@@ -109,6 +109,7 @@ internal static class PluginHostFactory
         services.AddSingleton(framework);
         services.AddSingleton(gameData);
         services.AddSingleton(clientState);
+        services.AddSingleton(condition);
         services.AddSingleton(gameGui);
         services.AddSingleton(gameInteropProvider);
         services.AddSingleton(addonLifecycle);
@@ -200,7 +201,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PlayerPerformanceService>();
         services.AddSingleton<PenumbraTempCollectionJanitor>();
         services.AddSingleton<LocationShareService>();
-        services.AddSingleton<IClientPartyRosterReader, ClientStructsPartyRosterReader>();
+        services.AddSingleton<IPartyRosterReader, PartyRosterReader>();
         services.AddSingleton<ITemporarySyncSource, PartyTemporarySyncSource>();
         services.AddSingleton<ITemporarySyncTransport, TemporarySyncTransport>();
         services.AddSingleton<ITemporarySyncPairSink, TemporarySyncPairSink>();

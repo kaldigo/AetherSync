@@ -906,7 +906,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
 
     private async Task LoadBootstrapPairsAsync(CancellationToken cancellationToken)
     {
-        await _pairManager.WaitForSessionCleanupAsync(cancellationToken).ConfigureAwait(false);
+        await _pairManager.WaitForPendingRuntimeCleanupAsync(cancellationToken).ConfigureAwait(false);
         _pairManager.BeginBootstrapOnlineBuffering();
         try
         {
@@ -1151,6 +1151,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IL
     {
         var sequence = NextInboundMessageSequence();
         ExecuteSafely(() => QueueInboundDispatchWork(sequence, InboundRouteKind.PairShard, userUid, description, () => action(sequence)));
+    }
+
+    private void DispatchExclusiveInboundWork(string description, Action action)
+    {
+        var sequence = NextInboundMessageSequence();
+        ExecuteSafely(() => QueueInboundDispatchWork(sequence, InboundRouteKind.Exclusive, null, description, action));
     }
 
     private void DispatchGroupInboundWork(string groupId, string description, Action action)

@@ -145,7 +145,8 @@ internal sealed partial class PairHandler
                 cancellationToken.ThrowIfCancellationRequested();
                 await RevertPreservedStateAsync(cancellationToken).ConfigureAwait(false);
 
-                if (!await owner.ReleasePenumbraCollectionAsync(cancellationToken).ConfigureAwait(false))
+                bool collectionReleased = await owner.ReleasePenumbraCollectionAsync(cancellationToken).ConfigureAwait(false);
+                if (!collectionReleased)
                 {
                     owner.Logger.LogDebug("Could not remove the temporary collection while clearing {handler}", owner.GetLogIdentifier());
                 }
@@ -153,7 +154,7 @@ internal sealed partial class PairHandler
                 ClearRetainedCharacterData(reason);
                 localStateCleared = true;
                 await RequestCleanupRedrawAsync(CancellationToken.None).ConfigureAwait(false);
-                cleanupCompleted = true;
+                cleanupCompleted = collectionReleased;
             }
             finally
             {
