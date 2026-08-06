@@ -267,6 +267,11 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var accent = UIColors.Get("LightlessPurple");
         var recommendation = TransferConcurrencyLimits.Recommended;
+        var physicalCoreCount = TransferConcurrencyLimits.AvailablePhysicalCoreCount;
+        var physicalCoreCountKind = TransferConcurrencyLimits.IsPhysicalCoreCountEstimated
+            ? "estimated"
+            : "detected";
+        var physicalCoreLabel = physicalCoreCount == 1 ? "core" : "cores";
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);
@@ -283,7 +288,8 @@ public sealed class TransfersSettingsTab
         DrawSettingsCardInfoCallout(
             layout.ContentStartX,
             layout.ContentWidth,
-            $"Recommended for this CPU: {recommendation.ParallelDownloads} max parallel downloads, "
+            $"Based on {physicalCoreCount} {physicalCoreCountKind} physical {physicalCoreLabel}: "
+            + $"{recommendation.ParallelDownloads} max parallel downloads, "
             + $"{recommendation.ProcessingWorkers} processing workers, "
             + $"{recommendation.ConcurrentPairs} concurrent pair downloads.");
 

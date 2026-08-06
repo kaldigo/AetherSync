@@ -212,6 +212,14 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
                 recommendation.ProcessingWorkers,
                 recommendation.ConcurrentPairs);
         }
+        else if (config.DownloadDecompressionConcurrency == TransferConcurrencyLimits.LegacyDefaults.ProcessingWorkers)
+        {
+            var processingWorkers = TransferConcurrencyLimits.Recommended.ProcessingWorkers;
+            config.DownloadDecompressionConcurrency = processingWorkers;
+            _logger.LogInformation(
+                "Updated transfer processing worker default to processingWorkers={processingWorkers}",
+                processingWorkers);
+        }
 
         config.Version = 2;
         lightlessConfigService.Save();
