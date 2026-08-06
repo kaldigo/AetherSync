@@ -3087,7 +3087,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly record struct ApplyExecutionContext(
         ApplyContext ApplyContext,
         GameObjectHandler HandlerForApply,
-        Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> ModdedPaths,
         PairAssetOptimizationScheduleResult Optimization,
         bool PerformanceMetricsReady);
 

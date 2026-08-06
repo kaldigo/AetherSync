@@ -1416,8 +1416,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         bool requestRange = false;
         string? etagPath = null;
         string? resumeEtag = null;
-        TimeSpan responseHeadersDuration = TimeSpan.Zero;
-
         if (allowResume)
         {
             try
@@ -1480,7 +1478,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             }
                 : null)
                     .ConfigureAwait(false);
-                responseHeadersDuration = System.Diagnostics.Stopwatch.GetElapsedTime(responseHeadersStarted);
                 OperationTimingProfile.Current?.RecordElapsed(
                     "download.http_response_headers",
                     responseHeadersStarted);
@@ -2392,9 +2389,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            var requestDerivedMetadata = ShouldRequestXubc7DerivedMetadata()
-                && xubc7TextureHashes is not null
-                && xubc7TextureHashes.Contains(hash);
+            var requestDerivedMetadata = xubc7TextureHashes?.Contains(hash) == true;
             var metadataCacheKey = BuildDownloadMetadataCacheKey(hash, requestDerivedMetadata);
 
             if (TryGetCachedDownloadMetadata(metadataCacheKey, out var cachedDto))
@@ -3847,13 +3842,34 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 continue;
             }
 
-            if (IsTextureReplacement(replacement))
+            var hasPath = false;
+            var hasTexturePath = false;
+            var hasNonTexturePath = false;
+            foreach (var path in replacement.GamePaths ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    continue;
+                }
+
+                hasPath = true;
+                if (AssetPathClassifier.IsTexturePath(path))
+                {
+                    hasTexturePath = true;
+                }
+                else
+                {
+                    hasNonTexturePath = true;
+                }
+            }
+
+            if (hasTexturePath)
             {
                 textureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 textureHashes.Add(replacement.Hash);
             }
 
-            if (!IsOnlyTextureReplacement(replacement))
+            if (!hasPath || hasNonTexturePath)
             {
                 nonTextureHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 nonTextureHashes.Add(replacement.Hash);
@@ -3871,39 +3887,6 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
 
         return textureHashes.Count == 0 ? null : textureHashes;
-    }
-
-    private static bool IsTextureReplacement(FileReplacementData replacement)
-    {
-        foreach (var path in replacement.GamePaths ?? [])
-        {
-            if (!string.IsNullOrWhiteSpace(path) && AssetPathClassifier.IsTexturePath(path))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsOnlyTextureReplacement(FileReplacementData replacement)
-    {
-        var hasPath = false;
-        foreach (var path in replacement.GamePaths ?? [])
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                continue;
-            }
-
-            hasPath = true;
-            if (!AssetPathClassifier.IsTexturePath(path))
-            {
-                return false;
-            }
-        }
-
-        return hasPath;
     }
 
     private async Task<Guid> ReadRequestIdResponseAsync(HttpResponseMessage response, int hashCount, CancellationToken ct)

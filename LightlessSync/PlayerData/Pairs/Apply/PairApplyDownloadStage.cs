@@ -58,7 +58,7 @@ internal sealed class PairApplyDownloadStage(
         var changeSet = realization.ChangeSet;
         var downloadToken = request.DownloadToken;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
-        Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths = new Dictionary<(string, string?), string>();
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
@@ -91,8 +91,6 @@ internal sealed class PairApplyDownloadStage(
                     {
                         var resolution = await runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken).ConfigureAwait(false);
                         flowSession.PendingReplacements = resolution.MissingFiles;
-                        flowSession.ModdedPaths = resolution.ModdedDictionary;
-                        moddedPaths = resolution.ModdedDictionary;
                     }
 
                     if (flowSession.PendingReplacements.Count == 0)
@@ -230,7 +228,7 @@ internal sealed class PairApplyDownloadStage(
                     break;
                 }
                 case DownloadFlowState.Complete:
-                    moddedPaths = flowSession.ModdedPaths;
+                    moddedPaths = flowSession.ResolutionSession.ResolvedModdedPaths;
                     var scheduled = realization.Intent.IsOptimizationReplay
                         ? PairAssetOptimizationScheduleResult.Empty
                         : runtime.ScheduleAssetOptimization(

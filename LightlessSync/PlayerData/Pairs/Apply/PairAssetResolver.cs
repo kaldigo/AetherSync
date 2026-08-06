@@ -63,15 +63,29 @@ internal sealed class PairAssetResolver
                     continue;
                 }
 
-                var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var fileSwapPath = replacement.FileSwapPath ?? string.Empty;
                 var hash = replacement.Hash ?? string.Empty;
+                string? firstGamePath = null;
+                HashSet<string>? seenPaths = null;
 
                 foreach (var gamePath in replacement.GamePaths ?? [])
                 {
-                    if (string.IsNullOrWhiteSpace(gamePath) || !seenPaths.Add(gamePath))
+                    if (string.IsNullOrWhiteSpace(gamePath))
                     {
                         continue;
+                    }
+
+                    if (firstGamePath is null)
+                    {
+                        firstGamePath = gamePath;
+                    }
+                    else
+                    {
+                        seenPaths ??= new HashSet<string>([firstGamePath], StringComparer.OrdinalIgnoreCase);
+                        if (!seenPaths.Add(gamePath))
+                        {
+                            continue;
+                        }
                     }
 
                     if (_configService.Current.BlockCharacterLegacyShpk
@@ -173,7 +187,7 @@ internal sealed class PairAssetResolver
             session.ApplicationBase,
             stopwatch.ElapsedMilliseconds,
             result.MissingFiles.Count,
-            result.ModdedDictionary.Keys.Count);
+            session.ResolvedModdedPaths.Count);
 
         return result;
     }
@@ -220,7 +234,9 @@ internal sealed class PairAssetResolver
                 resolvedPath = ResolvePreferredPath(session.PassCache, hashState, hash, itemSourcePath, item, out isMissing);
             }
 
-            if (isMissing && TryResolveActualCachePath(hashState, hash, item, out var fallbackPath))
+            if (isMissing
+                && TryResolveActualCachePath(hashState, hash, item, out var fallbackPath)
+                && !string.Equals(fallbackPath, itemSourcePath, StringComparison.OrdinalIgnoreCase))
             {
                 sourcePath = fallbackPath;
                 hashState.UpdateSourcePath(fallbackPath);
@@ -279,13 +295,9 @@ internal sealed class PairAssetResolver
         && !string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath)
         && string.IsNullOrEmpty(Path.GetExtension(fileCache.ResolvedFilepath));
 
-    public PairAssetResolutionResult GetResolutionSnapshot(PairAssetResolutionSession session)
-        => BuildResolutionSnapshot(session);
-
     private static PairAssetResolutionResult BuildResolutionSnapshot(PairAssetResolutionSession session)
         => new(
             session.CreateMissingCriticalReplacementSnapshot(),
-            session.CreateResolvedModdedPathSnapshot(),
             session.GetMissingCriticalModCount(),
             0,
             session.GetMissingForbiddenModCount(),
@@ -367,20 +379,22 @@ internal sealed class PairAssetResolver
 
         var useOriginalAsset = _shouldUseOriginalAsset(hash, item.GamePath);
         var preferredPathKey = BuildPreferredResolvedPathKey(item, useOriginalAsset);
-        if (hashState.TryGetLivePreferredResolvedPath(preferredPathKey, out var cachedPreferredPath))
+        if (hashState.TryGetPreferredResolution(preferredPathKey, originalPath, out var cachedPreferredPath))
         {
-            return cachedPreferredPath;
+            isMissing = cachedPreferredPath is null;
+            return cachedPreferredPath ?? string.Empty;
         }
 
         if (useOriginalAsset)
         {
             if (TryResolveForcedOriginalPath(passCache, hashState, hash, originalPath, item, out var forcedOriginalPath))
             {
-                hashState.TrackPreferredResolvedPath(preferredPathKey, forcedOriginalPath);
+                hashState.TrackPreferredResolution(preferredPathKey, originalPath, forcedOriginalPath);
                 return forcedOriginalPath;
             }
 
             isMissing = true;
+            hashState.TrackPreferredResolution(preferredPathKey, originalPath, null);
             return string.Empty;
         }
 
@@ -391,10 +405,11 @@ internal sealed class PairAssetResolver
             if (!hashState.PathExists(preferredPath))
             {
                 isMissing = true;
+                hashState.TrackPreferredResolution(preferredPathKey, originalPath, null);
                 return string.Empty;
             }
 
-            hashState.TrackPreferredResolvedPath(preferredPathKey, preferredPath);
+            hashState.TrackPreferredResolution(preferredPathKey, originalPath, preferredPath);
             return preferredPath;
         }
 
@@ -404,20 +419,22 @@ internal sealed class PairAssetResolver
             if (!hashState.PathExists(preferredPath))
             {
                 isMissing = true;
+                hashState.TrackPreferredResolution(preferredPathKey, originalPath, null);
                 return string.Empty;
             }
 
-            hashState.TrackPreferredResolvedPath(preferredPathKey, preferredPath);
+            hashState.TrackPreferredResolution(preferredPathKey, originalPath, preferredPath);
             return preferredPath;
         }
 
         if (!hashState.PathExists(originalPath))
         {
             isMissing = true;
+            hashState.TrackPreferredResolution(preferredPathKey, originalPath, null);
             return string.Empty;
         }
 
-        hashState.TrackPreferredResolvedPath(preferredPathKey, originalPath);
+        hashState.TrackPreferredResolution(preferredPathKey, originalPath, originalPath);
         return originalPath;
     }
 
@@ -533,22 +550,29 @@ internal sealed class PairAssetResolver
             return false;
         }
 
-        var candidatePath = hashState.GetOrAddActualCachePath(
-            item.GamePathExtensionWithoutDot,
-            () => _fileDbManager.ResolveBestCachePathByHash(hash, item.GamePathExtension, includeDerivedCacheEntries: false)
-                ?? _fileDbManager.GetCacheFilePath(hash, item.GamePathExtensionWithoutDot.ToLowerInvariant()));
+        if (hashState.TryGetActualCacheResolution(item.GamePathExtensionWithoutDot, out var cachedPath))
+        {
+            resolvedPath = cachedPath ?? string.Empty;
+            return cachedPath is not null;
+        }
+
+        var candidatePath = _fileDbManager.ResolveBestCachePathByHash(hash, item.GamePathExtension, includeDerivedCacheEntries: false)
+            ?? _fileDbManager.GetCacheFilePath(hash, item.GamePathExtensionWithoutDot.ToLowerInvariant());
         if (!hashState.PathExists(candidatePath))
         {
+            hashState.TrackActualCacheResolution(item.GamePathExtensionWithoutDot, null);
             return false;
         }
 
         var recovered = _fileDbManager.RecoverCacheEntry(candidatePath, hash);
         if (recovered is null)
         {
+            hashState.TrackActualCacheResolution(item.GamePathExtensionWithoutDot, null);
             return false;
         }
 
         resolvedPath = recovered.ResolvedFilepath;
+        hashState.TrackActualCacheResolution(item.GamePathExtensionWithoutDot, resolvedPath);
         return true;
     }
 
@@ -625,10 +649,9 @@ internal sealed class PairAssetResolver
     }
 }
 
-/// <summary> immutable result for one modded dictionary resolution pass </summary>
+/// <summary> immutable result for one asset resolution pass </summary>
 internal readonly record struct PairAssetResolutionResult(
     List<FileReplacementData> MissingFiles,
-    Dictionary<(string GamePath, string? Hash), string> ModdedDictionary,
     int MissingCriticalMods,
     int MissingNonCriticalMods,
     int MissingForbiddenMods,
