@@ -3668,15 +3668,23 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             {
                 if (applyCompletedSuccessfully)
                 {
+                    PairRedrawDecision redrawDecision;
                     using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Redraw))
                     {
-                        await _pairRedrawManager.CompletePlayerScopeAsync(
+                        redrawDecision = await _pairRedrawManager.CompletePlayerScopeAsync(
                             handlerForApply,
                             _ownedObjectSyncCoordinator,
                             applicationBase,
                             applyCompletedSuccessfully: true,
                             CancellationToken.None).ConfigureAwait(false);
                     }
+
+                    await _frameworkCustomizationApplicator.ReapplyLivePoseAfterApplyAsync(
+                        handlerForApply,
+                        realization.Intent,
+                        redrawDecision,
+                        applicationBase,
+                        CancellationToken.None).ConfigureAwait(false);
 
                     // Stash the snapshot builder for lazy building when the explorer is opened
                     _pendingSnapshotBuilder = _animationPolicy.LastSnapshotBuilder;

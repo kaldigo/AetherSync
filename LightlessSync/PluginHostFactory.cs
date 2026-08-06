@@ -468,6 +468,12 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<LightlessMediator>()));
 
+        services.AddSingleton(sp => new IpcCallerLivePose(
+            sp.GetRequiredService<ILogger<IpcCallerLivePose>>(),
+            pluginInterface,
+            sp.GetRequiredService<DalamudUtilService>(),
+            sp.GetRequiredService<LightlessMediator>()));
+
         services.AddSingleton(sp => new IpcCallerHonorific(
             sp.GetRequiredService<ILogger<IpcCallerHonorific>>(),
             pluginInterface,
@@ -504,6 +510,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<IpcCallerGlamourer>(),
             sp.GetRequiredService<IpcCallerCustomize>(),
             sp.GetRequiredService<IpcCallerHeels>(),
+            sp.GetRequiredService<IpcCallerLivePose>(),
             sp.GetRequiredService<IpcCallerHonorific>(),
             sp.GetRequiredService<IpcCallerMoodles>(),
             sp.GetRequiredService<IpcCallerPetNames>(),

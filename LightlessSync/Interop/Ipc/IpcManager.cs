@@ -17,15 +17,27 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private readonly IIpcService[] _ipcServices;
     private readonly PeriodicIpcCheck[] _periodicApiStateChecks;
 
-    public IpcManager(ILogger<IpcManager> logger, LightlessMediator mediator,
-        IpcCallerPenumbra penumbraIpc, IpcCallerGlamourer glamourerIpc, IpcCallerCustomize customizeIpc, IpcCallerHeels heelsIpc,
-        IpcCallerHonorific honorificIpc, IpcCallerMoodles moodlesIpc, IpcCallerPetNames ipcCallerPetNames, IpcCallerBrio ipcCallerBrio,
-        IpcCallerLifestream ipcCallerLifestream, IDalamudPluginInterface pluginInterface, PerformanceCollectorService performanceCollector) : base(logger, mediator)
+    public IpcManager(
+        ILogger<IpcManager> logger,
+        LightlessMediator mediator,
+        IpcCallerPenumbra penumbraIpc,
+        IpcCallerGlamourer glamourerIpc,
+        IpcCallerCustomize customizeIpc,
+        IpcCallerHeels heelsIpc,
+        IpcCallerLivePose livePoseIpc,
+        IpcCallerHonorific honorificIpc,
+        IpcCallerMoodles moodlesIpc,
+        IpcCallerPetNames ipcCallerPetNames,
+        IpcCallerBrio ipcCallerBrio,
+        IpcCallerLifestream ipcCallerLifestream,
+        IDalamudPluginInterface pluginInterface,
+        PerformanceCollectorService performanceCollector) : base(logger, mediator)
     {
         _pluginInterface = pluginInterface;
         _performanceCollector = performanceCollector;
         CustomizePlus = customizeIpc;
         Heels = heelsIpc;
+        LivePose = livePoseIpc;
         Glamourer = glamourerIpc;
         Penumbra = penumbraIpc;
         Honorific = honorificIpc;
@@ -38,6 +50,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
             Penumbra,
             Glamourer,
             Heels,
+            LivePose,
             CustomizePlus,
             Honorific,
             Moodles,
@@ -65,6 +78,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     public IpcCallerCustomize CustomizePlus { get; init; }
     public IpcCallerHonorific Honorific { get; init; }
     public IpcCallerHeels Heels { get; init; }
+    public IpcCallerLivePose LivePose { get; }
     public IpcCallerGlamourer Glamourer { get; }
     public IpcCallerPenumbra Penumbra { get; }
     public IpcCallerMoodles Moodles { get; }
