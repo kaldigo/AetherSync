@@ -22,6 +22,7 @@ public sealed record PairDebugInfo(
     int MissingInvalidMods,
     PairApplyMetricsInfo ApplyMetrics,
     PairVisibilityDebugInfo Visibility,
+    PairHeightThresholdDebugInfo HeightThreshold,
     Guid PenumbraCollectionId,
     ushort LastKnownObjectIndex,
     Dictionary<string, object?>? DownloadManagerDiagnostics = null)
@@ -48,8 +49,28 @@ public sealed record PairDebugInfo(
         0,
         PairApplyMetricsInfo.Empty,
         PairVisibilityDebugInfo.Empty,
+        PairHeightThresholdDebugInfo.Empty,
         Guid.Empty,
         ushort.MaxValue);
+}
+
+public sealed record PairHeightThresholdDebugInfo(
+    bool HasEvaluation,
+    string? Status,
+    string? Disposition,
+    string? UnavailableReason,
+    string? Details,
+    DateTime? EvaluatedAtUtc,
+    string? InputFingerprint)
+{
+    public static PairHeightThresholdDebugInfo Empty { get; } = new(
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null);
 }
 
 public sealed record PairVisibilityDebugInfo(

@@ -3,19 +3,28 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Microsoft.Extensions.Logging;
 using Penumbra.GameData;
 using Penumbra.GameData.Enums;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.Services;
 
-public unsafe sealed class PlayerHeightCalculationService
+public sealed class PlayerHeightCalculationService
 {
-    private readonly delegate* unmanaged[Stdcall]<CharacterUtility*, byte, byte, byte, byte, float> _calculateHeight;
+    private readonly unsafe delegate* unmanaged[Stdcall]<CharacterUtility*, byte, byte, byte, byte, float> _calculateHeight;
+    private readonly IFramework _framework;
+    private readonly ConcurrentDictionary<HeightCalculationKey, float> _calculatedHeights = [];
+    private readonly bool _isAvailable;
 
-    public PlayerHeightCalculationService(ILogger<PlayerHeightCalculationService> logger, ISigScanner sigScanner)
+    public unsafe PlayerHeightCalculationService(
+        ILogger<PlayerHeightCalculationService> logger,
+        ISigScanner sigScanner,
+        IFramework framework)
     {
+        _framework = framework;
         try
         {
             var address = sigScanner.ScanText(Sigs.CalculateHeight);
             _calculateHeight = (delegate* unmanaged[Stdcall]<CharacterUtility*, byte, byte, byte, byte, float>)address;
+            _isAvailable = address != nint.Zero;
         }
         catch (Exception ex)
         {
@@ -23,35 +32,83 @@ public unsafe sealed class PlayerHeightCalculationService
         }
     }
 
-    internal bool TryCalculateVanillaHeightCentimeters(
+    internal Task<float?> CalculateVanillaHeightCentimetersAsync(
         SubRace subRace,
         Gender gender,
         int heightSlider,
         byte bodyType,
-        out float heightCentimeters)
+        CancellationToken cancellationToken)
     {
-        heightCentimeters = 0f;
-        if (_calculateHeight == null
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_isAvailable
             || subRace is < SubRace.Midlander or > SubRace.Veena
             || gender is not (Gender.Male or Gender.Female))
         {
-            return false;
+            return Task.FromResult<float?>(null);
+        }
+
+        var key = new HeightCalculationKey(
+            subRace,
+            gender,
+            (byte)Math.Clamp(heightSlider, 0, 100),
+            bodyType);
+        if (_calculatedHeights.TryGetValue(key, out var cachedHeight))
+        {
+            return Task.FromResult<float?>(cachedHeight);
+        }
+
+        return CalculateVanillaHeightCentimetersOnFrameworkAsync(key, cancellationToken);
+    }
+
+    private Task<float?> CalculateVanillaHeightCentimetersOnFrameworkAsync(
+        HeightCalculationKey key,
+        CancellationToken cancellationToken)
+        => _framework.RunOnTick(
+            () => CalculateVanillaHeightCentimetersOnFramework(key),
+            cancellationToken: cancellationToken);
+
+    private unsafe float? CalculateVanillaHeightCentimetersOnFramework(HeightCalculationKey key)
+    {
+        if (_calculatedHeights.TryGetValue(key, out var cachedHeight))
+        {
+            return cachedHeight;
+        }
+
+        if (!_framework.IsInFrameworkUpdateThread)
+        {
+            return null;
         }
 
         var utility = CharacterUtility.Instance();
         if (utility == null)
         {
-            return false;
+            return null;
         }
 
-        var height = (byte)Math.Clamp(heightSlider, 0, 100);
-        var meters = _calculateHeight(utility, height, (byte)subRace, gender.ToGameByte(), bodyType);
+        var meters = _calculateHeight(
+            utility,
+            key.HeightSlider,
+            (byte)key.SubRace,
+            key.Gender.ToGameByte(),
+            key.BodyType);
         if (!float.IsFinite(meters) || meters <= 0f)
         {
-            return false;
+            return null;
         }
 
-        heightCentimeters = meters * 100f;
-        return true;
+        var centimeters = meters * 100f;
+        if (!float.IsFinite(centimeters) || centimeters <= 0f)
+        {
+            return null;
+        }
+
+        _calculatedHeights.TryAdd(key, centimeters);
+        return centimeters;
     }
+
+    private readonly record struct HeightCalculationKey(
+        SubRace SubRace,
+        Gender Gender,
+        byte HeightSlider,
+        byte BodyType);
 }

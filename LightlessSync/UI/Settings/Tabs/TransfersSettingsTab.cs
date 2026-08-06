@@ -483,7 +483,7 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Shows a separate transfer window with the current progress of outstanding downloads.",
-            "W = waiting for slot, Q = queued on server, P = downloading, D = decompressing, C = completed.");
+            "The upper progress bar shows download status. The bottom progress bar shows files ready to apply after processing.");
 
         using (ImRaii.Disabled(!showTransferWindow))
         {

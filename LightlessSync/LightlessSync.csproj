@@ -161,11 +161,10 @@
     <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.2" />
   </ItemGroup>
 
+  <Target Name="CopyCompactorWorker" AfterTargets="Build">
   <ItemGroup>
     <CompactorWorkerFiles Include="..\LightlessCompactorWorker\bin\$(Configuration)\net10.0\*.*" />
   </ItemGroup>
-
-  <Target Name="CopyCompactorWorker" AfterTargets="Build">
     <Copy SourceFiles="@(CompactorWorkerFiles)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
   </Target>
 

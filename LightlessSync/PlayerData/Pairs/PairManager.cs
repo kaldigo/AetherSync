@@ -20,6 +20,7 @@ using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Threading.Channels;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -286,6 +287,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly Lock _lastAddedUserLock = new();
     private readonly Lock _snapshotRefreshTaskLock = new();
     private readonly CancellationTokenSource _snapshotRefreshCts = new();
+    private readonly CancellationTokenSource _heightThresholdPolicyCts = new();
+    private readonly Channel<byte> _heightThresholdPolicySignal = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropWrite,
+        });
     private readonly PairSessionCleanupCoordinator _sessionCleanup = new();
     private readonly PairRevocationCleanupCoordinator _revocationCleanup;
     private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
@@ -297,6 +306,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private long _lastAddedUserSequence;
     private long _snapshotRefreshVersion;
     private Task? _snapshotRefreshTask;
+    private readonly Task _heightThresholdPolicyTask;
     private int _snapshotRefreshScheduled;
     private int _pendingGroupCollectionChanged;
 
@@ -305,6 +315,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private static readonly TimeSpan RuntimeIdleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RuntimeUnrenderedIdleTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
+    private static readonly TimeSpan HeightThresholdPolicyReevaluationDelay = TimeSpan.FromMilliseconds(500);
     private const int BootstrapPreparationParallelism = 4;
     private const int PairCleanupParallelism = 4;
     private const int RuntimeActivationsPerDelayedUpdate = 2;
@@ -330,8 +341,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         _revocationCleanup = new PairRevocationCleanupCoordinator(logger, PairCleanupParallelism);
 
         SubscribeMediatorMessages();
-
         _registryState = CreateEmptyRegistryState();
+        _heightThresholdPolicyTask = ProcessHeightThresholdPolicyChangesAsync(_heightThresholdPolicyCts.Token);
 
         _contextMenu.OnMenuOpened += DalamudContextMenuOnMenuOpened;
     }
@@ -349,6 +360,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<DrawObjectUnlinkedMessage>(this, msg => TryReleasePairRuntimeByAddress(msg.GameObject));
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => HandleDelayedFrameworkUpdate());
+        Mediator.Subscribe<HeightThresholdPolicyChangedMessage>(this, _ => QueueHeightThresholdPolicyReevaluation());
         SubscribeRuntimeMessages();
     }
 
@@ -381,6 +393,65 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ProcessQueuedRuntimeActivations();
         CleanupIdlePairRuntime();
         RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
+    }
+
+    private void QueueHeightThresholdPolicyReevaluation()
+        => _heightThresholdPolicySignal.Writer.TryWrite(0);
+
+    private async Task ProcessHeightThresholdPolicyChangesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await _heightThresholdPolicySignal.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (_heightThresholdPolicySignal.Reader.TryRead(out _))
+                {
+                }
+
+                await Task.Delay(HeightThresholdPolicyReevaluationDelay, cancellationToken).ConfigureAwait(false);
+                if (_heightThresholdPolicySignal.Reader.TryPeek(out _))
+                {
+                    continue;
+                }
+
+                foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_heightThresholdPolicySignal.Reader.TryPeek(out _))
+                    {
+                        break;
+                    }
+
+                    if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+                    {
+                        continue;
+                    }
+
+                    using (lease)
+                    {
+                        try
+                        {
+                            await handler.RouteHeightThresholdPolicyChangedAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogWarning(ex, "Failed to reevaluate height threshold for {uid}", pair.UserData.UID);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to reevaluate active pair height thresholds");
+        }
     }
 
     internal PairCollectionView GetCollectionView()
@@ -564,6 +635,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         if (pair is not null)
         {
+            Mediator.Publish(new PairRemovedMessage(pair.UserData));
             _revocationCleanup.Schedule(pair, reason);
         }
     }
@@ -1630,6 +1702,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         base.Dispose(disposing);
 
         _snapshotRefreshCts.Cancel();
+        _heightThresholdPolicySignal.Writer.TryComplete();
+        _heightThresholdPolicyCts.Cancel();
         Task? snapshotRefreshTask;
         lock (_snapshotRefreshTaskLock)
         {
@@ -1644,7 +1718,16 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
         }
 
+        try
+        {
+            _heightThresholdPolicyTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_heightThresholdPolicyCts.IsCancellationRequested)
+        {
+        }
+
         _snapshotRefreshCts.Dispose();
+        _heightThresholdPolicyCts.Dispose();
         _sessionCleanup.Dispose();
         _revocationCleanup.Dispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;

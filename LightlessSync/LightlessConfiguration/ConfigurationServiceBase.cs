@@ -9,9 +9,11 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     private readonly Task _watchTask;
     private DateTime _configLastWriteTime;
     private Lazy<T> _currentConfigInternal;
+    private int _saveDefaultConfigPending;
     private bool _disposed = false;
 
     public event EventHandler? ConfigSave;
+    public event EventHandler? ConfigReload;
 
     protected ConfigurationServiceBase(string configDirectory)
     {
@@ -21,7 +23,19 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     }
 
     public string ConfigurationDirectory { get; init; }
-    public T Current => _currentConfigInternal.Value;
+    public T Current
+    {
+        get
+        {
+            var current = _currentConfigInternal.Value;
+            if (Interlocked.Exchange(ref _saveDefaultConfigPending, 0) != 0)
+            {
+                Save();
+            }
+
+            return current;
+        }
+    }
     public abstract string ConfigurationName { get; }
     public string ConfigurationPath => Path.Combine(ConfigurationDirectory, ConfigurationName);
 
@@ -69,7 +83,7 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         if (config is null)
         {
             config = new T();
-            Save();
+            Interlocked.Exchange(ref _saveDefaultConfigPending, 1);
         }
 
         _configLastWriteTime = GetConfigLastWriteTime();
@@ -144,6 +158,7 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
                 if (lastWriteTime != _configLastWriteTime)
                 {
                     _currentConfigInternal = LazyConfig();
+                    ConfigReload?.Invoke(this, EventArgs.Empty);
                 }
             }
         }

@@ -266,6 +266,21 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     public Dictionary<string, object?>? GetDownloadManagerDiagnostics() => _downloadManager.GetDiagnosticInfo();
     public AnimationValidationSnapshot? LastAnimationValidationSnapshot => _lastAnimationValidationSnapshot;
 
+    public PairHeightThresholdDebugInfo GetHeightThresholdDebugInfo()
+    {
+        var diagnostic = _playerPerformanceService.GetHeightThresholdDiagnostic(GetPrimaryUserDataSafe().UID);
+        return diagnostic is { } value
+            ? new PairHeightThresholdDebugInfo(
+                true,
+                value.Status.ToString(),
+                value.Disposition.ToString(),
+                value.UnavailableReason == PlayerHeightUnavailableReason.None ? null : value.UnavailableReason.ToString(),
+                string.IsNullOrEmpty(value.Details) ? null : value.Details,
+                value.EvaluatedAtUtc,
+                value.InputFingerprint)
+            : PairHeightThresholdDebugInfo.Empty;
+    }
+
     /// <summary>
     /// Captures rendered skeleton data and builds (or rebuilds) the animation validation snapshot.
     /// Called lazily from the debug animation validation explorer UI.
@@ -666,7 +681,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 CreateApplyAssetResolutionSession,
                 RealizeApplyAssetsAsync,
                 PersistDownloadRawSizes,
-                CheckHeightThresholds,
                 CheckDownloadVramThresholds,
                 CheckAppliedThresholdsAsync,
                 (reason, condition) => RecordFailure(reason, condition),
@@ -803,9 +817,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, modApplyState, toDownloadFiles, commitMetrics: false);
     }
 
-    private bool CheckHeightThresholds(CharacterData desiredData)
+    private Task<HeightThresholdCheckOutcome> CheckHeightThresholdsAsync(CharacterData desiredData, CancellationToken cancellationToken)
     {
-        return _playerPerformanceService.CheckHeightUsageThresholds(this, desiredData);
+        return _playerPerformanceService.CheckHeightUsageThresholdsAsync(this, desiredData, cancellationToken);
     }
 
     private Task<bool> CheckAppliedThresholdsAsync(PairModApplyState modApplyState)
@@ -1148,6 +1162,26 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     string IPairPerformanceSubject.PlayerName => PlayerName ?? GetPrimaryAliasOrUidSafe();
 
+    bool IPairPerformanceSubject.IsCurrentHeightThresholdState(string? inputFingerprint)
+    {
+        if (ScheduledForDeletion
+            || IsHandlerDisposing()
+            || !_pair.IsCurrentRuntimeHandler(this)
+            || !_playerDesiredState.HasState)
+        {
+            return false;
+        }
+
+        if (inputFingerprint is null)
+        {
+            return true;
+        }
+
+        var currentFingerprint = PlayerHeightThresholdService.CreateInputFingerprint(
+            _playerDesiredState.CreateCompatibilitySnapshot());
+        return string.Equals(currentFingerprint, inputFingerprint, StringComparison.Ordinal);
+    }
+
     bool IPairPerformanceSubject.ShouldUseOriginalTexture(string hash) => _pair.ShouldUseOriginalTexture(hash);
 
     bool IPairPerformanceSubject.ShouldUseOriginalModel(string hash) => _pair.ShouldUseOriginalModel(hash);
@@ -1367,7 +1401,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return false;
         }
 
-        _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
         _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
         return true;
     }
@@ -1423,12 +1456,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (!string.IsNullOrEmpty(dataHash) && TryApplyCachedMetrics(dataHash))
             {
-                _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
                 _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
                 return;
             }
-
-            _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
 
             if (LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
             {
@@ -2586,6 +2616,18 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         ApplyLastReceivedData(PairApplyIntent.FromForceCustomization(true));
     }
 
+    internal async Task RouteHeightThresholdPolicyChangedAsync(CancellationToken cancellationToken)
+    {
+        if (!_playerDesiredState.HasState)
+        {
+            return;
+        }
+
+        await CheckHeightThresholdsAsync(
+            _playerDesiredState.CreateCompatibilitySnapshot(),
+            cancellationToken).ConfigureAwait(false);
+    }
+
     internal void RouteFrameworkUpdate()
         => FrameworkUpdateCore();
 
@@ -3148,7 +3190,27 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         Task? dispatchedApplicationTask = null;
         try
         {
+            // height payload parsing shares the pair processing limit
             concurrencyLease = await _pairProcessingLimiter.AcquireAsync(operationToken).ConfigureAwait(false);
+            operationToken.ThrowIfCancellationRequested();
+
+            var heightThresholdOutcome = await CheckHeightThresholdsAsync(
+                realization.DesiredData,
+                operationToken).ConfigureAwait(false);
+            if (heightThresholdOutcome == HeightThresholdCheckOutcome.Blocked)
+            {
+                RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
+                RestoreApplyIntent(consumedForceApplyMods);
+                _applyMetricsTracker.RecordDrop(lane, "height threshold auto pause", applicationBase);
+                return;
+            }
+
+            if (heightThresholdOutcome == HeightThresholdCheckOutcome.Obsolete)
+            {
+                RestoreApplyIntent(consumedForceApplyMods);
+                _applyMetricsTracker.RecordDrop(lane, "height threshold check became obsolete", applicationBase);
+                return;
+            }
 
             PairApplyDownloadStageResult downloadStageResult;
             using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Download))

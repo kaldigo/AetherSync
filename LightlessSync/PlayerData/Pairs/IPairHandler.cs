@@ -54,5 +54,6 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     Task SetPaused(bool paused);
     Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
+    PairHeightThresholdDebugInfo GetHeightThresholdDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

@@ -200,6 +200,14 @@ internal sealed class PairRuntimeController
         return true;
     }
 
+    public bool IsCurrentHandler(IPairHandler handler)
+    {
+        var slot = Volatile.Read(ref _currentSlot);
+        return slot is { Ready: true, Retiring: false }
+            && !slot.Initializing
+            && ReferenceEquals(slot.Handler, handler);
+    }
+
     // Called by PairRuntimeLease.Dispose()
     internal void ReleaseLease(object slotToken)
     {

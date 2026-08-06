@@ -372,15 +372,13 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         if (!activeDownloads.Any()) return string.Empty;
 
-        return string.Join("\n", activeDownloads.Select(x => $"• {x.PlayerName}: {FormatDownloadStatus(x)}"));
+        return string.Join("\n", activeDownloads.Select(x => $"- {x.PlayerName}: {FormatDownloadStatus(x)}"));
     }
 
     private static string FormatDownloadStatus((string PlayerName, float Progress, string Status) download)
     {
         return download.Status switch
         {
-            "downloading" => $"{download.Progress:P0}",
-            "decompressing" => "decompressing",
             "queued" => "queued",
             "waiting" => "waiting for slot",
             _ => download.Status
@@ -665,7 +663,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         var notification = new LightlessNotification
         {
             Id = "pair_download_progress",
-            Title = "Downloading Pair Data",
+            Title = "Preparing Pair Data",
             Message = message,
             Type = NotificationType.Download,
             Duration = TimeSpan.FromSeconds(_configService.Current.DownloadNotificationDurationSeconds),

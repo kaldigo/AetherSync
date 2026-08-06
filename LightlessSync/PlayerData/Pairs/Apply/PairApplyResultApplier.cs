@@ -53,7 +53,6 @@ internal sealed class PairApplyResultApplier(
 
             if (shouldRecomputeMetrics)
             {
-                playerPerformanceService.CheckHeightUsageThresholds(performanceSubject, charaData);
                 playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, charaData, new List<DownloadFileTransfer>(), commitMetrics: true);
             }
             else if (performanceMetricsReady)

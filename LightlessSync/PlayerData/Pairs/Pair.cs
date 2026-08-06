@@ -775,6 +775,7 @@ public class Pair
                 handler.MissingInvalidMods,
                 handler.GetApplyMetrics(),
                 handler.GetVisibilityDebugInfo(),
+                handler.GetHeightThresholdDebugInfo(),
                 handler.PenumbraCollectionId,
                 handler.LastKnownObjectIndex,
                 handler.GetDownloadManagerDiagnostics()),
@@ -796,6 +797,9 @@ public class Pair
 
     internal bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
         => _runtime.TryLeaseCachedPlayer(out lease);
+
+    internal bool IsCurrentRuntimeHandler(IPairHandler handler)
+        => _runtime.IsCurrentHandler(handler);
 
 }
 

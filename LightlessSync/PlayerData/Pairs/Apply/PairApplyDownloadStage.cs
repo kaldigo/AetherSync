@@ -38,7 +38,6 @@ internal sealed class PairApplyDownloadStage(
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
         Func<PairAssetResolutionSession, CancellationToken, Task<PairAssetResolutionResult>> RealizePendingAssets,
         Action<IEnumerable<DownloadFileTransfer>> PersistDownloadRawSizes,
-        Func<CharacterData, bool> CheckHeightThresholds,
         Func<PairModApplyState, List<DownloadFileTransfer>, bool> CheckVramThresholds,
         Func<PairModApplyState, Task<bool>> CheckPerformanceThresholds,
         Action<string, string> RecordFailure,
@@ -60,13 +59,6 @@ internal sealed class PairApplyDownloadStage(
         var downloadToken = request.DownloadToken;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
-
-        if (!runtime.CheckHeightThresholds(realization.DesiredData))
-        {
-            runtime.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
-            runtime.RestoreApplyIntent(consumedForceApplyMods);
-            return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
-        }
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
