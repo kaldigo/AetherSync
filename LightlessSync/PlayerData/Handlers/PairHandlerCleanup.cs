@@ -447,6 +447,15 @@ internal sealed partial class PairHandler
                 return;
             }
 
+            var address = await ResolveCleanupAddressAsync(cleanup, cancellationToken).ConfigureAwait(false);
+            if (address != nint.Zero && owner._ipcManager.Heels.APIAvailable)
+            {
+                await TryCleanupStepAsync(
+                    "heels offset",
+                    () => owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             if (!string.IsNullOrEmpty(cleanup.Name) && owner._ipcManager.Glamourer.APIAvailable)
             {
                 await TryCleanupStepAsync(
@@ -490,7 +499,6 @@ internal sealed partial class PairHandler
                 }
             }
 
-            var address = await ResolveCleanupAddressAsync(cleanup, cancellationToken).ConfigureAwait(false);
             if (address == nint.Zero)
             {
                 return;
@@ -501,14 +509,6 @@ internal sealed partial class PairHandler
                 await TryCleanupStepAsync(
                     "player Customize+ state",
                     () => owner._ipcManager.CustomizePlus.RevertAsync(address, cancellationToken),
-                    cancellationToken).ConfigureAwait(false);
-            }
-
-            if (owner._ipcManager.Heels.APIAvailable)
-            {
-                await TryCleanupStepAsync(
-                    "heels offset",
-                    () => owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address, cancellationToken),
                     cancellationToken).ConfigureAwait(false);
             }
 

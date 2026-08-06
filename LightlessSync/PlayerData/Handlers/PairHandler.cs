@@ -2151,19 +2151,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "before Glamourer revert", cancelToken).ConfigureAwait(false))
             return await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
 
+        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address, cancelToken).ConfigureAwait(false);
+
         await PairVisualApplyHelper
             .ApplyGlamourerOrRevertAsync(Logger, _ipcManager, tempHandler, null, applicationId, cancelToken)
             .ConfigureAwait(false);
         reverted = true;
         if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after Glamourer revert", cancelToken).ConfigureAwait(false))
-        {
-            var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
-            return reverted || customizeReverted;
-        }
-
-        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address, cancelToken).ConfigureAwait(false);
-        reverted = true;
-        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after Heels revert", cancelToken).ConfigureAwait(false))
         {
             var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
             return reverted || customizeReverted;
