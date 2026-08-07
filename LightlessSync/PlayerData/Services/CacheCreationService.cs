@@ -409,7 +409,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         Logger.LogDebug("Received Penumbra state change, rebuilding outbound paths and manipulations");
         RequestImmediateStateUpdate(
             "penumbra state change",
-            RefreshPenumbraStateAsync);
+            RefreshPenumbraStateAsync,
+            [.. _playerRelatedObjects.Keys]);
     }
 
     private void HandleFrameworkUpdate()
