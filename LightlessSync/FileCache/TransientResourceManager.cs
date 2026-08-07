@@ -694,7 +694,7 @@ public sealed class TransientResourceManager : DisposableMediatorSubscriberBase
     {
         try
         {
-            var handler = await _gameObjectHandlerFactory.Create(
+            var handler = await _gameObjectHandlerFactory.CreateAsync(
                 kind,
                 () =>
                 {

@@ -51,10 +51,12 @@ public sealed class IpcCallerCustomize : IpcServiceBase
             cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<Guid?> SetBodyScaleAsync(nint character, string scale)
+    public async Task<Guid?> SetBodyScaleAsync(nint character, string scale, CancellationToken cancellationToken = default)
     {
         if (!APIAvailable) return null;
-        return await _dalamudUtil.RunOnFrameworkThread(() => SetBodyScaleOnFrameworkThread(character, scale)).ConfigureAwait(false);
+        return await _dalamudUtil.RunOnFrameworkThread(
+            () => SetBodyScaleOnFrameworkThread(character, scale),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task RevertByIdAsync(Guid? profileId, CancellationToken cancellationToken = default)

@@ -14,7 +14,8 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     private readonly IDalamudPluginInterface _pi;
     private readonly CharaDataManager _charaDataManager;
     private readonly List<IpcRegister> _ipcRegisters = [];
-    private readonly List<GameObjectHandler> _activeGameObjectHandlers = [];
+    private readonly Lock _handlerLock = new();
+    private readonly HashSet<GameObjectHandler> _activeGameObjectHandlers = [];
 
     public LightlessMediator Mediator { get; init; }
 
@@ -29,12 +30,18 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
         Mediator.Subscribe<GameObjectHandlerCreatedMessage>(this, (msg) =>
         {
             if (msg.IsPlayerRelated) return;
-            _activeGameObjectHandlers.Add(msg.GameObjectHandler);
+            lock (_handlerLock)
+            {
+                _activeGameObjectHandlers.Add(msg.GameObjectHandler);
+            }
         });
         Mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, (msg) =>
         {
             if (msg.IsPlayerRelated) return;
-            _activeGameObjectHandlers.Remove(msg.GameObjectHandler);
+            lock (_handlerLock)
+            {
+                _activeGameObjectHandlers.Remove(msg.GameObjectHandler);
+            }
         });
     }
 
@@ -56,33 +63,52 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
             register.Dispose();
         }
         _ipcRegisters.Clear();
+        lock (_handlerLock)
+        {
+            _activeGameObjectHandlers.Clear();
+        }
         Mediator.UnsubscribeAll(this);
         return Task.CompletedTask;
     }
 
     private async Task<bool> LoadMcdfAsync(string path, IGameObject target)
     {
-        await ApplyFileAsync(path, target).ConfigureAwait(false);
+        await ApplyFileAsync(path, target.Address).ConfigureAwait(false);
 
         return true;
     }
 
     private bool LoadMcdf(string path, IGameObject target)
     {
-        _ = Task.Run(async () => await ApplyFileAsync(path, target).ConfigureAwait(false)).ConfigureAwait(false);
+        var address = target.Address;
+        _ = Task.Run(() => ApplyFileAsync(path, address));
 
         return true;
     }
 
-    private async Task ApplyFileAsync(string path, IGameObject target)
+    private async Task ApplyFileAsync(string path, nint address)
     {
         _charaDataManager.LoadMcdf(path);
         await (_charaDataManager.LoadedMcdfHeader ?? Task.CompletedTask).ConfigureAwait(false);
-        await _charaDataManager.McdfApplyToTargetAsync(target.Address).ConfigureAwait(false);
+        await _charaDataManager.McdfApplyToTargetAsync(address).ConfigureAwait(false);
     }
 
     private List<nint> GetHandledAddresses()
-        => _activeGameObjectHandlers.Where(g => g.Address != nint.Zero).Select(g => g.Address).Distinct().ToList();
+    {
+        lock (_handlerLock)
+        {
+            HashSet<nint> addresses = [];
+            foreach (var handler in _activeGameObjectHandlers)
+            {
+                if (handler.Address != nint.Zero)
+                {
+                    addresses.Add(handler.Address);
+                }
+            }
+
+            return [.. addresses];
+        }
+    }
 
     private IpcRegister RegisterFunc(string label, Func<List<nint>> handler)
     {

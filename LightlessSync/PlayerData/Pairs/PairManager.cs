@@ -14,10 +14,13 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
+using LightlessSync.Services.TemporarySync;
 using LightlessSync.Utils;
+using LightlessSync.UtilsEnum.Enum;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Threading.Channels;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -45,6 +48,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private sealed record BootstrapCommitResult(
         List<Pair> PairsToFlush,
         List<Pair> PairsToFinalizeOffline,
+        List<Pair> PairsToRevoke,
         List<(Pair Pair, OnlineUserIdentDto OnlinePair)> OnlinePairs,
         List<string> MissingOnlinePairUids);
 
@@ -59,8 +63,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         public static PendingPresenceState CreateOffline()
             => new(null, false, false);
     }
-
-    private sealed record RetiredPair(Pair Pair, DateTime ExpiresAt);
 
     private sealed class PairRuntimeRegistry
     {
@@ -285,16 +287,26 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private readonly Lock _lastAddedUserLock = new();
     private readonly Lock _snapshotRefreshTaskLock = new();
     private readonly CancellationTokenSource _snapshotRefreshCts = new();
+    private readonly CancellationTokenSource _heightThresholdPolicyCts = new();
+    private readonly Channel<byte> _heightThresholdPolicySignal = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropWrite,
+        });
+    private readonly PairSessionCleanupCoordinator _sessionCleanup = new();
+    private readonly PairRevocationCleanupCoordinator _revocationCleanup;
     private readonly ConcurrentQueue<string> _pendingFrameworkRuntimeActivations = new();
     private readonly ConcurrentDictionary<string, byte> _pendingFrameworkRuntimeActivationSet = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingPresenceState> _pendingPresenceByUid = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, RetiredPair> _retiredPairsByUid = new(StringComparer.Ordinal);
     private bool _bufferOnlineDuringBootstrap;
     private PairRegistryState _registryState;
     private Pair? _lastAddedUser;
     private long _lastAddedUserSequence;
     private long _snapshotRefreshVersion;
     private Task? _snapshotRefreshTask;
+    private readonly Task _heightThresholdPolicyTask;
     private int _snapshotRefreshScheduled;
     private int _pendingGroupCollectionChanged;
 
@@ -303,8 +315,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private static readonly TimeSpan RuntimeIdleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RuntimeUnrenderedIdleTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SnapshotRefreshDebounceDelay = TimeSpan.FromMilliseconds(33);
+    private static readonly TimeSpan HeightThresholdPolicyReevaluationDelay = TimeSpan.FromMilliseconds(500);
     private const int BootstrapPreparationParallelism = 4;
-    private const int DisconnectOfflineParallelism = 4;
+    private const int PairCleanupParallelism = 4;
     private const int RuntimeActivationsPerDelayedUpdate = 2;
     private static readonly int ReapplyParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8);
 
@@ -325,17 +338,18 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         _actorObjectService = actorObjectService;
         _contextMenu = contextMenu;
         _blacklist = blacklist;
+        _revocationCleanup = new PairRevocationCleanupCoordinator(logger, PairCleanupParallelism);
 
         SubscribeMediatorMessages();
-
         _registryState = CreateEmptyRegistryState();
+        _heightThresholdPolicyTask = ProcessHeightThresholdPolicyChangesAsync(_heightThresholdPolicyCts.Token);
 
         _contextMenu.OnMenuOpened += DalamudContextMenuOnMenuOpened;
     }
 
     private void SubscribeMediatorMessages()
     {
-        Mediator.Subscribe<DisconnectedMessage>(this, _ => MarkAllPairsOffline());
+        Mediator.Subscribe<DisconnectedMessage>(this, HandleSessionUnavailable);
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<GlobalModFilterChangedMessage>(this, _ => QueueReapplyPairData());
         Mediator.Subscribe<ActorAddressTrackedMessage>(this, HandleActorAddressTracked);
@@ -346,6 +360,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<DrawObjectUnlinkedMessage>(this, msg => TryReleasePairRuntimeByAddress(msg.GameObject));
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ => HandleFrameworkUpdate());
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ => HandleDelayedFrameworkUpdate());
+        Mediator.Subscribe<HeightThresholdPolicyChangedMessage>(this, _ => QueueHeightThresholdPolicyReevaluation());
         SubscribeRuntimeMessages();
     }
 
@@ -363,9 +378,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         Mediator.Subscribe<CutsceneEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
         Mediator.Subscribe<GposeStartMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteDisableSync()));
         Mediator.Subscribe<GposeEndMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteEnableSync()));
-        Mediator.Subscribe<HonorificReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteHonorificReady()));
-        Mediator.Subscribe<MoodlesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteMoodlesReady()));
-        Mediator.Subscribe<PetNamesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RoutePetNamesReady()));
+        Mediator.Subscribe<HonorificReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
+        Mediator.Subscribe<MoodlesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
+        Mediator.Subscribe<PetNamesReadyMessage>(this, _ => RouteActivePairHandlers(static handler => handler.RouteCustomizationServiceReady()));
     }
 
     private void HandleFrameworkUpdate()
@@ -378,6 +393,65 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ProcessQueuedRuntimeActivations();
         CleanupIdlePairRuntime();
         RouteActivePairHandlers(static handler => handler.RouteDelayedFrameworkUpdate());
+    }
+
+    private void QueueHeightThresholdPolicyReevaluation()
+        => _heightThresholdPolicySignal.Writer.TryWrite(0);
+
+    private async Task ProcessHeightThresholdPolicyChangesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await _heightThresholdPolicySignal.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (_heightThresholdPolicySignal.Reader.TryRead(out _))
+                {
+                }
+
+                await Task.Delay(HeightThresholdPolicyReevaluationDelay, cancellationToken).ConfigureAwait(false);
+                if (_heightThresholdPolicySignal.Reader.TryPeek(out _))
+                {
+                    continue;
+                }
+
+                foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_heightThresholdPolicySignal.Reader.TryPeek(out _))
+                    {
+                        break;
+                    }
+
+                    if (!TryLeaseActiveHandler(pair, out var lease, out var handler))
+                    {
+                        continue;
+                    }
+
+                    using (lease)
+                    {
+                        try
+                        {
+                            await handler.RouteHeightThresholdPolicyChangedAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogWarning(ex, "Failed to reevaluate height threshold for {uid}", pair.UserData.UID);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to reevaluate active pair height thresholds");
+        }
     }
 
     internal PairCollectionView GetCollectionView()
@@ -433,17 +507,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         lock (_registryStateLock)
         {
-            return
-            [
-                .. _registryState.AllPairs,
-                .. _retiredPairsByUid.Values.Select(static retired => retired.Pair),
-            ];
+            return [.. _registryState.AllPairs];
         }
     }
 
     internal async Task ClearAllPairRuntimeDataAsync(string reason, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+
+        await WaitForPendingRuntimeCleanupAsync(cancellationToken).ConfigureAwait(false);
 
         ClearPendingSyncWork();
         ClearRuntimeIndexes();
@@ -456,18 +528,97 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             return;
         }
 
+        await CleanupPairRuntimesAsync(
+            pairs,
+            reason,
+            static (pair, cleanupReason, token) => pair.ClearRuntimeDataAsync(cleanupReason, token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task WaitForPendingRuntimeCleanupAsync(CancellationToken cancellationToken)
+    {
+        await _sessionCleanup.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _revocationCleanup.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void HandleSessionUnavailable(DisconnectedMessage message)
+    {
+        if (message.Reason == ConnectionDisconnectReason.PluginUnload)
+        {
+            return;
+        }
+
+        ReconcileTemporaryPairs([], TemporarySyncChangeReason.SessionEnded);
+        var pairs = PreparePairsForSessionCleanup();
+        _sessionCleanup.Start(token => CleanupSessionRuntimesAsync(pairs, token));
+    }
+
+    private Pair[] PreparePairsForSessionCleanup()
+    {
+        ClearRuntimeIndexes();
+        ClearPendingPresenceStates();
+        ClearQueuedRuntimeActivations();
+
+        var pairs = SnapshotPairsForRuntimeCleanup()
+            .DistinctBy(static pair => pair.UserData.UID)
+            .ToArray();
+        foreach (var pair in pairs)
+        {
+            pair.MarkSessionUnavailable();
+            pair.ClearReceivedCharacterData();
+            Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
+        }
+
+        ScheduleCollectionRefreshNotifications();
+        return pairs;
+    }
+
+    private async Task CleanupSessionRuntimesAsync(IReadOnlyList<Pair> pairs, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (pairs.Count == 0)
+            {
+                return;
+            }
+
+            await CleanupPairRuntimesAsync(
+                pairs,
+                "service disconnect",
+                static (pair, cleanupReason, token) => pair.ClearRuntimeDataAsync(cleanupReason, token),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed cleaning up pair runtimes after service disconnect");
+        }
+        finally
+        {
+            ScheduleCollectionRefreshNotifications();
+        }
+    }
+
+    private async Task CleanupPairRuntimesAsync(
+        IReadOnlyList<Pair> pairs,
+        string reason,
+        Func<Pair, string, CancellationToken, Task> cleanup,
+        CancellationToken cancellationToken)
+    {
         await Parallel.ForEachAsync(
             pairs,
             new ParallelOptions
             {
-                MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairs.Length),
+                MaxDegreeOfParallelism = Math.Min(PairCleanupParallelism, pairs.Count),
                 CancellationToken = cancellationToken,
             },
             async (pair, token) =>
             {
                 try
                 {
-                    await pair.ClearRuntimeDataAsync(reason, token).ConfigureAwait(false);
+                    await cleanup(pair, reason, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -478,6 +629,28 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     Logger.LogWarning(ex, "Failed cleaning up pair runtime for {uid} during {reason}", pair.UserData.UID, reason);
                 }
             }).ConfigureAwait(false);
+    }
+
+    private void ScheduleRevocationCleanup(Pair? pair, string reason)
+    {
+        if (pair is not null)
+        {
+            Mediator.Publish(new PairRemovedMessage(pair.UserData));
+            _revocationCleanup.Schedule(pair, reason);
+        }
+    }
+
+    private void ScheduleRevocationCleanup(IEnumerable<Pair>? pairs, string reason)
+    {
+        if (pairs is null)
+        {
+            return;
+        }
+
+        foreach (Pair pair in pairs)
+        {
+            ScheduleRevocationCleanup(pair, reason);
+        }
     }
 
     private bool ContainsPair(UserData user)
@@ -538,7 +711,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             if (!ContainsPair(dto.User))
             {
-                pairToFlush = RestoreOrCreatePairUnsafe(new UserFullPairDto(
+                pairToFlush = CreatePairUnsafe(new UserFullPairDto(
                     dto.User,
                     IndividualPairStatus.None,
                     [dto.Group.GID],
@@ -641,6 +814,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     {
         var pairsToFlush = new List<Pair>(preparation.UserPairsByUid.Count);
         var pairsToFinalizeOffline = new List<Pair>();
+        var pairsToRevoke = new List<Pair>();
         var onlinePairs = new List<(Pair Pair, OnlineUserIdentDto OnlinePair)>(preparation.OnlineByUid.Count);
         var missingOnlinePairUids = new List<string>();
         var offlineUids = new HashSet<string>(StringComparer.Ordinal);
@@ -668,7 +842,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 }
 
                 preparation.PreparedPairsByUid.TryGetValue(userPair.User.UID, out var preparedPair);
-                Pair createdPair = RestoreOrCreatePairUnsafe(userPair, preparedPair);
+                Pair createdPair = CreatePairUnsafe(userPair, preparedPair);
 
                 nextPairsByUid[userPair.User.UID] = createdPair;
                 pairsToFlush.Add(createdPair);
@@ -694,8 +868,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 }
 
                 _runtimeRegistry.MarkOffline(pair, pair.Ident);
-                RetainDisconnectedPairUnsafe(pair);
-                AddOfflinePair(pair);
+                pairsToRevoke.Add(pair);
                 ClearLastAddedUserUnsafe(removedUid);
 
                 foreach (var group in nextGroupsByGid.Values)
@@ -729,7 +902,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
-        return new(pairsToFlush, pairsToFinalizeOffline, onlinePairs, missingOnlinePairUids);
+        return new(pairsToFlush, pairsToFinalizeOffline, pairsToRevoke, onlinePairs, missingOnlinePairUids);
 
         void AddOfflinePair(Pair pair)
         {
@@ -751,6 +924,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         foreach (var pair in commitResult.PairsToFinalizeOffline)
         {
             pair.MarkOffline();
+        }
+
+        foreach (var pair in commitResult.PairsToRevoke)
+        {
+            ScheduleRevocationCleanup(pair, "pair removed by connection snapshot");
         }
 
         List<Pair>? onlineRegisteredPairs = null;
@@ -829,7 +1007,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             shouldFlushPending = !ContainsPair(dto.User);
             if (shouldFlushPending)
             {
-                pair = RestoreOrCreatePairUnsafe(new UserFullPairDto(
+                pair = CreatePairUnsafe(new UserFullPairDto(
                     dto.User,
                     dto.IndividualPairStatus,
                     [],
@@ -896,6 +1074,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         bool temporaryStateChanged = false;
         bool effectivePermissionsChanged = false;
         bool userDataChanged = false;
+        Pair? revokedPair = null;
         bool wasEffectivelyPaused = false;
         bool effectivePaused = false;
         lock (_registryStateLock)
@@ -907,7 +1086,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     return;
                 }
 
-                pair = RestoreOrCreatePairUnsafe(new UserFullPairDto(
+                pair = CreatePairUnsafe(new UserFullPairDto(
                     dto.User.User,
                     IndividualPairStatus.None,
                     [],
@@ -938,7 +1117,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                     || previousOtherPermissions != pair.UserPair.OtherPermissions;
                 if (!pair.HasAnyConnection())
                 {
-                    RetireDisconnectedPairUnsafe(pair);
+                    RevokeDisconnectedPairUnsafe(pair);
+                    revokedPair = pair;
                     removed = true;
                 }
             }
@@ -951,6 +1131,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (removed)
         {
+            ScheduleRevocationCleanup(revokedPair, "temporary pairing revoked");
             ScheduleCollectionRefreshNotifications();
             return;
         }
@@ -1053,16 +1234,17 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     public void MarkAllPairsOffline()
     {
         Logger.LogDebug("Marking all pairs offline");
-        var pairs = SnapshotPairs();
-        var pairsToOffline = pairs
+        var activePairs = SnapshotPairs();
+        var pairsToOffline = activePairs
             .Where(static pair => pair.IsOnline || pair.HasCachedPlayer)
             .ToArray();
 
         ClearRuntimeIndexes();
         ClearPendingPresenceStates();
 
-        foreach (var pair in pairs)
+        foreach (var pair in SnapshotPairsForRuntimeCleanup().DistinctBy(static pair => pair.UserData.UID))
         {
+            pair.ClearReceivedCharacterData();
             Mediator.Publish(new ClearProfileUserDataMessage(pair.UserData));
         }
 
@@ -1074,7 +1256,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             Parallel.ForEach(
                 pairsToOffline,
-                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(DisconnectOfflineParallelism, pairsToOffline.Length) },
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(PairCleanupParallelism, pairsToOffline.Length) },
                 pair => pair.MarkOffline());
         }
 
@@ -1142,6 +1324,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     public void RemoveGroup(GroupData data)
     {
+        List<Pair>? revokedPairs = null;
         lock (_registryStateLock)
         {
             RemoveGroupFromRegistryStateUnsafe(data.GID);
@@ -1157,7 +1340,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
                 if (!pair.HasAnyConnection())
                 {
-                    RetireDisconnectedPairUnsafe(pair);
+                    RevokeDisconnectedPairUnsafe(pair);
+                    (revokedPairs ??= []).Add(pair);
                 }
                 else
                 {
@@ -1166,12 +1350,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
+        ScheduleRevocationCleanup(revokedPairs, "last group pairing removed");
+
         ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
     public void RemoveGroupPair(GroupPairDto dto)
     {
         var shouldRemovePairUserInfo = true;
+        Pair? revokedPair = null;
         lock (_registryStateLock)
         {
             if (TryGetPair(dto.User, out var pair))
@@ -1182,7 +1369,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 {
                     if (!pair.HasAnyConnection())
                     {
-                        RetireDisconnectedPairUnsafe(pair);
+                        RevokeDisconnectedPairUnsafe(pair);
+                        revokedPair = pair;
                     }
                     else
                     {
@@ -1201,11 +1389,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
+        ScheduleRevocationCleanup(revokedPair, "last group pairing removed");
+
         ScheduleCollectionRefreshNotifications(groupChanged: true);
     }
 
     public void RemoveUserPair(UserDto dto)
     {
+        Pair? revokedPair = null;
         lock (_registryStateLock)
         {
             if (TryGetPair(dto.User, out var pair))
@@ -1215,7 +1406,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 pair.SetPersistentIndividualStatus(IndividualPairStatus.None);
                 if (!pair.HasAnyConnection())
                 {
-                    RetireDisconnectedPairUnsafe(pair);
+                    RevokeDisconnectedPairUnsafe(pair);
+                    revokedPair = pair;
                 }
                 else
                 {
@@ -1224,7 +1416,49 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             }
         }
 
+        ScheduleRevocationCleanup(revokedPair, "last direct pairing removed");
+
         ScheduleCollectionRefreshNotifications();
+    }
+
+    /// <summary> replaces all locally known temporary relationships with one server snapshot </summary>
+    internal void ReconcileTemporaryPairs(IReadOnlyList<TemporarySyncPairDto> pairs)
+        => ReconcileTemporaryPairs(pairs, TemporarySyncChangeReason.Snapshot);
+
+    private void ReconcileTemporaryPairs(
+        IReadOnlyList<TemporarySyncPairDto> pairs,
+        TemporarySyncChangeReason missingPairReason)
+    {
+        ArgumentNullException.ThrowIfNull(pairs);
+
+        TemporarySyncPairSnapshot snapshot;
+        Pair[] missingPairs;
+        lock (_registryStateLock)
+        {
+            snapshot = TemporarySyncPairSnapshot.Create(
+                pairs,
+                _registryState.AllPairs
+                    .Where(static pair => pair.HasTemporaryConnection)
+                    .Select(static pair => pair.UserData.UID));
+            missingPairs = _registryState.AllPairs
+                .Where(pair => snapshot.MissingUids.Contains(pair.UserData.UID))
+                .ToArray();
+        }
+
+        foreach (Pair missingPair in missingPairs)
+        {
+            UpdateTemporaryPair(new TemporarySyncPairDto(
+                new OnlineUserIdentDto(missingPair.UserData, string.Empty, null),
+                TemporarySyncSource.None,
+                missingPair.UserPair.OwnPermissions,
+                missingPair.UserPair.OtherPermissions,
+                missingPairReason));
+        }
+
+        foreach (TemporarySyncPairDto pair in snapshot.Pairs)
+        {
+            UpdateTemporaryPair(pair);
+        }
     }
 
     private void ApplyOnlineState(Pair pair, OnlineUserIdentDto dto, bool sendNotification)
@@ -1448,18 +1682,19 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     public bool RemovePairCompletely(string userUid)
     {
-        bool removed;
+        Pair? revokedPair;
         lock (_registryStateLock)
         {
-            removed = RemovePairCompletelyUnsafe(userUid);
+            revokedPair = RemovePairCompletelyUnsafe(userUid);
         }
 
-        if (removed)
+        if (revokedPair is not null)
         {
+            ScheduleRevocationCleanup(revokedPair, "pair removed completely");
             ScheduleCollectionRefreshNotifications(groupChanged: true);
         }
 
-        return removed;
+        return revokedPair is not null;
     }
 
     protected override void Dispose(bool disposing)
@@ -1467,6 +1702,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         base.Dispose(disposing);
 
         _snapshotRefreshCts.Cancel();
+        _heightThresholdPolicySignal.Writer.TryComplete();
+        _heightThresholdPolicyCts.Cancel();
         Task? snapshotRefreshTask;
         lock (_snapshotRefreshTaskLock)
         {
@@ -1481,13 +1718,20 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
         }
 
+        try
+        {
+            _heightThresholdPolicyTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (_heightThresholdPolicyCts.IsCancellationRequested)
+        {
+        }
+
         _snapshotRefreshCts.Dispose();
+        _heightThresholdPolicyCts.Dispose();
+        _sessionCleanup.Dispose();
+        _revocationCleanup.Dispose();
         _contextMenu.OnMenuOpened -= DalamudContextMenuOnMenuOpened;
         DisposePairs();
-        lock (_registryStateLock)
-        {
-            _retiredPairsByUid.Clear();
-        }
     }
 
     private void DalamudContextMenuOnMenuOpened(IMenuOpenedArgs args)
@@ -1897,31 +2141,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         ReplaceRegistryStateUnsafe(new(pairsByUid, allPairs, directPairs, groupPairs, pairsWithGroups, groupsByGid));
     }
 
-    private Pair RestoreOrCreatePairUnsafe(UserFullPairDto userPair, Pair? preparedPair = null)
-    {
-        if (_retiredPairsByUid.Remove(userPair.User.UID, out var retiredPair)
-            && retiredPair.ExpiresAt > DateTime.UtcNow)
-        {
-            Logger.LogDebug("Restoring recently disconnected pair {uid}", userPair.User.UID);
-            retiredPair.Pair.UpdatePersistentPair(userPair);
-            return retiredPair.Pair;
-        }
+    private Pair CreatePairUnsafe(UserFullPairDto userPair, Pair? preparedPair = null)
+        => preparedPair ?? _pairFactory.Create(userPair);
 
-        return preparedPair ?? _pairFactory.Create(userPair);
-    }
-
-    private void RetireDisconnectedPairUnsafe(Pair pair)
+    private void RevokeDisconnectedPairUnsafe(Pair pair)
     {
         MarkPairOfflineInternal(pair);
         RemovePairFromRegistryStateUnsafe(pair);
-        RetainDisconnectedPairUnsafe(pair);
-    }
-
-    private void RetainDisconnectedPairUnsafe(Pair pair)
-    {
-        _retiredPairsByUid[pair.UserData.UID] = new(
-            pair,
-            DateTime.UtcNow.Add(PairRuntimeDisposalService.OfflineRetirementGracePeriod));
+        ClearLastAddedUserUnsafe(pair.UserData.UID);
     }
 
     private void RemovePairFromRegistryStateUnsafe(Pair pair)
@@ -2365,14 +2592,13 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
     private bool IsBlacklisted(string uid)
         => _blacklist?.IsBlacklisted(uid) ?? false;
 
-    private bool RemovePairCompletelyUnsafe(string uid)
+    private Pair? RemovePairCompletelyUnsafe(string uid)
     {
         RemovePendingPresenceState(uid);
-        bool removedRetiredPair = _retiredPairsByUid.Remove(uid);
 
         if (!TryGetPairByUid(uid, out var pair))
         {
-            return removedRetiredPair;
+            return null;
         }
 
         MarkPairOfflineInternal(pair);
@@ -2380,7 +2606,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         ClearLastAddedUserUnsafe(uid);
 
-        return true;
+        return pair;
     }
 
     private static Dictionary<string, GroupPairUserInfo> FilterGroupPairUserInfos(
@@ -2486,7 +2712,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
         if (_runtimeRegistry.TryGetOnlinePairByIdent(hashedContentId, out var pair))
         {
-            TryActivatePairRuntime(pair);
+            QueuePairRuntimeActivation(pair);
         }
     }
 
@@ -2735,11 +2961,13 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                || _actorObjectService.TryGetVisibleActorByHash(pair.Ident, out _);
     }
 
-    private bool TryActivatePairRuntime(Pair pair)
+    private async Task ActivatePairRuntimeAsync(Pair pair)
     {
-        if (!pair.IsOnline || (!pair.HasCachedPlayer && !pair.HasReceivedState) || !pair.EnsureCachedPlayer())
+        if (!pair.IsOnline
+            || (!pair.HasCachedPlayer && !pair.HasReceivedState)
+            || !await pair.EnsureCachedPlayerAsync().ConfigureAwait(false))
         {
-            return false;
+            return;
         }
 
         var wasActive = _runtimeRegistry.SetRuntimeActive(pair, DateTime.UtcNow);
@@ -2747,8 +2975,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         {
             ScheduleCollectionRefreshNotifications();
         }
-
-        return !wasActive;
     }
 
     private void QueuePairRuntimeActivation(Pair pair)
@@ -2782,15 +3008,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
 
     private void StartPairRuntimeActivation(Pair pair, string uid)
     {
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
-                if (TryActivatePairRuntime(pair)
-                    && !pair.IsEffectivelyPaused)
-                {
-                    pair.ApplyLastReceivedData(forced: true);
-                }
+                await ActivatePairRuntimeAsync(pair).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -2821,17 +3043,6 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
         }
 
         _nextRuntimeCleanupAt = now.Add(RuntimeCleanupInterval);
-        lock (_registryStateLock)
-        {
-            foreach (string uid in _retiredPairsByUid
-                         .Where(entry => entry.Value.ExpiresAt <= now)
-                         .Select(static entry => entry.Key)
-                         .ToArray())
-            {
-                _retiredPairsByUid.Remove(uid);
-            }
-        }
-
         _ = Task.Run(() =>
         {
             foreach (var pair in _runtimeRegistry.ActivePairsSnapshot)

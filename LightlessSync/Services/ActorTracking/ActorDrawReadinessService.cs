@@ -3,6 +3,7 @@ using Dalamud.Plugin.Services;
 using LightlessSync.Interop;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -58,14 +59,14 @@ public sealed class ActorDrawReadinessService(
             return false;
 
         var actionAddress = handler.Address;
-        var invoked = await framework.Run(() =>
+        var invoked = await framework.RunOnTick(() =>
         {
             if (handler.GetGameObject() is not ICharacter character)
                 return false;
 
             action(character);
             return true;
-        }, token).ConfigureAwait(false);
+        }, cancellationToken: token).ConfigureAwait(false);
 
         InvalidateRuntimeState(actionAddress);
         return invoked;
@@ -353,6 +354,7 @@ public sealed class ActorDrawReadinessService(
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.ActorReadinessUpdate);
         var frame = _runtimeStates.AdvanceFrame();
         var scanGlobalDrawBlock = _globalDrawBlock.TryConsumeScan(out var hasGlobalDrawBlockWaiters);
         if (scanGlobalDrawBlock)

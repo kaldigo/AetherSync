@@ -1,4 +1,5 @@
 using Dalamud.Interface.Windowing;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
 
@@ -44,6 +45,7 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
 
     public override void Draw()
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.UIWindowDraw);
         var useLightlessBackdrop = MainStyle.ShouldUseTheme;
         AllowBackgroundBlur = !useLightlessBackdrop;
         if (useLightlessBackdrop)

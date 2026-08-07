@@ -112,6 +112,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly LightlessConfigService           _lightlessConfigService;
     private readonly PlayerPerformanceService         _playerPerformanceService;
     private readonly PairProcessingLimiter            _pairProcessingLimiter;
+    private readonly PairAssetResolutionScheduler     _assetResolutionScheduler;
     private readonly ServerConfigurationManager       _serverConfigManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
     private readonly TextureDownscaleService          _textureDownscaleService;
@@ -156,11 +157,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly Lock         _downloadGate                 = new();
     private readonly Lock         _applyPlanningGate            = new();
     private readonly Lock         _pauseTransitionGate          = new();
+    private readonly Lock         _retirementRevertGate         = new();
     private readonly Lock         _moodlesSnapshotGate          = new();
     private readonly Lock         _persistentPetModLock         = new();
 
     private readonly SemaphoreSlim            _metricsComputeGate             = new(1, 1);
     private readonly SemaphoreSlim            _applicationDispatchGate        = new(1, 1);
+    private readonly SemaphoreSlim            _collectionMutationGate         = new(1, 1);
     private readonly CancellationTokenSource  _disposeCancellationTokenSource = new();
     private readonly PlayerCustomizeIdState   _playerCustomizeId              = new();
     private readonly Dictionary<string, FileReplacementData> _persistentPetFileReplacements = new(StringComparer.OrdinalIgnoreCase);
@@ -174,6 +177,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private CancellationTokenSource? _applicationCancellationTokenSource;
     private CancellationTokenSource? _retirementRevertCancellationTokenSource;
+    private Task _retirementRevertTask = Task.CompletedTask;
     private Guid _applicationId;
     private Task? _applicationTask;
     private int _applyDispatchPendingCount;
@@ -183,6 +187,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private PairLifecycleState _lifecycleState = PairLifecycleState.Online;
     private Guid _penumbraCollection;
+    private long _penumbraCollectionGeneration;
     private Guid _lastAppliedManipulationCollection;
     private Task _pauseTransitionTask = Task.CompletedTask;
     private bool _wasRevertedOnPause;
@@ -261,6 +266,21 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     public Dictionary<string, object?>? GetDownloadManagerDiagnostics() => _downloadManager.GetDiagnosticInfo();
     public AnimationValidationSnapshot? LastAnimationValidationSnapshot => _lastAnimationValidationSnapshot;
 
+    public PairHeightThresholdDebugInfo GetHeightThresholdDebugInfo()
+    {
+        var diagnostic = _playerPerformanceService.GetHeightThresholdDiagnostic(GetPrimaryUserDataSafe().UID);
+        return diagnostic is { } value
+            ? new PairHeightThresholdDebugInfo(
+                true,
+                value.Status.ToString(),
+                value.Disposition.ToString(),
+                value.UnavailableReason == PlayerHeightUnavailableReason.None ? null : value.UnavailableReason.ToString(),
+                string.IsNullOrEmpty(value.Details) ? null : value.Details,
+                value.EvaluatedAtUtc,
+                value.InputFingerprint)
+            : PairHeightThresholdDebugInfo.Empty;
+    }
+
     /// <summary>
     /// Captures rendered skeleton data and builds (or rebuilds) the animation validation snapshot.
     /// Called lazily from the debug animation validation explorer UI.
@@ -335,6 +355,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetResolutionScheduler assetResolutionScheduler,
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache performanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
@@ -367,6 +388,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _textureDownscaleService          = textureDownscaleService;
         _textureDerivedCacheService       = textureDerivedCacheService;
         _modelDecimationService           = modelDecimationService;
+        _assetResolutionScheduler         = assetResolutionScheduler;
         _assetOptimizationScheduler       = assetOptimizationScheduler;
         _performanceMetricsCache          = performanceMetricsCache;
         _tempCollectionJanitor            = tempCollectionJanitor;
@@ -388,6 +410,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _textureDerivedCacheService,
             _textureDownscaleService,
             _modelDecimationService,
+            _assetResolutionScheduler,
             configService,
             (hash, gamePath) => _pair.ShouldUseOriginalAsset(hash, gamePath));
         _animationPolicy = new PairAnimationPolicy(Logger, _papAnimationService, configService, GetLogIdentifier);
@@ -461,13 +484,13 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         // startup
         _soundActivityMonitor.Register(this);
-        Initialize();
+        EnsureInitialized();
     }
 
-    public void Initialize()
+    public async Task InitializeAsync()
     {
         EnsureInitialized();
-        TryBootstrapActorBindingForOnlineInit();
+        await _dalamudUtil.RunOnFrameworkThread(TryBootstrapActorBindingForOnlineInit).ConfigureAwait(false);
     }
 
     private void EnsureInitialized()
@@ -656,9 +679,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 ShouldSkipTextureDownscaleForPreferredPair,
                 ShouldSkipModelDecimationForPreferredPair,
                 CreateApplyAssetResolutionSession,
-                RealizeApplyAssets,
+                RealizeApplyAssetsAsync,
                 PersistDownloadRawSizes,
-                CheckHeightThresholds,
                 CheckDownloadVramThresholds,
                 CheckAppliedThresholdsAsync,
                 (reason, condition) => RecordFailure(reason, condition),
@@ -681,7 +703,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var config = _playerPerformanceConfigService.Current;
         optimizeTextures &= PairOptimizationService.IsTextureOptimizationEnabled(config);
         optimizeModels &= config.EnableModelDecimation;
-        if (!optimizeTextures && !optimizeModels)
+        if ((!optimizeTextures && !optimizeModels) || cancellationToken.IsCancellationRequested)
             return PairAssetOptimizationScheduleResult.Empty;
 
         var targets = _assetOptimizationScheduler.CollectTargets(data, optimizeTextures, optimizeModels);
@@ -693,7 +715,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _pair.ShouldUseOriginalTexture,
             _pair.ShouldUseOriginalModel,
             priority: AssetProcessingPriority.Foreground,
-            cancellationToken: cancellationToken);
+            cancellationToken: _lifetime.ApplicationStopping);
     }
 
     private PairApplyPenumbraStage CreateApplyPenumbraStage()
@@ -775,9 +797,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return _assetResolver.CreateResolutionSession(applicationBase, modApplyState);
     }
 
-    private PairAssetResolutionResult RealizeApplyAssets(PairAssetResolutionSession session, CancellationToken token)
+    private async Task<PairAssetResolutionResult> RealizeApplyAssetsAsync(PairAssetResolutionSession session, CancellationToken token)
     {
-        var result = _assetResolver.RealizePending(session, token);
+        var result = await _assetResolver.RealizePendingAsync(session, token).ConfigureAwait(false);
         UpdateMissingModCounts(result);
         return result;
     }
@@ -795,9 +817,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return _playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(this, modApplyState, toDownloadFiles, commitMetrics: false);
     }
 
-    private bool CheckHeightThresholds(CharacterData desiredData)
+    private Task<HeightThresholdCheckOutcome> CheckHeightThresholdsAsync(CharacterData desiredData, CancellationToken cancellationToken)
     {
-        return _playerPerformanceService.CheckHeightUsageThresholds(this, desiredData);
+        return _playerPerformanceService.CheckHeightUsageThresholdsAsync(this, desiredData, cancellationToken);
     }
 
     private Task<bool> CheckAppliedThresholdsAsync(PairModApplyState modApplyState)
@@ -895,98 +917,182 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
-    private Guid EnsurePenumbraCollection()
+    private async Task<Guid> EnsurePenumbraCollectionAsync(CancellationToken token)
     {
-        var user = GetPrimaryUserDataSafe();
-        var blacklistKey = !string.IsNullOrWhiteSpace(user.UID) ? user.UID : Ident;
-        if (_blacklist.IsBlacklisted(blacklistKey) || _blacklist.IsBlacklisted(Ident) || !_ipcManager.Penumbra.APIAvailable)
+        if (!CanCreatePenumbraCollection())
         {
             return Guid.Empty;
         }
 
-        if (_penumbraCollection != Guid.Empty)
+        var current = PenumbraCollectionId;
+        if (current != Guid.Empty)
         {
-            return _penumbraCollection;
+            return current;
         }
 
-        lock (_collectionGate)
+        await _collectionMutationGate.WaitAsync(token).ConfigureAwait(false);
+        try
         {
-            if (_penumbraCollection != Guid.Empty)
+            current = PenumbraCollectionId;
+            if (current != Guid.Empty)
             {
-                return _penumbraCollection;
+                return current;
             }
 
+            if (!CanCreatePenumbraCollection())
+            {
+                return Guid.Empty;
+            }
+
+            long generation;
+            lock (_collectionGate)
+            {
+                generation = _penumbraCollectionGeneration;
+            }
+
+            Guid collection;
             try
             {
                 var currentUser = GetPrimaryUserDataSafe();
                 var uid = !string.IsNullOrEmpty(currentUser.UID) ? currentUser.UID : Ident;
-                var collection = _ipcManager.Penumbra
+                collection = await _ipcManager.Penumbra
                     .CreateTemporaryCollectionAsync(Logger, uid)
-                    .ConfigureAwait(false)
-                    .GetAwaiter()
-                    .GetResult();
+                    .ConfigureAwait(false);
 
                 if (collection == Guid.Empty)
                 {
                     return Guid.Empty;
                 }
-
-                _tempCollectionJanitor.Register(collection);
-                _penumbraCollection = collection;
-                _lastAppliedManipulationCollection = collection;
-                _lastAppliedManipulationData = string.Empty;
-                _lastAppliedModCollection = collection;
-                _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
-                return _penumbraCollection;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 Logger.LogDebug(ex, "Failed to create temporary Penumbra collection for {handler}", GetLogIdentifier());
                 return Guid.Empty;
             }
+
+            _tempCollectionJanitor.Register(collection);
+            lock (_collectionGate)
+            {
+                if (_penumbraCollectionGeneration == generation && _penumbraCollection == Guid.Empty)
+                {
+                    _penumbraCollection = collection;
+                    _lastAppliedManipulationCollection = collection;
+                    _lastAppliedManipulationData = string.Empty;
+                    _lastAppliedModCollection = collection;
+                    _lastAppliedModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+                    return collection;
+                }
+            }
+
+            try
+            {
+                if (!await TryRemovePenumbraCollectionAsync(collection, token).ConfigureAwait(false))
+                {
+                    _tempCollectionJanitor.MarkInactive(collection);
+                }
+            }
+            catch
+            {
+                _tempCollectionJanitor.MarkInactive(collection);
+                throw;
+            }
+
+            return Guid.Empty;
+        }
+        finally
+        {
+            _collectionMutationGate.Release();
         }
     }
 
-    private void ResetPenumbraCollection(bool releaseFromPenumbra = true, bool awaitIpc = true)
+    private bool CanCreatePenumbraCollection()
     {
-        var toRelease = DetachPenumbraCollection();
-        if (!releaseFromPenumbra || toRelease == Guid.Empty || !_ipcManager.Penumbra.APIAvailable)
-        {
-            return;
-        }
-
-        var applicationId = Guid.NewGuid();
-        if (awaitIpc)
-        {
-            try
-            {
-                _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
-            }
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, toRelease).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection for {handler}", GetLogIdentifier());
-            }
-        });
+        var user = GetPrimaryUserDataSafe();
+        var blacklistKey = !string.IsNullOrWhiteSpace(user.UID) ? user.UID : Ident;
+        return _ipcManager.Penumbra.APIAvailable
+            && !_blacklist.IsBlacklisted(blacklistKey)
+            && !_blacklist.IsBlacklisted(Ident);
     }
 
-    private Guid DetachPenumbraCollection()
+    private async Task<bool> ReleasePenumbraCollectionAsync(CancellationToken token = default)
+    {
+        await _collectionMutationGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var collection = PenumbraCollectionId;
+            if (collection == Guid.Empty)
+            {
+                return true;
+            }
+
+            if (!await TryRemovePenumbraCollectionAsync(collection, token).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            DetachPenumbraCollection(collection);
+            return true;
+        }
+        finally
+        {
+            _collectionMutationGate.Release();
+        }
+    }
+
+    private async Task<bool> TryRemovePenumbraCollectionAsync(Guid collection, CancellationToken token)
+    {
+        if (collection == Guid.Empty)
+        {
+            return true;
+        }
+
+        if (!_ipcManager.Penumbra.APIAvailable)
+        {
+            return false;
+        }
+
+        try
+        {
+            var result = await _ipcManager.Penumbra
+                .RemoveTemporaryCollectionAsync(Logger, Guid.NewGuid(), collection, token)
+                .ConfigureAwait(false);
+            if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+            {
+                Logger.LogDebug("Failed to remove temporary Penumbra collection {collection} for {handler}: {result}",
+                    collection, GetLogIdentifier(), result);
+                return false;
+            }
+
+            _tempCollectionJanitor.Unregister(collection);
+            return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed to remove temporary Penumbra collection {collection} for {handler}",
+                collection, GetLogIdentifier());
+            return false;
+        }
+    }
+
+    private Guid DetachPenumbraCollection(Guid? expectedCollection = null, bool collectionRemoved = true)
     {
         Guid toRelease;
         lock (_collectionGate)
         {
+            if (expectedCollection.HasValue && _penumbraCollection != expectedCollection.Value)
+            {
+                return Guid.Empty;
+            }
+
+            _penumbraCollectionGeneration++;
             toRelease = _penumbraCollection;
             if (toRelease != Guid.Empty)
             {
@@ -1000,7 +1106,14 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         if (toRelease != Guid.Empty)
         {
-            _tempCollectionJanitor.Unregister(toRelease);
+            if (collectionRemoved)
+            {
+                _tempCollectionJanitor.Unregister(toRelease);
+            }
+            else
+            {
+                _tempCollectionJanitor.MarkInactive(toRelease);
+            }
         }
 
         return toRelease;
@@ -1049,13 +1162,42 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     string IPairPerformanceSubject.PlayerName => PlayerName ?? GetPrimaryAliasOrUidSafe();
 
+    bool IPairPerformanceSubject.IsCurrentHeightThresholdState(string? inputFingerprint)
+    {
+        if (ScheduledForDeletion
+            || IsHandlerDisposing()
+            || !_pair.IsCurrentRuntimeHandler(this)
+            || !_playerDesiredState.HasState)
+        {
+            return false;
+        }
+
+        if (inputFingerprint is null)
+        {
+            return true;
+        }
+
+        var currentFingerprint = PlayerHeightThresholdService.CreateInputFingerprint(
+            _playerDesiredState.CreateCompatibilitySnapshot());
+        return string.Equals(currentFingerprint, inputFingerprint, StringComparison.Ordinal);
+    }
+
     bool IPairPerformanceSubject.ShouldUseOriginalTexture(string hash) => _pair.ShouldUseOriginalTexture(hash);
 
     bool IPairPerformanceSubject.ShouldUseOriginalModel(string hash) => _pair.ShouldUseOriginalModel(hash);
     public nint PlayerCharacter => _charaHandler?.Address ?? nint.Zero;
     public uint PlayerCharacterId => _charaHandler?.EntityId ?? uint.MaxValue;
     public ulong PlayerObjectId => _charaHandler?.GameObjectId ?? ulong.MaxValue;
-    public Guid PenumbraCollectionId => _penumbraCollection;
+    public Guid PenumbraCollectionId
+    {
+        get
+        {
+            lock (_collectionGate)
+            {
+                return _penumbraCollection;
+            }
+        }
+    }
     public ushort LastKnownObjectIndex => _lastKnownObjectIndex;
     public IReadOnlyDictionary<string, string>? LastAppliedModPaths => _lastAppliedModPaths;
     public string? LastAppliedManipulationData => _lastAppliedManipulationData;
@@ -1259,7 +1401,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return false;
         }
 
-        _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
         _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
         return true;
     }
@@ -1315,12 +1456,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (!string.IsNullOrEmpty(dataHash) && TryApplyCachedMetrics(dataHash))
             {
-                _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
                 _playerDesiredState.ReplaceWith(PrepareApplyCharacterData(sanitized));
                 return;
             }
-
-            _playerPerformanceService.CheckHeightUsageThresholds(this, sanitized);
 
             if (LastAppliedApproximateVRAMBytes < 0 || LastAppliedApproximateEffectiveVRAMBytes < 0)
             {
@@ -1658,6 +1796,15 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
     }
 
+    private async Task StopRuntimeOperationsAsync(string reason, CancellationToken token)
+    {
+        CancelRuntimeOperations(reason);
+        await Task.WhenAll(
+            WaitForApplyReplayIdleAsync(token),
+            _ownedObjectSyncCoordinator.StopOperationsAsync(token)).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+    }
+
     private void ScheduleDeferredReplayDispatchIfNeeded()
         => _applyReplayScheduler.ScheduleDispatchIfReady();
 
@@ -1816,13 +1963,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return true;
     }
 
-    private async Task<bool> TryApplyMoodlesAsync(nint address, string moodlesData)
-    {
-        return await _dalamudUtil
-            .RunOnFrameworkThread(() => TryApplyMoodlesOnFrameworkThread(address, moodlesData))
-            .ConfigureAwait(false);
-    }
-
     private async Task<bool> ApplyCustomizationLaneManipulationAsync(
         GameObjectHandler handler,
         PlayerRealizationRequest realization,
@@ -1832,7 +1972,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         token.ThrowIfCancellationRequested();
 
-        var penumbraCollection = EnsurePenumbraCollection();
+        var penumbraCollection = await EnsurePenumbraCollectionAsync(token).ConfigureAwait(false);
         if (penumbraCollection == Guid.Empty)
         {
             Logger.LogTrace("[{applicationId}] Skipping manipulation apply for {handler}: temp collection unavailable",
@@ -1867,7 +2007,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         if (!objectIndex.HasValue)
         {
             objectIndex = await _dalamudUtil
-                .RunOnFrameworkThread<int?>(() => IpcTargetResolver.TryGetGameObjectIndex(handler, out var index) ? index : null)
+                .RunOnFrameworkThread<int?>(() => IpcTargetResolver.TryGetGameObjectIndex(handler, out var index) ? index : null, token)
                 .ConfigureAwait(false);
             if (!objectIndex.HasValue)
             {
@@ -1891,7 +2031,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     AssignCollection: !penumbraAssignedObjectIndex.HasValue,
                     ModPaths: appliedModPaths,
                     ManipulationData: manipulationData,
-                    UpdateState: updateManipulationData)).ConfigureAwait(false);
+                    UpdateState: updateManipulationData),
+                token).ConfigureAwait(false);
         }
 
         if (!applied)
@@ -1985,7 +2126,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 _ = _playerCustomizeId.TryGet(out var customizeId);
                 return actor.HasValue
                     ? await RevertPlayerCustomizationAsync(actor.Value, customizeId, applicationId, cancelToken).ConfigureAwait(false)
-                    : await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
+                    : await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
             case ObjectKind.MinionOrMount:
             case ObjectKind.Pet:
             case ObjectKind.Companion:
@@ -2004,51 +2145,52 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         CancellationToken cancelToken)
     {
         var reverted = false;
-        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => actor.Address, isPlayerRelated: false).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "before Glamourer revert"))
-            return await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
+        using GameObjectHandler tempHandler = await _gameObjectHandlerFactory
+            .CreateAsync(ObjectKind.Player, () => actor.Address, isPlayerRelated: false, cancellationToken: cancelToken)
+            .ConfigureAwait(false);
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "before Glamourer revert", cancelToken).ConfigureAwait(false))
+            return await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
+
+        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address, cancelToken).ConfigureAwait(false);
 
         await PairVisualApplyHelper
             .ApplyGlamourerOrRevertAsync(Logger, _ipcManager, tempHandler, null, applicationId, cancelToken)
             .ConfigureAwait(false);
         reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Glamourer revert"))
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after Glamourer revert", cancelToken).ConfigureAwait(false))
         {
-            var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
+            var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
             return reverted || customizeReverted;
         }
 
-        await _ipcManager.Heels.RestoreOffsetForPlayerAsync(actor.Address).ConfigureAwait(false);
-        reverted = true;
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after Heels revert"))
-        {
-            var customizeReverted = await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-            return reverted || customizeReverted;
-        }
-
-        reverted |= await RevertPlayerCustomizeByIdAsync(customizeId).ConfigureAwait(false);
-        if (!TryValidatePlayerRevertTarget(tempHandler, actor.Name, applicationId, "after C+ revert"))
+        reverted |= await RevertPlayerCustomizeByIdAsync(customizeId, cancelToken).ConfigureAwait(false);
+        if (!await TryValidatePlayerRevertTargetAsync(tempHandler, actor.Name, applicationId, "after C+ revert", cancelToken).ConfigureAwait(false))
             return reverted;
 
-        await _ipcManager.Honorific.ClearTitleAsync(actor.Address).ConfigureAwait(false);
-        await RevertMoodlesAsync(actor.Address).ConfigureAwait(false);
-        await _ipcManager.PetNames.ClearPlayerData(actor.Address).ConfigureAwait(false);
+        await _ipcManager.Honorific.ClearTitleAsync(actor.Address, cancelToken).ConfigureAwait(false);
+        await RevertMoodlesAsync(actor.Address, cancelToken).ConfigureAwait(false);
+        await _ipcManager.PetNames.ClearPlayerData(actor.Address, cancelToken).ConfigureAwait(false);
         return true;
     }
 
-    private async Task<bool> RevertPlayerCustomizeByIdAsync(Guid? customizeId)
+    private async Task<bool> RevertPlayerCustomizeByIdAsync(Guid? customizeId, CancellationToken token)
     {
         if (!customizeId.HasValue)
             return false;
 
-        await _ipcManager.CustomizePlus.RevertByIdAsync(customizeId.Value).ConfigureAwait(false);
+        await _ipcManager.CustomizePlus.RevertByIdAsync(customizeId.Value, token).ConfigureAwait(false);
         _playerCustomizeId.ClearIfEquals(customizeId.Value);
         return true;
     }
 
-    private bool TryValidatePlayerRevertTarget(GameObjectHandler handler, string expectedName, Guid applicationId, string step)
+    private async Task<bool> TryValidatePlayerRevertTargetAsync(
+        GameObjectHandler handler,
+        string expectedName,
+        Guid applicationId,
+        string step,
+        CancellationToken token)
     {
-        handler.Refresh();
+        await handler.RefreshAsync(token).ConfigureAwait(false);
         if (handler.Address == nint.Zero)
         {
             Logger.LogTrace("[{applicationId}] Stopping player revert for {handler} at {step} because the actor disappeared", applicationId, GetLogIdentifier(), step);
@@ -2112,24 +2254,12 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             Volatile.Write(ref _disposing, 1);
             _disposeCancellationTokenSource.Cancel();
-            CancelRetirementRevert();
+            _ = CancelRetirementRevert();
         }
 
         _soundActivityMonitor.Unregister(this);
         base.Dispose(disposing);
         _cleanupService.RunCleanup();
-
-        if (_penumbraCollection == Guid.Empty)
-        {
-            (_animationPolicy as IDisposable)?.Dispose();
-        }
-
-        _ownedObjectSyncCoordinator.Dispose();
-
-        if (disposing)
-        {
-            _disposeCancellationTokenSource.Dispose();
-        }
     }
 
     private bool IsHandlerDisposing()
@@ -2250,10 +2380,16 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _applyReplayScheduler.Clear();
     }
 
-    private void CancelRetirementRevert()
+    private Task CancelRetirementRevert()
     {
-        var revertCts = _retirementRevertCancellationTokenSource;
-        _retirementRevertCancellationTokenSource = null;
+        CancellationTokenSource? revertCts;
+        Task revertTask;
+        lock (_retirementRevertGate)
+        {
+            revertCts = _retirementRevertCancellationTokenSource;
+            _retirementRevertCancellationTokenSource = null;
+            revertTask = _retirementRevertTask;
+        }
 
         try
         {
@@ -2263,6 +2399,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             // already disposed by the revert task
         }
+
+        return revertTask;
     }
 
     private CancellationTokenSource CreateOperationLinkedTokenSource(CancellationToken upstreamToken = default)
@@ -2281,7 +2419,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
     private void HandlePenumbraInitialized()
     {
-        ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
+        DetachPenumbraCollection();
         if (!IsVisible && _charaHandler is not null)
         {
             PlayerName = string.Empty;
@@ -2395,7 +2533,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         UpdateLastKnownActor(address, name);
         _charaHandler?.Dispose();
         _charaHandler = null;
-        _charaHandler = _gameObjectHandlerFactory.Create(ObjectKind.Player, GetValidatedActorAddress, isPlayerRelated: false).GetAwaiter().GetResult();
+        _charaHandler = _gameObjectHandlerFactory.CreateOnFramework(ObjectKind.Player, GetValidatedActorAddress, isPlayerRelated: false);
         var resolvedName = !string.IsNullOrWhiteSpace(_charaHandler.Name) ? _charaHandler.Name : name;
         UpdateResolvedPlayerName(resolvedName);
         UpdateLastKnownActor(_charaHandler.Address, resolvedName);
@@ -2405,39 +2543,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         {
             _serverConfigManager.AutoPopulateNoteForUid(user.UID, name);
         }
-    }
-
-    private async Task ReapplyHonorificAsync(string honorificData)
-    {
-        await _ipcManager.Honorific.SetTitleAsync(PlayerCharacter, honorificData).ConfigureAwait(false);
-    }
-
-    private async Task ReapplyMoodlesAsync(string moodlesData)
-    {
-        await TryApplyMoodlesAsync(PlayerCharacter, moodlesData).ConfigureAwait(false);
-    }
-
-    private async Task ReapplyPetNamesAsync(string petNamesData)
-    {
-        await _ipcManager.PetNames.SetPlayerData(PlayerCharacter, petNamesData).ConfigureAwait(false);
-    }
-
-    private bool TryGetLatestDesiredSharedValue(PairChangeType type, out string data)
-    {
-        if (_playerDesiredState.TryGetSharedValue(type, out data))
-        {
-            return true;
-        }
-
-        var inboundUpdate = BuildLastReceivedInboundUpdate(_lastInboundUpdateType, PairApplyIntent.None, _lastInboundDeltaHints);
-        if (inboundUpdate is null)
-        {
-            data = string.Empty;
-            return false;
-        }
-
-        data = inboundUpdate.Value.GetSharedValue(type);
-        return !string.IsNullOrEmpty(data);
     }
 
     private void SetForceApplyCustomization(bool value)
@@ -2497,34 +2602,24 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     internal void RouteEnableSync()
         => EnableSync();
 
-    internal void RouteHonorificReady()
+    internal void RouteCustomizationServiceReady()
     {
-        if (!TryGetLatestDesiredSharedValue(PairChangeType.Honorific, out var honorificData))
-        {
+        if (!IsVisible || IsPauseBlockingRuntimeWork())
             return;
-        }
 
-        _ = ReapplyHonorificAsync(honorificData);
+        ApplyLastReceivedData(PairApplyIntent.FromForceCustomization(true));
     }
 
-    internal void RouteMoodlesReady()
+    internal async Task RouteHeightThresholdPolicyChangedAsync(CancellationToken cancellationToken)
     {
-        if (!TryGetLatestDesiredSharedValue(PairChangeType.Moodles, out var moodlesData))
+        if (!_playerDesiredState.HasState)
         {
             return;
         }
 
-        _ = ReapplyMoodlesAsync(moodlesData);
-    }
-
-    internal void RoutePetNamesReady()
-    {
-        if (!TryGetLatestDesiredSharedValue(PairChangeType.PetNames, out var petNamesData))
-        {
-            return;
-        }
-
-        _ = ReapplyPetNamesAsync(petNamesData);
+        await CheckHeightThresholdsAsync(
+            _playerDesiredState.CreateCompatibilitySnapshot(),
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal void RouteFrameworkUpdate()
@@ -2616,8 +2711,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private void MarkPerformanceMetricsClean()
         => _applyState.MarkPerformanceMetricsClean();
 
-    private bool ShouldRecomputePerformanceMetrics(bool forceRecompute = false)
-        => _applyState.ShouldRecomputePerformanceMetrics(forceRecompute);
+    private bool ShouldRecomputePerformanceMetrics(bool metricsReady = false)
+        => _applyState.ShouldRecomputePerformanceMetrics(metricsReady);
 
     private bool TryDeferForRuntimeState(Guid applicationBase, PairInboundUpdate inboundUpdate, IReadOnlyList<PairInboundDeltaHint>? deltaHints, UserData user)
         => _applyGuards.TryDeferForRuntimeState(applicationBase, inboundUpdate, deltaHints, user);
@@ -2947,33 +3042,33 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     public void ApplyLastReceivedData(bool forced = false)
-    {
-        _applyQueue.ApplyLastReceivedData(_lastInboundUpdateType, PairApplyIntent.FromForcedReplay(forced), _lastInboundDeltaHints);
-    }
+        => ApplyLastReceivedData(PairApplyIntent.FromForcedReplay(forced));
+
+    private void ApplyLastReceivedData(PairApplyIntent intent)
+        => _applyQueue.ApplyLastReceivedData(_lastInboundUpdateType, intent, _lastInboundDeltaHints);
 
     public Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         => _cleanupService.ClearRetainedCharacterDataAsync(reason, cancellationToken);
-
-    public void SuppressExternalCleanup()
-        => _cleanupService.SuppressExternalCleanup();
 
     public void PrepareForDetachedDisposal()
     {
         var startImmediateRevert = IsVisible && _charaHandler is { Address: not 0 };
         ScheduledForDeletion = true;
+        HandleVisibilityLossCore(
+            "runtime retired",
+            invalidateHandler: !startImmediateRevert,
+            resetOwnedBindings: !startImmediateRevert);
+        DisableSync("runtime retired");
         if (startImmediateRevert)
         {
             StartRetirementRevert();
         }
-
-        HandleVisibilityLossCore("runtime retired", invalidateHandler: !startImmediateRevert);
-        DisableSync("runtime retired");
     }
 
-    public void CancelDetachedDisposal()
+    public Task CancelDetachedDisposal()
     {
         ScheduledForDeletion = false;
-        CancelRetirementRevert();
+        return CancelRetirementRevert();
     }
 
     /// <summary> immutable input for one download or apply attempt </summary>
@@ -2986,8 +3081,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly record struct ApplyExecutionContext(
         ApplyContext ApplyContext,
         GameObjectHandler HandlerForApply,
-        Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-        PairAssetOptimizationScheduleResult Optimization);
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> ModdedPaths,
+        PairAssetOptimizationScheduleResult Optimization,
+        bool PerformanceMetricsReady);
 
     /// <summary> per object customization batch used after heavy download </summary>
     private readonly record struct CustomizationApplyContext(
@@ -3088,7 +3184,27 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         Task? dispatchedApplicationTask = null;
         try
         {
+            // height payload parsing shares the pair processing limit
             concurrencyLease = await _pairProcessingLimiter.AcquireAsync(operationToken).ConfigureAwait(false);
+            operationToken.ThrowIfCancellationRequested();
+
+            var heightThresholdOutcome = await CheckHeightThresholdsAsync(
+                realization.DesiredData,
+                operationToken).ConfigureAwait(false);
+            if (heightThresholdOutcome == HeightThresholdCheckOutcome.Blocked)
+            {
+                RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
+                RestoreApplyIntent(consumedForceApplyMods);
+                _applyMetricsTracker.RecordDrop(lane, "height threshold auto pause", applicationBase);
+                return;
+            }
+
+            if (heightThresholdOutcome == HeightThresholdCheckOutcome.Obsolete)
+            {
+                RestoreApplyIntent(consumedForceApplyMods);
+                _applyMetricsTracker.RecordDrop(lane, "height threshold check became obsolete", applicationBase);
+                return;
+            }
 
             PairApplyDownloadStageResult downloadStageResult;
             using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Download))
@@ -3103,10 +3219,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return;
             }
 
-            if (_applyReplayScheduler.HasPendingReplay)
+            if (_applyReplayScheduler.HasPendingReplay && HasPreparedModStateDrifted(realization))
             {
                 RestoreApplyIntent(consumedForceApplyMods);
-                _applyMetricsTracker.RecordDrop(lane, "superseded before live apply", applicationBase);
+                _applyMetricsTracker.RecordDrop(lane, "desired mod state changed before live apply", applicationBase);
                 return;
             }
 
@@ -3153,7 +3269,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     applyStageContext,
                     handlerForApply,
                     moddedPaths,
-                    downloadStageResult.Optimization);
+                    downloadStageResult.Optimization,
+                    downloadStageResult.PerformanceMetricsReady);
                 _applicationTask = Task.Run(() => ApplyCharacterDataAsync(executionContext));
                 dispatchedApplicationTask = _applicationTask;
                 applyTaskDispatched = true;
@@ -3355,7 +3472,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         MarkPerformanceMetricsDirty();
 
-        if (token.IsCancellationRequested || !IsVisible || IsPauseBlockingRuntimeWork() || !CanApplyNow())
+        if (token.IsCancellationRequested
+            || !IsVisible
+            || IsPauseBlockingRuntimeWork()
+            || !CanApplyNow())
         {
             return;
         }
@@ -3371,7 +3491,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             applicationBase,
             GetLogIdentifier(),
             dataHash);
-        ApplyLastReceivedData(forced: true);
+        ApplyLastReceivedData(PairApplyIntent.FromOptimizationCompletion());
     }
 
     private void CacheApplyState(
@@ -3402,6 +3522,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var changeSet = realization.ChangeSet;
         var moddedPaths = executionContext.ModdedPaths;
         var optimization = executionContext.Optimization;
+        var performanceMetricsReady = executionContext.PerformanceMetricsReady;
         var token = applyContext.Token;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
         var requiresPenumbraState = changeSet.RequiresModdedPathUpdate;
@@ -3501,7 +3622,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     committedData = commitData;
                     await CommitApplySuccessAsync(
                         commitData,
-                        forceRecomputeMetrics: changeSet.RequiresModdedPathUpdate)
+                        performanceMetricsReady)
                         .ConfigureAwait(false);
                 }
             }
@@ -3541,15 +3662,23 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             {
                 if (applyCompletedSuccessfully)
                 {
+                    PairRedrawDecision redrawDecision;
                     using (_applyMetricsTracker.BeginStage(lane, applicationBase, PairApplyMetricStage.Redraw))
                     {
-                        await _pairRedrawManager.CompletePlayerScopeAsync(
+                        redrawDecision = await _pairRedrawManager.CompletePlayerScopeAsync(
                             handlerForApply,
                             _ownedObjectSyncCoordinator,
                             applicationBase,
                             applyCompletedSuccessfully: true,
                             CancellationToken.None).ConfigureAwait(false);
                     }
+
+                    await _frameworkCustomizationApplicator.ReapplyLivePoseAfterApplyAsync(
+                        handlerForApply,
+                        realization.Intent,
+                        redrawDecision,
+                        applicationBase,
+                        CancellationToken.None).ConfigureAwait(false);
 
                     // Stash the snapshot builder for lazy building when the explorer is opened
                     _pendingSnapshotBuilder = _animationPolicy.LastSnapshotBuilder;
@@ -3563,7 +3692,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                             committedData = commitData;
                             await CommitApplySuccessAsync(
                                 commitData,
-                                forceRecomputeMetrics: changeSet.RequiresModdedPathUpdate)
+                                performanceMetricsReady)
                                 .ConfigureAwait(false);
                         }
                     }
@@ -3637,7 +3766,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         Guid penumbraCollection;
         using (OperationTimingProfile.MeasureCurrent("apply.ensure_penumbra"))
         {
-            penumbraCollection = EnsurePenumbraCollection();
+            penumbraCollection = await EnsurePenumbraCollectionAsync(token).ConfigureAwait(false);
         }
         if (penumbraCollection == Guid.Empty)
         {
@@ -3666,9 +3795,9 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return ApplyCustomizationDataAsync(customizationContext);
     }
 
-    private Task CommitApplySuccessAsync(CharacterData charaData, bool forceRecomputeMetrics)
+    private Task CommitApplySuccessAsync(CharacterData charaData, bool performanceMetricsReady)
     {
-        return _applyResultApplier.CommitApplySuccessAsync(_applicationId, charaData, forceRecomputeMetrics);
+        return _applyResultApplier.CommitApplySuccessAsync(_applicationId, charaData, performanceMetricsReady);
     }
 
     private void PersistDownloadRawSizes(IEnumerable<DownloadFileTransfer> downloads)
@@ -3837,7 +3966,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         HandleVisibilityLossCore(cancellationReason);
     }
 
-    private void HandleVisibilityLossCore(string? cancellationReason = null, bool invalidateHandler = true)
+    private void HandleVisibilityLossCore(
+        string? cancellationReason = null,
+        bool invalidateHandler = true,
+        bool resetOwnedBindings = true)
     {
         if (_lifecycleState == PairLifecycleState.Reloading)
         {
@@ -3857,7 +3989,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _pendingLastKnownAdopt = _lastKnownAddress != nint.Zero;
         _lastAnimationValidationSnapshot = null;
         _pendingSnapshotBuilder = null;
-        _ownedObjectSyncCoordinator.Reset();
+        if (resetOwnedBindings)
+        {
+            _ownedObjectSyncCoordinator.Reset();
+        }
     }
 
     private void StartRetirementRevert()
@@ -3867,35 +4002,44 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return;
         }
 
-        CancelRetirementRevert();
+        var previousRevert = CancelRetirementRevert();
         var revertCts = CreateOperationLinkedTokenSource();
-        _retirementRevertCancellationTokenSource = revertCts;
         var applicationId = Guid.NewGuid();
 
-        _ = Task.Run(async () =>
+        lock (_retirementRevertGate)
         {
-            try
+            _retirementRevertCancellationTokenSource = revertCts;
+            _retirementRevertTask = Task.Run(async () =>
             {
-                await RevertToRestoredAsync(applicationId, revertCts.Token, "retirement").ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (IsExpectedOperationCancellation(revertCts.Token))
-            {
-                Logger.LogTrace("[{applicationId}] Retirement revert canceled for {handler}", applicationId, GetLogIdentifier());
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug(ex, "[{applicationId}] Retirement revert failed for {handler}", applicationId, GetLogIdentifier());
-            }
-            finally
-            {
-                if (ReferenceEquals(_retirementRevertCancellationTokenSource, revertCts))
+                try
                 {
-                    _retirementRevertCancellationTokenSource = null;
+                    await previousRevert.ConfigureAwait(false);
+                    await StopRuntimeOperationsAsync("retirement", revertCts.Token).ConfigureAwait(false);
+                    await RevertToRestoredAsync(applicationId, revertCts.Token, "retirement").ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (IsExpectedOperationCancellation(revertCts.Token))
+                {
+                    Logger.LogTrace("[{applicationId}] Retirement revert canceled for {handler}", applicationId, GetLogIdentifier());
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogDebug(ex, "[{applicationId}] Retirement revert failed for {handler}", applicationId, GetLogIdentifier());
+                }
+                finally
+                {
+                    _ownedObjectSyncCoordinator.Reset();
+                    lock (_retirementRevertGate)
+                    {
+                        if (ReferenceEquals(_retirementRevertCancellationTokenSource, revertCts))
+                        {
+                            _retirementRevertCancellationTokenSource = null;
+                        }
+                    }
 
-                revertCts.Dispose();
-            }
-        });
+                    revertCts.Dispose();
+                }
+            });
+        }
     }
 
     private async Task PauseInternalAsync()
@@ -3903,8 +4047,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         try
         {
             Logger.LogTrace("Pausing handler {handler}", GetLogIdentifier());
-            DisableSync("pause");
             _wasRevertedOnPause = false;
+            await StopRuntimeOperationsAsync("pause", _lifetime.ApplicationStopping).ConfigureAwait(false);
 
             if (_charaHandler is null || _charaHandler.Address == nint.Zero)
             {
@@ -3916,7 +4060,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             var applicationId = Guid.NewGuid();
-            CancelApplicationOperation();
             _applicationCancellationTokenSource = CreateOperationLinkedTokenSource();
             var revertToken = _applicationCancellationTokenSource.Token;
             Interlocked.Exchange(ref _pauseRevertInProgress, 1);
@@ -4011,7 +4154,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                 return string.IsNullOrEmpty(characterName)
                     ? null
                     : new RevertActorSnapshot(character.Address, character.ObjectIndex, characterName);
-            }).ConfigureAwait(false);
+            }, cancelToken).ConfigureAwait(false);
             if (!actorSnapshot.HasValue)
             {
                 foreach (var kind in kinds)
@@ -4026,7 +4169,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
             if (_ipcManager.Penumbra.APIAvailable)
             {
-                var penumbraCollection = EnsurePenumbraCollection();
+                var penumbraCollection = await EnsurePenumbraCollectionAsync(cancelToken).ConfigureAwait(false);
                 if (penumbraCollection != Guid.Empty)
                 {
                     var emptyModPaths = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -4039,7 +4182,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                             AssignCollection: true,
                             ModPaths: emptyModPaths,
                             ManipulationData: string.Empty,
-                            UpdateState: true)).ConfigureAwait(false);
+                            UpdateState: true),
+                        cancelToken).ConfigureAwait(false);
                     if (cleared)
                     {
                         StoreAppliedModState(penumbraCollection, emptyModPaths);
@@ -4107,7 +4251,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
                     kind,
                     GetLogIdentifier());
                 _ipcManager.Penumbra.RequestImmediateRedraw(objectIndex, RedrawType.Redraw);
-            }).ConfigureAwait(false);
+            }, token).ConfigureAwait(false);
         }
     }
 

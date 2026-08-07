@@ -41,12 +41,11 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     AnimationValidationSnapshot? LastAnimationValidationSnapshot { get; }
     Task RefreshRenderedSkeletonSnapshotAsync();
 
-    void Initialize();
+    Task InitializeAsync();
     void ApplyCurrentReceivedState(PairInboundUpdateType updateType, IReadOnlyList<PairInboundDeltaHint>? deltaHints, bool forceApplyCustomization = false);
     void ApplyLastReceivedData(bool forced = false);
     void PrepareForDetachedDisposal();
-    void SuppressExternalCleanup();
-    void CancelDetachedDisposal();
+    Task CancelDetachedDisposal();
     bool TryGetPendingPauseTransition(out Task transitionTask);
     Task EnsurePerformanceMetricsAsync(CancellationToken cancellationToken);
     bool FetchPerformanceMetricsFromCache();
@@ -55,5 +54,6 @@ public interface IPairHandler : IDisposable, IPairPerformanceSubject
     Task SetPaused(bool paused);
     Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken);
     PairVisibilityDebugInfo GetVisibilityDebugInfo();
+    PairHeightThresholdDebugInfo GetHeightThresholdDebugInfo();
     Dictionary<string, object?>? GetDownloadManagerDiagnostics();
 }

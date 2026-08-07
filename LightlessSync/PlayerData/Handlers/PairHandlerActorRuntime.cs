@@ -523,12 +523,18 @@ internal sealed partial class PairHandler
             if (PlayerCharacter != IntPtr.Zero)
                 return true;
 
+            if (!_framework.IsInFrameworkUpdateThread)
+                return false;
+
             _charaHandler.Refresh();
             if (PlayerCharacter != IntPtr.Zero)
                 return true;
         }
 
         if (string.IsNullOrEmpty(Ident))
+            return false;
+
+        if (!_framework.IsInFrameworkUpdateThread)
             return false;
 
         if (!TryResolveActorDescriptorByHash(out var descriptor)

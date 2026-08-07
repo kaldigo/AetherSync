@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using LightlessSync.Services.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services;
@@ -10,6 +12,7 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
     private readonly Lock _limitLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _semaphore;
+    private readonly ConcurrencyMetrics _metrics = new();
     private int _currentLimit;
     private int _pendingReductions;
     private int _disposeState;
@@ -26,6 +29,11 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
     public int CurrentLimit
         => Volatile.Read(ref _currentLimit);
 
+    internal ConcurrencyLimiterSnapshot GetSnapshot()
+        => _metrics.Snapshot(CurrentLimit);
+
+    internal void ResetMetrics() => _metrics.Reset();
+
     public async ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
     {
         if (IsDisposed)
@@ -34,10 +42,22 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
         }
 
         CancellationTokenSource? linkedTokenSource = null;
+        var waitStarted = Stopwatch.GetTimestamp();
         try
         {
             linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
-            await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
+            if (!await _semaphore.WaitAsync(0, linkedTokenSource.Token).ConfigureAwait(false))
+            {
+                _metrics.EnterQueue();
+                try
+                {
+                    await _semaphore.WaitAsync(linkedTokenSource.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _metrics.LeaveQueue();
+                }
+            }
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !token.IsCancellationRequested)
         {
@@ -58,6 +78,7 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
             return NoopReleaser.Instance;
         }
 
+        _metrics.Acquired(waitStarted);
         return new Releaser(this);
     }
 
@@ -129,6 +150,8 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
 
     private void Release()
     {
+        _metrics.Released();
+
         lock (_limitLock)
         {
             if (IsDisposed)

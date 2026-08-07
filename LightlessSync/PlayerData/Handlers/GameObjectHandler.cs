@@ -1,6 +1,7 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
@@ -150,14 +151,12 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     public void Refresh()
     {
-        if (_dalamudUtil.IsOnFrameworkThread)
-        {
-            CheckAndUpdateObject();
-            return;
-        }
-
-        _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject).GetAwaiter().GetResult();
+        _dalamudUtil.EnsureIsOnFramework();
+        CheckAndUpdateObject();
     }
+
+    public Task RefreshAsync(CancellationToken cancellationToken = default)
+        => _dalamudUtil.RunOnFrameworkThread(CheckAndUpdateObject, cancellationToken);
 
     public override string ToString()
     {
@@ -182,6 +181,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private unsafe void CheckAndUpdateObject(bool allowPublish)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.GameObjectUpdate);
         var prevAddr = Address;
         var prevDrawObj = DrawObjectAddress;
 
@@ -607,5 +607,15 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
                 _zoningCts.Dispose();
             }
         }, _zoningCts.Token);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Mediator.Publish(new GameObjectHandlerDestroyedMessage(this, _isPlayerRelated));
+        }
+
+        base.Dispose(disposing);
     }
 }

@@ -1,6 +1,7 @@
 using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
 using LightlessSync.FileFormats.Shared;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 
 namespace LightlessSync.FileCache;
@@ -8,8 +9,12 @@ namespace LightlessSync.FileCache;
 /// <summary> computes and validates hashes for cached file content </summary>
 public sealed class FileCacheHashService
 {
+    internal static int MaximumRawFileHashConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+    private static readonly SemaphoreSlim _rawFileHashSlots = new(MaximumRawFileHashConcurrency);
+
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
     internal readonly record struct RawFileHashSnapshot(string Hash, long LastModifiedTicks, long Length);
+    internal readonly record struct RawFileHashesSnapshot(Crypto.FileHashes Hashes, long LastModifiedTicks, long Length);
 
     internal static bool TryComputeStableRawFileHash(
         string filePath,
@@ -38,22 +43,60 @@ public sealed class FileCacheHashService
         Func<string, string> computeHash,
         out RawFileHashSnapshot snapshot)
     {
-        const int attempts = 2;
-
-        for (var attempt = 0; attempt < attempts; attempt++)
+        if (TryComputeStableFile(filePath, computeHash, out var hash, out var stamp))
         {
-            var before = ReadFileStamp(filePath);
-            var hash = computeHash(filePath);
-            var after = ReadFileStamp(filePath);
-            if (before == after)
-            {
-                snapshot = new(hash, after.LastModifiedTicks, after.Length);
-                return true;
-            }
+            snapshot = new(hash, stamp.LastModifiedTicks, stamp.Length);
+            return true;
         }
 
         snapshot = default;
         return false;
+    }
+
+    internal static bool TryComputeStableRawFileHashes(string filePath, out RawFileHashesSnapshot snapshot)
+    {
+        if (TryComputeStableFile(filePath, Crypto.ComputeFileHashes, out var hashes, out var stamp))
+        {
+            snapshot = new(hashes, stamp.LastModifiedTicks, stamp.Length);
+            return true;
+        }
+
+        snapshot = default;
+        return false;
+    }
+
+    private static bool TryComputeStableFile<T>(
+        string filePath,
+        Func<string, T> compute,
+        out T result,
+        out (long LastModifiedTicks, long Length) stamp)
+    {
+        _rawFileHashSlots.Wait();
+        try
+        {
+            using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
+            const int attempts = 2;
+
+            for (var attempt = 0; attempt < attempts; attempt++)
+            {
+                var before = ReadFileStamp(filePath);
+                result = compute(filePath);
+                var after = ReadFileStamp(filePath);
+                if (before == after)
+                {
+                    stamp = after;
+                    return true;
+                }
+            }
+
+            result = default!;
+            stamp = default;
+            return false;
+        }
+        finally
+        {
+            _rawFileHashSlots.Release();
+        }
     }
 
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>

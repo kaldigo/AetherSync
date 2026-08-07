@@ -2,6 +2,7 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
@@ -44,7 +45,23 @@ public sealed class PenumbraRedraw : PenumbraBase
         _penumbraRedraw.Invoke(objectIndex, redrawType);
     }
 
-    public async Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+        => RedrawAsync(logger, handler, applicationId, shouldRedraw: null, token);
+
+    internal Task RedrawIfNeededAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<bool> shouldRedraw,
+        CancellationToken token)
+        => RedrawAsync(logger, handler, applicationId, shouldRedraw, token);
+
+    private async Task RedrawAsync(
+        ILogger logger,
+        GameObjectHandler handler,
+        Guid applicationId,
+        Func<bool>? shouldRedraw,
+        CancellationToken token)
     {
         if (!IsAvailable || DalamudUtil.IsZoning)
         {
@@ -54,8 +71,15 @@ public sealed class PenumbraRedraw : PenumbraBase
         await _redrawManager.RunWithRedrawSlotAsync(
             redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId, chara =>
             {
+                if (shouldRedraw is not null && !shouldRedraw())
+                {
+                    return false;
+                }
+
+                using var profile = LightlessProfiler.Measure(ProfileZone.PairRedrawRequest);
                 logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedraw", applicationId);
                 _penumbraRedraw.Invoke(chara.ObjectIndex, RedrawType.Redraw);
+                return true;
             }, redrawToken),
             token).ConfigureAwait(false);
     }
@@ -77,6 +101,7 @@ public sealed class PenumbraRedraw : PenumbraBase
         token.ThrowIfCancellationRequested();
         return await DalamudUtil.RunOnFrameworkThread(() =>
         {
+            using var profile = LightlessProfiler.Measure(ProfileZone.PairDirectRedrawRequest);
             if (!IpcTargetResolver.TryGetCharacter(handler, out var chara))
             {
                 logger.LogDebug("[{ApplicationId}] PenumbraRedrawDirect skipped: redraw target is not a character ({Handler})", applicationId, handler);

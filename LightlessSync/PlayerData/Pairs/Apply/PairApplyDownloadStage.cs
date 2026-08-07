@@ -36,9 +36,8 @@ internal sealed class PairApplyDownloadStage(
         Func<bool> ShouldSkipDownscale,
         Func<bool> ShouldSkipDecimation,
         Func<Guid, PairModApplyState, PairAssetResolutionSession> CreateResolutionSession,
-        Func<PairAssetResolutionSession, CancellationToken, PairAssetResolutionResult> RealizePendingAssets,
+        Func<PairAssetResolutionSession, CancellationToken, Task<PairAssetResolutionResult>> RealizePendingAssets,
         Action<IEnumerable<DownloadFileTransfer>> PersistDownloadRawSizes,
-        Func<CharacterData, bool> CheckHeightThresholds,
         Func<PairModApplyState, List<DownloadFileTransfer>, bool> CheckVramThresholds,
         Func<PairModApplyState, Task<bool>> CheckPerformanceThresholds,
         Action<string, string> RecordFailure,
@@ -59,14 +58,7 @@ internal sealed class PairApplyDownloadStage(
         var changeSet = realization.ChangeSet;
         var downloadToken = request.DownloadToken;
         var consumedForceApplyMods = realization.ConsumedForceApplyMods;
-        Dictionary<(string GamePath, string? Hash), string> moddedPaths = [];
-
-        if (!runtime.CheckHeightThresholds(realization.DesiredData))
-        {
-            runtime.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
-            runtime.RestoreApplyIntent(consumedForceApplyMods);
-            return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);
-        }
+        IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths = new Dictionary<(string, string?), string>();
 
         if (!changeSet.RequiresModdedPathUpdate)
         {
@@ -97,10 +89,8 @@ internal sealed class PairApplyDownloadStage(
                 {
                     using (OperationTimingProfile.MeasureCurrent("download.resolve"))
                     {
-                        var resolution = runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken);
+                        var resolution = await runtime.RealizePendingAssets(flowSession.ResolutionSession, downloadToken).ConfigureAwait(false);
                         flowSession.PendingReplacements = resolution.MissingFiles;
-                        flowSession.ModdedPaths = resolution.ModdedDictionary;
-                        moddedPaths = resolution.ModdedDictionary;
                     }
 
                     if (flowSession.PendingReplacements.Count == 0)
@@ -238,12 +228,14 @@ internal sealed class PairApplyDownloadStage(
                     break;
                 }
                 case DownloadFlowState.Complete:
-                    moddedPaths = flowSession.ModdedPaths;
-                    var scheduled = runtime.ScheduleAssetOptimization(
-                        realization.DesiredData,
-                        optimizeTextures,
-                        optimizeModels,
-                        downloadToken);
+                    moddedPaths = flowSession.ResolutionSession.ResolvedModdedPaths;
+                    var scheduled = realization.Intent.IsOptimizationReplay
+                        ? PairAssetOptimizationScheduleResult.Empty
+                        : runtime.ScheduleAssetOptimization(
+                            realization.DesiredData,
+                            optimizeTextures,
+                            optimizeModels,
+                            downloadToken);
                     if (scheduled.TextureHashes.Count > 0
                         && runtime.ShouldOptimizeTexturesBeforeApply())
                     {
@@ -292,7 +284,8 @@ internal sealed class PairApplyDownloadStage(
                     return new PairApplyDownloadStageResult(
                         true,
                         moddedPaths,
-                        scheduled);
+                        scheduled,
+                        PerformanceMetricsReady: true);
                 case DownloadFlowState.Fail:
                     runtime.CacheApplyState(consumedForceApplyMods, flowSession.FailureReason, flowSession.FailureCondition);
                     return new PairApplyDownloadStageResult(false, moddedPaths, PairAssetOptimizationScheduleResult.Empty);

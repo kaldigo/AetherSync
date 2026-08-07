@@ -37,16 +37,17 @@ internal static class PairVisualApplyHelper
         IpcManager ipcManager,
         nint address,
         string? customizeData,
-        Guid? currentCustomizeId)
+        Guid? currentCustomizeId,
+        CancellationToken token)
     {
         if (!string.IsNullOrEmpty(customizeData))
         {
-            return await ipcManager.CustomizePlus.SetBodyScaleAsync(address, customizeData).ConfigureAwait(false);
+            return await ipcManager.CustomizePlus.SetBodyScaleAsync(address, customizeData, token).ConfigureAwait(false);
         }
 
         if (currentCustomizeId.HasValue)
         {
-            await ipcManager.CustomizePlus.RevertByIdAsync(currentCustomizeId.Value).ConfigureAwait(false);
+            await ipcManager.CustomizePlus.RevertByIdAsync(currentCustomizeId.Value, token).ConfigureAwait(false);
         }
 
         return null;

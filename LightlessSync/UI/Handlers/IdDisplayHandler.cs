@@ -57,21 +57,23 @@ public class IdDisplayHandler
         _uiSharedService = uiSharedService;
     }
 
-    public void DrawGroupText(GroupFullInfoDto group, float textPosX, float editBoxWidth)
+    public bool DrawGroupText(GroupFullInfoDto group, float textPosX, float editBoxWidth)
     {
         (bool textIsUid, string playerText) = GetGroupText(group);
-        DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
+        return DrawGroupText(group, textIsUid, playerText, textPosX, editBoxWidth);
     }
 
-    public void DrawGroupText(
+    public bool DrawGroupText(
         GroupFullInfoDto group,
         bool textIsUid,
         string playerText,
         float textPosX,
         float editBoxWidth,
-        Vector4? textColor = null)
+        Vector4? textColor = null,
+        bool allowInput = true)
     {
         ImGui.SameLine(textPosX);
+        bool rightClickHandled = false;
         if (!string.Equals(_editEntry, group.GID, StringComparison.Ordinal))
         {
             using (ImRaii.PushFont(UiBuilder.MonoFont, textIsUid))
@@ -81,10 +83,10 @@ public class IdDisplayHandler
                 ImGui.TextUnformatted(playerText);
             }
 
-            var groupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            var groupHovered = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             _uiSharedService.AttachLightlessTextTooltip(GroupTextTooltipId, groupHovered, GroupTextTooltip, delaySeconds: 0.05f, wrapEms: 42f);
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
                 var prevState = textIsUid;
                 if (_showIdForEntry.TryGetValue(group.GID, out bool value))
@@ -96,7 +98,7 @@ public class IdDisplayHandler
                 _mediator.Publish(new RefreshUiMessage());
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 if (_editIsUid)
                 {
@@ -110,9 +112,10 @@ public class IdDisplayHandler
                 _editComment = _serverManager.GetNoteForGid(group.GID) ?? string.Empty;
                 _editEntry = group.GID;
                 _editIsUid = false;
+                rightClickHandled = true;
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Middle))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Middle))
             {
                 _mediator.Publish(new GroupProfileOpenStandaloneMessage(group.Group));
             }
@@ -122,24 +125,33 @@ public class IdDisplayHandler
             ImGui.AlignTextToFramePadding();
 
             ImGui.SetNextItemWidth(editBoxWidth);
-            if (ImGui.InputTextWithHint("", "Name/Notes", ref _editComment, 255, ImGuiInputTextFlags.EnterReturnsTrue))
+            bool save;
+            using (ImRaii.Disabled(!allowInput))
+            {
+                save = ImGui.InputTextWithHint("", "Name/Notes", ref _editComment, 255, ImGuiInputTextFlags.EnterReturnsTrue);
+            }
+
+            if (allowInput && save)
             {
                 _serverManager.SetNoteForGid(group.GID, _editComment, save: true);
                 _editEntry = string.Empty;
                 _mediator.Publish(new RefreshUiMessage());
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 _editEntry = string.Empty;
+                rightClickHandled = true;
             }
 
-            var saveHover = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            var saveHover = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             _uiSharedService.AttachLightlessTextTooltip(GroupEditTooltipId, saveHover, "Hit ENTER to save\nRight click to cancel", delaySeconds: 0.05f, wrapEms: 42f);
         }
+
+        return rightClickHandled;
     }
 
-    public void DrawPairText(string id, PairUiEntry entry, float textPosX, float editBoxWidth)
+    public bool DrawPairText(string id, PairUiEntry entry, float textPosX, float editBoxWidth, bool allowInput = true)
     {
         ImGui.SameLine(textPosX);
         var config = _lightlessConfigService.Current;
@@ -155,6 +167,7 @@ public class IdDisplayHandler
 
         if (!string.Equals(_editEntry, pair.UserData.UID, StringComparison.Ordinal))
         {
+            bool rightClickHandled = false;
             var targetFontSize = ImGui.GetFontSize();
             var font = textIsUid ? UiBuilder.MonoFont : ImGui.GetFont();
             var rowWidth = MathF.Max(editBoxWidth, 0f);
@@ -238,7 +251,7 @@ public class IdDisplayHandler
 
             frameHeightForStats = ImGui.GetFrameHeight();
 
-            var hoveredName = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
+            var hoveredName = allowInput && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped);
 
             if (hoveredName)
             {
@@ -274,7 +287,7 @@ public class IdDisplayHandler
                 }
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
                 var prevState = textIsUid;
                 if (_showIdForEntry.TryGetValue(pair.UserData.UID, out var value))
@@ -283,7 +296,7 @@ public class IdDisplayHandler
                 _showIdForEntry[pair.UserData.UID] = !prevState;
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 if (_editIsUid)
                     _serverManager.SetNoteForUid(_editEntry, _editComment, save: true);
@@ -293,9 +306,10 @@ public class IdDisplayHandler
                 _editComment = pair.GetNote() ?? string.Empty;
                 _editEntry = pair.UserData.UID;
                 _editIsUid = true;
+                rightClickHandled = true;
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Middle))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Middle))
                 _mediator.Publish(new ProfileOpenStandaloneMessage(pair));
 
             if (TryGetCompactPerformanceMetrics(entry, out var metrics)
@@ -328,20 +342,29 @@ public class IdDisplayHandler
 
                     if (wasTruncated)
                     {
-                        var hoveredPerf = ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
+                        var hoveredPerf = allowInput && ImGui.IsMouseHoveringRect(textPos, textPos + textSize);
                         ToolTip(PairPerformanceTooltipId, hoveredPerf, compactPerformanceText, wrapEms: 52f, delay: 0.05f);
                     }
                 }
 
                 ImGui.Dummy(new Vector2(MathF.Max(availableWidth, 1f), metricsSlotHeight));
             }
+
+            return rightClickHandled;
         }
         else
         {
+            bool rightClickHandled = false;
             ImGui.AlignTextToFramePadding();
 
             ImGui.SetNextItemWidth(MathF.Max(editBoxWidth, 0f));
-            if (ImGui.InputTextWithHint("##" + pair.UserData.UID, "Nick/Notes", ref _editComment, 255, ImGuiInputTextFlags.EnterReturnsTrue))
+            bool save;
+            using (ImRaii.Disabled(!allowInput))
+            {
+                save = ImGui.InputTextWithHint("##" + pair.UserData.UID, "Nick/Notes", ref _editComment, 255, ImGuiInputTextFlags.EnterReturnsTrue);
+            }
+
+            if (allowInput && save)
             {
                 _serverManager.SetNoteForUid(pair.UserData.UID, _editComment);
                 _serverManager.SaveNotes();
@@ -349,12 +372,17 @@ public class IdDisplayHandler
                 _editEntry = string.Empty;
             }
 
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            if (allowInput && ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            {
                 _editEntry = string.Empty;
+                rightClickHandled = true;
+            }
 
-            var hoveredEdit = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+            var hoveredEdit = allowInput
+                && (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive());
             var editTip = "Hit ENTER to save" + UiSharedService.TooltipSeparator + "Right click to cancel";
             ToolTip(PairEditTooltipId, hoveredEdit, editTip, wrapEms: 44f, delay: 0.02f);
+            return rightClickHandled;
         }
     }
 

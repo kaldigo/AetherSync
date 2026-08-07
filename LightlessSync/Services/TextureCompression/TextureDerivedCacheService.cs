@@ -12,6 +12,8 @@ public sealed class TextureDerivedCacheService
     private readonly ILogger<TextureDerivedCacheService> _logger;
     private readonly LightlessConfigService _configService;
     private readonly FileCacheManager _fileCacheManager;
+    private readonly FileCompactor _fileCompactor;
+    private readonly DownloadDecodeLimiter _downloadDecodeLimiter;
     private readonly Xubc7TextureDecodePipeline _decodePipeline;
     private readonly TaskRegistry<string> _persistTasks = new();
     private readonly ProcessedAssetPathTracker _xubc7Paths = new(Xubc7FolderName);
@@ -21,11 +23,15 @@ public sealed class TextureDerivedCacheService
         ILogger<TextureDerivedCacheService> logger,
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
+        FileCompactor fileCompactor,
+        DownloadDecodeLimiter downloadDecodeLimiter,
         Xubc7TextureDecodePipeline decodePipeline)
     {
         _logger = logger;
         _configService = configService;
         _fileCacheManager = fileCacheManager;
+        _fileCompactor = fileCompactor;
+        _downloadDecodeLimiter = downloadDecodeLimiter;
         _decodePipeline = decodePipeline;
     }
 
@@ -149,10 +155,13 @@ public sealed class TextureDerivedCacheService
 
         try
         {
-            RegisterExpectedCacheWrite(texStagingPath);
-            var decodeResult = await _decodePipeline
-                .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
-                .ConfigureAwait(false);
+            Xubc7TextureDecodeResult decodeResult;
+            await using (await _downloadDecodeLimiter.AcquireAsync(token).ConfigureAwait(false))
+            {
+                decodeResult = await _decodePipeline
+                    .TryDecodeAscfToTexFileAsync(encodedAscf, texStagingPath, profile, token)
+                    .ConfigureAwait(false);
+            }
 
             if (!decodeResult.Succeeded)
             {
@@ -170,7 +179,9 @@ public sealed class TextureDerivedCacheService
                 return null;
             }
 
-            RegisterExpectedCacheWrite(destinationPath);
+            await _fileCompactor
+                .CompactWrittenFileAsync(texStagingPath, token)
+                .ConfigureAwait(false);
             File.Move(texStagingPath, destinationPath, overwrite: true);
             _xubc7Paths.Track(hash, destinationPath);
             _fileCacheManager.ReportCachePathAddedOrUpdated(destinationPath);
@@ -219,9 +230,6 @@ public sealed class TextureDerivedCacheService
 
         return directory;
     }
-
-    private void RegisterExpectedCacheWrite(string path)
-        => _fileCacheManager.RegisterExpectedCacheWatcherChange(path, WatcherChangeTypes.Created | WatcherChangeTypes.Changed);
 
     private static string NormalizeHash(string hash)
         => string.IsNullOrWhiteSpace(hash) ? string.Empty : hash.Trim().ToUpperInvariant();

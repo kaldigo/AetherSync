@@ -10,6 +10,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using LightlessSync.Utils;
+using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.DependencyInjection;
@@ -174,7 +175,9 @@ internal class LightlessPlugin : MediatorSubscriberBase, IHostedService
 
         try
         {
-            await _apiController.ShutdownAsync(ServerState.Disconnected).ConfigureAwait(false);
+            await _apiController.ShutdownAsync(
+                ServerState.Disconnected,
+                ConnectionDisconnectReason.PluginUnload).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

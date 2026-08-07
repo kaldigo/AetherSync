@@ -3,11 +3,11 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
-using LightlessSync.UI.Models;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -249,6 +249,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     private void TrackCacheCandidateAddOrUpdate(string path)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheSizeTracking);
         if (!_cacheSizeMaintenanceReady)
         {
             MarkTrackedCacheDirty();
@@ -567,8 +568,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     {
         candidate = default;
         if (string.IsNullOrWhiteSpace(path)
-            || !_fileDbManager.CanMutateCacheFilePath(path)
-            || !File.Exists(path))
+            || !_fileDbManager.CanMutateCacheFilePath(path))
         {
             return false;
         }
@@ -576,6 +576,12 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         try
         {
             var file = new FileInfo(path);
+            file.Refresh();
+            if (!file.Exists)
+            {
+                return false;
+            }
+
             var size = GetFileSizeOnDisk(file, _dalamudUtil?.IsWine ?? false);
             candidate = new CacheEvictionCandidate(file.FullName, size, file.LastAccessTimeUtc);
             return true;

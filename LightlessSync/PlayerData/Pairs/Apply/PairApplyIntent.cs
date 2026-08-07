@@ -3,7 +3,8 @@ namespace LightlessSync.PlayerData.Pairs;
 /// <summary> apply intent for one inbound pair update </summary>
 internal readonly record struct PairApplyIntent(
     bool ForceApplyCustomization = false,
-    bool ForceApplyMods = false)
+    bool ForceApplyMods = false,
+    bool IsOptimizationReplay = false)
 {
     public static PairApplyIntent None => default;
 
@@ -18,4 +19,7 @@ internal readonly record struct PairApplyIntent(
             ? new PairApplyIntent(ForceApplyCustomization: true)
             : None;
     }
+
+    public static PairApplyIntent FromOptimizationCompletion()
+        => new(ForceApplyMods: true, IsOptimizationReplay: true);
 }

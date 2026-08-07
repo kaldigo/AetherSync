@@ -14,6 +14,7 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Handlers;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI;
 
 namespace LightlessSync.UI.PairList;
@@ -104,7 +105,7 @@ public sealed class PairListFlyoutMenuRenderer
         return CaptureMenuWidth(menuWidth);
     }
 
-    public float DrawPairTagMenu(string tag, float menuWidth)
+    public float DrawPairTagMenu(string tag, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
         ImGui.TextUnformatted("Group Menu");
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Users, "Select Pairs", menuWidth, true))
@@ -143,7 +144,7 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection("tag:" + tag, menuWidth);
+        DrawFolderReorderSection(PairListFolderOrderKey.PairTag(tag), menuWidth, visibleOrderKeys);
 
         return CaptureMenuWidth(menuWidth);
     }
@@ -191,10 +192,17 @@ public sealed class PairListFlyoutMenuRenderer
     }
 
     private void NotifyFolderStyleChanged() => _mediator.Publish(new PairListFolderStyleChangedMessage());
-    
-    private void DrawFolderReorderSection(string orderKey, float menuWidth)
+
+    public float DrawFolderOrderMenu(string label, string orderKey, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
-        if (_tagHandler.GetFolderOrderIndex(orderKey) == int.MaxValue)
+        ImGui.TextUnformatted(label + " Folder Menu");
+        DrawFolderReorderSection(orderKey, menuWidth, visibleOrderKeys);
+        return CaptureMenuWidth(menuWidth);
+    }
+    
+    private void DrawFolderReorderSection(string orderKey, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
+    {
+        if (!visibleOrderKeys.Contains(orderKey, StringComparer.Ordinal))
         {
             return;
         }
@@ -202,14 +210,14 @@ public sealed class PairListFlyoutMenuRenderer
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         ImGui.TextUnformatted("Folder Order");
 
-        var canUp = _tagHandler.CanMoveFolder(orderKey, up: true);
-        var canDown = _tagHandler.CanMoveFolder(orderKey, up: false);
+        var canUp = _tagHandler.CanMoveFolder(orderKey, up: true, visibleOrderKeys);
+        var canDown = _tagHandler.CanMoveFolder(orderKey, up: false, visibleOrderKeys);
 
         using (ImRaii.Disabled(!canUp))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.AngleDoubleUp, "Move to top", menuWidth, true))
             {
-                _tagHandler.MoveFolderToEdge(orderKey, top: true);
+                _tagHandler.MoveFolderToEdge(orderKey, top: true, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
             }
         }
@@ -218,7 +226,7 @@ public sealed class PairListFlyoutMenuRenderer
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowUp, "Move up", menuWidth, true))
             {
-                _tagHandler.MoveFolder(orderKey, up: true);
+                _tagHandler.MoveFolder(orderKey, up: true, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
             }
         }
@@ -227,7 +235,7 @@ public sealed class PairListFlyoutMenuRenderer
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.ArrowDown, "Move down", menuWidth, true))
             {
-                _tagHandler.MoveFolder(orderKey, up: false);
+                _tagHandler.MoveFolder(orderKey, up: false, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
             }
         }
@@ -236,13 +244,13 @@ public sealed class PairListFlyoutMenuRenderer
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.AngleDoubleDown, "Move to bottom", menuWidth, true))
             {
-                _tagHandler.MoveFolderToEdge(orderKey, top: false);
+                _tagHandler.MoveFolderToEdge(orderKey, top: false, visibleOrderKeys);
                 ImGui.CloseCurrentPopup();
             }
         }
     }
 
-    public float DrawSyncshellTagMenu(string tag, float menuWidth)
+    public float DrawSyncshellTagMenu(string tag, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
         ImGui.TextUnformatted("Syncshell Group Menu");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -280,11 +288,11 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection("syncshells:" + tag, menuWidth);
+        DrawFolderReorderSection(PairListFolderOrderKey.SyncshellTag(tag), menuWidth, visibleOrderKeys);
         return CaptureMenuWidth(menuWidth);
     }
 
-    public float DrawAllSyncshellsFolderMenu(float menuWidth)
+    public float DrawAllSyncshellsFolderMenu(float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
         ImGui.TextUnformatted("All Syncshells Menu");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -305,11 +313,11 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection("syncshells:all", menuWidth);
+        DrawFolderReorderSection(PairListFolderOrderKey.AllSyncshells, menuWidth, visibleOrderKeys);
         return CaptureMenuWidth(menuWidth);
     }
 
-    public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, IReadOnlyList<PairUiEntry> allEntries, float menuWidth)
+    public float DrawSyncshellGroupMenu(GroupFullInfoDto group, IReadOnlyList<PairUiEntry> drawEntries, IReadOnlyList<PairUiEntry> allEntries, float menuWidth, IReadOnlyList<string> visibleOrderKeys)
     {
         ImGui.TextUnformatted("Syncshell Menu (" + group.GroupAliasOrGID + ")");
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
@@ -359,6 +367,7 @@ public sealed class PairListFlyoutMenuRenderer
         DrawLocationSharingMenu(() => allEntries.Select(entry => entry.DisplayEntry.User.UID).ToList());
         DrawSyncshellAdminActions(group, menuWidth);
 
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple"), 2f);
         DrawFolderColorPicker(
             "##syncshell-color",
             _tagHandler.GetSyncshellColor(group.GID),
@@ -375,7 +384,7 @@ public sealed class PairListFlyoutMenuRenderer
                 NotifyFolderStyleChanged();
             });
 
-        DrawFolderReorderSection("gid:" + group.GID, menuWidth);
+        DrawFolderReorderSection(PairListFolderOrderKey.Syncshell(group.GID), menuWidth, visibleOrderKeys);
 
         return CaptureMenuWidth(menuWidth);
     }

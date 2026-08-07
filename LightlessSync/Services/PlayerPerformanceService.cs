@@ -3,6 +3,7 @@ using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
@@ -31,11 +32,15 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly PairPerformanceMetricsCache _performanceMetricsCache;
     private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, bool> _warnedForHeightPlayers = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _heightThresholdWarnings = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PlayerHeightThresholdDiagnostic> _heightThresholdDiagnostics = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _pendingHeightAutoPauseUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTime> _autoPauseGraceUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerTextureHashesByDataHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string[]> _playerModelHashesByDataHash = new(StringComparer.Ordinal);
+    private readonly Lock _heightPolicySnapshotLock = new();
+
+    private HeightThresholdPolicySnapshot _heightPolicySnapshot;
+    private const int HeightAutoPauseRequestDeduplicationMs = 20_000;
 
     public PlayerPerformanceService(ILogger<PlayerPerformanceService> logger, LightlessMediator mediator,
         PlayerPerformanceConfigService playerPerformanceConfigService, FileCacheManager fileCacheManager,
@@ -50,13 +55,19 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         _textureDownscaleService = textureDownscaleService;
         _modelDecimationService = modelDecimationService;
         _performanceMetricsCache = performanceMetricsCache;
+        _heightPolicySnapshot = HeightThresholdPolicySnapshot.Create(_playerPerformanceConfigService.Current);
 
         Mediator.Subscribe<UnpauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
         Mediator.Subscribe<CyclePauseMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
+        Mediator.Subscribe<PairRemovedMessage>(this, msg => RemoveHeightThresholdState(msg.UserData.UID));
+        _playerPerformanceConfigService.ConfigSave += HandlePerformanceConfigChanged;
+        _playerPerformanceConfigService.ConfigReload += HandlePerformanceConfigChanged;
     }
 
     private void RemoveTrackedPlayer(string uid)
     {
+        _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
+
         var graceMinutes = _playerPerformanceConfigService.Current.AutoPauseGracePeriodMinutes;
         if (graceMinutes > 0)
         {
@@ -68,6 +79,24 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         {
             _playerPerformanceConfigService.Save();
         }
+    }
+
+    private void HandlePerformanceConfigChanged(object? sender, EventArgs args)
+    {
+        var nextSnapshot = HeightThresholdPolicySnapshot.Create(_playerPerformanceConfigService.Current);
+        lock (_heightPolicySnapshotLock)
+        {
+            if (nextSnapshot == _heightPolicySnapshot)
+            {
+                return;
+            }
+
+            _heightPolicySnapshot = nextSnapshot;
+            _heightThresholdDiagnostics.Clear();
+        }
+
+        Mediator.Publish(new PairPerformanceMetricsChangedMessage());
+        Mediator.Publish(new HeightThresholdPolicyChangedMessage());
     }
 
     private bool IsWithinAutoPauseGracePeriod(string uid)
@@ -103,14 +132,63 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
     }
 
-    public async Task<bool> CheckPerformanceThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
+    private readonly record struct HeightThresholdPolicySnapshot(
+        bool WarnOnExceeding,
+        bool WarnOnPreferredPermissions,
+        bool AutoPauseOnExceeding,
+        bool AutoPausePreferredPermissions,
+        int ThresholdPercent,
+        bool UseFixedThreshold,
+        int FixedThresholdCentimeters,
+        HeightThresholdUnit FixedHeightUnit,
+        string IgnoredUids)
     {
-        if (!CheckHeightUsageThresholds(pairHandler, charaData))
+        public static HeightThresholdPolicySnapshot Create(PlayerPerformanceConfig config)
         {
-            return false;
+            var ignoredUids = $"\u001F{string.Join(
+                "\u001F",
+                (config.HeightAutoPauseIgnoredUIDs ?? [])
+                    .Where(static uid => !string.IsNullOrEmpty(uid))
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(static uid => uid, StringComparer.Ordinal))}\u001F";
+            return new HeightThresholdPolicySnapshot(
+                config.WarnOnExceedingHeightThresholds,
+                config.WarnOnPreferredPermissionsExceedingHeightThresholds,
+                config.AutoPausePlayersExceedingHeightThresholds,
+                config.AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds,
+                config.HeightAutoPauseThresholdPercentV2,
+                config.HeightAutoPauseUseFixedHeightThreshold,
+                config.HeightAutoPauseFixedHeightCentimetersV2,
+                config.HeightAutoPauseFixedHeightUnit,
+                ignoredUids);
         }
 
-        return await CheckPerformanceThresholds(pairHandler, new CharacterDataPerformanceDataView(charaData)).ConfigureAwait(false);
+        public bool ShouldCheck(IPairPerformanceSubject pairHandler)
+            => ShouldWarn(pairHandler) || AutoPauseOnExceeding;
+
+        public bool ShouldWarn(IPairPerformanceSubject pairHandler)
+            => WarnOnExceeding
+                && (!pairHandler.HasStickyPermissions || WarnOnPreferredPermissions);
+
+        public bool CanAutoPause(IPairPerformanceSubject pairHandler)
+            => AutoPauseOnExceeding
+                && (!pairHandler.HasStickyPermissions || AutoPausePreferredPermissions);
+
+        public bool IsIgnored(IPairPerformanceSubject pairHandler)
+            => ContainsIgnoredUid(pairHandler.UserData.Alias)
+                || ContainsIgnoredUid(pairHandler.UserData.UID);
+
+        private bool ContainsIgnoredUid(string? uid)
+            => !string.IsNullOrEmpty(uid)
+                && IgnoredUids.Contains($"\u001F{uid}\u001F", StringComparison.Ordinal);
+    }
+
+    private HeightThresholdPolicySnapshot CaptureHeightThresholdPolicy()
+    {
+        lock (_heightPolicySnapshotLock)
+        {
+            return _heightPolicySnapshot;
+        }
     }
 
     internal async Task<bool> CheckPerformanceThresholds(IPairPerformanceSubject pairHandler, IPlayerPerformanceDataView dataView)
@@ -185,44 +263,205 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         return true;
     }
 
-    public bool CheckHeightUsageThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
+    internal async Task<HeightThresholdCheckOutcome> CheckHeightUsageThresholdsAsync(
+        IPairPerformanceSubject pairHandler,
+        CharacterData charaData,
+        CancellationToken cancellationToken)
     {
-        var config = _playerPerformanceConfigService.Current;
-        if (!ShouldCheckHeightThresholds(config, pairHandler)
-            || IsHeightIgnoredPlayer(config, pairHandler))
+        var uid = pairHandler.UserData.UID;
+        while (true)
         {
-            ClearHeightThresholdWarning(pairHandler);
+            cancellationToken.ThrowIfCancellationRequested();
+            var policy = CaptureHeightThresholdPolicy();
+            HeightThresholdCheckOutcome outcome;
+            if (!policy.ShouldCheck(pairHandler) || policy.IsIgnored(pairHandler))
+            {
+                outcome = CommitHeightThresholdCheck(
+                    pairHandler,
+                    policy,
+                    inputFingerprint: null,
+                    cancellationToken,
+                    () =>
+                    {
+                        ClearHeightThresholdDiagnostic(uid);
+                        return true;
+                    });
+            }
+            else
+            {
+                var result = await _playerHeightThresholdService.EvaluateAsync(
+                        charaData,
+                        policy.ThresholdPercent,
+                        policy.UseFixedThreshold,
+                        policy.FixedThresholdCentimeters,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                outcome = CommitHeightThresholdCheck(
+                    pairHandler,
+                    policy,
+                    result.InputFingerprint,
+                    cancellationToken,
+                    () => ApplyHeightThresholdResult(pairHandler, policy, result));
+            }
+
+            if (outcome == HeightThresholdCheckOutcome.PolicyChanged)
+            {
+                continue;
+            }
+
+            return outcome;
+        }
+    }
+
+    private HeightThresholdCheckOutcome CommitHeightThresholdCheck(
+        IPairPerformanceSubject pairHandler,
+        HeightThresholdPolicySnapshot policy,
+        string? inputFingerprint,
+        CancellationToken cancellationToken,
+        Func<bool> commit)
+    {
+        lock (_heightPolicySnapshotLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!pairHandler.IsCurrentHeightThresholdState(inputFingerprint))
+            {
+                return HeightThresholdCheckOutcome.Obsolete;
+            }
+
+            if (policy != _heightPolicySnapshot)
+            {
+                return HeightThresholdCheckOutcome.PolicyChanged;
+            }
+
+            return commit()
+                ? HeightThresholdCheckOutcome.Allowed
+                : HeightThresholdCheckOutcome.Blocked;
+        }
+    }
+
+    private bool ApplyHeightThresholdResult(
+        IPairPerformanceSubject pairHandler,
+        HeightThresholdPolicySnapshot policy,
+        PlayerHeightThresholdResult result)
+    {
+        var uid = pairHandler.UserData.UID;
+        if (result.Status == PlayerHeightThresholdStatus.Unavailable)
+        {
+            var shouldLog = !_heightThresholdDiagnostics.TryGetValue(uid, out var previousDiagnostic)
+                || previousDiagnostic.Status != PlayerHeightThresholdStatus.Unavailable
+                || previousDiagnostic.UnavailableReason != result.UnavailableReason;
+
+            SetHeightThresholdDiagnostic(
+                uid,
+                result,
+                PlayerHeightThresholdDisposition.EvaluationUnavailable,
+                string.Empty);
+
+            if (shouldLog)
+            {
+                Logger.LogDebug(
+                    "Unable to evaluate height threshold for {name} ({uid}): {reason}",
+                    pairHandler.PlayerName,
+                    uid,
+                    result.UnavailableReason);
+            }
+
             return true;
         }
 
-        if (!TryEvaluateExceededHeightThreshold(config, charaData, out var evaluation))
+        var details = FormatHeightThresholdDetails(result.Evaluation, policy.FixedHeightUnit);
+        if (result.Status == PlayerHeightThresholdStatus.WithinThreshold)
         {
-            ClearHeightThresholdWarning(pairHandler);
-            _warnedForHeightPlayers[pairHandler.UserData.UID] = false;
+            SetHeightThresholdDiagnostic(uid, result, PlayerHeightThresholdDisposition.WithinThreshold, details);
             return true;
         }
 
-        var details = FormatHeightThresholdDetails(evaluation, config.HeightAutoPauseFixedHeightUnit);
-        _heightThresholdWarnings[pairHandler.UserData.UID] = details;
-        if (!CanAutoPauseForHeightThreshold(config, pairHandler))
+        var hadWarning = _heightThresholdDiagnostics.TryGetValue(uid, out var previous)
+            && previous.Status == PlayerHeightThresholdStatus.Exceeded;
+        var skipDisposition = GetHeightAutoPauseSkipDisposition(policy, pairHandler);
+        if (skipDisposition is { } disposition)
         {
-            WarnOnHeightThresholdIfNeeded(config, pairHandler, details);
+            SetHeightThresholdDiagnostic(uid, result, disposition, details);
+            WarnOnHeightThresholdIfNeeded(policy, pairHandler, details, hadWarning);
             return true;
         }
 
-        return AutoPauseForHeightThreshold(config, pairHandler, details);
+        var autoPauseDisposition = AutoPauseForHeightThreshold(pairHandler, details);
+        SetHeightThresholdDiagnostic(uid, result, autoPauseDisposition, details);
+        return false;
+    }
+
+    private void SetHeightThresholdDiagnostic(
+        string uid,
+        PlayerHeightThresholdResult result,
+        PlayerHeightThresholdDisposition disposition,
+        string details)
+    {
+        var hadWarning = _heightThresholdDiagnostics.TryGetValue(uid, out var previous)
+            && previous.Status == PlayerHeightThresholdStatus.Exceeded;
+        var diagnostic = new PlayerHeightThresholdDiagnostic(
+            result.Status,
+            result.UnavailableReason,
+            disposition,
+            details,
+            DateTime.UtcNow,
+            result.InputFingerprint);
+        _heightThresholdDiagnostics[uid] = diagnostic;
+
+        var hasWarning = diagnostic.Status == PlayerHeightThresholdStatus.Exceeded;
+        if (hadWarning != hasWarning
+            || (hasWarning && !string.Equals(previous.Details, details, StringComparison.Ordinal)))
+        {
+            Mediator.Publish(new PairPerformanceMetricsChangedMessage());
+        }
     }
 
     public bool TryGetHeightThresholdWarning(string uid, out string details)
     {
-        if (_heightThresholdWarnings.TryGetValue(uid, out var cachedDetails))
+        if (_heightThresholdDiagnostics.TryGetValue(uid, out var diagnostic)
+            && diagnostic.Status == PlayerHeightThresholdStatus.Exceeded)
         {
-            details = cachedDetails;
+            details = diagnostic.Details;
             return true;
         }
 
         details = string.Empty;
         return false;
+    }
+
+    internal PlayerHeightThresholdDiagnostic? GetHeightThresholdDiagnostic(string uid)
+        => _heightThresholdDiagnostics.TryGetValue(uid, out var diagnostic) ? diagnostic : null;
+
+    internal void RemoveHeightThresholdState(string uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+        {
+            return;
+        }
+
+        bool warningRemoved;
+        lock (_heightPolicySnapshotLock)
+        {
+            warningRemoved = _heightThresholdDiagnostics.TryRemove(uid, out var diagnostic)
+                && diagnostic.Status == PlayerHeightThresholdStatus.Exceeded;
+        }
+
+        _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
+        _autoPauseGraceUntil.TryRemove(uid, out _);
+        if (warningRemoved)
+        {
+            Mediator.Publish(new PairPerformanceMetricsChangedMessage());
+        }
+    }
+
+    private void ClearHeightThresholdDiagnostic(string uid)
+    {
+        if (_heightThresholdDiagnostics.TryRemove(uid, out var diagnostic)
+            && diagnostic.Status == PlayerHeightThresholdStatus.Exceeded)
+        {
+            Mediator.Publish(new PairPerformanceMetricsChangedMessage());
+        }
     }
 
     public async Task<bool> CheckTriangleUsageThresholds(IPairPerformanceSubject pairHandler, CharacterData charaData)
@@ -322,6 +561,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         List<DownloadFileTransfer> toDownloadFiles,
         bool commitMetrics = true)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceVram);
         var config = _playerPerformanceConfigService.Current;
 
         if (!TryGetPlayerReplacements(dataView, out var playerReplacements))
@@ -696,39 +936,33 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private static bool IsIgnoredPlayer(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
         => IsIgnoredPlayer(config.UIDsToIgnore, pairHandler);
 
-    private static bool IsHeightIgnoredPlayer(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
-        => IsIgnoredPlayer(config.HeightAutoPauseIgnoredUIDs, pairHandler);
-
-    private void ClearHeightThresholdWarning(IPairPerformanceSubject pairHandler)
-        => _heightThresholdWarnings.TryRemove(pairHandler.UserData.UID, out _);
-
-    private static bool ShouldCheckHeightThresholds(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
-        => ShouldWarnOnHeightThreshold(config, pairHandler)
-            || config.AutoPausePlayersExceedingHeightThresholds;
-
-    private bool TryEvaluateExceededHeightThreshold(
-        PlayerPerformanceConfig config,
-        CharacterData charaData,
-        out PlayerHeightThresholdEvaluation evaluation)
-        => _playerHeightThresholdService.TryEvaluate(
-               charaData,
-               config.HeightAutoPauseThresholdPercentV2,
-               config.HeightAutoPauseUseFixedHeightThreshold,
-               config.HeightAutoPauseFixedHeightCentimetersV2,
-               out evaluation)
-           && evaluation.ExceedsThreshold;
-
-    private bool CanAutoPauseForHeightThreshold(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
-        => config.AutoPausePlayersExceedingHeightThresholds
-            && !IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID)
-            && ShouldCheckPreferredPermissionsThreshold(
-                config.AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds,
-                pairHandler.HasStickyPermissions);
-
-    private void WarnOnHeightThresholdIfNeeded(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler, string details)
+    private PlayerHeightThresholdDisposition? GetHeightAutoPauseSkipDisposition(
+        HeightThresholdPolicySnapshot policy,
+        IPairPerformanceSubject pairHandler)
     {
-        if (!ShouldWarnOnHeightThreshold(config, pairHandler)
-            || !ShouldSendHeightWarning(pairHandler.UserData.UID))
+        if (!policy.AutoPauseOnExceeding)
+        {
+            return PlayerHeightThresholdDisposition.WarningOnly;
+        }
+
+        if (!policy.CanAutoPause(pairHandler))
+        {
+            return PlayerHeightThresholdDisposition.PreferredPermissionsExcluded;
+        }
+
+        return IsWithinAutoPauseGracePeriod(pairHandler.UserData.UID)
+            ? PlayerHeightThresholdDisposition.AutoPauseGracePeriod
+            : null;
+    }
+
+    private void WarnOnHeightThresholdIfNeeded(
+        HeightThresholdPolicySnapshot policy,
+        IPairPerformanceSubject pairHandler,
+        string details,
+        bool hadWarning)
+    {
+        if (!policy.ShouldWarn(pairHandler)
+            || hadWarning)
         {
             return;
         }
@@ -746,18 +980,18 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             $"Exceeds height threshold: {details}")));
     }
 
-    private bool AutoPauseForHeightThreshold(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler, string details)
+    private PlayerHeightThresholdDisposition AutoPauseForHeightThreshold(IPairPerformanceSubject pairHandler, string details)
     {
-        _warnedForHeightPlayers[pairHandler.UserData.UID] = true;
-        if (pairHandler.IsPaused)
+        var disposition = TryBeginHeightAutoPause(pairHandler);
+        if (disposition != PlayerHeightThresholdDisposition.AutoPauseRequested)
         {
-            return false;
+            return disposition;
         }
 
         var message = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeded your configured height auto pause threshold and has been automatically paused\n" +
             details;
 
-        if (config.NotifyOnHeightAutoPause)
+        if (_playerPerformanceConfigService.Current.NotifyOnHeightAutoPause)
         {
             Mediator.Publish(new PerformanceNotificationMessage(
                 $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) automatically paused",
@@ -777,7 +1011,41 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         RecordAutoPause(pairHandler.PlayerName, pairHandler.UserData, $"Height threshold exceeded: {details}");
 
-        return false;
+        return PlayerHeightThresholdDisposition.AutoPauseRequested;
+    }
+
+    private PlayerHeightThresholdDisposition TryBeginHeightAutoPause(IPairPerformanceSubject pairHandler)
+    {
+        if (pairHandler.IsPaused)
+        {
+            return PlayerHeightThresholdDisposition.AlreadyPaused;
+        }
+
+        var uid = pairHandler.UserData.UID;
+        var now = Environment.TickCount64;
+        var nextExpiry = now + HeightAutoPauseRequestDeduplicationMs;
+        while (true)
+        {
+            if (!_pendingHeightAutoPauseUntil.TryGetValue(uid, out var currentExpiry))
+            {
+                if (_pendingHeightAutoPauseUntil.TryAdd(uid, nextExpiry))
+                {
+                    return PlayerHeightThresholdDisposition.AutoPauseRequested;
+                }
+
+                continue;
+            }
+
+            if (now < currentExpiry)
+            {
+                return PlayerHeightThresholdDisposition.AutoPausePending;
+            }
+
+            if (_pendingHeightAutoPauseUntil.TryUpdate(uid, nextExpiry, currentExpiry))
+            {
+                return PlayerHeightThresholdDisposition.AutoPauseRequested;
+            }
+        }
     }
 
     private static bool IsIgnoredPlayer(IReadOnlyList<string> uids, IPairPerformanceSubject pairHandler)
@@ -787,9 +1055,6 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     private static string FormatHeightPercent(float percent)
         => percent.ToString("0.#", CultureInfo.InvariantCulture);
-
-    private static string FormatHeightCentimeters(float centimeters)
-        => centimeters.ToString("0.#", CultureInfo.InvariantCulture);
 
     private static string FormatHeightThresholdDetails(PlayerHeightThresholdEvaluation evaluation, HeightThresholdUnit fixedHeightUnit)
     {
@@ -807,34 +1072,11 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
 
         var thresholdPercent = evaluation.ThresholdPercent.ToString(CultureInfo.InvariantCulture);
-        if (evaluation.ActualCentimeters is { } actualHeightCentimeters
-            && evaluation.ThresholdCentimeters is { } thresholdHeightCentimeters)
-        {
-            return $"{actualPercent}%/{thresholdPercent}% of vanilla max height ({FormatHeightCentimeters(actualHeightCentimeters)} cm/{FormatHeightCentimeters(thresholdHeightCentimeters)} cm){rootScaleSuffix}";
-        }
-
         return $"{actualPercent}%/{thresholdPercent}% of vanilla max height{rootScaleSuffix}";
-    }
-
-    private bool ShouldSendHeightWarning(string uid)
-    {
-        if (_warnedForHeightPlayers.TryGetValue(uid, out var hadWarning) && hadWarning)
-        {
-            return false;
-        }
-
-        _warnedForHeightPlayers[uid] = true;
-        return true;
     }
 
     private static bool CheckForThreshold(bool thresholdEnabled, long threshold, long value, bool checkForPrefPerm, bool isPrefPerm)
         => thresholdEnabled && threshold > 0 && threshold < value && ShouldCheckPreferredPermissionsThreshold(checkForPrefPerm, isPrefPerm);
-
-    private static bool ShouldWarnOnHeightThreshold(PlayerPerformanceConfig config, IPairPerformanceSubject pairHandler)
-        => config.WarnOnExceedingHeightThresholds
-            && ShouldCheckPreferredPermissionsThreshold(
-                config.WarnOnPreferredPermissionsExceedingHeightThresholds,
-                pairHandler.HasStickyPermissions);
 
     private static bool ShouldCheckPreferredPermissionsThreshold(bool checkForPreferredPermissions, bool hasPreferredPermissions)
         => (checkForPreferredPermissions && hasPreferredPermissions) || !hasPreferredPermissions;
@@ -928,8 +1170,42 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing)
+        {
+            _playerPerformanceConfigService.ConfigSave -= HandlePerformanceConfigChanged;
+            _playerPerformanceConfigService.ConfigReload -= HandlePerformanceConfigChanged;
+        }
+
         _bgTaskCts?.Cancel();
         _bgTaskCts?.Dispose();
         base.Dispose(disposing);
     }
+}
+
+internal readonly record struct PlayerHeightThresholdDiagnostic(
+    PlayerHeightThresholdStatus Status,
+    PlayerHeightUnavailableReason UnavailableReason,
+    PlayerHeightThresholdDisposition Disposition,
+    string Details,
+    DateTime EvaluatedAtUtc,
+    string InputFingerprint);
+
+internal enum HeightThresholdCheckOutcome
+{
+    Allowed,
+    Blocked,
+    Obsolete,
+    PolicyChanged,
+}
+
+internal enum PlayerHeightThresholdDisposition
+{
+    WithinThreshold,
+    EvaluationUnavailable,
+    WarningOnly,
+    PreferredPermissionsExcluded,
+    AutoPauseGracePeriod,
+    AutoPauseRequested,
+    AlreadyPaused,
+    AutoPausePending,
 }

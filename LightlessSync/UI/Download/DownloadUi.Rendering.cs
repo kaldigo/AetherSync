@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
+using Dalamud.Interface.Utility;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Handlers;
 using Microsoft.Extensions.Logging;
@@ -83,9 +84,10 @@ internal partial class DownloadUi
             return;
         }
 
-        const int dlBarBorder = 3;
-        const float rounding = 6f;
-        var shadowOffset = new Vector2(2, 2);
+        var scale = ImGuiHelpers.GlobalScale;
+        var framePadding = 2f * scale;
+        var rounding = 5f * scale;
+        var shadowOffset = new Vector2(scale, 2f * scale);
 
         foreach (var transfer in snapshot.Entries)
         {
@@ -121,9 +123,9 @@ internal partial class DownloadUi
 
             _downloadUiState.SetSmoothedPosition(transfer.DownloadKey, screenPos);
 
-            var maxDlText = $"{UiSharedService.ByteToString(transfer.Metrics.TotalBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.Metrics.TotalBytes)}";
+            var downloadText = FormatCompactTransferText(transfer);
             var textSize = frame.TransferBarsShowText
-                ? ImGui.CalcTextSize(maxDlText)
+                ? ImGui.CalcTextSize(downloadText)
                 : new Vector2(10, 10);
 
             var dlBarHeight = Math.Max(frame.TransferBarsHeight, (int)textSize.Y + 5);
@@ -131,57 +133,33 @@ internal partial class DownloadUi
 
             var dlBarStart = new Vector2(screenPos.X - dlBarWidth / 2f, screenPos.Y - dlBarHeight / 2f);
             var dlBarEnd = new Vector2(screenPos.X + dlBarWidth / 2f, screenPos.Y + dlBarHeight / 2f);
-            var outerStart = new Vector2(dlBarStart.X - dlBarBorder - 1, dlBarStart.Y - dlBarBorder - 1);
-            var outerEnd = new Vector2(dlBarEnd.X + dlBarBorder + 1, dlBarEnd.Y + dlBarBorder + 1);
-            var borderStart = new Vector2(dlBarStart.X - dlBarBorder, dlBarStart.Y - dlBarBorder);
-            var borderEnd = new Vector2(dlBarEnd.X + dlBarBorder, dlBarEnd.Y + dlBarBorder);
+            var frameStart = dlBarStart - new Vector2(framePadding);
+            var frameEnd = dlBarEnd + new Vector2(framePadding);
 
             frame.DrawList.AddRectFilled(
-                outerStart + shadowOffset,
-                outerEnd + shadowOffset,
-                UiSharedService.Color(0, 0, 0, 50),
-                rounding + 2
+                frameStart + shadowOffset,
+                frameEnd + shadowOffset,
+                UiSharedService.Color(0, 0, 0, 55),
+                rounding + framePadding
             );
             frame.DrawList.AddRectFilled(
-                outerStart,
-                outerEnd,
-                UiSharedService.Color(0, 0, 0, 100),
-                rounding + 2
+                frameStart,
+                frameEnd,
+                UiSharedService.Color(10, 8, 14, 72),
+                rounding + framePadding
             );
-            frame.DrawList.AddRectFilled(
-                borderStart,
-                borderEnd,
-                UiSharedService.Color(ImGuiColors.DalamudGrey),
-                rounding
-            );
-            frame.DrawList.AddRectFilled(
+            DrawPipelineProgressBar(
+                frame.DrawList,
                 dlBarStart,
                 dlBarEnd,
-                UiSharedService.Color(0, 0, 0, 100),
-                rounding
-            );
-
-            if (transfer.HasValidSize && (transfer.Metrics.TransferredBytes > 0 || transfer.IsAllComplete))
-            {
-                var progressEndX = dlBarStart.X + transfer.Progress * dlBarWidth;
-                var progressEnd = new Vector2(progressEndX, dlBarEnd.Y);
-
-                frame.DrawList.AddRectFilled(
-                    dlBarStart,
-                    progressEnd,
-                    UiSharedService.Color(UIColors.Get("LightlessPurple")),
-                    rounding
-                );
-            }
+                transfer.Metrics,
+                UiSharedService.Color(12, 10, 16, 76),
+                rounding);
 
             if (!frame.TransferBarsShowText)
             {
                 continue;
             }
-
-            var downloadText = transfer.Metrics.Downloading > 0 && transfer.HasValidSize
-                ? $"{transfer.StatusText} {UiSharedService.ByteToString(transfer.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.Metrics.TotalBytes)}"
-                : transfer.StatusText;
 
             var actualTextSize = ImGui.CalcTextSize(downloadText);
             UiSharedService.DrawOutlinedFont(
@@ -192,8 +170,8 @@ internal partial class DownloadUi
                     X = screenPos.X - actualTextSize.X / 2f - 1,
                     Y = screenPos.Y - actualTextSize.Y / 2f - 1,
                 },
-                UiSharedService.Color(ImGuiColors.DalamudGrey),
-                UiSharedService.Color(0, 0, 0, 100),
+                UiSharedService.Color(245, 242, 250, 235),
+                UiSharedService.Color(0, 0, 0, 150),
                 1
             );
         }
@@ -211,12 +189,15 @@ internal partial class DownloadUi
         const float spacingY = 2f;
         const float minBoxWidth = 320f;
 
-        var stageText = metrics.UsesProcessingProgress
-            ? $"Decompressing {metrics.ProcessedFiles}/{metrics.ProcessingTotalFiles} files"
-            : $"Downloading {metrics.TransferredFiles}/{metrics.TotalFiles} files";
-        var headerText = $"{stageText} {metrics.CounterText}";
+        var headerText = metrics.State switch
+        {
+            DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing =>
+                $"Preparing {metrics.ProcessedFiles}/{metrics.ProcessingTotalFiles} files",
+            DownloadUiTransferState.Completed => $"Completed {metrics.TotalFiles}/{metrics.TotalFiles} files",
+            _ => $"Downloading {metrics.TransferredFiles}/{metrics.TotalFiles} files",
+        };
         var bytesText =
-            $"{UiSharedService.ByteToString(metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(metrics.TotalBytes)}";
+            $"{UiSharedService.ByteToString(metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(metrics.TotalBytes)} downloaded";
         var speedText = snapshot.TotalSpeedBytesPerSecond > 0
             ? $"{UiSharedService.ByteToString((long)snapshot.TotalSpeedBytesPerSecond)}/s"
             : "Calculating in lightspeed...";
@@ -233,8 +214,7 @@ internal partial class DownloadUi
             Array.Sort(orderedEntries, static (left, right) => right.Metrics.TotalBytes.CompareTo(left.Metrics.TotalBytes));
             foreach (var entry in orderedEntries)
             {
-                var line =
-                    $"{entry.Name} {entry.Metrics.CounterText} {entry.Metrics.TransferredFiles}/{entry.Metrics.TotalFiles}";
+                var line = $"{entry.Name}   {entry.DetailText}";
                 var lineSize = ImGui.CalcTextSize(line);
                 if (lineSize.X > contentWidth)
                 {
@@ -278,13 +258,13 @@ internal partial class DownloadUi
         var barMin = cursor;
         var barMax = new Vector2(boxMin.X + boxWidth - padding, cursor.Y + globalBarHeight);
 
-        frame.DrawList.AddRectFilled(barMin, barMax, UiSharedService.Color(40, 40, 40, _transferBoxTransparency), 3f);
-        frame.DrawList.AddRectFilled(
+        DrawPipelineProgressBar(
+            frame.DrawList,
             barMin,
-            new Vector2(barMin.X + (barMax.X - barMin.X) * metrics.Progress, barMax.Y),
-            UiSharedService.Color(UIColors.Get("LightlessPurple")),
-            3f
-        );
+            barMax,
+            metrics,
+            UiSharedService.Color(40, 40, 40, _transferBoxTransparency),
+            3f);
 
         cursor.Y = barMax.Y + padding;
 
@@ -330,14 +310,21 @@ internal partial class DownloadUi
                 ? $"{UiSharedService.ByteToString((long)entry.SpeedBytesPerSecond)}/s"
                 : "-";
             var showBar = frame.ShowPlayerSpeedBarsTransferWindow && entry.Metrics.TransferredBytes > 0;
-            var labelLine =
-                $"{entry.Name} {entry.Metrics.CounterText} {entry.Metrics.TransferredFiles}/{entry.Metrics.TotalFiles}";
 
             UiSharedService.DrawOutlinedFont(
                 frame.DrawList,
-                labelLine,
+                entry.Name,
                 cursor,
                 UiSharedService.Color(255, 255, 255, _transferBoxTransparency),
+                UiSharedService.Color(0, 0, 0, _transferBoxTransparency),
+                1
+            );
+            var detailSize = ImGui.CalcTextSize(entry.DetailText);
+            UiSharedService.DrawOutlinedFont(
+                frame.DrawList,
+                entry.DetailText,
+                new Vector2(boxMax.X - padding - detailSize.X, cursor.Y),
+                UiSharedService.Color(ImGuiColors.DalamudGrey),
                 UiSharedService.Color(0, 0, 0, _transferBoxTransparency),
                 1
             );
@@ -350,39 +337,19 @@ internal partial class DownloadUi
 
             var barBgMin = new Vector2(boxMin.X + padding, cursor.Y);
             var barBgMax = new Vector2(boxMax.X - padding, cursor.Y + perPlayerBarHeight);
-            frame.DrawList.AddRectFilled(
+            DrawPipelineProgressBar(
+                frame.DrawList,
                 barBgMin,
                 barBgMax,
+                entry.Metrics,
                 UiSharedService.Color(40, 40, 40, _transferBoxTransparency),
-                3f
-            );
+                3f);
 
-            var ratio = entry.Progress;
-            var fillX = barBgMin.X + (barBgMax.X - barBgMin.X) * ratio;
-            frame.DrawList.AddRectFilled(
-                barBgMin,
-                new Vector2(fillX, barBgMax.Y),
-                UiSharedService.Color(UIColors.Get("LightlessPurple")),
-                3f
-            );
-
-            string barText;
-            if (entry.Metrics.Decompressing > 0)
-            {
-                barText = entry.StatusText;
-            }
-            else if (entry.IsAllComplete)
-            {
-                barText = "Completed";
-            }
-            else
-            {
-                var bytesInside =
-                    $"{UiSharedService.ByteToString(entry.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(entry.Metrics.TotalBytes)}";
-                barText = hasSpeed
-                    ? $"{bytesInside} @ {playerSpeedText}"
-                    : bytesInside;
-            }
+            var bytesInside =
+                $"{UiSharedService.ByteToString(entry.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(entry.Metrics.TotalBytes)}";
+            var barText = hasSpeed
+                ? $"{bytesInside} @ {playerSpeedText}"
+                : bytesInside;
 
             if (!string.IsNullOrEmpty(barText))
             {
@@ -403,6 +370,76 @@ internal partial class DownloadUi
             }
 
             cursor.Y += perPlayerBarHeight + spacingY;
+        }
+    }
+
+    private static string FormatCompactTransferText(DownloadUiTransferEntry transfer)
+    {
+        if (transfer.Metrics.State is not (DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing))
+        {
+            return transfer.StatusText;
+        }
+
+        if (!transfer.HasValidSize)
+        {
+            return transfer.DetailText;
+        }
+
+        return $"{UiSharedService.ByteToString(transfer.Metrics.TransferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(transfer.Metrics.TotalBytes)} | {transfer.DetailText}";
+    }
+
+    private static void DrawPipelineProgressBar(
+        ImDrawListPtr drawList,
+        Vector2 minimum,
+        Vector2 maximum,
+        in DownloadUiTransferMetrics metrics,
+        uint backgroundColor,
+        float rounding)
+    {
+        drawList.AddRectFilled(minimum, maximum, backgroundColor, rounding);
+
+        var width = maximum.X - minimum.X;
+        var middleY = minimum.Y + (maximum.Y - minimum.Y) * 0.5f;
+        var laneGap = Math.Min(1f * ImGuiHelpers.GlobalScale, (maximum.Y - minimum.Y) * 0.1f);
+        var downloadProgress = metrics.DownloadProgress;
+        if (downloadProgress > 0f)
+        {
+            drawList.AddRectFilled(
+                minimum,
+                new Vector2(minimum.X + width * downloadProgress, middleY - laneGap * 0.5f),
+                UiSharedService.Color(GetProgressColor(0.48f)),
+                rounding,
+                ImDrawFlags.RoundCornersTop);
+        }
+
+        var processingProgress = metrics.ProcessingProgress;
+        if (processingProgress > 0f)
+        {
+            drawList.AddRectFilled(
+                new Vector2(minimum.X, middleY + laneGap * 0.5f),
+                new Vector2(minimum.X + width * processingProgress, maximum.Y),
+                UiSharedService.Color(GetProgressColor(0.78f)),
+                rounding,
+                ImDrawFlags.RoundCornersBottom);
+        }
+
+        drawList.AddLine(
+            new Vector2(minimum.X + rounding, middleY),
+            new Vector2(maximum.X - rounding, middleY),
+            UiSharedService.Color(0, 0, 0, 45));
+        drawList.AddRect(
+            minimum,
+            maximum,
+            UiSharedService.Color(GetProgressColor(0.55f)),
+            rounding,
+            ImDrawFlags.None,
+            Math.Max(1f, ImGuiHelpers.GlobalScale));
+
+        static Vector4 GetProgressColor(float opacity)
+        {
+            var color = UIColors.Get("LightlessPurple");
+            color.W *= opacity;
+            return color;
         }
     }
 

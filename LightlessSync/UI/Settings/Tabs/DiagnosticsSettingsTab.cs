@@ -788,6 +788,18 @@ public sealed class DiagnosticsSettingsTab
                     ["keepOriginalModelFiles"] = _ctx.PlayerPerformanceConfigService.Current.KeepOriginalModelFiles,
                     ["skipModelDecimationForPreferredPairs"] = _ctx.PlayerPerformanceConfigService.Current.SkipModelDecimationForPreferredPairs
                 },
+                ["heightPolicySettings"] = new Dictionary<string, object>
+                {
+                    ["warnOnExceedingHeightThresholds"] = _ctx.PlayerPerformanceConfigService.Current.WarnOnExceedingHeightThresholds,
+                    ["warnOnPreferredPermissionsExceedingHeightThresholds"] = _ctx.PlayerPerformanceConfigService.Current.WarnOnPreferredPermissionsExceedingHeightThresholds,
+                    ["autoPausePlayersExceedingHeightThresholds"] = _ctx.PlayerPerformanceConfigService.Current.AutoPausePlayersExceedingHeightThresholds,
+                    ["autoPausePlayersWithPreferredPermissionsExceedingHeightThresholds"] = _ctx.PlayerPerformanceConfigService.Current.AutoPausePlayersWithPreferredPermissionsExceedingHeightThresholds,
+                    ["useFixedHeightThreshold"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseUseFixedHeightThreshold,
+                    ["thresholdPercent"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseThresholdPercentV2,
+                    ["fixedHeightCentimeters"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseFixedHeightCentimetersV2,
+                    ["fixedHeightUnit"] = _ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseFixedHeightUnit.ToString(),
+                    ["ignoredUids"] = (_ctx.PlayerPerformanceConfigService.Current.HeightAutoPauseIgnoredUIDs ?? []).ToArray(),
+                },
                 ["storageSettings"] = new Dictionary<string, object>
                 {
                     ["location"] = _ctx.ConfigService.Current.CacheFolder,
@@ -840,6 +852,7 @@ public sealed class DiagnosticsSettingsTab
                 ["shardHealth"] = _ctx.ShardHealthTracker.GetDiagnosticInfo(),
                 ["downloadSessionStats"] = _ctx.DownloadSessionStats.GetDiagnosticInfo(),
                 ["downloadState"] = _ctx.FileTransferOrchestrator.GetDiagnosticInfo(),
+                ["downloadProcessingState"] = _ctx.FileDownloadManager.GetDiagnosticInfo(),
                 ["ipcState"] = _ctx.IpcManager.GetDiagnosticInfo(),
                 ["performanceMetrics"] = performanceMetrics,
             };

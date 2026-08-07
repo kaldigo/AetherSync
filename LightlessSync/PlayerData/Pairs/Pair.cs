@@ -565,8 +565,8 @@ public class Pair
         }
     }
 
-    public bool EnsureCachedPlayer()
-        => _runtime.EnsureCachedPlayer();
+    public Task<bool> EnsureCachedPlayerAsync()
+        => _runtime.EnsureCachedPlayerAsync();
 
     public string? GetNote()
     {
@@ -716,6 +716,9 @@ public class Pair
     public void MarkOffline()
         => _runtime.MarkOffline();
 
+    internal void MarkSessionUnavailable()
+        => _runtime.MarkSessionUnavailable();
+
     public void SetNote(string note)
     {
         _serverConfigurationManager.SetNoteForUid(UserData.UID, note);
@@ -772,6 +775,7 @@ public class Pair
                 handler.MissingInvalidMods,
                 handler.GetApplyMetrics(),
                 handler.GetVisibilityDebugInfo(),
+                handler.GetHeightThresholdDebugInfo(),
                 handler.PenumbraCollectionId,
                 handler.LastKnownObjectIndex,
                 handler.GetDownloadManagerDiagnostics()),
@@ -793,6 +797,9 @@ public class Pair
 
     internal bool TryLeaseCachedPlayer(out PairRuntimeLease lease)
         => _runtime.TryLeaseCachedPlayer(out lease);
+
+    internal bool IsCurrentRuntimeHandler(IPairHandler handler)
+        => _runtime.IsCurrentHandler(handler);
 
 }
 

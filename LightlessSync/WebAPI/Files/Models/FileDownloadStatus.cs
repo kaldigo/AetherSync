@@ -11,6 +11,7 @@ public sealed class FileDownloadStatus
     private long _networkBytes;
     private int _transferredFiles;
     private int _processedFiles;
+    private int _processingStarted;
     private long _retryAtUtcTicks;
 
     public TransferStatus DownloadStatus
@@ -61,11 +62,15 @@ public sealed class FileDownloadStatus
 
     public int ProcessedFiles => Volatile.Read(ref _processedFiles);
 
+    public bool IsProcessing => Volatile.Read(ref _processingStarted) != 0;
+
     public void BeginTransfer(long transferredBytes, long? totalBytes = null)
     {
         if (totalBytes is > 0)
             TotalBytes = totalBytes.Value;
 
+        Volatile.Write(ref _processedFiles, 0);
+        Volatile.Write(ref _processingStarted, 0);
         TransferredBytes = Math.Max(0, transferredBytes);
     }
 
@@ -88,6 +93,7 @@ public sealed class FileDownloadStatus
     public void BeginProcessing()
     {
         Volatile.Write(ref _processedFiles, 0);
+        Volatile.Write(ref _processingStarted, 1);
         DownloadStatus = TransferStatus.Decompressing;
     }
 

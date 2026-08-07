@@ -13,6 +13,7 @@ internal sealed partial class PairHandler
         private readonly Lock _preservedCleanupLock = new();
         private CleanupSnapshot? _preservedCleanup;
         private int _retainedDataCleared;
+        private int _runtimeDisposed;
 
         private readonly record struct CleanupSnapshot(
             string? Name,
@@ -54,6 +55,7 @@ internal sealed partial class PairHandler
 
             var user = owner.GetPrimaryUserDataSafe();
             var alias = owner.GetPrimaryAliasOrUidSafe();
+            var cleanupScheduled = false;
             try
             {
                 var applicationId = Guid.NewGuid();
@@ -76,14 +78,14 @@ internal sealed partial class PairHandler
 
                 if (owner.IsPluginUnloadActive() || owner.IsGameFrameworkExiting())
                 {
-                    owner.ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
+                    owner.DetachPenumbraCollection(collectionRemoved: false);
                     owner.Logger.LogWarning("Framework is unloading, skipping disposal for {name} ({user})", name, alias);
                     return;
                 }
 
                 if (owner._lifetime.ApplicationStopping.IsCancellationRequested)
                 {
-                    owner.ResetPenumbraCollection(releaseFromPenumbra: false, awaitIpc: false);
+                    owner.DetachPenumbraCollection(collectionRemoved: false);
                     owner.Logger.LogDebug("Application is stopping, skipping disposal IPC for {name} ({user})", name, alias);
                     return;
                 }
@@ -97,6 +99,7 @@ internal sealed partial class PairHandler
                 }
 
                 ScheduleDisposalRevertAsync(applicationId, wasVisible, name, alias);
+                cleanupScheduled = true;
             }
             catch (Exception ex)
             {
@@ -104,12 +107,10 @@ internal sealed partial class PairHandler
             }
             finally
             {
-                owner._charaHandler?.Dispose();
-                owner._charaHandler = null;
-                owner.PlayerName = null;
-                owner._playerApplyState.Clear();
-                owner.ResetApplyState();
-                owner._performanceMetricsCache.Clear(owner.Ident);
+                if (!cleanupScheduled)
+                {
+                    CompleteRuntimeDisposal();
+                }
             }
         }
 
@@ -129,53 +130,49 @@ internal sealed partial class PairHandler
 
         public async Task ClearRetainedCharacterDataAsync(string reason, CancellationToken cancellationToken)
         {
+            if (owner.TryGetPendingPauseTransition(out var pauseTransition))
+            {
+                await pauseTransition.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await owner.CancelRetirementRevert().WaitAsync(cancellationToken).ConfigureAwait(false);
+            await owner.StopRuntimeOperationsAsync(reason, cancellationToken).ConfigureAwait(false);
             PreserveCleanupState();
-            owner.CancelRetirementRevert();
-            Guid collectionId = Guid.Empty;
             var localStateCleared = false;
+            var cleanupCompleted = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await RevertPreservedStateAsync(cancellationToken).ConfigureAwait(false);
 
-                collectionId = owner.DetachPenumbraCollection();
-                ClearRetainedCharacterData(reason);
-                localStateCleared = true;
-                if (collectionId != Guid.Empty && owner._ipcManager.Penumbra.APIAvailable)
+                bool collectionReleased = await owner.ReleasePenumbraCollectionAsync(cancellationToken).ConfigureAwait(false);
+                if (!collectionReleased)
                 {
-                    await owner._ipcManager.Penumbra
-                        .RemoveTemporaryCollectionAsync(owner.Logger, Guid.NewGuid(), collectionId, cancellationToken)
-                        .ConfigureAwait(false);
+                    owner.Logger.LogDebug("Could not remove the temporary collection while clearing {handler}", owner.GetLogIdentifier());
                 }
 
-                await RequestCleanupRedrawAsync(cancellationToken).ConfigureAwait(false);
+                ClearRetainedCharacterData(reason);
+                localStateCleared = true;
+                await RequestCleanupRedrawAsync(CancellationToken.None).ConfigureAwait(false);
+                cleanupCompleted = collectionReleased;
             }
             finally
             {
-                owner.DetachPenumbraCollection();
                 if (!localStateCleared)
                 {
                     ClearRetainedCharacterData(reason);
                 }
 
-                lock (_preservedCleanupLock)
+                if (cleanupCompleted)
                 {
-                    _preservedCleanup = null;
+                    lock (_preservedCleanupLock)
+                    {
+                        _preservedCleanup = null;
+                    }
+
+                    Volatile.Write(ref _retainedDataCleared, 1);
                 }
-
-                Volatile.Write(ref _retainedDataCleared, 1);
             }
-        }
-
-        public void SuppressExternalCleanup()
-        {
-            owner.DetachPenumbraCollection();
-            lock (_preservedCleanupLock)
-            {
-                _preservedCleanup = null;
-            }
-
-            Volatile.Write(ref _retainedDataCleared, 1);
         }
 
         private Task RevertPreservedStateAsync(CancellationToken cancellationToken)
@@ -258,17 +255,16 @@ internal sealed partial class PairHandler
 
             _ = Task.Run(async () =>
             {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
                 try
                 {
                     if (!wasVisible || usePreservedCleanup)
                     {
-                        await RevertCleanupSnapshotAsync(applicationId, cleanup).ConfigureAwait(false);
+                        await RevertCleanupSnapshotAsync(applicationId, cleanup, cts.Token).ConfigureAwait(false);
                     }
                     else
                     {
                         // when still visible, reuse restored state cleanup before releasing the collection
-                        using var cts = new CancellationTokenSource();
-                        cts.CancelAfter(TimeSpan.FromSeconds(60));
                         await owner.RevertToRestoredAsync(applicationId, cts.Token, "dispose").ConfigureAwait(false);
 
                         if (owner._ipcManager.Penumbra.APIAvailable)
@@ -286,13 +282,44 @@ internal sealed partial class PairHandler
                         }
                     }
 
-                    owner.ResetPenumbraCollection();
+                    await owner.ReleasePenumbraCollectionAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                {
+                    owner.Logger.LogDebug("Async disposal revert timed out for {name} ({user})", name, alias);
                 }
                 catch (Exception ex)
                 {
                     owner.Logger.LogDebug(ex, "Async disposal revert failed for {name} ({user})", name, alias);
                 }
+                finally
+                {
+                    CompleteRuntimeDisposal();
+                }
             });
+        }
+
+        private void CompleteRuntimeDisposal()
+        {
+            if (Interlocked.Exchange(ref _runtimeDisposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (owner.PenumbraCollectionId != Guid.Empty)
+            {
+                owner.DetachPenumbraCollection(collectionRemoved: false);
+            }
+
+            owner._charaHandler?.Dispose();
+            owner._charaHandler = null;
+            owner.PlayerName = null;
+            owner._playerApplyState.Clear();
+            owner.ResetApplyState();
+            owner._performanceMetricsCache.Clear(owner.Ident);
+            owner._ownedObjectSyncCoordinator.Dispose();
+            (owner._animationPolicy as IDisposable)?.Dispose();
+            owner._disposeCancellationTokenSource.Dispose();
         }
 
         private async Task<bool> TryRedrawVisibleActorAsync(
@@ -420,6 +447,15 @@ internal sealed partial class PairHandler
                 return;
             }
 
+            var address = await ResolveCleanupAddressAsync(cleanup, cancellationToken).ConfigureAwait(false);
+            if (address != nint.Zero && owner._ipcManager.Heels.APIAvailable)
+            {
+                await TryCleanupStepAsync(
+                    "heels offset",
+                    () => owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             if (!string.IsNullOrEmpty(cleanup.Name) && owner._ipcManager.Glamourer.APIAvailable)
             {
                 await TryCleanupStepAsync(
@@ -463,7 +499,6 @@ internal sealed partial class PairHandler
                 }
             }
 
-            var address = await ResolveCleanupAddressAsync(cleanup, cancellationToken).ConfigureAwait(false);
             if (address == nint.Zero)
             {
                 return;
@@ -474,14 +509,6 @@ internal sealed partial class PairHandler
                 await TryCleanupStepAsync(
                     "player Customize+ state",
                     () => owner._ipcManager.CustomizePlus.RevertAsync(address, cancellationToken),
-                    cancellationToken).ConfigureAwait(false);
-            }
-
-            if (owner._ipcManager.Heels.APIAvailable)
-            {
-                await TryCleanupStepAsync(
-                    "heels offset",
-                    () => owner._ipcManager.Heels.RestoreOffsetForPlayerAsync(address, cancellationToken),
                     cancellationToken).ConfigureAwait(false);
             }
 

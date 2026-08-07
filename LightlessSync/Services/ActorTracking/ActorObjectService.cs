@@ -567,14 +567,15 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         try
         {
             InitializeHooks();
-            return _framework.RunOnFrameworkThread(CollectInitialTrackedActorsInternal);
+            _ = _framework.RunOnFrameworkThread(CollectInitialTrackedActors);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to initialize ActorObjectService hooks, falling back to empty cache.");
             DisposeHooks();
-            return Task.CompletedTask;
         }
+
+        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken)
@@ -583,6 +584,21 @@ public sealed class ActorObjectService : IHostedService, IDisposable, IMediatorS
         ClearTrackingState();
         _mediator.UnsubscribeAll(this);
         return Task.CompletedTask;
+    }
+
+    private void CollectInitialTrackedActors()
+    {
+        if (!_hooksActive)
+            return;
+
+        try
+        {
+            CollectInitialTrackedActorsInternal();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to collect actors present when ActorObjectService started.");
+        }
     }
 
     public void Dispose()

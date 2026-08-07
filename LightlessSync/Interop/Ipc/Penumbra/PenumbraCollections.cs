@@ -2,6 +2,7 @@ using Dalamud.Plugin;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
@@ -83,7 +84,8 @@ public sealed class PenumbraCollections : PenumbraBase
     public async Task<bool> ApplyTemporaryCollectionStateAsync(
         ILogger logger,
         Guid applicationId,
-        PenumbraTemporaryCollectionState state)
+        PenumbraTemporaryCollectionState state,
+        CancellationToken cancellationToken = default)
     {
         if (!IsAvailable || state.CollectionId == Guid.Empty)
         {
@@ -92,9 +94,11 @@ public sealed class PenumbraCollections : PenumbraBase
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
         {
+            using var profile = LightlessProfiler.Measure(ProfileZone.PairPenumbraStateApply);
             if (state.UpdateState)
             {
                 using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
+                using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
                 {
                     if (!ApplyTemporaryState(
                         logger,
@@ -112,6 +116,7 @@ public sealed class PenumbraCollections : PenumbraBase
             {
                 PenumbraApiEc assignResult;
                 using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_assign"))
+                using (LightlessProfiler.Measure(ProfileZone.PairPenumbraCollectionAssign))
                 {
                     assignResult = _assignTemporaryCollection.Invoke(state.CollectionId, state.ObjectIndex, forceAssignment: true);
                 }
@@ -130,7 +135,7 @@ public sealed class PenumbraCollections : PenumbraBase
             }
 
             return true;
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<(bool ObjectValid, bool IndividualSet, Guid CollectionId, string CollectionName)?> GetCollectionForObjectAsync(int objectIndex)

@@ -253,6 +253,34 @@ public static class SettingsHelper
         sb.AppendLine($"Effective Triangles: {(pair.LastAppliedApproximateEffectiveTris < 0 ? "n/a" : pair.LastAppliedApproximateEffectiveTris.ToString(CultureInfo.InvariantCulture))}");
 
         sb.AppendLine();
+        sb.AppendLine("Height Threshold");
+        var heightThreshold = debugInfo.HeightThreshold;
+        if (!heightThreshold.HasEvaluation)
+        {
+            sb.AppendLine("No height threshold evaluation is available.");
+        }
+        else
+        {
+            sb.AppendLine($"Status: {heightThreshold.Status}");
+            sb.AppendLine($"Disposition: {heightThreshold.Disposition}");
+            sb.AppendLine($"Evaluated: {FormatTimestamp(heightThreshold.EvaluatedAtUtc)}");
+            if (!string.IsNullOrEmpty(heightThreshold.UnavailableReason))
+            {
+                sb.AppendLine($"Unavailable Reason: {heightThreshold.UnavailableReason}");
+            }
+
+            if (!string.IsNullOrEmpty(heightThreshold.Details))
+            {
+                sb.AppendLine($"Details: {heightThreshold.Details}");
+            }
+
+            if (!string.IsNullOrEmpty(heightThreshold.InputFingerprint))
+            {
+                sb.AppendLine($"Input Fingerprint: {heightThreshold.InputFingerprint}");
+            }
+        }
+
+        sb.AppendLine();
         sb.AppendLine("Last Received Character Data");
         var lastData = pair.LastReceivedCharacterData;
         if (lastData is null)

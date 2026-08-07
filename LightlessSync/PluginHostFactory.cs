@@ -18,6 +18,9 @@ using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Animation;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.Chat;
+#if LIGHTLESS_TRACY
+using LightlessSync.Services.Diagnostics.Profiling;
+#endif
 using LightlessSync.Services.Events;
 using LightlessSync.Services.GpuProcessing;
 using LightlessSync.Services.Images;
@@ -106,6 +109,7 @@ internal static class PluginHostFactory
         services.AddSingleton(framework);
         services.AddSingleton(gameData);
         services.AddSingleton(clientState);
+        services.AddSingleton(condition);
         services.AddSingleton(gameGui);
         services.AddSingleton(gameInteropProvider);
         services.AddSingleton(addonLifecycle);
@@ -131,6 +135,9 @@ internal static class PluginHostFactory
         services.AddSingleton<ProfileTagService>();
         services.AddSingleton<ApiController>();
         services.AddSingleton<PerformanceCollectorService>();
+#if LIGHTLESS_TRACY
+        services.AddSingleton<TracyProfilerService>();
+#endif
         services.AddSingleton<NameplateUpdateHookService>();
         services.AddSingleton<CacheMonitor>();
         services.AddSingleton<HubFactory>();
@@ -164,6 +171,7 @@ internal static class PluginHostFactory
         services.AddSingleton<TextureDownloadOptimizationService>();
         services.AddSingleton<MdlDecimationPipeline>();
         services.AddSingleton<ModelDecimationService>();
+        services.AddSingleton<PairAssetResolutionScheduler>();
         services.AddSingleton<PairAssetOptimizationScheduler>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<LocalCharacterDataSnapshotTracker>();
@@ -172,6 +180,7 @@ internal static class PluginHostFactory
         services.AddSingleton<FileDownloadDeduplicator>();
         services.AddSingleton<ShardHealthTracker>();
         services.AddSingleton<DownloadSessionStats>();
+        services.AddSingleton<DownloadDecodeLimiter>();
         services.AddSingleton<FileDownloadManager>();
         services.AddSingleton<PairProcessingLimiter>();
         services.AddSingleton<PapRebuildTempCleanupService>();
@@ -193,7 +202,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PlayerPerformanceService>();
         services.AddSingleton<PenumbraTempCollectionJanitor>();
         services.AddSingleton<LocationShareService>();
-        services.AddSingleton<IClientPartyRosterReader, ClientStructsPartyRosterReader>();
+        services.AddSingleton<IPartyRosterReader, PartyRosterReader>();
         services.AddSingleton<ITemporarySyncSource, PartyTemporarySyncSource>();
         services.AddSingleton<ITemporarySyncTransport, TemporarySyncTransport>();
         services.AddSingleton<ITemporarySyncPairSink, TemporarySyncPairSink>();
@@ -358,6 +367,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<TextureDownscaleService>(),
             sp.GetRequiredService<TextureDerivedCacheService>(),
             sp.GetRequiredService<ModelDecimationService>(),
+            sp.GetRequiredService<PairAssetResolutionScheduler>(),
             sp.GetRequiredService<PairAssetOptimizationScheduler>(),
             sp.GetRequiredService<PairPerformanceMetricsCache>(),
             sp.GetRequiredService<PenumbraTempCollectionJanitor>(),
@@ -458,6 +468,12 @@ internal static class PluginHostFactory
             sp.GetRequiredService<DalamudUtilService>(),
             sp.GetRequiredService<LightlessMediator>()));
 
+        services.AddSingleton(sp => new IpcCallerLivePose(
+            sp.GetRequiredService<ILogger<IpcCallerLivePose>>(),
+            pluginInterface,
+            sp.GetRequiredService<DalamudUtilService>(),
+            sp.GetRequiredService<LightlessMediator>()));
+
         services.AddSingleton(sp => new IpcCallerHonorific(
             sp.GetRequiredService<ILogger<IpcCallerHonorific>>(),
             pluginInterface,
@@ -494,6 +510,7 @@ internal static class PluginHostFactory
             sp.GetRequiredService<IpcCallerGlamourer>(),
             sp.GetRequiredService<IpcCallerCustomize>(),
             sp.GetRequiredService<IpcCallerHeels>(),
+            sp.GetRequiredService<IpcCallerLivePose>(),
             sp.GetRequiredService<IpcCallerHonorific>(),
             sp.GetRequiredService<IpcCallerMoodles>(),
             sp.GetRequiredService<IpcCallerPetNames>(),
@@ -732,6 +749,9 @@ internal static class PluginHostFactory
             sp.GetRequiredService<NameplateUpdateHookService>()));
 
         // Hosted services
+#if LIGHTLESS_TRACY
+        services.AddHostedService(sp => sp.GetRequiredService<TracyProfilerService>());
+#endif
         services.AddHostedService(sp => sp.GetRequiredService<ConfigurationSaveService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());

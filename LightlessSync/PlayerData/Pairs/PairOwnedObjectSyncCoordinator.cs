@@ -20,6 +20,9 @@ internal sealed class PairOwnedObjectSyncCoordinator(
     public void ClearRetainedState()
         => ForEachHandler(static handler => handler.ClearRetainedState());
 
+    public Task StopOperationsAsync(CancellationToken token)
+        => Task.WhenAll(handlers.Values.Select(handler => handler.StopOperationsAsync(token)));
+
     public void AppendCleanupKinds(HashSet<LightlessObjectKind> kinds)
         => ForEachHandler(handler => handler.AppendCleanupKinds(kinds));
 

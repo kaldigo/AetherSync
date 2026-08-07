@@ -100,8 +100,16 @@ public sealed class IpcCallerHeels : IpcServiceBase
         if (!IpcTargetResolver.TryGetGameObjectIndex(_dalamudUtil, character, out var objectIndex))
             return;
 
-        _logger.LogTrace("Applying Heels data to {chara}", character.ToString("X"));
-        _heelsRegisterPlayer.InvokeAction(objectIndex, data);
+        if (string.IsNullOrWhiteSpace(data))
+        {
+            _logger.LogTrace("Restoring Heels data to {chara}", character.ToString("X"));
+            _heelsUnregisterPlayer.InvokeAction(objectIndex);
+        }
+        else
+        {
+            _logger.LogTrace("Applying Heels data to {chara}", character.ToString("X"));
+            _heelsRegisterPlayer.InvokeAction(objectIndex, data);
+        }
     }
 
     protected override void Dispose(bool disposing)

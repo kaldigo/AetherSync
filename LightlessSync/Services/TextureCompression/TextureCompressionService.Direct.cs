@@ -109,6 +109,8 @@ public sealed partial class TextureCompressionService
         }
 
         var stagingPath = CreateSiblingStagingPath(outputPath, "compress");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(stagingPath);
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(outputPath);
 
         try
         {
@@ -165,6 +167,8 @@ public sealed partial class TextureCompressionService
         }
 
         var stagingPath = CreateSiblingStagingPath(outputPath, "save");
+        using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(stagingPath);
+        using var outputWrite = _fileCacheManager.BeginManagedCacheWrite(outputPath);
 
         try
         {

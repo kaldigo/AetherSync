@@ -130,13 +130,10 @@ public partial class CompactUi
         foreach (var tagGroup in pairTagGroups)
         {
             var allTagPairs = SortEntries(allEntries.Where(e => FilterTagUsers(e, tagGroup.Members)), sortKey);
-            if (allTagPairs.Count > 0)
-            {
-                // When enabled, custom folders show their offline members inline (instead of pushing them to the global Offline bucket).
-                var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tagGroup.Members)
-                    && (showOfflineInCustomFolders || FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately))), sortKey);
-                AddTagFolder(rows, tagGroup.Name, filteredTagPairs, allTagPairs, 0);
-            }
+            // When enabled, custom folders show their offline members inline (instead of pushing them to the global Offline bucket).
+            var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tagGroup.Members)
+                && (showOfflineInCustomFolders || FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately))), sortKey);
+            AddTagFolder(rows, tagGroup.Name, filteredTagPairs, allTagPairs, 0);
         }
 
         // filter tagged syncshells
@@ -209,7 +206,7 @@ public partial class CompactUi
             AddTagFolder(rows, TagHandler.CustomUnpairedTag, unpairedFiltered, unpairedAllEntries, 0);
         }
 
-        return new CompactPairList(ApplyFolderOrder(rows));
+        return ApplyFolderOrder(rows);
     }
 
     private static List<TagMemberSet> BuildTagMemberSets(IReadOnlyCollection<string> tags, Func<string, IReadOnlySet<string>> resolveMembers)

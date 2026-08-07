@@ -141,16 +141,17 @@ internal class PlayerDataFactory
         if (playerRelatedObject == null || playerRelatedObject.Address == IntPtr.Zero)
             return new HashSet<FileReplacement>(FileReplacementComparer.Instance);
 
+        await EnsureObjectPresentAsync(playerRelatedObject, token).ConfigureAwait(false);
+        await EnsureObjectReadyForCaptureAsync(
+            playerRelatedObject,
+            ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(30000),
+            token).ConfigureAwait(false);
+
         var objectKind = playerRelatedObject.ObjectKind;
         var waitRecordingTask = _transientResourceManager.WaitForRecording(token);
         var resolvedPaths = await _ipcManager.Penumbra.GetCharacterData(_logger, playerRelatedObject).ConfigureAwait(false);
         if (resolvedPaths == null)
-        {
-            if (!_ipcManager.Penumbra.APIAvailable)
-                throw new InvalidOperationException("Penumbra returned null data, couldn't capture mod state");
-
-            return new HashSet<FileReplacement>(FileReplacementComparer.Instance);
-        }
+            throw new InvalidOperationException("Penumbra returned null data, couldn't capture mod state");
 
         token.ThrowIfCancellationRequested();
 
@@ -305,20 +306,13 @@ internal class PlayerDataFactory
 
         var waitRecordingTask = _transientResourceManager.WaitForRecording(ct);
 
-        await _actorDrawReadiness
-            .WaitUntilNotDrawingAsync(
-                _logger,
-                playerRelatedObject,
-                Guid.NewGuid(),
-                ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000),
-                ct)
-            .ConfigureAwait(false);
+        await EnsureObjectReadyForCaptureAsync(
+            playerRelatedObject,
+            ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000),
+            ct).ConfigureAwait(false);
 
         // get all remaining paths and resolve them
         ct.ThrowIfCancellationRequested();
-
-        if (await CheckForNullDrawObject(playerRelatedObject.Address).ConfigureAwait(false))
-            throw new InvalidOperationException("DrawObject became null during build (actor despawned)");
 
         var sw = OperationTimingProfile.StartStopwatch();
 
@@ -615,6 +609,24 @@ internal class PlayerDataFactory
 
             gamePaths.Add(FileReplacement.NormalizeGamePath(gamePath));
         }
+    }
+
+    private async Task EnsureObjectReadyForCaptureAsync(
+        GameObjectHandler handler,
+        ActorDrawReadinessService.ActorDrawWaitOptions options,
+        CancellationToken token)
+    {
+        var ready = await _actorDrawReadiness
+            .WaitUntilNotDrawingAsync(_logger, handler, Guid.NewGuid(), options, token)
+            .ConfigureAwait(false);
+        if (!ready)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new InvalidOperationException($"Object did not become ready for capture: {handler}");
+        }
+
+        if (await CheckForNullDrawObject(handler.Address).ConfigureAwait(false))
+            throw new InvalidOperationException("DrawObject became null during capture (actor despawned)");
     }
 
     private HashSet<string> ManageSemiTransientData(ObjectKind objectKind)

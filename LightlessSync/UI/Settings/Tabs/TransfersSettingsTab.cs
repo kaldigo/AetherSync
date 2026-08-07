@@ -71,7 +71,7 @@ public sealed class TransfersSettingsTab
             [
                 SettingsSearchTarget.Create("Bandwidth limits", "global upload download speed byte kb mb limit throughput"),
                 SettingsSearchTarget.Create("Lightspeed downloads", "signed cdn direct downloads legacy queued flow xubc7 texture"),
-                SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads slots"),
+                SettingsSearchTarget.Create("Parallel transfer limits", "maximum parallel uploads downloads processing decompression workers slots recommended"),
                 SettingsSearchTarget.Create("Parallel transfer limits", "prioritize direct & preferred pairs"),
                 SettingsSearchTarget.Create("Pair download limiter", "pair processing limiter concurrent downloads queue apply"),
                 SettingsSearchTarget.Create("Alternative upload method", "alternative upload stream one go transfer"),
@@ -158,6 +158,7 @@ public sealed class TransfersSettingsTab
     {
         DrawBandwidthLimitsCard();
         DrawLightspeedDownloadsCard();
+        DrawRecommendedSettingsCard();
         DrawParallelTransferLimitsCard();
         DrawPairLimiterCard();
         DrawAlternativeUploadMethodCard();
@@ -259,19 +260,59 @@ public sealed class TransfersSettingsTab
         EndSettingsCard(title, accent, layout);
     }
 
+    private void DrawRecommendedSettingsCard()
+    {
+        const string title = "Recommended transfer settings";
+        var cfg = _ctx.ConfigService.Current;
+        var layout = BeginSettingsCard(title);
+        var accent = UIColors.Get("LightlessPurple");
+        var recommendation = TransferConcurrencyLimits.Recommended;
+        var physicalCoreCount = TransferConcurrencyLimits.AvailablePhysicalCoreCount;
+        var physicalCoreCountKind = TransferConcurrencyLimits.IsPhysicalCoreCountEstimated
+            ? "estimated"
+            : "detected";
+        var physicalCoreLabel = physicalCoreCount == 1 ? "core" : "cores";
+
+        AddSettingsCardSectionSpacing(layout.ContentStartX);
+        SetCardContentStart(layout.ContentStartX);
+        if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.FileImport, "Apply recommended transfer settings##transfer"))
+        {
+            cfg.ParallelDownloads = recommendation.ParallelDownloads;
+            cfg.DownloadDecompressionConcurrency = recommendation.ProcessingWorkers;
+            cfg.MaxConcurrentPairApplications = recommendation.ConcurrentPairs;
+            _ctx.ConfigService.Save();
+            _ctx.Mediator.Publish(new DownloadLimitChangedMessage());
+            _ctx.Mediator.Publish(new PairProcessingLimitChangedMessage());
+        }
+
+        DrawSettingsCardInfoCallout(
+            layout.ContentStartX,
+            layout.ContentWidth,
+            $"Based on {physicalCoreCount} {physicalCoreCountKind} physical {physicalCoreLabel}: "
+            + $"{recommendation.ParallelDownloads} max parallel downloads, "
+            + $"{recommendation.ProcessingWorkers} processing workers, "
+            + $"{recommendation.ConcurrentPairs} concurrent pair downloads.");
+
+        EndSettingsCard(title, accent, layout);
+    }
+
     private void DrawParallelTransferLimitsCard()
     {
         const string title = "Parallel transfer limits";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
-        var maxParallelDownloads = cfg.ParallelDownloads;
+        var maxParallelDownloads = TransferConcurrencyLimits.ClampParallelDownloads(cfg.ParallelDownloads);
         var downloadDecompressionConcurrency = TransferConcurrencyLimits.ClampDownloadDecompressionConcurrency(cfg.DownloadDecompressionConcurrency);
         var maxParallelUploads = cfg.ParallelUploads;
         var prioritizeDirectAndPreferredPairs = cfg.PrioritizeDirectAndPreferredPairDownloads;
 
         SetCardContentStart(layout.ContentStartX);
-        if (UiSharedService.SliderInt("Maximum Parallel Downloads##transfer", ref maxParallelDownloads, 1, 10))
+        if (UiSharedService.SliderInt(
+                "Maximum Parallel Downloads##transfer",
+                ref maxParallelDownloads,
+                TransferConcurrencyLimits.MinParallelDownloads,
+                TransferConcurrencyLimits.MaxParallelDownloads))
         {
             cfg.ParallelDownloads = maxParallelDownloads;
             _ctx.ConfigService.Save();
@@ -303,7 +344,7 @@ public sealed class TransfersSettingsTab
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         SetCardContentStart(layout.ContentStartX);
         if (UiSharedService.SliderInt(
-                "Download Decompression Workers##transfer",
+                "Download Processing Workers##transfer",
                 ref downloadDecompressionConcurrency,
                 TransferConcurrencyLimits.MinDownloadDecompressionConcurrency,
                 TransferConcurrencyLimits.MaxDownloadDecompressionConcurrency))
@@ -341,7 +382,8 @@ public sealed class TransfersSettingsTab
         var layout = BeginSettingsCard(title);
         var cfg = _ctx.ConfigService.Current;
         var enabled = cfg.EnablePairProcessingLimiter;
-        var maxConcurrentPairApplications = cfg.MaxConcurrentPairApplications;
+        var maxConcurrentPairApplications = TransferConcurrencyLimits.ClampConcurrentPairApplications(
+            cfg.MaxConcurrentPairApplications);
 
         if (UiSharedService.ToggleSwitch("##transfer-enable-pair-limiter", ref enabled))
         {
@@ -359,7 +401,11 @@ public sealed class TransfersSettingsTab
         using (ImRaii.Disabled(!enabled))
         {
             SetCardContentStart(layout.ContentStartX);
-            if (UiSharedService.SliderInt("Maximum Concurrent Pair Downloads##transfer", ref maxConcurrentPairApplications, 1, 6))
+            if (UiSharedService.SliderInt(
+                    "Maximum Concurrent Pair Downloads##transfer",
+                    ref maxConcurrentPairApplications,
+                    TransferConcurrencyLimits.MinConcurrentPairApplications,
+                    TransferConcurrencyLimits.MaxConcurrentPairApplications))
             {
                 cfg.MaxConcurrentPairApplications = maxConcurrentPairApplications;
                 _ctx.ConfigService.Save();
@@ -443,7 +489,7 @@ public sealed class TransfersSettingsTab
             layout.ContentStartX,
             layout.ContentWidth,
             "Shows a separate transfer window with the current progress of outstanding downloads.",
-            "W = waiting for slot, Q = queued on server, P = downloading, D = decompressing, C = completed.");
+            "The upper progress bar shows download status. The bottom progress bar shows files ready to apply after processing.");
 
         using (ImRaii.Disabled(!showTransferWindow))
         {
@@ -886,9 +932,11 @@ public sealed class TransfersSettingsTab
         ImGui.SameLine(contentStartX + labelWidth);
         ImGui.SetNextItemWidth(inputWidth);
         using (SettingsInput.PushStyle())
-        if (ImGui.InputInt(inputId, ref limitValue))
         {
-            onChanged(limitValue, speedType);
+            if (ImGui.InputInt(inputId, ref limitValue))
+            {
+                onChanged(limitValue, speedType);
+            }
         }
 
         ImGui.SameLine();

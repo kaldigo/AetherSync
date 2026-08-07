@@ -46,9 +46,7 @@ internal sealed record DownloadUiTransferEntry(
     public string StatusText => Metrics.State switch
     {
         DownloadUiTransferState.Downloading => "Downloading",
-        DownloadUiTransferState.Decompressing => Metrics.ProcessingTotalFiles > 1
-            ? $"Decompressing {Metrics.ProcessedFiles}/{Metrics.ProcessingTotalFiles}"
-            : "Decompressing",
+        DownloadUiTransferState.Decompressing => "Preparing",
         DownloadUiTransferState.WaitingForQueue => "Waiting for queue",
         DownloadUiTransferState.WaitingForServer => ServerRetrySeconds is { } s
             ? $"Server busy, retry in {s}s"
@@ -60,10 +58,14 @@ internal sealed record DownloadUiTransferEntry(
         _ => "Waiting",
     };
 
+    public string DetailText => Metrics.State is DownloadUiTransferState.Downloading or DownloadUiTransferState.Decompressing
+        ? $"{Metrics.ProcessedFiles}/{Metrics.ProcessingTotalFiles} ready"
+        : StatusText;
+
     public string NotificationStatus => Metrics.State switch
     {
-        DownloadUiTransferState.Downloading => "downloading",
-        DownloadUiTransferState.Decompressing => "decompressing",
+        DownloadUiTransferState.Downloading => DetailText,
+        DownloadUiTransferState.Decompressing => DetailText,
         DownloadUiTransferState.WaitingForQueue => "queued",
         DownloadUiTransferState.WaitingForServer => "server busy",
         DownloadUiTransferState.WaitingForSlot => "waiting",
@@ -95,23 +97,24 @@ internal struct DownloadUiTransferMetrics
     public readonly bool IsAllComplete
         => Completed > 0 && !HasFailures && !WasCancelled && !HasActiveWork;
 
-    public readonly bool UsesProcessingProgress
-        => Downloading == 0 && Decompressing > 0 && ProcessingTotalFiles > 1;
+    public readonly float DownloadProgress => TotalBytes > 0
+        ? Math.Clamp((float)(TransferredBytes / (double)TotalBytes), 0f, 1f)
+        : 0f;
 
-    public readonly float Progress => UsesProcessingProgress
+    public readonly float ProcessingProgress => ProcessingTotalFiles > 0
         ? Math.Clamp(ProcessedFiles / (float)ProcessingTotalFiles, 0f, 1f)
-        : IsAllComplete
-            ? 1f
-            : TotalBytes > 0
-                ? Math.Clamp((float)(TransferredBytes / (double)TotalBytes), 0f, 1f)
-                : 0f;
+        : 0f;
+
+    public readonly float Progress => IsAllComplete
+        ? 1f
+        : (DownloadProgress + ProcessingProgress) * 0.5f;
 
     public readonly DownloadUiTransferState State
     {
         get
         {
-            if (Downloading > 0) return DownloadUiTransferState.Downloading;
             if (Decompressing > 0) return DownloadUiTransferState.Decompressing;
+            if (Downloading > 0) return DownloadUiTransferState.Downloading;
             if (WaitingForServer > 0) return DownloadUiTransferState.WaitingForServer;
             if (WaitingForQueue > 0) return DownloadUiTransferState.WaitingForQueue;
             if (WaitingForSlot > 0) return DownloadUiTransferState.WaitingForSlot;
@@ -122,9 +125,6 @@ internal struct DownloadUiTransferMetrics
         }
     }
 
-    public readonly string CounterText
-        => $"[W:{WaitingForSlot}/B:{WaitingForServer}/Q:{WaitingForQueue}/P:{Downloading}/D:{Decompressing}/C:{Completed}]";
-
     public void Add(FileDownloadStatus status)
     {
         TotalFiles += status.TotalFiles;
@@ -132,6 +132,16 @@ internal struct DownloadUiTransferMetrics
         TotalBytes += status.TotalBytes;
         TransferredBytes += status.TransferredBytes;
         NetworkBytes += status.NetworkBytes;
+        ProcessingTotalFiles += status.TotalFiles;
+        ProcessedFiles += status.DownloadStatus == DownloadStatus.Completed
+            ? status.TotalFiles
+            : Math.Min(status.ProcessedFiles, status.TotalFiles);
+
+        if (status.IsProcessing
+            && status.DownloadStatus is not (DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled))
+        {
+            Decompressing++;
+        }
 
         switch (status.DownloadStatus)
         {
@@ -149,9 +159,8 @@ internal struct DownloadUiTransferMetrics
                 Downloading++;
                 break;
             case DownloadStatus.Decompressing:
-                Decompressing++;
-                ProcessedFiles += status.ProcessedFiles;
-                ProcessingTotalFiles += status.TotalFiles;
+                if (status.TotalBytes <= 0 || status.TransferredBytes < status.TotalBytes)
+                    Downloading++;
                 break;
             case DownloadStatus.Completed:
                 Completed++;

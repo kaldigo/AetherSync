@@ -3,6 +3,7 @@ using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
@@ -24,6 +25,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public const string CachePrefix = "{cache}";
     public const string PenumbraPrefix = "{penumbra}";
     private const int KeyLockStripeCount = 512;
+    private const int MinimumParallelHashPathCount = 8;
     private readonly SemaphoreSlim _fileWriteSemaphore = new(1, 1);
     private readonly LightlessConfigService _configService;
     private readonly LightlessMediator _lightlessMediator;
@@ -44,10 +46,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly FileTransferOrchestrator _fileTransferOrchestrator;
     private readonly ILogger<FileCacheManager> _logger;
     private readonly SemaphoreSlim _checkpointSemaphore = new(1, 1);
-    private readonly Timer _checkpointTimer;
     private readonly CancellationTokenSource _startupCts = new();
+    private readonly CancellationTokenSource _maintenanceCts = new();
     private readonly TaskCompletionSource _initializationCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _initializationTask;
+    private Task? _maintenanceTask;
     private long _mutationCountSinceCheckpoint;
     private long _mutationVersion;
     private DateTime _lastCheckpointUtc = DateTime.UtcNow;
@@ -55,12 +58,12 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private volatile bool _checkpointDirty;
     private volatile bool _legacyImportPending;
 
-    private const int CheckpointIntervalMs = 5000;
-    private const int CheckpointMutationThreshold = 128;
-    private static readonly TimeSpan CheckpointAttemptInterval = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan CheckpointStaleness = TimeSpan.FromSeconds(30);
+    private const int MinimumCheckpointMutationThreshold = 4096;
+    private const int CheckpointMutationEntryDivisor = 20;
+    private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CheckpointAttemptInterval = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan CheckpointStaleness = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan CheckpointDownloadIdleDelay = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan ManagedWatcherSuppressionLifetime = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ValidatedLookupCacheLifetime = TimeSpan.FromSeconds(4);
 
     public string CacheFolder => _configService.Current.CacheFolder;
@@ -81,8 +84,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private readonly SemaphoreSlim[] _compressionLocks = CreateSemaphoreStripes();
     private readonly ConcurrentDictionary<string, SizeInfo> _sizeCache =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, ManagedWatcherSuppressionEntry> _managedWatcherSuppressions =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ManagedCacheWriteTracker _managedCacheWrites = new();
     private readonly ConcurrentDictionary<string, byte> _activeCheckpointDeferredDownloads =
         new(StringComparer.Ordinal);
     private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
@@ -186,7 +188,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
-    private readonly record struct ManagedWatcherSuppressionEntry(WatcherChangeTypes ChangeTypes, long ExpiresAtUtcTicks);
     private readonly record struct ValidatedLookupCacheEntry(string PrefixedPath, bool HasEntry, long ExpiresAtUtcTicks);
 
     private enum CacheInventoryBatchCompletion
@@ -265,15 +266,25 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         _fileTransferOrchestrator = fileTransferOrchestrator;
         _legacyCsvPath = Path.Combine(configService.ConfigurationDirectory, "FileCache.csv");
         _snapshotPath = Path.Combine(configService.ConfigurationDirectory, "FileCache.db");
-        _checkpointTimer = new Timer(CheckpointTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
         _lightlessMediator.Subscribe<DownloadStartedMessage>(this, OnDownloadStarted);
         _lightlessMediator.Subscribe<DownloadFinishedMessage>(this, OnDownloadFinished);
         _lightlessMediator.Subscribe<DownloadClearedMessage>(this, OnDownloadCleared);
     }
 
-    private void CheckpointTimerCallback(object? state)
+    private async Task RunMaintenanceAsync(CancellationToken cancellationToken)
     {
-        _ = TryCheckpointAsync(CancellationToken.None, force: false);
+        using var timer = new PeriodicTimer(MaintenanceInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await TryCheckpointAsync(cancellationToken, force: false).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // shutting down
+        }
     }
 
     private void MarkMutation(bool journaled)
@@ -283,7 +294,9 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         _checkpointDirty = true;
         if (!journaled)
         {
-            Interlocked.Exchange(ref _mutationCountSinceCheckpoint, CheckpointMutationThreshold);
+            Interlocked.Exchange(
+                ref _mutationCountSinceCheckpoint,
+                GetCheckpointMutationThreshold(_fileCacheIndex.Count));
         }
     }
 
@@ -429,23 +442,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     private static string NormalizeSeparators(string path)
         => FileCacheKey.NormalizePath(path);
 
-    private static string NormalizeManagedWatcherSuppressionPath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return string.Empty;
-        }
-
-        try
-        {
-            return NormalizeSeparators(Path.GetFullPath(path));
-        }
-        catch
-        {
-            return NormalizeSeparators(path);
-        }
-    }
-
     private static Lock[] CreateLockStripes()
         => Enumerable.Range(0, KeyLockStripeCount).Select(static _ => new Lock()).ToArray();
 
@@ -491,70 +487,44 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return true;
     }
 
-    public void RegisterExpectedCacheWatcherChange(string? path, WatcherChangeTypes changeType)
+    internal IDisposable? BeginManagedCacheWrite(string? path)
+        => CachePathUtils.IsCacheManagedPath(path, CacheFolder)
+            ? _managedCacheWrites.Begin(path!)
+            : null;
+
+    internal bool ShouldSuppressManagedCacheWatcherChange(string path, WatcherChangeTypes changeType)
     {
-        if (string.IsNullOrWhiteSpace(path)
-            || changeType == 0
-            || !CanMutateCacheFilePath(path))
+        if (changeType is not (WatcherChangeTypes.Created or WatcherChangeTypes.Changed))
         {
-            return;
+            return false;
         }
 
-        var normalizedPath = NormalizeManagedWatcherSuppressionPath(path);
-        if (string.IsNullOrEmpty(normalizedPath))
+        if (_managedCacheWrites.IsActive(path))
         {
-            return;
+            return true;
         }
 
-        var expiresAtUtcTicks = DateTime.UtcNow.Add(ManagedWatcherSuppressionLifetime).Ticks;
-        _managedWatcherSuppressions.AddOrUpdate(
-            normalizedPath,
-            _ => new ManagedWatcherSuppressionEntry(changeType, expiresAtUtcTicks),
-            (_, existing) => new ManagedWatcherSuppressionEntry(existing.ChangeTypes | changeType, Math.Max(existing.ExpiresAtUtcTicks, expiresAtUtcTicks)));
+        var prefixedPath = NormalizeToPrefixedPath(path);
+        if (string.IsNullOrEmpty(prefixedPath)
+            || !_fileCacheIndex.TryGetByPath(prefixedPath, out var entry)
+            || !entry.IsCacheEntry)
+        {
+            return false;
+        }
+
+        try
+        {
+            var fileInfo = new FileInfo(path);
+            return fileInfo.Exists && !HasFileMetadataChanged(entry, fileInfo);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
-    public bool ShouldSuppressExpectedCacheWatcherChange(string? path, WatcherChangeTypes changeType)
-    {
-        if (string.IsNullOrWhiteSpace(path) || changeType == 0)
-        {
-            return false;
-        }
-
-        var normalizedPath = NormalizeManagedWatcherSuppressionPath(path);
-        if (string.IsNullOrEmpty(normalizedPath))
-        {
-            return false;
-        }
-
-        if (!_managedWatcherSuppressions.TryGetValue(normalizedPath, out var suppression))
-        {
-            return false;
-        }
-
-        var nowTicks = DateTime.UtcNow.Ticks;
-        if (suppression.ExpiresAtUtcTicks <= nowTicks)
-        {
-            _managedWatcherSuppressions.TryRemove(new KeyValuePair<string, ManagedWatcherSuppressionEntry>(normalizedPath, suppression));
-            return false;
-        }
-
-        if ((suppression.ChangeTypes & changeType) == 0)
-        {
-            return false;
-        }
-
-        var remainingChanges = suppression.ChangeTypes & ~changeType;
-        if (remainingChanges == 0)
-        {
-            _managedWatcherSuppressions.TryRemove(new KeyValuePair<string, ManagedWatcherSuppressionEntry>(normalizedPath, suppression));
-        }
-        else
-        {
-            _managedWatcherSuppressions[normalizedPath] = new ManagedWatcherSuppressionEntry(remainingChanges, suppression.ExpiresAtUtcTicks);
-        }
-
-        return true;
-    }
+    internal bool ShouldSuppressManagedCacheWatcherRename(string destinationPath)
+        => ShouldSuppressManagedCacheWatcherChange(destinationPath, WatcherChangeTypes.Changed);
 
     private string GetCompressedCachePath(string hash)
     => Path.Combine(CacheFolder, hash + _compressedCacheExtension);
@@ -1050,6 +1020,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         if (!_fileCacheIndex.TryGetByHash(hash, out var fileCacheEntities))
             return output;
 
+        output.Capacity = fileCacheEntities.Count;
+
         foreach (var fileCache in fileCacheEntities)
         {
             if (ignoreCacheEntries && fileCache.IsCacheEntry)
@@ -1081,6 +1053,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
         if (!_fileCacheIndex.TryGetByHash(hash, out var fileCacheEntities))
             return output;
+
+        output.Capacity = fileCacheEntities.Count;
 
         foreach (var fileCache in fileCacheEntities)
         {
@@ -1604,29 +1578,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return !cacheOnly || entry.IsCacheEntry;
     }
 
-    private FileCacheEntity? GetFileCacheByPath(string path)
-    {
-        var normalizedPrefixedPath = NormalizeToPrefixedPath(path);
-        if (string.IsNullOrEmpty(normalizedPrefixedPath))
-        {
-            return null;
-        }
-
-        if (_fileCacheIndex.TryGetByPath(normalizedPrefixedPath, out var entry))
-        {
-            return GetValidatedFileCache(entry);
-        }
-
-
-
-        if (normalizedPrefixedPath.Contains(CachePrefix, StringComparison.Ordinal))
-        {
-            return CreateCacheEntry(path);
-        }
-
-        return CreateFileEntry(path) ?? CreateCacheEntry(path);
-    }
-
     public Dictionary<string, FileCacheEntity?> LookupFileCachesByPaths(string[] paths)
         => ResolveFileCachesByPaths(paths, FileCachePathResolveMode.None);
 
@@ -1644,6 +1595,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     private Dictionary<string, FileCacheEntity?> ResolveFileCachesByPaths(string[] paths, FileCachePathResolveMode mode)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCachePathResolution);
         var result = new Dictionary<string, FileCacheEntity?>(StringComparer.OrdinalIgnoreCase);
         var seenNormalized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var validateExisting = mode.HasFlag(FileCachePathResolveMode.ValidateExisting);
@@ -1733,6 +1685,8 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     public Dictionary<string, string> GetFileHashesByPaths(string[] paths)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCachePathHashing);
+        VerifyExistingExternalEntries(paths);
         var result = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
         var hashesByNormalizedPath = new Dictionary<string, string>(paths.Length, StringComparer.OrdinalIgnoreCase);
 
@@ -1799,8 +1753,72 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         return result;
     }
 
+    private void VerifyExistingExternalEntries(string[] paths)
+    {
+        if (paths.Length < MinimumParallelHashPathCount || FileCacheHashService.MaximumRawFileHashConcurrency == 1)
+        {
+            return;
+        }
+
+        var entries = new Dictionary<string, (FileCacheEntity Entity, bool RefreshIdentity)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                continue;
+            }
+
+            var normalized = NormalizeToPrefixedPath(path);
+            if (string.IsNullOrEmpty(normalized)
+                || !_fileCacheIndex.TryGetByPath(normalized, out var entry)
+                || entry.IsCacheEntry)
+            {
+                continue;
+            }
+
+            var refreshIdentity = ShouldRefreshToPrimaryIdentity(entry);
+            if (refreshIdentity || !entry.ContentHashVerified)
+            {
+                entries.TryAdd(normalized, (entry, refreshIdentity));
+            }
+        }
+
+        if (entries.Count < MinimumParallelHashPathCount)
+        {
+            return;
+        }
+
+        Parallel.ForEach(
+            entries.Values,
+            new ParallelOptions { MaxDegreeOfParallelism = FileCacheHashService.MaximumRawFileHashConcurrency },
+            item =>
+            {
+                try
+                {
+                    if (item.RefreshIdentity)
+                    {
+                        TryRefreshExternalFileIdentity(item.Entity, out _);
+                    }
+                    else
+                    {
+                        _ = GetValidatedFileCache(item.Entity);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogTrace(ex, "Could not verify external cache entry {Path} before result collection", item.Entity.ResolvedFilepath);
+                }
+            });
+    }
+
     private string GetCurrentIdentityHash(FileCacheEntity existing, string originalPath)
     {
+        if (!existing.IsCacheEntry && ShouldRefreshToPrimaryIdentity(existing)
+            && TryRefreshExternalFileIdentity(existing, out var refreshedHash))
+        {
+            return refreshedHash;
+        }
+
         var fileCache = GetValidatedFileCache(existing);
         if (fileCache == null)
         {
@@ -1818,7 +1836,64 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         RefreshFileMetadata(fileCache);
-        return GetFileCacheByPath(fileCache.ResolvedFilepath)?.Hash ?? fileCache.Hash;
+        return fileCache.Hash;
+    }
+
+    private bool TryRefreshExternalFileIdentity(FileCacheEntity fileCache, out string hash)
+    {
+        var pathLock = GetKeyStripe(_pathLocks, fileCache.PrefixedFilePath);
+        lock (pathLock)
+        {
+            if (!_fileCacheIndex.TryGetByPath(fileCache.PrefixedFilePath, out var current))
+            {
+                hash = string.Empty;
+                return false;
+            }
+
+            if (!ShouldRefreshToPrimaryIdentity(current))
+            {
+                hash = string.Empty;
+                return false;
+            }
+
+            try
+            {
+                if (!FileCacheHashService.TryComputeStableRawFileHashes(current.ResolvedFilepath, out var snapshot))
+                {
+                    _logger.LogDebug(
+                        "Deferring file cache identity refresh while Penumbra file is changing: {Path}",
+                        current.ResolvedFilepath);
+                    RemoveHashedFile(current.Hash, current.PrefixedFilePath, removeDerivedFiles: false);
+                    hash = string.Empty;
+                    return true;
+                }
+
+                var expectedHash = snapshot.Hashes.Get(Crypto.DetectAlgo(current.EffectiveContentHash));
+                if (!string.Equals(expectedHash, current.EffectiveContentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogWarning(
+                        "Penumbra file {Path} no longer matches cached hash {Hash}; updating its file cache entry",
+                        current.ResolvedFilepath,
+                        current.Hash);
+                }
+
+                var computedHash = snapshot.Hashes.Get(PrimaryFileHashAlgorithm);
+                ApplyComputedFileMetadata(
+                    current,
+                    new FileCacheHashService.RawFileHashSnapshot(
+                        computedHash,
+                        snapshot.LastModifiedTicks,
+                        snapshot.Length));
+                hash = current.Hash;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not refresh Penumbra file identity for {Path}", current.ResolvedFilepath);
+                hash = string.Empty;
+                return true;
+            }
+        }
     }
 
     public void RemoveHashedFile(string hash, string prefixedFilePath, bool removeDerivedFiles = true)
@@ -1954,6 +2029,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     public FileCacheRefreshResult RefreshFileMetadata(FileCacheEntity fileCache, bool computeProperties = true)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheMetadataRefresh);
         if (!computeProperties)
         {
             PersistFileCacheMetadata(fileCache);
@@ -2101,20 +2177,16 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
     }
 
-    private (FileCacheEntity[] Entries, long MutationVersion) CaptureCheckpoint()
+    private (FileCacheSnapshotEntry[] Entries, long MutationVersion) CaptureCheckpoint()
     {
         lock (_mutationSync)
         {
-            return (_fileCacheIndex.GetEntriesSnapshot(), _mutationVersion);
+            return (_fileCacheIndex.GetPersistenceSnapshot(), _mutationVersion);
         }
     }
 
-    private void WriteSnapshot(FileCacheEntity[] entries, CancellationToken cancellationToken)
+    private void WriteSnapshot(FileCacheSnapshotEntry[] entries, CancellationToken cancellationToken)
     {
-        Array.Sort(
-            entries,
-            static (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left.PrefixedFilePath, right.PrefixedFilePath));
-
         try
         {
             using (var stream = new FileStream(
@@ -2223,6 +2295,15 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
     public void RequestCheckpoint()
         => _checkpointDirty = true;
 
+    private void RequestCheckpointAfterReplay()
+    {
+        Interlocked.Increment(ref _mutationVersion);
+        Interlocked.Exchange(
+            ref _mutationCountSinceCheckpoint,
+            GetCheckpointMutationThreshold(_fileCacheIndex.Count));
+        _checkpointDirty = true;
+    }
+
     public Task ForceCheckpointAsync(CancellationToken cancellationToken = default)
         => TryCheckpointAsync(cancellationToken, force: true);
 
@@ -2233,8 +2314,11 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             return;
         }
 
-        var entered = await _checkpointSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false);
-        if (!entered)
+        if (force)
+        {
+            await _checkpointSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (!await _checkpointSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -2276,13 +2360,16 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         }
 
         var mutationCount = Interlocked.Read(ref _mutationCountSinceCheckpoint);
-        if (mutationCount >= CheckpointMutationThreshold)
+        if (mutationCount >= GetCheckpointMutationThreshold(_fileCacheIndex.Count))
         {
             return DateTime.UtcNow - _lastCheckpointAttemptUtc >= CheckpointAttemptInterval;
         }
 
         return DateTime.UtcNow - _lastCheckpointUtc >= CheckpointStaleness;
     }
+
+    internal static int GetCheckpointMutationThreshold(int entryCount)
+        => Math.Max(MinimumCheckpointMutationThreshold, entryCount / CheckpointMutationEntryDivisor);
 
     public readonly record struct CacheRebuildResult(
         bool Success,
@@ -2397,7 +2484,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 if (_legacyImportPending)
                 {
                     _legacyImportPending = false;
-                    _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
                 }
             }
 
@@ -2906,7 +2992,10 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
                 notificationBatch);
         }
 
-        _fileCacheIndex.Upsert(fileCache);
+        using (LightlessProfiler.Measure(ProfileZone.FileCacheIndexUpdate))
+        {
+            _fileCacheIndex.Upsert(fileCache);
+        }
 
         if (fileCache.IsCacheEntry)
         {
@@ -2962,9 +3051,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             AddHashedFileInternal(entity, persistMutation: true);
         }
 
-        var result = GetFileCacheByPath(fileInfo.FullName);
-
-        return result;
+        return entity;
     }
 
     private FileCacheEntity? GetValidatedFileCache(FileCacheEntity fileCache)
@@ -3456,6 +3543,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
 
     private int ReplayMutationLog(CacheInventoryNotificationBatch notificationBatch)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheMutationReplay);
         List<FileCacheMutationOperation> operations;
         try
         {
@@ -3524,6 +3612,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         try
         {
             await InitializeCoreAsync(cancellationToken).ConfigureAwait(false);
+            _maintenanceTask = RunMaintenanceAsync(_maintenanceCts.Token);
             _initializationCompleted.TrySetResult();
             _lightlessMediator.Publish(new FileCacheInitializedMessage());
         }
@@ -3957,8 +4046,12 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         else
         {
             var replayedMutations = ReplayMutationLog(startupNotificationBatch);
-            var checkpointRequired = importedLegacyCsv || replayedMutations > 0;
-            var checkpointWritten = !checkpointRequired
+            if (replayedMutations > 0)
+            {
+                RequestCheckpointAfterReplay();
+            }
+
+            var checkpointWritten = !importedLegacyCsv
                 || await WriteCheckpointAsync(cancellationToken).ConfigureAwait(false);
             if (loadedPersistentIndex && hasLegacyCsv && checkpointWritten)
             {
@@ -3976,11 +4069,6 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         CleanupZeroByteCacheArtifacts(rootFiles, startupNotificationBatch);
 
         _logger.LogInformation("Started FileCacheManager");
-
-        if (!_legacyImportPending)
-        {
-            _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
-        }
     }
 
     internal static bool HasUnresolvedLegacyCache(bool loadedPersistentIndex, bool legacyCsvExists)
@@ -4067,7 +4155,12 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
             }
         }
 
-        await _checkpointTimer.DisposeAsync().ConfigureAwait(false);
+        _maintenanceCts.Cancel();
+        if (_maintenanceTask is not null)
+        {
+            await _maintenanceTask.ConfigureAwait(false);
+        }
+
         _lightlessMediator.UnsubscribeAll(this);
 
         if (IsInitialized)
@@ -4081,5 +4174,7 @@ public sealed class FileCacheManager : IHostedService, IMediatorSubscriber
         {
             _startupCts.Dispose();
         }
+
+        _maintenanceCts.Dispose();
     }
 }

@@ -70,16 +70,11 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         _localPairModStateCache = localPairModStateCache;
         _transientResourceManager = transientResourceManager;
 
-        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.Create(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isPlayerRelated: true, initializeImmediately: false)
-            .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isPlayerRelated: true, initializeImmediately: false)
-            .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.Create(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true, initializeImmediately: false)
-            .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.Create(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true, initializeImmediately: false)
-            .GetAwaiter().GetResult();
-        _playerRelatedObjects[ObjectKind.FashionAccessory] = gameObjectHandlerFactory.Create(ObjectKind.FashionAccessory, () => dalamudUtil.GetFashionAccessoryPtr(), isPlayerRelated: true, initializeImmediately: false)
-            .GetAwaiter().GetResult();
+        _playerRelatedObjects[ObjectKind.Player] = gameObjectHandlerFactory.CreateDeferred(ObjectKind.Player, dalamudUtil.GetPlayerPtr, isPlayerRelated: true);
+        _playerRelatedObjects[ObjectKind.MinionOrMount] = gameObjectHandlerFactory.CreateDeferred(ObjectKind.MinionOrMount, () => dalamudUtil.GetMinionOrMountPtr(), isPlayerRelated: true);
+        _playerRelatedObjects[ObjectKind.Pet] = gameObjectHandlerFactory.CreateDeferred(ObjectKind.Pet, () => dalamudUtil.GetPetPtr(), isPlayerRelated: true);
+        _playerRelatedObjects[ObjectKind.Companion] = gameObjectHandlerFactory.CreateDeferred(ObjectKind.Companion, () => dalamudUtil.GetCompanionPtr(), isPlayerRelated: true);
+        _playerRelatedObjects[ObjectKind.FashionAccessory] = gameObjectHandlerFactory.CreateDeferred(ObjectKind.FashionAccessory, () => dalamudUtil.GetFashionAccessoryPtr(), isPlayerRelated: true);
     }
 
     public void HandleZoneSwitchStart()
@@ -414,7 +409,8 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase
         Logger.LogDebug("Received Penumbra state change, rebuilding outbound paths and manipulations");
         RequestImmediateStateUpdate(
             "penumbra state change",
-            RefreshPenumbraStateAsync);
+            RefreshPenumbraStateAsync,
+            [.. _playerRelatedObjects.Keys]);
     }
 
     private void HandleFrameworkUpdate()

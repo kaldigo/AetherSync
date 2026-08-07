@@ -16,7 +16,6 @@ internal sealed class PairDownloadRealizationSession
     public Dictionary<string, DownloadFileTransfer> CachedTransfersByHash { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<FileReplacementData> PendingReplacements { get; set; } = [];
     public List<DownloadFileTransfer> PendingTransfers { get; set; } = [];
-    public Dictionary<(string GamePath, string? Hash), string> ModdedPaths { get; set; } = [];
     public int ResolveAttempts { get; set; }
     public int NoProgressAttempts { get; private set; }
     public long ObservedDownloadStateVersion { get; private set; }

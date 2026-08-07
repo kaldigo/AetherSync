@@ -1,4 +1,5 @@
 ﻿using LightlessSync.LightlessConfiguration;
+using LightlessSync.Services.Diagnostics.Profiling;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -156,6 +157,7 @@ public sealed class LightlessMediator : IHostedService
 
     private void ExecuteMessage(MessageBase message)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.MediatorDispatch);
         var msgType = message.GetType();
         if (!_subscriberDict.TryGetValue(msgType, out HashSet<SubscriberAction>? subscribers) || subscribers == null || subscribers.Count == 0)
             return;

@@ -129,6 +129,8 @@ public sealed class LightFinderPanel
             "community_board_lightfinder",
             ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem));
 
+        DrawSyncshellBroadcastButton();
+
         if (DrawFeatureButton(
             "lightfinder",
             FontAwesomeIcon.Compass,
@@ -165,6 +167,48 @@ public sealed class LightFinderPanel
             _configService.Save();
         }
         UiSharedService.AttachToolTip("Enable or disable Party Sync.");
+    }
+
+    private void DrawSyncshellBroadcastButton()
+    {
+        var selectedGid = _configService.Current.SelectedFinderSyncshell;
+        var options = _syncshellService.Options;
+        var hasAvailableSyncshell = options.Any(option => option.Gid is not null && option.Available);
+        var selectedOption = options.FirstOrDefault(option =>
+            string.Equals(option.Gid, selectedGid, StringComparison.Ordinal));
+        var selectedAvailable = selectedOption.Gid is not null && selectedOption.Available;
+        var enabled = _configService.Current.SyncshellFinderEnabled;
+        var broadcastDisabled = !enabled && !selectedAvailable;
+        var label = selectedAvailable
+            ? $"Broadcast: {selectedOption.Label}"
+            : hasAvailableSyncshell ? "Choose Syncshell" : "No Syncshell Available";
+        if (DrawFeatureButton(
+            "syncshell_broadcast",
+            FontAwesomeIcon.BroadcastTower,
+            label,
+            enabled,
+            broadcastDisabled,
+            new Vector2(ImGui.GetContentRegionAvail().X, 32f * ImGuiHelpers.GlobalScale),
+            broadcastDisabled ? (hasAvailableSyncshell ? "SET UP" : "--") : null))
+        {
+            _syncshellService.SetBroadcastingEnabled(!enabled);
+        }
+        if (selectedAvailable)
+        {
+            UiSharedService.AttachToolTip($"Enable or disable broadcasting for {selectedOption.Label}. Use settings below to change the Syncshell.");
+        }
+        else if (enabled)
+        {
+            UiSharedService.AttachToolTip("The selected Syncshell is unavailable. Disable broadcasting or use settings below to choose another.");
+        }
+        else if (hasAvailableSyncshell)
+        {
+            UiSharedService.AttachToolTip("Choose a Syncshell from settings below before enabling broadcasting.");
+        }
+        else
+        {
+            UiSharedService.AttachToolTip("No owned or moderated Syncshells are available. Use settings below to refresh.");
+        }
     }
 
     private static bool DrawFeatureButton(
@@ -218,11 +262,13 @@ public sealed class LightFinderPanel
         string state = stateOverride ?? (enabled ? "ON" : "OFF");
         Vector2 stateSize = ImGui.CalcTextSize(state);
         float textStart = min.X + (34f * scale);
-        Vector2 labelSize = ImGui.CalcTextSize(label);
+        float labelMaxWidth = MathF.Max(1f, max.X - stateSize.X - (18f * scale) - textStart);
+        string visibleLabel = UiText.ClipToWidth(label, labelMaxWidth);
+        Vector2 labelSize = ImGui.CalcTextSize(visibleLabel);
         drawList.AddText(
             new Vector2(textStart, min.Y + ((size.Y - labelSize.Y) * 0.5f)),
             ImGui.GetColorU32(disabled ? ImGuiColors.DalamudGrey : ImGui.GetStyle().Colors[(int)ImGuiCol.Text]),
-            label);
+            visibleLabel);
         drawList.AddText(
             new Vector2(max.X - stateSize.X - (10f * scale), min.Y + ((size.Y - stateSize.Y) * 0.5f)),
             ImGui.GetColorU32(accentOverride ?? (enabled ? UIColors.Get("LightlessGreen") : ImGuiColors.DalamudGrey)),
@@ -281,7 +327,7 @@ public sealed class LightFinderPanel
         }
 
         ImGui.AlignTextToFramePadding();
-        _uiSharedService.IconText(FontAwesomeIcon.Wifi, UIColors.Get("LightlessPurpleActive"));
+        _uiSharedService.IconText(FontAwesomeIcon.BroadcastTower, UIColors.Get("LightlessPurpleActive"));
         ImGui.SameLine();
         _uiSharedService.MediumText("Syncshell Broadcasting", ImGuiColors.DalamudWhite);
 
@@ -309,12 +355,22 @@ public sealed class LightFinderPanel
         UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple").WithAlpha(0.4f));
         ImGuiHelpers.ScaledDummy(2f);
 
-        bool enabled = _configService.Current.SyncshellFinderEnabled;
-        if (UiSharedService.ToggleSwitch("Enable Syncshell broadcasting", ref enabled))
+        var enabled = _configService.Current.SyncshellFinderEnabled;
+        var selectedGid = _configService.Current.SelectedFinderSyncshell;
+        var selectedAvailable = _syncshellService.Options.Any(option =>
+            option.Gid is not null
+            && option.Available
+            && string.Equals(option.Gid, selectedGid, StringComparison.Ordinal));
+        using (ImRaii.Disabled(!enabled && !selectedAvailable))
         {
-            _syncshellService.SetBroadcastingEnabled(enabled);
+            if (UiSharedService.ToggleSwitch("Enable Syncshell broadcasting", ref enabled))
+            {
+                _syncshellService.SetBroadcastingEnabled(enabled);
+            }
         }
-        UiSharedService.AttachToolTip("Advertise one of your Syncshells to nearby Lightfinder users.");
+        UiSharedService.AttachToolTip(selectedAvailable
+            ? "Advertise the selected Syncshell to nearby Lightfinder users."
+            : "Select an available Syncshell below before enabling broadcasting.");
 
         ImGuiHelpers.ScaledDummy(4f);
         ImGui.TextColored(ImGuiColors.DalamudGrey, "Syncshell to broadcast");
@@ -366,7 +422,7 @@ public sealed class LightFinderPanel
 
         DrawInformationSection(
             "Syncshell Broadcasting",
-            "You can optionally broadcast one Syncshell you own or moderate to nearby Lightfinder users. Configure the advertised Syncshell from the settings button beside this tooltip.");
+            "You can optionally broadcast one Syncshell you own or moderate to nearby Lightfinder users. Toggle it from the button above; use the settings button beside this tooltip to choose which Syncshell is advertised.");
 
         DrawInformationSection(
             "Party Sync",
@@ -402,11 +458,15 @@ public sealed class LightFinderPanel
 
     private void DrawSyncshellSelector()
     {
-        string? selectedGid = _configService.Current.SelectedFinderSyncshell;
-        IReadOnlyList<LightFinderSyncshellOption> options = _syncshellService.Options;
-        string preview = options.FirstOrDefault(option => string.Equals(option.Gid, selectedGid, StringComparison.Ordinal)).Label
-            ?? "Select a Syncshell...";
+        var selectedGid = _configService.Current.SelectedFinderSyncshell;
+        var options = _syncshellService.Options;
+        var hasAvailableSyncshell = options.Any(option => option.Gid is not null && option.Available);
+        var preview = hasAvailableSyncshell
+            ? options.FirstOrDefault(option => string.Equals(option.Gid, selectedGid, StringComparison.Ordinal)).Label
+                ?? "Select a Syncshell..."
+            : "None Available";
 
+        using var disabled = ImRaii.Disabled(!hasAvailableSyncshell);
         ImGui.SetNextItemWidth(-1f);
         using var combo = ImRaii.Combo("##lightfinder_syncshell", preview);
         if (!combo)
@@ -416,8 +476,8 @@ public sealed class LightFinderPanel
 
         foreach (LightFinderSyncshellOption option in options)
         {
-            bool selected = string.Equals(option.Gid, selectedGid, StringComparison.Ordinal);
-            using var unavailable = ImRaii.PushColor(ImGuiCol.Text, UIColors.Get("DimRed"), !option.Available);
+            var selected = string.Equals(option.Gid, selectedGid, StringComparison.Ordinal);
+            using var unavailable = ImRaii.Disabled(!option.Available);
             if (ImGui.Selectable(option.Label, selected))
             {
                 _syncshellService.SelectSyncshell(option.Gid);

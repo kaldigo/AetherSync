@@ -4,10 +4,12 @@ using Microsoft.Extensions.Logging;
 using Penumbra.GameData.Enums;
 using Penumbra.GameData.Files;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -17,11 +19,13 @@ public sealed class PlayerHeightThresholdService
 {
     private const string CmpPath = "chara/xls/charamake/human.cmp";
     private const string CustomizePlusRootBoneName = "n_root";
-    private const int HeightScaleCacheLimit = 2048;
+    private const int HeightMeasurementCacheLimit = 2048;
     private const int MaxDecodedGlamourerBytes = 1 * 1024 * 1024;
+    private const int MaxEncodedGlamourerChars = (MaxDecodedGlamourerBytes + 2) / 3 * 4;
     private const int MaxDecodedCustomizePlusBytes = 1 * 1024 * 1024;
     private const int MaxEncodedCustomizePlusChars = (MaxDecodedCustomizePlusBytes + 2) / 3 * 4;
     private const int MaxDecodedManipulationBytes = 4 * 1024 * 1024;
+    private const int MaxEncodedManipulationChars = (MaxDecodedManipulationBytes + 2) / 3 * 4;
     private const int MaxHeightSlider = 100;
     private const int DefaultCustomizeBodyType = 1;
     private const int GzipProbeBytes = 32;
@@ -32,7 +36,7 @@ public sealed class PlayerHeightThresholdService
     private readonly IDataManager _gameData;
     private readonly PlayerHeightCalculationService _heightCalculationService;
     private readonly Lazy<IReadOnlyDictionary<HeightBoundsKey, RspHeightBounds>> _defaultBounds;
-    private readonly ConcurrentDictionary<string, CachedHeightMeasurement> _heightMeasurementsByDataHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PlayerHeightMeasurement> _heightMeasurementsByInputFingerprint = new(StringComparer.Ordinal);
 
     public PlayerHeightThresholdService(
         ILogger<PlayerHeightThresholdService> logger,
@@ -45,216 +49,200 @@ public sealed class PlayerHeightThresholdService
         _defaultBounds = new Lazy<IReadOnlyDictionary<HeightBoundsKey, RspHeightBounds>>(LoadDefaultBounds);
     }
 
-    internal bool TryEvaluate(
+    internal async Task<PlayerHeightThresholdResult> EvaluateAsync(
         CharacterData charaData,
         int thresholdPercent,
         bool useFixedHeightThreshold,
         int fixedHeightThresholdCentimeters,
-        out PlayerHeightThresholdEvaluation evaluation)
+        CancellationToken cancellationToken)
     {
-        evaluation = default;
+        cancellationToken.ThrowIfCancellationRequested();
+        var inputFingerprint = CreateInputFingerprint(charaData);
 
-        if (!TryResolveHeightMeasurement(charaData, out var height))
+        if (!TryResolveHeightMeasurement(charaData, inputFingerprint, out var height, out var unavailableReason))
         {
-            return false;
+            return PlayerHeightThresholdResult.Unavailable(inputFingerprint, unavailableReason);
         }
 
-        var thresholdSettings = HeightThresholdSettings.Create(
-            thresholdPercent,
-            useFixedHeightThreshold,
-            fixedHeightThresholdCentimeters);
-        if (!TryCreateThreshold(height, thresholdSettings, out var threshold))
+        thresholdPercent = Math.Max(100, thresholdPercent);
+        fixedHeightThresholdCentimeters = Math.Max(1, fixedHeightThresholdCentimeters);
+
+        float? actualCentimeters = null;
+        if (useFixedHeightThreshold)
         {
-            return false;
+            actualCentimeters = await CalculateHeightCentimetersAsync(
+                height.Customize,
+                height.VanillaMaxRsp,
+                height.EffectiveRsp,
+                cancellationToken).ConfigureAwait(false);
+            if (actualCentimeters is null)
+            {
+                return PlayerHeightThresholdResult.Unavailable(
+                    inputFingerprint,
+                    PlayerHeightUnavailableReason.PhysicalHeightCalculationUnavailable);
+            }
         }
 
-        evaluation = new PlayerHeightThresholdEvaluation(
-            height.SubRace,
-            height.Gender,
-            height.HeightSlider,
+        var evaluation = new PlayerHeightThresholdEvaluation(
             height.EffectiveRsp,
             height.VanillaMaxRsp,
             height.CustomizePlusRootHeightScale,
-            threshold.Rsp,
-            height.ActualCentimeters,
-            height.VanillaMaxCentimeters,
-            threshold.Centimeters,
-            thresholdSettings.Percent,
-            thresholdSettings.FixedCentimeters,
-            thresholdSettings.UsesFixedHeight);
+            height.VanillaMaxRsp * thresholdPercent / 100f,
+            actualCentimeters,
+            useFixedHeightThreshold ? fixedHeightThresholdCentimeters : null,
+            thresholdPercent,
+            useFixedHeightThreshold);
+        return PlayerHeightThresholdResult.Evaluated(inputFingerprint, evaluation);
+    }
+
+    private bool TryResolveHeightMeasurement(
+        CharacterData charaData,
+        string inputFingerprint,
+        out PlayerHeightMeasurement height,
+        out PlayerHeightUnavailableReason unavailableReason)
+    {
+        if (_heightMeasurementsByInputFingerprint.TryGetValue(inputFingerprint, out height))
+        {
+            unavailableReason = PlayerHeightUnavailableReason.None;
+            return true;
+        }
+
+        if (!TryComputeHeightMeasurement(charaData, out height, out unavailableReason))
+        {
+            return false;
+        }
+
+        StoreHeightMeasurement(inputFingerprint, height);
         return true;
     }
 
-    private bool TryResolveHeightMeasurement(CharacterData charaData, out PlayerHeightMeasurement height)
-    {
-        var dataHash = TryGetDataHash(charaData);
-        if (!string.IsNullOrWhiteSpace(dataHash)
-            && _heightMeasurementsByDataHash.TryGetValue(dataHash, out var cachedHeight))
-        {
-            height = cachedHeight.Measurement;
-            return cachedHeight.Available;
-        }
-
-        var available = TryComputeHeightMeasurement(charaData, out height);
-        if (!string.IsNullOrWhiteSpace(dataHash))
-        {
-            StoreHeightMeasurement(dataHash, new CachedHeightMeasurement(available, height));
-        }
-
-        return available;
-    }
-
-    private bool TryComputeHeightMeasurement(CharacterData charaData, out PlayerHeightMeasurement height)
+    private bool TryComputeHeightMeasurement(
+        CharacterData charaData,
+        out PlayerHeightMeasurement height,
+        out PlayerHeightUnavailableReason unavailableReason)
     {
         height = default;
-        if (!TryReadGlamourerCustomize(charaData, out var customize))
+        if (!TryReadGlamourerCustomize(charaData, out var customize, out unavailableReason))
         {
             return false;
         }
 
         if (!TryResolveVanillaBounds(customize, out var vanillaBounds))
         {
+            unavailableReason = PlayerHeightUnavailableReason.MissingVanillaHeightBounds;
             return false;
         }
 
-        var effectiveBounds = ApplyRspHeightOverrides(charaData.ManipulationData, customize, vanillaBounds);
-        if (!TryCalculateEffectiveRsp(effectiveBounds, customize.HeightSlider, out var slider, out var baseRsp))
+        if (!TryApplyRspHeightOverrides(charaData.ManipulationData, customize, vanillaBounds, out var effectiveBounds))
         {
+            unavailableReason = PlayerHeightUnavailableReason.InvalidManipulationData;
             return false;
         }
 
-        var customizePlusRootHeightScale = ReadCustomizePlusRootHeightScale(charaData);
+        if (!TryInterpolateRspHeight(effectiveBounds.Minimum, effectiveBounds.Maximum, customize.HeightSlider, out _, out var baseRsp))
+        {
+            unavailableReason = PlayerHeightUnavailableReason.InvalidRspHeightBounds;
+            return false;
+        }
+
+        if (!TryReadCustomizePlusRootHeightScale(charaData, out var customizePlusRootHeightScale))
+        {
+            unavailableReason = PlayerHeightUnavailableReason.InvalidCustomizePlusData;
+            return false;
+        }
+
         var effectiveRsp = baseRsp * customizePlusRootHeightScale;
         if (!IsPositiveFinite(effectiveRsp))
         {
+            unavailableReason = PlayerHeightUnavailableReason.InvalidCustomizePlusData;
             return false;
         }
 
-        float? actualCentimeters = null;
-        float? vanillaMaxCentimeters = null;
-        if (TryCalculateCentimeterHeights(
-            customize,
-            vanillaBounds.Maximum,
-            effectiveRsp,
-            out var calculatedActualCentimeters,
-            out var calculatedVanillaMaxCentimeters))
-        {
-            actualCentimeters = calculatedActualCentimeters;
-            vanillaMaxCentimeters = calculatedVanillaMaxCentimeters;
-        }
-
         height = new PlayerHeightMeasurement(
-            customize.SubRace,
-            customize.Gender,
-            slider,
+            customize,
             effectiveRsp,
             vanillaBounds.Maximum,
-            customizePlusRootHeightScale,
-            actualCentimeters,
-            vanillaMaxCentimeters);
+            customizePlusRootHeightScale);
+        unavailableReason = PlayerHeightUnavailableReason.None;
         return true;
     }
 
     private bool TryResolveVanillaBounds(GlamourerHeightCustomize customize, out RspHeightBounds bounds)
         => _defaultBounds.Value.TryGetValue(new HeightBoundsKey(customize.SubRace, customize.Gender), out bounds);
 
-    private static RspHeightBounds ApplyRspHeightOverrides(
+    private static bool TryApplyRspHeightOverrides(
         string manipulationData,
         GlamourerHeightCustomize customize,
-        RspHeightBounds vanillaBounds)
+        RspHeightBounds vanillaBounds,
+        out RspHeightBounds bounds)
     {
-        if (!TryReadRspHeightOverrides(manipulationData, customize.SubRace, customize.Gender, out var overrides))
+        bounds = vanillaBounds;
+        if (string.IsNullOrWhiteSpace(manipulationData))
         {
-            return vanillaBounds;
+            return true;
         }
 
-        return vanillaBounds with
+        if (!TryReadRspHeightOverrides(manipulationData, customize.SubRace, customize.Gender, out var overrides))
+        {
+            return false;
+        }
+
+        bounds = vanillaBounds with
         {
             Minimum = overrides.HasMinimum ? overrides.Minimum : vanillaBounds.Minimum,
             Maximum = overrides.HasMaximum ? overrides.Maximum : vanillaBounds.Maximum,
         };
-    }
-
-    private static bool TryCreateThreshold(
-        PlayerHeightMeasurement height,
-        HeightThresholdSettings settings,
-        out HeightThreshold threshold)
-    {
-        threshold = default;
-        var thresholdRsp = height.VanillaMaxRsp * settings.Percent / 100f;
-        if (!IsPositiveFinite(thresholdRsp))
-        {
-            return false;
-        }
-
-        float? thresholdCentimeters = null;
-        if (height.VanillaMaxCentimeters is { } vanillaMaxCentimeters)
-        {
-            thresholdCentimeters = settings.UsesFixedHeight
-                ? settings.FixedCentimeters
-                : vanillaMaxCentimeters * settings.Percent / 100f;
-        }
-
-        if (thresholdCentimeters is { } centimeters && !IsPositiveFinite(centimeters))
-        {
-            return false;
-        }
-
-        if (settings.UsesFixedHeight
-            && (height.ActualCentimeters is null || thresholdCentimeters is null))
-        {
-            return false;
-        }
-
-        threshold = new HeightThreshold(thresholdRsp, thresholdCentimeters);
         return true;
     }
 
-    private static bool TryCalculateEffectiveRsp(RspHeightBounds bounds, int heightSlider, out int slider, out float actualRsp)
+    internal static bool TryInterpolateRspHeight(
+        float minimum,
+        float maximum,
+        int heightSlider,
+        out int slider,
+        out float actualRsp)
     {
         slider = 0;
         actualRsp = 0f;
-        if (!IsValidBounds(bounds.Minimum, bounds.Maximum))
+        if (!AreValidRspEndpoints(minimum, maximum))
         {
             return false;
         }
 
         slider = Math.Clamp(heightSlider, 0, MaxHeightSlider);
         var t = slider / (float)MaxHeightSlider;
-        actualRsp = bounds.Minimum + (bounds.Maximum - bounds.Minimum) * t;
+        actualRsp = minimum + (maximum - minimum) * t;
         return IsPositiveFinite(actualRsp);
     }
 
-    private bool TryCalculateCentimeterHeights(
+    private async Task<float?> CalculateHeightCentimetersAsync(
         GlamourerHeightCustomize customize,
         float vanillaMaxRsp,
         float actualRsp,
-        out float actualCentimeters,
-        out float vanillaMaxCentimeters)
+        CancellationToken cancellationToken)
     {
-        actualCentimeters = 0f;
-        vanillaMaxCentimeters = 0f;
-        if (!_heightCalculationService.TryCalculateVanillaHeightCentimeters(
+        var vanillaMaxHeightCentimeters = await _heightCalculationService
+            .CalculateVanillaHeightCentimetersAsync(
                 customize.SubRace,
                 customize.Gender,
                 MaxHeightSlider,
                 customize.BodyType,
-                out var vanillaMaxHeightCentimeters))
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (vanillaMaxHeightCentimeters is null)
         {
-            return false;
+            return null;
         }
 
-        var centimetersPerRsp = vanillaMaxHeightCentimeters / vanillaMaxRsp;
+        var centimetersPerRsp = vanillaMaxHeightCentimeters.Value / vanillaMaxRsp;
         var calculatedCentimeters = actualRsp * centimetersPerRsp;
         if (!IsPositiveFinite(centimetersPerRsp)
             || !IsPositiveFinite(calculatedCentimeters))
         {
-            return false;
+            return null;
         }
 
-        actualCentimeters = calculatedCentimeters;
-        vanillaMaxCentimeters = vanillaMaxHeightCentimeters;
-        return true;
+        return calculatedCentimeters;
     }
 
     private IReadOnlyDictionary<HeightBoundsKey, RspHeightBounds> LoadDefaultBounds()
@@ -294,7 +282,7 @@ public sealed class PlayerHeightThresholdService
         Gender gender,
         CmpData.MinMax bounds)
     {
-        if (!IsValidBounds(bounds.Minimum, bounds.Maximum))
+        if (!AreValidRspEndpoints(bounds.Minimum, bounds.Maximum))
         {
             return;
         }
@@ -302,22 +290,21 @@ public sealed class PlayerHeightThresholdService
         result[new HeightBoundsKey(subRace, gender)] = new RspHeightBounds(bounds.Minimum, bounds.Maximum);
     }
 
-    private static bool TryReadGlamourerCustomize(CharacterData charaData, out GlamourerHeightCustomize customize)
+    private static bool TryReadGlamourerCustomize(
+        CharacterData charaData,
+        out GlamourerHeightCustomize customize,
+        out PlayerHeightUnavailableReason unavailableReason)
     {
         customize = default;
-        if (!TryReadPlayerGlamourerJson(charaData, out var jsonBytes))
+        unavailableReason = PlayerHeightUnavailableReason.MissingGlamourerData;
+        if (!charaData.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
+            || string.IsNullOrWhiteSpace(glamourerData))
         {
             return false;
         }
 
-        return TryParseGlamourerCustomize(jsonBytes, out customize);
-    }
-
-    private static bool TryReadPlayerGlamourerJson(CharacterData charaData, out byte[] jsonBytes)
-    {
-        jsonBytes = [];
-        if (!charaData.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
-            || string.IsNullOrWhiteSpace(glamourerData))
+        unavailableReason = PlayerHeightUnavailableReason.InvalidGlamourerData;
+        if (glamourerData.Length > MaxEncodedGlamourerChars)
         {
             return false;
         }
@@ -332,21 +319,25 @@ public sealed class PlayerHeightThresholdService
             return false;
         }
 
-        if (!TryDecodeGlamourerJson(raw, out jsonBytes))
+        if (!TryDecodeGlamourerJson(raw, out var jsonBytes)
+            || !TryParseGlamourerCustomize(jsonBytes, out customize))
         {
             return false;
         }
 
+        unavailableReason = PlayerHeightUnavailableReason.None;
         return true;
     }
 
-    private static bool TryParseGlamourerCustomize(byte[] jsonBytes, out GlamourerHeightCustomize customize)
+    internal static bool TryParseGlamourerCustomize(ReadOnlyMemory<byte> jsonBytes, out GlamourerHeightCustomize customize)
     {
         customize = default;
         try
         {
             using var document = JsonDocument.Parse(jsonBytes);
-            if (!document.RootElement.TryGetProperty("Customize", out var customizeElement)
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Customize", out var customizeElement)
+                || customizeElement.ValueKind != JsonValueKind.Object
                 || !TryReadCustomizeValue(customizeElement, "Clan", out var clanValue)
                 || !TryReadCustomizeValue(customizeElement, "Gender", out var genderValue)
                 || !TryReadCustomizeValue(customizeElement, "Height", out var heightValue))
@@ -363,18 +354,24 @@ public sealed class PlayerHeightThresholdService
             };
 
             if (subRace is < SubRace.Midlander or > SubRace.Veena
-                || gender is not (Gender.Male or Gender.Female))
+                || gender is not (Gender.Male or Gender.Female)
+                || heightValue is < 0 or > MaxHeightSlider)
             {
                 return false;
             }
 
             var bodyTypeValue = DefaultCustomizeBodyType;
-            if (TryReadCustomizeValue(customizeElement, "BodyType", out var parsedBodyType))
+            if (customizeElement.TryGetProperty("BodyType", out _))
             {
+                if (!TryReadCustomizeValue(customizeElement, "BodyType", out var parsedBodyType))
+                {
+                    return false;
+                }
+
                 bodyTypeValue = parsedBodyType;
             }
 
-            if (bodyTypeValue is < 0 or > byte.MaxValue)
+            if (bodyTypeValue is < 0 or > 1)
             {
                 return false;
             }
@@ -430,23 +427,22 @@ public sealed class PlayerHeightThresholdService
     {
         value = 0;
         return customizeElement.TryGetProperty(property, out var container)
+            && container.ValueKind == JsonValueKind.Object
             && container.TryGetProperty("Value", out var valueElement)
             && valueElement.ValueKind == JsonValueKind.Number
             && valueElement.TryGetInt32(out value);
     }
 
-    private static float ReadCustomizePlusRootHeightScale(CharacterData charaData)
-        => TryReadCustomizePlusRootHeightScale(charaData, out var scale)
-            ? scale
-            : 1f;
-
     private static bool TryReadCustomizePlusRootHeightScale(CharacterData charaData, out float scale)
     {
         scale = 1f;
         if (!charaData.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizePlusData)
-            || customizePlusData.Length == 0
-            || customizePlusData.Length > MaxEncodedCustomizePlusChars
             || string.IsNullOrWhiteSpace(customizePlusData))
+        {
+            return true;
+        }
+
+        if (customizePlusData.Length > MaxEncodedCustomizePlusChars)
         {
             return false;
         }
@@ -464,24 +460,61 @@ public sealed class PlayerHeightThresholdService
         }
     }
 
-    private static bool TryParseCustomizePlusRootHeightScale(ReadOnlyMemory<byte> jsonBytes, out float scale)
+    internal static bool TryParseCustomizePlusRootHeightScale(ReadOnlyMemory<byte> jsonBytes, out float scale)
     {
         scale = 1f;
         try
         {
             using var document = JsonDocument.Parse(jsonBytes);
-            if (!document.RootElement.TryGetProperty("Bones", out var bones)
-                || !bones.TryGetProperty(CustomizePlusRootBoneName, out var rootBone)
-                || !rootBone.TryGetProperty("Scaling", out var scaling)
-                || !scaling.TryGetProperty("Y", out var scaleYElement)
-                || scaleYElement.ValueKind != JsonValueKind.Number
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("Bones", out var bones))
+            {
+                return true;
+            }
+
+            if (bones.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!bones.TryGetProperty(CustomizePlusRootBoneName, out var rootBone))
+            {
+                return true;
+            }
+
+            if (rootBone.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!rootBone.TryGetProperty("Scaling", out var scaling))
+            {
+                return true;
+            }
+
+            if (scaling.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!scaling.TryGetProperty("Y", out var scaleYElement))
+            {
+                return true;
+            }
+
+            if (scaleYElement.ValueKind != JsonValueKind.Number
                 || !scaleYElement.TryGetSingle(out var scaleY))
             {
                 return false;
             }
 
             scale = Math.Abs(scaleY);
-            return float.IsFinite(scale);
+            return IsPositiveFinite(scale);
         }
         catch (JsonException)
         {
@@ -489,14 +522,14 @@ public sealed class PlayerHeightThresholdService
         }
     }
 
-    private static bool TryReadRspHeightOverrides(
+    internal static bool TryReadRspHeightOverrides(
         string manipulationData,
         SubRace subRace,
         Gender gender,
         out RspHeightOverrides overrides)
     {
         overrides = default;
-        if (string.IsNullOrWhiteSpace(manipulationData))
+        if (manipulationData.Length > MaxEncodedManipulationChars)
         {
             return false;
         }
@@ -539,25 +572,30 @@ public sealed class PlayerHeightThresholdService
 
             var attribute = (RspAttribute)data[entryOffset + 1];
             var value = MemoryMarshal.Read<float>(data.AsSpan(entryOffset + 2, sizeof(float)));
-            if (!float.IsFinite(value) || value <= 0f)
-            {
-                continue;
-            }
-
             if (attribute == targetMin)
             {
+                if (!IsPositiveFinite(value))
+                {
+                    return false;
+                }
+
                 hasMinimum = true;
                 minimum = value;
             }
             else if (attribute == targetMax)
             {
+                if (!IsPositiveFinite(value))
+                {
+                    return false;
+                }
+
                 hasMaximum = true;
                 maximum = value;
             }
         }
 
         overrides = new RspHeightOverrides(hasMinimum, minimum, hasMaximum, maximum);
-        return hasMinimum || hasMaximum;
+        return true;
     }
 
     private static bool TryReadRspRecordHeader(ReadOnlySpan<byte> data, out int offset, out int rspCount)
@@ -654,70 +692,103 @@ public sealed class PlayerHeightThresholdService
         }
     }
 
-    private static bool IsValidBounds(float minimum, float maximum)
-        => float.IsFinite(minimum) && float.IsFinite(maximum) && minimum > 0f && maximum > minimum;
+    private static bool AreValidRspEndpoints(float minimum, float maximum)
+        => IsPositiveFinite(minimum) && IsPositiveFinite(maximum);
 
     private static bool IsPositiveFinite(float value)
         => float.IsFinite(value) && value > 0f;
 
-    private static string? TryGetDataHash(CharacterData charaData)
+    internal static string CreateInputFingerprint(CharacterData charaData)
     {
-        try
-        {
-            return charaData.DataHash.Value;
-        }
-        catch
-        {
-            return null;
-        }
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        AppendFingerprintValue(
+            hash,
+            charaData.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
+                ? glamourerData
+                : string.Empty);
+        AppendFingerprintValue(
+            hash,
+            charaData.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizePlusData)
+                ? customizePlusData
+                : string.Empty);
+        AppendFingerprintValue(hash, charaData.ManipulationData);
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    private void StoreHeightMeasurement(string dataHash, CachedHeightMeasurement height)
+    private static void AppendFingerprintValue(IncrementalHash hash, string? value)
     {
-        if (_heightMeasurementsByDataHash.Count >= HeightScaleCacheLimit)
+        value ??= string.Empty;
+        Span<byte> length = stackalloc byte[sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(length, value.Length);
+        hash.AppendData(length);
+        hash.AppendData(MemoryMarshal.AsBytes(value.AsSpan()));
+    }
+
+    private void StoreHeightMeasurement(string inputFingerprint, PlayerHeightMeasurement height)
+    {
+        if (_heightMeasurementsByInputFingerprint.Count >= HeightMeasurementCacheLimit)
         {
-            _heightMeasurementsByDataHash.Clear();
+            _heightMeasurementsByInputFingerprint.Clear();
         }
 
-        _heightMeasurementsByDataHash[dataHash] = height;
+        _heightMeasurementsByInputFingerprint[inputFingerprint] = height;
     }
 
     private readonly record struct HeightBoundsKey(SubRace SubRace, Gender Gender);
     private readonly record struct RspHeightBounds(float Minimum, float Maximum);
-    private readonly record struct RspHeightOverrides(bool HasMinimum, float Minimum, bool HasMaximum, float Maximum);
-    private readonly record struct GlamourerHeightCustomize(SubRace SubRace, Gender Gender, int HeightSlider, byte BodyType);
-    private readonly record struct HeightThresholdSettings(int Percent, bool UsesFixedHeight, int FixedCentimeters)
-    {
-        public static HeightThresholdSettings Create(int percent, bool usesFixedHeight, int fixedCentimeters)
-            => new(Math.Max(100, percent), usesFixedHeight, Math.Max(1, fixedCentimeters));
-    }
-
-    private readonly record struct HeightThreshold(float Rsp, float? Centimeters);
-    private readonly record struct CachedHeightMeasurement(bool Available, PlayerHeightMeasurement Measurement);
+    internal readonly record struct RspHeightOverrides(bool HasMinimum, float Minimum, bool HasMaximum, float Maximum);
+    internal readonly record struct GlamourerHeightCustomize(SubRace SubRace, Gender Gender, int HeightSlider, byte BodyType);
     private readonly record struct PlayerHeightMeasurement(
-        SubRace SubRace,
-        Gender Gender,
-        int HeightSlider,
+        GlamourerHeightCustomize Customize,
         float EffectiveRsp,
         float VanillaMaxRsp,
-        float CustomizePlusRootHeightScale,
-        float? ActualCentimeters,
-        float? VanillaMaxCentimeters);
+        float CustomizePlusRootHeightScale);
+}
+
+internal enum PlayerHeightThresholdStatus
+{
+    WithinThreshold,
+    Exceeded,
+    Unavailable,
+}
+
+internal enum PlayerHeightUnavailableReason
+{
+    None,
+    MissingGlamourerData,
+    InvalidGlamourerData,
+    MissingVanillaHeightBounds,
+    InvalidManipulationData,
+    InvalidCustomizePlusData,
+    InvalidRspHeightBounds,
+    PhysicalHeightCalculationUnavailable,
+}
+
+internal readonly record struct PlayerHeightThresholdResult(
+    PlayerHeightThresholdStatus Status,
+    PlayerHeightThresholdEvaluation Evaluation,
+    PlayerHeightUnavailableReason UnavailableReason,
+    string InputFingerprint)
+{
+    public static PlayerHeightThresholdResult Evaluated(string inputFingerprint, PlayerHeightThresholdEvaluation evaluation)
+        => new(
+            evaluation.ExceedsThreshold ? PlayerHeightThresholdStatus.Exceeded : PlayerHeightThresholdStatus.WithinThreshold,
+            evaluation,
+            PlayerHeightUnavailableReason.None,
+            inputFingerprint);
+
+    public static PlayerHeightThresholdResult Unavailable(string inputFingerprint, PlayerHeightUnavailableReason reason)
+        => new(PlayerHeightThresholdStatus.Unavailable, default, reason, inputFingerprint);
 }
 
 internal readonly record struct PlayerHeightThresholdEvaluation(
-    SubRace SubRace,
-    Gender Gender,
-    int HeightSlider,
     float EffectiveRsp,
     float VanillaMaxRsp,
     float CustomizePlusRootHeightScale,
     float ThresholdRsp,
     float? ActualCentimeters,
-    float? VanillaMaxCentimeters,
     float? ThresholdCentimeters,
     int ThresholdPercent,
-    int FixedHeightThresholdCentimeters,
     bool UsesFixedHeightThreshold)
 {
     public bool ExceedsThreshold

@@ -43,6 +43,8 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     private bool _startupInitialized;
     private int _disposeState;
     private int _monitoringState;
+    private int _lightlessWatcherProcessingScheduled;
+    private int _penumbraWatcherProcessingScheduled;
 
     private static readonly TimeSpan ScanDuplicateSuppressWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan StartupDuplicateSuppressDuration = TimeSpan.FromSeconds(10);
@@ -239,7 +241,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         var normalizedPath = NormalizeWatcherPath(lightlessPath);
         if (string.IsNullOrEmpty(normalizedPath) || !Directory.Exists(normalizedPath))
         {
-            ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges);
+            ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges, ref _lightlessWatcherProcessingScheduled);
             LightlessWatcher?.Dispose();
             LightlessWatcher = null;
             _lightlessWatcherPath = null;
@@ -258,7 +260,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             return;
         }
 
-        ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges);
+        ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges, ref _lightlessWatcherProcessingScheduled);
         LightlessWatcher?.Dispose();
         var fsType = FileSystemHelper.GetFilesystemType(_configService.Current.CacheFolder, _dalamudUtil.IsWine);
 
@@ -291,21 +293,26 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
     {
         if (!HasAllowedExtension(e.FullPath)) return;
 
-        if (_fileDbManager.ShouldSuppressExpectedCacheWatcherChange(e.FullPath, e.ChangeType))
+        if (_fileDbManager.ShouldSuppressManagedCacheWatcherChange(e.FullPath, e.ChangeType))
         {
             return;
         }
 
         _fileDbManager.InvalidateFileCachePath(e.FullPath);
         _lightlessChanges.Set(e.FullPath, new(e.ChangeType));
-        ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay);
+        ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
     }
 
     private void LightlessWatcher_FileRenamed(object sender, RenamedEventArgs e)
     {
+        if (_fileDbManager.ShouldSuppressManagedCacheWatcherRename(e.FullPath))
+        {
+            return;
+        }
+
         if (QueueFileRename(_lightlessChanges, e.OldFullPath, e.FullPath))
         {
-            ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay);
+            ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
         }
     }
 
@@ -322,7 +329,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         var normalizedPath = NormalizeWatcherPath(penumbraPath);
         if (string.IsNullOrEmpty(normalizedPath) || !Directory.Exists(normalizedPath))
         {
-            ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges);
+            ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
             PenumbraWatcher?.Dispose();
             PenumbraWatcher = null;
             _penumbraWatcherPath = null;
@@ -341,7 +348,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             return;
         }
 
-        ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges);
+        ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
         PenumbraWatcher?.Dispose();
         Logger.LogDebug("Initializing Penumbra FSW on {path}", normalizedPath);
         PenumbraWatcher = CreateWatcher(normalizedPath, includeSubdirectories: true);
@@ -366,7 +373,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         _fileDbManager.InvalidateFileCachePath(e.FullPath);
         _penumbraChanges.Set(e.FullPath, new(e.ChangeType));
-        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay);
+        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay, ref _penumbraWatcherProcessingScheduled);
     }
 
     private void Fs_Renamed(object sender, RenamedEventArgs e)
@@ -405,7 +412,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
             Logger.LogWarning(ex, "FSW Renamed handler failed for {old} -> {new}", e.OldFullPath, e.FullPath);
         }
 
-        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay);
+        ScheduleWatcherProcessing(_penumbraWatcherTimer, PenumbraWatcherDelay, ref _penumbraWatcherProcessingScheduled);
     }
 
     public FileSystemWatcher? PenumbraWatcher { get; private set; }
@@ -475,7 +482,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 if (isPenumbra && ReferenceEquals(sender, PenumbraWatcher))
                 {
                     var path = _penumbraWatcherPath;
-                    ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges);
+                    ResetWatcherProcessing(_penumbraWatcherTimer, _penumbraChanges, ref _penumbraWatcherProcessingScheduled);
                     PenumbraWatcher?.Dispose();
                     PenumbraWatcher = null;
                     _penumbraWatcherPath = null;
@@ -484,7 +491,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
                 else if (isLightless && ReferenceEquals(sender, LightlessWatcher))
                 {
                     var path = _lightlessWatcherPath;
-                    ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges);
+                    ResetWatcherProcessing(_lightlessWatcherTimer, _lightlessChanges, ref _lightlessWatcherProcessingScheduled);
                     LightlessWatcher?.Dispose();
                     LightlessWatcher = null;
                     _lightlessWatcherPath = null;
@@ -522,7 +529,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         return !string.IsNullOrEmpty(extension) && AllowedFileExtensionSet.Contains(extension);
     }
 
-    private void HandleChanges(Dictionary<string, WatcherChange> changes)
+    private void HandleChanges(Dictionary<string, WatcherChange> changes, bool suppressManagedWrites)
     {
         if (!_fileDbManager.IsInitialized)
         {
@@ -538,6 +545,12 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
             foreach (var change in changes)
             {
+                if (suppressManagedWrites
+                    && _fileDbManager.ShouldSuppressManagedCacheWatcherChange(change.Key, change.Value.ChangeType))
+                {
+                    continue;
+                }
+
                 switch (change.Value.ChangeType)
                 {
                     case WatcherChangeTypes.Deleted:
@@ -658,9 +671,14 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         return updated;
     }
 
-    private void ScheduleWatcherProcessing(Timer timer, TimeSpan delay)
+    private void ScheduleWatcherProcessing(Timer timer, TimeSpan delay, ref int scheduled)
     {
         if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _monitoringState) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref scheduled, 1, 0) != 0)
         {
             return;
         }
@@ -671,24 +689,42 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) != 0)
         {
+            Volatile.Write(ref scheduled, 0);
             // disposal won the race with a queued watcher callback
         }
     }
 
-    private static void ResetWatcherProcessing(Timer timer, WatcherChangeQueue queue)
+    private static void ResetWatcherProcessing(Timer timer, WatcherChangeQueue queue, ref int scheduled)
     {
+        Volatile.Write(ref scheduled, 0);
         timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         queue.Clear();
     }
 
     private void ProcessLightlessWatcherChanges(object? _)
-        => ProcessWatcherChanges(_lightlessChanges, _lightlessWatcherTimer, LightlessWatcherDelay);
+        => ProcessWatcherChanges(
+            _lightlessChanges,
+            _lightlessWatcherTimer,
+            LightlessWatcherDelay,
+            ref _lightlessWatcherProcessingScheduled,
+            suppressManagedWrites: true);
 
     private void ProcessPenumbraWatcherChanges(object? _)
-        => ProcessWatcherChanges(_penumbraChanges, _penumbraWatcherTimer, PenumbraWatcherDelay);
+        => ProcessWatcherChanges(
+            _penumbraChanges,
+            _penumbraWatcherTimer,
+            PenumbraWatcherDelay,
+            ref _penumbraWatcherProcessingScheduled,
+            suppressManagedWrites: false);
 
-    private void ProcessWatcherChanges(WatcherChangeQueue queue, Timer timer, TimeSpan delay)
+    private void ProcessWatcherChanges(
+        WatcherChangeQueue queue,
+        Timer timer,
+        TimeSpan delay,
+        ref int scheduled,
+        bool suppressManagedWrites)
     {
+        Volatile.Write(ref scheduled, 0);
         if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _monitoringState) == 0)
         {
             return;
@@ -696,7 +732,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         if (HasActiveScanHalt())
         {
-            ScheduleWatcherProcessing(timer, delay);
+            ScheduleWatcherProcessing(timer, delay, ref scheduled);
             return;
         }
 
@@ -708,7 +744,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IHostedServ
 
         try
         {
-            HandleChanges(changes);
+            HandleChanges(changes, suppressManagedWrites);
         }
         catch (Exception ex)
         {

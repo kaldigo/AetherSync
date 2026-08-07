@@ -690,8 +690,8 @@ public sealed partial class PerformanceSettingsTab
         ref string pendingEntry,
         ref int selectedEntry)
     {
-        var addButtonLabel = $"Add UID/Vanity ID to whitelist{inputId}";
-        var deleteButtonLabel = $"Delete selected UID{inputId}";
+        var addButtonLabel = $"Add UID/Vanity ID to whitelist{inputId}-add";
+        var deleteButtonLabel = $"Delete selected UID{inputId}-delete";
 
         if (selectedEntry >= entries.Count)
         {

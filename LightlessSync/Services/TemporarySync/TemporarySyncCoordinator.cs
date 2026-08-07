@@ -7,39 +7,6 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services.TemporarySync;
 
-/// <summary> provides observations for one temporary sync source </summary>
-public interface ITemporarySyncSource
-{
-    /// <summary> gets the server source represented by this provider </summary>
-    TemporarySyncSource Source { get; }
-
-    /// <summary> gets whether the local user enabled this source </summary>
-    bool IsEnabled { get; }
-
-    /// <summary> captures the current source observation on the framework thread </summary>
-    /// <returns>a stable, sorted peer snapshot, or unavailable when state cannot be read safely</returns>
-    TemporarySyncObservation Capture();
-}
-
-/// <summary> describes whether a temporary sync source produced an authoritative observation </summary>
-public enum TemporarySyncObservationStatus : byte
-{
-    Unavailable,
-    Ready,
-}
-
-/// <summary> contains the hashed peers currently observed by a temporary sync source </summary>
-public readonly record struct TemporarySyncObservation(
-    TemporarySyncObservationStatus Status,
-    IReadOnlyList<string> ObservedHashedCids)
-{
-    public static TemporarySyncObservation Unavailable { get; } =
-        new(TemporarySyncObservationStatus.Unavailable, Array.Empty<string>());
-
-    public static TemporarySyncObservation Ready(IReadOnlyList<string> observedHashedCids)
-        => new(TemporarySyncObservationStatus.Ready, observedHashedCids);
-}
-
 public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedService
 {
     private readonly Lock _stateLock = new();
@@ -91,6 +58,11 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _hostToken = cancellationToken;
+        foreach (SourceRegistration registration in _sources)
+        {
+            registration.Source.ObservationChanged += OnSourceObservationChanged;
+        }
+
         Mediator.Subscribe<ConnectedMessage>(this, message => SetConnected(message.Connection));
         Mediator.Subscribe<DisconnectedMessage>(this, _ => SetDisconnected());
         Mediator.Subscribe<DalamudLogoutMessage>(this, _ => SetDisconnected());
@@ -106,6 +78,11 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        foreach (SourceRegistration registration in _sources)
+        {
+            registration.Source.ObservationChanged -= OnSourceObservationChanged;
+        }
+
         UnsubscribeAll();
         SetDisconnected();
 
@@ -141,6 +118,7 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
                     : null;
                 registration.CaptureFailureLogged = false;
                 registration.State.Reset();
+                registration.SessionResetPending = true;
             }
         }
 
@@ -162,6 +140,7 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
                 registration.Capability = null;
                 registration.CaptureFailureLogged = false;
                 registration.State.Reset();
+                registration.SessionResetPending = true;
             }
         }
 
@@ -182,7 +161,8 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
             bool hasWork = false;
             foreach (SourceRegistration registration in _sources)
             {
-                if (registration.State.HasActiveClaim
+                if (registration.SessionResetPending
+                    || registration.State.HasPendingWork
                     || (registration.Capability != null && registration.Source.IsEnabled))
                 {
                     hasWork = true;
@@ -208,6 +188,46 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
             foreach (SourceRegistration registration in _sources)
             {
                 ITemporarySyncSource source = registration.Source;
+                bool sessionResetPending;
+                lock (_stateLock)
+                {
+                    if (!_connected || generation != _connectionGeneration)
+                    {
+                        return;
+                    }
+
+                    sessionResetPending = registration.SessionResetPending;
+                    registration.SessionResetPending = false;
+                }
+
+                try
+                {
+                    if (sessionResetPending)
+                    {
+                        source.ResetSession();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (_stateLock)
+                    {
+                        registration.SessionResetPending |= sessionResetPending;
+                    }
+
+                    if (!registration.CaptureFailureLogged)
+                    {
+                        Logger.LogWarning(ex, "Failed to prepare temporary sync source {source}", source.Source);
+                        registration.CaptureFailureLogged = true;
+                    }
+
+                    continue;
+                }
+
+                if (sessionResetPending)
+                {
+                    registration.CaptureFailureLogged = false;
+                }
+
                 bool enabled = source.IsEnabled;
                 TemporarySyncObservation observation = TemporarySyncObservation.Unavailable;
                 if (enabled && registration.Capability != null)
@@ -301,13 +321,15 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
                         applySnapshot = _connected && generation == _connectionGeneration;
                         if (applySnapshot)
                         {
-                            pending.Registration.State.Commit(pending.Operation, _timeProvider.GetUtcNow());
+                            applySnapshot = pending.Registration.State.Commit(
+                                pending.Operation,
+                                _timeProvider.GetUtcNow());
                         }
                     }
 
                     if (applySnapshot)
                     {
-                        _pairSink.Apply(pairs, () => IsCurrentGeneration(generation));
+                        _pairSink.Reconcile(pairs, () => IsCurrentGeneration(generation));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -320,7 +342,9 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
                     {
                         if (_connected && generation == _connectionGeneration)
                         {
-                            pending.Registration.State.RecordFailure(_timeProvider.GetUtcNow());
+                            pending.Registration.State.RecordFailure(
+                                pending.Operation,
+                                _timeProvider.GetUtcNow());
                         }
                     }
 
@@ -343,6 +367,32 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
         }
     }
 
+    private void OnSourceObservationChanged(ITemporarySyncSource source)
+    {
+        lock (_stateLock)
+        {
+            SourceRegistration registration = GetRegistration(source.Source);
+            registration.State.BeginTransition(
+                _timeProvider.GetUtcNow(),
+                registration.Capability?.ClaimTtlSeconds ?? 0);
+        }
+
+        Logger.LogTrace("Changed temporary sync source observation {source}", source.Source);
+    }
+
+    private SourceRegistration GetRegistration(TemporarySyncSource source)
+    {
+        foreach (SourceRegistration registration in _sources)
+        {
+            if (registration.Source.Source == source)
+            {
+                return registration;
+            }
+        }
+
+        throw new InvalidOperationException($"Temporary sync source {source} is not registered");
+    }
+
     private static void CancelAndDispose(CancellationTokenSource? cancellationTokenSource)
     {
         if (cancellationTokenSource == null)
@@ -360,9 +410,49 @@ public sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHostedSe
         public TemporarySyncSourceState State { get; } = state;
         public TemporarySyncSourceCapabilitiesDto? Capability { get; set; }
         public bool CaptureFailureLogged { get; set; }
+        public bool SessionResetPending { get; set; }
     }
 
     private readonly record struct PendingOperation(
         SourceRegistration Registration,
         TemporarySyncOperation Operation);
+}
+
+/// <summary> provides observations for one temporary sync source </summary>
+public interface ITemporarySyncSource
+{
+    /// <summary> signals that the current observation must be captured again without immediately revoking committed claims </summary>
+    event Action<ITemporarySyncSource>? ObservationChanged;
+
+    /// <summary> gets the server source represented by this provider </summary>
+    TemporarySyncSource Source { get; }
+
+    /// <summary> gets whether the local user enabled this source </summary>
+    bool IsEnabled { get; }
+
+    /// <summary> captures the current source observation on the framework thread </summary>
+    /// <returns>a stable, sorted peer snapshot, or unavailable when state cannot be read safely</returns>
+    TemporarySyncObservation Capture();
+
+    /// <summary> resets source caches for a new server session </summary>
+    void ResetSession();
+}
+
+/// <summary> describes whether a temporary sync source produced an authoritative observation </summary>
+public enum TemporarySyncObservationStatus : byte
+{
+    Unavailable,
+    Ready,
+}
+
+/// <summary> contains the hashed peers currently observed by a temporary sync source </summary>
+public readonly record struct TemporarySyncObservation(
+    TemporarySyncObservationStatus Status,
+    IReadOnlyList<string> ObservedHashedCids)
+{
+    public static TemporarySyncObservation Unavailable { get; } =
+        new(TemporarySyncObservationStatus.Unavailable, Array.Empty<string>());
+
+    public static TemporarySyncObservation Ready(IReadOnlyList<string> observedHashedCids)
+        => new(TemporarySyncObservationStatus.Ready, observedHashedCids);
 }

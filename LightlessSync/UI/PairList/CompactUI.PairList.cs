@@ -36,8 +36,24 @@ public partial class CompactUi
     private const string CompactPairGroupRoleTooltipId = "pair_group_role_tooltip";
     private const string CompactPairPermissionTooltipId = "pair_permission_tooltip";
     private const string AllSyncshellsFolderId = "__folder_syncshells";
+    private static readonly string[] DefaultFolderOrderPrefix =
+    [
+        PairListFolderOrderKey.PairTag(TagHandler.CustomVisibleTag),
+        PairListFolderOrderKey.LightfinderPlayers,
+        PairListFolderOrderKey.LightfinderSyncshells,
+        PairListFolderOrderKey.AllSyncshells,
+    ];
     private const ImGuiHoveredFlags CompactRowInputHoverFlags =
         ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
+
+    private bool IsCompactPairListInputEnabled
+        => _compactPairListDrawState.InputEnabled;
+
+    private ImGuiHoveredFlags CompactPairListInputHoverFlags
+        => IsCompactPairListInputEnabled ? CompactRowInputHoverFlags : ImGuiHoveredFlags.None;
+
+    private bool IsCompactPairListItemHovered(ImGuiHoveredFlags flags = ImGuiHoveredFlags.None)
+        => IsCompactPairListInputEnabled && ImGui.IsItemHovered(flags);
 
     private enum CompactFolderKind
     {
@@ -58,15 +74,16 @@ public partial class CompactUi
 
     private sealed class CompactPairList
     {
-        public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>());
+        public static CompactPairList Empty { get; } = new(Array.Empty<CompactPairListRow>(), Array.Empty<string>());
 
         private readonly UiVariableListLayout _layout = new();
         private float _rowStride;
         private float _syncshellCardStride;
 
-        public CompactPairList(IReadOnlyList<CompactPairListRow> rows)
+        public CompactPairList(IReadOnlyList<CompactPairListRow> rows, IReadOnlyList<string> folderOrderKeys)
         {
             Rows = rows;
+            FolderOrderKeys = folderOrderKeys;
             for (var index = 0; index < rows.Count; ++index)
             {
                 if (rows[index] is CompactLightfinderSyncshellRow)
@@ -78,6 +95,7 @@ public partial class CompactUi
         }
 
         public IReadOnlyList<CompactPairListRow> Rows { get; }
+        public IReadOnlyList<string> FolderOrderKeys { get; }
         public bool HasVariableRows { get; }
 
         public UiVariableListLayout GetLayout(float rowStride, float syncshellCardStride)
@@ -152,6 +170,7 @@ public partial class CompactUi
         IReadOnlyList<PairUiEntry> AllEntries);
 
     private readonly record struct CompactPairListDrawState(
+        bool InputEnabled,
         bool ShowRecentSoundActivity,
         DateTimeOffset Now,
         bool WindowHovered,
@@ -174,7 +193,7 @@ public partial class CompactUi
     private float _compactPairMenuWidth;
     private float _compactGroupMenuWidth;
     private float _compactTagMenuWidth;
-    private bool _compactRowMenuOpenedThisFrame;
+    private bool _compactRowRightClickHandledThisFrame;
     private readonly UiFlatRowClickState _compactRowClickState = new();
     private readonly UiTextClipCache _compactFolderLabelClipCache = new();
     private Action<CompactPairListRow, int>? _drawCompactPairListRow;
@@ -184,9 +203,11 @@ public partial class CompactUi
 
     private static string GetFolderOrderKey(CompactFolderRow row) => row.Kind switch
     {
-        CompactFolderKind.Tag => "tag:" + row.Id,
-        CompactFolderKind.SyncshellGroup => "gid:" + (row.Group?.GID ?? row.Id),
-        CompactFolderKind.SyncshellBundle => IsAllSyncshellsFolder(row) ? "syncshells:all" : "syncshells:" + row.Label,
+        CompactFolderKind.Tag => PairListFolderOrderKey.PairTag(row.Id),
+        CompactFolderKind.SyncshellGroup => PairListFolderOrderKey.Syncshell(row.Group?.GID ?? row.Id),
+        CompactFolderKind.SyncshellBundle => IsAllSyncshellsFolder(row)
+            ? PairListFolderOrderKey.AllSyncshells
+            : PairListFolderOrderKey.SyncshellTag(row.Label),
         _ => row.Id,
     };
 
@@ -196,11 +217,24 @@ public partial class CompactUi
     private static string GetSyncshellBundleStyleKey(string id, string tag)
         => string.Equals(id, AllSyncshellsFolderId, StringComparison.Ordinal) ? TagHandler.CustomAllSyncshellsTag : tag;
 
-    private List<CompactPairListRow> ApplyFolderOrder(List<CompactPairListRow> rows)
+    private static int GetDefaultFolderOrderPriority(string key)
+    {
+        for (var index = 0; index < DefaultFolderOrderPrefix.Length; ++index)
+        {
+            if (string.Equals(DefaultFolderOrderPrefix[index], key, StringComparison.Ordinal))
+            {
+                return index;
+            }
+        }
+
+        return int.MaxValue;
+    }
+
+    private CompactPairList ApplyFolderOrder(List<CompactPairListRow> rows)
     {
         if (rows.Count == 0)
         {
-            return rows;
+            return CompactPairList.Empty;
         }
 
         var blocks = new List<(string Key, List<CompactPairListRow> Rows)>();
@@ -218,15 +252,25 @@ public partial class CompactUi
             }
         }
 
-        _tagHandler.EnsureFolderOrder(blocks.Select(b => b.Key).ToList(), "tag:" + TagHandler.CustomVisibleTag);
+        var defaultOrderKeys = blocks
+            .OrderBy(block => GetDefaultFolderOrderPriority(block.Key))
+            .Select(block => block.Key)
+            .ToList();
+        var visibleOrderKeys = _tagHandler.ResolveFolderOrder(defaultOrderKeys, DefaultFolderOrderPrefix);
 
         var ordered = new List<CompactPairListRow>(rows.Count);
-        foreach (var block in blocks.OrderBy(b => _tagHandler.GetFolderOrderIndex(b.Key)))
+        foreach (var key in visibleOrderKeys)
         {
-            ordered.AddRange(block.Rows);
+            foreach (var block in blocks)
+            {
+                if (string.Equals(block.Key, key, StringComparison.Ordinal))
+                {
+                    ordered.AddRange(block.Rows);
+                }
+            }
         }
 
-        return ordered;
+        return new CompactPairList(ordered, visibleOrderKeys);
     }
 
     private void AddTagFolder(
@@ -258,7 +302,7 @@ public partial class CompactUi
             icon,
             canPause,
             canPause && AreAllPairsPaused(allEntries),
-            isUserTag,
+            true,
             true,
             GetTagSortButton(id),
             isUserTag ? FormatFolderCount(onlineCount) : null,
@@ -283,7 +327,7 @@ public partial class CompactUi
         int count)
         => AddLightfinderFolder(
             rows,
-            "__folder_lightfinder_players",
+            PairListFolderOrderKey.LightfinderPlayers,
             CompactFolderKind.LightfinderPlayers,
             "Lightfinder Players",
             FontAwesomeIcon.User,
@@ -298,7 +342,7 @@ public partial class CompactUi
         int count)
         => AddLightfinderFolder(
             rows,
-            "__folder_lightfinder_syncshells",
+            PairListFolderOrderKey.LightfinderSyncshells,
             CompactFolderKind.LightfinderSyncshells,
             "Lightfinder Syncshells",
             FontAwesomeIcon.UsersRectangle,
@@ -328,7 +372,7 @@ public partial class CompactUi
             icon,
             false,
             false,
-            false,
+            true,
             true,
             CompactSortButtonKind.None,
             FormatFolderCount(count),
@@ -470,14 +514,14 @@ public partial class CompactUi
         }
     }
 
-    private void DrawCompactPairList(CompactPairList pairList)
+    private void DrawCompactPairList(CompactPairList pairList, bool inputEnabled)
     {
         if (pairList.Rows.Count == 0)
         {
             return;
         }
 
-        CaptureCompactPairListDrawSettings();
+        CaptureCompactPairListDrawSettings(inputEnabled);
         _compactRowClickState.ResetIfIdle();
         Action<CompactPairListRow, int> drawRow = _drawCompactPairListRow ??= DrawCompactPairListRow;
         if (pairList.HasVariableRows)
@@ -495,16 +539,17 @@ public partial class CompactUi
         }
     }
 
-    private void CaptureCompactPairListDrawSettings()
+    private void CaptureCompactPairListDrawSettings(bool inputEnabled)
     {
         var config = _configService.Current;
         var style = ImGui.GetStyle();
         var rowHeight = ImGui.GetFrameHeight();
         var visibleColor = UIColors.Get(config.ShowVisiblePairsGreenEye ? "LightlessGreen" : "LightlessBlue");
         _compactPairListDrawState = new CompactPairListDrawState(
+            inputEnabled,
             config.ShowRecentSoundActivityInPairList,
             DateTimeOffset.UtcNow,
-            ImGui.IsWindowHovered(),
+            inputEnabled && ImGui.IsWindowHovered(),
             rowHeight,
             ImGui.GetFrameHeightWithSpacing() + MathF.Max(1f, ImGuiHelpers.GlobalScale),
             LightFinderSyncshellCardRenderer.GetHeight(),
@@ -527,12 +572,13 @@ public partial class CompactUi
         using var id = ImRaii.PushId(row.Id);
         var frame = BeginCompactPairListRow(row, ShouldDrawCompactRowSeparator(row, index));
         var suppressRowClick = false;
+        var suppressRowMenu = false;
 
         switch (row)
         {
             case CompactFolderRow folder:
-                DrawCompactFolderRow(folder, ref suppressRowClick);
-                OpenFlyoutOnRowRightClick(frame, folder.CanMenu);
+                suppressRowMenu = DrawCompactFolderRow(folder, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, folder.CanMenu, suppressRowMenu);
                 if (EndCompactPairListRow(frame, suppressRowClick) && folder.AllowRowToggle)
                 {
                     ToggleCompactFolder(folder);
@@ -540,8 +586,8 @@ public partial class CompactUi
                 return;
 
             case CompactPairRow pair:
-                DrawCompactPairRow(pair, ref suppressRowClick);
-                OpenFlyoutOnRowRightClick(frame, hasMenu: true);
+                suppressRowMenu = DrawCompactPairRow(pair, ref suppressRowClick);
+                OpenFlyoutOnRowRightClick(frame, hasMenu: true, suppressRowMenu: suppressRowMenu);
                 break;
 
             case CompactLightfinderRow lightfinder:
@@ -564,12 +610,17 @@ public partial class CompactUi
         EndCompactPairListRow(frame, suppressRowClick);
     }
     
-    private void OpenFlyoutOnRowRightClick(UiFlatRowFrame frame, bool hasMenu)
+    private void OpenFlyoutOnRowRightClick(UiFlatRowFrame frame, bool hasMenu, bool suppressRowMenu)
     {
-        if (hasMenu && frame.Hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        if (!hasMenu || !frame.Hovered || !ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            return;
+        }
+
+        _compactRowRightClickHandledThisFrame = true;
+        if (!suppressRowMenu)
         {
             ImGui.OpenPopup("flyout");
-            _compactRowMenuOpenedThisFrame = true;
         }
     }
 
@@ -618,13 +669,13 @@ public partial class CompactUi
     private static float GetCompactRowIndent(int depth)
         => depth <= 0 ? 0f : depth * 20f;
 
-    private void DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
+    private bool DrawCompactFolderRow(CompactFolderRow row, ref bool suppressRowClick)
     {
         DrawCompactFolderLeft(row, ref suppressRowClick);
 
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactFolderRight(row, ref suppressRowClick);
-        DrawCompactFolderLabel(row, labelStart, rightSide);
+        return DrawCompactFolderLabel(row, labelStart, rightSide);
     }
 
     private void DrawCompactFolderLeft(CompactFolderRow row, ref bool suppressRowClick)
@@ -654,7 +705,7 @@ public partial class CompactUi
             return;
         }
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderCountTooltipId, hovered, row.CountTooltip, delaySeconds: 0.15f, wrapEms: 40f);
     }
 
@@ -694,7 +745,7 @@ public partial class CompactUi
             return;
         }
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderIconTooltipId, hovered, row.IconTooltip, delaySeconds: 0.15f, wrapEms: 60f);
     }
 
@@ -709,7 +760,7 @@ public partial class CompactUi
         ImGui.AlignTextToFramePadding();
         _uiSharedService.IconText(row.RoleIcon);
 
-        var hovered = ImGui.IsItemHovered(CompactRowInputHoverFlags);
+        var hovered = IsCompactPairListItemHovered(CompactRowInputHoverFlags);
         _uiSharedService.AttachLightlessTextTooltip(CompactFolderRoleTooltipId, hovered, row.RoleTooltip, delaySeconds: 0.15f, wrapEms: 60f);
     }
 
@@ -724,7 +775,14 @@ public partial class CompactUi
             using var popup = ImRaii.Popup(CompactFlyoutPopupId);
             if (popup)
             {
-                DrawCompactFolderMenu(row);
+                if (IsCompactPairListInputEnabled)
+                {
+                    DrawCompactFolderMenu(row);
+                }
+                else
+                {
+                    ImGui.CloseCurrentPopup();
+                }
             }
         }
 
@@ -764,21 +822,29 @@ public partial class CompactUi
     {
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, row.AllEntries, _compactGroupMenuWidth);
+            _compactGroupMenuWidth = _pairListMenus.DrawSyncshellGroupMenu(row.Group, row.DrawEntries, row.AllEntries, _compactGroupMenuWidth, _pairList.FolderOrderKeys);
             return;
         }
 
         if (row.Kind is CompactFolderKind.Tag)
         {
-            _compactTagMenuWidth = _pairListMenus.DrawPairTagMenu(row.Id, _compactTagMenuWidth);
+            _compactTagMenuWidth = IsUserPairTag(row.Id)
+                ? _pairListMenus.DrawPairTagMenu(row.Id, _compactTagMenuWidth, _pairList.FolderOrderKeys)
+                : _pairListMenus.DrawFolderOrderMenu(row.Label, GetFolderOrderKey(row), _compactTagMenuWidth, _pairList.FolderOrderKeys);
+            return;
+        }
+
+        if (row.Kind is CompactFolderKind.LightfinderPlayers or CompactFolderKind.LightfinderSyncshells)
+        {
+            _compactTagMenuWidth = _pairListMenus.DrawFolderOrderMenu(row.Label, GetFolderOrderKey(row), _compactTagMenuWidth, _pairList.FolderOrderKeys);
             return;
         }
 
         if (row.Kind is CompactFolderKind.SyncshellBundle && row.CanMenu)
         {
             _compactGroupMenuWidth = IsAllSyncshellsFolder(row)
-                ? _pairListMenus.DrawAllSyncshellsFolderMenu(_compactGroupMenuWidth)
-                : _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth);
+                ? _pairListMenus.DrawAllSyncshellsFolderMenu(_compactGroupMenuWidth, _pairList.FolderOrderKeys)
+                : _pairListMenus.DrawSyncshellTagMenu(row.Label, _compactGroupMenuWidth, _pairList.FolderOrderKeys);
         }
     }
 
@@ -804,7 +870,15 @@ public partial class CompactUi
 
         if (ImGui.BeginPopup("sort"))
         {
-            DrawCompactSortPopup(row.SortButton);
+            if (IsCompactPairListInputEnabled)
+            {
+                DrawCompactSortPopup(row.SortButton);
+            }
+            else
+            {
+                ImGui.CloseCurrentPopup();
+            }
+
             ImGui.EndPopup();
         }
 
@@ -894,7 +968,7 @@ public partial class CompactUi
         ImGui.AlignTextToFramePadding();
         _uiSharedService.IconText(FontAwesomeIcon.UsersCog, mismatched ? _compactPairListDrawState.Yellow : null);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactFolderGroupPermissionTooltipId, hovered))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1013,20 +1087,20 @@ public partial class CompactUi
         return entries.Count > 0;
     }
 
-    private void DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
+    private bool DrawCompactFolderLabel(CompactFolderRow row, float labelStart, float rightSide)
     {
         Vector4? folderColor = row.FolderColor is { } packed ? ImGui.ColorConvertU32ToFloat4(packed) : null;
 
         if (row.Kind is CompactFolderKind.SyncshellGroup && row.Group is not null)
         {
-            _idDisplayHandler.DrawGroupText(
+            return _idDisplayHandler.DrawGroupText(
                 row.Group,
                 row.LabelUsesMonoFont,
                 row.Label,
                 labelStart,
                 MathF.Max(rightSide - labelStart, 0f),
-                folderColor);
-            return;
+                folderColor,
+                allowInput: IsCompactPairListInputEnabled);
         }
 
         ImGui.SameLine(labelStart);
@@ -1040,9 +1114,11 @@ public partial class CompactUi
         {
             ImGui.TextUnformatted(text);
         }
+
+        return false;
     }
 
-    private void DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)
+    private bool DrawCompactPairRow(CompactPairRow row, ref bool suppressRowClick)
     {
         var pair = row.Entry.DisplayEntry.Pair;
         DrawCompactPairLeft(row.Entry, pair);
@@ -1050,12 +1126,17 @@ public partial class CompactUi
         ImGui.SameLine();
         var labelStart = ImGui.GetCursorPosX();
         var rightSide = DrawCompactPairRight(row, ref suppressRowClick);
-        _idDisplayHandler.DrawPairText(row.Id, row.Entry, labelStart, MathF.Max(rightSide - labelStart, 0f));
+        return _idDisplayHandler.DrawPairText(
+            row.Id,
+            row.Entry,
+            labelStart,
+            MathF.Max(rightSide - labelStart, 0f),
+            allowInput: IsCompactPairListInputEnabled);
     }
 
     private void DrawCompactLightfinderRow(CompactLightfinderRow row, UiFlatRowFrame frame, ref bool suppressRowClick)
     {
-        _lightFinderPlayerRowRenderer.Draw(row.Entry, CompactRowInputHoverFlags, ref suppressRowClick);
+        _lightFinderPlayerRowRenderer.Draw(row.Entry, CompactPairListInputHoverFlags, ref suppressRowClick);
 
         UiFlatRow.AttachTooltip(
             _uiSharedService,
@@ -1071,7 +1152,7 @@ public partial class CompactUi
         UiFlatRowFrame frame,
         ref bool suppressRowClick)
     {
-        _lightFinderSyncshellRowRenderer.DrawCard(row.Entry, frame, CompactRowInputHoverFlags, ref suppressRowClick);
+        _lightFinderSyncshellRowRenderer.DrawCard(row.Entry, frame, CompactPairListInputHoverFlags, ref suppressRowClick);
 
         UiFlatRow.AttachTooltip(
             _uiSharedService,
@@ -1103,11 +1184,11 @@ public partial class CompactUi
         else if (entry.IsVisible)
         {
             _uiSharedService.IconText(FontAwesomeIcon.Eye, _compactPairListDrawState.Visible);
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
+            if (IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenOverlapped | ImGuiHoveredFlags.AllowWhenDisabled))
             {
                 Mediator.Publish(new PairFocusCharacterMessage(pair));
             }
-            if (ImGui.IsItemClicked())
+            if (IsCompactPairListInputEnabled && ImGui.IsItemClicked())
             {
                 Mediator.Publish(new TargetPairMessage(pair));
             }
@@ -1118,7 +1199,7 @@ public partial class CompactUi
             _uiSharedService.IconText(entry.PairStatus == IndividualPairStatus.Bidirectional ? FontAwesomeIcon.User : FontAwesomeIcon.Users);
         }
 
-        var stateHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var stateHovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStateTooltipId, stateHovered, 0.10f))
         {
             _uiSharedService.DrawLightlessTextTooltip(BuildCompactPairTooltip(entry), wrapEms: 58f);
@@ -1137,7 +1218,7 @@ public partial class CompactUi
 
         ImGui.SameLine();
         _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, _compactPairListDrawState.Yellow);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(warning.TooltipId, hovered, 0.10f))
         {
             _uiSharedService.DrawLightlessTextTooltip(warning.Text, wrapEms: 64f);
@@ -1156,7 +1237,7 @@ public partial class CompactUi
         var roleColor = UIColors.Get(pair.UserData.IsAdmin ? "LightlessAdminText" : "LightlessModeratorText");
         var iconPos = ImGui.GetCursorScreenPos();
         SeStringUtils.RenderIconWithHitbox(iconId, iconPos);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
         if (_uiSharedService.LightlessTooltipReady(CompactPairStaffTooltipId, hovered, 0.05f))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1180,7 +1261,14 @@ public partial class CompactUi
         {
             if (popup)
             {
-                _compactPairMenuWidth = _pairListMenus.DrawPairMenu(row.Entry, _compactPairMenuWidth);
+                if (IsCompactPairListInputEnabled)
+                {
+                    _compactPairMenuWidth = _pairListMenus.DrawPairMenu(row.Entry, _compactPairMenuWidth);
+                }
+                else
+                {
+                    ImGui.CloseCurrentPopup();
+                }
             }
         }
 
@@ -1251,7 +1339,7 @@ public partial class CompactUi
         currentRightSide -= _uiSharedService.GetIconSize(icon).X;
         ImGui.SameLine(currentRightSide);
         _uiSharedService.IconText(icon);
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         _uiSharedService.AttachLightlessTextTooltip(CompactPairGroupRoleTooltipId, hovered, text, delaySeconds: 0.06f, wrapEms: 52f);
         return currentRightSide - spacingX;
     }
@@ -1276,7 +1364,7 @@ public partial class CompactUi
         using (ImRaii.PushColor(ImGuiCol.Text, _compactPairListDrawState.Yellow, soundsDisabled || animDisabled || vfxDisabled))
             _uiSharedService.IconText(icon);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(CompactPairPermissionTooltipId, hovered, 0.08f))
         {
             UiSharedService.DrawLightlessTooltip(() =>
@@ -1313,13 +1401,13 @@ public partial class CompactUi
         using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, recentSoundActivity.IsCurrentlyPlaying ? 1.0f : 0.85f))
             _uiSharedService.IconText(FontAwesomeIcon.VolumeUp, _compactPairListDrawState.Green);
 
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+        var hovered = IsCompactPairListItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (_uiSharedService.LightlessTooltipReady(recentSoundActivity.TooltipId, hovered, 0.08f))
         {
             UiSharedService.DrawLightlessTooltip(() => DrawRecentSoundTooltip(recentSoundActivity));
         }
 
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
+        if (IsCompactPairListInputEnabled && ImGui.IsItemClicked(ImGuiMouseButton.Left) && UiSharedService.CtrlPressed())
         {
             DisableSoundSyncForPair(pair);
         }
@@ -1520,12 +1608,12 @@ public partial class CompactUi
         builder.Append(')');
     }
 
-    private static void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
-        => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactRowInputHoverFlags);
+    private void SuppressCompactRowClickForLastItem(ref bool suppressRowClick)
+        => UiFlatRow.SuppressLastItemInput(ref suppressRowClick, CompactPairListInputHoverFlags);
 
     private bool DrawCompactRowIconButton(FontAwesomeIcon icon, float cursorX, ref bool suppressRowClick, out bool ownsInput)
     {
-        var clicked = UiRowActionButton.DrawHighlightedIcon(_uiSharedService, icon, cursorX, CompactRowInputHoverFlags, out ownsInput);
+        var clicked = UiRowActionButton.DrawHighlightedIcon(_uiSharedService, icon, cursorX, CompactPairListInputHoverFlags, out ownsInput);
         suppressRowClick |= clicked || ownsInput;
         return clicked;
     }
@@ -1576,7 +1664,7 @@ public partial class CompactUi
             }
 
             AddRows(rows, source, next, source.Count);
-            _pairList = new CompactPairList(rows);
+            _pairList = new CompactPairList(rows, _pairList.FolderOrderKeys);
             return true;
         }
 

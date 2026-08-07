@@ -49,15 +49,16 @@ internal readonly record struct PairApplyDownloadStageRequest(
 /// <summary> download stage outcome used by apply dispatch </summary>
 internal readonly record struct PairApplyDownloadStageResult(
     bool ContinueDispatch,
-    Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
-    PairAssetOptimizationScheduleResult Optimization);
+    IReadOnlyDictionary<(string GamePath, string? Hash), string> ModdedPaths,
+    PairAssetOptimizationScheduleResult Optimization,
+    bool PerformanceMetricsReady = false);
 
 /// <summary> immutable input for one penumbra stage pass </summary>
 internal readonly record struct PairApplyPenumbraStageRequest(
     Guid ApplicationId,
     PlayerRealizationRequest Realization,
     GameObjectHandler HandlerForApply,
-    Dictionary<(string GamePath, string? Hash), string> ModdedPaths,
+    IReadOnlyDictionary<(string GamePath, string? Hash), string> ModdedPaths,
     Guid PenumbraCollection,
     PairApplyTargetReadiness PreparedTarget,
     CancellationToken Token);

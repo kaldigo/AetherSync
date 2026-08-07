@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 
 namespace LightlessSync.FileCache;
@@ -8,47 +9,57 @@ namespace LightlessSync.FileCache;
 internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposable
 {
     private static readonly TimeSpan _disposeConnectTimeout = TimeSpan.FromMilliseconds(250);
+    private static readonly Encoding _pipeEncoding = new UTF8Encoding(false);
+    private static readonly TimeSpan _workerConnectTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _workerResponseTimeout = TimeSpan.FromMinutes(5);
 
     private readonly ILogger<ExternalCompactionExecutor> _logger;
     private readonly ICompactorContext _context;
-    private readonly TimeSpan _timeout = TimeSpan.FromMinutes(5);
     private readonly string _pipeName;
     private Process? _workerProcess;
     private int _disposeState;
+    private int _missingWorkerLogged;
     private readonly Lock _sync = new();
 
     public ExternalCompactionExecutor(ILogger<ExternalCompactionExecutor> logger, ICompactorContext context)
     {
         _logger = logger;
         _context = context;
-        _pipeName = $"LightlessCompactor-{Environment.ProcessId}";
+        _pipeName = $"LightlessCompactor-v2-{Environment.ProcessId}";
     }
 
-    public bool TryCompact(string filePath)
+    public FileCompactionResult Compact(string filePath, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            return false;
+            return new FileCompactionResult(FileCompactionStatus.Missing);
 
+        token.ThrowIfCancellationRequested();
         if (Volatile.Read(ref _disposeState) != 0)
-            return false;
-
-        if (!EnsureWorkerRunning())
-            return false;
+            return FileCompactionResult.Unavailable;
 
         try
         {
-            var request = new CompactorRequest
+            if (!EnsureWorkerRunning(token))
+                return FileCompactionResult.Unavailable;
+
+            var request = new CompactionWorkerRequest
             {
-                Type = "compact",
+                Command = CompactionWorkerCommand.Compact,
                 Path = filePath
             };
 
-            return SendRequest(request, out var response) && response?.Success == true;
+            return SendRequest(request, token, out CompactionWorkerResponse? response) && response?.Success == true
+                ? response.Result
+                : FileCompactionResult.Unavailable;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "External compactor failed for {file}", filePath);
-            return false;
+            return FileCompactionResult.Unavailable;
         }
     }
 
@@ -82,13 +93,15 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         workerProcess.Dispose();
     }
 
-    private bool EnsureWorkerRunning()
+    private bool EnsureWorkerRunning(CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         if (Volatile.Read(ref _disposeState) != 0)
             return false;
 
         lock (_sync)
         {
+            token.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _disposeState) != 0)
                 return false;
 
@@ -98,20 +111,28 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             _workerProcess?.Dispose();
             _workerProcess = null;
 
-            var workerPath = ResolveWorkerPath();
-            if (string.IsNullOrEmpty(workerPath))
+            string workerPath = ResolveWorkerPath();
+            if (!File.Exists(workerPath))
+            {
+                if (Interlocked.Exchange(ref _missingWorkerLogged, 1) == 0)
+                    _logger.LogWarning("Compactor worker was not found at {path}; using in-process compaction", workerPath);
                 return false;
+            }
 
-            var args = BuildArguments();
             var startInfo = new ProcessStartInfo
             {
                 FileName = workerPath,
-                Arguments = args,
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            startInfo.ArgumentList.Add("--pipe");
+            startInfo.ArgumentList.Add(_pipeName);
+            startInfo.ArgumentList.Add("--parent");
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString());
+            if (_context.IsWine)
+                startInfo.ArgumentList.Add("--wine");
 
             var process = new Process { StartInfo = startInfo };
             if (!process.Start())
@@ -122,18 +143,26 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             _ = DrainAsync(process.StandardError, "stderr");
 
             _workerProcess = process;
+            _logger.LogDebug("Started compactor worker from {path}", workerPath);
             return true;
         }
     }
 
-    private bool SendRequest(CompactorRequest request, out CompactorResponse? response)
+    private bool SendRequest(
+        CompactionWorkerRequest request,
+        CancellationToken token,
+        out CompactionWorkerResponse? response)
     {
         response = null;
         using var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
 
         try
         {
-            pipe.Connect((int)_timeout.TotalMilliseconds);
+            pipe.ConnectAsync((int)_workerConnectTimeout.TotalMilliseconds, token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -141,26 +170,32 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             return false;
         }
 
-        using var writer = new StreamWriter(pipe) { AutoFlush = true };
-        using var reader = new StreamReader(pipe);
+        using var writer = new StreamWriter(pipe, _pipeEncoding, leaveOpen: true);
+        string payload = JsonSerializer.Serialize(request);
+        writer.WriteLineAsync(payload.AsMemory(), token).GetAwaiter().GetResult();
+        writer.FlushAsync(token).GetAwaiter().GetResult();
 
-        var payload = JsonSerializer.Serialize(request);
-        writer.WriteLine(payload);
+        using var reader = new StreamReader(pipe, _pipeEncoding, leaveOpen: true);
+        using var responseTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        responseTimeout.CancelAfter(_workerResponseTimeout);
 
-        var readTask = reader.ReadLineAsync();
-        if (!readTask.Wait(_timeout))
+        string? line;
+        try
+        {
+            line = reader.ReadLineAsync(responseTimeout.Token).AsTask().GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             _logger.LogWarning("Compactor pipe timed out waiting for response.");
             return false;
         }
 
-        var line = readTask.Result;
         if (string.IsNullOrWhiteSpace(line))
             return false;
 
         try
         {
-            response = JsonSerializer.Deserialize<CompactorResponse>(line);
+            response = JsonSerializer.Deserialize<CompactionWorkerResponse>(line);
             return response is not null;
         }
         catch (Exception ex)
@@ -183,37 +218,20 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
             return;
         }
 
-        using var writer = new StreamWriter(pipe) { AutoFlush = true };
-        writer.WriteLine(JsonSerializer.Serialize(new CompactorRequest { Type = "shutdown" }));
+        using var writer = new StreamWriter(pipe, _pipeEncoding, leaveOpen: true);
+        writer.WriteLine(JsonSerializer.Serialize(new CompactionWorkerRequest
+        {
+            Command = CompactionWorkerCommand.Shutdown
+        }));
+        writer.Flush();
     }
 
-    private string? ResolveWorkerPath()
+    private string ResolveWorkerPath()
     {
-        var baseDir = AppContext.BaseDirectory;
-        var exeName = OperatingSystem.IsWindows() || _context.IsWine
+        string exeName = OperatingSystem.IsWindows() || _context.IsWine
             ? "LightlessCompactorWorker.exe"
             : "LightlessCompactorWorker";
-        var path = Path.Combine(baseDir, exeName);
-        return File.Exists(path) ? path : null;
-    }
-
-    private string BuildArguments()
-    {
-        var args = new List<string> { "--pipe", Quote(_pipeName), "--parent", Environment.ProcessId.ToString() };
-        if (_context.IsWine)
-            args.Add("--wine");
-        return string.Join(' ', args);
-    }
-
-    private static string Quote(string value)
-    {
-        if (string.IsNullOrEmpty(value))
-            return "\"\"";
-
-        if (!value.Contains('"', StringComparison.Ordinal))
-            return "\"" + value + "\"";
-
-        return "\"" + value.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+        return Path.Combine(_context.InstallationDirectory, exeName);
     }
 
     private static void TrySetLowPriority(Process process)
@@ -258,14 +276,4 @@ internal sealed class ExternalCompactionExecutor : ICompactionExecutor, IDisposa
         }
     }
 
-    private sealed class CompactorRequest
-    {
-        public string Type { get; init; } = "compact";
-        public string? Path { get; init; }
-    }
-
-    private sealed class CompactorResponse
-    {
-        public bool Success { get; }
-    }
 }

@@ -2,6 +2,7 @@ using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
+using LightlessSync.Services.Diagnostics.Profiling;
 using Microsoft.Extensions.Logging;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
@@ -77,6 +78,31 @@ internal sealed class PairFrameworkCustomizationApplicator(
         return ApplyCoreAsync(handler, objectKind, filteredChanges, realization, applicationId, token, penumbraAssignedObjectIndex);
     }
 
+    public async Task ReapplyLivePoseAfterApplyAsync(
+        GameObjectHandler handler,
+        PairApplyIntent intent,
+        PairRedrawDecision redrawDecision,
+        Guid applicationId,
+        CancellationToken token)
+    {
+        if (!ShouldReapplyLivePose(intent, redrawDecision))
+        {
+            return;
+        }
+
+        try
+        {
+            await ipcManager.LivePose.ReapplyRetainedPoseAsync(handler, token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[{applicationId}] Failed to restore LivePose state for {handler}", applicationId, runtime.GetLogIdentifier());
+        }
+    }
+
+    internal static bool ShouldReapplyLivePose(PairApplyIntent intent, PairRedrawDecision redrawDecision)
+        => intent.ForceApplyCustomization || redrawDecision != PairRedrawDecision.None;
+
     private static PairApplyObjectChanges GetMask(Pass pass)
         => pass switch
         {
@@ -97,7 +123,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
         token.ThrowIfCancellationRequested();
         var batch = CreateBatch(handler, objectKind, changes, realization, applicationId, penumbraAssignedObjectIndex);
         var result = await dalamudUtil
-            .RunOnFrameworkThread(() => ApplyOnFrameworkThread(batch))
+            .RunOnFrameworkThread(() => ApplyOnFrameworkThread(batch), token)
             .ConfigureAwait(false);
 
         StoreResult(applicationId, result);
@@ -143,6 +169,7 @@ internal sealed class PairFrameworkCustomizationApplicator(
 
     private BatchResult ApplyOnFrameworkThread(Batch batch)
     {
+        using var profile = LightlessProfiler.Measure(ProfileZone.PairFrameworkCustomization);
         dalamudUtil.EnsureIsOnFramework();
 
         var changes = batch.Changes;

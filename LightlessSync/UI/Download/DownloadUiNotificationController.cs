@@ -37,6 +37,7 @@ internal sealed class DownloadUiNotificationController
             hashCode.Add(entry.DownloadKey);
             hashCode.Add(entry.Metrics.TransferredBytes);
             hashCode.Add(entry.Metrics.TotalBytes);
+            hashCode.Add(entry.Metrics.ProcessedFiles);
             hashCode.Add(entry.NotificationStatus);
         }
 

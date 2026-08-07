@@ -17,6 +17,7 @@ using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Lumina.Excel.Sheets;
@@ -779,7 +780,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (address == nint.Zero)
             return (false, string.Empty);
 
-        return await _framework.Run(() =>
+        return await _framework.RunOnTick(() =>
         {
             var success = TryGetHashedCIDFromAddressInternal(address, out var resolved);
             return (success, resolved);
@@ -1034,7 +1035,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var queuedAt = OperationTimingProfile.GetTimestamp();
         await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Act/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            await _framework.Run(() =>
+            await _framework.RunOnTick(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
@@ -1045,36 +1046,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Act/{fileName}>{callerMember}:{callerLineNumber}",
                         act);
                 }
-            }, cancellationToken).ConfigureAwait(false);
-        }).ConfigureAwait(false);
-    }
-
-    public async Task RunOnFrameworkThread(Func<Task> asyncAct, [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "", [CallerLineNumber] int callerLineNumber = 0)
-    {
-        var fileName = Path.GetFileNameWithoutExtension(callerFilePath);
-        if (_framework.IsInFrameworkUpdateThread)
-        {
-            using (OperationTimingProfile.MeasureCurrent("framework.work"))
-            {
-                await _performanceCollector.LogPerformanceAsync(this, $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", asyncAct).ConfigureAwait(false);
-            }
-            return;
-        }
-
-        var queuedAt = OperationTimingProfile.GetTimestamp();
-        await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}", async () =>
-        {
-            await _framework.Run(async () =>
-            {
-                OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
-                using (OperationTimingProfile.MeasureCurrent("framework.work"))
-                {
-                    await _performanceCollector.LogPerformanceAsync(
-                        this,
-                        $"FrameworkWork:AsyncAct/{fileName}>{callerMember}:{callerLineNumber}",
-                        asyncAct).ConfigureAwait(false);
-                }
-            }).ConfigureAwait(false);
+            }, cancellationToken: cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1096,7 +1068,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var queuedAt = OperationTimingProfile.GetTimestamp();
         return await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}", async () =>
         {
-            return await _framework.Run(() =>
+            return await _framework.RunOnTick(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 OperationTimingProfile.Current?.RecordElapsed("framework.queue", queuedAt);
@@ -1107,7 +1079,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
                         $"FrameworkWork:Func<{typeof(T)}>/{fileName}>{callerMember}:{callerLineNumber}",
                         func);
                 }
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken: cancellationToken).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -1127,11 +1099,6 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _framework.Update += FrameworkOnUpdate;
         _clientState.Login += OnClientLogin;
         _clientState.Logout += OnClientLogout;
-
-        if (_clientState.IsLoggedIn)
-        {
-            OnClientLogin();
-        }
 
         _logger.LogInformation("Started DalamudUtilService");
         return Task.CompletedTask;
@@ -1164,23 +1131,25 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         if (IsLoggedIn)
             return;
 
-        _ = RunOnFrameworkThread(() =>
+        _ = RunOnFrameworkThread(InitializeClientLogin);
+    }
+
+    private unsafe void InitializeClientLogin()
+    {
+        if (IsLoggedIn)
+            return;
+
+        IsLoggedIn = true;
+        _lastZone = _clientState.TerritoryType;
+        if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
         {
-            if (IsLoggedIn)
-                return;
+            _lastWorldId = localPlayer->CurrentWorld;
+            _classJobId = localPlayer->CharacterData.ClassJob;
+            Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
+        }
 
-            IsLoggedIn = true;
-            _lastZone = _clientState.TerritoryType;
-            if (NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayer))
-            {
-                _lastWorldId = localPlayer->CurrentWorld;
-                _classJobId = localPlayer->CharacterData.ClassJob;
-                Utils.PtrGuard.CalibrateFromPlayerAddress((nint)localPlayer, IsWine);
-            }
-
-            RefreshCachedCid();
-            Mediator.Publish(new DalamudLoginMessage());
-        });
+        RefreshCachedCid();
+        Mediator.Publish(new DalamudLoginMessage());
     }
 
     private void OnClientLogout(int type, int code)
@@ -1248,13 +1217,22 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
     private void FrameworkOnUpdate(IFramework framework)
     {
-        if (!_performanceCollector.IsLoggingEnabled)
+        LightlessProfiler.BeginFrame();
+        using var profile = LightlessProfiler.Measure(ProfileZone.FrameworkUpdate);
+        try
         {
-            FrameworkOnUpdateInternal();
-            return;
-        }
+            if (!_performanceCollector.IsLoggingEnabled)
+            {
+                FrameworkOnUpdateInternal();
+                return;
+            }
 
-        _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
+            _performanceCollector.LogPerformance(this, $"FrameworkOnUpdate", FrameworkOnUpdateInternal);
+        }
+        finally
+        {
+            LightlessProfiler.EndFrame();
+        }
     }
 
     private unsafe void FrameworkOnUpdateInternal()
@@ -1262,13 +1240,21 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         var localPlayer = NativeGameObjectUtils.TryGetLocalPlayer(out var localPlayerCandidate)
             ? localPlayerCandidate
             : null;
+        var clientLoggedIn = _clientState.IsLoggedIn;
+        if (clientLoggedIn && !IsLoggedIn)
+        {
+            InitializeClientLogin();
+        }
+
         if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
         {
             return;
         }
 
         bool isNormalFrameworkUpdate = DateTime.UtcNow < _delayedFrameworkUpdateCheck.Add(DelayedFrameworkUpdateInterval);
-        var clientLoggedIn = _clientState.IsLoggedIn;
+        using var profile = LightlessProfiler.Measure(isNormalFrameworkUpdate
+            ? ProfileZone.FrameworkUpdateRegular
+            : ProfileZone.FrameworkUpdateDelayed);
 
         if (!_performanceCollector.IsLoggingEnabled)
         {

@@ -45,6 +45,12 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public readonly FileDialogManager FileDialogManager;
     private const string _notesEnd = "##LIGHTLESS_SYNC_USER_NOTES_END##";
     private const string _notesStart = "##LIGHTLESS_SYNC_USER_NOTES_START##";
+    private static readonly HashSet<string> _managedCacheDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "xubc7",
+        "downscaled",
+        "decimated",
+    };
     private readonly ApiController _apiController;
     private readonly CacheMonitor _cacheMonitor;
     private readonly LightlessConfigService _configService;
@@ -1467,7 +1473,9 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
                             break;
                         }
                     }
-                    var dirs = Directory.GetDirectories(path);
+                    var dirs = Directory.GetDirectories(path)
+                        .Where(directory => !_managedCacheDirectories.Contains(Path.GetFileName(directory)))
+                        .ToArray();
 
                     if (dirs.Length != 0)
                     {

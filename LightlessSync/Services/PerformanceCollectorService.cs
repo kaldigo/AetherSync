@@ -1,5 +1,6 @@
 ﻿using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Diagnostics;
+using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,7 @@ public sealed class PerformanceCollectorService : IHostedService
     }
 
     internal bool IsLoggingEnabled => _lightlessConfigService.Current.LogPerformance;
+    internal bool IsCollectionEnabled => IsLoggingEnabled || LightlessProfiler.IsActive;
 
     public T LogPerformance<T>(
         object sender,
@@ -35,7 +37,7 @@ public sealed class PerformanceCollectorService : IHostedService
         Func<T> func,
         int maxEntries = 10000)
     {
-        if (!IsLoggingEnabled)
+        if (!IsCollectionEnabled)
             return func.Invoke();
 
         return Measure(BuildCounterName(sender, counterName), maxEntries, func);
@@ -48,15 +50,10 @@ public sealed class PerformanceCollectorService : IHostedService
         Func<Task> func,
         int maxEntries = 10000)
     {
-        if (!IsLoggingEnabled)
+        if (!IsCollectionEnabled)
             return func.Invoke();
 
-        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
-    }
-
-    private async Task LogPerformanceAsync(object sender, string counterName, Func<Task> func, int maxEntries)
-    {
-        await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
+        return MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func);
     }
 
     public Task<T> LogPerformanceAsync<T>(
@@ -66,15 +63,10 @@ public sealed class PerformanceCollectorService : IHostedService
         Func<Task<T>> func,
         int maxEntries = 10000)
     {
-        if (!IsLoggingEnabled)
+        if (!IsCollectionEnabled)
             return func.Invoke();
 
-        return LogPerformanceAsync(sender, counterName.BuildMessage(), func, maxEntries);
-    }
-
-    private async Task<T> LogPerformanceAsync<T>(object sender, string counterName, Func<Task<T>> func, int maxEntries)
-    {
-        return await MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func).ConfigureAwait(false);
+        return MeasureAsync(BuildCounterName(sender, counterName), maxEntries, func);
     }
 
     public void LogPerformance(
@@ -84,25 +76,28 @@ public sealed class PerformanceCollectorService : IHostedService
         Action act,
         int maxEntries = 10000)
     {
-        if (!IsLoggingEnabled) { act.Invoke(); return; }
+        if (!IsCollectionEnabled) { act.Invoke(); return; }
 
         Measure(BuildCounterName(sender, counterName), maxEntries, act);
     }
 
     internal void LogPerformance(string counterName, Action act, int maxEntries = 10000)
     {
-        if (!IsLoggingEnabled) { act.Invoke(); return; }
+        if (!IsCollectionEnabled) { act.Invoke(); return; }
 
         Measure(counterName, maxEntries, act);
     }
 
     private T Measure<T>(string counterName, int maxEntries, Func<T> func)
     {
+        if (!IsLoggingEnabled)
+            return InvokeProfiled(counterName, func);
+
         var list = GetCounterList(counterName, maxEntries);
         var stopwatch = OperationTimingProfile.StartStopwatch();
         try
         {
-            return func.Invoke();
+            return InvokeProfiled(counterName, func);
         }
         finally
         {
@@ -112,11 +107,17 @@ public sealed class PerformanceCollectorService : IHostedService
 
     private void Measure(string counterName, int maxEntries, Action act)
     {
+        if (!IsLoggingEnabled)
+        {
+            InvokeProfiled(counterName, act);
+            return;
+        }
+
         var list = GetCounterList(counterName, maxEntries);
         var stopwatch = OperationTimingProfile.StartStopwatch();
         try
         {
-            act.Invoke();
+            InvokeProfiled(counterName, act);
         }
         finally
         {
@@ -126,30 +127,48 @@ public sealed class PerformanceCollectorService : IHostedService
 
     private async Task<T> MeasureAsync<T>(string counterName, int maxEntries, Func<Task<T>> func)
     {
-        var list = GetCounterList(counterName, maxEntries);
-        var stopwatch = OperationTimingProfile.StartStopwatch();
+        bool logResult = IsLoggingEnabled;
+        var list = logResult ? GetCounterList(counterName, maxEntries) : null;
+        var stopwatch = logResult ? OperationTimingProfile.StartStopwatch() : default;
         try
         {
-            return await func.Invoke().ConfigureAwait(false);
+            return await InvokeProfiled(counterName, func).ConfigureAwait(false);
         }
         finally
         {
-            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
+            if (list is not null)
+                RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
         }
     }
 
     private async Task MeasureAsync(string counterName, int maxEntries, Func<Task> func)
     {
-        var list = GetCounterList(counterName, maxEntries);
-        var stopwatch = OperationTimingProfile.StartStopwatch();
+        bool logResult = IsLoggingEnabled;
+        var list = logResult ? GetCounterList(counterName, maxEntries) : null;
+        var stopwatch = logResult ? OperationTimingProfile.StartStopwatch() : default;
         try
         {
-            await func.Invoke().ConfigureAwait(false);
+            await InvokeProfiled(counterName, func).ConfigureAwait(false);
         }
         finally
         {
-            RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
+            if (list is not null)
+                RecordCounterElapsed(counterName, list, stopwatch.Elapsed);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T InvokeProfiled<T>(string counterName, Func<T> func)
+    {
+        using var profile = LightlessProfiler.Measure(counterName);
+        return func.Invoke();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void InvokeProfiled(string counterName, Action act)
+    {
+        using var profile = LightlessProfiler.Measure(counterName);
+        act.Invoke();
     }
 
     private static string BuildCounterName(object sender, LightlessInterpolatedStringHandler counterName)

@@ -3,22 +3,17 @@ using LightlessSync.WebAPI;
 
 namespace LightlessSync.Services.TemporarySync;
 
-/// <summary> queues temporary pair snapshots on the normal inbound pair dispatcher </summary>
+/// <summary> reconciles temporary pair snapshots on the normal inbound dispatcher </summary>
 public interface ITemporarySyncPairSink
 {
-    /// <summary> queues a snapshot while its originating connection is still current </summary>
+    /// <summary> replaces the locally known temporary pair set while its originating connection is still current </summary>
     /// <param name="pairs">the authoritative temporary pair snapshot</param>
     /// <param name="isCurrent">checks the originating connection before queued work is applied</param>
-    void Apply(IReadOnlyList<TemporarySyncPairDto> pairs, Func<bool> isCurrent);
+    void Reconcile(IReadOnlyList<TemporarySyncPairDto> pairs, Func<bool> isCurrent);
 }
 
 public sealed class TemporarySyncPairSink(ApiController apiController) : ITemporarySyncPairSink
 {
-    public void Apply(IReadOnlyList<TemporarySyncPairDto> pairs, Func<bool> isCurrent)
-    {
-        foreach (TemporarySyncPairDto pair in pairs)
-        {
-            _ = apiController.Client_TemporarySyncPairChanged(pair, isCurrent);
-        }
-    }
+    public void Reconcile(IReadOnlyList<TemporarySyncPairDto> pairs, Func<bool> isCurrent)
+        => apiController.ReconcileTemporarySyncPairs(pairs, isCurrent);
 }

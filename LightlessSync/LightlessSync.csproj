@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>3.2.3.0</Version>
+    <Version>3.2.4.0</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -18,6 +18,13 @@
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockfileAssemblies>true</CopyLocalLockfileAssemblies>
+    <LightlessProfilerEnabled Condition="'$(LightlessProfilerEnabled)' == ''">false</LightlessProfilerEnabled>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(LightlessProfilerEnabled)' == 'true'">
+    <DefineConstants>$(DefineConstants);LIGHTLESS_TRACY</DefineConstants>
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
   </PropertyGroup>
 
   <ItemGroup>
@@ -142,6 +149,11 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>xubc7_ldr.dll</TargetPath>
     </None>
+    <None Include="lib\Tracy.dll"
+          Condition="'$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>Tracy.dll</TargetPath>
+    </None>
   </ItemGroup>
 
   <ItemGroup>
@@ -149,11 +161,10 @@
     <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.2" />
   </ItemGroup>
 
+  <Target Name="CopyCompactorWorker" AfterTargets="Build">
   <ItemGroup>
     <CompactorWorkerFiles Include="..\LightlessCompactorWorker\bin\$(Configuration)\net10.0\*.*" />
   </ItemGroup>
-
-  <Target Name="CopyCompactorWorker" AfterTargets="Build">
     <Copy SourceFiles="@(CompactorWorkerFiles)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
   </Target>
 
@@ -163,6 +174,17 @@
 
   <Target Name="CopyXubc7Ldr" AfterTargets="Build">
     <Copy SourceFiles="lib\xubc7_ldr.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="Exists('lib\\xubc7_ldr.dll')" />
+  </Target>
+	
+  <Target Name="ValidateLightlessProfiler" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' == 'true' and '$(LightlessProfilerSkipNativeValidation)' != 'true'">
+    <Error Condition="!Exists('lib\Tracy.dll')"
+           Text="Tracy.dll is missing from LightlessSync/lib." />
+  </Target>
+
+  <Target Name="RemoveInactiveLightlessProfiler" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(LightlessProfilerEnabled)' != 'true'">
+    <Delete Files="$(OutputPath)\Tracy.dll" />
   </Target>
 	
 </Project>

@@ -39,6 +39,7 @@ public sealed class PairHandlerFactory
     private readonly TextureDownscaleService _textureDownscaleService;
     private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly ModelDecimationService _modelDecimationService;
+    private readonly PairAssetResolutionScheduler _assetResolutionScheduler;
     private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly PairPerformanceMetricsCache _pairPerformanceMetricsCache;
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
@@ -68,6 +69,7 @@ public sealed class PairHandlerFactory
         TextureDownscaleService textureDownscaleService,
         TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
+        PairAssetResolutionScheduler assetResolutionScheduler,
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairPerformanceMetricsCache pairPerformanceMetricsCache,
         PenumbraTempCollectionJanitor tempCollectionJanitor,
@@ -97,6 +99,7 @@ public sealed class PairHandlerFactory
         _textureDownscaleService = textureDownscaleService;
         _textureDerivedCacheService = textureDerivedCacheService;
         _modelDecimationService = modelDecimationService;
+        _assetResolutionScheduler = assetResolutionScheduler;
         _assetOptimizationScheduler = assetOptimizationScheduler;
         _pairPerformanceMetricsCache = pairPerformanceMetricsCache;
         _tempCollectionJanitor = tempCollectionJanitor;
@@ -138,6 +141,7 @@ public sealed class PairHandlerFactory
             _textureDownscaleService,
             _textureDerivedCacheService,
             _modelDecimationService,
+            _assetResolutionScheduler,
             _assetOptimizationScheduler,
             _pairPerformanceMetricsCache,
             _tempCollectionJanitor,

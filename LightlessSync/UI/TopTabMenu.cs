@@ -50,6 +50,8 @@ public sealed class TopTabMenu : IDisposable
     private float _pairRequestsHeight = 150f;
     private string _pairToAdd = string.Empty;
     private Vector2 _sidebarPopupAnchor;
+    private Vector2 _lightfinderSidebarButtonMin;
+    private Vector2 _lightfinderSidebarButtonMax;
 
     private SelectedTab _selectedTab = SelectedTab.None;
     private PairCollectionView? _currentSnapshot;
@@ -98,6 +100,9 @@ public sealed class TopTabMenu : IDisposable
         _filterInputDotRenderer.Dispose();
         _filterButtonDotRenderer.Dispose();
     }
+
+    public (Vector2 Min, Vector2 Max) LightfinderSidebarButtonRect
+        => (_lightfinderSidebarButtonMin, _lightfinderSidebarButtonMax);
 
     private enum SelectedTab
     {
@@ -417,15 +422,20 @@ public sealed class TopTabMenu : IDisposable
             persistentlyActive: _globalModFilterUi.IsActive);
         DrawSidebarSeparator();
 
+        bool lightfinderOpen = _isCompactLightfinderOpen();
         if (DrawSidebarButton(
             "lightfinder",
             FontAwesomeIcon.Compass,
-            nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
-            _isCompactLightfinderOpen() && TabSelection == SelectedTab.None,
+            lightfinderOpen
+                ? "Close Lightfinder"
+                : nearbyCount > 0 ? $"Lightfinder ({nearbyCount} nearby)" : "Open Lightfinder",
+            lightfinderOpen && TabSelection == SelectedTab.None,
             nearbyCount))
         {
             _toggleCompactLightfinder();
         }
+        _lightfinderSidebarButtonMin = ImGui.GetItemRectMin();
+        _lightfinderSidebarButtonMax = ImGui.GetItemRectMax();
         DrawSidebarSeparator();
 
         var showCommunityBoardBadge = _configService.Current.ShowCommunityBoardBadge;

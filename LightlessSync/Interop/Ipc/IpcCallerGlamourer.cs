@@ -134,7 +134,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         {
             return IpcTargetResolver.TryGetCharacterObjectIndex(handler, out var objectIndex)
                 && ReapplyObjectIndexOnFrameworkThread(logger, objectIndex, applicationId, "GlamourerReapplyDirect", "Error during GlamourerReapplyDirect");
-        }).ConfigureAwait(false);
+        }, token).ConfigureAwait(false);
     }
 
     public async Task ReapplyByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
@@ -150,7 +150,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
             objectIndex,
             applicationId,
             "GlamourerReapplyByObjectIndex",
-            "Error during GlamourerReapplyByObjectIndex")).ConfigureAwait(false);
+            "Error during GlamourerReapplyByObjectIndex"), token).ConfigureAwait(false);
     }
 
     public async Task ApplyAllDirectAsync(ILogger logger, GameObjectHandler handler, string? customization, Guid applicationId, CancellationToken token)
@@ -161,7 +161,9 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() => ApplyAllDirectOnFrameworkThread(logger, handler, customization, applicationId)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => ApplyAllDirectOnFrameworkThread(logger, handler, customization, applicationId),
+            token).ConfigureAwait(false);
     }
 
     public async Task ApplyAllByObjectIndexAsync(ILogger logger, ushort objectIndex, string? customization, Guid applicationId, CancellationToken token)
@@ -172,7 +174,9 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() => ApplyAllByObjectIndexOnFrameworkThread(logger, objectIndex, customization, applicationId)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => ApplyAllByObjectIndexOnFrameworkThread(logger, objectIndex, customization, applicationId),
+            token).ConfigureAwait(false);
     }
 
     public async Task RevertDirectAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
@@ -183,7 +187,9 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() => RevertDirectOnFrameworkThread(logger, handler, applicationId)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => RevertDirectOnFrameworkThread(logger, handler, applicationId),
+            token).ConfigureAwait(false);
     }
 
     public async Task RevertByObjectIndexAsync(ILogger logger, ushort objectIndex, Guid applicationId, CancellationToken token)
@@ -194,7 +200,9 @@ public sealed class IpcCallerGlamourer : IpcServiceBase
         }
 
         token.ThrowIfCancellationRequested();
-        await _dalamudUtil.RunOnFrameworkThread(() => RevertByObjectIndexOnFrameworkThread(logger, objectIndex, applicationId)).ConfigureAwait(false);
+        await _dalamudUtil.RunOnFrameworkThread(
+            () => RevertByObjectIndexOnFrameworkThread(logger, objectIndex, applicationId),
+            token).ConfigureAwait(false);
     }
 
     internal bool ApplyAllOrRevertDirectOnFrameworkThread(

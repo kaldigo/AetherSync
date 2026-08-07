@@ -71,11 +71,11 @@ internal sealed class PairApplyState(PairApplyState.Runtime runtime)
     private bool IsPerformanceMetricsDirty()
         => Volatile.Read(ref _performanceMetricsDirty) != 0;
 
-    public bool ShouldRecomputePerformanceMetrics(bool forceRecompute = false)
+    public bool ShouldRecomputePerformanceMetrics(bool metricsReady = false)
     {
-        if (forceRecompute)
+        if (metricsReady)
         {
-            return true;
+            return false;
         }
 
         if (IsPerformanceMetricsDirty())
