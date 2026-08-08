@@ -70,6 +70,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
 
     private const string _compressedCacheExtension = ".llz4";
     private const string _ascfUploadExtension = ".ascf";
+    private const string _downloadArtifactDirectoryName = "downloads"; // used for temp files during downloads
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
     private const int UploadReadBufferSize = 81920;
     private const int MaxValidationDecompressionParallelism = 2;
@@ -1235,6 +1236,43 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
     public string GetCacheFilePath(string hash, string extension)
     {
         return Path.Combine(_configService.Current.CacheFolder, hash + "." + extension);
+    }
+
+    // Download tmp files are stored in the downloads dir, further sharded by the first two hex digits
+    // of their filename, if they look to be hex. Why? Because Wine has this incredibly expensive
+    // behavior for case-insensitive filesystem emulation: a simple File.Exists(f) first checks if f
+    // exists exactly as written in Wine, then if that fails, it *lists all directory entries* for the
+    // parent dir and does a *case-insensitive* name check. In a big cache dir, this is insanely expensive.
+    // But we need to know if we have tmp files for downloads already. So instead of placing them flat in the
+    // cache dir, place them in sharded subdirs. This speeds up Wine character loading by an enormous amount.
+    public string GetDownloadArtifactPath(string identifier, string extension)
+    {
+        if (string.IsNullOrWhiteSpace(CacheFolder))
+            throw new InvalidOperationException("The Lightless cache folder is not configured.");
+
+        var fileName = identifier + "." + extension;
+        if (!string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Download artifact names must not contain directory separators.",
+                nameof(identifier));
+        }
+
+        var shard = identifier.Length >= 2
+            && Uri.IsHexDigit(identifier[0])
+            && Uri.IsHexDigit(identifier[1])
+                ? identifier[..2].ToUpperInvariant()
+                : "misc";
+        var directory = Path.Combine(EnsureDownloadArtifactDirectory(), shard);
+        Directory.CreateDirectory(directory);
+        return Path.Combine(directory, fileName);
+    }
+
+    private string EnsureDownloadArtifactDirectory()
+    {
+        var directory = Path.Combine(CacheFolder, _downloadArtifactDirectoryName);
+        Directory.CreateDirectory(directory);
+        return directory;
     }
 
     private static FileStream OpenUploadReadStream(string filePath)
@@ -2675,6 +2713,19 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         {
             throw new IOException("Failed to save the updated file cache index.");
         }
+
+        if (!string.IsNullOrWhiteSpace(cacheFolder))
+        {
+            try
+            {
+                EnsureDownloadArtifactDirectory();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not recreate the download artifact directory after clearing cache storage");
+            }
+        }
+
         return new ClearLocalCacheResult(removedEntries, deletedFiles, deletedDirectories);
     }
 
@@ -3448,8 +3499,14 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         }
     }
 
-    private void CleanupStaleDirectDownloadArtifacts(IEnumerable<FileInfo> rootFiles, CacheInventoryNotificationBatch? notificationBatch = null)
+    private void CleanupStaleDirectDownloadArtifacts(IReadOnlyCollection<FileInfo> rootFiles, CacheInventoryNotificationBatch? notificationBatch = null)
     {
+        var filesByPath = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in rootFiles)
+        {
+            filesByPath.TryAdd(file.FullName, file);
+        }
+
         foreach (var file in rootFiles)
         {
             if (!file.Name.EndsWith(".etag", StringComparison.OrdinalIgnoreCase))
@@ -3465,19 +3522,14 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             }
 
             var binPath = etagPath[..^".etag".Length];
-            if (!binPath.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            if (!binPath.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)
+                || !filesByPath.TryGetValue(binPath, out var binFile))
             {
                 TryDeleteStaleDownloadArtifact(etagPath, "stale direct download metadata", notificationBatch);
                 continue;
             }
 
-            if (!File.Exists(binPath))
-            {
-                TryDeleteStaleDownloadArtifact(etagPath, "stale direct download metadata without payload", notificationBatch);
-                continue;
-            }
-
-            if (ShouldPreserveBinCacheFile(binPath))
+            if (ShouldPreserveBinCacheFile(binFile))
             {
                 TryDeleteStaleDownloadArtifact(etagPath, "stale direct download metadata for preserved payload", notificationBatch);
                 continue;
@@ -3495,17 +3547,45 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             }
 
             var binPath = file.FullName;
-            if (File.Exists(binPath + ".etag"))
+            if (filesByPath.ContainsKey(binPath + ".etag"))
             {
                 continue;
             }
 
-            if (ShouldPreserveBinCacheFile(binPath))
+            if (ShouldPreserveBinCacheFile(file))
             {
                 continue;
             }
 
             TryDeleteStaleDownloadArtifact(binPath, "stale direct download payload without metadata", notificationBatch);
+        }
+    }
+
+    private void CleanupDownloadArtifactDirectory()
+    {
+        if (string.IsNullOrWhiteSpace(CacheFolder))
+            return;
+
+        var directory = Path.Combine(CacheFolder, _downloadArtifactDirectoryName);
+        try
+        {
+            if (!CanMutateCacheFilePath(directory))
+            {
+                _logger.LogWarning("Refusing to delete download artifact directory outside managed cache roots: {directory}", directory);
+                return;
+            }
+
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+                _logger.LogDebug("Deleted stale download artifact directory: {directory}", directory);
+            }
+
+            EnsureDownloadArtifactDirectory();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed resetting stale download artifact directory: {directory}", directory);
         }
     }
 
@@ -3601,21 +3681,16 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         }
     }
 
-    private bool ShouldPreserveBinCacheFile(string binPath)
+    private bool ShouldPreserveBinCacheFile(FileInfo file)
     {
-        if (string.IsNullOrWhiteSpace(binPath) || !File.Exists(binPath))
-        {
-            return false;
-        }
-
+        var binPath = file.FullName;
         var prefixedPath = NormalizeToPrefixedPath(binPath);
         if (_fileCacheIndex.ContainsPath(prefixedPath))
         {
             return true;
         }
 
-        FileInfo fi = new(binPath);
-        if (!TryGetHashFromFileName(fi, out var sourceHash))
+        if (!TryGetHashFromFileName(file, out var sourceHash))
         {
             return false;
         }
@@ -3623,7 +3698,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
         try
         {
             var contentAlgo = Crypto.DetectAlgo(sourceHash);
-            var contentHash = NormalizeHash(Crypto.ComputeFileHash(fi.FullName, contentAlgo));
+            var contentHash = NormalizeHash(Crypto.ComputeFileHash(file.FullName, contentAlgo));
             return string.Equals(contentHash, sourceHash, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex)
@@ -4193,6 +4268,7 @@ public sealed partial class FileCacheManager : IHostedService, IMediatorSubscrib
             CleanupOrphanCompressedCache(rootFiles, startupNotificationBatch);
         }
 
+        CleanupDownloadArtifactDirectory();
         CleanupStaleDirectDownloadArtifacts(rootFiles, startupNotificationBatch);
         CleanupZeroByteCacheArtifacts(rootFiles, startupNotificationBatch);
 

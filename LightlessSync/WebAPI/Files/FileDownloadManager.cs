@@ -1385,17 +1385,25 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             try
             {
-                var fileInfo = new FileInfo(destinationFilename);
-                if (fileInfo.Exists && fileInfo.Length > 0)
+                if (resumeFromOverride is { } preparedResumeFrom)
                 {
-                    var desiredResume = resumeFromOverride.GetValueOrDefault(0);
-                    resumeFrom = desiredResume > 0 ? Math.Min(fileInfo.Length, desiredResume) : fileInfo.Length;
-                    requestRange = resumeFrom > 0;
-                    Logger.LogDebug("Resuming download for {url} at byte {offset}", SanitizeDirectUrl(requestUrl.ToString()), resumeFrom);
+                    resumeFrom = Math.Max(0, preparedResumeFrom);
+                }
+                else
+                {
+                    var fileInfo = new FileInfo(destinationFilename);
+                    if (fileInfo.Exists && fileInfo.Length > 0)
+                    {
+                        resumeFrom = fileInfo.Length;
+                    }
                 }
 
+                requestRange = resumeFrom > 0;
+                if (requestRange)
+                    Logger.LogDebug("Resuming download for {url} at byte {offset}", SanitizeDirectUrl(requestUrl.ToString()), resumeFrom);
+
                 etagPath = destinationFilename + ".etag";
-                if (File.Exists(etagPath))
+                if (requestRange && File.Exists(etagPath))
                 {
                     resumeEtag = (await File.ReadAllTextAsync(etagPath, ct)).Trim();
                 }
@@ -2074,7 +2082,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken ct,
         bool skipDecimation)
     {
-        var stagingPath = CreateCacheStagingPath(filePath);
+        var stagingPath = CreateCacheStagingPath(fileHash);
         try
         {
             ClientAscfCodec.DecodedFile decoded;
@@ -2794,7 +2802,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             requestId = await ReadRequestIdResponseAsync(requestIdResponse, chunk.Items.Count, ct).ConfigureAwait(false);
         }
 
-        var blockFile = _fileDbManager.GetCacheFilePath(requestId.ToString("N"), "blk");
+        var blockFile = _fileDbManager.GetDownloadArtifactPath(requestId.ToString("N"), "blk");
         var fi = new FileInfo(blockFile);
         var encodedFormat = _orchestrator.SupportsAscfDownload
             ? EncodedFileFormat.Ascf
@@ -3182,7 +3190,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
 
         progress.BeginAttempt(0, derivedFile.Size);
-        var tempFilename = _fileDbManager.GetCacheFilePath(
+        var tempFilename = _fileDbManager.GetDownloadArtifactPath(
             $"{directDownload.Hash}.{Guid.NewGuid():N}",
             "xubc7.ascf.bin");
         var slowSettings = BuildSlowDownloadSettings();
@@ -3410,7 +3418,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        var tempFilename = _fileDbManager.GetCacheFilePath(directDownload.Hash, GetDirectDownloadTempExtension());
+        var tempFilename = _fileDbManager.GetDownloadArtifactPath(directDownload.Hash, GetDirectDownloadTempExtension());
         var decompressionQueued = false;
 
         try
@@ -3463,7 +3471,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 decompressionTasks,
                 async token =>
                 {
-                    var stagingFilename = CreateCacheStagingPath(finalFilename);
+                    var stagingFilename = CreateCacheStagingPath(directDownload.Hash);
                     try
                     {
                         ClientAscfCodec.DecodedFile decodedFile;
@@ -3579,7 +3587,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         CancellationToken token)
     {
         BeginProcessing(session, statusKey);
-        var stagingFilename = CreateCacheStagingPath(finalFilename);
+        var stagingFilename = CreateCacheStagingPath(download.Hash);
 
         try
         {
@@ -4066,8 +4074,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private static string CreateCacheStagingPath(string destinationPath)
-        => $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+    private string CreateCacheStagingPath(string hash)
+        => _fileDbManager.GetDownloadArtifactPath($"{hash}.{Guid.NewGuid():N}", "tmp");
 
     private string GetDirectDownloadTempExtension()
         => _orchestrator.SupportsAscfDownload ? "ascf.bin" : "lz4.bin";
